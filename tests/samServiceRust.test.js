@@ -23,7 +23,12 @@ test("Sâm Rust turn timer rejects an old callback after the same player regains
   });
   assert.equal(created.ok, true);
   assert.equal(game.join(threadId, code, { uid: "p2", name: "Player 2" }).ok, true);
-  assert.equal(game.start(threadId, "p1").ok, true);
+  let randomState = 0x51a7c0de;
+  const deterministicRandom = () => {
+    randomState = (Math.imul(randomState, 1_664_525) + 1_013_904_223) >>> 0;
+    return randomState / 0x1_0000_0000;
+  };
+  assert.equal(game.start(threadId, "p1", deterministicRandom).ok, true);
   const room = game.get(threadId);
   assert.equal(room.status, "playing");
 
