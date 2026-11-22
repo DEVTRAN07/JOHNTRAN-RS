@@ -11,6 +11,7 @@ mod noitu_service;
 use noitu_service::NoituServiceStore;
 mod noitu_quick_service;
 use noitu_quick_service::NoituQuickServiceStore;
+mod noitu_ai;
 mod caro_service;
 use caro_service::CaroServiceStore;
 pub(crate) mod sam_settlement;
@@ -350,6 +351,16 @@ pub fn noitu_normalize_phrase(value: String) -> String {
 #[napi]
 pub fn noitu_parse_phrase(value: String) -> Option<ParsedNoituPhrase> {
     parse_phrase_inner(&value)
+}
+
+#[napi]
+pub fn noitu_ai_operation(operation: String, payload: String) -> napi::Result<String> {
+    let input = serde_json::from_str::<Value>(&payload)
+        .map_err(|error| napi::Error::from_reason(format!("invalid Nối Từ AI payload: {error}")))?;
+    let output = noitu_ai::execute(&operation, input)
+        .map_err(napi::Error::from_reason)?;
+    serde_json::to_string(&output)
+        .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ AI result failed: {error}")))
 }
 
 #[cfg(test)]

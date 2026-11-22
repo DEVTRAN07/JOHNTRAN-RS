@@ -68,3 +68,50 @@ test("AI dynamic dictionary fallback returns null for unrelated or used suggesti
   });
   assert.equal(reply, null);
 });
+
+
+test("Rust Nối Từ AI owns opening, curated dictionary and offline reply selection", t => {
+  const diagnostics = ai.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ AI addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  assert.equal(ai.chooseOpeningPhrase(() => 0), "học sinh");
+  assert.equal(ai.chooseOpeningPhrase(() => 1), "bàn học");
+  assert.match(ai.getCuratedMeaning("HỌC SINH!").definition, /Người học tập tại trường phổ thông/);
+
+  const phrase = engine.parsePhrase("bầu trời");
+  const reply = ai.chooseReply({ currentPhrase: phrase, used: new Set([phrase.normalized]) }, () => 0);
+  assert.ok(reply);
+  assert.equal(reply.display, "trời xanh");
+
+  const exhausted = ai.chooseReply({
+    currentPhrase: engine.parsePhrase("học sinh"),
+    used: new Set(["hoc sinh", "sinh vien", "sinh nhat", "sinh hoc"])
+  }, () => 0);
+  assert.equal(exhausted, null);
+});
+
+test("Rust Nối Từ AI filters dictionary suggestions before choosing a dynamic reply", async t => {
+  const diagnostics = ai.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ AI addon is not built or has been explicitly disabled");
+    return;
+  }
+  const session = {
+    currentPhrase: engine.parsePhrase("sinh ngọc"),
+    used: new Set(["sinh ngoc", "ngoc trai"])
+  };
+  const reply = await ai.findDynamicReply(session, {
+    random: () => 0,
+    fetchSuggestions: async () => ["mặt trời", "ngọc trai", "ngọc quý", "NGỌC QUÝ!"]
+  });
+  assert.ok(reply);
+  assert.equal(reply.display, "ngọc quý");
+
+  const none = await ai.findDynamicReply(session, {
+    fetchSuggestions: async () => ["mặt trời", "ngọc trai"]
+  });
+  assert.equal(none, null);
+});

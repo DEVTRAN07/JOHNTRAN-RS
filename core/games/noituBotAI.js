@@ -2,6 +2,18 @@
 
 const engine = require("./noituEngine");
 const dictionary = require("../runtime/services/games/ghepchuService");
+const nativeCore = require("../../native");
+
+function callNative(operation, payload = {}) {
+  if (typeof nativeCore.tryNoituAiOperation !== "function") return { used: false, value: null };
+  return nativeCore.tryNoituAiOperation(operation, payload);
+}
+
+function randomPayload(random) {
+  if (typeof random !== "function") return {};
+  const randomValue = Number(random());
+  return Number.isFinite(randomValue) ? { randomValue } : {};
+}
 
 const OPENING_PHRASES = Object.freeze([
   "học sinh", "bông hoa", "bầu trời", "trường học", "bóng đá",
@@ -137,6 +149,8 @@ const CURATED_MEANINGS = Object.freeze(Object.fromEntries(
 ));
 
 function getCuratedMeaning(value) {
+  const native = callNative("curated_meaning", { phrase: String(value || "") });
+  if (native.used) return native.value && typeof native.value === "object" ? native.value : null;
   const phrase = engine.parsePhrase(value);
   if (!phrase) return null;
   const definition = CURATED_MEANINGS[phrase.normalized];
@@ -162,11 +176,20 @@ function pickIndex(length, random = Math.random) {
   return Math.max(0, Math.min(length - 1, Math.floor(random() * length)));
 }
 
-function chooseOpeningPhrase(random = Math.random) {
-  return OPENING_PHRASES[pickIndex(OPENING_PHRASES.length, random)];
+function chooseOpeningPhrase(random) {
+  const native = callNative("choose_opening", randomPayload(random));
+  if (native.used) return typeof native.value?.phrase === "string" ? native.value.phrase : null;
+  return OPENING_PHRASES[pickIndex(OPENING_PHRASES.length, random || Math.random)];
 }
 
-function chooseReply(session, random = Math.random) {
+function chooseReply(session, random) {
+  const native = callNative("choose_reply", {
+    required: String(session?.currentPhrase?.last || ""),
+    used: session?.used instanceof Set ? Array.from(session.used) :
+      Array.isArray(session?.used) ? session.used : [],
+    ...randomPayload(random)
+  });
+  if (native.used) return native.value ? engine.parsePhrase(native.value.display) : null;
   const required = session?.currentPhrase?.last;
   if (!required) return null;
   const used = session.used || new Set();
@@ -193,6 +216,14 @@ async function findDynamicReply(session, options = {}) {
       timeoutMs: options.timeoutMs || 700,
       now: options.now
     });
+    const native = callNative("filter_dynamic_suggestions", {
+      required,
+      used: used instanceof Set ? Array.from(used) : Array.isArray(used) ? used : [],
+      suggestions: Array.isArray(suggestions) ? suggestions.map(String) : [],
+      ...randomPayload(options.random)
+    });
+    if (native.used) return native.value ? engine.parsePhrase(native.value.display) : null;
+
     const candidates = [...new Set((Array.isArray(suggestions) ? suggestions : [])
       .map(engine.parsePhrase)
       .filter(Boolean)
@@ -217,5 +248,6 @@ module.exports = {
   findDynamicReply,
   getCuratedMeaning,
   getPhraseMeaning,
-  CURATED_MEANINGS
+  CURATED_MEANINGS,
+  getNativeDiagnostics: nativeCore.getNoituAiDiagnostics
 };

@@ -24,6 +24,7 @@ const gameCoreNative = tryLoad("game-core-rs", "game_core_rs.node");
 const domainCoreNative = tryLoad("domain-core-rs", "domain_core_rs.node");
 let noituEngineLastError = null;
 let noituSessionLastError = null;
+let noituAiLastError = null;
 let noituRoomLastError = null;
 let noituRoomManager = null;
 let noituServiceLastError = null;
@@ -878,6 +879,41 @@ function tryNoituParsePhrase(value) {
   return runNoituNative(["noitu_parse_phrase", "noituParsePhrase"], value);
 }
 
+function tryNoituAiOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_NOITU_AI === "0" || !gameCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const run = gameCoreNative.mod.noitu_ai_operation ||
+    gameCoreNative.mod.noituAiOperation;
+  if (typeof run !== "function") {
+    noituAiLastError = "Rust Nối Từ AI export is missing";
+    return { used: false, value: null };
+  }
+  try {
+    const raw = run(String(operation || ""), JSON.stringify(payload || {}));
+    const value = JSON.parse(String(raw ?? "null"));
+    noituAiLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    noituAiLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getNoituAiDiagnostics() {
+  const enabled = process.env.JT_RUST_NOITU_AI !== "0";
+  const run = gameCoreNative.ok
+    ? gameCoreNative.mod.noitu_ai_operation || gameCoreNative.mod.noituAiOperation
+    : null;
+  return {
+    loaded: gameCoreNative.ok,
+    enabled,
+    active: enabled && typeof run === "function",
+    lastError: noituAiLastError,
+    loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
+  };
+}
+
 function tryNoituSessionOperation(operation, payload = {}) {
   if (process.env.JT_RUST_NOITU_ENGINE === "0" || !gameCoreNative.ok) {
     return { used: false, value: null };
@@ -1215,6 +1251,8 @@ const nativeApi = {
   tryNoituNormalizeSyllable,
   tryNoituNormalizePhrase,
   tryNoituParsePhrase,
+  tryNoituAiOperation,
+  getNoituAiDiagnostics,
   tryNoituSessionOperation,
   getNoituEngineDiagnostics,
   tryNoituRoomOperation,
