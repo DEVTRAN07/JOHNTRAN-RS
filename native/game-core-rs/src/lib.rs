@@ -14,6 +14,8 @@ use caro_service::CaroServiceStore;
 pub(crate) mod sam_settlement;
 mod sam_service;
 use sam_service::SamServiceStore;
+mod tlmn_service;
+use tlmn_service::TlmnServiceStore;
 
 const BOARD_SIZE: usize = 16;
 const CELL_COUNT: usize = BOARD_SIZE * BOARD_SIZE;
@@ -2377,6 +2379,33 @@ mod sam_deal_tests {
         assert!(sam_deal_cards_inner(&["p1".to_string(), "p1".to_string()], &vec![0.5; 52]).is_err());
         let ids: Vec<String> = (0..5).map(|index| format!("p{index}")).collect();
         assert!(sam_deal_cards_inner(&ids, &vec![0.5; 52]).is_err());
+    }
+}
+
+#[napi]
+pub struct NativeTlmnServiceManager {
+    state: Mutex<TlmnServiceStore>,
+}
+
+#[napi]
+impl NativeTlmnServiceManager {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(TlmnServiceStore::default()),
+        }
+    }
+
+    #[napi]
+    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
+        let input = serde_json::from_str::<Value>(&payload)
+            .map_err(|error| napi::Error::from_reason(format!("invalid Tiến Lên service payload: {error}")))?;
+        let mut state = self.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let output = state.execute(&operation, input)
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&output)
+            .map_err(|error| napi::Error::from_reason(format!("serialize Tiến Lên service result failed: {error}")))
     }
 }
 

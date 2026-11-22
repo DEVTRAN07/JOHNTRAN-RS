@@ -1,0 +1,306 @@
+"use strict";
+
+const crypto = require("node:crypto");
+
+function createTlmnRustAdapter(legacy, nativeCore) {
+  const { roomsByGroup, roomsByCode, timers } = legacy;
+
+  function diagnostics() {
+    return nativeCore.getTlmnServiceDiagnostics?.() || { active: false };
+  }
+
+  function invoke(operation, payload = {}) {
+    const response = nativeCore.tryTlmnServiceOperation(operation, payload);
+    if (!response?.used) {
+      const status = diagnostics();
+      throw new Error("Rust Tiến Lên service is not available: " +
+        (status.lastError || status.loadError || "native manager is inactive"));
+    }
+    return response.value;
+  }
+
+  function toWireRoom(room) {
+    if (!room || typeof room !== "object") return null;
+    const wire = {
+      ...room,
+      passed: room.passed instanceof Set
+        ? Array.from(room.passed, String)
+        : Array.isArray(room.passed) ? room.passed.map(String) : []
+    };
+    return JSON.parse(JSON.stringify(wire));
+  }
+
+  function cacheRoom(room) {
+    if (!room || typeof room !== "object") return null;
+    const key = String(room.threadId || "");
+    const code = String(room.id || "");
+    if (!key) return null;
+    const old = roomsByGroup.get(key);
+    if (old && String(old.id) !== code) roomsByCode.delete(String(old.id));
+    roomsByGroup.set(key, room);
+    if (code) roomsByCode.set(code, room);
+    return room;
+  }
+
+  function applyRoom(rawRoom, target = null) {
+    if (!rawRoom || typeof rawRoom !== "object" || Array.isArray(rawRoom)) return null;
+    const key = String(rawRoom.threadId || "");
+    if (!key) return null;
+    const current = target || roomsByGroup.get(key) || null;
+    const next = { ...rawRoom };
+    const passed = Array.isArray(rawRoom.passed) ? rawRoom.passed.map(String) : [];
+    if (current) {
+      if (current.passed instanceof Set) {
+        current.passed.clear();
+        for (const uid of passed) current.passed.add(uid);
+        next.passed = current.passed;
+      } else {
+        next.passed = new Set(passed);
+      }
+      if (Array.isArray(current.players) && Array.isArray(rawRoom.players)) {
+        current.players.splice(0, current.players.length, ...rawRoom.players.map(item => ({ ...item })));
+        next.players = current.players;
+      }
+      Object.assign(current, next);
+      return cacheRoom(current);
+    }
+    next.passed = new Set(passed);
+    return cacheRoom(next);
+  }
+
+  function applyResult(result, preferredTarget = null) {
+    if (!result || typeof result !== "object") return result;
+    const raw = result.state && typeof result.state === "object" ? result.state : null;
+    if (!raw) return result;
+    const state = applyRoom(raw, preferredTarget);
+    return { ...result, state };
+  }
+
+  function get(threadId) {
+    const key = String(threadId || "");
+    if (!key) return null;
+    const cached = roomsByGroup.get(key);
+    if (cached) return cached;
+    const room = invoke("get", { threadId: key });
+    return room ? applyRoom(room) : null;
+  }
+
+  function getByCode(code) {
+    const key = String(code || "").trim();
+    if (!key) return null;
+    const cached = roomsByCode.get(key);
+    if (cached) return cached;
+    const room = invoke("get_by_code", { code: key });
+    return room ? applyRoom(room) : null;
+  }
+
+  function syncRoom(room) {
+    if (!room || typeof room !== "object") return null;
+    const key = String(room.threadId || "");
+    if (!key) return null;
+    const result = invoke("replace", { threadId: key, room: toWireRoom(room) });
+    return applyRoom(result?.room || room, room);
+  }
+
+  function snapshot(room) {
+    if (!room) return null;
+    syncRoom(room);
+    return invoke("snapshot", { threadId: String(room.threadId) });
+  }
+
+  function makeCode() {
+    let code;
+    do { code = String(crypto.randomInt(10000, 100000)); }
+    while (roomsByCode.has(code));
+    return code;
+  }
+
+  function create(threadId, owner, options = {}) {
+    const groupId = String(threadId || "");
+    if (!groupId || !owner?.uid) return { ok: false, code: "INVALID_INPUT" };
+    const existing = get(groupId);
+    if (existing && existing.status !== "finished") {
+      syncRoom(existing);
+      return { ok: false, code: "ROOM_EXISTS", room: snapshot(existing), state: existing };
+    }
+    const id = String(options.code || makeCode()).trim();
+    const bet = Math.max(1000, Math.floor(Number(options.bet) || 5000));
+    const mode = options.mode === "demla" ? "demla" : "nhatnhi";
+    const gameToken = String(options.gameToken || crypto.randomUUID());
+    const previousWinnerUid = String(options.previousWinnerUid || "");
+    const result = invoke("create", {
+      threadId: groupId,
+      id,
+      gameToken,
+      owner: { uid: String(owner.uid), name: String(owner.name || "Chủ phòng").slice(0, 40) },
+      previousWinnerUid,
+      bet,
+      mode,
+      practice: Boolean(options.practice),
+      now: Number(options.now) || Date.now()
+    });
+    if (result?.ok && result.state) {
+      const state = applyRoom(result.state);
+      return { ...result, state };
+    }
+    return result;
+  }
+
+  function join(threadId, code, player) {
+    const key = String(threadId || "");
+    const current = get(key);
+    if (current) syncRoom(current);
+    const result = invoke("join", {
+      threadId: key,
+      code: String(code || "").trim(),
+      player: {
+        uid: String(player?.uid || ""),
+        name: String(player?.name || "Người chơi").slice(0, 40),
+        ai: Boolean(player?.ai)
+      }
+    });
+    return applyResult(result, current);
+  }
+
+  function joinWaiting(threadId, player) {
+    const key = String(threadId || "");
+    const current = get(key);
+    if (!current) return { ok: false, code: "NO_ROOM" };
+    syncRoom(current);
+    const result = invoke("join_waiting", {
+      threadId: key,
+      player: {
+        uid: String(player?.uid || ""),
+        name: String(player?.name || "Người chơi").slice(0, 40),
+        ai: Boolean(player?.ai)
+      }
+    });
+    return applyResult(result, current);
+  }
+
+  function updateBet(threadId, uid, value) {
+    const key = String(threadId || "");
+    const room = get(key);
+    if (!room) return { ok: false, code: "NO_ROOM" };
+    syncRoom(room);
+    const result = invoke("update_bet", {
+      threadId: key, uid: String(uid || ""), value: Math.floor(Number(value))
+    });
+    return applyResult(result, room);
+  }
+
+  function updateMode(threadId, uid, mode) {
+    const key = String(threadId || "");
+    const room = get(key);
+    if (!room) return { ok: false, code: "NO_ROOM" };
+    syncRoom(room);
+    const result = invoke("update_mode", {
+      threadId: key, uid: String(uid || ""), mode: String(mode || "").toLowerCase()
+    });
+    return applyResult(result, room);
+  }
+
+  function isBusy(threadId) {
+    const key = String(threadId || "");
+    const room = get(key);
+    if (!room) return false;
+    syncRoom(room);
+    return Boolean(invoke("is_busy", { threadId: key }));
+  }
+
+  function clearTimer(threadId) {
+    return legacy.clearTimer(threadId);
+  }
+
+  function removeRoom(threadId) {
+    const key = String(threadId || "");
+    const room = get(key);
+    if (!room) return null;
+    syncRoom(room);
+    invoke("remove", { threadId: key });
+    return legacy.removeRoom(key);
+  }
+
+  function stop(threadId, uid) {
+    const room = get(threadId);
+    if (!room) return { ok: false, code: "NO_ROOM" };
+    if (room.ownerId !== String(uid)) return { ok: false, code: "NOT_OWNER" };
+    const state = removeRoom(threadId);
+    return { ok: true, state };
+  }
+
+  function cancel(threadId) {
+    return removeRoom(threadId);
+  }
+
+  function resetToWaiting(threadId) {
+    const key = String(threadId || "");
+    const room = get(key);
+    if (!room) return false;
+    syncRoom(room);
+    const reset = Boolean(invoke("reset_to_waiting", { threadId: key }));
+    if (!reset) return false;
+    clearTimer(key);
+    const updated = invoke("get", { threadId: key });
+    applyRoom(updated, room);
+    return true;
+  }
+
+  function serialize(roomOrThreadId) {
+    const room = typeof roomOrThreadId === "object" && roomOrThreadId
+      ? roomOrThreadId
+      : get(roomOrThreadId);
+    if (!room) return null;
+    syncRoom(room);
+    return invoke("serialize", { threadId: String(room.threadId) });
+  }
+
+  function restore(saved) {
+    if (!saved || typeof saved !== "object" || !saved.threadId) return null;
+    const room = legacy.restore(saved);
+    if (!room) return null;
+    const result = invoke("restore", {
+      threadId: String(room.threadId),
+      room: toWireRoom(room)
+    });
+    if (!result) {
+      legacy.removeRoom(room.threadId);
+      return null;
+    }
+    return applyRoom(result, room);
+  }
+
+  function listActive() {
+    const rooms = invoke("list", {});
+    return (Array.isArray(rooms) ? rooms : [])
+      .map(room => applyRoom(room))
+      .filter(room => room && room.status === "playing")
+      .map(snapshot);
+  }
+
+  return {
+    roomsByGroup,
+    roomsByCode,
+    timers,
+    get,
+    getByCode,
+    isBusy,
+    snapshot,
+    create,
+    join,
+    joinWaiting,
+    updateBet,
+    updateMode,
+    clearTimer,
+    resetToWaiting,
+    removeRoom,
+    stop,
+    cancel,
+    serialize,
+    restore,
+    listActive,
+    getNativeDiagnostics: diagnostics
+  };
+}
+
+module.exports = { createTlmnRustAdapter };

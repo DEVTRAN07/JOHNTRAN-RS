@@ -1,0 +1,87 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const game = require("../core/runtime/services/games/tlmnService");
+
+test("Tiến Lên service delegates room lifecycle and metadata persistence to Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "tlmn-rust-adapter-" + Date.now();
+  let code = String(10000 + (Date.now() % 89999));
+  while (game.getByCode(code)) code = String(10000 + ((Number(code) + 1) % 89999));
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+    code,
+    gameToken: "tlmn-rust-token-" + threadId,
+    bet: 5_000,
+    mode: "nhatnhi",
+    now: 1_000
+  });
+  assert.equal(created.ok, true);
+  const room = game.get(threadId);
+  assert.equal(room, created.state);
+  assert.equal(game.getByCode(code), room);
+
+  const joined = game.join(threadId, code, { uid: "p2", name: "Player 2", ai: true });
+  assert.equal(joined.ok, true);
+  assert.equal(game.get(threadId), room);
+  assert.equal(room.players.length, 2);
+  assert.equal(room.players[1].ai, true);
+
+  assert.equal(game.updateBet(threadId, "p1", 8_000).room.bet, 8_000);
+  assert.equal(game.updateMode(threadId, "p1", "demla").room.mode, "demla");
+  assert.equal(game.updateBet(threadId, "p2", 9_000).code, "NOT_OWNER");
+
+  room.reservePerPlayer = 800_000;
+  room.locked = { p1: 800_000 };
+  room.lockPending = { p2: { amount: 800_000, transactionId: "tlmn-pending" } };
+  room.messageCards.group.push({ msgId: "group-msg", cliMsgId: "group-cli" });
+  room.practice = true;
+  room.practiceWinnerUid = "p1";
+  const saved = game.serialize(room);
+  assert.equal(saved.reservePerPlayer, 800_000);
+  assert.equal(saved.lockPending.p2.transactionId, "tlmn-pending");
+  assert.equal(saved.messageCards.group[0].msgId, "group-msg");
+  assert.equal(saved.practiceWinnerUid, "p1");
+
+  assert.ok(game.removeRoom(threadId));
+  const restored = game.restore(saved);
+  assert.ok(restored);
+  assert.equal(game.get(threadId), restored);
+  assert.equal(game.getByCode(code), restored);
+  assert.equal(restored.reservePerPlayer, 800_000);
+  assert.equal(restored.lockPending.p2.transactionId, "tlmn-pending");
+  assert.equal(restored.messageCards.group[0].msgId, "group-msg");
+  assert.equal(restored.practiceWinnerUid, "p1");
+  game.removeRoom(threadId);
+});
+
+test("Tiến Lên Rust service reset preserves reservation metadata", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "tlmn-rust-reset-" + Date.now();
+  const created = game.create(threadId, { uid: "owner" });
+  assert.equal(created.ok, true);
+  const room = game.get(threadId);
+  room.status = "playing";
+  room.hands = { owner: [] };
+  room.activeUids = ["owner"];
+  room.turnUid = "owner";
+  room.reservePerPlayer = 123_456;
+  room.locked = { owner: 123_456 };
+  game.serialize(room);
+
+  assert.equal(game.resetToWaiting(threadId), true);
+  assert.equal(room.status, "waiting");
+  assert.equal(room.reservePerPlayer, 123_456);
+  assert.equal(room.locked.owner, 123_456);
+  assert.equal(room.hands, null);
+  game.removeRoom(threadId);
+});

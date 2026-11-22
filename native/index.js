@@ -34,6 +34,8 @@ let caroServiceLastError = null;
 let caroServiceManager = null;
 let samServiceLastError = null;
 let samServiceManager = null;
+let tlmnServiceLastError = null;
+let tlmnServiceManager = null;
 const NoituRoomManagerClass = gameCoreNative.ok
   ? gameCoreNative.mod.NativeNoituRoomManager
   : null;
@@ -68,6 +70,13 @@ const SamServiceManagerClass = gameCoreNative.ok
 if (typeof SamServiceManagerClass === "function") {
   try { samServiceManager = new SamServiceManagerClass(); }
   catch (error) { samServiceLastError = String(error?.stack || error?.message || error); }
+}
+const TlmnServiceManagerClass = gameCoreNative.ok
+  ? gameCoreNative.mod.NativeTlmnServiceManager
+  : null;
+if (typeof TlmnServiceManagerClass === "function") {
+  try { tlmnServiceManager = new TlmnServiceManagerClass(); }
+  catch (error) { tlmnServiceLastError = String(error?.stack || error?.message || error); }
 }
 let tlmnEngineLastError = null;
 
@@ -442,6 +451,33 @@ function tryTlmnOperation(operation, args = []) {
     tlmnEngineLastError = String(error?.stack || error?.message || error);
     return { used: false, value: null };
   }
+}
+
+function tryTlmnServiceOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_TLMN_SERVICE === "0" || !tlmnServiceManager) {
+    return { used: false, value: null };
+  }
+  try {
+    const raw = tlmnServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
+    const value = JSON.parse(String(raw ?? "null"));
+    tlmnServiceLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    tlmnServiceLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getTlmnServiceDiagnostics() {
+  const enabled = process.env.JT_RUST_TLMN_SERVICE !== "0";
+  return {
+    loaded: gameCoreNative.ok,
+    enabled,
+    active: enabled && Boolean(tlmnServiceManager) &&
+      typeof tlmnServiceManager.execute === "function",
+    lastError: tlmnServiceLastError,
+    loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
+  };
 }
 
 function getTlmnEngineDiagnostics() {
@@ -1115,6 +1151,8 @@ const nativeApi = {
   getSamServiceDiagnostics,
   tryTlmnOperation,
   getTlmnEngineDiagnostics,
+  tryTlmnServiceOperation,
+  getTlmnServiceDiagnostics,
   tryGroupStateOperation,
   getGroupStateDiagnostics,
   tryRequesterOperation,

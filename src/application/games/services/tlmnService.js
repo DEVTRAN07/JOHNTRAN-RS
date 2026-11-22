@@ -2,6 +2,7 @@
 
 const crypto = require("node:crypto");
 const engine = require("../../../domain/games/engines/tlmnEngine");
+const nativeCore = require("../../../../native");
 
 const MIN_PLAYERS = 2;
 const MAX_PLAYERS = 4;
@@ -1109,3 +1110,8 @@ module.exports = {
   calculateSettlement, calculateLeftoverPenalty, calculateDeadWeaponPenalty,
   _test: { resolveWhiteHand }
 };
+
+if (nativeCore.getTlmnServiceDiagnostics?.().active) {
+  Object.assign(module.exports, require("./tlmnRustAdapter")
+    .createTlmnRustAdapter(module.exports, nativeCore));
+}
