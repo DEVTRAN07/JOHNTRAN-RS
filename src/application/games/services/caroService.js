@@ -16,13 +16,38 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
     timers.delete(key);
   }
 
+  function cacheSession(session, fallbackThreadId = "") {
+    const key = String(session?.threadId ?? fallbackThreadId ?? "");
+    if (!key) return null;
+    if (session && typeof session === "object") {
+      sessions.set(key, session);
+      return session;
+    }
+    sessions.delete(key);
+    return null;
+  }
+
+  function syncSessionResult(operation, payload, value) {
+    if (value?.session && typeof value.session === "object") {
+      cacheSession(value.session);
+      return;
+    }
+    if (value && typeof value === "object" && value.threadId != null) {
+      cacheSession(value);
+      return;
+    }
+    if (operation === "finish" || (operation === "stop" && value == null)) {
+      cacheSession(null, payload.threadId);
+    }
+  }
+
   function run(operation, payload = {}, refresh = true) {
     const result = nativeCore.tryCaroServiceOperation(operation, payload);
     if (!result.used) {
       throw new Error("Rust Caro service không khả dụng: " +
         (nativeCore.getCaroServiceDiagnostics().lastError || "addon chưa được build"));
     }
-    if (refresh) refreshSessions();
+    if (refresh) syncSessionResult(operation, payload, result.value);
     return result.value;
   }
 
@@ -36,7 +61,10 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
   }
 
   function get(threadId) {
-    return run("get", { threadId: String(threadId) }, false);
+    const key = String(threadId);
+    const session = run("get", { threadId: key }, false);
+    cacheSession(session, key);
+    return session;
   }
 
   function isBusy(threadId) {

@@ -222,7 +222,7 @@ test("Sâm Rust service generates unique room codes and UUID game tokens", t => 
   assert.equal(second.ok, true);
 
   for (const room of [first.state, second.state]) {
-    assert.match(room.id, /^\\d{5}$/);
+    assert.match(room.id, /^\d{5}$/);
     assert.match(room.gameToken, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   }
   assert.notEqual(first.state.id, second.state.id);

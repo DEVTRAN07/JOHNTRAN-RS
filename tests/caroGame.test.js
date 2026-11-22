@@ -6,6 +6,7 @@ const assert = require("node:assert/strict");
 const engine = require("../core/games/caroEngine");
 const game = require("../core/runtime/services/games/caroService");
 const caroCommand = require("../plugins/commands/caro");
+const nativeCore = require("../native");
 const workerRender = require("../core/canvas/workerRender");
 
 test("Caro engine creates a 16x16 board with 256 empty cells", () => {
@@ -687,6 +688,43 @@ test("Caro game event uses a safe default for a malformed configured prefix", as
   }
 });
 
+
+test("Caro Rust adapter updates only the changed session instead of listing every game", {
+  skip: typeof game.getNativeDiagnostics !== "function" || !game.getNativeDiagnostics().active
+}, () => {
+  const original = nativeCore.tryCaroServiceOperation;
+  let listCalls = 0;
+  nativeCore.tryCaroServiceOperation = function(operation, payload) {
+    if (operation === "list") listCalls += 1;
+    return original.call(this, operation, payload);
+  };
+
+  const threadId = "caro-incremental-cache-" + Date.now();
+  try {
+    const created = game.startPvp(threadId, {
+      uid: "cache-host", name: "Cache Host", now: 100
+    });
+    assert.equal(created.ok, true);
+    assert.equal(game.sessions.get(threadId)?.status, "waiting");
+
+    const joined = game.join(threadId, "cache-guest", "Cache Guest");
+    assert.equal(joined.ok, true);
+    assert.equal(game.sessions.get(threadId)?.status, "active");
+
+    assert.equal(game.move(threadId, "cache-host", 1).ok, true);
+    assert.equal(game.sessions.get(threadId)?.moves, 1);
+    assert.equal(game.get(threadId)?.moves, 1);
+    assert.equal(listCalls, 0, "game operations must not request the full Rust session list");
+
+    assert.equal(game.finish(threadId), true);
+    assert.equal(game.sessions.has(threadId), false);
+    assert.equal(listCalls, 0);
+  } finally {
+    nativeCore.tryCaroServiceOperation = original;
+    game.stop(threadId);
+    game.finish(threadId);
+  }
+});
 
 test("Caro Rust service owns PvP and Solo state transitions", {
   skip: typeof game.getNativeDiagnostics !== "function" || !game.getNativeDiagnostics().active
