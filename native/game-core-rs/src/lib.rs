@@ -11,6 +11,7 @@ mod noitu_quick_service;
 use noitu_quick_service::NoituQuickServiceStore;
 mod caro_service;
 use caro_service::CaroServiceStore;
+mod sam_settlement;
 
 const BOARD_SIZE: usize = 16;
 const CELL_COUNT: usize = BOARD_SIZE * BOARD_SIZE;
@@ -1894,5 +1895,23 @@ impl NativeNoituQuickServiceManager {
         serde_json::to_string(&output)
             .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ Tốc Độ result failed: {error}")))
     }
+}
+
+#[napi]
+pub fn sam_calculate_settlement(room_json: String, now: f64) -> napi::Result<String> {
+    let room = serde_json::from_str::<Value>(&room_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid Sâm settlement room: {error}")))?;
+    let output = sam_settlement::calculate_settlement(&room, now as i64);
+    serde_json::to_string(&output)
+        .map_err(|error| napi::Error::from_reason(format!("serialize Sâm settlement failed: {error}")))
+}
+
+#[napi]
+pub fn sam_finish_room(room_json: String, winner_uid: String, reason: String, now: f64) -> napi::Result<String> {
+    let room = serde_json::from_str::<Value>(&room_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid Sâm finish room: {error}")))?;
+    let output = sam_settlement::finish_room(&room, &winner_uid, &reason, now as i64);
+    serde_json::to_string(&output)
+        .map_err(|error| napi::Error::from_reason(format!("serialize Sâm finish result failed: {error}")))
 }
 

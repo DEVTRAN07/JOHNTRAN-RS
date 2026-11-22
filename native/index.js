@@ -513,6 +513,57 @@ function getSamEngineDiagnostics() {
 }
 
 
+function trySamCalculateSettlement(room, now = Date.now()) {
+  if (process.env.JT_RUST_SAM_SETTLEMENT === "0" || !gameCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const fn = gameCoreNative.mod.sam_calculate_settlement || gameCoreNative.mod.samCalculateSettlement;
+  if (typeof fn !== "function") {
+    samEngineLastError = "Rust Sâm settlement export is missing: sam_calculate_settlement";
+    return { used: false, value: null };
+  }
+  try {
+    const raw = fn(JSON.stringify(room || {}), Number(now));
+    samEngineLastError = null;
+    return { used: true, value: JSON.parse(String(raw ?? "null")) };
+  } catch (error) {
+    samEngineLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function trySamFinishRoom(room, winnerUid, reason = "normal", now = Date.now()) {
+  if (process.env.JT_RUST_SAM_SETTLEMENT === "0" || !gameCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const fn = gameCoreNative.mod.sam_finish_room || gameCoreNative.mod.samFinishRoom;
+  if (typeof fn !== "function") {
+    samEngineLastError = "Rust Sâm settlement export is missing: sam_finish_room";
+    return { used: false, value: null };
+  }
+  try {
+    const raw = fn(JSON.stringify(room || {}), String(winnerUid || ""), String(reason || "normal"), Number(now));
+    samEngineLastError = null;
+    return { used: true, value: JSON.parse(String(raw ?? "null")) };
+  } catch (error) {
+    samEngineLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getSamSettlementDiagnostics() {
+  const enabled = process.env.JT_RUST_SAM_SETTLEMENT !== "0";
+  const calculate = gameCoreNative.mod?.sam_calculate_settlement || gameCoreNative.mod?.samCalculateSettlement;
+  const finish = gameCoreNative.mod?.sam_finish_room || gameCoreNative.mod?.samFinishRoom;
+  return {
+    loaded: gameCoreNative.ok,
+    enabled,
+    active: enabled && typeof calculate === "function" && typeof finish === "function",
+    lastError: samEngineLastError,
+    loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
+  };
+}
+
 
 let textStyleLastError = null;
 
@@ -1018,6 +1069,9 @@ const nativeApi = {
   getCaroServiceDiagnostics,
   trySamOperation,
   getSamEngineDiagnostics,
+  trySamCalculateSettlement,
+  trySamFinishRoom,
+  getSamSettlementDiagnostics,
   tryTlmnOperation,
   getTlmnEngineDiagnostics,
   tryGroupStateOperation,

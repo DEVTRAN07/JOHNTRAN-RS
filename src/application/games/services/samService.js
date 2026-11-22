@@ -2,6 +2,7 @@
 
 const crypto = require("node:crypto");
 const engine = require("../../../domain/games/engines/samEngine");
+const nativeCore = require("../../../../native");
 
 const MIN_PLAYERS = 2;
 const MAX_PLAYERS = 4;
@@ -123,6 +124,17 @@ function joinWaiting(threadId, player) {
 }
 function finish(room, winnerUid, reason = "normal") {
   if (room.status === "finished") return room.results || [];
+  const rustResult = nativeCore.trySamFinishRoom?.(room, winnerUid, reason, Date.now());
+  if (rustResult?.used && rustResult.value?.room) {
+    const passed = room.passed instanceof Set
+      ? room.passed
+      : new Set(Array.isArray(room.passed) ? room.passed.map(String) : []);
+    Object.assign(room, rustResult.value.room);
+    room.passed = passed;
+    if (room.winnerUid) previousWinners.set(String(room.threadId), room.winnerUid);
+    clearTimer(room.threadId);
+    return room.results || [];
+  }
   room.winnerUid = String(winnerUid || "");
   if (room.winnerUid) previousWinners.set(String(room.threadId), room.winnerUid);
   room.status = "finished";
@@ -196,6 +208,8 @@ function start(threadId, uid, random = Math.random) {
 }
 function calculateSettlement(room) {
   if (!room || !Array.isArray(room.players) || !room.hands) return null;
+  const rustResult = nativeCore.trySamCalculateSettlement?.(room, Date.now());
+  if (rustResult?.used) return rustResult.value;
   const stake = Math.max(1, Math.floor(Number(room.stake) || 5000));
   const winnerUid = String(room.winnerUid || "");
   const transfers = [];
