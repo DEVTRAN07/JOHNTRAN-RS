@@ -85,3 +85,36 @@ test("Tiến Lên Rust service reset preserves reservation metadata", t => {
   assert.equal(room.hands, null);
   game.removeRoom(threadId);
 });
+
+test("Tiến Lên service delegates pass and clears a completed trick in Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "tlmn-rust-pass-" + Date.now();
+  const created = game.create(threadId, { uid: "p1" });
+  assert.equal(created.ok, true);
+  const code = created.state.id;
+  game.join(threadId, code, { uid: "p2" });
+  const room = game.get(threadId);
+  room.status = "playing";
+  room.activeUids = ["p1", "p2"];
+  room.turnUid = "p2";
+  room.lastPlayerUid = "p1";
+  room.currentCombo = {
+    type: "single", length: 1, mainRank: 3,
+    cards: [{ rank: 3, suit: "b", id: "3b" }]
+  };
+  room.lastPlay = { uid: "p1", cards: [{ rank: 3, suit: "b", id: "3b" }] };
+  game.serialize(room);
+
+  const result = game.pass(threadId, "p2");
+  assert.equal(result.ok, true);
+  assert.equal(result.roundCleared, true);
+  assert.equal(result.state, room);
+  assert.equal(room.turnUid, "p1");
+  assert.equal(room.currentCombo, null);
+  assert.equal(room.passed.size, 0);
+  game.removeRoom(threadId);
+});

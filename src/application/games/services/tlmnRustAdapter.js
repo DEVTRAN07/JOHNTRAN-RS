@@ -7,6 +7,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
   const legacyRemoveRoom = legacy.removeRoom;
   const legacyRestore = legacy.restore;
   const legacyClearTimer = legacy.clearTimer;
+  const legacyFinishRoom = legacy.finishRoom;
 
   function diagnostics() {
     return nativeCore.getTlmnServiceDiagnostics?.() || { active: false };
@@ -181,6 +182,29 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     return applyResult(result, current);
   }
 
+  function pass(threadId, uid) {
+    const key = String(threadId || "");
+    const room = get(key);
+    if (!room) return { ok: false, code: "NO_GAME" };
+    syncRoom(room);
+    const result = applyResult(invoke("pass", {
+      threadId: key, uid: String(uid || "")
+    }), room);
+    if (result?.finishThreeSpades) {
+      delete result.finishThreeSpades;
+      const results = legacyFinishRoom(room);
+      syncRoom(room);
+      return {
+        ...result,
+        finished: true,
+        results,
+        room: snapshot(room),
+        state: room
+      };
+    }
+    return result;
+  }
+
   function updateBet(threadId, uid, value) {
     const key = String(threadId || "");
     const room = get(key);
@@ -292,6 +316,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     create,
     join,
     joinWaiting,
+    pass,
     updateBet,
     updateMode,
     clearTimer,

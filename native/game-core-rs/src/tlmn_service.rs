@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct TlmnServiceStore {
@@ -108,6 +108,124 @@ fn valid_room_identity(room: &Value, expected_thread: &str) -> bool {
     let thread_id = text(room, "threadId");
     let code = text(room, "id");
     !thread_id.is_empty() && thread_id == expected_thread && valid_code(&code)
+}
+
+fn string_values(room: &Value, key: &str) -> Vec<String> {
+    list(room, key).iter().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+fn set_string_values(room: &mut Value, key: &str, values: Vec<String>) {
+    room[key] = Value::Array(values.into_iter().map(Value::String).collect());
+}
+
+fn next_active(room: &Value, uid: &str) -> Option<String> {
+    let players = list(room, "players");
+    if players.is_empty() { return None; }
+    let active: HashSet<String> = string_values(room, "activeUids").into_iter().collect();
+    let start = players.iter().position(|player| player_uid(player) == uid).unwrap_or(0);
+    for step in 1..=players.len() {
+        let candidate = &players[(start + step) % players.len()];
+        let candidate_uid = player_uid(candidate);
+        if active.contains(&candidate_uid) { return Some(candidate_uid); }
+    }
+    None
+}
+
+fn add_three_spades_block_participant(room: &mut Value, uid: &str) {
+    let from = text(room, "threeSpadesAttemptUid");
+    let blocked_by = text(room, "threeSpadesBlockedByUid");
+    if from.is_empty() || blocked_by.is_empty() || uid.is_empty() || from == uid {
+        return;
+    }
+    if !room.get("threeSpadesBlockEvents").is_some_and(Value::is_array) {
+        room["threeSpadesBlockEvents"] = json!([]);
+    }
+    let already_added = list(room, "threeSpadesBlockEvents").iter().any(|event| {
+        text(event, "from") == from && text(event, "to") == uid
+    });
+    if !already_added {
+        let bet = integer(room, "bet", 5_000).max(1);
+        room["threeSpadesBlockEvents"].as_array_mut()
+            .expect("three-spades block events array")
+            .push(json!({
+                "from": from,
+                "to": uid,
+                "amount": 26_i64.saturating_mul(bet)
+            }));
+    }
+}
+
+fn pass_room(room: &mut Value, actor: &str) -> Value {
+    if text(room, "status") != "playing" { return fail("NO_GAME"); }
+    if boolean(room, "cancelPending") { return fail("CANCEL_PENDING"); }
+
+    let active_uids = string_values(room, "activeUids");
+    if !active_uids.iter().any(|uid| uid == actor) { return fail("NOT_PLAYER"); }
+    if text(room, "turnUid") != actor {
+        return json!({ "ok": false, "code": "NOT_TURN", "currentUid": room["turnUid"] });
+    }
+
+    let current_combo = room.get("currentCombo").filter(|value| !value.is_null());
+    let previous_leader = text(room, "lastPlayerUid");
+    if current_combo.is_none() || previous_leader.is_empty() {
+        return fail("CANNOT_PASS_ON_LEAD");
+    }
+    if previous_leader == actor { return fail("LEADER_CANNOT_PASS"); }
+
+    if !room.get("trickParticipants").is_some_and(Value::is_array) {
+        room["trickParticipants"] = json!([]);
+    }
+    let participants = string_values(room, "trickParticipants");
+    if !participants.iter().any(|uid| uid == actor) {
+        room["trickParticipants"].as_array_mut()
+            .expect("trick participants array")
+            .push(json!(actor));
+    }
+    add_three_spades_block_participant(room, actor);
+
+    let mut passed = string_values(room, "passed");
+    if !passed.iter().any(|uid| uid == actor) {
+        passed.push(actor.to_string());
+    }
+    let leader_still_playing = active_uids.iter().any(|uid| uid == &previous_leader);
+    let required_passes = active_uids.len().saturating_sub(if leader_still_playing { 1 } else { 0 });
+    set_string_values(room, "passed", passed.clone());
+
+    if passed.len() >= required_passes {
+        let finisher = text(room, "threeSpadesFinisherUid");
+        let blocked_by = text(room, "threeSpadesBlockedByUid");
+        if !finisher.is_empty() && blocked_by.is_empty() {
+            return success_room(room, json!({
+                "roundCleared": true,
+                "finished": true,
+                "finishThreeSpades": true
+            }).as_object().cloned().unwrap_or_default());
+        }
+
+        room["currentCombo"] = Value::Null;
+        room["trickParticipants"] = json!([]);
+        room["trickTwoUnits"] = json!(0);
+        room["chopChainUnits"] = json!(0);
+        room["chopChainEventIndex"] = Value::Null;
+        if !blocked_by.is_empty() {
+            room["threeSpadesBlockedByUid"] = Value::Null;
+            room["threeSpadesAttemptUid"] = Value::Null;
+        }
+        room["lastPlay"] = Value::Null;
+        room["passed"] = json!([]);
+        let next_turn = if active_uids.iter().any(|uid| uid == &previous_leader) {
+            Some(previous_leader.clone())
+        } else {
+            next_active(room, &previous_leader)
+        };
+        room["turnUid"] = next_turn.map(Value::String).unwrap_or(Value::Null);
+        return success_room(room, json!({ "roundCleared": true })
+            .as_object().cloned().unwrap_or_default());
+    }
+
+    room["turnUid"] = next_active(room, actor).map(Value::String).unwrap_or(Value::Null);
+    success_room(room, json!({ "roundCleared": false })
+        .as_object().cloned().unwrap_or_default())
 }
 
 impl TlmnServiceStore {
@@ -259,6 +377,16 @@ impl TlmnServiceStore {
                 let mut extra = serde_json::Map::new();
                 extra.insert("player".to_string(), player);
                 Ok(success_room(&room, extra))
+            }
+            "pass" => {
+                let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
+                    return Ok(fail("NO_GAME"));
+                };
+                let result = pass_room(&mut room, &text(&payload, "uid"));
+                if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                    self.save_room(room);
+                }
+                Ok(result)
             }
             "update_bet" => {
                 let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
@@ -471,6 +599,84 @@ mod tests {
         assert_eq!(waiting["reservePerPlayer"], 123456);
         assert_eq!(waiting["locked"]["p1"], 123456);
         assert!(waiting["hands"].is_null());
+    }
+
+    fn make_playing(store: &mut TlmnServiceStore, thread: &str, code: &str, players: &[&str]) {
+        create(store, thread, code);
+        for (index, uid) in players.iter().enumerate().skip(1) {
+            store.execute("join", json!({
+                "threadId":thread,"code":code,
+                "player":{"uid":uid,"name":format!("Player {index}")}
+            })).unwrap();
+        }
+        let room_players: Vec<Value> = players.iter().map(|uid| json!({"uid":uid,"name":uid})).collect();
+        let active: Vec<&str> = players.to_vec();
+        let mut room = store.execute("get", json!({"threadId":thread})).unwrap();
+        room["status"] = json!("playing");
+        room["players"] = json!(room_players);
+        room["activeUids"] = json!(active);
+        room["turnUid"] = json!(players[1]);
+        room["lastPlayerUid"] = json!(players[0]);
+        room["currentCombo"] = json!({
+            "type":"single","length":1,"mainRank":3,
+            "cards":[{"rank":3,"suit":"b","id":"3b"}]
+        });
+        room["lastPlay"] = json!({
+            "uid":players[0],"name":players[0],
+            "cards":[{"rank":3,"suit":"b","id":"3b"}]
+        });
+        store.execute("replace", json!({"threadId":thread,"room":room})).unwrap();
+    }
+
+    #[test]
+    fn pass_transition_clears_trick_and_returns_turn_to_leader() {
+        let mut store = TlmnServiceStore::default();
+        make_playing(&mut store, "tlmn-pass", "12350", &["p1","p2"]);
+        let result = store.execute("pass", json!({"threadId":"tlmn-pass","uid":"p2"})).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["roundCleared"], true);
+        assert_eq!(result["state"]["turnUid"], "p1");
+        assert!(result["state"]["currentCombo"].is_null());
+        assert!(result["state"]["lastPlay"].is_null());
+        assert_eq!(result["state"]["passed"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn pass_rotates_turn_and_records_three_spades_block_participant() {
+        let mut store = TlmnServiceStore::default();
+        make_playing(&mut store, "tlmn-pass-block", "12351", &["p1","p2","p3"]);
+        let mut room = store.execute("get", json!({"threadId":"tlmn-pass-block"})).unwrap();
+        room["threeSpadesAttemptUid"] = json!("p1");
+        room["threeSpadesBlockedByUid"] = json!("p3");
+        room["threeSpadesBlockEvents"] = json!([]);
+        room["turnUid"] = json!("p2");
+        store.execute("replace", json!({"threadId":"tlmn-pass-block","room":room})).unwrap();
+
+        let first = store.execute("pass", json!({"threadId":"tlmn-pass-block","uid":"p2"})).unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["roundCleared"], false);
+        assert_eq!(first["state"]["turnUid"], "p3");
+        assert_eq!(first["state"]["threeSpadesBlockEvents"][0]["from"], "p1");
+        assert_eq!(first["state"]["threeSpadesBlockEvents"][0]["to"], "p2");
+        assert_eq!(first["state"]["threeSpadesBlockEvents"][0]["amount"], 130000);
+    }
+
+    #[test]
+    fn pass_rejects_lead_and_preserves_three_spades_finish_signal() {
+        let mut store = TlmnServiceStore::default();
+        make_playing(&mut store, "tlmn-pass-special", "12352", &["p1","p2"]);
+        let mut room = store.execute("get", json!({"threadId":"tlmn-pass-special"})).unwrap();
+        room["turnUid"] = json!("p1");
+        store.execute("replace", json!({"threadId":"tlmn-pass-special","room":room})).unwrap();
+        assert_eq!(store.execute("pass", json!({"threadId":"tlmn-pass-special","uid":"p1"})).unwrap()["code"], "LEADER_CANNOT_PASS");
+
+        let mut room = store.execute("get", json!({"threadId":"tlmn-pass-special"})).unwrap();
+        room["threeSpadesFinisherUid"] = json!("p1");
+        room["turnUid"] = json!("p2");
+        store.execute("replace", json!({"threadId":"tlmn-pass-special","room":room})).unwrap();
+        let result = store.execute("pass", json!({"threadId":"tlmn-pass-special","uid":"p2"})).unwrap();
+        assert_eq!(result["finishThreeSpades"], true);
+        assert_eq!(result["state"]["threeSpadesFinisherUid"], "p1");
     }
 
     #[test]
