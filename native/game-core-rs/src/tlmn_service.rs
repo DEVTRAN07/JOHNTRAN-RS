@@ -535,34 +535,39 @@ fn start_room(room: &mut Value, actor: &str, payload: &Value) -> Value {
     let expected_remaining = 52usize.saturating_sub(player_ids.len() * 13);
     if remaining.len() != expected_remaining { return fail("INVALID_DEAL"); }
 
-    let canonical: HashSet<String> = super::tlmn_create_deck_inner()
-        .into_iter().map(|card| card.id).collect();
+    // The canonical deck stores numeric rank IDs (11b, 12ch, ...),
+    // while the human command parser accepts face aliases (jb, qch, ...).
+    // Validate against the actual deck identity instead of reparsing IDs.
+    let canonical: HashMap<String, (f64, String)> = super::tlmn_create_deck_inner()
+        .into_iter()
+        .map(|card| (card.id, (card.rank, card.suit)))
+        .collect();
     let mut seen_cards = HashSet::new();
+    let mut validate_cards = |values: &[Value]| -> bool {
+        for value in values {
+            let Some(card) = cards_from_value(&json!([value])).into_iter().next() else {
+                return false;
+            };
+            let Some((rank, suit)) = canonical.get(&card.id) else {
+                return false;
+            };
+            if card.rank != *rank || card.suit != *suit || !seen_cards.insert(card.id) {
+                return false;
+            }
+        }
+        true
+    };
     for uid in &player_ids {
         let Some(hand_values) = hands.get(uid).and_then(Value::as_array) else {
             return fail("INVALID_DEAL");
         };
-        if hand_values.len() != 13 { return fail("INVALID_DEAL"); }
-        for card in cards_from_value(&Value::Array(hand_values.clone())) {
-            if !canonical.contains(&card.id) || !seen_cards.insert(card.id.clone()) {
-                return fail("INVALID_DEAL");
-            }
-            let Some(parsed) = super::tlmn_parse_card_code_inner(&card.id) else {
-                return fail("INVALID_DEAL");
-            };
-            if parsed.rank != card.rank || parsed.suit != card.suit { return fail("INVALID_DEAL"); }
-        }
-    }
-    for card in cards_from_value(&Value::Array(remaining.clone())) {
-        if !canonical.contains(&card.id) || !seen_cards.insert(card.id.clone()) {
+        if hand_values.len() != 13 || !validate_cards(hand_values) {
             return fail("INVALID_DEAL");
         }
-        let Some(parsed) = super::tlmn_parse_card_code_inner(&card.id) else {
-            return fail("INVALID_DEAL");
-        };
-        if parsed.rank != card.rank || parsed.suit != card.suit { return fail("INVALID_DEAL"); }
     }
-    if seen_cards != canonical { return fail("INVALID_DEAL"); }
+    if !validate_cards(&remaining) || seen_cards.len() != canonical.len() {
+        return fail("INVALID_DEAL");
+    }
 
     let stored_previous = text(room, "previousWinnerUid");
     let requested_previous = text(payload, "previousWinnerUid");
