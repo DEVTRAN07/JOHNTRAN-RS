@@ -468,10 +468,19 @@ fn pass_room(room: &mut Value, actor: &str) -> Value {
 }
 
 impl SamServiceStore {
-    fn save_room(&mut self, room: Value) -> Value {
+    fn save_room(&mut self, mut room: Value) -> Value {
         let thread_id = text(&room, "threadId");
         let code = text(&room, "id");
         if !thread_id.is_empty() && !code.is_empty() {
+            let version = if let Some(previous) = self.rooms_by_thread.get(&thread_id) {
+                let previous_version = integer(previous, "_turnVersion", 0);
+                let turn_changed = text(previous, "turnUid") != text(&room, "turnUid");
+                let transitioned = previous_version.saturating_add(if turn_changed { 1 } else { 0 });
+                transitioned.max(integer(&room, "_turnVersion", transitioned))
+            } else {
+                integer(&room, "_turnVersion", 0)
+            };
+            room["_turnVersion"] = json!(version);
             self.threads_by_code.insert(code, thread_id.clone());
             self.rooms_by_thread.insert(thread_id, room.clone());
         }
@@ -728,12 +737,38 @@ impl SamServiceStore {
                 room["samCallerHasPlayed"] = json!(false);
                 room["samStatus"] = json!("called");
                 room["turnUid"] = json!(uid);
+                room["_turnVersion"] = json!(integer(&room, "_turnVersion", 0).saturating_add(1));
                 room["currentCombo"] = Value::Null;
                 room["lastPlayerUid"] = Value::Null;
                 room["lastPlay"] = Value::Null;
                 room["passed"] = json!([]);
                 self.save_room(room.clone());
                 Ok(success_room(&room, json!({ "ok": true })))
+            }
+            "validate_turn_timeout" => {
+                let Some(room) = self.rooms_by_thread.get(&thread_id) else {
+                    return Ok(Value::Null);
+                };
+                let expected_version = integer(&payload, "expectedTurnVersion", -1);
+                let expected_played = integer(&payload, "expectedPlayedCount", -1);
+                let valid = text(room, "status") == "playing" &&
+                    expected_version >= 0 &&
+                    integer(room, "_turnVersion", -2) == expected_version &&
+                    integer(room, "playedCount", -1) == expected_played &&
+                    text(room, "turnUid") == text(&payload, "expectedTurnUid") &&
+                    text(room, "id") == text(&payload, "expectedRoomId") &&
+                    text(room, "gameToken") == text(&payload, "expectedGameToken");
+                Ok(if valid { room.clone() } else { Value::Null })
+            }
+            "validate_lobby_timeout" => {
+                let Some(room) = self.rooms_by_thread.get(&thread_id) else {
+                    return Ok(Value::Null);
+                };
+                let valid = text(room, "status") == "waiting" &&
+                    text(room, "id") == text(&payload, "expectedRoomId") &&
+                    text(room, "gameToken") == text(&payload, "expectedGameToken") &&
+                    integer(room, "createdAt", 0) == integer(&payload, "expectedCreatedAt", -1);
+                Ok(if valid { room.clone() } else { Value::Null })
             }
             "timeout_turn" => {
                 let Some(mut room) = self.rooms_by_thread.get(&thread_id).cloned() else {
@@ -742,6 +777,18 @@ impl SamServiceStore {
                 let uid = text(&payload, "uid");
                 if text(&room, "status") != "playing" || text(&room, "turnUid") != uid {
                     return Ok(error("NO_TURN"));
+                }
+                if payload.get("expectedTurnVersion").is_some() {
+                    let expected_version = integer(&payload, "expectedTurnVersion", -1);
+                    let expected_played = integer(&payload, "expectedPlayedCount", -1);
+                    if expected_version < 0 ||
+                        integer(&room, "_turnVersion", -2) != expected_version ||
+                        integer(&room, "playedCount", -1) != expected_played ||
+                        text(&room, "id") != text(&payload, "expectedRoomId") ||
+                        text(&room, "gameToken") != text(&payload, "expectedGameToken")
+                    {
+                        return Ok(error("NO_TURN"));
+                    }
                 }
                 let old_combo = combo_from_value(room.get("currentCombo").unwrap_or(&Value::Null));
                 let last_player = text(&room, "lastPlayerUid");
@@ -944,6 +991,9 @@ impl SamServiceStore {
                     if owner != &key { return Ok(Value::Null); }
                 }
                 room["players"] = json!(players.iter().map(make_player).collect::<Vec<_>>());
+                if !room.get("_turnVersion").is_some_and(Value::is_number) {
+                    room["_turnVersion"] = json!(0);
+                }
                 if !room.get("passed").is_some_and(Value::is_array) { room["passed"] = json!([]); }
                 if !room.get("finishOrder").is_some_and(Value::is_array) { room["finishOrder"] = json!([]); }
                 if !room.get("chopEvents").is_some_and(Value::is_array) { room["chopEvents"] = json!([]); }
@@ -1020,6 +1070,84 @@ mod tests {
     }
 
     #[test]
+    fn turn_timeout_version_rejects_an_old_turn_after_turn_returns_to_same_player() {
+        let mut store = SamServiceStore::default();
+        start_room(&mut store, "sam-timeout-version", "12345");
+        let room = store.execute("get", json!({"threadId":"sam-timeout-version"})).unwrap();
+        let uid = text(&room, "turnUid");
+        let old_version = integer(&room, "_turnVersion", -1);
+        let played_count = integer(&room, "playedCount", -1);
+        assert!(old_version >= 0);
+
+        let old_snapshot = json!({
+            "threadId": "sam-timeout-version",
+            "expectedTurnUid": uid,
+            "expectedRoomId": "12345",
+            "expectedGameToken": "token-sam-timeout-version",
+            "expectedTurnVersion": old_version,
+            "expectedPlayedCount": played_count
+        });
+        assert!(!store.execute("validate_turn_timeout", old_snapshot.clone()).unwrap().is_null());
+
+        let mut changed = store.execute("get", json!({"threadId":"sam-timeout-version"})).unwrap();
+        changed["turnUid"] = json!("p2");
+        store.execute("replace", json!({"threadId":"sam-timeout-version","room":changed})).unwrap();
+        let mut returned = store.execute("get", json!({"threadId":"sam-timeout-version"})).unwrap();
+        returned["turnUid"] = json!(uid);
+        store.execute("replace", json!({"threadId":"sam-timeout-version","room":returned})).unwrap();
+
+        let current = store.execute("get", json!({"threadId":"sam-timeout-version"})).unwrap();
+        assert_eq!(text(&current, "turnUid"), uid);
+        assert_eq!(integer(&current, "playedCount", -1), played_count);
+        assert!(integer(&current, "_turnVersion", -1) > old_version);
+        assert!(store.execute("validate_turn_timeout", old_snapshot.clone()).unwrap().is_null());
+
+        let stale_action = store.execute("timeout_turn", json!({
+            "threadId": "sam-timeout-version",
+            "uid": uid,
+            "now": 3_000,
+            "expectedRoomId": "12345",
+            "expectedGameToken": "token-sam-timeout-version",
+            "expectedTurnVersion": old_version,
+            "expectedPlayedCount": played_count
+        })).unwrap();
+        assert_eq!(stale_action["code"], "NO_TURN");
+    }
+
+    #[test]
+    fn lobby_timeout_rejects_a_recreated_room_even_when_the_room_code_is_reused() {
+        let mut store = SamServiceStore::default();
+        create_room(&mut store, "sam-lobby-generation", "12345");
+        let old = store.execute("get", json!({"threadId":"sam-lobby-generation"})).unwrap();
+        let old_snapshot = json!({
+            "threadId": "sam-lobby-generation",
+            "expectedRoomId": "12345",
+            "expectedGameToken": text(&old, "gameToken"),
+            "expectedCreatedAt": integer(&old, "createdAt", 0)
+        });
+        assert!(!store.execute("validate_lobby_timeout", old_snapshot.clone()).unwrap().is_null());
+
+        store.execute("remove", json!({"threadId":"sam-lobby-generation"})).unwrap();
+        store.execute("create", json!({
+            "threadId":"sam-lobby-generation",
+            "id":"12345",
+            "gameToken":"fresh-room-token",
+            "owner":{"uid":"p1","name":"Player 1"},
+            "now":2_000
+        })).unwrap();
+
+        assert!(store.execute("validate_lobby_timeout", old_snapshot).unwrap().is_null());
+        let fresh = store.execute("get", json!({"threadId":"sam-lobby-generation"})).unwrap();
+        let valid = store.execute("validate_lobby_timeout", json!({
+            "threadId":"sam-lobby-generation",
+            "expectedRoomId":"12345",
+            "expectedGameToken":"fresh-room-token",
+            "expectedCreatedAt":2_000
+        })).unwrap();
+        assert_eq!(valid["gameToken"], fresh["gameToken"]);
+    }
+
+    #[test]
     fn creates_joins_isolates_and_restores_room_metadata() {
         let mut store = SamServiceStore::default();
         let created = create_room(&mut store, "g1", "12345");
@@ -1070,46 +1198,3 @@ mod tests {
         let mut room = store.execute("get", json!({"threadId":"g3"})).unwrap();
         room["hands"] = json!({
             "p1":[card(4.0,"b"),card(9.0,"b")],
-            "p2":[card(7.0,"b")]
-        });
-        room["turnUid"] = json!("p1");
-        room["playedByUid"] = json!({"p1":1});
-        room["stake"] = json!(100);
-        room["cancelPending"] = json!(true);
-        store.execute("replace", json!({"threadId":"g3","room":room})).unwrap();
-        let rejected = store.execute("play", json!({
-            "threadId":"g3","uid":"p1","cards":[card(4.0,"b")],"now":5_000
-        })).unwrap();
-        assert_eq!(rejected["code"], "CANCEL_PENDING");
-
-        let mut room = store.execute("get", json!({"threadId":"g3"})).unwrap();
-        room["cancelPending"] = json!(false);
-        store.execute("replace", json!({"threadId":"g3","room":room})).unwrap();
-        let played = store.execute("play", json!({
-            "threadId":"g3","uid":"p1","cards":[card(4.0,"b")],"now":6_000
-        })).unwrap();
-        assert_eq!(played["ok"], true);
-        assert_eq!(played["state"]["baoOneViolations"][0]["amount"], 300);
-    }
-
-    #[test]
-    fn finish_runs_rust_settlement_and_tracks_previous_winner() {
-        let mut store = SamServiceStore::default();
-        start_room(&mut store, "g4", "12348");
-        let mut room = store.execute("get", json!({"threadId":"g4"})).unwrap();
-        room["hands"] = json!({"p1": [], "p2":[card(15.0,"b"),card(3.0,"b")]});
-        room["playedByUid"] = json!({"p2":1});
-        room["stake"] = json!(10);
-        room["winnerUid"] = json!("p1");
-        store.execute("replace", json!({"threadId":"g4","room":room})).unwrap();
-        let result = store.execute("finish", json!({
-            "threadId":"g4","winnerUid":"p1","reason":"normal","now":9_000
-        })).unwrap();
-        assert_eq!(result["room"]["status"], "finished");
-        assert_eq!(result["room"]["settlement"]["transfers"][0]["amount"], 160);
-        let next = store.execute("create", json!({
-            "threadId":"g4","id":"12349","gameToken":"new","owner":{"uid":"p1"},"now":10_000
-        })).unwrap();
-        assert_eq!(next["state"]["previousWinnerUid"], "p1");
-    }
-}

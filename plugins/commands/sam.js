@@ -437,10 +437,11 @@ function help(prefix = "!") {
 
 function scheduleLobbyCleanup(context, room, timeoutMs) {
   if (!room?.threadId) return false;
-  return game.watchLobby(room.threadId, async () =>
+  return game.watchLobby(room.threadId, async ({ gameToken } = {}) =>
     withRoomLock(room.threadId, async () => {
       const current = game.get(room.threadId);
       if (!current || current.id !== room.id || current.status !== "waiting") return;
+      if (gameToken && String(current.gameToken || "") !== String(gameToken)) return;
       const refunded = await refundSamWallets(context.Users, current, context.Threads);
       if (!refunded) {
         await persistRoom(context.Threads, current.threadId);
@@ -956,11 +957,25 @@ async function callSam(context) {
 
 function scheduleTurn(context, room) {
   if (!room || room.status !== "playing") return false;
-  return game.watchTurn(room.threadId, async ({ uid }) =>
-    withRoomLock(room.threadId, async () => {
+  return game.watchTurn(room.threadId, async ({
+    uid, turnVersion, roomId, gameToken, playedCount
+  } = {}) => withRoomLock(room.threadId, async () => {
       const current = game.get(room.threadId);
       if (!current || current.status !== "playing" || current.turnUid !== uid) return;
-      const action = game.timeoutTurn(room.threadId, uid);
+
+      const hasRustTurnTicket = Number.isFinite(Number(turnVersion)) &&
+        Boolean(roomId) && Boolean(gameToken);
+      if (hasRustTurnTicket && (
+        Number(current._turnVersion) !== Number(turnVersion) ||
+        Number(current.playedCount) !== Number(playedCount) ||
+        String(current.id || "") !== String(roomId) ||
+        String(current.gameToken || "") !== String(gameToken)
+      )) return;
+
+      const expected = hasRustTurnTicket
+        ? { turnVersion, roomId, gameToken, playedCount }
+        : null;
+      const action = game.timeoutTurn(room.threadId, uid, expected);
       if (!action.ok) return;
       const synthetic = {
         ...context,
