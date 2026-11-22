@@ -22,12 +22,6 @@ test("JSON persistence serializes and writes in a dedicated worker", { skip: !wr
 
   assert.ok(store.writerWorker, "the JSON store should start its dedicated writer");
   assert.notEqual(store.writerWorker.threadId, -1);
-  const rustDiagnostics = require("../native").getStorageSchemaDiagnostics?.();
-  if (rustDiagnostics?.active) {
-    assert.equal(store.getOperationalStatus().writer.rust, true,
-      "the background Worker should keep its snapshot and serializer in Rust");
-  }
-
   const originalStringify = JSON.stringify;
   let mainThreadStringifyCalls = 0;
   JSON.stringify = function (...args) {
@@ -43,6 +37,11 @@ test("JSON persistence serializes and writes in a dedicated worker", { skip: !wr
 
     assert.equal(store.getOperationalStatus().pendingFlush, true);
     assert.equal(await store.flushAndWait(), true);
+    const rustDiagnostics = require("../native").getStorageSchemaDiagnostics?.();
+    if (rustDiagnostics?.active) {
+      assert.equal(store.getOperationalStatus().writer.rust, true,
+        "the background Worker should keep its snapshot and serializer in Rust after ready/flush");
+    }
     assert.equal(mainThreadStringifyCalls, 0,
       "database serialization must happen in the writer thread, not the Zalo event loop");
   } finally {
