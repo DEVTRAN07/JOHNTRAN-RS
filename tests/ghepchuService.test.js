@@ -71,7 +71,7 @@ test("starts a 90-second round from Vietnamese dictionary API and shuffles initi
   );
 });
 
-test("suggest endpoint accepts phrases with multiple words and rejects single words", () => {test("Ghép Chữ default puzzle entropy is generated in Rust", async t => {
+test("Ghép Chữ default puzzle entropy is generated in Rust", async t => {
   const diagnostics = game.getNativeDiagnostics?.();
   if (!diagnostics?.active) {
     t.skip("Rust Ghép Chữ service addon is not built or has been explicitly disabled");
@@ -100,7 +100,7 @@ test("suggest endpoint accepts phrases with multiple words and rejects single wo
   }
 });
 
-
+test("suggest endpoint accepts phrases with multiple words and rejects single words", () => {
   const words = game.extractSuggestionWords({
     suggestions: ["trí tuệ", "học sinh", "xin", "a", "mặt trời"]
   });
