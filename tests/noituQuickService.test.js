@@ -28,6 +28,8 @@ test("Rust quick service owns time, score, and Nối Từ game state", t => {
   const session = quick.get(threadId);
   assert.equal(session, quick.get(threadId), "cached session identity must remain stable");
   assert.equal(session.game.currentPhrase.display, "học sinh");
+  assert.equal(quick.remainingMs(session, 1_000), 60_000);
+  assert.equal(quick.remainingMs(session, 61_001), 0);
 
   const correct = quick.submit(threadId, "p1", "sinh viên", 2_000);
   assert.equal(correct.ok, true);

@@ -129,7 +129,13 @@ if (nativeCore.getNoituQuickServiceDiagnostics().active) {
   }
 
   function remainingMs(session, now = Date.now()) {
-    return session ? Math.max(0, Number(session.expiresAt) - Number(now)) : 0;
+    if (!session) return 0;
+    const currentTime = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+    const result = invoke("remaining_ms", {
+      threadId: String(session.threadId || ""),
+      now: currentTime
+    });
+    return Math.max(0, Number(result) || 0);
   }
 
   function start(threadId, uid, name = "Người chơi", options = {}) {

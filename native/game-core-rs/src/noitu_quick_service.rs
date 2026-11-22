@@ -172,6 +172,12 @@ impl NoituQuickServiceStore {
                 let ended = self.finish_session(&thread_id).unwrap_or(Value::Null);
                 Ok(json!({ "ok": true, "session": ended }))
             }
+            "remaining_ms" => {
+                let remaining = self.sessions.get(&thread_id)
+                    .map(|session| remaining_ms(session, number_field(&payload, "now", 0)))
+                    .unwrap_or(0);
+                Ok(json!(remaining))
+            }
             "get" => Ok(self.sessions.get(&thread_id).cloned().unwrap_or(Value::Null)),
             "list" => Ok(Value::Array(self.sessions.values().cloned().collect())),
             "import" | "replace" => {
@@ -261,6 +267,21 @@ mod tests {
         assert_eq!(expired["session"]["status"], "finished");
         assert_eq!(expired["session"]["game"]["status"], "finished");
         assert!(execute(&mut store, "get", json!({"threadId":"quick-c"})).is_null());
+    }
+
+    #[test]
+    fn remaining_time_is_read_from_the_rust_session_and_never_goes_negative() {
+        let mut store = NoituQuickServiceStore::default();
+        start(&mut store, "quick-remaining", 1_000);
+        assert_eq!(execute(&mut store, "remaining_ms", json!({
+            "threadId":"quick-remaining","now":1_000
+        })), json!(60_000));
+        assert_eq!(execute(&mut store, "remaining_ms", json!({
+            "threadId":"quick-remaining","now":61_001
+        })), json!(0));
+        assert_eq!(execute(&mut store, "remaining_ms", json!({
+            "threadId":"missing","now":1_000
+        })), json!(0));
     }
 
     #[test]
