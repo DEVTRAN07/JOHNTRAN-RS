@@ -62,6 +62,29 @@ test("Rust Nối Từ session state machine is used when the native addon is ava
   assert.equal(session.players.get("user-2").points, 1);
 });
 
+
+test("Rust session updates preserve externally held Map and Set references", t => {
+  const diagnostics = engine.getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust Nối Từ addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const session = engine.createSession("group-ref", "user-1", "A", () => 0, 100);
+  const players = session.players;
+  const used = session.used;
+  engine.join(session, "user-2", "B");
+  assert.strictEqual(session.players, players);
+  assert.strictEqual(session.used, used);
+
+  const result = engine.play(session, "user-1", "sinh viên", 101);
+  assert.equal(result.ok, true);
+  assert.strictEqual(session.players, players);
+  assert.strictEqual(session.used, used);
+  assert.equal(players.get("user-1").points, 1);
+  assert.equal(used.has("sinh vien"), true);
+});
+
 test("duplicate phrases and pass/leave actions are handled", () => {
   const session = engine.createSession("group-1", "user-1", "A", () => 0);
   engine.join(session, "user-2", "B");

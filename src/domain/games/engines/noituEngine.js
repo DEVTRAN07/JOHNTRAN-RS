@@ -106,6 +106,23 @@ function callNoituSessionNative(operation, session, fields = {}) {
 function applyNativeSession(session, response) {
   const updated = fromRustSession(response?.session);
   if (!updated) return null;
+
+  // Services may retain references to these collections (for example,
+  // room.players points at game.players). Preserve their identity while
+  // applying the Rust snapshot so scores and membership remain observable.
+  if (session.players instanceof Map && updated.players instanceof Map) {
+    const players = session.players;
+    players.clear();
+    for (const [uid, player] of updated.players) players.set(uid, player);
+    updated.players = players;
+  }
+  if (session.used instanceof Set && updated.used instanceof Set) {
+    const used = session.used;
+    used.clear();
+    for (const phrase of updated.used) used.add(phrase);
+    updated.used = used;
+  }
+
   Object.assign(session, updated);
   return response.result || null;
 }
