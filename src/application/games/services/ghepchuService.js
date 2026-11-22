@@ -435,14 +435,22 @@ function preparePuzzle(session, options = {}) {
   if (!selected) selected = takeFallbackEntry(session, random);
 
   const normalizedAnswer = normalizeAnswer(selected.answer);
-  const puzzle = {
-    answer: selected.answer,
-    definition: selected.definition || "",
-    dictionarySource: selected.dictionarySource || "dict.minhqnd.com",
-    source: selected.source || "api",
-    letters: shuffleLetters(selected.answer, random),
+  const letters = shuffleLetters(selected.answer, random);
+  const native = tryNativeGhepchuHelper("build_puzzle", {
+    entry: selected,
+    letters,
     clue: HINT_TEXT
-  };
+  });
+  const puzzle = native.used && native.value && typeof native.value === "object"
+    ? native.value
+    : {
+        answer: selected.answer,
+        definition: selected.definition || "",
+        dictionarySource: selected.dictionarySource || "dict.minhqnd.com",
+        source: selected.source || "api",
+        letters,
+        clue: HINT_TEXT
+      };
 
   if (apiWordPool.size < API_LOOKUP_BATCH && !refreshPromise) {
     void refreshApiWordPool(options).catch(error => options.onApiError?.(error));

@@ -209,6 +209,36 @@ fn extract_suggestion_words(payload: &Value) -> Value {
     Value::Array(words)
 }
 
+fn build_puzzle(payload: &Value) -> Value {
+    let Some(entry) = payload.get("entry") else { return Value::Null; };
+    let answer = text(entry, "answer");
+    let Some(letters) = payload.get("letters").and_then(Value::as_array) else {
+        return Value::Null;
+    };
+    if !is_playable_phrase(&answer) || letters.is_empty() ||
+        !letters.iter().all(|letter| {
+            letter.as_str().is_some_and(|value| !value.is_empty())
+        })
+    {
+        return Value::Null;
+    }
+
+    let definition = text(entry, "definition");
+    let dictionary_source = entry.get("dictionarySource").and_then(Value::as_str)
+        .filter(|value| !value.is_empty()).unwrap_or("dict.minhqnd.com");
+    let source = entry.get("source").and_then(Value::as_str)
+        .filter(|value| !value.is_empty()).unwrap_or("api");
+
+    json!({
+        "answer": answer,
+        "definition": definition,
+        "dictionarySource": dictionary_source,
+        "source": source,
+        "letters": letters,
+        "clue": text(payload, "clue")
+    })
+}
+
 pub fn format_puzzle_letters(value: &str) -> Vec<String> {
     let phrase = normalize_phrase(value);
     let mut letters = Vec::new();
@@ -293,6 +323,7 @@ impl GhepchuServiceStore {
             "extract_suggestion_words" => Ok(extract_suggestion_words(
                 payload.get("payload").unwrap_or(&Value::Null)
             )),
+            "build_puzzle" => Ok(build_puzzle(&payload)),
             "normalize_answer" => {
                 Ok(json!(normalize_answer(&text(&payload, "value"))))
             }
@@ -669,6 +700,34 @@ mod tests {
             "sample": 0.0
         })).unwrap();
         assert_eq!(cycled["answer"], "trí tuệ");
+    }
+
+    #[test]
+    fn builds_compatible_puzzle_payloads_from_dictionary_entries() {
+        let mut store = GhepchuServiceStore::default();
+        let puzzle = store.execute("build_puzzle", json!({
+            "entry": {
+                "answer": "trí tuệ",
+                "definition": "Nghĩa thử nghiệm",
+                "dictionarySource": "Test Dictionary",
+                "source": "api"
+            },
+            "letters": ["T", "r", "í", "T", "u", "ệ"],
+            "clue": "hint"
+        })).unwrap();
+        assert_eq!(puzzle["answer"], "trí tuệ");
+        assert_eq!(puzzle["definition"], "Nghĩa thử nghiệm");
+        assert_eq!(puzzle["dictionarySource"], "Test Dictionary");
+        assert_eq!(puzzle["source"], "api");
+        assert_eq!(puzzle["letters"].as_array().unwrap().len(), 6);
+        assert_eq!(puzzle["clue"], "hint");
+
+        let invalid = store.execute("build_puzzle", json!({
+            "entry": { "answer": "xin" },
+            "letters": ["X", "i", "n"],
+            "clue": "hint"
+        })).unwrap();
+        assert!(invalid.is_null());
     }
 
     #[test]
