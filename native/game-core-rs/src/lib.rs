@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use napi_derive::napi;
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
