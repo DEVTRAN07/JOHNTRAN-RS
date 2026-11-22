@@ -123,14 +123,20 @@ impl NoituServiceStore {
                     && session.get("mode").and_then(Value::as_str) == Some("solo_bot")
                     && number_field(session, "soloTurnToken", 0) == expected_token
                     && expected_token >= 0;
-                let remaining_ms = number_field(session, "soloTurnEndsAt", 0)
-                    .saturating_sub(now)
-                    .max(0);
+                // Older command integrations may set the legacy JS field directly
+                // before the first Rust-owned turn starts. Accept it only when Rust
+                // has no deadline yet; once present, Rust remains authoritative.
+                let deadline = session.get("soloTurnEndsAt").and_then(Value::as_i64)
+                    .or_else(|| payload.get("legacyEndsAt").and_then(Value::as_i64));
+                let remaining_ms = deadline
+                    .map(|deadline| deadline.saturating_sub(now).max(0))
+                    .unwrap_or(i64::MAX);
+                let expired = current && deadline.is_some() && remaining_ms == 0;
                 let processing = session.get("processing").and_then(Value::as_bool).unwrap_or(false);
                 Ok(json!({
                     "ok": true,
                     "current": current,
-                    "expired": current && remaining_ms == 0,
+                    "expired": expired,
                     "remainingMs": if current { remaining_ms } else { 0 },
                     "processing": current && processing,
                     "token": number_field(session, "soloTurnToken", 0)
@@ -160,7 +166,11 @@ impl NoituServiceStore {
                     return Ok(failure("NOT_SOLO_GAME", Some(&session)));
                 }
                 let maximum = number_field(&payload, "maxWrong", 3).max(1);
-                let attempts = number_field(&session, "soloWrongAttempts", 0).saturating_add(1);
+                // Keep compatibility with callers that still mutate the legacy
+                // session object directly; the counter itself is stored in Rust.
+                let previous = number_field(&session, "soloWrongAttempts", 0)
+                    .max(number_field(&payload, "legacyWrongAttempts", 0));
+                let attempts = previous.saturating_add(1);
                 session["soloWrongAttempts"] = json!(attempts);
                 self.save(session.clone());
                 Ok(json!({
