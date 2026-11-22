@@ -680,13 +680,14 @@ function extractResolvedStreamUrl(response, requestUrl) {
   return null;
 }
 
-async function resolveTranscodingUrl(transcoding, clientId, retryAuth = true, accessToken = null) {
+async function resolveTranscodingUrl(transcoding, clientId, retryAuth = true, accessToken = null, signal = undefined) {
   let streamUrl;
   try {
     streamUrl = new URL(transcoding.url);
     if (clientId) streamUrl.searchParams.set("client_id", clientId);
 
     const response = await pooledAxios.get(streamUrl.toString(), {
+      ...(signal ? { signal } : {}),
       timeout: 12000,
       __retryLimit: 0,
       maxRedirects: 0,
@@ -708,13 +709,13 @@ async function resolveTranscodingUrl(transcoding, clientId, retryAuth = true, ac
     if (retryAuth && accessToken && status === 401) {
       clearCachedOAuthToken();
       const refreshedToken = await discoverAccessToken(true);
-      return resolveTranscodingUrl(transcoding, null, false, refreshedToken);
+      return resolveTranscodingUrl(transcoding, null, false, refreshedToken, signal);
     }
     if (retryAuth && !accessToken && (status === 401 || status === 403)) {
       clearCachedClientId();
       const refreshedClientId = await discoverClientId();
       if (refreshedClientId && refreshedClientId !== clientId) {
-        return resolveTranscodingUrl(transcoding, refreshedClientId, false);
+        return resolveTranscodingUrl(transcoding, refreshedClientId, false, null, signal);
       }
     }
 
@@ -729,6 +730,117 @@ async function resolveTranscodingUrl(transcoding, clientId, retryAuth = true, ac
     error.status = status || undefined;
     throw error;
   }
+}
+
+
+const STREAM_PRIMARY_PREFERENCE_MS = 150;
+const STREAM_FALLBACK_GRACE_MS = 60;
+
+async function raceWithStreamWindow(promise, ms) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), ms);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// Start preferred and fallback URL resolutions together, but do not wait for
+// every fallback after a usable stream is ready. Give the best-quality stream
+// a short head start; if it stalls, accept an already-ready fallback. Then
+// collect only near-simultaneous backups and cancel the remaining requests.
+async function resolveTranscodingCandidates(candidates, resolveCandidate, options = {}) {
+  const list = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+  if (!list.length) return null;
+
+  const primaryPreferenceMs = Number.isFinite(options.primaryPreferenceMs)
+    ? Math.max(0, options.primaryPreferenceMs)
+    : STREAM_PRIMARY_PREFERENCE_MS;
+  const fallbackGraceMs = Number.isFinite(options.fallbackGraceMs)
+    ? Math.max(0, options.fallbackGraceMs)
+    : STREAM_FALLBACK_GRACE_MS;
+
+  const controllers = list.map(() => new AbortController());
+  const results = new Array(list.length);
+  const attempts = list.map(async (candidate, index) => {
+    try {
+      const url = await resolveCandidate(candidate, controllers[index].signal);
+      if (typeof url !== "string" || !url) {
+        throw new Error("SoundCloud không trả URL stream hợp lệ.");
+      }
+      const result = { candidate, url, index };
+      results[index] = result;
+      return result;
+    } catch (error) {
+      const result = { candidate, error, index };
+      results[index] = result;
+      return result;
+    }
+  });
+
+  const successfulAttempts = attempts.map(attempt => attempt.then(result => {
+    if (result.url) return result;
+    throw result.error || new Error("Không resolve được stream SoundCloud.");
+  }));
+  const firstSuccessful = (indices) => Promise.any(indices.map(index => successfulAttempts[index]));
+
+  let winner = null;
+  if (list.length === 1) {
+    const only = await attempts[0];
+    if (only.url) winner = only;
+  } else {
+    const primary = await raceWithStreamWindow(attempts[0], primaryPreferenceMs);
+
+    if (primary?.url) {
+      winner = primary;
+    } else if (primary?.error) {
+      // The preferred candidate failed early. Fall through to the next usable
+      // candidate without waiting for the already-failed primary again.
+      try {
+        winner = await firstSuccessful(
+          list.slice(1).map((_candidate, index) => index + 1)
+        );
+      } catch { /* all fallback candidates failed */ }
+    } else {
+      // The preferred request exceeded its short head start. Reuse a fallback
+      // already completed; otherwise return whichever remaining request wins.
+      winner = results.slice(1).find(result => result?.url) || null;
+      if (!winner) {
+        try {
+          winner = await firstSuccessful(list.map((_candidate, index) => index));
+        } catch { /* all candidates failed */ }
+      }
+    }
+  }
+
+  if (!winner) {
+    await Promise.all(attempts);
+    const failure = results.find(result => result?.error)?.error ||
+      new Error("SoundCloud không cung cấp URL stream hợp lệ.");
+    throw failure;
+  }
+
+  // Preserve fallback URLs that are already available or arrive immediately
+  // after the primary. Never hold music playback for a slow secondary API.
+  if (fallbackGraceMs > 0 && results.some((result, index) => index !== winner.index && !result)) {
+    await raceWithStreamWindow(Promise.all(attempts), fallbackGraceMs);
+  }
+
+  for (let index = 0; index < controllers.length; index++) {
+    if (!results[index]) controllers[index].abort();
+  }
+
+  return {
+    ...winner,
+    fallbackUrls: [...new Set(results
+      .filter((result, index) => index !== winner.index && result?.url)
+      .map(result => result.url))]
+  };
 }
 
 function selectResolveCandidates(candidates) {
@@ -773,28 +885,24 @@ async function resolveOfficialTrack(track) {
   }
 
   const accessToken = await discoverAccessToken();
-  const attempts = await Promise.all(candidates.map(async candidate => {
-    try {
-      return {
-        candidate,
-        url: await resolveTranscodingUrl(candidate.item, null, true, accessToken)
-      };
-    } catch (error) {
-      return { candidate, error };
-    }
-  }));
-  const successful = attempts.filter(item => item.url);
-  if (!successful.length) {
-    const error = attempts[0]?.error ||
-      new Error("SoundCloud không trả được địa chỉ AAC HLS hợp lệ.");
+  let resolved;
+  try {
+    resolved = await resolveTranscodingCandidates(
+      candidates,
+      (candidate, signal) => resolveTranscodingUrl(
+        candidate.item, null, true, accessToken, signal
+      )
+    );
+  } catch (error) {
     error.notAvailable = true;
     throw error;
   }
 
   return {
-    url: successful[0].url,
+    url: resolved.url,
     protocol: "hls",
-    fallbackUrls: [...new Set(successful.slice(1).map(item => item.url))]
+    quality: resolved.candidate.quality,
+    fallbackUrls: resolved.fallbackUrls
   };
 }
 
@@ -814,26 +922,25 @@ async function resolve(track) {
     throw error;
   }
 
-  const attempts = await Promise.all(candidates.map(async candidate => {
-    try {
-      return { candidate, url: await resolveTranscodingUrl(candidate.item, clientId) };
-    } catch (error) {
-      return { candidate, error };
-    }
-  }));
-  const successful = attempts.filter(item => item.url);
-  if (successful.length) {
-    if (successful[0].candidate.protocol !== "hls") return successful[0].url;
-    return {
-      url: successful[0].url,
-      protocol: "hls",
-      fallbackUrls: [...new Set(successful.slice(1).map(item => item.url))]
-    };
+  let resolved;
+  try {
+    resolved = await resolveTranscodingCandidates(
+      candidates,
+      (candidate, signal) => resolveTranscodingUrl(
+        candidate.item, clientId, true, null, signal
+      )
+    );
+  } catch (error) {
+    error.notAvailable = true;
+    throw error;
   }
-  const error = attempts[0]?.error ||
-    new Error("SoundCloud không cung cấp URL stream hợp lệ.");
-  error.notAvailable = true;
-  throw error;
+  if (resolved.candidate.protocol !== "hls") return resolved.url;
+  return {
+    url: resolved.url,
+    protocol: "hls",
+    quality: resolved.candidate.quality || null,
+    fallbackUrls: resolved.fallbackUrls
+  };
 }
 
 module.exports = {
@@ -851,6 +958,9 @@ module.exports = {
     getTranscodingCandidates,
     getOfficialTranscodingCandidates,
     selectResolveCandidates,
+    resolveTranscodingCandidates,
+    STREAM_PRIMARY_PREFERENCE_MS,
+    STREAM_FALLBACK_GRACE_MS,
     discoverClientIdFromScripts,
     getOAuthCredentials,
     hasOAuthCredentials,

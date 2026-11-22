@@ -128,6 +128,119 @@ test("SoundCloud official OAuth search and AAC HLS stream resolution use URNs an
   }
 });
 
+
+test("SoundCloud returns a ready AAC fallback without waiting for slow stream endpoints", async () => {
+  const originalConfig = global.config;
+  const originalGet = pooledAxios.get;
+  const originalPost = pooledAxios.post;
+  const requests = [];
+  const aborted = [];
+  const pendingTimers = new Set();
+
+  global.config = {
+    ...(originalConfig || {}),
+    music: {
+      ...(originalConfig?.music || {}),
+      soundcloud_client_id: "soundcloud-client-id",
+      soundcloud_client_secret: "soundcloud-client-secret"
+    }
+  };
+  soundcloud._test.resetAuthCache();
+  db.delData("BotStats", "name", "soundcloud_oauth_token");
+
+  pooledAxios.post = async () => ({
+    status: 200,
+    data: {
+      access_token: "fast-resolve-access-token",
+      refresh_token: "",
+      expires_in: 3600
+    }
+  });
+
+  pooledAxios.get = async (rawUrl, options = {}) => {
+    const url = new URL(rawUrl);
+    requests.push(url.pathname);
+
+    if (url.pathname.endsWith("/streams") && !/aac160|aac96|mp3128/.test(url.pathname)) {
+      return {
+        status: 200,
+        data: {
+          hls_aac_160_url: "https://api.soundcloud.com/streams/aac160",
+          hls_aac_96_url: "https://api.soundcloud.com/streams/aac96",
+          hls_mp3_128_url: "https://api.soundcloud.com/streams/mp3128"
+        }
+      };
+    }
+
+    if (url.pathname.endsWith("/aac96")) {
+      return {
+        status: 302,
+        headers: {
+          location: "https://playback.media-streaming.soundcloud.cloud/track/aac_96k/playlist.m3u8"
+        },
+        data: ""
+      };
+    }
+
+    const key = url.pathname.endsWith("/aac160") ? "aac160" : "mp3128";
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingTimers.delete(timer);
+        resolve({
+          status: 302,
+          headers: {
+            location: "https://playback.media-streaming.soundcloud.cloud/track/" + key + "/playlist.m3u8"
+          },
+          data: ""
+        });
+      }, 1500);
+      pendingTimers.add(timer);
+      const abort = () => {
+        clearTimeout(timer);
+        pendingTimers.delete(timer);
+        aborted.push(key);
+        const error = new Error("request aborted after a usable AAC stream was found");
+        error.code = "ERR_CANCELED";
+        reject(error);
+      };
+      if (options.signal?.aborted) abort();
+      else options.signal?.addEventListener("abort", abort, { once: true });
+    });
+  };
+
+  try {
+    const startedAt = Date.now();
+    const stream = await soundcloud.resolve({
+      id: 777,
+      urn: "soundcloud:tracks:777"
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(stream.protocol, "hls");
+    assert.equal(stream.quality, "aac_96",
+      "the ready fallback wins when the preferred AAC160 endpoint stalls");
+    assert.equal(
+      stream.url,
+      "https://playback.media-streaming.soundcloud.cloud/track/aac_96k/playlist.m3u8"
+    );
+    assert.deepEqual(stream.fallbackUrls, []);
+    assert.ok(elapsedMs < 500,
+      "resolve should return promptly instead of waiting for the 1.5s fallback endpoints");
+    assert.ok(requests.includes("/streams/aac160"));
+    assert.ok(requests.includes("/streams/aac96"));
+    assert.ok(requests.includes("/streams/mp3128"));
+    assert.deepEqual(aborted.sort(), ["aac160", "mp3128"]);
+    assert.equal(pendingTimers.size, 0);
+  } finally {
+    for (const timer of pendingTimers) clearTimeout(timer);
+    pooledAxios.get = originalGet;
+    pooledAxios.post = originalPost;
+    db.delData("BotStats", "name", "soundcloud_oauth_token");
+    soundcloud._test.resetAuthCache();
+    global.config = originalConfig;
+  }
+});
+
 test("SoundCloud official stream candidate selection prefers AAC and keeps legacy HLS fallback", () => {
   const candidates = soundcloud._test.getOfficialTranscodingCandidates({
     hls_mp3_128_url: "https://api.soundcloud.com/old-mp3-hls",
