@@ -22,8 +22,12 @@ if (nativeCore.getNoituRoomDiagnostics().active) {
 
   function reviveGame(game) {
     if (!game || typeof game !== "object") return null;
-    const players = Array.isArray(game.players) ? game.players : [];
-    const used = Array.isArray(game.used) ? game.used : [];
+    const players = game.players instanceof Map
+      ? [...game.players.values()]
+      : Array.isArray(game.players) ? game.players : [];
+    const used = game.used instanceof Set
+      ? [...game.used]
+      : Array.isArray(game.used) ? game.used : [];
     return {
       ...game,
       players: new Map(players.map(player => [String(player.uid), player])),
