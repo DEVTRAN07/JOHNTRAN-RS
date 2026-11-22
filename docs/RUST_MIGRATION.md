@@ -31,7 +31,9 @@ Những phần Rust đã có là nền tảng và bước chuyển tiếp, khôn
 - Rust Nối Từ text/session engine và Nối Từ room manager.
 - Các phần luật Sâm/Tiến Lên, moderation/domain policy, HTTP policy và STK đã có triển khai Rust ở những phạm vi khác nhau.
 
-**Trạng thái gần nhất:** commit 6e2766d đã đưa Caro session state machine vào crate game-core Rust. GitHub Actions run 44973047541 hoàn tất với kết quả success. Bot đang chạy thực tế vẫn cần được build native addon và còn entrypoint Node.js.
+**Trạng thái cập nhật 22-11-2026:** migration đã tiếp tục qua nhiều game service và adapter; các commit mới nhất đưa state machine Ghép Chữ vào Rust và giữ tương thích với các cờ runtime đang được command Zalo sử dụng. CI run 44984706187 trên commit a0582e0 hoàn tất **success**, gồm Rust build/test, các smoke test Caro/Nối Từ/Sâm/Tiến Lên/Ghép Chữ, toàn bộ Node test suite, test command, test tổng thể và benchmark. Bot vẫn đang chạy qua Node.js + N-API trong giai đoạn chuyển tiếp; chưa phải bot thuần Rust.
+
+**Phạm vi đang làm:** Giai đoạn 1/8 — Game Services. Tiếp tục chuyển các helper thuần domain của Ghép Chữ (chuẩn hóa đáp án/cụm từ, kiểm tra câu đố, tạo và xáo trộn chữ cái) sang Rust; dictionary HTTP và cache mạng vẫn là adapter tích hợp cho tới khi có Rust HTTP client tương ứng. Không đánh dấu Giai đoạn 1 hoàn tất cho tới khi các game còn lại, timer/runtime và persistence đạt parity.
 
 ## 3. Các giai đoạn chuyển đổi
 

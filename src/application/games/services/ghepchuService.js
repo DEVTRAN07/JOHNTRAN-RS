@@ -57,33 +57,56 @@ const PREFIXES = Object.freeze([
   "mưa", "nắng", "gió", "bão", "mây", "sấm", "chớp", "lửa", "đá", "cát"
 ]);
 
-const sessions = new Map();
+let nativeCore = null;\n\nconst sessions = new Map();
 const suggestionCache = new Map();
 const lookupCache = new Map();
 const termLookupCache = new Map();
 const apiWordPool = new Map();
 let refreshPromise = null;
 
+function tryNativeGhepchuHelper(operation, payload) {
+  if (typeof nativeCore?.tryGhepchuServiceOperation !== "function") {
+    return { used: false, value: null };
+  }
+  try {
+    return nativeCore.tryGhepchuServiceOperation(operation, payload) || {
+      used: false,
+      value: null
+    };
+  } catch {
+    return { used: false, value: null };
+  }
+}
+
 function normalizeAnswer(value) {
-  return String(value || "")
+  const input = String(value || "");
+  const native = tryNativeGhepchuHelper("normalize_answer", { value: input });
+  if (native.used && typeof native.value === "string") return native.value;
+  return input
     .normalize("NFC")
     .toLocaleLowerCase("vi-VN")
-    .replace(/[^\p{L}]/gu, "");
+    .replace(/[^\\p{L}]/gu, "");
 }
 
 function normalizePhrase(value) {
-  return String(value || "")
+  const input = String(value || "");
+  const native = tryNativeGhepchuHelper("normalize_phrase", { value: input });
+  if (native.used && typeof native.value === "string") return native.value;
+  return input
     .normalize("NFC")
     .toLocaleLowerCase("vi-VN")
-    .replace(/[^\p{L}\s]/gu, " ")
-    .replace(/\s+/g, " ")
+    .replace(/[^\\p{L}\\s]/gu, " ")
+    .replace(/\\s+/g, " ")
     .trim();
 }
 
 function isPlayablePhrase(value) {
-  const phrase = normalizePhrase(value);
+  const input = String(value || "");
+  const native = tryNativeGhepchuHelper("is_playable_phrase", { value: input });
+  if (native.used && typeof native.value === "boolean") return native.value;
+  const phrase = normalizePhrase(input);
   const words = phrase.split(" ").filter(Boolean);
-  const letters = Array.from(phrase.replace(/\s/g, ""));
+  const letters = Array.from(phrase.replace(/\\s/g, ""));
   return words.length >= 2 &&
     words.length <= 3 &&
     letters.length >= 5 &&
@@ -92,7 +115,10 @@ function isPlayablePhrase(value) {
 }
 
 function formatPuzzleLetters(answer) {
-  const words = normalizePhrase(answer).split(" ").filter(Boolean);
+  const input = String(answer || "");
+  const native = tryNativeGhepchuHelper("format_puzzle_letters", { value: input });
+  if (native.used && Array.isArray(native.value)) return native.value.map(String);
+  const words = normalizePhrase(input).split(" ").filter(Boolean);
   const marked = [];
   for (const word of words) {
     const chars = Array.from(word);
@@ -106,6 +132,19 @@ function formatPuzzleLetters(answer) {
 function shuffleLetters(answer, random = Math.random) {
   const letters = formatPuzzleLetters(answer);
   if (letters.length < 2) return letters;
+
+  const diagnostics = nativeCore?.getGhepchuServiceDiagnostics?.();
+  if (diagnostics?.active) {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const samples = [];
+      for (let i = letters.length - 1; i > 0; i--) samples.push(random());
+      const native = tryNativeGhepchuHelper("shuffle_once", { letters, samples });
+      if (!native.used || !Array.isArray(native.value)) break;
+      const shuffled = native.value.map(String);
+      if (shuffled.join("") !== letters.join("")) return shuffled;
+    }
+    return letters.slice(1).concat(letters[0]);
+  }
 
   let shuffled = letters.slice();
   for (let attempt = 0; attempt < 16; attempt++) {
@@ -599,7 +638,7 @@ module.exports = {
   clearDictionaryCache
 };
 
-const nativeCore = require("../../../../native");
+nativeCore = require("../../../../native");
 if (nativeCore.getGhepchuServiceDiagnostics?.().active) {
   Object.assign(module.exports, require("./ghepchuRustAdapter")
     .createGhepchuRustAdapter(module.exports, nativeCore));

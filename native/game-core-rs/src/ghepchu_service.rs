@@ -65,6 +65,40 @@ pub fn is_playable_phrase(value: &str) -> bool {
         })
 }
 
+pub fn format_puzzle_letters(value: &str) -> Vec<String> {
+    let phrase = normalize_phrase(value);
+    let mut letters = Vec::new();
+
+    for word in phrase.split_whitespace() {
+        let mut characters = word.chars();
+        if let Some(first) = characters.next() {
+            letters.push(first.to_uppercase().collect());
+            letters.extend(characters.map(|character| character.to_string()));
+        }
+    }
+
+    letters
+}
+
+fn shuffle_puzzle_letters_once(letters: &[String], samples: &[Value]) -> Vec<String> {
+    let mut shuffled = letters.to_vec();
+    let mut sample_index = 0usize;
+
+    for index in (1..shuffled.len()).rev() {
+        let sample = samples.get(sample_index)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0);
+        let target = (sample * (index + 1) as f64)
+            .floor()
+            .clamp(0.0, index as f64) as usize;
+        shuffled.swap(index, target);
+        sample_index += 1;
+    }
+
+    shuffled
+}
+
 fn remaining_seconds(session: &Value, now: i64) -> i64 {
     let difference = integer(session, "endsAt", 0).saturating_sub(now);
     if difference <= 0 { 0 } else { (difference.saturating_add(999)) / 1_000 }
@@ -109,6 +143,30 @@ impl GhepchuServiceStore {
         let now = integer(&payload, "now", 0);
 
         match operation {
+            "normalize_answer" => {
+                Ok(json!(normalize_answer(&text(&payload, "value"))))
+            }
+            "normalize_phrase" => {
+                Ok(json!(normalize_phrase(&text(&payload, "value"))))
+            }
+            "is_playable_phrase" => {
+                Ok(json!(is_playable_phrase(&text(&payload, "value"))))
+            }
+            "format_puzzle_letters" => {
+                Ok(json!(format_puzzle_letters(&text(&payload, "value"))))
+            }
+            "shuffle_once" => {
+                let letters = payload.get("letters")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(Value::as_str)
+                        .map(str::to_string).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let samples = payload.get("samples")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(json!(shuffle_puzzle_letters_once(&letters, &samples)))
+            }
             "reserve_start" => {
                 if thread_id.is_empty() || player_id.is_empty() || session_token.is_empty() {
                     return Ok(failure("INVALID_CONTEXT", None));
@@ -404,6 +462,38 @@ mod tests {
         assert!(is_playable_phrase("trí tuệ"));
         assert!(!is_playable_phrase("xin"));
         assert!(!is_playable_phrase("một hai ba bốn"));
+    }
+
+    #[test]
+    fn exposes_vietnamese_puzzle_helpers_through_the_service_dispatcher() {
+        let mut store = GhepchuServiceStore::default();
+
+        assert_eq!(
+            store.execute("normalize_answer", json!({"value":" TRÍ-TUỆ! "})).unwrap(),
+            json!("trítuệ")
+        );
+        assert_eq!(
+            store.execute("normalize_phrase", json!({"value":"  TRÍ--TUỆ!  "})).unwrap(),
+            json!("trí tuệ")
+        );
+        assert_eq!(
+            store.execute("is_playable_phrase", json!({"value":"trí tuệ"})).unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            store.execute("format_puzzle_letters", json!({"value":"trí tuệ"})).unwrap(),
+            json!(["T", "r", "í", "T", "u", "ệ"])
+        );
+    }
+
+    #[test]
+    fn shuffles_puzzle_letters_with_javascript_supplied_random_samples() {
+        let mut store = GhepchuServiceStore::default();
+        let result = store.execute("shuffle_once", json!({
+            "letters":["T", "r", "í", "T", "u", "ệ"],
+            "samples":[0.0, 0.0, 0.0, 0.0, 0.0]
+        })).unwrap();
+        assert_eq!(result, json!(["r", "í", "T", "u", "ệ", "T"]));
     }
 
     #[test]
