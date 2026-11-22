@@ -323,11 +323,111 @@ pub fn group_classify_bot_role(
     ).to_string()
 }
 
+struct CommandAliasRecord {
+    alias: String,
+    owners: Vec<usize>,
+}
+
+fn command_registry_index_inner(input: &Value) -> Value {
+    let Some(commands) = input.as_array() else {
+        return json!({ "aliases": [], "conflicts": [] });
+    };
+
+    let mut records: Vec<CommandAliasRecord> = Vec::new();
+    let mut record_indexes: HashMap<String, usize> = HashMap::new();
+    let mut conflict_order: Vec<usize> = Vec::new();
+
+    for command in commands {
+        let Some(owner) = command.get("owner").and_then(Value::as_u64).map(|value| value as usize) else {
+            continue;
+        };
+        let Some(aliases) = command.get("aliases").and_then(Value::as_array) else {
+            continue;
+        };
+
+        for alias_value in aliases {
+            let Some(alias) = alias_value.as_str() else { continue; };
+            let key = trim_js(alias).to_lowercase();
+            if key.is_empty() { continue; }
+
+            if let Some(index) = record_indexes.get(&key).copied() {
+                let record = &mut records[index];
+                if record.owners.contains(&owner) { continue; }
+                record.owners.push(owner);
+                if record.owners.len() == 2 {
+                    conflict_order.push(index);
+                }
+            } else {
+                let index = records.len();
+                record_indexes.insert(key.clone(), index);
+                records.push(CommandAliasRecord { alias: key, owners: vec![owner] });
+            }
+        }
+    }
+
+    let aliases: Vec<Value> = records.iter().filter_map(|record| {
+        if record.owners.len() != 1 { return None; }
+        Some(json!({ "alias": record.alias, "owner": record.owners[0] }))
+    }).collect();
+
+    // JS Map conflict order is the point when the second distinct owner appears.
+    let conflicts: Vec<Value> = conflict_order.iter().filter_map(|index| {
+        let record = records.get(*index)?;
+        Some(json!({ "alias": record.alias, "owners": record.owners }))
+    }).collect();
+
+    json!({ "aliases": aliases, "conflicts": conflicts })
+}
+
+#[napi]
+pub fn command_registry_build_index(input_json: String) -> napi::Result<String> {
+    let input: Value = serde_json::from_str(&input_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid command alias payload: {error}")))?;
+    serde_json::to_string(&command_registry_index_inner(&input))
+        .map_err(|error| napi::Error::from_reason(format!("serialize command alias index failed: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn command_alias_index_normalizes_aliases_and_tracks_conflict_insertion_order() {
+        let input = json!([
+            {"owner":0,"aliases":[" First Conflict ","safe","duplicate",""]},
+            {"owner":0,"aliases":["FIRST CONFLICT","duplicate"]},
+            {"owner":1,"aliases":[" Second Conflict "]},
+            {"owner":2,"aliases":["second conflict","first conflict","third","shared"]},
+            {"owner":3,"aliases":["third","shared"]}
+        ]);
+        let result = command_registry_index_inner(&input);
+        assert_eq!(result["aliases"], json!([
+            {"alias":"safe","owner":0},
+            {"alias":"duplicate","owner":0}
+        ]));
+        assert_eq!(result["conflicts"], json!([
+            {"alias":"second conflict","owners":[1,2]},
+            {"alias":"first conflict","owners":[0,2]},
+            {"alias":"third","owners":[2,3]},
+            {"alias":"shared","owners":[2,3]}
+        ]));
+    }
+
+    #[test]
+    fn command_alias_index_ignores_non_string_empty_aliases_and_bad_descriptors() {
+        let input = json!([
+            {"owner":0,"aliases":["  ","help",null,10]},
+            {"owner":"bad","aliases":["ignored"]},
+            {"owner":1,"aliases":["HELP"]}
+        ]);
+        let result = command_registry_index_inner(&input);
+        assert_eq!(result["aliases"], json!([]));
+        assert_eq!(result["conflicts"], json!([
+            {"alias":"help","owners":[0,1]}
+        ]));
+    }
+
     #[test]
     fn bot_group_role_classification_preserves_owner_deputy_member_and_unknown() {
         assert_eq!(group_classify_bot_role_inner(true, true, "bot", true, &vec![], "bot"), "owner");

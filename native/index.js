@@ -90,7 +90,44 @@ if (typeof TlmnServiceManagerClass === "function") {
 }
 let tlmnEngineLastError = null;
 
-let groupStateLastError = null;
+let groupStateLastError = null;let commandRegistryLastError = null;
+
+function tryCommandRegistryOperation(operation, args = []) {
+  if (process.env.JT_RUST_COMMAND_REGISTRY === "0" || !domainCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+  const fn = domainCoreNative.mod[operation] || domainCoreNative.mod[camelName];
+  if (typeof fn !== "function") {
+    commandRegistryLastError = "Rust command-registry export is missing: " + operation;
+    return { used: false, value: null };
+  }
+  try {
+    const value = fn(...args);
+    commandRegistryLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    commandRegistryLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getCommandRegistryDiagnostics() {
+  const builder = domainCoreNative.ok
+    ? domainCoreNative.mod.command_registry_build_index || domainCoreNative.mod.commandRegistryBuildIndex
+    : null;
+  const enabled = process.env.JT_RUST_COMMAND_REGISTRY !== "0";
+  return {
+    loaded: domainCoreNative.ok,
+    enabled,
+    active: enabled && typeof builder === "function",
+    exports: domainCoreNative.ok ? Object.keys(domainCoreNative.mod || {}) : [],
+    lastError: commandRegistryLastError,
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
+
+
 let storageSchemaLastError = null;
 
 function tryGroupStateOperation(operation, args = []) {
@@ -1279,6 +1316,8 @@ const nativeApi = {
   getGhepchuServiceDiagnostics,
   tryGroupStateOperation,
   getGroupStateDiagnostics,
+  tryCommandRegistryOperation,
+  getCommandRegistryDiagnostics,
   tryStorageSchemaOperation,
   getStorageSchemaDiagnostics,
   NativeJsonStoreWriter: typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function"
