@@ -182,7 +182,7 @@ function parsePlayTextFallback(hand, input) {
     };
   }
 
-  match = source.match(/^(doi|pair|double)\\s*(10|[3-9]|[jqka2])$/);
+  match = source.match(/^(doi|pair|double)\s*(10|[3-9]|[jqka2])$/);
   if (match) {
     const rank = parseRank(match[2]);
     const selected = selectByRank(cards, rank, 2);

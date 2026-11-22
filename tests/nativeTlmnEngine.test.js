@@ -81,6 +81,8 @@ function runFixtures() {
 
   const directPlay = engine.parsePlayText(playHand, "3b 4b");
   const pairPlay = engine.parsePlayText(playHand, "doi 7");
+  assert.equal(pairPlay.ok, true, "the spaced pair alias must remain supported");
+  assert.deepEqual(pairPlay.cards.map(item => item.id), ["7b", "7c"]);
   const triplePlay = engine.parsePlayText(playHand, "sam 3");
   const pairRunThreePlay = engine.parsePlayText(playHand, "3dt");
   const pairRunFourPlay = engine.parsePlayText(playHand, "4dt");

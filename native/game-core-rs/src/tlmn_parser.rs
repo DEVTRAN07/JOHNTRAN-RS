@@ -340,6 +340,9 @@ mod tests {
         let pair = parse_play_text(&hand, "danh doi3");
         assert_eq!(pair["ok"], true);
         assert_eq!(pair["cards"].as_array().unwrap().len(), 2);
+        let spaced_pair = parse_play_text(&hand, "doi 3");
+        assert_eq!(spaced_pair["ok"], true);
+        assert_eq!(spaced_pair["cards"].as_array().unwrap().len(), 2);
 
         let triple = parse_play_text(&hand, "sam co 3");
         assert_eq!(triple["ok"], true);
