@@ -5,6 +5,8 @@ use std::sync::{Mutex, OnceLock};
 
 mod noitu_room;
 use noitu_room::NoituRoomStore;
+mod noitu_service;
+use noitu_service::NoituServiceStore;
 mod caro_service;
 use caro_service::CaroServiceStore;
 
@@ -1834,5 +1836,33 @@ impl NativeCaroServiceManager {
             .map_err(napi::Error::from_reason)?;
         serde_json::to_string(&output)
             .map_err(|error| napi::Error::from_reason(format!("serialize Caro service result failed: {error}")))
+    }
+}
+
+
+#[napi]
+pub struct NativeNoituServiceManager {
+    state: Mutex<NoituServiceStore>,
+}
+
+#[napi]
+impl NativeNoituServiceManager {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(NoituServiceStore::default()),
+        }
+    }
+
+    #[napi]
+    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
+        let input = serde_json::from_str::<Value>(&payload)
+            .map_err(|error| napi::Error::from_reason(format!("invalid Nối Từ service payload: {error}")))?;
+        let mut state = self.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let output = state.execute(&operation, input)
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&output)
+            .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ service result failed: {error}")))
     }
 }

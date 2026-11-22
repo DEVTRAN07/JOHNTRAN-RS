@@ -26,6 +26,8 @@ let noituEngineLastError = null;
 let noituSessionLastError = null;
 let noituRoomLastError = null;
 let noituRoomManager = null;
+let noituServiceLastError = null;
+let noituServiceManager = null;
 let caroServiceLastError = null;
 let caroServiceManager = null;
 const NoituRoomManagerClass = gameCoreNative.ok
@@ -34,6 +36,13 @@ const NoituRoomManagerClass = gameCoreNative.ok
 if (typeof NoituRoomManagerClass === "function") {
   try { noituRoomManager = new NoituRoomManagerClass(); }
   catch (error) { noituRoomLastError = String(error?.stack || error?.message || error); }
+}
+const NoituServiceManagerClass = gameCoreNative.ok
+  ? gameCoreNative.mod.NativeNoituServiceManager
+  : null;
+if (typeof NoituServiceManagerClass === "function") {
+  try { noituServiceManager = new NoituServiceManagerClass(); }
+  catch (error) { noituServiceLastError = String(error?.stack || error?.message || error); }
 }
 const CaroServiceManagerClass = gameCoreNative.ok
   ? gameCoreNative.mod.NativeCaroServiceManager
@@ -676,6 +685,33 @@ function tryNoituSessionOperation(operation, payload = {}) {
 }
 
 
+function tryNoituServiceOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_NOITU_SERVICE === "0" || !noituServiceManager) {
+    return { used: false, value: null };
+  }
+  try {
+    const raw = noituServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
+    const value = JSON.parse(String(raw ?? "null"));
+    noituServiceLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    noituServiceLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getNoituServiceDiagnostics() {
+  const enabled = process.env.JT_RUST_NOITU_SERVICE !== "0";
+  return {
+    loaded: gameCoreNative.ok,
+    enabled,
+    active: enabled && Boolean(noituServiceManager) &&
+      typeof noituServiceManager.execute === "function",
+    lastError: noituServiceLastError,
+    loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
+  };
+}
+
 function tryNoituRoomOperation(operation, payload = {}) {
   if (process.env.JT_RUST_NOITU_ROOM === "0" || !noituRoomManager) {
     return { used: false, value: null };
@@ -938,6 +974,8 @@ const nativeApi = {
   getNoituEngineDiagnostics,
   tryNoituRoomOperation,
   getNoituRoomDiagnostics,
+  tryNoituServiceOperation,
+  getNoituServiceDiagnostics,
   tryCaroServiceOperation,
   getCaroServiceDiagnostics,
   trySamOperation,

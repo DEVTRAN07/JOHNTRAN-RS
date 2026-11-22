@@ -1,6 +1,184 @@
 "use strict";
 
 const engine = require("../../../domain/games/engines/noituEngine");
+const nativeCore = require("../../../../native");
+
+if (nativeCore.getNoituServiceDiagnostics().active) {
+  function toWireSession(session) {
+    return {
+      ...session,
+      players: session?.players instanceof Map
+        ? Array.from(session.players.values(), player => ({
+            uid: String(player.uid),
+            name: String(player.name || "Player"),
+            points: Number(player.points) || 0
+          }))
+        : Array.isArray(session?.players) ? session.players : [],
+      used: session?.used instanceof Set
+        ? Array.from(session.used, String)
+        : Array.isArray(session?.used) ? session.used : [],
+      history: Array.isArray(session?.history) ? session.history.map(String) : []
+    };
+  }
+
+  function fromWireSession(session) {
+    if (!session || typeof session !== "object") return null;
+    return {
+      ...session,
+      players: new Map((Array.isArray(session.players) ? session.players : [])
+        .map(player => [String(player.uid), player])),
+      used: new Set((Array.isArray(session.used) ? session.used : []).map(String)),
+      history: Array.isArray(session.history) ? session.history.map(String) : []
+    };
+  }
+
+  function applySession(threadId, rawSession) {
+    if (!rawSession || typeof rawSession !== "object") return null;
+    const key = String(threadId);
+    const hydrated = fromWireSession(rawSession);
+    const current = Map.prototype.get.call(sessions, key);
+    if (!current) {
+      Map.prototype.set.call(sessions, key, hydrated);
+      return hydrated;
+    }
+
+    if (current.players instanceof Map && hydrated.players instanceof Map) {
+      const players = current.players;
+      players.clear();
+      for (const [uid, player] of hydrated.players) players.set(uid, player);
+      hydrated.players = players;
+    }
+    if (current.used instanceof Set && hydrated.used instanceof Set) {
+      const used = current.used;
+      used.clear();
+      for (const phrase of hydrated.used) used.add(phrase);
+      hydrated.used = used;
+    }
+    Object.assign(current, hydrated);
+    return current;
+  }
+
+  function invoke(operation, payload = {}) {
+    const response = nativeCore.tryNoituServiceOperation(operation, payload);
+    if (!response.used) {
+      throw new Error("Rust Nối Từ service không khả dụng: " +
+        (nativeCore.getNoituServiceDiagnostics().lastError || "native addon chưa được build"));
+    }
+    return response.value;
+  }
+
+  class NativeSessionCache extends Map {
+    set(threadId, session) {
+      const key = String(threadId);
+      const response = invoke("import", { threadId: key, session: toWireSession(session) });
+      applySession(key, response.session);
+      return this;
+    }
+
+    delete(threadId) {
+      const key = String(threadId);
+      invoke("delete", { threadId: key });
+      return Map.prototype.delete.call(this, key);
+    }
+
+    clear() {
+      invoke("clear", {});
+      return Map.prototype.clear.call(this);
+    }
+  }
+
+  const sessions = new NativeSessionCache();
+
+  function get(threadId) {
+    return Map.prototype.get.call(sessions, String(threadId)) || null;
+  }
+
+  function start(threadId, uid, name) {
+    const key = String(threadId);
+    const current = get(key);
+    if (current?.status === "active") return { ok: false, code: "RUNNING", session: current };
+    const choices = engine.START_PHRASES;
+    const random = Math.random();
+    const index = Math.min(choices.length - 1, Math.max(0, Math.floor(random * choices.length)));
+    const response = invoke("start", {
+      threadId: key,
+      ownerId: String(uid),
+      ownerName: String(name || "Player"),
+      startPhrase: choices[index],
+      now: Date.now()
+    });
+    if (!response?.ok || !response.session) return response;
+    return { ok: true, session: applySession(key, response.session) };
+  }
+
+  function join(threadId, uid, name) {
+    const key = String(threadId);
+    const response = invoke("join", {
+      threadId: key,
+      uid: String(uid),
+      name: String(name || "Player")
+    });
+    if (response.session) applySession(key, response.session);
+    return response.result || response;
+  }
+
+  function leave(threadId, uid) {
+    const key = String(threadId);
+    const response = invoke("leave", { threadId: key, uid: String(uid) });
+    const result = response.result || response;
+    if (response.removed || result.empty) Map.prototype.delete.call(sessions, key);
+    else if (response.session) applySession(key, response.session);
+    return result;
+  }
+
+  function play(threadId, uid, value) {
+    const key = String(threadId);
+    const response = invoke("play", {
+      threadId: key,
+      uid: String(uid),
+      value: String(value || ""),
+      now: Date.now()
+    });
+    if (response.session) applySession(key, response.session);
+    return response.result || response;
+  }
+
+  function pass(threadId, uid) {
+    const key = String(threadId);
+    const response = invoke("pass", { threadId: key, uid: String(uid) });
+    if (response.session) applySession(key, response.session);
+    return response.result || response;
+  }
+
+  function stop(threadId) {
+    const key = String(threadId);
+    const current = get(key);
+    const stopped = invoke("stop", { threadId: key });
+    if (!stopped) return null;
+    const session = applySession(key, stopped) || current;
+    Map.prototype.delete.call(sessions, key);
+    if (session) session.status = "stopped";
+    return session;
+  }
+
+  function update(threadId, patch = {}) {
+    const key = String(threadId);
+    const session = get(key);
+    if (!session) return null;
+    Object.assign(session, patch && typeof patch === "object" ? patch : {});
+    const response = invoke("replace", { threadId: key, session: toWireSession(session) });
+    return applySession(key, response.session);
+  }
+
+  function getNativeDiagnostics() {
+    return nativeCore.getNoituServiceDiagnostics();
+  }
+
+  module.exports = { get, start, join, leave, play, pass, stop, update, sessions, getNativeDiagnostics };
+} else {
+"use strict";
+
+const engine = require("../../../domain/games/engines/noituEngine");
 const sessions = new Map();
 
 function get(threadId) {
@@ -35,4 +213,12 @@ function stop(threadId) {
   sessions.delete(String(threadId));
   return session;
 }
-module.exports = { get, start, join, leave, play, pass, stop, sessions };
+function update(threadId, patch = {}) {
+  const session = get(threadId);
+  if (!session) return null;
+  Object.assign(session, patch && typeof patch === "object" ? patch : {});
+  return session;
+}
+module.exports = { get, start, join, leave, play, pass, stop, update, sessions };
+
+}

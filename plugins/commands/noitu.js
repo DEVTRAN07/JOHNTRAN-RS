@@ -580,13 +580,15 @@ function createSoloBotSession(threadId, uid, name = "Người chơi", random = M
     game.stop(threadId);
     return { ok: false, code: "AI_INIT_FAILED" };
   }
-  session.mode = "solo_bot";
-  session.humanUid = String(uid);
-  session.botUid = botUid;
-  session.currentPhrase = opening;
-  session.used = new Set([opening.normalized]);
-  session.history = [opening.display];
-  session.turnUid = String(uid);
+  game.update(threadId, {
+    mode: "solo_bot",
+    humanUid: String(uid),
+    botUid,
+    currentPhrase: opening,
+    used: new Set([opening.normalized]),
+    history: [opening.display],
+    turnUid: String(uid)
+  });
   return { ok: true, session };
 }
 
