@@ -468,7 +468,8 @@ function getStorageSchemaDiagnostics() {
   const required = [
     "storage_normalize_store_data",
     "storage_count_store_records",
-    "storage_write_atomic"
+    "storage_write_atomic",
+    "storage_serialize_store_pretty"
   ];
   const complete = required.every(operation => {
     const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());

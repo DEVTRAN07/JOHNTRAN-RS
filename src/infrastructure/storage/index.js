@@ -329,7 +329,15 @@ class JsonStore {
     }
     const tmpFile = `${this.file}.tmp`;
     try {
-      const serialized = JSON.stringify(this.data, null, 2);
+      const nativeSerialized = nativeCore.tryStorageSchemaOperation(
+        "storage_serialize_store_pretty",
+        [this.data]
+      );
+      // Keep JavaScript JSON.stringify as a compatibility fallback for values
+      // outside serde_json's data model (including custom toJSON implementations).
+      const serialized = nativeSerialized?.used && typeof nativeSerialized.value === "string"
+        ? nativeSerialized.value
+        : JSON.stringify(this.data, null, 2);
       const nativeWrite = nativeCore.tryStorageSchemaOperation(
         "storage_write_atomic",
         [this.file, tmpFile, serialized]

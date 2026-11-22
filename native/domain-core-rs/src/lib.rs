@@ -141,6 +141,12 @@ impl NativeJsonStoreWriter {
 
 
 #[napi]
+pub fn storage_serialize_store_pretty(data: Value) -> napi::Result<String> {
+    serde_json::to_string_pretty(&data)
+        .map_err(|error| napi::Error::from_reason(format!("serialize JSON store: {error}")))
+}
+
+#[napi]
 pub fn storage_write_atomic(
     target_path: String,
     temporary_path: String,
@@ -1934,6 +1940,24 @@ mod storage_schema_tests {
         assert_eq!(saved["Threads"], json!({}));
         assert!(!temporary.exists());
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn pretty_serializer_preserves_unicode_and_nested_store_shape() {
+        let value = json!({
+            "Users": {
+                "u1": {
+                    "data": { "balance": 99, "label": "Hà Tĩnh" }
+                }
+            },
+            "Threads": {}
+        });
+        let serialized = storage_serialize_store_pretty(value).unwrap();
+        assert!(serialized.contains("\n  \"Users\":"));
+        let restored: Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored["Users"]["u1"]["data"]["balance"], 99);
+        assert_eq!(restored["Users"]["u1"]["data"]["label"], "Hà Tĩnh");
+        assert_eq!(restored["Threads"], json!({}));
     }
 
     #[test]
