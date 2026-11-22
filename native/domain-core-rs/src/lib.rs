@@ -328,7 +328,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn control_policy_is_case_insensitive_and_only_allows_on_or_status() {    #[test]
+    #[test]
     fn bot_group_role_classification_preserves_owner_deputy_member_and_unknown() {
         assert_eq!(group_classify_bot_role_inner(true, true, "bot", true, &vec![], "bot"), "owner");
         assert_eq!(group_classify_bot_role_inner(true, true, "owner", true, &vec!["bot".to_string()], "bot"), "deputy");
@@ -340,7 +340,8 @@ mod tests {
         assert_eq!(group_classify_bot_role_inner(true, true, "bot", true, &vec![], ""), "unknown");
     }
 
-
+    #[test]
+    fn control_policy_is_case_insensitive_and_only_allows_on_or_status() {
         assert!(is_allowed_control_inner(" BOT ", "On"));
         assert!(is_allowed_control_inner("bot", "STATUS"));
         assert!(!is_allowed_control_inner("bot", "off"));
