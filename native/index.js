@@ -90,6 +90,7 @@ if (typeof TlmnServiceManagerClass === "function") {
 let tlmnEngineLastError = null;
 
 let groupStateLastError = null;
+let storageSchemaLastError = null;
 
 function tryGroupStateOperation(operation, args = []) {
   if (process.env.JT_RUST_GROUP_STATE === "0" || !domainCoreNative.ok) {
@@ -438,6 +439,45 @@ function getGroupStateDiagnostics() {
     active: enabled && domainCoreNative.ok && complete,
     exports: domainCoreNative.ok ? Object.keys(domainCoreNative.mod || {}) : [],
     lastError: groupStateLastError,
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
+
+
+function tryStorageSchemaOperation(operation, args = []) {
+  if (process.env.JT_RUST_STORAGE_SCHEMA === "0" || !domainCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+  const fn = domainCoreNative.mod[operation] || domainCoreNative.mod[camelName];
+  if (typeof fn !== "function") {
+    storageSchemaLastError = "Rust storage-schema export is missing: " + operation;
+    return { used: false, value: null };
+  }
+  try {
+    const value = fn(...args);
+    storageSchemaLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    storageSchemaLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getStorageSchemaDiagnostics() {
+  const required = ["storage_normalize_store_data", "storage_count_store_records"];
+  const complete = required.every(operation => {
+    const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+    return typeof domainCoreNative.mod?.[operation] === "function" ||
+      typeof domainCoreNative.mod?.[camelName] === "function";
+  });
+  const enabled = process.env.JT_RUST_STORAGE_SCHEMA !== "0";
+  return {
+    loaded: domainCoreNative.ok,
+    enabled,
+    active: enabled && domainCoreNative.ok && complete,
+    exports: domainCoreNative.ok ? Object.keys(domainCoreNative.mod || {}) : [],
+    lastError: storageSchemaLastError,
     loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
   };
 }
@@ -1193,6 +1233,8 @@ const nativeApi = {
   getGhepchuServiceDiagnostics,
   tryGroupStateOperation,
   getGroupStateDiagnostics,
+  tryStorageSchemaOperation,
+  getStorageSchemaDiagnostics,
   tryRequesterOperation,
   getRequesterGreetingDiagnostics,
   tryAntiProtectionOperation,

@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 napi = { workspace = true }
 napi-derive = { workspace = true }
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [build-dependencies]
 napi-build = "2"

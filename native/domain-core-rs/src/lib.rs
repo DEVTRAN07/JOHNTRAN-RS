@@ -1,4 +1,5 @@
 use napi_derive::napi;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -7,6 +8,52 @@ pub struct GroupStateSnapshot {
     pub gid: String,
     pub bot_enabled: bool,
 }
+
+#[napi]
+pub fn storage_normalize_store_data(
+    input_json: String,
+    table_names: Vec<String>,
+) -> napi::Result<String> {
+    let parsed: Value = serde_json::from_str(&input_json)
+        .map_err(|_| napi::Error::from_reason("Cấu trúc database JSON không hợp lệ"))?;
+    let Some(input) = parsed.as_object() else {
+        return Err(napi::Error::from_reason("Cấu trúc database JSON không hợp lệ"));
+    };
+
+    let mut output = Map::new();
+    for name in table_names {
+        let value = input.get(&name).cloned().unwrap_or(Value::Null);
+        if !value.is_null() && !value.is_object() {
+            return Err(napi::Error::from_reason(format!(
+                "Bảng {name} không phải object hợp lệ"
+            )));
+        }
+        output.insert(name, if value.is_null() {
+            Value::Object(Map::new())
+        } else {
+            value
+        });
+    }
+
+    serde_json::to_string(&Value::Object(output))
+        .map_err(|error| napi::Error::from_reason(error.to_string()))
+}
+
+#[napi]
+pub fn storage_count_store_records(
+    input_json: String,
+    table_names: Vec<String>,
+) -> napi::Result<u32> {
+    let parsed: Value = serde_json::from_str(&input_json)
+        .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+    let Some(data) = parsed.as_object() else { return Ok(0); };
+    let count = table_names.iter()
+        .filter_map(|name| data.get(name).and_then(Value::as_object))
+        .map(Map::len)
+        .sum::<usize>();
+    Ok(count.min(u32::MAX as usize) as u32)
+}
+
 
 fn is_js_whitespace(character: char) -> bool {
     matches!(
@@ -1687,3 +1734,52 @@ mod soundcloud_client_id_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod storage_schema_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_known_tables_without_changing_legacy_record_fields() {
+        let input = r#"{
+            "Users": {"u1": {"userId": "u1", "data": {"balance": 10}, "legacyField": true}},
+            "Threads": {"g1": {"threadId": "g1"}},
+            "Ignored": {"x": {}}
+        }"#;
+        let output = storage_normalize_store_data(
+            input.to_string(),
+            vec!["Users", "Threads", "Metrics", "BotStats", "MediaCache"]
+                .into_iter().map(String::from).collect()
+        ).unwrap();
+        let normalized: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(normalized["Users"]["u1"]["legacyField"], true);
+        assert_eq!(normalized["Users"]["u1"]["data"]["balance"], 10);
+        assert_eq!(normalized["Threads"]["g1"]["threadId"], "g1");
+        assert_eq!(normalized["Metrics"], Value::Object(Map::new()));
+        assert_eq!(normalized["BotStats"], Value::Object(Map::new()));
+        assert_eq!(normalized["MediaCache"], Value::Object(Map::new()));
+        assert!(normalized.get("Ignored").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_roots_and_non_object_tables() {
+        assert!(storage_normalize_store_data("[]".to_string(), vec!["Users".to_string()]).is_err());
+        assert!(storage_normalize_store_data(r#"{"Users":[]}"#.to_string(), vec!["Users".to_string()]).is_err());
+        assert!(storage_normalize_store_data(r#"{"Threads":"invalid"}"#.to_string(), vec!["Threads".to_string()]).is_err());
+        assert!(storage_normalize_store_data("null".to_string(), vec!["Users".to_string()]).is_err());
+    }
+
+    #[test]
+    fn counts_only_records_in_object_tables() {
+        let count = storage_count_store_records(
+            r#"{"Users":{"u1":{},"u2":{}},"Threads":{"g1":{}},"Metrics":[],"BotStats":null}"#.to_string(),
+            vec!["Users", "Threads", "Metrics", "BotStats"].into_iter().map(String::from).collect()
+        ).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(
+            storage_count_store_records("[]".to_string(), vec!["Users".to_string()]).unwrap(),
+            0
+        );
+    }
+}
+
