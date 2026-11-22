@@ -5,6 +5,14 @@ use unicode_normalization::UnicodeNormalization;
 const ROUND_SECONDS: i64 = 90;
 const CORRECT_POINTS: i64 = 10;
 
+fn random_sample() -> Result<f64, String> {
+    let mut bytes = [0_u8; 8];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|error| format!("không thể tạo entropy cho Ghép Chữ: {error}"))?;
+    let value = u64::from_ne_bytes(bytes) >> 11;
+    Ok(value as f64 / 9_007_199_254_740_992.0)
+}
+
 fn generate_session_token() -> Result<String, String> {
     let mut bytes = [0_u8; 16];
     getrandom::getrandom(&mut bytes)
@@ -216,7 +224,7 @@ fn suggestion_prefixes_json() -> Value {
     json!(SUGGESTION_PREFIXES)
 }
 
-fn select_suggestion_prefixes(payload: &Value) -> Value {
+fn select_suggestion_prefixes(payload: &Value) -> Result<Value, String> {
     let mut prefixes: Vec<String> = SUGGESTION_PREFIXES.iter()
         .map(|prefix| (*prefix).to_string())
         .collect();
@@ -224,11 +232,13 @@ fn select_suggestion_prefixes(payload: &Value) -> Value {
     let mut sample_index = 0usize;
 
     for index in (1..prefixes.len()).rev() {
-        let sample = samples.and_then(|items| items.get(sample_index))
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
+        let sample = match samples {
+            Some(items) => items.get(sample_index)
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0),
+            None => random_sample()?,
+        }.clamp(0.0, 1.0);
         let target = (sample * (index + 1) as f64)
             .floor().clamp(0.0, index as f64) as usize;
         prefixes.swap(index, target);
@@ -237,7 +247,7 @@ fn select_suggestion_prefixes(payload: &Value) -> Value {
 
     let limit = payload.get("limit").and_then(Value::as_u64)
         .unwrap_or(4).min(prefixes.len() as u64) as usize;
-    Value::Array(prefixes.into_iter().take(limit).map(Value::String).collect())
+    Ok(Value::Array(prefixes.into_iter().take(limit).map(Value::String).collect()))
 }
 
 fn normalized_used_answers(payload: &Value) -> HashSet<String> {
@@ -250,13 +260,15 @@ fn normalized_used_answers(payload: &Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-fn sampled_index(length: usize, sample: &Value) -> usize {
-    if length <= 1 { return 0; }
-    let value = sample.as_f64()
-        .filter(|value| value.is_finite())
-        .unwrap_or(0.0)
-        .clamp(0.0, 1.0);
-    (value * length as f64).floor().clamp(0.0, (length - 1) as f64) as usize
+fn sampled_index(length: usize, sample: Option<&Value>) -> Result<usize, String> {
+    if length <= 1 { return Ok(0); }
+    let value = match sample {
+        Some(sample) => sample.as_f64()
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0),
+        None => random_sample()?,
+    }.clamp(0.0, 1.0);
+    Ok((value * length as f64).floor().clamp(0.0, (length - 1) as f64) as usize)
 }
 
 fn fallback_word_bank_json() -> Value {
@@ -265,7 +277,7 @@ fn fallback_word_bank_json() -> Value {
     }).collect())
 }
 
-fn select_fallback_entry(payload: &Value) -> Value {
+fn select_fallback_entry(payload: &Value) -> Result<Value, String> {
     let used = normalized_used_answers(payload);
     let all: Vec<Value> = FALLBACK_WORD_BANK.iter().map(|(answer, definition)| {
         json!({
@@ -281,14 +293,13 @@ fn select_fallback_entry(payload: &Value) -> Value {
         )))
         .collect();
     let pool: Vec<&Value> = if available.is_empty() { all.iter().collect() } else { available };
-    pool.get(sampled_index(pool.len(), payload.get("sample").unwrap_or(&Value::Null)))
-        .map(|entry| (*entry).clone())
-        .unwrap_or(Value::Null)
+    let index = sampled_index(pool.len(), payload.get("sample"))?;
+    Ok(pool.get(index).map(|entry| (*entry).clone()).unwrap_or(Value::Null))
 }
 
-fn select_api_entry(payload: &Value) -> Value {
+fn select_api_entry(payload: &Value) -> Result<Value, String> {
     let Some(entries) = payload.get("entries").and_then(Value::as_array) else {
-        return Value::Null;
+        return Ok(Value::Null);
     };
     let used = normalized_used_answers(payload);
     let available: Vec<&Value> = entries.iter().filter(|item| {
@@ -299,12 +310,10 @@ fn select_api_entry(payload: &Value) -> Value {
             .unwrap_or("");
         !used.contains(&normalize_answer(key))
     }).collect();
-    available.get(sampled_index(
-        available.len(),
-        payload.get("sample").unwrap_or(&Value::Null)
-    )).map(|item| {
+    let index = sampled_index(available.len(), payload.get("sample"))?;
+    Ok(available.get(index).map(|item| {
         item.get("entry").cloned().unwrap_or_else(|| (*item).clone())
-    }).unwrap_or(Value::Null)
+    }).unwrap_or(Value::Null))
 }
 
 fn extract_suggestion_words(payload: &Value) -> Value {
@@ -396,15 +405,21 @@ pub fn format_puzzle_letters(value: &str) -> Vec<String> {
     letters
 }
 
-fn shuffle_puzzle_letters_once(letters: &[String], samples: &[Value]) -> Vec<String> {
+fn shuffle_puzzle_letters_once(
+    letters: &[String],
+    samples: Option<&Vec<Value>>,
+) -> Result<Vec<String>, String> {
     let mut shuffled = letters.to_vec();
     let mut sample_index = 0usize;
 
     for index in (1..shuffled.len()).rev() {
-        let sample = samples.get(sample_index)
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite())
-            .unwrap_or(0.0);
+        let sample = match samples {
+            Some(items) => items.get(sample_index)
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite())
+                .unwrap_or(0.0),
+            None => random_sample()?,
+        }.clamp(0.0, 1.0);
         let target = (sample * (index + 1) as f64)
             .floor()
             .clamp(0.0, index as f64) as usize;
@@ -412,7 +427,7 @@ fn shuffle_puzzle_letters_once(letters: &[String], samples: &[Value]) -> Vec<Str
         sample_index += 1;
     }
 
-    shuffled
+    Ok(shuffled)
 }
 
 fn remaining_seconds(session: &Value, now: i64) -> i64 {
@@ -460,10 +475,10 @@ impl GhepchuServiceStore {
 
         match operation {
             "suggestion_prefixes" => Ok(suggestion_prefixes_json()),
-            "select_suggestion_prefixes" => Ok(select_suggestion_prefixes(&payload)),
+            "select_suggestion_prefixes" => Ok(select_suggestion_prefixes(&payload)?),
             "fallback_word_bank" => Ok(fallback_word_bank_json()),
-            "select_fallback_entry" => Ok(select_fallback_entry(&payload)),
-            "select_api_entry" => Ok(select_api_entry(&payload)),
+            "select_fallback_entry" => Ok(select_fallback_entry(&payload)?),
+            "select_api_entry" => Ok(select_api_entry(&payload)?),
             "extract_suggestion_words" => Ok(extract_suggestion_words(
                 payload.get("payload").unwrap_or(&Value::Null)
             )),
@@ -486,11 +501,8 @@ impl GhepchuServiceStore {
                     .map(|items| items.iter().filter_map(Value::as_str)
                         .map(str::to_string).collect::<Vec<_>>())
                     .unwrap_or_default();
-                let samples = payload.get("samples")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                Ok(json!(shuffle_puzzle_letters_once(&letters, &samples)))
+                let samples = payload.get("samples").and_then(Value::as_array);
+                Ok(json!(shuffle_puzzle_letters_once(&letters, samples)?))
             }
             "reserve_start" => {
                 if thread_id.is_empty() || player_id.is_empty() {
@@ -868,7 +880,44 @@ mod tests {
     }
 
     #[test]
-    fn builds_compatible_puzzle_payloads_from_dictionary_entries() {
+    fn builds_compatible_puzzle_payloads_from_dictionary_entries() {    #[test]
+    fn random_game_choices_use_rust_entropy_when_samples_are_not_injected() {
+        let mut store = GhepchuServiceStore::default();
+
+        let shuffled = store.execute("shuffle_once", json!({
+            "letters": ["T", "r", "í", "T", "u", "ệ"]
+        })).unwrap();
+        let mut actual: Vec<String> = shuffled.as_array().unwrap().iter()
+            .filter_map(Value::as_str).map(str::to_string).collect();
+        let mut expected = vec!["T", "r", "í", "T", "u", "ệ"]
+            .into_iter().map(str::to_string).collect::<Vec<_>>();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
+
+        let selected = store.execute("select_fallback_entry", json!({
+            "usedAnswers": ["trítuệ"]
+        })).unwrap();
+        assert!(selected.is_object());
+        assert_ne!(normalize_answer(&text(&selected, "answer")), "trítuệ");
+
+        let selected_api = store.execute("select_api_entry", json!({
+            "entries": [
+                {"key":"trítuệ","entry":{"answer":"trí tuệ"}},
+                {"key":"họcsinh","entry":{"answer":"học sinh"}}
+            ],
+            "usedAnswers": ["trí tuệ"]
+        })).unwrap();
+        assert_eq!(selected_api["answer"], "học sinh");
+
+        let prefixes = store.execute("select_suggestion_prefixes", json!({"limit": 8})).unwrap();
+        let values: Vec<String> = prefixes.as_array().unwrap().iter()
+            .filter_map(Value::as_str).map(str::to_string).collect();
+        assert_eq!(values.len(), 8);
+        assert_eq!(values.iter().collect::<HashSet<_>>().len(), 8);
+    }
+
+
         let mut store = GhepchuServiceStore::default();
         let puzzle = store.execute("build_puzzle", json!({
             "entry": {

@@ -71,7 +71,36 @@ test("starts a 90-second round from Vietnamese dictionary API and shuffles initi
   );
 });
 
-test("suggest endpoint accepts phrases with multiple words and rejects single words", () => {
+test("suggest endpoint accepts phrases with multiple words and rejects single words", () => {test("Ghép Chữ default puzzle entropy is generated in Rust", async t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Ghép Chữ service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  game.clearDictionaryCache();
+  const originalRandom = Math.random;
+  Math.random = () => { throw new Error("default Ghép Chữ entropy must not use JavaScript Math.random"); };
+  try {
+    const result = await game.start(
+      "ghepchu-rust-entropy",
+      "entropy-player",
+      "Player",
+      "",
+      { now: 1_000, getJson: mockDictionary }
+    );
+    assert.equal(result.ok, true);
+    const expected = game.formatPuzzleLetters(result.session.puzzle.answer).slice().sort();
+    const actual = result.session.puzzle.letters.slice().sort();
+    assert.deepEqual(actual, expected);
+  } finally {
+    Math.random = originalRandom;
+    game.remove("ghepchu-rust-entropy");
+    game.clearDictionaryCache();
+  }
+});
+
+
   const words = game.extractSuggestionWords({
     suggestions: ["trí tuệ", "học sinh", "xin", "a", "mặt trời"]
   });

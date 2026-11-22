@@ -147,42 +147,33 @@ function formatPuzzleLetters(answer) {
   return marked;
 }
 
-function shuffleLetters(answer, random = Math.random) {
+function randomize(items, random) {
+  const result = Array.isArray(items) ? items.slice() : [];
+  if (result.length < 2) return result;
+
+  const payload = { letters: result };
+  if (typeof random === "function") {
+    payload.samples = Array.from({ length: result.length - 1 }, () => Number(random()));
+  }
+  const native = tryNativeGhepchuHelper("shuffle_once", payload);
+  if (native.used && Array.isArray(native.value)) return native.value.map(String);
+
+  const nextRandom = typeof random === "function" ? random : Math.random;
+  for (let index = result.length - 1; index > 0; index -= 1) {
+    const target = Math.max(0, Math.min(index, Math.floor(nextRandom() * (index + 1))));
+    [result[index], result[target]] = [result[target], result[index]];
+  }
+  return result;
+}
+
+function shuffleLetters(answer, random) {
   const letters = formatPuzzleLetters(answer);
   if (letters.length < 2) return letters;
-
-  const diagnostics = nativeCore?.getGhepchuServiceDiagnostics?.();
-  if (diagnostics?.active) {
-    for (let attempt = 0; attempt < 16; attempt++) {
-      const samples = [];
-      for (let i = letters.length - 1; i > 0; i--) samples.push(random());
-      const native = tryNativeGhepchuHelper("shuffle_once", { letters, samples });
-      if (!native.used || !Array.isArray(native.value)) break;
-      const shuffled = native.value.map(String);
-      if (shuffled.join("") !== letters.join("")) return shuffled;
-    }
-    return letters.slice(1).concat(letters[0]);
-  }
-
-  let shuffled = letters.slice();
-  for (let attempt = 0; attempt < 16; attempt++) {
-    shuffled = letters.slice();
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.max(0, Math.min(i, Math.floor(random() * (i + 1))));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const shuffled = randomize(letters, random);
     if (shuffled.join("") !== letters.join("")) return shuffled;
   }
   return letters.slice(1).concat(letters[0]);
-}
-
-function randomize(items, random = Math.random) {
-  const result = items.slice();
-  for (let i = result.length - 1; i > 0; i--) {
-    const j = Math.max(0, Math.min(i, Math.floor(random() * (i + 1))));
-    [result[i], result[j]] = [result[j], result[i]];
-  }
-  return result;
 }
 
 function extractSuggestionWords(payload) {
@@ -289,14 +280,17 @@ async function lookupVietnameseWord(word, options = {}) {
 async function refreshApiWordPool(options = {}) {
   if (refreshPromise) return refreshPromise;
   refreshPromise = (async () => {
-    const random = options.random || Math.random;
+    const random = typeof options.random === "function" ? options.random : null;
     let prefixes;
     if (nativeCore?.getGhepchuServiceDiagnostics?.().active) {
-      const samples = Array.from({ length: Math.max(0, PREFIXES.length - 1) }, () => random());
-      const nativePrefixes = tryNativeGhepchuHelper("select_suggestion_prefixes", {
-        samples,
-        limit: API_PREFIX_ATTEMPTS
-      });
+      const payload = { limit: API_PREFIX_ATTEMPTS };
+      if (random) {
+        payload.samples = Array.from(
+          { length: Math.max(0, PREFIXES.length - 1) },
+          () => Number(random())
+        );
+      }
+      const nativePrefixes = tryNativeGhepchuHelper("select_suggestion_prefixes", payload);
       prefixes = nativePrefixes.used && Array.isArray(nativePrefixes.value)
         ? nativePrefixes.value.map(String)
         : randomize(PREFIXES, random).slice(0, API_PREFIX_ATTEMPTS);
@@ -402,30 +396,31 @@ function getDictionaryStats() {
   };
 }
 
-function takePuzzleEntry(session, random = Math.random) {
+function takePuzzleEntry(session, random) {
   const entries = [...apiWordPool.entries()];
   if (!entries.length) return null;
 
-  const native = tryNativeGhepchuHelper("select_api_entry", {
+  const payload = {
     entries: entries.map(([key, entry]) => ({ key, entry })),
-    usedAnswers: Array.from(session.usedAnswers || [], String),
-    sample: random()
-  });
+    usedAnswers: Array.from(session.usedAnswers || [], String)
+  };
+  if (typeof random === "function") payload.sample = Number(random());
+  const native = tryNativeGhepchuHelper("select_api_entry", payload);
   if (native.used) return native.value && typeof native.value === "object"
     ? native.value
     : null;
 
   const available = entries.filter(([key]) => !session.usedAnswers.has(key));
   if (!available.length) return null;
-  const index = Math.max(0, Math.min(available.length - 1, Math.floor(random() * available.length)));
+  const nextRandom = typeof random === "function" ? random : Math.random;
+  const index = Math.max(0, Math.min(available.length - 1, Math.floor(nextRandom() * available.length)));
   return available[index][1];
 }
 
-function takeFallbackEntry(session, random = Math.random) {
-  const native = tryNativeGhepchuHelper("select_fallback_entry", {
-    usedAnswers: Array.from(session.usedAnswers || [], String),
-    sample: random()
-  });
+function takeFallbackEntry(session, random) {
+  const payload = { usedAnswers: Array.from(session.usedAnswers || [], String) };
+  if (typeof random === "function") payload.sample = Number(random());
+  const native = tryNativeGhepchuHelper("select_fallback_entry", payload);
   if (native.used && native.value && typeof native.value === "object") {
     return native.value;
   }
@@ -434,7 +429,8 @@ function takeFallbackEntry(session, random = Math.random) {
     !session.usedAnswers.has(normalizeAnswer(item.answer))
   );
   const pool = available.length ? available : FALLBACK_WORD_BANK;
-  const index = Math.max(0, Math.min(pool.length - 1, Math.floor(random() * pool.length)));
+  const nextRandom = typeof random === "function" ? random : Math.random;
+  const index = Math.max(0, Math.min(pool.length - 1, Math.floor(nextRandom() * pool.length)));
   const item = pool[index];
   return {
     answer: normalizePhrase(item.answer),
@@ -445,7 +441,7 @@ function takeFallbackEntry(session, random = Math.random) {
 }
 
 function preparePuzzle(session, options = {}) {
-  const random = options.random || Math.random;
+  const random = typeof options.random === "function" ? options.random : null;
   let selected = takePuzzleEntry(session, random);
 
   // Never block a player's answer or a new round on dictionary network calls.
