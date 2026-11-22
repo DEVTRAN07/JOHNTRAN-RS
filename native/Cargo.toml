@@ -13,7 +13,7 @@ members = [
 exclude = ["text-style-rs", "canvas-rs", "ffmpeg-rs"]
 
 [workspace.dependencies]
-napi = { version = "2" }
+napi = { version = "2", features = ["serde-json"] }
 napi-derive = { version = "2" }
 
 [profile.release]

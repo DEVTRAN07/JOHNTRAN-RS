@@ -11,6 +11,31 @@ pub struct GroupStateSnapshot {
     pub bot_enabled: bool,
 }
 
+fn storage_normalize_store_value(
+    parsed: Value,
+    table_names: &[String],
+) -> napi::Result<Value> {
+    let Some(input) = parsed.as_object() else {
+        return Err(napi::Error::from_reason("Cấu trúc database JSON không hợp lệ"));
+    };
+
+    let mut output = Map::new();
+    for name in table_names {
+        let value = input.get(name).cloned().unwrap_or(Value::Null);
+        if !value.is_null() && !value.is_object() {
+            return Err(napi::Error::from_reason(format!(
+                "Bảng {name} không phải object hợp lệ"
+            )));
+        }
+        output.insert(name.clone(), if value.is_null() {
+            Value::Object(Map::new())
+        } else {
+            value
+        });
+    }
+    Ok(Value::Object(output))
+}
+
 #[napi]
 pub fn storage_normalize_store_data(
     input_json: String,
@@ -18,26 +43,8 @@ pub fn storage_normalize_store_data(
 ) -> napi::Result<String> {
     let parsed: Value = serde_json::from_str(&input_json)
         .map_err(|_| napi::Error::from_reason("Cấu trúc database JSON không hợp lệ"))?;
-    let Some(input) = parsed.as_object() else {
-        return Err(napi::Error::from_reason("Cấu trúc database JSON không hợp lệ"));
-    };
-
-    let mut output = Map::new();
-    for name in table_names {
-        let value = input.get(&name).cloned().unwrap_or(Value::Null);
-        if !value.is_null() && !value.is_object() {
-            return Err(napi::Error::from_reason(format!(
-                "Bảng {name} không phải object hợp lệ"
-            )));
-        }
-        output.insert(name, if value.is_null() {
-            Value::Object(Map::new())
-        } else {
-            value
-        });
-    }
-
-    serde_json::to_string(&Value::Object(output))
+    let output = storage_normalize_store_value(parsed, &table_names)?;
+    serde_json::to_string(&output)
         .map_err(|error| napi::Error::from_reason(error.to_string()))
 }
 
@@ -54,6 +61,82 @@ pub fn storage_count_store_records(
         .map(Map::len)
         .sum::<usize>();
     Ok(count.min(u32::MAX as usize) as u32)
+}
+
+
+#[napi]
+pub struct NativeJsonStoreWriter {
+    target_path: String,
+    data: Value,
+}
+
+#[napi]
+impl NativeJsonStoreWriter {
+    #[napi(constructor)]
+    pub fn new(target_path: String, table_names: Vec<String>) -> napi::Result<Self> {
+        let parsed = match fs::read_to_string(&target_path) {
+            Ok(contents) => serde_json::from_str::<Value>(&contents)
+                .map_err(|error| napi::Error::from_reason(format!("parse JSON store: {error}")))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+            Err(error) => return Err(napi::Error::from_reason(format!("read JSON store: {error}"))),
+        };
+        let data = storage_normalize_store_value(parsed, &table_names)?;
+        Ok(Self { target_path, data })
+    }
+
+    #[napi(js_name = "applySet")]
+    pub fn apply_set(&mut self, table: String, key: String, record: Value) -> napi::Result<()> {
+        if table.is_empty() || key.is_empty() {
+            return Err(napi::Error::from_reason("JSON writer received an invalid mutation"));
+        }
+        let root = self.data.as_object_mut()
+            .ok_or_else(|| napi::Error::from_reason("JSON writer root is not an object"))?;
+        let table_data = root.entry(table).or_insert_with(|| Value::Object(Map::new()));
+        if !table_data.is_object() {
+            *table_data = Value::Object(Map::new());
+        }
+        table_data.as_object_mut()
+            .expect("table was normalized to an object")
+            .insert(key, record);
+        Ok(())
+    }
+
+    #[napi(js_name = "applyDelete")]
+    pub fn apply_delete(&mut self, table: String, key: String) -> napi::Result<()> {
+        if table.is_empty() || key.is_empty() {
+            return Err(napi::Error::from_reason("JSON writer received an invalid mutation"));
+        }
+        let root = self.data.as_object_mut()
+            .ok_or_else(|| napi::Error::from_reason("JSON writer root is not an object"))?;
+        let table_data = root.entry(table).or_insert_with(|| Value::Object(Map::new()));
+        if !table_data.is_object() {
+            *table_data = Value::Object(Map::new());
+        }
+        table_data.as_object_mut()
+            .expect("table was normalized to an object")
+            .remove(&key);
+        Ok(())
+    }
+
+    #[napi(js_name = "entryCount")]
+    pub fn entry_count(&self) -> u32 {
+        self.data.as_object()
+            .map(|tables| tables.len().min(u32::MAX as usize) as u32)
+            .unwrap_or(0)
+    }
+
+    #[napi(js_name = "exportSnapshot")]
+    pub fn export_snapshot(&self) -> napi::Result<String> {
+        serde_json::to_string(&self.data)
+            .map_err(|error| napi::Error::from_reason(format!("serialize JSON store snapshot: {error}")))
+    }
+
+    #[napi]
+    pub fn flush(&self, temporary_path: String) -> napi::Result<bool> {
+        let serialized = serde_json::to_string_pretty(&self.data)
+            .map_err(|error| napi::Error::from_reason(format!("serialize JSON store: {error}")))?;
+        storage_write_atomic(self.target_path.clone(), temporary_path, serialized)
+    }
 }
 
 
@@ -1821,6 +1904,38 @@ mod storage_schema_tests {
             0
         );
     }
+    #[test]
+    fn native_writer_loads_normalizes_mutates_and_flushes_its_owned_snapshot() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "johntran-native-writer-{}-{nonce}", std::process::id()
+        ));
+        let target = directory.join("store.json");
+        let temporary = directory.join("store.json.worker.tmp");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&target, r#"{"Users":{"legacy":{"balance":10}}}"#).unwrap();
+
+        let mut writer = NativeJsonStoreWriter::new(
+            target.to_string_lossy().into_owned(),
+            vec!["Users".to_string(), "Threads".to_string()]
+        ).unwrap();
+        assert_eq!(writer.entry_count(), 2);
+        writer.apply_set("Users".to_string(), "fresh".to_string(), json!({
+            "data":{"balance":99},"source":"rust"
+        })).unwrap();
+        writer.apply_delete("Users".to_string(), "legacy".to_string()).unwrap();
+        assert!(writer.flush(temporary.to_string_lossy().into_owned()).unwrap());
+
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(saved["Users"]["fresh"]["data"]["balance"], 99);
+        assert!(saved["Users"].get("legacy").is_none());
+        assert_eq!(saved["Threads"], json!({}));
+        assert!(!temporary.exists());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
     #[test]
     fn atomic_writer_replaces_existing_file_from_a_temporary_sibling() {
         use std::time::{SystemTime, UNIX_EPOCH};

@@ -475,11 +475,13 @@ function getStorageSchemaDiagnostics() {
     return typeof domainCoreNative.mod?.[operation] === "function" ||
       typeof domainCoreNative.mod?.[camelName] === "function";
   });
+  const writerClassAvailable = typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function";
   const enabled = process.env.JT_RUST_STORAGE_SCHEMA !== "0";
   return {
     loaded: domainCoreNative.ok,
     enabled,
-    active: enabled && domainCoreNative.ok && complete,
+    active: enabled && domainCoreNative.ok && complete && writerClassAvailable,
+    writerClassAvailable,
     exports: domainCoreNative.ok ? Object.keys(domainCoreNative.mod || {}) : [],
     lastError: storageSchemaLastError,
     loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
@@ -1239,6 +1241,9 @@ const nativeApi = {
   getGroupStateDiagnostics,
   tryStorageSchemaOperation,
   getStorageSchemaDiagnostics,
+  NativeJsonStoreWriter: typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function"
+    ? domainCoreNative.mod.NativeJsonStoreWriter
+    : null,
   tryRequesterOperation,
   getRequesterGreetingDiagnostics,
   tryAntiProtectionOperation,
