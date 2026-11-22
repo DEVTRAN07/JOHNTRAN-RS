@@ -1007,13 +1007,26 @@ async function sendPrivateHand(api, room, item, hand, turn = false) {
 
 function scheduleRoomTurn(api, Users, Threads, room) {
   if (!room || room.status !== "playing" || !room.turnUid) return false;
-  return game.watchTurn(room.threadId, ({ uid, player, playedCount }) =>
-    withRoomActionLock(room.threadId, async () => {
+  return game.watchTurn(room.threadId, ({
+    uid, player, playedCount, turnVersion, roomId, gameToken
+  }) => withRoomActionLock(room.threadId, async () => {
       const current = game.get(room.threadId);
-      if (!current || current !== room || current.status !== "playing" ||
+      if (!current || current.status !== "playing" ||
           current.turnUid !== uid || current.playedCount !== playedCount) return;
 
-      const action = game.timeoutTurn(room.threadId, uid);
+      const hasRustTurnTicket = Number.isFinite(Number(turnVersion)) &&
+        Boolean(roomId) && Boolean(gameToken);
+      if (hasRustTurnTicket && (
+        Number(current._turnVersion) !== Number(turnVersion) ||
+        String(current.id || "") !== String(roomId) ||
+        String(current.gameToken || "") !== String(gameToken)
+      )) return;
+      if (!hasRustTurnTicket && current !== room) return;
+
+      const expected = hasRustTurnTicket
+        ? { turnVersion, roomId, gameToken, playedCount }
+        : null;
+      const action = game.timeoutTurn(room.threadId, uid, expected);
       if (!action.ok) {
         console.warn("[TLMN_TIMEOUT]", action.code);
         return;
@@ -1458,10 +1471,11 @@ async function createAiPractice(context) {
 function scheduleLobbyCleanup(context, room, timeoutMs) {
   if (!room?.threadId) return false;
   const { api, Users, Threads, event } = context;
-  return game.watchLobby(room.threadId, async () =>
+  return game.watchLobby(room.threadId, async ({ gameToken } = {}) =>
     withRoomActionLock(room.threadId, async () => {
       const current = game.get(room.threadId);
       if (!current || current.id !== room.id || current.status !== "waiting") return;
+      if (gameToken && String(current.gameToken || "") !== String(gameToken)) return;
       const refunded = await refundRoomWallets(
         Users, current, () => persistRoom(Threads, current.threadId)
       );

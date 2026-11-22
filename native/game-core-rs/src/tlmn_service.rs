@@ -1448,10 +1448,19 @@ impl TlmnServiceStore {
         Some(room)
     }
 
-    fn save_room(&mut self, room: Value) -> Value {
+    fn save_room(&mut self, mut room: Value) -> Value {
         let thread_id = text(&room, "threadId");
         let code = text(&room, "id");
         if !thread_id.is_empty() && valid_code(&code) {
+            let version = if let Some(previous) = self.rooms_by_group.get(&thread_id) {
+                let previous_version = integer(previous, "_turnVersion", 0);
+                let turn_changed = text(previous, "turnUid") != text(&room, "turnUid");
+                let transitioned = previous_version.saturating_add(if turn_changed { 1 } else { 0 });
+                transitioned.max(integer(&room, "_turnVersion", transitioned))
+            } else {
+                integer(&room, "_turnVersion", 0)
+            };
+            room["_turnVersion"] = json!(version);
             if let Some(old) = self.rooms_by_group.get(&thread_id) {
                 let old_code = text(old, "id");
                 if old_code != code { self.threads_by_code.remove(&old_code); }
@@ -1625,10 +1634,50 @@ impl TlmnServiceStore {
                 }
                 Ok(result)
             }
+            "validate_turn_timeout" => {
+                let Some(room) = self.rooms_by_group.get(&thread_id) else {
+                    return Ok(Value::Null);
+                };
+                let expected_version = integer(&payload, "expectedTurnVersion", -1);
+                let expected_played = integer(&payload, "expectedPlayedCount", -1);
+                let valid = text(room, "status") == "playing" &&
+                    expected_version >= 0 &&
+                    integer(room, "_turnVersion", -2) == expected_version &&
+                    integer(room, "playedCount", -1) == expected_played &&
+                    text(room, "turnUid") == text(&payload, "expectedTurnUid") &&
+                    text(room, "id") == text(&payload, "expectedRoomId") &&
+                    text(room, "gameToken") == text(&payload, "expectedGameToken");
+                Ok(if valid { room.clone() } else { Value::Null })
+            }
+            "validate_lobby_timeout" => {
+                let Some(room) = self.rooms_by_group.get(&thread_id) else {
+                    return Ok(Value::Null);
+                };
+                let valid = text(room, "status") == "waiting" &&
+                    text(room, "id") == text(&payload, "expectedRoomId") &&
+                    text(room, "gameToken") == text(&payload, "expectedGameToken") &&
+                    integer(room, "createdAt", 0) == integer(&payload, "expectedCreatedAt", -1);
+                Ok(if valid { room.clone() } else { Value::Null })
+            }
             "timeout" => {
                 let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
                     return Ok(fail("NO_GAME"));
                 };
+                if payload.get("expectedTurnVersion").is_some() {
+                    let expected_version = integer(&payload, "expectedTurnVersion", -1);
+                    let expected_played = integer(&payload, "expectedPlayedCount", -1);
+                    let uid = text(&payload, "uid");
+                    if expected_version < 0 ||
+                        text(&room, "status") != "playing" ||
+                        text(&room, "turnUid") != uid ||
+                        integer(&room, "_turnVersion", -2) != expected_version ||
+                        integer(&room, "playedCount", -1) != expected_played ||
+                        text(&room, "id") != text(&payload, "expectedRoomId") ||
+                        text(&room, "gameToken") != text(&payload, "expectedGameToken")
+                    {
+                        return Ok(fail("NO_TURN"));
+                    }
+                }
                 let result = timeout_room(&mut room, &text(&payload, "uid"));
                 if result.get("ok").and_then(Value::as_bool) == Some(true) {
                     self.save_room(room);
@@ -1780,6 +1829,80 @@ mod tests {
             "owner": {"uid":"p1","name":"Player 1"},
             "bet": 5000, "mode":"nhatnhi", "now":1000
         })).unwrap()
+    }
+
+    #[test]
+    fn turn_timeout_ticket_rejects_an_old_turn_after_owner_cycles_back() {
+        let mut store = TlmnServiceStore::default();
+        prepare_playing_room(&mut store, "tlmn-timeout-version", "12345");
+        let initial = store.execute("get", json!({"threadId":"tlmn-timeout-version"})).unwrap();
+        let uid = text(&initial, "turnUid");
+        let version = integer(&initial, "_turnVersion", -1);
+        let played = integer(&initial, "playedCount", -1);
+        let old_ticket = json!({
+            "threadId":"tlmn-timeout-version",
+            "expectedTurnUid":uid,
+            "expectedRoomId":"12345",
+            "expectedGameToken":"token-tlmn-timeout-version",
+            "expectedTurnVersion":version,
+            "expectedPlayedCount":played
+        });
+        assert!(!store.execute("validate_turn_timeout", old_ticket.clone()).unwrap().is_null());
+
+        let mut changed = store.execute("get", json!({"threadId":"tlmn-timeout-version"})).unwrap();
+        changed["turnUid"] = json!("p2");
+        store.execute("replace", json!({"threadId":"tlmn-timeout-version","room":changed})).unwrap();
+        let mut returned = store.execute("get", json!({"threadId":"tlmn-timeout-version"})).unwrap();
+        returned["turnUid"] = json!(uid);
+        store.execute("replace", json!({"threadId":"tlmn-timeout-version","room":returned})).unwrap();
+
+        let current = store.execute("get", json!({"threadId":"tlmn-timeout-version"})).unwrap();
+        assert_eq!(text(&current, "turnUid"), uid);
+        assert_eq!(integer(&current, "playedCount", -1), played);
+        assert!(integer(&current, "_turnVersion", -1) > version);
+        assert!(store.execute("validate_turn_timeout", old_ticket.clone()).unwrap().is_null());
+
+        let stale_action = store.execute("timeout", json!({
+            "threadId":"tlmn-timeout-version",
+            "uid":uid,
+            "expectedRoomId":"12345",
+            "expectedGameToken":"token-tlmn-timeout-version",
+            "expectedTurnVersion":version,
+            "expectedPlayedCount":played
+        })).unwrap();
+        assert_eq!(stale_action["code"], "NO_TURN");
+    }
+
+    #[test]
+    fn lobby_timeout_rejects_a_recreated_room_with_same_code_and_new_token() {
+        let mut store = TlmnServiceStore::default();
+        create(&mut store, "tlmn-lobby-version", "12345");
+        let old = store.execute("get", json!({"threadId":"tlmn-lobby-version"})).unwrap();
+        let old_ticket = json!({
+            "threadId":"tlmn-lobby-version",
+            "expectedRoomId":"12345",
+            "expectedGameToken":text(&old,"gameToken"),
+            "expectedCreatedAt":integer(&old,"createdAt",0)
+        });
+        assert!(!store.execute("validate_lobby_timeout", old_ticket.clone()).unwrap().is_null());
+
+        store.execute("remove", json!({"threadId":"tlmn-lobby-version"})).unwrap();
+        store.execute("create", json!({
+            "threadId":"tlmn-lobby-version",
+            "id":"12345",
+            "gameToken":"fresh-tlmn-token",
+            "owner":{"uid":"p1","name":"Player 1"},
+            "now":2_000
+        })).unwrap();
+        assert!(store.execute("validate_lobby_timeout", old_ticket).unwrap().is_null());
+
+        let valid = store.execute("validate_lobby_timeout", json!({
+            "threadId":"tlmn-lobby-version",
+            "expectedRoomId":"12345",
+            "expectedGameToken":"fresh-tlmn-token",
+            "expectedCreatedAt":2_000
+        })).unwrap();
+        assert_eq!(valid["gameToken"], "fresh-tlmn-token");
     }
 
     #[test]
