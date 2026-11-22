@@ -1198,3 +1198,46 @@ mod tests {
         let mut room = store.execute("get", json!({"threadId":"g3"})).unwrap();
         room["hands"] = json!({
             "p1":[card(4.0,"b"),card(9.0,"b")],
+            "p2":[card(7.0,"b")]
+        });
+        room["turnUid"] = json!("p1");
+        room["playedByUid"] = json!({"p1":1});
+        room["stake"] = json!(100);
+        room["cancelPending"] = json!(true);
+        store.execute("replace", json!({"threadId":"g3","room":room})).unwrap();
+        let rejected = store.execute("play", json!({
+            "threadId":"g3","uid":"p1","cards":[card(4.0,"b")],"now":5_000
+        })).unwrap();
+        assert_eq!(rejected["code"], "CANCEL_PENDING");
+
+        let mut room = store.execute("get", json!({"threadId":"g3"})).unwrap();
+        room["cancelPending"] = json!(false);
+        store.execute("replace", json!({"threadId":"g3","room":room})).unwrap();
+        let played = store.execute("play", json!({
+            "threadId":"g3","uid":"p1","cards":[card(4.0,"b")],"now":6_000
+        })).unwrap();
+        assert_eq!(played["ok"], true);
+        assert_eq!(played["state"]["baoOneViolations"][0]["amount"], 300);
+    }
+
+    #[test]
+    fn finish_runs_rust_settlement_and_tracks_previous_winner() {
+        let mut store = SamServiceStore::default();
+        start_room(&mut store, "g4", "12348");
+        let mut room = store.execute("get", json!({"threadId":"g4"})).unwrap();
+        room["hands"] = json!({"p1": [], "p2":[card(15.0,"b"),card(3.0,"b")]});
+        room["playedByUid"] = json!({"p2":1});
+        room["stake"] = json!(10);
+        room["winnerUid"] = json!("p1");
+        store.execute("replace", json!({"threadId":"g4","room":room})).unwrap();
+        let result = store.execute("finish", json!({
+            "threadId":"g4","winnerUid":"p1","reason":"normal","now":9_000
+        })).unwrap();
+        assert_eq!(result["room"]["status"], "finished");
+        assert_eq!(result["room"]["settlement"]["transfers"][0]["amount"], 160);
+        let next = store.execute("create", json!({
+            "threadId":"g4","id":"12349","gameToken":"new","owner":{"uid":"p1"},"now":10_000
+        })).unwrap();
+        assert_eq!(next["state"]["previousWinnerUid"], "p1");
+    }
+}
