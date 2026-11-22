@@ -135,20 +135,19 @@ async function addSoloPromptReaction(api, event, session, icon) {
 function scheduleSoloTurn(api, event, session) {
   clearSoloTurnTimers(session.threadId);
   const key = String(session.threadId);
-  const token = Number(session.soloTurnToken || 0) + 1;
-  session.soloTurnToken = token;
-  session.soloTurnStartedAt = Date.now();
-  session.soloTurnEndsAt = session.soloTurnStartedAt + SOLO_TURN_MS;
-  const deadline = session.soloTurnEndsAt;
+  const turn = game.beginSoloTurn(key, Date.now(), SOLO_TURN_MS);
+  if (!turn?.ok) return;
+  const token = Number(turn.token);
+  const deadline = Number(turn.endsAt);
   const promptResponse = session.lastBotResponse;
   const timers = [];
   soloTurnTimers.set(key, timers);
 
-  const isCurrentTurn = () =>
-    game.get(key) === session &&
-    session.status === "active" &&
-    session.soloTurnToken === token &&
-    session.lastBotResponse === promptResponse;
+  const isCurrentTurn = () => {
+    if (game.get(key) !== session || session.status !== "active" ||
+        session.lastBotResponse !== promptResponse) return false;
+    return game.checkSoloTurn(key, token, Date.now()).current === true;
+  };
 
   const schedule = (delay, callback) => {
     const timer = setTimeout(callback, Math.max(0, delay));
@@ -169,9 +168,10 @@ function scheduleSoloTurn(api, event, session) {
 
   const checkExpiry = async () => {
     if (!isCurrentTurn()) return;
-    const remaining = deadline - Date.now();
-    if (remaining > 0 || session.processing) {
-      schedule(Math.max(100, remaining > 0 ? remaining : 250), checkExpiry);
+    const state = game.checkSoloTurn(key, token, Date.now());
+    if (!state.current) return;
+    if (state.remainingMs > 0 || state.processing) {
+      schedule(Math.max(100, state.remainingMs > 0 ? state.remainingMs : 250), checkExpiry);
       return;
     }
     await finishSoloTimeout(api, event, session);
@@ -240,13 +240,14 @@ async function finishSoloLoss(api, event, session, reason = "Bạn đã sai 3 l�
 }
 
 async function registerSoloMistake(api, event, session, reason) {
-  session.soloWrongAttempts = Math.max(0, Number(session.soloWrongAttempts) || 0) + 1;
-  if (session.soloWrongAttempts >= SOLO_MAX_WRONG) {
+  const result = game.registerSoloMistake(session.threadId, SOLO_MAX_WRONG);
+  if (!result?.ok) return true;
+  if (result.lost) {
     await finishSoloLoss(api, event, session, reason + " Đã đủ 3 lần sai.");
     return true;
   }
   await send(api, event,
-    "❌ " + reason + " Sai **" + session.soloWrongAttempts + "/" + SOLO_MAX_WRONG + "** lần."
+    "❌ " + reason + " Sai **" + result.wrongAttempts + "/" + result.maxWrong + "** lần."
   );
   return true;
 }
@@ -587,7 +588,10 @@ function createSoloBotSession(threadId, uid, name = "Người chơi", random = M
     currentPhrase: opening,
     used: new Set([opening.normalized]),
     history: [opening.display],
-    turnUid: String(uid)
+    turnUid: String(uid),
+    soloWrongAttempts: 0,
+    soloTurnToken: 0,
+    processing: false
   });
   return { ok: true, session };
 }
@@ -711,11 +715,12 @@ async function handleSoloBotText({ api, event, Users, session }) {
   }
 
   const submittedAt = Date.now();
-  if (session.soloTurnEndsAt && submittedAt >= session.soloTurnEndsAt) {
+  const turnState = game.checkSoloTurn(threadId, session.soloTurnToken, submittedAt);
+  if (turnState.current && turnState.expired) {
     await finishSoloTimeout(api, event, session);
     return true;
   }
-  if (session.processing) return true;
+  if (!turnState.current || turnState.processing) return true;
 
   const phrase = noituEngine.parsePhrase(content);
   if (!phrase) {
@@ -735,7 +740,7 @@ async function handleSoloBotText({ api, event, Users, session }) {
     return registerSoloMistake(api, event, session, "Cụm từ này đã được dùng rồi.");
   }
 
-  session.processing = true;
+  if (!game.setSoloProcessing(threadId, true)) return true;
   try {
     const meaning = await noituBotAI.getPhraseMeaning(phrase.display, { timeoutMs: 700 });
     if (game.get(threadId) !== session || session.status !== "active") return true;
@@ -765,7 +770,8 @@ async function handleSoloBotText({ api, event, Users, session }) {
     await send(api, event, "⚠️ Từ điển đang phản hồi chậm. Câu chưa bị tính sai, bạn thử lại nhé!");
     return true;
   } finally {
-    session.processing = false;
+    if (game.get(threadId) === session) game.setSoloProcessing(threadId, false);
+    else session.processing = false;
   }
 }
 

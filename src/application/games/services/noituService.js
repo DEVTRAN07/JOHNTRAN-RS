@@ -169,11 +169,46 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return applySession(key, response.session);
   }
 
+  function beginSoloTurn(threadId, now = Date.now(), durationMs = 60_000) {
+    const key = String(threadId);
+    const response = invoke("solo_begin_turn", { threadId: key, now, durationMs });
+    if (response?.session) applySession(key, response.session);
+    return response;
+  }
+
+  function checkSoloTurn(threadId, token, now = Date.now()) {
+    return invoke("solo_check_turn", {
+      threadId: String(threadId),
+      token: Number(token),
+      now
+    });
+  }
+
+  function setSoloProcessing(threadId, processing) {
+    const key = String(threadId);
+    const response = invoke("solo_set_processing", {
+      threadId: key,
+      processing: Boolean(processing)
+    });
+    if (response?.session) applySession(key, response.session);
+    return Boolean(response?.ok);
+  }
+
+  function registerSoloMistake(threadId, maxWrong = 3) {
+    const key = String(threadId);
+    const response = invoke("solo_register_mistake", {
+      threadId: key,
+      maxWrong
+    });
+    if (response?.session) applySession(key, response.session);
+    return response;
+  }
+
   function getNativeDiagnostics() {
     return nativeCore.getNoituServiceDiagnostics();
   }
 
-  module.exports = { get, start, join, leave, play, pass, stop, update, sessions, getNativeDiagnostics };
+  module.exports = { get, start, join, leave, play, pass, stop, update, beginSoloTurn, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions, getNativeDiagnostics };
 } else {
 "use strict";
 
@@ -218,6 +253,60 @@ function update(threadId, patch = {}) {
   Object.assign(session, patch && typeof patch === "object" ? patch : {});
   return session;
 }
-module.exports = { get, start, join, leave, play, pass, stop, update, sessions };
+function beginSoloTurn(threadId, now = Date.now(), durationMs = 60_000) {
+  const session = get(threadId);
+  if (!session || session.status !== "active" || session.mode !== "solo_bot") {
+    return { ok: false, code: session ? "NOT_SOLO_GAME" : "NO_GAME" };
+  }
+  session.soloTurnToken = Math.max(0, Number(session.soloTurnToken) || 0) + 1;
+  session.soloTurnStartedAt = Number(now);
+  session.soloTurnEndsAt = Number(now) + Math.max(0, Number(durationMs) || 0);
+  session.processing = false;
+  return {
+    ok: true,
+    token: session.soloTurnToken,
+    startedAt: session.soloTurnStartedAt,
+    endsAt: session.soloTurnEndsAt,
+    session
+  };
+}
+function checkSoloTurn(threadId, token, now = Date.now()) {
+  const session = get(threadId);
+  const current = Boolean(session && session.status === "active" && session.mode === "solo_bot" &&
+    Number(session.soloTurnToken) === Number(token));
+  const remainingMs = current ? Math.max(0, Number(session.soloTurnEndsAt || 0) - Number(now)) : 0;
+  return {
+    ok: true,
+    current,
+    expired: current && remainingMs === 0,
+    remainingMs,
+    processing: current && Boolean(session.processing),
+    token: current ? Number(session.soloTurnToken) : Number(session?.soloTurnToken || 0)
+  };
+}
+function setSoloProcessing(threadId, processing) {
+  const session = get(threadId);
+  if (!session || session.status !== "active" || session.mode !== "solo_bot") return false;
+  session.processing = Boolean(processing);
+  return true;
+}
+function registerSoloMistake(threadId, maxWrong = 3) {
+  const session = get(threadId);
+  if (!session || session.status !== "active" || session.mode !== "solo_bot") {
+    return { ok: false, code: session ? "NOT_SOLO_GAME" : "NO_GAME" };
+  }
+  const maximum = Math.max(1, Number(maxWrong) || 3);
+  const wrongAttempts = Math.max(0, Number(session.soloWrongAttempts) || 0) + 1;
+  session.soloWrongAttempts = wrongAttempts;
+  return {
+    ok: true,
+    wrongAttempts,
+    maxWrong: maximum,
+    remainingAttempts: Math.max(0, maximum - wrongAttempts),
+    lost: wrongAttempts >= maximum,
+    session
+  };
+}
+module.exports = { get, start, join, leave, play, pass, stop, update, beginSoloTurn, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions };
 
 }

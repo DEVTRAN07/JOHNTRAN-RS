@@ -10,6 +10,12 @@ fn text_field(value: &Value, key: &str, fallback: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or(fallback).to_string()
 }
 
+fn number_field(value: &Value, key: &str, fallback: i64) -> i64 {
+    value.get(key)
+        .and_then(|item| item.as_i64().or_else(|| item.as_f64().map(|number| number as i64)))
+        .unwrap_or(fallback)
+}
+
 fn failure(code: &str, session: Option<&Value>) -> Value {
     match session {
         Some(session) => json!({ "ok": false, "code": code, "session": session }),
@@ -75,6 +81,96 @@ impl NoituServiceStore {
                 }
                 self.save(updated.clone());
                 Ok(json!({ "result": result, "session": updated, "removed": false }))
+            }
+            "solo_begin_turn" => {
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(failure("NO_GAME", None));
+                };
+                if session.get("status").and_then(Value::as_str) != Some("active")
+                    || session.get("mode").and_then(Value::as_str) != Some("solo_bot")
+                {
+                    return Ok(failure("NOT_SOLO_GAME", Some(&session)));
+                }
+
+                let token = number_field(&session, "soloTurnToken", 0).saturating_add(1);
+                let started_at = number_field(&payload, "now", 0);
+                let duration_ms = number_field(&payload, "durationMs", 60_000).max(0);
+                let ends_at = started_at.saturating_add(duration_ms);
+                session["soloTurnToken"] = json!(token);
+                session["soloTurnStartedAt"] = json!(started_at);
+                session["soloTurnEndsAt"] = json!(ends_at);
+                session["processing"] = json!(false);
+                self.save(session.clone());
+
+                Ok(json!({
+                    "ok": true,
+                    "token": token,
+                    "startedAt": started_at,
+                    "endsAt": ends_at,
+                    "session": session
+                }))
+            }
+            "solo_check_turn" => {
+                let expected_token = number_field(&payload, "token", -1);
+                let now = number_field(&payload, "now", 0);
+                let Some(session) = self.sessions.get(&thread_id) else {
+                    return Ok(json!({
+                        "ok": true, "current": false, "expired": false,
+                        "remainingMs": 0, "processing": false
+                    }));
+                };
+                let current = session.get("status").and_then(Value::as_str) == Some("active")
+                    && session.get("mode").and_then(Value::as_str) == Some("solo_bot")
+                    && number_field(session, "soloTurnToken", 0) == expected_token
+                    && expected_token >= 0;
+                let remaining_ms = number_field(session, "soloTurnEndsAt", 0)
+                    .saturating_sub(now)
+                    .max(0);
+                let processing = session.get("processing").and_then(Value::as_bool).unwrap_or(false);
+                Ok(json!({
+                    "ok": true,
+                    "current": current,
+                    "expired": current && remaining_ms == 0,
+                    "remainingMs": if current { remaining_ms } else { 0 },
+                    "processing": current && processing,
+                    "token": number_field(session, "soloTurnToken", 0)
+                }))
+            }
+            "solo_set_processing" => {
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(failure("NO_GAME", None));
+                };
+                if session.get("status").and_then(Value::as_str) != Some("active")
+                    || session.get("mode").and_then(Value::as_str) != Some("solo_bot")
+                {
+                    return Ok(failure("NOT_SOLO_GAME", Some(&session)));
+                }
+                let processing = payload.get("processing").and_then(Value::as_bool).unwrap_or(false);
+                session["processing"] = json!(processing);
+                self.save(session.clone());
+                Ok(json!({ "ok": true, "processing": processing, "session": session }))
+            }
+            "solo_register_mistake" => {
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(failure("NO_GAME", None));
+                };
+                if session.get("status").and_then(Value::as_str) != Some("active")
+                    || session.get("mode").and_then(Value::as_str) != Some("solo_bot")
+                {
+                    return Ok(failure("NOT_SOLO_GAME", Some(&session)));
+                }
+                let maximum = number_field(&payload, "maxWrong", 3).max(1);
+                let attempts = number_field(&session, "soloWrongAttempts", 0).saturating_add(1);
+                session["soloWrongAttempts"] = json!(attempts);
+                self.save(session.clone());
+                Ok(json!({
+                    "ok": true,
+                    "wrongAttempts": attempts,
+                    "maxWrong": maximum,
+                    "remainingAttempts": maximum.saturating_sub(attempts).max(0),
+                    "lost": attempts >= maximum,
+                    "session": session
+                }))
             }
             "stop" => {
                 let Some(mut session) = self.sessions.remove(&thread_id) else {
@@ -174,6 +270,91 @@ mod tests {
         assert_eq!(left["result"]["ok"], true);
         assert_eq!(left["session"]["ownerId"], "p2");
         assert_eq!(left["session"]["turnUid"], "p2");
+    }
+
+
+    #[test]
+    fn solo_turn_deadline_generation_rejects_stale_callbacks_and_tracks_processing() {
+        let mut store = NoituServiceStore::default();
+        let started = start(&mut store, "solo-turn");
+        let mut session = started["session"].clone();
+        session["mode"] = json!("solo_bot");
+        session["soloTurnToken"] = json!(0);
+        session["soloWrongAttempts"] = json!(0);
+        execute(&mut store, "replace", json!({ "threadId":"solo-turn", "session":session }));
+
+        let first = execute(&mut store, "solo_begin_turn", json!({
+            "threadId":"solo-turn","now":1_000,"durationMs":60_000
+        }));
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["token"], 1);
+        assert_eq!(first["endsAt"], 61_000);
+
+        let live = execute(&mut store, "solo_check_turn", json!({
+            "threadId":"solo-turn","token":1,"now":60_999
+        }));
+        assert_eq!(live["current"], true);
+        assert_eq!(live["expired"], false);
+        assert_eq!(live["remainingMs"], 1);
+
+        let processing = execute(&mut store, "solo_set_processing", json!({
+            "threadId":"solo-turn","processing":true
+        }));
+        assert_eq!(processing["ok"], true);
+        assert_eq!(execute(&mut store, "solo_check_turn", json!({
+            "threadId":"solo-turn","token":1,"now":61_000
+        }))["processing"], true);
+
+        let second = execute(&mut store, "solo_begin_turn", json!({
+            "threadId":"solo-turn","now":2_000,"durationMs":60_000
+        }));
+        assert_eq!(second["token"], 2);
+        let stale = execute(&mut store, "solo_check_turn", json!({
+            "threadId":"solo-turn","token":1,"now":2_001
+        }));
+        assert_eq!(stale["current"], false);
+        assert_eq!(stale["expired"], false);
+
+        let expired = execute(&mut store, "solo_check_turn", json!({
+            "threadId":"solo-turn","token":2,"now":62_000
+        }));
+        assert_eq!(expired["current"], true);
+        assert_eq!(expired["expired"], true);
+        assert_eq!(expired["remainingMs"], 0);
+    }
+
+    #[test]
+    fn solo_mistake_counter_is_rust_owned_and_loses_after_three_attempts() {
+        let mut store = NoituServiceStore::default();
+        let started = start(&mut store, "solo-mistakes");
+        let mut session = started["session"].clone();
+        session["mode"] = json!("solo_bot");
+        execute(&mut store, "replace", json!({ "threadId":"solo-mistakes", "session":session }));
+
+        for expected in 1..=3 {
+            let result = execute(&mut store, "solo_register_mistake", json!({
+                "threadId":"solo-mistakes","maxWrong":3
+            }));
+            assert_eq!(result["wrongAttempts"], expected);
+            assert_eq!(result["lost"], expected == 3);
+            assert_eq!(result["remainingAttempts"], 3 - expected);
+        }
+        assert_eq!(execute(&mut store, "get", json!({"threadId":"solo-mistakes"}))["soloWrongAttempts"], 3);
+    }
+
+    #[test]
+    fn solo_operations_reject_non_solo_or_missing_sessions() {
+        let mut store = NoituServiceStore::default();
+        start(&mut store, "classic-game");
+        assert_eq!(execute(&mut store, "solo_begin_turn", json!({
+            "threadId":"classic-game","now":100,"durationMs":60_000
+        }))["code"], "NOT_SOLO_GAME");
+        assert_eq!(execute(&mut store, "solo_set_processing", json!({
+            "threadId":"missing","processing":true
+        }))["code"], "NO_GAME");
+        assert_eq!(execute(&mut store, "solo_check_turn", json!({
+            "threadId":"missing","token":1,"now":100
+        }))["current"], false);
     }
 
     #[test]

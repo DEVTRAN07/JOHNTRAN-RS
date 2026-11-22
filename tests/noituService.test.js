@@ -71,3 +71,48 @@ test("Nối Từ service compatibility sessions import, clear, and isolate state
   assert.equal(game.get(threadId + "-a"), null);
   assert.equal(game.get(threadId + "-b"), null);
 });
+
+
+test("Rust Nối Từ service owns Solo turn deadlines, stale timer tokens, processing and mistakes", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "noitu-solo-rust-" + Date.now();
+  const started = game.start(threadId, "human", "Human", { random: () => 0, now: 100 });
+  assert.equal(started.ok, true);
+  game.join(threadId, "johntran-ai:" + threadId, "JOHNTRAN AI");
+  game.update(threadId, {
+    mode: "solo_bot",
+    humanUid: "human",
+    soloWrongAttempts: 0,
+    soloTurnToken: 0,
+    processing: false
+  });
+
+  const first = game.beginSoloTurn(threadId, 1_000, 60_000);
+  assert.equal(first.ok, true);
+  assert.equal(first.token, 1);
+  assert.equal(first.endsAt, 61_000);
+  assert.equal(game.checkSoloTurn(threadId, 1, 60_999).remainingMs, 1);
+
+  assert.equal(game.setSoloProcessing(threadId, true), true);
+  assert.equal(game.checkSoloTurn(threadId, 1, 61_000).processing, true);
+  assert.equal(game.setSoloProcessing(threadId, false), true);
+
+  const second = game.beginSoloTurn(threadId, 2_000, 60_000);
+  assert.equal(second.token, 2);
+  assert.equal(game.checkSoloTurn(threadId, 1, 2_001).current, false);
+  assert.equal(game.checkSoloTurn(threadId, 2, 61_999).expired, false);
+  assert.equal(game.checkSoloTurn(threadId, 2, 62_000).expired, true);
+
+  const mistakes = [1, 2, 3].map(() => game.registerSoloMistake(threadId, 3));
+  assert.deepEqual(mistakes.map(item => item.wrongAttempts), [1, 2, 3]);
+  assert.deepEqual(mistakes.map(item => item.lost), [false, false, true]);
+  assert.equal(game.get(threadId).soloWrongAttempts, 3);
+
+  game.stop(threadId);
+  assert.equal(game.get(threadId), null);
+});
