@@ -522,7 +522,7 @@ impl SamServiceStore {
     pub fn execute(&mut self, operation: &str, payload: Value) -> Result<Value, String> {
         let thread_id = text(&payload, "threadId");
         match operation {
-            "create" => {            "deal_and_start" => {
+            "deal_and_start" => {
                 let Some(room) = self.rooms_by_thread.get(&thread_id).cloned() else {
                     return Ok(error("NO_ROOM"));
                 };
@@ -565,6 +565,7 @@ impl SamServiceStore {
                 }))
             }
 
+            "create" => {
                 let owner = payload.get("owner").cloned().unwrap_or(Value::Null);
                 let owner_player = make_player(&owner);
                 if thread_id.is_empty() || text(&owner_player, "uid").is_empty() {
@@ -1134,7 +1135,6 @@ mod tests {
     }
 
     #[test]
-    fn turn_timeout_version_rejects_an_old_turn_after_turn_returns_to_same_player() {    #[test]
     fn deal_and_start_performs_dealing_and_white_hand_resolution_in_rust() {
         let mut store = SamServiceStore::default();
         create_room(&mut store, "sam-deal-and-start", "12340");
@@ -1146,7 +1146,7 @@ mod tests {
 
         let samples: Vec<f64> = (0..52)
             .map(|index| {
-                let value = ((index * 1_664_525 + 1_013_904_223) % 4_294_967_296) as f64;
+                let value = ((index as u64 * 1_664_525 + 1_013_904_223) % 4_294_967_296_u64) as f64;
                 value / 4_294_967_296.0
             })
             .collect();
@@ -1193,7 +1193,8 @@ mod tests {
         );
     }
 
-
+    #[test]
+    fn turn_timeout_version_rejects_an_old_turn_after_turn_returns_to_same_player() {
         let mut store = SamServiceStore::default();
         start_room(&mut store, "sam-timeout-version", "12345");
         let room = store.execute("get", json!({"threadId":"sam-timeout-version"})).unwrap();
