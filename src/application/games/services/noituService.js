@@ -32,11 +32,11 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     };
   }
 
-  function applySession(threadId, rawSession) {
+  function applySession(threadId, rawSession, targetSession = null) {
     if (!rawSession || typeof rawSession !== "object") return null;
     const key = String(threadId);
     const hydrated = fromWireSession(rawSession);
-    const current = Map.prototype.get.call(sessions, key);
+    const current = targetSession || Map.prototype.get.call(sessions, key);
     if (!current) {
       Map.prototype.set.call(sessions, key, hydrated);
       return hydrated;
@@ -71,7 +71,8 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     set(threadId, session) {
       const key = String(threadId);
       const response = invoke("import", { threadId: key, session: toWireSession(session) });
-      applySession(key, response.session);
+      const preserved = applySession(key, response.session, session) || session;
+      Map.prototype.set.call(this, key, preserved);
       return this;
     }
 
