@@ -1,6 +1,5 @@
 "use strict";
 
-const crypto = require("node:crypto");
 const engine = require("../../../domain/games/engines/samEngine");
 const nativeCore = require("../../../../native");
 
@@ -146,12 +145,8 @@ function create(threadId, owner, options = {}) {
   const key = String(threadId || "");
   const uid = String(owner?.uid || "");
   if (!key || !uid) return { ok: false, code: "INVALID_INPUT" };
-  let id = String(options.id || "");
-  const makeCode = () => String(crypto.randomInt(10000, 100000));
-  if (!id) {
-    do { id = makeCode(); } while (getByCode(id));
-  }
-  const gameToken = String(options.gameToken || crypto.randomUUID());
+  const id = options.id == null ? "" : String(options.id).trim();
+  const gameToken = String(options.gameToken || "");
   const previousWinnerUid = String(options.previousWinnerUid || previousWinners.get(key) || "");
   const now = Number(options.now) || Date.now();
   const result = invoke("create", {

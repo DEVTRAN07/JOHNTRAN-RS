@@ -204,6 +204,21 @@ fn valid_room_code(code: &str) -> bool {
     code.len() == 5 && code.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+fn generate_game_token() -> Result<String, String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|error| format!("không thể tạo mã phiên Sâm: {error}"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15]
+    ))
+}
+
 fn make_player(player: &Value) -> Value {
     let uid = text(player, "uid");
     let name = {
@@ -490,6 +505,22 @@ fn pass_room(room: &mut Value, actor: &str) -> Value {
 }
 
 impl SamServiceStore {
+    fn generate_room_code(&self) -> Result<String, String> {
+        let range = (u32::MAX as u64) + 1;
+        let upper = 90_000_u64;
+        let accepted_limit = range - (range % upper);
+        for _ in 0..256 {
+            let mut bytes = [0_u8; 4];
+            getrandom::getrandom(&mut bytes)
+                .map_err(|error| format!("không thể tạo mã phòng Sâm: {error}"))?;
+            let sample = u32::from_ne_bytes(bytes) as u64;
+            if sample >= accepted_limit { continue; }
+            let code = format!("{:05}", 10_000 + (sample % upper));
+            if !self.threads_by_code.contains_key(&code) { return Ok(code); }
+        }
+        Err("không thể tạo mã phòng Sâm không trùng".to_string())
+    }
+
     fn save_room(&mut self, mut room: Value) -> Value {
         let thread_id = text(&room, "threadId");
         let code = text(&room, "id");
@@ -581,10 +612,27 @@ impl SamServiceStore {
                 if self.rooms_by_thread.contains_key(&thread_id) {
                     self.remove_room(&thread_id);
                 }
-                let id = text(&payload, "id");
+                let requested_id = text(&payload, "id").trim().to_string();
+                let id = if requested_id.is_empty() {
+                    match self.generate_room_code() {
+                        Ok(code) => code,
+                        Err(_) => return Ok(error("RANDOM_GENERATION_FAILED")),
+                    }
+                } else {
+                    requested_id
+                };
                 if !valid_room_code(&id) || self.threads_by_code.contains_key(&id) {
                     return Ok(error("CODE_COLLISION"));
                 }
+                let requested_token = text(&payload, "gameToken").trim().to_string();
+                let game_token = if requested_token.is_empty() {
+                    match generate_game_token() {
+                        Ok(token) => token,
+                        Err(_) => return Ok(error("RANDOM_GENERATION_FAILED")),
+                    }
+                } else {
+                    requested_token
+                };
                 let mut previous = text(&payload, "previousWinnerUid");
                 if previous.is_empty() {
                     previous = self.previous_winners.get(&thread_id).cloned().unwrap_or_default();
@@ -593,7 +641,7 @@ impl SamServiceStore {
                 let stake = (if raw_stake == 0 { 300 } else { raw_stake }).max(100);
                 let room = json!({
                     "id": id,
-                    "gameToken": text(&payload, "gameToken"),
+                    "gameToken": game_token,
                     "threadId": thread_id,
                     "ownerId": text(&owner_player, "uid"),
                     "ownerName": text(&owner_player, "name"),
@@ -1272,7 +1320,36 @@ mod tests {
     }
 
     #[test]
-    fn creates_joins_isolates_and_restores_room_metadata() {
+    fn creates_joins_isolates_and_restores_room_metadata() {    #[test]
+    fn creates_unique_room_codes_and_uuid_tokens_inside_rust() {
+        let mut store = SamServiceStore::default();
+        let mut codes = HashSet::new();
+        let mut tokens = HashSet::new();
+        for index in 0..32 {
+            let thread_id = format!("sam-generated-{index}");
+            let result = store.execute("create", json!({
+                "threadId": thread_id,
+                "owner": {"uid": format!("owner-{index}"), "name": "Owner"},
+                "now": 1_000_i64 + index as i64
+            })).unwrap();
+            assert_eq!(result["ok"], true);
+            let room = &result["state"];
+            let code = text(room, "id");
+            let token = text(room, "gameToken");
+            assert!(valid_room_code(&code));
+            assert!(codes.insert(code));
+            assert_eq!(token.len(), 36);
+            assert_eq!(&token[8..9], "-");
+            assert_eq!(&token[13..14], "-");
+            assert_eq!(&token[18..19], "-");
+            assert_eq!(&token[23..24], "-");
+            assert_eq!(&token[14..15], "4");
+            assert!(matches!(&token[19..20], "8" | "9" | "a" | "b"));
+            assert!(tokens.insert(token));
+        }
+    }
+
+
         let mut store = SamServiceStore::default();
         let created = create_room(&mut store, "g1", "12345");
         assert_eq!(created["ok"], true);

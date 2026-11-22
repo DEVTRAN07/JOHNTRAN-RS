@@ -205,3 +205,29 @@ test("Sâm Rust service deals cards and resolves white hands through one Rust op
 
   game.removeRoom(threadId);
 });
+
+test("Sâm Rust service generates unique room codes and UUID game tokens", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Sâm service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const suffix = Date.now();
+  const firstThread = "sam-rust-generated-identifiers-a-" + suffix;
+  const secondThread = "sam-rust-generated-identifiers-b-" + suffix;
+  const first = game.create(firstThread, { uid: "p1", name: "Player 1" });
+  const second = game.create(secondThread, { uid: "p2", name: "Player 2" });
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+
+  for (const room of [first.state, second.state]) {
+    assert.match(room.id, /^\\d{5}$/);
+    assert.match(room.gameToken, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  }
+  assert.notEqual(first.state.id, second.state.id);
+  assert.notEqual(first.state.gameToken, second.state.gameToken);
+
+  game.removeRoom(firstThread);
+  game.removeRoom(secondThread);
+});
