@@ -4,6 +4,19 @@ const crypto = require("node:crypto");
 const engine = require("../../../domain/games/engines/samEngine");
 const nativeCore = require("../../../../native");
 
+// Keep explicit monkey-patched engine hooks for older tests/integrations.
+// The normal production path never calls these JavaScript deal/white-hand routines.
+const DEFAULT_ENGINE_HOOKS = Object.freeze({
+  dealCards: engine.dealCards,
+  detectWhiteHand: engine.detectWhiteHand,
+  compareWhiteHands: engine.compareWhiteHands
+});
+function hasEngineOverrides() {
+  return engine.dealCards !== DEFAULT_ENGINE_HOOKS.dealCards ||
+    engine.detectWhiteHand !== DEFAULT_ENGINE_HOOKS.detectWhiteHand ||
+    engine.compareWhiteHands !== DEFAULT_ENGINE_HOOKS.compareWhiteHands;
+}
+
 const MIN_PLAYERS = 2;
 const MAX_PLAYERS = 4;
 const MOVE_TIMEOUT_MS = 60 * 1000;
@@ -187,6 +200,47 @@ function start(threadId, uid, random) {
   const current = get(key);
   if (!current) return { ok: false, code: "NO_ROOM" };
   syncRoom(current);
+
+  // Explicit engine overrides are a compatibility/test injection point. Keep
+  // them working while all ordinary game starts go through the atomic Rust path.
+  if (hasEngineOverrides()) {
+    let dealt;
+    try {
+      dealt = engine.dealCards(
+        current.players.map(player => String(player.uid)),
+        typeof random === "function" ? random : Math.random
+      );
+    } catch {
+      return { ok: false, code: "INVALID_DEAL" };
+    }
+    const whiteHands = [];
+    for (let index = 0; index < current.players.length; index += 1) {
+      const player = current.players[index];
+      const playerId = String(player.uid);
+      const hand = dealt.hands[playerId] || [];
+      const type = engine.detectWhiteHand(hand);
+      if (type) whiteHands.push({ index, uid: playerId, type, hand });
+    }
+    whiteHands.sort((left, right) =>
+      engine.compareWhiteHands(left.hand, left.type, right.hand, right.type) ||
+      left.index - right.index
+    );
+    const winningWhiteHand = whiteHands[0]
+      ? { uid: whiteHands[0].uid, type: whiteHands[0].type }
+      : null;
+    const legacyResult = invoke("start", {
+      threadId: key,
+      uid: String(uid || ""),
+      hands: dealt.hands,
+      firstPlayerId: dealt.firstPlayerId,
+      whiteHandCandidatesProvided: true,
+      whiteHandOverride: winningWhiteHand,
+      now: Date.now()
+    });
+    const applied = applyOperationResult(legacyResult, current);
+    if (applied?.state?.winnerUid) previousWinners.set(key, String(applied.state.winnerUid));
+    return applied;
+  }
 
   const payload = {
     threadId: key,
