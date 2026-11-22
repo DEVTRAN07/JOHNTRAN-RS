@@ -4,6 +4,121 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const game = require("../core/runtime/services/games/samService");
 
+test("Sâm Rust turn timer rejects an old callback after the same player regains the turn", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Sâm service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "sam-rust-stale-turn-" + Date.now();
+  let code = String(10000 + (Date.now() % 89999));
+  while (game.getByCode(code)) {
+    code = String(10000 + ((Number(code) + 1) % 89999));
+  }
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+    id: code,
+    gameToken: "sam-rust-turn-token-" + threadId,
+    now: Date.now()
+  });
+  assert.equal(created.ok, true);
+  assert.equal(game.join(threadId, code, { uid: "p2", name: "Player 2" }).ok, true);
+  assert.equal(game.start(threadId, "p1").ok, true);
+  const room = game.get(threadId);
+  assert.equal(room.status, "playing");
+
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  const scheduled = [];
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cleared: false, unref() {} };
+    scheduled.push(timer);
+    return timer;
+  };
+  global.clearTimeout = timer => { if (timer) timer.cleared = true; };
+  let callbackCount = 0;
+  try {
+    assert.equal(game.watchTurn(threadId, () => { callbackCount++; }), true);
+    const staleTimer = scheduled.at(-1);
+    const snapshot = game.serialize(room);
+    const staleTicket = {
+      roomId: String(snapshot.id),
+      gameToken: String(snapshot.gameToken),
+      turnVersion: Number(snapshot._turnVersion),
+      playedCount: Number(snapshot.playedCount)
+    };
+    const originalUid = String(snapshot.turnUid);
+    const otherUid = room.players.find(player => String(player.uid) !== originalUid)?.uid;
+    assert.ok(otherUid);
+    assert.ok(staleTicket.turnVersion >= 0);
+
+    room.turnUid = String(otherUid);
+    game.serialize(room);
+    room.turnUid = originalUid;
+    const currentSnapshot = game.serialize(room);
+    assert.ok(Number(currentSnapshot._turnVersion) > staleTicket.turnVersion);
+
+    const staleAction = game.timeoutTurn(threadId, originalUid, staleTicket);
+    assert.equal(staleAction.code, "NO_TURN");
+    staleTimer.callback();
+    assert.equal(callbackCount, 0);
+  } finally {
+    game.removeRoom(threadId);
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+
+test("Sâm Rust lobby timer rejects a replacement room with the same room code", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Sâm service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "sam-rust-stale-lobby-" + Date.now();
+  let code = String(10000 + (Date.now() % 89999));
+  while (game.getByCode(code)) {
+    code = String(10000 + ((Number(code) + 1) % 89999));
+  }
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+    id: code,
+    gameToken: "sam-rust-old-lobby-" + threadId,
+    now: 1_000
+  });
+  assert.equal(created.ok, true);
+
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  const scheduled = [];
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cleared: false, unref() {} };
+    scheduled.push(timer);
+    return timer;
+  };
+  global.clearTimeout = timer => { if (timer) timer.cleared = true; };
+  let callbackCount = 0;
+  try {
+    assert.equal(game.watchLobby(threadId, () => { callbackCount++; }, 60_000), true);
+    const staleTimer = scheduled.at(-1);
+    assert.equal(game.removeRoom(threadId), true);
+
+    const replacement = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+      id: code,
+      gameToken: "sam-rust-fresh-lobby-" + threadId,
+      now: 2_000
+    });
+    assert.equal(replacement.ok, true);
+    staleTimer.callback();
+    assert.equal(callbackCount, 0);
+    assert.equal(game.get(threadId).gameToken, "sam-rust-fresh-lobby-" + threadId);
+  } finally {
+    game.removeRoom(threadId);
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+
 test("Sâm service delegates room lifecycle and serialization to Rust", t => {
   const diagnostics = game.getNativeDiagnostics?.();
   if (!diagnostics?.active) {
