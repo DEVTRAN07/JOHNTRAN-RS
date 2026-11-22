@@ -408,3 +408,29 @@ test("Ghép Chữ busy state reserves starting and processing sessions", async (
   game.finish("busy-active");
   assert.equal(game.isBusy("busy-active"), false);
 });
+
+test("Ghép Chữ Rust service generates a UUID v4 session token", async t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Ghép Chữ service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const now = 1_000;
+  await game.refreshApiWordPool({ now, random: () => 0, getJson: mockDictionary });
+  const first = await game.start("ghepchu-token-a", "user-a", "Player A", "", {
+    now, random: () => 0, getJson: mockDictionary
+  });
+  const second = await game.start("ghepchu-token-b", "user-b", "Player B", "", {
+    now, random: () => 0, getJson: mockDictionary
+  });
+
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.match(first.session.sessionToken, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.match(second.session.sessionToken, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.notEqual(first.session.sessionToken, second.session.sessionToken);
+
+  game.remove("ghepchu-token-a");
+  game.remove("ghepchu-token-b");
+});

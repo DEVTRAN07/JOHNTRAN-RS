@@ -1,7 +1,5 @@
 "use strict";
 
-const crypto = require("node:crypto");
-
 function createGhepchuRustAdapter(helpers, nativeCore) {
   const sessions = new Map();
 
@@ -77,13 +75,11 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
     const uid = String(playerId || "").trim();
     if (!key || !uid) return { ok: false, code: "INVALID_CONTEXT" };
     const now = Number(options.now) || Date.now();
-    const token = crypto.randomUUID();
     const reservation = invoke("reserve_start", {
       threadId: key,
       playerId: uid,
       playerName: String(playerName || "Người chơi").slice(0, 32),
       avatarUrl: String(avatarUrl || ""),
-      sessionToken: token,
       now
     });
     if (!reservation?.ok) {
@@ -92,6 +88,11 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
     }
 
     let session = applySession(reservation.session, null, true);
+    const token = String(session?.sessionToken || "");
+    if (!token) {
+      invoke("fail_start", { threadId: key, sessionToken: "" });
+      return { ok: false, code: "INVALID_SESSION_TOKEN", session: get(key) };
+    }
     try {
       const prepared = helpers.preparePuzzle(session, options);
       await Promise.resolve();

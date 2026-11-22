@@ -5,6 +5,22 @@ use unicode_normalization::UnicodeNormalization;
 const ROUND_SECONDS: i64 = 90;
 const CORRECT_POINTS: i64 = 10;
 
+fn generate_session_token() -> Result<String, String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|error| format!("không thể tạo mã phiên Ghép Chữ: {error}"))?;
+    // UUID v4 layout matches the previous crypto.randomUUID() representation.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15]
+    ))
+}
+
 const SUGGESTION_PREFIXES: &[&str] = &[
     "trí",
     "học",
@@ -477,9 +493,14 @@ impl GhepchuServiceStore {
                 Ok(json!(shuffle_puzzle_letters_once(&letters, &samples)))
             }
             "reserve_start" => {
-                if thread_id.is_empty() || player_id.is_empty() || session_token.is_empty() {
+                if thread_id.is_empty() || player_id.is_empty() {
                     return Ok(failure("INVALID_CONTEXT", None));
                 }
+                let session_token = if session_token.trim().is_empty() {
+                    generate_session_token().map_err(|error| error)?
+                } else {
+                    session_token.clone()
+                };
                 if let Some(current) = self.sessions.get(&thread_id) {
                     let status = text(current, "status");
                     if status == "starting" ||
@@ -911,7 +932,34 @@ mod tests {
     }
 
     #[test]
-    fn reserves_a_group_and_advances_correct_answers_once() {
+    fn reserves_a_group_and_advances_correct_answers_once() {    #[test]
+    fn reserve_start_generates_unique_uuid_tokens_when_none_are_supplied() {
+        let mut store = GhepchuServiceStore::default();
+        let mut tokens = HashSet::new();
+
+        for index in 0..32 {
+            let thread_id = format!("ghepchu-generated-token-{index}");
+            let result = store.execute("reserve_start", json!({
+                "threadId": thread_id,
+                "playerId": format!("player-{index}"),
+                "playerName": "Player",
+                "now": 1_000_i64 + index as i64
+            })).unwrap();
+
+            assert_eq!(result["ok"], true);
+            let token = text(&result["session"], "sessionToken");
+            assert_eq!(token.len(), 36);
+            assert_eq!(&token[8..9], "-");
+            assert_eq!(&token[13..14], "-");
+            assert_eq!(&token[18..19], "-");
+            assert_eq!(&token[23..24], "-");
+            assert_eq!(&token[14..15], "4");
+            assert!(matches!(&token[19..20], "8" | "9" | "a" | "b"));
+            assert!(tokens.insert(token));
+        }
+    }
+
+
         let mut store = GhepchuServiceStore::default();
         let reserved = reserve(&mut store, "ghepchu-a", "token-a", 1_000);
         assert_eq!(reserved["ok"], true);
