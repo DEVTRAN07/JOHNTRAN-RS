@@ -1069,6 +1069,13 @@ function scheduleRoomTurn(api, Users, Threads, room) {
 function chooseAiMove(room, uid) {
   const hand = room?.hands?.[String(uid)] || [];
   if (!hand.length) return null;
+  const native = engine.tryChooseAiMove(
+    hand,
+    room.currentCombo || null,
+    Boolean(room?.passed?.has(String(uid))),
+    false
+  );
+  if (native.used) return native.value;
 
   const mustContainThreeOfSpades = false;
   let best = null;
@@ -1110,6 +1117,14 @@ function chooseAiMove(room, uid) {
 function chooseQuickMove(room, uid) {
   const hand = room?.hands?.[String(uid)] || [];
   if (!hand.length) return null;
+  const native = engine.tryChooseAiMove(
+    hand,
+    room.currentCombo || null,
+    Boolean(room?.passed?.has(String(uid))),
+    true
+  );
+  if (native.used) return native.value;
+
   const mustContainThreeOfSpades = false;
   const priorities = { pairRun: 90, straight: 75, fourKind: 70, triple: 45, pair: 30, single: 10 };
   let best = null;

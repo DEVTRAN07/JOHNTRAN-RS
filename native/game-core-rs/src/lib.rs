@@ -1724,6 +1724,103 @@ pub fn tlmn_validate_play(
     tlmn_validate_play_inner(hand, input_cards, current_combo, must_contain_three_of_spades)
 }
 
+#[napi(object)]
+pub struct TlmnAiMove {
+    pub cards: Vec<SamCard>,
+    pub input: String,
+    pub combo: SamCombo,
+    pub score: f64,
+}
+
+fn tlmn_ai_combo_priority(combo_type: &str) -> f64 {
+    match combo_type {
+        "pairRun" => 90.0,
+        "straight" => 75.0,
+        "fourKind" => 70.0,
+        "triple" => 45.0,
+        "pair" => 30.0,
+        "single" => 10.0,
+        _ => 0.0,
+    }
+}
+
+#[napi]
+pub fn tlmn_choose_ai_move(
+    hand: Vec<SamCard>,
+    current_combo: Option<SamCombo>,
+    passed: bool,
+    quick: bool,
+) -> Option<TlmnAiMove> {
+    if hand.is_empty() || hand.len() > 13 {
+        return None;
+    }
+    let limit = 1_usize.checked_shl(hand.len() as u32)?;
+    let mut best: Option<TlmnAiMove> = None;
+    let mut best_score = if quick { f64::NEG_INFINITY } else { f64::INFINITY };
+
+    // A maximum 13-card hand has 8,191 non-empty subsets. Rust validates and
+    // scores all candidates in one native call, avoiding thousands of JS↔N-API calls.
+    for mask in 1..limit {
+        let cards: Vec<SamCard> = hand.iter().enumerate()
+            .filter_map(|(index, card)| {
+                if mask & (1_usize << index) != 0 { Some(card.clone()) } else { None }
+            })
+            .collect();
+
+        let validation = tlmn_validate_play_inner(
+            hand.clone(),
+            cards,
+            current_combo.clone(),
+            false,
+        );
+        if !validation.ok {
+            continue;
+        }
+        let Some(combo) = validation.combo else { continue; };
+        if passed && !(combo.combo_type == "pairRun" && combo.length >= 4) {
+            continue;
+        }
+
+        let card_count = combo.cards.len() as f64;
+        let score = if quick {
+            card_count * 1_000.0
+                + tlmn_ai_combo_priority(&combo.combo_type) * 10.0
+                - combo.main_rank * 2.0
+                - f64::from(combo.high_suit)
+        } else {
+            let lead_penalty = if current_combo.is_some() {
+                0.0
+            } else if combo.cards.len() == 1 {
+                0.0
+            } else {
+                card_count * 100.0
+            };
+            lead_penalty
+                + card_count * 10.0
+                + combo.main_rank * 3.0
+                + f64::from(combo.high_suit)
+        };
+
+        let is_better = if quick { score > best_score } else { score < best_score };
+        if !is_better {
+            continue;
+        }
+
+        let input = combo.cards.iter()
+            .map(tlmn_card_code_inner)
+            .collect::<Vec<_>>()
+            .join(" ");
+        best_score = score;
+        best = Some(TlmnAiMove {
+            cards: combo.cards.clone(),
+            input,
+            combo,
+            score,
+        });
+    }
+    best
+}
+
 #[napi]
 pub fn tlmn_remove_cards(hand: Vec<SamCard>, played_cards: Vec<SamCard>) -> Vec<SamCard> {
     let removed: std::collections::HashSet<String> = played_cards.into_iter().map(|card| card.id).collect();
@@ -2559,6 +2656,64 @@ impl NativeGhepchuServiceManager {
         let output = state.execute(&operation, input).map_err(napi::Error::from_reason)?;
         serde_json::to_string(&output)
             .map_err(|error| napi::Error::from_reason(format!("serialize Ghép Chữ service result failed: {error}")))
+    }
+}
+
+
+#[cfg(test)]
+mod tlmn_ai_move_tests {
+    use super::*;
+
+    fn thirteen_card_hand() -> Vec<SamCard> {
+        let mut cards = Vec::with_capacity(13);
+        for rank in 3..=6 {
+            cards.push(SamCard { rank: rank as f64, suit: "b".into(), id: format!("{rank}b") });
+            cards.push(SamCard { rank: rank as f64, suit: "c".into(), id: format!("{rank}c") });
+        }
+        for rank in [9_u32, 10_u32] {
+            cards.push(SamCard { rank: rank as f64, suit: "b".into(), id: format!("{rank}b") });
+            cards.push(SamCard { rank: rank as f64, suit: "c".into(), id: format!("{rank}c") });
+        }
+        cards.push(SamCard { rank: 15.0, suit: "b".into(), id: "15b".into() });
+        cards
+    }
+
+    #[test]
+    fn ordinary_ai_keeps_the_lowest_scoring_legal_lead() {
+        let hand = thirteen_card_hand();
+        let selected = tlmn_choose_ai_move(hand.clone(), None, false, false).unwrap();
+        assert_eq!(selected.combo.combo_type, "single");
+        assert_eq!(selected.input, "3b");
+        assert_eq!(selected.cards.len(), 1);
+
+        let validation = tlmn_validate_play_inner(hand, selected.cards.clone(), None, false);
+        assert!(validation.ok);
+    }
+
+    #[test]
+    fn quick_ai_sheds_the_most_cards_and_prefers_a_four_pair_run() {
+        let hand = thirteen_card_hand();
+        let selected = tlmn_choose_ai_move(hand, None, false, true).unwrap();
+        assert_eq!(selected.combo.combo_type, "pairRun");
+        assert_eq!(selected.combo.length, 4);
+        assert_eq!(selected.cards.len(), 8);
+        assert_eq!(selected.input.split_whitespace().count(), 8);
+    }
+
+    #[test]
+    fn passed_player_can_only_receive_four_pair_run_or_better_suggestions() {
+        let hand = thirteen_card_hand();
+        let selected = tlmn_choose_ai_move(hand.clone(), None, true, false).unwrap();
+        assert_eq!(selected.combo.combo_type, "pairRun");
+        assert!(selected.combo.length >= 4);
+
+        let no_run = vec![
+            SamCard { rank: 3.0, suit: "b".into(), id: "3b".into() },
+            SamCard { rank: 5.0, suit: "c".into(), id: "5c".into() },
+            SamCard { rank: 7.0, suit: "r".into(), id: "7r".into() },
+            SamCard { rank: 9.0, suit: "ch".into(), id: "9ch".into() },
+        ];
+        assert!(tlmn_choose_ai_move(no_run, None, true, false).is_none());
     }
 }
 

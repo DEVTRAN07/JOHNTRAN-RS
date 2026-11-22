@@ -607,6 +607,33 @@ function validatePlay(hand, inputCards, currentCombo = null, options = {}) {
   return validatePlayFallback(hand, inputCards, currentCombo, options);
 }
 
+function tryChooseAiMove(hand, currentCombo = null, passed = false, quick = false) {
+  const cards = Array.isArray(hand) ? hand : [];
+  const result = callTlmnNative("tlmn_choose_ai_move", [
+    cards,
+    toNativeCombo(currentCombo),
+    Boolean(passed),
+    Boolean(quick)
+  ]);
+  if (!result.used) return { used: false, value: null };
+  if (!result.value || typeof result.value !== "object") {
+    return { used: true, value: null };
+  }
+
+  const value = result.value;
+  const combo = fromNativeCombo(value.combo);
+  if (!combo) return { used: true, value: null };
+  return {
+    used: true,
+    value: {
+      cards: Array.isArray(value.cards) ? value.cards : combo.cards.map(card => ({ ...card })),
+      input: String(value.input || ""),
+      combo,
+      score: Number(value.score)
+    }
+  };
+}
+
 function removeCards(hand, playedCards) {
   const result = callTlmnNative("tlmn_remove_cards", [hand, playedCards]);
   return result.used && Array.isArray(result.value) ? result.value : removeCardsFallback(hand, playedCards);
@@ -655,7 +682,7 @@ module.exports = {
   SUITS, RANKS, RANK_LABEL, SUIT_WEIGHT, createDeck, cardCode,
   parseCardCode, compareCards, sortHand, shuffleDeck, dealCards,
   normalizeText, parseRank, parseRankSequence, parsePlayText,
-  analyzeCombo, COMBO_LABEL, canBeat, validatePlay, removeCards,
+  analyzeCombo, COMBO_LABEL, canBeat, validatePlay, tryChooseAiMove, removeCards,
   WHITE_HAND_PRIORITY, WHITE_HAND_LABEL, detectWhiteHand, whiteHandHighCard, whiteHandCompareCards, compareWhiteHands,
   rankLabel, cardLabel, formatCards,
   getNativeDiagnostics: nativeCore.getTlmnEngineDiagnostics,

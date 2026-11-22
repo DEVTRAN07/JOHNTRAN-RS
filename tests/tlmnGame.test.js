@@ -1014,3 +1014,55 @@ test("TLMN GameVH: four-pair run can cut after a prior pass and settles the full
   });
   game.removeRoom(groupId);
 });
+
+test("Rust Tiến Lên AI selects the same legal ordinary and quick moves in one native call", t => {
+  const diagnostics = engine.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên engine addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const hand = [];
+  for (let rank = 3; rank <= 6; rank += 1) {
+    hand.push(
+      { rank, suit: "b", id: String(rank) + "b" },
+      { rank, suit: "c", id: String(rank) + "c" }
+    );
+  }
+  for (const rank of [9, 10]) {
+    hand.push(
+      { rank, suit: "b", id: String(rank) + "b" },
+      { rank, suit: "c", id: String(rank) + "c" }
+    );
+  }
+  hand.push({ rank: 15, suit: "b", id: "15b" });
+  assert.equal(hand.length, 13);
+
+  const ordinary = engine.tryChooseAiMove(hand, null, false, false);
+  assert.equal(ordinary.used, true);
+  assert.equal(ordinary.value.combo.type, "single");
+  assert.equal(ordinary.value.input, "3b");
+  assert.equal(engine.validatePlay(hand, ordinary.value.cards).ok, true);
+
+  const quick = engine.tryChooseAiMove(hand, null, false, true);
+  assert.equal(quick.used, true);
+  assert.equal(quick.value.combo.type, "pairRun");
+  assert.equal(quick.value.combo.length, 4);
+  assert.equal(quick.value.cards.length, 8);
+  assert.equal(quick.value.input.split(/\s+/).length, 8);
+  assert.equal(engine.validatePlay(hand, quick.value.cards).ok, true);
+
+  const afterPass = engine.tryChooseAiMove(hand, null, true, false);
+  assert.equal(afterPass.used, true);
+  assert.equal(afterPass.value.combo.type, "pairRun");
+  assert.ok(afterPass.value.combo.length >= 4);
+
+  const noLegalCut = engine.tryChooseAiMove([
+    { rank: 3, suit: "b", id: "3b" },
+    { rank: 5, suit: "c", id: "5c" },
+    { rank: 7, suit: "r", id: "7r" },
+    { rank: 9, suit: "ch", id: "9ch" }
+  ], null, true, false);
+  assert.equal(noLegalCut.used, true);
+  assert.equal(noLegalCut.value, null);
+});
