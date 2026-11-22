@@ -1253,21 +1253,21 @@ mod tests {
             "threadId":"tlmn-start-white","code":"12372","player":{"uid":"p2","name":"P2"}
         })).unwrap();
         let canonical = super::super::tlmn_create_deck_inner();
-        let dragon: Vec<super::SamCard> = (3..=14).map(|rank| {
+        let dragon: Vec<crate::SamCard> = (3..=14).map(|rank| {
             canonical.iter().find(|card| card.rank == rank as f64 && card.suit == "b").unwrap().clone()
         }).chain(std::iter::once(canonical.iter().find(|card| card.rank == 15.0 && card.suit == "c").unwrap().clone())).collect();
         let used: HashSet<String> = dragon.iter().map(|card| card.id.clone()).collect();
-        let rest: Vec<super::SamCard> = canonical.into_iter().filter(|card| !used.contains(&card.id)).collect();
-        let p2: Vec<super::SamCard> = rest[..13].to_vec();
-        let remaining: Vec<super::SamCard> = rest[13..].to_vec();
+        let rest: Vec<crate::SamCard> = canonical.into_iter().filter(|card| !used.contains(&card.id)).collect();
+        let p2: Vec<crate::SamCard> = rest[..13].to_vec();
+        let remaining: Vec<crate::SamCard> = rest[13..].to_vec();
         let hands = json!({
-            "p1":super::sam_cards_to_value(&dragon),
-            "p2":super::sam_cards_to_value(&p2)
+            "p1":crate::sam_cards_to_value(&dragon),
+            "p2":crate::sam_cards_to_value(&p2)
         });
         let result = store.execute("start", json!({
             "threadId":"tlmn-start-white","uid":"p1",
             "hands":hands,
-            "remainingDeck":super::sam_cards_to_value(&remaining),
+            "remainingDeck":crate::sam_cards_to_value(&remaining),
             "firstPlayerId":"p2","now":999
         })).unwrap();
         assert_eq!(result["finishWhiteHand"], true);
