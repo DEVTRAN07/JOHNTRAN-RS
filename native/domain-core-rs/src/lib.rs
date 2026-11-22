@@ -474,7 +474,28 @@ mod tests {
 
     #[test]
     #[test]
-    fn command_alias_index_normalizes_aliases_and_tracks_conflict_insertion_order() {    #[test]
+    fn command_alias_index_normalizes_aliases_and_tracks_conflict_insertion_order() {
+        let input = json!([
+            {"owner":0,"aliases":[" First Conflict ","safe","duplicate",""]},
+            {"owner":0,"aliases":["FIRST CONFLICT","duplicate"]},
+            {"owner":1,"aliases":[" Second Conflict "]},
+            {"owner":2,"aliases":["second conflict","first conflict","third","shared"]},
+            {"owner":3,"aliases":["third","shared"]}
+        ]);
+        let result = command_registry_index_inner(&input);
+        assert_eq!(result["aliases"], json!([
+            {"alias":"safe","owner":0},
+            {"alias":"duplicate","owner":0}
+        ]));
+        assert_eq!(result["conflicts"], json!([
+            {"alias":"second conflict","owners":[1,2]},
+            {"alias":"first conflict","owners":[0,2]},
+            {"alias":"third","owners":[2,3]},
+            {"alias":"shared","owners":[2,3]}
+        ]));
+    }
+
+    #[test]
     fn event_registry_index_preserves_subscription_order_and_command_filters() {
         let input = json!({
             "events": [
@@ -503,27 +524,6 @@ mod tests {
     }
 
 
-        let input = json!([
-            {"owner":0,"aliases":[" First Conflict ","safe","duplicate",""]},
-            {"owner":0,"aliases":["FIRST CONFLICT","duplicate"]},
-            {"owner":1,"aliases":[" Second Conflict "]},
-            {"owner":2,"aliases":["second conflict","first conflict","third","shared"]},
-            {"owner":3,"aliases":["third","shared"]}
-        ]);
-        let result = command_registry_index_inner(&input);
-        assert_eq!(result["aliases"], json!([
-            {"alias":"safe","owner":0},
-            {"alias":"duplicate","owner":0}
-        ]));
-        assert_eq!(result["conflicts"], json!([
-            {"alias":"second conflict","owners":[1,2]},
-            {"alias":"first conflict","owners":[0,2]},
-            {"alias":"third","owners":[2,3]},
-            {"alias":"shared","owners":[2,3]}
-        ]));
-    }
-
-    #[test]
     fn command_alias_index_ignores_non_string_empty_aliases_and_bad_descriptors() {
         let input = json!([
             {"owner":0,"aliases":["  ","help",null,10]},
