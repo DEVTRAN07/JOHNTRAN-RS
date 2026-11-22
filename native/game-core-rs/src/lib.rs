@@ -18,6 +18,8 @@ mod sam_service;
 use sam_service::SamServiceStore;
 mod tlmn_service;
 use tlmn_service::TlmnServiceStore;
+mod ghepchu_service;
+use ghepchu_service::GhepchuServiceStore;
 
 const BOARD_SIZE: usize = 16;
 const CELL_COUNT: usize = BOARD_SIZE * BOARD_SIZE;
@@ -2467,6 +2469,30 @@ impl NativeTlmnServiceManager {
             .map_err(napi::Error::from_reason)?;
         serde_json::to_string(&output)
             .map_err(|error| napi::Error::from_reason(format!("serialize Tiến Lên service result failed: {error}")))
+    }
+}
+
+#[napi]
+pub struct NativeGhepchuServiceManager {
+    state: Mutex<GhepchuServiceStore>,
+}
+
+#[napi]
+impl NativeGhepchuServiceManager {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self { state: Mutex::new(GhepchuServiceStore::default()) }
+    }
+
+    #[napi]
+    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
+        let input = serde_json::from_str::<Value>(&payload)
+            .map_err(|error| napi::Error::from_reason(format!("invalid Ghép Chữ service payload: {error}")))?;
+        let mut state = self.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let output = state.execute(&operation, input).map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&output)
+            .map_err(|error| napi::Error::from_reason(format!("serialize Ghép Chữ service result failed: {error}")))
     }
 }
 

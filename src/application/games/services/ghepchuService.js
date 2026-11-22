@@ -351,7 +351,7 @@ function takeFallbackEntry(session, random = Math.random) {
   };
 }
 
-async function choosePuzzle(session, options = {}) {
+function preparePuzzle(session, options = {}) {
   const random = options.random || Math.random;
   let selected = takePuzzleEntry(session, random);
 
@@ -359,9 +359,8 @@ async function choosePuzzle(session, options = {}) {
   // Use the local bank immediately, then warm the API pool in the background.
   if (!selected) selected = takeFallbackEntry(session, random);
 
-  const normalized = normalizeAnswer(selected.answer);
-  session.usedAnswers.add(normalized);
-  session.puzzle = {
+  const normalizedAnswer = normalizeAnswer(selected.answer);
+  const puzzle = {
     answer: selected.answer,
     definition: selected.definition || "",
     dictionarySource: selected.dictionarySource || "dict.minhqnd.com",
@@ -369,11 +368,18 @@ async function choosePuzzle(session, options = {}) {
     letters: shuffleLetters(selected.answer, random),
     clue: HINT_TEXT
   };
-  session.round += 1;
 
   if (apiWordPool.size < API_LOOKUP_BATCH && !refreshPromise) {
     void refreshApiWordPool(options).catch(error => options.onApiError?.(error));
   }
+  return { puzzle, normalizedAnswer };
+}
+
+async function choosePuzzle(session, options = {}) {
+  const prepared = preparePuzzle(session, options);
+  session.usedAnswers.add(prepared.normalizedAnswer);
+  session.puzzle = prepared.puzzle;
+  session.round += 1;
   return session.puzzle;
 }
 
@@ -574,6 +580,7 @@ module.exports = {
   shuffleLetters,
   extractSuggestionWords,
   fetchSuggestions,
+  preparePuzzle,
   lookupVietnameseWord,
   getApiTimeout,
   lookupVietnameseTerm,
@@ -591,3 +598,9 @@ module.exports = {
   clear,
   clearDictionaryCache
 };
+
+const nativeCore = require("../../../../native");
+if (nativeCore.getGhepchuServiceDiagnostics?.().active) {
+  Object.assign(module.exports, require("./ghepchuRustAdapter")
+    .createGhepchuRustAdapter(module.exports, nativeCore));
+}

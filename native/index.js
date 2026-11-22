@@ -36,6 +36,15 @@ let samServiceLastError = null;
 let samServiceManager = null;
 let tlmnServiceLastError = null;
 let tlmnServiceManager = null;
+let ghepchuServiceLastError = null;
+let ghepchuServiceManager = null;
+const GhepchuServiceManagerClass = gameCoreNative.ok
+  ? gameCoreNative.mod.NativeGhepchuServiceManager
+  : null;
+if (typeof GhepchuServiceManagerClass === "function") {
+  try { ghepchuServiceManager = new GhepchuServiceManagerClass(); }
+  catch (error) { ghepchuServiceLastError = String(error?.stack || error?.message || error); }
+}
 const NoituRoomManagerClass = gameCoreNative.ok
   ? gameCoreNative.mod.NativeNoituRoomManager
   : null;
@@ -476,6 +485,33 @@ function getTlmnServiceDiagnostics() {
     active: enabled && Boolean(tlmnServiceManager) &&
       typeof tlmnServiceManager.execute === "function",
     lastError: tlmnServiceLastError,
+    loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
+  };
+}
+
+function tryGhepchuServiceOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_GHEPCHU_SERVICE === "0" || !ghepchuServiceManager) {
+    return { used: false, value: null };
+  }
+  try {
+    const raw = ghepchuServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
+    const value = JSON.parse(String(raw ?? "null"));
+    ghepchuServiceLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    ghepchuServiceLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getGhepchuServiceDiagnostics() {
+  const enabled = process.env.JT_RUST_GHEPCHU_SERVICE !== "0";
+  return {
+    loaded: gameCoreNative.ok,
+    enabled,
+    active: enabled && Boolean(ghepchuServiceManager) &&
+      typeof ghepchuServiceManager.execute === "function",
+    lastError: ghepchuServiceLastError,
     loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
   };
 }
@@ -1153,6 +1189,8 @@ const nativeApi = {
   getTlmnEngineDiagnostics,
   tryTlmnServiceOperation,
   getTlmnServiceDiagnostics,
+  tryGhepchuServiceOperation,
+  getGhepchuServiceDiagnostics,
   tryGroupStateOperation,
   getGroupStateDiagnostics,
   tryRequesterOperation,
