@@ -1068,6 +1068,379 @@ fn finish_room(room: &mut Value, finished_at: i64) -> Value {
     }).as_object().cloned().unwrap_or_default())
 }
 
+
+fn restore_string(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.clone(),
+        Value::Number(value) => value.to_string(),
+        Value::Bool(value) => value.to_string(),
+        Value::Null => "null".to_string(),
+        Value::Array(values) => values.iter().map(|value| {
+            if value.is_null() { String::new() } else { restore_string(value) }
+        }).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".to_string(),
+    }
+}
+
+fn restore_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Null => Some(0.0),
+        Value::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
+        Value::Number(value) => value.as_f64(),
+        Value::String(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() { Some(0.0) } else { trimmed.parse::<f64>().ok() }
+        }
+        _ => None,
+    }
+}
+
+fn restore_safe_integer(value: &Value) -> Option<i64> {
+    let number = restore_number(value)?;
+    if !number.is_finite() || number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
+        return None;
+    }
+    Some(number as i64)
+}
+
+fn restore_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().unwrap_or(0.0) != 0.0,
+        Value::String(value) => !value.is_empty(),
+        _ => true,
+    }
+}
+
+fn restore_string_or(value: Option<&Value>, fallback: &str) -> String {
+    match value {
+        Some(value) if restore_truthy(value) => restore_string(value),
+        _ => fallback.to_string(),
+    }
+}
+
+fn restore_string_list(value: Option<&Value>) -> Vec<String> {
+    value.and_then(Value::as_array).map(|values| {
+        values.iter().map(restore_string).collect()
+    }).unwrap_or_default()
+}
+
+fn restore_card(value: &Value) -> Option<super::SamCard> {
+    let rank = restore_number(value.get("rank")?)?;
+    if !rank.is_finite() || rank.fract() != 0.0 || !(3.0..=15.0).contains(&rank) {
+        return None;
+    }
+    let suit = restore_string_or(value.get("suit"), "");
+    if !["b", "ch", "r", "c"].contains(&suit.as_str()) {
+        return None;
+    }
+    let id = restore_string_or(value.get("id"), "");
+    if id != format!("{}{}", rank as i64, suit) {
+        return None;
+    }
+    Some(super::SamCard { rank, suit, id })
+}
+
+fn restore_combo_cards(value: &Value) -> Option<Vec<super::SamCard>> {
+    let raw = value.as_array()?;
+    let mut cards = Vec::with_capacity(raw.len());
+    for item in raw {
+        let rank = restore_number(item.get("rank")?)?;
+        let suit = restore_string_or(item.get("suit"), "");
+        let id = restore_string_or(item.get("id"), "");
+        if !rank.is_finite() || rank.fract() != 0.0 || !(3.0..=15.0).contains(&rank)
+            || !["b", "ch", "r", "c"].contains(&suit.as_str())
+        {
+            return None;
+        }
+        cards.push(super::SamCard { rank, suit, id });
+    }
+    Some(cards)
+}
+
+fn restore_message_targets(value: Option<&Value>) -> Vec<Value> {
+    value.and_then(Value::as_array).map(|items| {
+        items.iter().filter_map(|item| {
+            let msg_id = item.get("msgId")?;
+            let client_id = item.get("cliMsgId")?;
+            let supported = |value: &Value| value.is_string() || value.is_number();
+            if !supported(msg_id) || !supported(client_id) { return None; }
+            Some(json!({ "msgId": msg_id, "cliMsgId": client_id }))
+        }).collect()
+    }).unwrap_or_default()
+}
+
+fn restore_room(saved: &Value, expected_thread: &str, now: i64) -> Option<Value> {
+    if !saved.is_object() { return None; }
+    let thread_id = restore_string_or(saved.get("threadId"), "");
+    let id = restore_string_or(saved.get("id"), "");
+    if thread_id != expected_thread || id.len() != 5 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+
+    let status = text(saved, "status");
+    if !["waiting", "playing", "finished"].contains(&status.as_str()) { return None; }
+
+    let raw_players = saved.get("players")?.as_array()?;
+    let mut players = Vec::new();
+    for item in raw_players {
+        let uid = restore_string_or(item.get("uid"), "");
+        if uid.is_empty() { continue; }
+        let name = restore_string_or(item.get("name"), "Người chơi");
+        let ai = restore_truthy(item.get("ai").unwrap_or(&Value::Null));
+        players.push(json!({
+            "uid": uid,
+            "name": clean_name(&json!(name), "Người chơi"),
+            "ai": ai
+        }));
+    }
+    if players.is_empty() || players.len() > 4 { return None; }
+    let player_ids: HashSet<String> = players.iter().map(player_uid).collect();
+    if player_ids.len() != players.len() { return None; }
+
+    let owner_id = restore_string_or(saved.get("ownerId"), "");
+    if !player_ids.contains(&owner_id) { return None; }
+    let bet = restore_safe_integer(saved.get("bet")?)?;
+    if !(1_000..=10_000_000).contains(&bet) { return None; }
+    let mode = restore_string_or(saved.get("mode"), "");
+    if mode != "nhatnhi" && mode != "demla" { return None; }
+
+    let active_uids = restore_string_list(saved.get("activeUids"));
+    let finish_order = restore_string_list(saved.get("finishOrder"));
+    let finish_set: HashSet<String> = finish_order.iter().cloned().collect();
+    let mut forfeit_uids = Vec::new();
+    let mut forfeit_seen = HashSet::new();
+    for uid in restore_string_list(saved.get("forfeitUids")) {
+        if !finish_set.contains(&uid) && forfeit_seen.insert(uid.clone()) {
+            forfeit_uids.push(uid);
+        }
+    }
+    let valid_subset = |values: &[String]| {
+        let unique: HashSet<&str> = values.iter().map(String::as_str).collect();
+        unique.len() == values.len() && values.iter().all(|uid| player_ids.contains(uid))
+    };
+    if !valid_subset(&active_uids) || !valid_subset(&finish_order) || !valid_subset(&forfeit_uids) {
+        return None;
+    }
+
+    let mut used_cards = HashSet::new();
+    let mut hands_value = Value::Null;
+    if status == "playing" || status == "finished" {
+        let raw_hands = saved.get("hands")?.as_object()?;
+        let mut normalized_hands = serde_json::Map::new();
+        for player in &players {
+            let uid = player_uid(player);
+            let raw_hand = raw_hands.get(&uid)?.as_array()?;
+            if raw_hand.len() > 13 { return None; }
+            let mut cards = Vec::with_capacity(raw_hand.len());
+            for raw_card in raw_hand {
+                let card = restore_card(raw_card)?;
+                if !used_cards.insert(card.id.clone()) { return None; }
+                cards.push(card);
+            }
+            let sorted = super::tlmn_sort_hand_inner(cards);
+            normalized_hands.insert(uid, super::sam_cards_to_value(&sorted));
+        }
+        hands_value = Value::Object(normalized_hands);
+    } else if !saved.get("hands").unwrap_or(&Value::Null).is_null()
+        || !active_uids.is_empty() || !finish_order.is_empty() || !forfeit_uids.is_empty()
+    {
+        return None;
+    }
+
+    let current_combo = saved.get("currentCombo")
+        .filter(|value| restore_truthy(value))
+        .and_then(|value| value.get("cards").and_then(Value::as_array).map(|_| value.clone()))
+        .unwrap_or(Value::Null);
+    let last_play = saved.get("lastPlay")
+        .filter(|value| restore_truthy(value))
+        .and_then(|value| value.get("cards").and_then(Value::as_array).map(|_| value.clone()))
+        .unwrap_or(Value::Null);
+
+    let mut placement_partition = active_uids.clone();
+    placement_partition.extend(finish_order.iter().cloned());
+    placement_partition.extend(forfeit_uids.iter().cloned());
+    if status == "waiting" {
+        if !placement_partition.is_empty() { return None; }
+    } else {
+        let unique: HashSet<&str> = placement_partition.iter().map(String::as_str).collect();
+        if placement_partition.len() != players.len() || unique.len() != players.len()
+            || !placement_partition.iter().all(|uid| player_ids.contains(uid))
+        {
+            return None;
+        }
+    }
+
+    if status == "playing" {
+        let turn_uid = restore_string_or(saved.get("turnUid"), "");
+        if active_uids.is_empty() || !active_uids.iter().any(|uid| uid == &turn_uid) {
+            return None;
+        }
+        if current_combo.is_null() != last_play.is_null() { return None; }
+        if !current_combo.is_null() {
+            let cards = restore_combo_cards(current_combo.get("cards")?)?;
+            if super::tlmn_analyze_combo_inner(cards).is_none() { return None; }
+        }
+        if !last_play.is_null() {
+            let last_uid = restore_string_or(last_play.get("uid"), "");
+            let last_player_uid = restore_string_or(saved.get("lastPlayerUid"), "");
+            if !player_ids.contains(&last_uid) || last_player_uid != last_uid { return None; }
+            let cards = restore_combo_cards(last_play.get("cards")?)?;
+            if super::tlmn_analyze_combo_inner(cards).is_none() { return None; }
+            let ids: Vec<String> = last_play.get("cards")?.as_array()?.iter()
+                .map(|card| restore_string_or(card.get("id"), "")).collect();
+            let unique: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            if ids.iter().any(String::is_empty) || unique.len() != ids.len()
+                || ids.iter().any(|card_id| used_cards.contains(card_id))
+            {
+                return None;
+            }
+            let mut current_ids: Vec<String> = current_combo.get("cards")?.as_array()?.iter()
+                .map(|card| restore_string_or(card.get("id"), "")).collect();
+            let mut last_ids = ids;
+            current_ids.sort();
+            last_ids.sort();
+            if current_ids != last_ids { return None; }
+        }
+    } else if status == "finished" {
+        if !active_uids.is_empty() { return None; }
+    } else {
+        if !saved.get("turnUid").unwrap_or(&Value::Null).is_null()
+            || !current_combo.is_null() || !last_play.is_null()
+        {
+            return None;
+        }
+    }
+
+    let locked = match saved.get("locked").and_then(Value::as_object) {
+        Some(values) => {
+            for (uid, amount) in values {
+                let value = restore_safe_integer(amount)?;
+                if !player_ids.contains(uid) || value < 0 { return None; }
+            }
+            Value::Object(values.clone())
+        }
+        None => json!({}),
+    };
+    let lock_pending = match saved.get("lockPending").and_then(Value::as_object) {
+        Some(values) => {
+            for (uid, pending) in values {
+                if !player_ids.contains(uid) { return None; }
+                let amount = restore_safe_integer(pending.get("amount")?)?;
+                let transaction_id = pending.get("transactionId")?.as_str()?;
+                if amount <= 0 || transaction_id.is_empty() { return None; }
+            }
+            Value::Object(values.clone())
+        }
+        None => json!({}),
+    };
+
+    let mut passed = Vec::new();
+    let mut passed_seen = HashSet::new();
+    for uid in restore_string_list(saved.get("passed")) {
+        if passed_seen.insert(uid.clone()) { passed.push(uid); }
+    }
+    if passed.iter().any(|uid| !active_uids.contains(uid)) { return None; }
+
+    let mut message_cards = serde_json::Map::new();
+    message_cards.insert("group".to_string(), json!(restore_message_targets(
+        saved.get("messageCards").and_then(|value| value.get("group"))
+    )));
+    let mut private_cards = serde_json::Map::new();
+    if let Some(private) = saved.get("messageCards")
+        .and_then(|value| value.get("private"))
+        .and_then(Value::as_object)
+    {
+        for (uid, targets) in private {
+            if !player_ids.contains(uid) { continue; }
+            let normalized = restore_message_targets(Some(targets));
+            if !normalized.is_empty() {
+                private_cards.insert(uid.clone(), Value::Array(normalized));
+            }
+        }
+    }
+    message_cards.insert("private".to_string(), Value::Object(private_cards));
+
+    let results = match saved.get("results").and_then(Value::as_array) {
+        Some(rows) => {
+            let mut normalized = Vec::with_capacity(rows.len());
+            let mut result_ids = HashSet::new();
+            for (index, row) in rows.iter().enumerate() {
+                let uid = restore_string_or(row.get("uid"), "");
+                let place = restore_number(row.get("place").unwrap_or(&Value::Null));
+                if !player_ids.contains(&uid) || !result_ids.insert(uid.clone())
+                    || place != Some((index + 1) as f64)
+                {
+                    return None;
+                }
+                normalized.push(row.clone());
+            }
+            if status == "finished" && normalized.len() != players.len() { return None; }
+            Value::Array(normalized)
+        }
+        None => Value::Null,
+    };
+
+    let created_at = restore_number(saved.get("createdAt").unwrap_or(&Value::Null))
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value as i64).unwrap_or(now);
+    let started_at = match saved.get("startedAt").unwrap_or(&Value::Null) {
+        Value::Null => Value::Null,
+        value => restore_number(value).filter(|number| number.is_finite())
+            .map(|number| json!(number)).unwrap_or(Value::Null),
+    };
+
+    let practice_winner = if saved.get("practice") == Some(&Value::Bool(true)) {
+        let candidate = restore_string_or(saved.get("practiceWinnerUid"), "");
+        if candidate == owner_id && player_ids.contains(&candidate) {
+            Value::String(candidate)
+        } else { Value::Null }
+    } else { Value::Null };
+
+    let white_hand = saved.get("whiteHand").filter(|value| restore_truthy(value))
+        .and_then(|value| {
+            let uid = restore_string_or(value.get("uid"), "");
+            let kind = value.get("type").and_then(Value::as_str)?;
+            if player_ids.contains(&uid) && super::tlmn_white_hand_priority(kind) >= 0 {
+                Some(json!({ "uid": uid, "type": kind }))
+            } else { None }
+        }).unwrap_or(Value::Null);
+
+    let player_owner_name = players.iter().find(|player| player_uid(player) == owner_id)
+        .map(|player| text(player, "name")).unwrap_or_default();
+    let owner_name = restore_string_or(saved.get("ownerName"), &restore_string_or(
+        Some(&json!(player_owner_name)), "Chủ phòng"
+    ));
+    let game_token = restore_string_or(saved.get("gameToken"), &format!("restored:{}:{}", thread_id, now));
+
+    let mut room = saved.clone();
+    room["id"] = json!(id);
+    room["threadId"] = json!(thread_id);
+    room["ownerId"] = json!(owner_id);
+    room["ownerName"] = json!(owner_name.chars().take(40).collect::<String>());
+    room["bet"] = json!(bet);
+    room["mode"] = json!(mode);
+    room["players"] = Value::Array(players);
+    room["hands"] = hands_value;
+    room["activeUids"] = json!(active_uids);
+    room["finishOrder"] = json!(finish_order);
+    room["forfeitUids"] = json!(forfeit_uids);
+    room["passed"] = json!(passed);
+    room["currentCombo"] = current_combo;
+    room["lastPlay"] = last_play;
+    room["locked"] = locked;
+    room["lockPending"] = lock_pending;
+    room["messageCards"] = Value::Object(message_cards);
+    room["results"] = results;
+    room["practiceWinnerUid"] = practice_winner;
+    room["whiteHand"] = white_hand;
+    room["gameToken"] = json!(game_token);
+    room["createdAt"] = json!(created_at);
+    room["startedAt"] = started_at;
+    Some(room)
+}
+
 impl TlmnServiceStore {
     fn remove_room(&mut self, thread_id: &str) -> Option<Value> {
         let room = self.rooms_by_group.remove(thread_id)?;
@@ -1343,23 +1716,10 @@ impl TlmnServiceStore {
                 Ok(json!({ "ok": true, "room": room }))
             }
             "restore" => {
-                let Some(room) = payload.get("room").cloned() else { return Ok(Value::Null); };
-                if !valid_room_identity(&room, &thread_id) { return Ok(Value::Null); }
-                let players = list(&room, "players");
-                let player_ids: Vec<String> = players.iter().map(player_uid).collect();
-                let unique: std::collections::HashSet<String> = player_ids.iter().cloned().collect();
-                let status = text(&room, "status");
-                if players.is_empty() || players.len() > 4 || unique.len() != players.len()
-                    || !unique.contains(&text(&room, "ownerId"))
-                    || !["waiting", "playing", "finished"].contains(&status.as_str())
-                {
-                    return Ok(Value::Null);
-                }
+                let Some(saved) = payload.get("room") else { return Ok(Value::Null); };
+                let restored = restore_room(saved, &thread_id, integer(&payload, "now", 0));
+                let Some(room) = restored else { return Ok(Value::Null); };
                 let code = text(&room, "id");
-                if let Some(existing) = self.rooms_by_group.get(&thread_id) {
-                    let old_code = text(existing, "id");
-                    if old_code != code { self.threads_by_code.remove(&old_code); }
-                }
                 if let Some(owner) = self.threads_by_code.get(&code) {
                     if owner != &thread_id { return Ok(Value::Null); }
                 }

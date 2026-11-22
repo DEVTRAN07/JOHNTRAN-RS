@@ -5,7 +5,6 @@ const crypto = require("node:crypto");
 function createTlmnRustAdapter(legacy, nativeCore) {
   const { roomsByGroup, roomsByCode, timers } = legacy;
   const legacyRemoveRoom = legacy.removeRoom;
-  const legacyRestore = legacy.restore;
   const legacyClearTimer = legacy.clearTimer;
 
   function diagnostics() {
@@ -500,17 +499,14 @@ function createTlmnRustAdapter(legacy, nativeCore) {
 
   function restore(saved) {
     if (!saved || typeof saved !== "object" || !saved.threadId) return null;
-    const room = legacyRestore(saved);
-    if (!room) return null;
+    const threadId = String(saved.threadId);
     const result = invoke("restore", {
-      threadId: String(room.threadId),
-      room: toWireRoom(room)
+      threadId,
+      room: saved,
+      now: Date.now()
     });
-    if (!result) {
-      legacyRemoveRoom(room.threadId);
-      return null;
-    }
-    return applyRoom(result, room);
+    if (!result) return null;
+    return applyRoom(result);
   }
 
   function listActive() {

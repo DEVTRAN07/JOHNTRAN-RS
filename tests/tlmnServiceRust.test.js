@@ -365,3 +365,53 @@ test("Tiến Lên service delegates waiting and playing leave transitions to Rus
   assert.equal(room.forfeitUids.includes("p3"), true);
   game.removeRoom(playingThread);
 });
+
+
+test("Tiến Lên restore validation and state normalization are handled by Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "tlmn-rust-restore-" + Date.now();
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" }, { bet: 2_000 });
+  assert.equal(created.ok, true);
+  game.join(threadId, created.state.id, { uid: "p2", name: "Player 2" });
+  const room = game.get(threadId);
+  Object.assign(room, {
+    status: "playing",
+    activeUids: ["p1", "p2"],
+    finishOrder: [],
+    forfeitUids: [],
+    hands: {
+      p1: [{ rank: 3, suit: "b", id: "3b" }],
+      p2: [{ rank: 4, suit: "b", id: "4b" }]
+    },
+    turnUid: "p1",
+    lastPlayerUid: null,
+    currentCombo: null,
+    lastPlay: null,
+    passed: new Set(["p2"])
+  });
+  const saved = game.serialize(room);
+  assert.ok(saved);
+  game.removeRoom(threadId);
+
+  const invalidCard = JSON.parse(JSON.stringify(saved));
+  invalidCard.hands.p1[0].id = "7b";
+  assert.equal(game.restore(invalidCard), null);
+
+  const duplicatePlayer = JSON.parse(JSON.stringify(saved));
+  duplicatePlayer.players.push({ ...duplicatePlayer.players[0] });
+  assert.equal(game.restore(duplicatePlayer), null);
+
+  const restored = game.restore(saved);
+  assert.ok(restored);
+  assert.equal(restored.status, "playing");
+  assert.equal(restored.turnUid, "p1");
+  assert.ok(restored.passed instanceof Set);
+  assert.deepEqual([...restored.passed], ["p2"]);
+  assert.equal(restored.hands.p1[0].id, "3b");
+  game.removeRoom(threadId);
+});
+
