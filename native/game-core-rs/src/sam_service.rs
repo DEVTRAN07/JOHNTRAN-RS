@@ -813,7 +813,20 @@ impl SamServiceStore {
                     return Ok(error("NO_GAME"));
                 };
                 let actor = text(&payload, "uid");
-                let selected = cards_from_value(payload.get("cards").unwrap_or(&Value::Null));
+                let selected = if payload.get("cards").and_then(Value::as_array).is_some() {
+                    cards_from_value(payload.get("cards").unwrap_or(&Value::Null))
+                } else if let Some(input) = payload.get("input").and_then(Value::as_str) {
+                    let hand = cards_from_value(
+                        room.get("hands").and_then(|hands| hands.get(&actor)).unwrap_or(&Value::Null)
+                    );
+                    let parsed = super::sam_parse_play_text_inner(&hand, input);
+                    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Ok(parsed);
+                    }
+                    cards_from_value(parsed.get("cards").unwrap_or(&Value::Null))
+                } else {
+                    return Ok(error("EMPTY_PLAY"));
+                };
                 if selected.is_empty() { return Ok(error("EMPTY_PLAY")); }
                 let result = play_room(&mut room, &actor, selected, now_value(&payload));
                 if result.get("ok").and_then(Value::as_bool) == Some(true) && text(&room, "status") == "finished" {

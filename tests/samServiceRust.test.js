@@ -231,3 +231,51 @@ test("Sâm Rust service generates unique room codes and UUID game tokens", t => 
   game.removeRoom(firstThread);
   game.removeRoom(secondThread);
 });
+
+test("Sâm Rust service parses move text and preserves parser errors", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Sâm service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "sam-rust-play-parser-" + Date.now();
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" });
+  assert.equal(created.ok, true);
+  assert.equal(game.join(threadId, created.room.id, { uid: "p2", name: "Player 2" }).ok, true);
+
+  const room = game.get(threadId);
+  Object.assign(room, {
+    status: "playing",
+    hands: {
+      p1: [
+        { rank: 3, suit: "b", id: "3b" },
+        { rank: 3, suit: "ch", id: "3ch" },
+        { rank: 4, suit: "b", id: "4b" }
+      ],
+      p2: [{ rank: 5, suit: "b", id: "5b" }]
+    },
+    turnUid: "p1",
+    firstPlayerUid: "p1",
+    lastPlayerUid: null,
+    lastPlay: null,
+    currentCombo: null,
+    passed: new Set(),
+    playedCount: 0,
+    finishOrder: [],
+    playedByUid: {}
+  });
+  game.serialize(room);
+
+  const invalid = game.play(threadId, "p1", "doi 8");
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, "NOT_ENOUGH_CARDS");
+  assert.equal(room.hands.p1.length, 3);
+
+  const played = game.play(threadId, "p1", "doi3");
+  assert.equal(played.ok, true);
+  assert.equal(played.combo.type, "pair");
+  assert.equal(room.hands.p1.length, 1);
+  assert.equal(room.turnUid, "p2");
+  game.removeRoom(threadId);
+});

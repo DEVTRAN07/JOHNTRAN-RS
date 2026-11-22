@@ -265,20 +265,17 @@ function play(threadId, uid, input) {
   if (!current || current.status !== "playing") return { ok: false, code: "NO_GAME" };
   syncRoom(current);
   if (current.cancelPending) return { ok: false, code: "CANCEL_PENDING" };
-  let selected;
-  if (Array.isArray(input)) {
-    selected = input;
-  } else {
-    const parsed = engine.parsePlayText(current.hands?.[String(uid)] || [], input);
-    if (!parsed.ok) return parsed;
-    selected = parsed.cards;
-  }
-  const result = invoke("play", {
+  const payload = {
     threadId: key,
     uid: String(uid || ""),
-    cards: selected,
     now: Date.now()
-  });
+  };
+  if (Array.isArray(input)) {
+    payload.cards = input;
+  } else {
+    payload.input = String(input || "");
+  }
+  const result = invoke("play", payload);
   const applied = applyOperationResult(result, current);
   if (applied?.state?.winnerUid) previousWinners.set(key, String(applied.state.winnerUid));
   return applied;
