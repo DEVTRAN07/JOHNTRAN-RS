@@ -1,6 +1,8 @@
 use napi_derive::napi;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 
 #[napi(object)]
@@ -52,6 +54,44 @@ pub fn storage_count_store_records(
         .map(Map::len)
         .sum::<usize>();
     Ok(count.min(u32::MAX as usize) as u32)
+}
+
+
+#[napi]
+pub fn storage_write_atomic(
+    target_path: String,
+    temporary_path: String,
+    contents: String,
+) -> napi::Result<bool> {
+    let target = Path::new(&target_path);
+    let temporary = Path::new(&temporary_path);
+    let target_parent = target.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary_parent = temporary.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    if target_parent != temporary_parent {
+        return Err(napi::Error::from_reason(
+            "JSON writer temporary file must be in the target directory"
+        ));
+    }
+
+    fs::create_dir_all(target_parent)
+        .map_err(|error| napi::Error::from_reason(format!("create JSON store directory: {error}")))?;
+
+    if let Err(error) = fs::write(temporary, contents.as_bytes()) {
+        let _ = fs::remove_file(temporary);
+        return Err(napi::Error::from_reason(format!("write JSON store temporary file: {error}")));
+    }
+
+    if let Err(error) = fs::rename(temporary, target) {
+        let _ = fs::remove_file(temporary);
+        return Err(napi::Error::from_reason(format!("atomically replace JSON store: {error}")));
+    }
+
+    Ok(true)
 }
 
 
@@ -1781,5 +1821,37 @@ mod storage_schema_tests {
             0
         );
     }
+    #[test]
+    fn atomic_writer_replaces_existing_file_from_a_temporary_sibling() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "johntran-rust-storage-{}-{nonce}",
+            std::process::id()
+        ));
+        let target = directory.join("store.json");
+        let temporary = directory.join("store.json.worker.tmp");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&target, "old-data").unwrap();
+
+        let written = storage_write_atomic(
+            target.to_string_lossy().into_owned(),
+            temporary.to_string_lossy().into_owned(),
+            r#"{"Users":{"u1":{"balance":99}}}"#.to_string()
+        ).unwrap();
+
+        assert!(written);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            r#"{"Users":{"u1":{"balance":99}}}"#
+        );
+        assert!(!temporary.exists());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
 }
 

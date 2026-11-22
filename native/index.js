@@ -465,7 +465,11 @@ function tryStorageSchemaOperation(operation, args = []) {
 }
 
 function getStorageSchemaDiagnostics() {
-  const required = ["storage_normalize_store_data", "storage_count_store_records"];
+  const required = [
+    "storage_normalize_store_data",
+    "storage_count_store_records",
+    "storage_write_atomic"
+  ];
   const complete = required.every(operation => {
     const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
     return typeof domainCoreNative.mod?.[operation] === "function" ||

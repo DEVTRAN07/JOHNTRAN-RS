@@ -4,6 +4,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { parentPort, workerData, threadId } = require("node:worker_threads");
 const { normalizeStoreData } = require("./schema");
+const nativeCore = require("../../../native");
 
 const file = path.resolve(String(workerData?.file || ""));
 const tables = Array.isArray(workerData?.tables) ? workerData.tables : [];
@@ -88,9 +89,20 @@ function flushSnapshot() {
   const tempFile = file + "." + process.pid + "." + threadId + ".tmp";
   flushPromise = (async () => {
     try {
-      await fs.mkdir(path.dirname(file), { recursive: true });
-      await fs.writeFile(tempFile, serialized, "utf8");
-      await fs.rename(tempFile, file);
+      const nativeWrite = nativeCore.tryStorageSchemaOperation(
+        "storage_write_atomic",
+        [file, tempFile, serialized]
+      );
+      if (nativeWrite?.used) {
+        if (nativeWrite.value !== true) {
+          throw new Error("Rust JSON atomic writer did not confirm the file replacement");
+        }
+      } else {
+        // Preserve the async Node fallback until the Rust addon is available.
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(tempFile, serialized, "utf8");
+        await fs.rename(tempFile, file);
+      }
       persistedRevision = Math.max(persistedRevision, snapshotRevision);
       consecutiveFailures = 0;
       lastError = null;

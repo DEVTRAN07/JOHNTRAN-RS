@@ -44,6 +44,33 @@ test("normalization retains the JS error for a non-plain table value", () => {
   /Bảng Threads không phải object hợp lệ/
  );
 });
+test("Rust atomic writer replaces the target with its temporary sibling", t => {
+ const native = require("../native");
+ const diagnostics = native.getStorageSchemaDiagnostics?.();
+ if (!diagnostics?.active) {
+  t.skip("Rust storage writer addon is not built or has been explicitly disabled");
+  return;
+ }
+ const fs = require("node:fs");
+ const os = require("node:os");
+ const path = require("node:path");
+ const directory = fs.mkdtempSync(path.join(os.tmpdir(), "johntran-rust-writer-"));
+ const target = path.join(directory, "store.json");
+ const temporary = target + ".worker.tmp";
+ try {
+  fs.writeFileSync(target, "old-data", "utf8");
+  const result = native.tryStorageSchemaOperation("storage_write_atomic", [
+   target, temporary, '{"Users":{"u1":{"balance":99}}}'
+  ]);
+  assert.equal(result.used, true);
+  assert.equal(result.value, true);
+  assert.equal(fs.readFileSync(target, "utf8"), '{"Users":{"u1":{"balance":99}}}');
+  assert.equal(fs.existsSync(temporary), false);
+ } finally {
+  fs.rmSync(directory, { recursive: true, force: true });
+ }
+});
+
 test("record count preserves array-root compatibility", () => {
  assert.equal(countStoreRecords([{ u1: {} }]), 1);
 });
