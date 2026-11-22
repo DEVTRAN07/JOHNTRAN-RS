@@ -46,13 +46,26 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     return room;
   }
 
+  function stableJson(value) {
+    if (value === undefined) return "undefined";
+    if (value === null || typeof value !== "object") return JSON.stringify(value);
+    if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
+    return "{" + Object.keys(value).sort().map(key =>
+      JSON.stringify(key) + ":" + stableJson(value[key])
+    ).join(",") + "}";
+  }
+
+  function sameJson(left, right) {
+    return stableJson(left) === stableJson(right);
+  }
+
   function applyRoom(rawRoom, target = null) {
     if (!rawRoom || typeof rawRoom !== "object" || Array.isArray(rawRoom)) return null;
     const key = String(rawRoom.threadId || "");
     if (!key) return null;
     const current = target || roomsByGroup.get(key) || null;
-    const next = { ...rawRoom };
     const passed = Array.isArray(rawRoom.passed) ? rawRoom.passed.map(String) : [];
+    const next = {};
     if (current) {
       if (current.passed instanceof Set) {
         current.passed.clear();
@@ -61,13 +74,23 @@ function createTlmnRustAdapter(legacy, nativeCore) {
       } else {
         next.passed = new Set(passed);
       }
-      if (Array.isArray(current.players) && Array.isArray(rawRoom.players)) {
-        current.players.splice(0, current.players.length, ...rawRoom.players.map(item => ({ ...item })));
-        next.players = current.players;
+      for (const [property, value] of Object.entries(rawRoom)) {
+        if (property === "passed") continue;
+        if (property === "players" && Array.isArray(current.players) && Array.isArray(value)) {
+          if (sameJson(current.players, value)) {
+            next.players = current.players;
+          } else {
+            current.players.splice(0, current.players.length, ...value.map(item => ({ ...item })));
+            next.players = current.players;
+          }
+          continue;
+        }
+        next[property] = sameJson(current[property], value) ? current[property] : value;
       }
       Object.assign(current, next);
       return cacheRoom(current);
     }
+    Object.assign(next, rawRoom);
     next.passed = new Set(passed);
     return cacheRoom(next);
   }
@@ -102,8 +125,8 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     if (!room || typeof room !== "object") return null;
     const key = String(room.threadId || "");
     if (!key) return null;
-    const result = invoke("replace", { threadId: key, room: toWireRoom(room) });
-    return applyRoom(result?.room || room, room);
+    invoke("replace", { threadId: key, room: toWireRoom(room) });
+    return room;
   }
 
   function snapshot(room) {
