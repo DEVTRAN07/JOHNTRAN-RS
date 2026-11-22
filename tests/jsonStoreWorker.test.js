@@ -22,6 +22,11 @@ test("JSON persistence serializes and writes in a dedicated worker", { skip: !wr
 
   assert.ok(store.writerWorker, "the JSON store should start its dedicated writer");
   assert.notEqual(store.writerWorker.threadId, -1);
+  const rustDiagnostics = require("../native").getStorageSchemaDiagnostics?.();
+  if (rustDiagnostics?.active) {
+    assert.equal(store.getOperationalStatus().writer.rust, true,
+      "the background Worker should keep its snapshot and serializer in Rust");
+  }
 
   const originalStringify = JSON.stringify;
   let mainThreadStringifyCalls = 0;
@@ -48,6 +53,24 @@ test("JSON persistence serializes and writes in a dedicated worker", { skip: !wr
   assert.equal(persisted.Users["worker-user"].data.name, "Worker persistence");
   assert.equal(persisted.Users["worker-user"].data.balance, 123);
   assert.equal(store.getOperationalStatus().pendingFlush, false);
+});
+
+test("JSON writer retains the Node fallback when Rust storage is disabled", { skip: !writerTestsEnabled }, async () => {
+  const { file } = await temporaryDatabase();
+  const previousSchemaSetting = process.env.JT_RUST_STORAGE_SCHEMA;
+  process.env.JT_RUST_STORAGE_SCHEMA = "0";
+  try {
+    const store = new JsonStore(file, ["Threads"]);
+    const facade = createDatabaseFacade(store);
+    facade.saveData("Threads", "threadId", "fallback-group", { bot_enabled: true });
+    assert.equal(await store.flushAndWait(), true);
+    assert.equal(store.getOperationalStatus().writer.rust, false);
+    const persisted = JSON.parse(await fs.readFile(file, "utf8"));
+    assert.equal(persisted.Threads["fallback-group"].data.bot_enabled, true);
+  } finally {
+    if (previousSchemaSetting === undefined) delete process.env.JT_RUST_STORAGE_SCHEMA;
+    else process.env.JT_RUST_STORAGE_SCHEMA = previousSchemaSetting;
+  }
 });
 
 test("worker flush barriers preserve mutation order and the newest row wins", { skip: !writerTestsEnabled }, async () => {

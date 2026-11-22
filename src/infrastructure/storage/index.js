@@ -68,6 +68,7 @@ class JsonStore {
     this.lastFlushAt = 0;
     this.writerWorker = null;
     this.writerReady = false;
+    this.writerRust = false;
     this.writerFailed = false;
     this.writerSequence = 0;
     this.persistedSequence = 0;
@@ -192,9 +193,15 @@ class JsonStore {
     if (message.type === "ready") {
       if (message.ok === true) {
         this.writerReady = true;
+        this.writerRust = message.rustWriter === true;
       } else {
         this.failWriter(new Error(message.error || "JSON writer worker initialization failed"));
       }
+      return;
+    }
+
+    if (message.type === "writer-mode") {
+      this.writerRust = message.rustWriter === true;
       return;
     }
 
@@ -240,6 +247,7 @@ class JsonStore {
     if (this.writerFailed) return;
     this.writerFailed = true;
     this.writerReady = false;
+    this.writerRust = false;
     const reason = error?.message || String(error);
     const failedWorker = this.writerWorker;
     this.writerWorker = null;
@@ -366,6 +374,7 @@ class JsonStore {
       writer: {
         enabled: Boolean(this.writerWorker) && !this.writerFailed,
         ready: this.writerReady,
+        rust: this.writerRust,
         sequence: this.writerSequence,
         persistedSequence: this.persistedSequence
       },

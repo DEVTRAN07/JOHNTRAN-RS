@@ -13,6 +13,7 @@ const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30000;
 
 let data = {};
+let nativeWriter = null;
 let initialized = false;
 let startupQueue = [];
 let messageChain = Promise.resolve();
@@ -29,16 +30,33 @@ function send(message) {
 
 async function initialize() {
   try {
-    let parsed = {};
-    try {
-      const raw = await fs.readFile(file, "utf8");
-      parsed = JSON.parse(raw);
-    } catch (error) {
-      if (error?.code !== "ENOENT") throw error;
+    if (process.env.JT_RUST_STORAGE_SCHEMA !== "0" &&
+        typeof nativeCore.NativeJsonStoreWriter === "function") {
+      nativeWriter = new nativeCore.NativeJsonStoreWriter(file, tables);
+      initialized = true;
+      send({
+        type: "ready",
+        ok: true,
+        entries: nativeWriter.entryCount(),
+        rustWriter: true
+      });
+    } else {
+      let parsed = {};
+      try {
+        const raw = await fs.readFile(file, "utf8");
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+      data = normalizeStoreData(parsed, tables);
+      initialized = true;
+      send({
+        type: "ready",
+        ok: true,
+        entries: Object.keys(data).length,
+        rustWriter: false
+      });
     }
-    data = normalizeStoreData(parsed, tables);
-    initialized = true;
-    send({ type: "ready", ok: true });
 
     const queued = startupQueue;
     startupQueue = [];
@@ -74,34 +92,42 @@ function flushSnapshot() {
 
   const snapshotRevision = revision;
   const startedAt = Date.now();
-  let serialized;
-  try {
-    // JSON serialization runs in this worker, never on the Zalo listener thread.
-    serialized = JSON.stringify(data, null, 2);
-  } catch (error) {
-    lastError = error?.message || String(error);
-    consecutiveFailures++;
-    reportFlush(false, snapshotRevision, Date.now() - startedAt, error);
-    scheduleFlush(Math.min(RETRY_BASE_MS * (2 ** (consecutiveFailures - 1)), RETRY_MAX_MS));
-    return Promise.reject(error);
+  let serialized = null;
+  if (!nativeWriter) {
+    try {
+      // Compatibility serialization stays on this background Worker.
+      serialized = JSON.stringify(data, null, 2);
+    } catch (error) {
+      lastError = error?.message || String(error);
+      consecutiveFailures++;
+      reportFlush(false, snapshotRevision, Date.now() - startedAt, error);
+      scheduleFlush(Math.min(RETRY_BASE_MS * (2 ** (consecutiveFailures - 1)), RETRY_MAX_MS));
+      return Promise.reject(error);
+    }
   }
 
   const tempFile = file + "." + process.pid + "." + threadId + ".tmp";
   flushPromise = (async () => {
     try {
-      const nativeWrite = nativeCore.tryStorageSchemaOperation(
-        "storage_write_atomic",
-        [file, tempFile, serialized]
-      );
-      if (nativeWrite?.used) {
-        if (nativeWrite.value !== true) {
-          throw new Error("Rust JSON atomic writer did not confirm the file replacement");
+      if (nativeWriter) {
+        if (nativeWriter.flush(tempFile) !== true) {
+          throw new Error("Rust JSON writer did not confirm the file replacement");
         }
       } else {
-        // Preserve the async Node fallback until the Rust addon is available.
-        await fs.mkdir(path.dirname(file), { recursive: true });
-        await fs.writeFile(tempFile, serialized, "utf8");
-        await fs.rename(tempFile, file);
+        const nativeWrite = nativeCore.tryStorageSchemaOperation(
+          "storage_write_atomic",
+          [file, tempFile, serialized]
+        );
+        if (nativeWrite?.used) {
+          if (nativeWrite.value !== true) {
+            throw new Error("Rust JSON atomic writer did not confirm the file replacement");
+          }
+        } else {
+          // Preserve the async Node fallback until the Rust addon is available.
+          await fs.mkdir(path.dirname(file), { recursive: true });
+          await fs.writeFile(tempFile, serialized, "utf8");
+          await fs.rename(tempFile, file);
+        }
       }
       persistedRevision = Math.max(persistedRevision, snapshotRevision);
       consecutiveFailures = 0;
@@ -139,16 +165,28 @@ function applyMutation(message) {
   const table = String(message.table || "");
   const key = String(message.key ?? "");
   if (!table || !key) throw new Error("JSON writer received an invalid mutation");
-  if (!data[table] || typeof data[table] !== "object" || Array.isArray(data[table])) {
-    data[table] = {};
+  if (message.op !== "delete" && message.op !== "set") {
+    throw new Error("JSON writer received an unsupported operation: " + message.op);
   }
 
-  if (message.op === "delete") {
-    delete data[table][key];
-  } else if (message.op === "set") {
-    data[table][key] = message.record;
-  } else {
-    throw new Error("JSON writer received an unsupported operation: " + message.op);
+  if (nativeWriter) {
+    try {
+      if (message.op === "delete") nativeWriter.applyDelete(table, key);
+      else nativeWriter.applySet(table, key, message.record);
+    } catch {
+      // Preserve JSON.stringify/toJSON behavior for values outside serde_json's data model.
+      data = JSON.parse(nativeWriter.exportSnapshot());
+      nativeWriter = null;
+      send({ type: "writer-mode", rustWriter: false });
+    }
+  }
+
+  if (!nativeWriter) {
+    if (!data[table] || typeof data[table] !== "object" || Array.isArray(data[table])) {
+      data[table] = {};
+    }
+    if (message.op === "delete") delete data[table][key];
+    else data[table][key] = message.record;
   }
 
   revision = sequence;
