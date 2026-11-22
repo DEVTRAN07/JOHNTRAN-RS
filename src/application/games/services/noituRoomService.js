@@ -1,24 +1,13 @@
 "use strict";
 
-const crypto = require("node:crypto");
 const engine = require("../../../domain/games/engines/noituEngine");
 
 const nativeCore = require("../../../../native");
 
 if (nativeCore.getNoituRoomDiagnostics().active) {
   const MAX_PLAYERS = 8;
-  const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const rooms = new Map();
   const groupRooms = new Map();
-
-  function makeCode() {
-    let code;
-    do {
-      const bytes = crypto.randomBytes(4);
-      code = Array.from(bytes, byte => CODE_CHARS[byte % CODE_CHARS.length]).join("");
-    } while (rooms.has(code));
-    return code;
-  }
 
   function reviveGame(game) {
     if (!game || typeof game !== "object") return null;
@@ -97,7 +86,7 @@ if (nativeCore.getNoituRoomDiagnostics().active) {
       threadId: String(threadId),
       uid: String(uid),
       name: String(name || "Người chơi"),
-      code: String(options.code || makeCode()).toUpperCase(),
+      code: String(options.code || "").trim().toUpperCase(),
       now: Number.isFinite(options.now) ? options.now : Date.now()
     });
     return result && typeof result === "object" && "room" in result
@@ -191,6 +180,8 @@ if (nativeCore.getNoituRoomDiagnostics().active) {
 } else {
 
 
+const crypto = require("node:crypto");
+const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const rooms = new Map();
 const groupRooms = new Map();
 const MAX_PLAYERS = 8;

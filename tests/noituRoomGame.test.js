@@ -82,3 +82,28 @@ test("room owner can cancel and waiting-room owner can leave safely", () => {
   assert.equal(room.stop("room-group-4", "player-2").ok, true);
   assert.equal(room.get("room-group-4"), null);
 });
+
+
+test("Rust room manager generates unique four-character codes when omitted", t => {
+  const diagnostics = room.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ room addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const suffix = Date.now();
+  const firstThread = "room-rust-generated-a-" + suffix;
+  const secondThread = "room-rust-generated-b-" + suffix;
+  const first = room.create(firstThread, "owner-a", "Owner A", { now: 10 });
+  const second = room.create(secondThread, "owner-b", "Owner B", { now: 11 });
+
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  const alphabet = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/;
+  assert.match(first.room.code, alphabet);
+  assert.match(second.room.code, alphabet);
+  assert.notEqual(first.room.code, second.room.code);
+
+  room.finish(firstThread);
+  room.finish(secondThread);
+});

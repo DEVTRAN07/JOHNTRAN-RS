@@ -1,5 +1,8 @@
+use getrandom::getrandom;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+
+const CODE_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 pub const MAX_PLAYERS: usize = 8;
 
@@ -24,6 +27,23 @@ fn room_snapshot(room: &Value) -> Value {
 }
 
 impl NoituRoomStore {
+    fn generate_room_code(&self) -> Result<String, String> {
+        for _ in 0..16 {
+            let mut bytes = [0_u8; 4];
+            getrandom(&mut bytes).map_err(|error| {
+                format!("không thể sinh mã phòng an toàn: {error}")
+            })?;
+            let code = bytes
+                .iter()
+                .map(|byte| CODE_CHARS[usize::from(*byte) % CODE_CHARS.len()] as char)
+                .collect::<String>();
+            if !self.rooms.contains_key(&code) {
+                return Ok(code);
+            }
+        }
+        Err("không tạo được mã phòng không trùng sau nhiều lần thử".to_string())
+    }
+
     fn room_code_for_group(&self, thread_id: &str) -> Option<String> {
         self.group_rooms.get(thread_id).cloned()
     }
@@ -72,10 +92,15 @@ impl NoituRoomStore {
             }
         }
 
-        let code = text_field(&payload, "code", "").trim().to_uppercase();
-        if code.is_empty() {
-            return json!({ "ok": false, "code": "INVALID_INPUT" });
-        }
+        let requested_code = text_field(&payload, "code", "").trim().to_uppercase();
+        let code = if requested_code.is_empty() {
+            match self.generate_room_code() {
+                Ok(code) => code,
+                Err(_) => return json!({ "ok": false, "code": "CODE_GENERATION_FAILED" }),
+            }
+        } else {
+            requested_code
+        };
         if self.rooms.contains_key(&code) {
             return json!({ "ok": false, "code": "CODE_COLLISION" });
         }
@@ -464,4 +489,25 @@ mod tests {
             "threadId":"group-5","uid":"not-owner"
         }))["code"], "NOT_OWNER");
     }
+    #[test]
+    fn generates_unique_four_character_codes_when_code_is_omitted() {
+        let mut store = NoituRoomStore::default();
+        let first = execute(&mut store, "create", json!({
+            "threadId":"generated-room-1","uid":"owner","name":"Owner","now":10
+        }));
+        let second = execute(&mut store, "create", json!({
+            "threadId":"generated-room-2","uid":"owner-2","name":"Owner 2","now":11
+        }));
+
+        assert_eq!(first["ok"], true);
+        assert_eq!(second["ok"], true);
+        let first_code = first["room"]["code"].as_str().unwrap();
+        let second_code = second["room"]["code"].as_str().unwrap();
+        assert_eq!(first_code.chars().count(), 4);
+        assert_eq!(second_code.chars().count(), 4);
+        assert!(first_code.bytes().all(|byte| CODE_CHARS.contains(&byte)));
+        assert!(second_code.bytes().all(|byte| CODE_CHARS.contains(&byte)));
+        assert_ne!(first_code, second_code);
+    }
+
 }
