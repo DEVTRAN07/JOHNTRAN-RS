@@ -5,6 +5,103 @@ use unicode_normalization::UnicodeNormalization;
 const ROUND_SECONDS: i64 = 90;
 const CORRECT_POINTS: i64 = 10;
 
+const SUGGESTION_PREFIXES: &[&str] = &[
+    "trí",
+    "học",
+    "mặt",
+    "bầu",
+    "máy",
+    "bông",
+    "cây",
+    "tình",
+    "sáng",
+    "kiên",
+    "thành",
+    "hạnh",
+    "đại",
+    "quả",
+    "cánh",
+    "đồng",
+    "ngôi",
+    "mùa",
+    "việt",
+    "trường",
+    "gia",
+    "bình",
+    "hoàng",
+    "âm",
+    "thư",
+    "bảo",
+    "lòng",
+    "ước",
+    "khám",
+    "môi",
+    "sinh",
+    "đất",
+    "nước",
+    "con",
+    "người",
+    "văn",
+    "lịch",
+    "thiên",
+    "nhiên",
+    "tâm",
+    "phong",
+    "đẹp",
+    "yêu",
+    "quê",
+    "hương",
+    "sức",
+    "khỏe",
+    "thể",
+    "thao",
+    "học",
+    "tập",
+    "lao",
+    "động",
+    "hữu",
+    "bạn",
+    "bè",
+    "chăm",
+    "chỉ",
+    "trung",
+    "thực",
+    "dũng",
+    "cảm",
+    "tự",
+    "tin",
+    "khoa",
+    "học",
+    "kỹ",
+    "thuật",
+    "công",
+    "nghệ",
+    "điện",
+    "thoại",
+    "phần",
+    "mềm",
+    "động",
+    "vật",
+    "thực",
+    "vật",
+    "núi",
+    "rừng",
+    "sông",
+    "suối",
+    "biển",
+    "đảo",
+    "mưa",
+    "nắng",
+    "gió",
+    "bão",
+    "mây",
+    "sấm",
+    "chớp",
+    "lửa",
+    "đá",
+    "cát",
+];
+
 const FALLBACK_WORD_BANK: &[(&str, &str)] = &[
     ("trí tuệ", "Khả năng suy nghĩ, hiểu biết và nhận thức."),
     ("học sinh", "Người học tập tại trường phổ thông."),
@@ -96,6 +193,35 @@ pub fn is_playable_phrase(value: &str) -> bool {
             let count = word.chars().count();
             (1..=9).contains(&count)
         })
+}
+
+
+fn suggestion_prefixes_json() -> Value {
+    json!(SUGGESTION_PREFIXES)
+}
+
+fn select_suggestion_prefixes(payload: &Value) -> Value {
+    let mut prefixes: Vec<String> = SUGGESTION_PREFIXES.iter()
+        .map(|prefix| (*prefix).to_string())
+        .collect();
+    let samples = payload.get("samples").and_then(Value::as_array);
+    let mut sample_index = 0usize;
+
+    for index in (1..prefixes.len()).rev() {
+        let sample = samples.and_then(|items| items.get(sample_index))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let target = (sample * (index + 1) as f64)
+            .floor().clamp(0.0, index as f64) as usize;
+        prefixes.swap(index, target);
+        sample_index += 1;
+    }
+
+    let limit = payload.get("limit").and_then(Value::as_u64)
+        .unwrap_or(4).min(prefixes.len() as u64) as usize;
+    Value::Array(prefixes.into_iter().take(limit).map(Value::String).collect())
 }
 
 fn normalized_used_answers(payload: &Value) -> HashSet<String> {
@@ -317,6 +443,8 @@ impl GhepchuServiceStore {
         let now = integer(&payload, "now", 0);
 
         match operation {
+            "suggestion_prefixes" => Ok(suggestion_prefixes_json()),
+            "select_suggestion_prefixes" => Ok(select_suggestion_prefixes(&payload)),
             "fallback_word_bank" => Ok(fallback_word_bank_json()),
             "select_fallback_entry" => Ok(select_fallback_entry(&payload)),
             "select_api_entry" => Ok(select_api_entry(&payload)),
@@ -675,6 +803,22 @@ mod tests {
             "samples":[0.0, 0.0, 0.0, 0.0, 0.0]
         })).unwrap();
         assert_eq!(result, json!(["r", "í", "T", "u", "ệ", "T"]));
+    }
+
+    #[test]
+    fn selects_dictionary_prefixes_deterministically_in_rust() {
+        let mut store = GhepchuServiceStore::default();
+        let prefixes = store.execute("suggestion_prefixes", json!({})).unwrap();
+        assert_eq!(prefixes.as_array().unwrap().len(), SUGGESTION_PREFIXES.len());
+        assert_eq!(prefixes[0], SUGGESTION_PREFIXES[0]);
+
+        let samples = vec![json!(0.0); SUGGESTION_PREFIXES.len().saturating_sub(1)];
+        let selected = store.execute("select_suggestion_prefixes", json!({
+            "samples": samples,
+            "limit": 4
+        })).unwrap();
+        assert_eq!(selected.as_array().unwrap().len(), 4);
+        assert_eq!(selected[0], SUGGESTION_PREFIXES[1]);
     }
 
     #[test]

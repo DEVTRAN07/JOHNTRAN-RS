@@ -45,7 +45,7 @@ const JS_FALLBACK_WORD_BANK = Object.freeze([
   { answer: "môi trường", definition: "Không gian sống của con người và sinh vật." }
 ]);
 
-const PREFIXES = Object.freeze([
+const JS_PREFIXES = Object.freeze([
   "trí", "học", "mặt", "bầu", "máy", "bông", "cây", "tình", "sáng",
   "kiên", "thành", "hạnh", "đại", "quả", "cánh", "đồng", "ngôi", "mùa",
   "việt", "trường", "gia", "bình", "hoàng", "âm", "thư", "bảo", "lòng",
@@ -88,6 +88,12 @@ const FALLBACK_WORD_BANK = Object.freeze(
         definition: String(item?.definition || "")
       }))
     : JS_FALLBACK_WORD_BANK
+);
+const prefixBankResult = tryNativeGhepchuHelper("suggestion_prefixes", {});
+const PREFIXES = Object.freeze(
+  prefixBankResult.used && Array.isArray(prefixBankResult.value) && prefixBankResult.value.length
+    ? prefixBankResult.value.map(String)
+    : JS_PREFIXES
 );
 
 function normalizeAnswer(value) {
@@ -284,7 +290,19 @@ async function refreshApiWordPool(options = {}) {
   if (refreshPromise) return refreshPromise;
   refreshPromise = (async () => {
     const random = options.random || Math.random;
-    const prefixes = randomize(PREFIXES, random).slice(0, API_PREFIX_ATTEMPTS);
+    let prefixes;
+    if (nativeCore?.getGhepchuServiceDiagnostics?.().active) {
+      const samples = Array.from({ length: Math.max(0, PREFIXES.length - 1) }, () => random());
+      const nativePrefixes = tryNativeGhepchuHelper("select_suggestion_prefixes", {
+        samples,
+        limit: API_PREFIX_ATTEMPTS
+      });
+      prefixes = nativePrefixes.used && Array.isArray(nativePrefixes.value)
+        ? nativePrefixes.value.map(String)
+        : randomize(PREFIXES, random).slice(0, API_PREFIX_ATTEMPTS);
+    } else {
+      prefixes = randomize(PREFIXES, random).slice(0, API_PREFIX_ATTEMPTS);
+    }
 
     // Search several Vietnamese prefixes concurrently so the first round does
     // not wait for a serial chain of network requests.
