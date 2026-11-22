@@ -28,6 +28,8 @@ let noituRoomLastError = null;
 let noituRoomManager = null;
 let noituServiceLastError = null;
 let noituServiceManager = null;
+let noituQuickServiceLastError = null;
+let noituQuickServiceManager = null;
 let caroServiceLastError = null;
 let caroServiceManager = null;
 const NoituRoomManagerClass = gameCoreNative.ok
@@ -43,6 +45,13 @@ const NoituServiceManagerClass = gameCoreNative.ok
 if (typeof NoituServiceManagerClass === "function") {
   try { noituServiceManager = new NoituServiceManagerClass(); }
   catch (error) { noituServiceLastError = String(error?.stack || error?.message || error); }
+}
+const NoituQuickServiceManagerClass = gameCoreNative.ok
+  ? gameCoreNative.mod.NativeNoituQuickServiceManager
+  : null;
+if (typeof NoituQuickServiceManagerClass === "function") {
+  try { noituQuickServiceManager = new NoituQuickServiceManagerClass(); }
+  catch (error) { noituQuickServiceLastError = String(error?.stack || error?.message || error); }
 }
 const CaroServiceManagerClass = gameCoreNative.ok
   ? gameCoreNative.mod.NativeCaroServiceManager
@@ -712,6 +721,33 @@ function getNoituServiceDiagnostics() {
   };
 }
 
+function tryNoituQuickServiceOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_NOITU_QUICK_SERVICE === "0" || !noituQuickServiceManager) {
+    return { used: false, value: null };
+  }
+  try {
+    const raw = noituQuickServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
+    const value = JSON.parse(String(raw ?? "null"));
+    noituQuickServiceLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    noituQuickServiceLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getNoituQuickServiceDiagnostics() {
+  const enabled = process.env.JT_RUST_NOITU_QUICK_SERVICE !== "0";
+  return {
+    loaded: gameCoreNative.ok,
+    enabled,
+    active: enabled && Boolean(noituQuickServiceManager) &&
+      typeof noituQuickServiceManager.execute === "function",
+    lastError: noituQuickServiceLastError,
+    loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
+  };
+}
+
 function tryNoituRoomOperation(operation, payload = {}) {
   if (process.env.JT_RUST_NOITU_ROOM === "0" || !noituRoomManager) {
     return { used: false, value: null };
@@ -976,6 +1012,8 @@ const nativeApi = {
   getNoituRoomDiagnostics,
   tryNoituServiceOperation,
   getNoituServiceDiagnostics,
+  tryNoituQuickServiceOperation,
+  getNoituQuickServiceDiagnostics,
   tryCaroServiceOperation,
   getCaroServiceDiagnostics,
   trySamOperation,

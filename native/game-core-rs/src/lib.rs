@@ -7,6 +7,8 @@ mod noitu_room;
 use noitu_room::NoituRoomStore;
 mod noitu_service;
 use noitu_service::NoituServiceStore;
+mod noitu_quick_service;
+use noitu_quick_service::NoituQuickServiceStore;
 mod caro_service;
 use caro_service::CaroServiceStore;
 
@@ -1866,3 +1868,31 @@ impl NativeNoituServiceManager {
             .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ service result failed: {error}")))
     }
 }
+
+#[napi]
+pub struct NativeNoituQuickServiceManager {
+    state: Mutex<NoituQuickServiceStore>,
+}
+
+#[napi]
+impl NativeNoituQuickServiceManager {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(NoituQuickServiceStore::default()),
+        }
+    }
+
+    #[napi]
+    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
+        let input = serde_json::from_str::<Value>(&payload)
+            .map_err(|error| napi::Error::from_reason(format!("invalid Nối Từ Tốc Độ payload: {error}")))?;
+        let mut state = self.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let output = state.execute(&operation, input)
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&output)
+            .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ Tốc Độ result failed: {error}")))
+    }
+}
+
