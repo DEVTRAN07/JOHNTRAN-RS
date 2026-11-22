@@ -1,5 +1,6 @@
 "use strict";
 
+const nativeCore = require("../../native");
 const apiStates = new WeakMap();
 
 const ROLE_CACHE_TTL_MS = 10000;
@@ -64,7 +65,7 @@ function getUncachedGroupInfo(api, groupId) {
   return api.getGroupInfo(groupId);
 }
 
-function classifyBotGroupRole(groupInfo, botId) {
+function classifyBotGroupRoleFallback(groupInfo, botId) {
   const uid = String(botId || "").trim();
   if (!uid || !groupInfo || typeof groupInfo !== "object") return "unknown";
   if (groupInfo.creatorId != null && String(groupInfo.creatorId) === uid) return "owner";
@@ -72,6 +73,25 @@ function classifyBotGroupRole(groupInfo, botId) {
       groupInfo.adminIds.some(id => String(id) === uid)) return "deputy";
   if (groupInfo.creatorId != null && Array.isArray(groupInfo.adminIds)) return "member";
   return "unknown";
+}
+
+function classifyBotGroupRole(groupInfo, botId) {
+  const uid = String(botId || "").trim();
+  const isObject = Boolean(groupInfo && typeof groupInfo === "object");
+  const creatorPresent = isObject && groupInfo.creatorId != null;
+  const adminsPresent = isObject && Array.isArray(groupInfo.adminIds);
+  const result = nativeCore.tryGroupStateOperation("group_classify_bot_role", [
+    isObject,
+    creatorPresent,
+    creatorPresent ? String(groupInfo.creatorId) : "",
+    adminsPresent,
+    adminsPresent ? groupInfo.adminIds.map(id => String(id)) : [],
+    uid
+  ]);
+  if (result.used && ["owner", "deputy", "member", "unknown"].includes(result.value)) {
+    return result.value;
+  }
+  return classifyBotGroupRoleFallback(groupInfo, botId);
 }
 
 function rememberRole(state, groupId, role, now = Date.now()) {

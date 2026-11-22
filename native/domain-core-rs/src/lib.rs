@@ -281,12 +281,66 @@ pub fn group_state_snapshot(
         .collect()
 }
 
+fn group_classify_bot_role_inner(
+    group_info_is_object: bool,
+    creator_id_present: bool,
+    creator_id: &str,
+    admin_ids_present: bool,
+    admin_ids: &[String],
+    bot_id: &str,
+) -> &'static str {
+    if !group_info_is_object || bot_id.is_empty() {
+        return "unknown";
+    }
+    if creator_id_present && creator_id == bot_id {
+        return "owner";
+    }
+    if admin_ids_present && admin_ids.iter().any(|admin_id| admin_id == bot_id) {
+        return "deputy";
+    }
+    if creator_id_present && admin_ids_present {
+        return "member";
+    }
+    "unknown"
+}
+
+#[napi]
+pub fn group_classify_bot_role(
+    group_info_is_object: bool,
+    creator_id_present: bool,
+    creator_id: String,
+    admin_ids_present: bool,
+    admin_ids: Vec<String>,
+    bot_id: String,
+) -> String {
+    group_classify_bot_role_inner(
+        group_info_is_object,
+        creator_id_present,
+        &creator_id,
+        admin_ids_present,
+        &admin_ids,
+        &bot_id,
+    ).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn control_policy_is_case_insensitive_and_only_allows_on_or_status() {
+    fn control_policy_is_case_insensitive_and_only_allows_on_or_status() {    #[test]
+    fn bot_group_role_classification_preserves_owner_deputy_member_and_unknown() {
+        assert_eq!(group_classify_bot_role_inner(true, true, "bot", true, &vec![], "bot"), "owner");
+        assert_eq!(group_classify_bot_role_inner(true, true, "owner", true, &vec!["bot".to_string()], "bot"), "deputy");
+        assert_eq!(group_classify_bot_role_inner(true, true, "owner", true, &vec!["admin".to_string()], "bot"), "member");
+        assert_eq!(group_classify_bot_role_inner(true, false, "", true, &vec!["bot".to_string()], "bot"), "deputy");
+        assert_eq!(group_classify_bot_role_inner(true, false, "", true, &vec![], "bot"), "unknown");
+        assert_eq!(group_classify_bot_role_inner(true, true, "owner", false, &vec![], "bot"), "unknown");
+        assert_eq!(group_classify_bot_role_inner(false, true, "bot", true, &vec!["bot".to_string()], "bot"), "unknown");
+        assert_eq!(group_classify_bot_role_inner(true, true, "bot", true, &vec![], ""), "unknown");
+    }
+
+
         assert!(is_allowed_control_inner(" BOT ", "On"));
         assert!(is_allowed_control_inner("bot", "STATUS"));
         assert!(!is_allowed_control_inner("bot", "off"));

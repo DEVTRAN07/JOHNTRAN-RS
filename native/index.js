@@ -426,7 +426,8 @@ function getGroupStateDiagnostics() {
     "group_is_allowed_control_message",
     "group_can_run_command",
     "group_enabled_flags",
-    "group_state_snapshot"
+    "group_state_snapshot",
+    "group_classify_bot_role"
   ];
   const complete = required.every(operation => {
     const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());

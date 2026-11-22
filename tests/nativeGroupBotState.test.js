@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const groupPolicy = require("../src/domain/groups/botState");
+const botGroupKey = require("../core/runtime/botGroupKey");
 
 function runFixtures() {
   const records = [
@@ -60,6 +61,15 @@ function runFixtures() {
       groupPolicy.attachGroupBotState(null, records),
       groupPolicy.attachGroupBotState(groups, null),
       groupPolicy.getGroupBotStateSnapshot(null)
+    ],
+    botRoles: [
+      botGroupKey.classifyBotGroupRole({ creatorId: "bot", adminIds: [] }, "bot"),
+      botGroupKey.classifyBotGroupRole({ creatorId: "owner", adminIds: ["bot"] }, "bot"),
+      botGroupKey.classifyBotGroupRole({ creatorId: "owner", adminIds: ["admin"] }, "bot"),
+      botGroupKey.classifyBotGroupRole({ adminIds: ["bot"] }, "bot"),
+      botGroupKey.classifyBotGroupRole({ creatorId: "owner" }, "bot"),
+      botGroupKey.classifyBotGroupRole(null, "bot"),
+      botGroupKey.classifyBotGroupRole({ creatorId: "bot", adminIds: [] }, "")
     ]
   };
 }
@@ -77,7 +87,8 @@ test("group-state Rust addon exposes all policy operations", t => {
     "groupIsAllowedControlMessage",
     "groupCanRunCommand",
     "groupEnabledFlags",
-    "groupStateSnapshot"
+    "groupStateSnapshot",
+    "groupClassifyBotRole"
   ]) {
     assert.ok(diagnostics.exports.includes(name) || diagnostics.exports.includes(name.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase())));
   }
