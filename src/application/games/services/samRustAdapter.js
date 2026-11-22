@@ -263,16 +263,23 @@ function callSam(threadId, uid) {
   return applyOperationResult(invoke("call_sam", { threadId: key, uid: String(uid || "") }), current);
 }
 
-function timeoutTurn(threadId, uid) {
+function timeoutTurn(threadId, uid, expected = null) {
   const key = String(threadId || "");
   const current = get(key);
   if (!current) return { ok: false, code: "NO_TURN" };
   syncRoom(current);
-  const result = invoke("timeout_turn", {
+  const payload = {
     threadId: key,
     uid: String(uid || ""),
     now: Date.now()
-  });
+  };
+  if (expected && typeof expected === "object") {
+    payload.expectedRoomId = String(expected.roomId || "");
+    payload.expectedGameToken = String(expected.gameToken || "");
+    payload.expectedTurnVersion = Number(expected.turnVersion);
+    payload.expectedPlayedCount = Number(expected.playedCount);
+  }
+  const result = invoke("timeout_turn", payload);
   const applied = applyOperationResult(result, current);
   if (applied?.state?.winnerUid) previousWinners.set(key, String(applied.state.winnerUid));
   return applied;
@@ -371,17 +378,34 @@ function clearTimer(threadId) {
 function watchTurn(threadId, callback, timeoutMs = MOVE_TIMEOUT_MS) {
   const key = String(threadId || "");
   clearTimer(key);
-  const room = get(key);
-  if (!room || room.status !== "playing" || !room.turnUid) return false;
+  const cached = get(key);
+  if (!cached || cached.status !== "playing" || !cached.turnUid) return false;
+  syncRoom(cached);
+  // Read the authoritative Rust snapshot after syncing compatibility-only room metadata.
+  const room = applyRoom(invoke("get", { threadId: key }), cached) || cached;
+  if (room.status !== "playing" || !room.turnUid) return false;
   const uid = String(room.turnUid);
   const playedCount = Number(room.playedCount) || 0;
+  const turnVersion = Number(room._turnVersion) || 0;
+  const roomId = String(room.id || "");
+  const gameToken = String(room.gameToken || "");
   const timer = setTimeout(() => {
     if (timers.get(key) !== timer) return;
     timers.delete(key);
-    const current = get(key);
-    if (current !== room || current.status !== "playing" ||
-        String(current.turnUid) !== uid || Number(current.playedCount) !== playedCount) return;
-    Promise.resolve(callback?.({ room: current, uid })).catch(() => {});
+    const validated = invoke("validate_turn_timeout", {
+      threadId: key,
+      expectedTurnUid: uid,
+      expectedRoomId: roomId,
+      expectedGameToken: gameToken,
+      expectedTurnVersion: turnVersion,
+      expectedPlayedCount: playedCount
+    });
+    if (!validated) return;
+    const current = applyRoom(validated, room);
+    if (!current) return;
+    Promise.resolve(callback?.({
+      room: current, uid, turnVersion, roomId, gameToken, playedCount
+    })).catch(() => {});
   }, Math.max(0, Number(timeoutMs) || MOVE_TIMEOUT_MS));
   timer.unref?.();
   timers.set(key, timer);
@@ -391,14 +415,28 @@ function watchTurn(threadId, callback, timeoutMs = MOVE_TIMEOUT_MS) {
 function watchLobby(threadId, callback, timeoutMs = LOBBY_TIMEOUT_MS) {
   const key = String(threadId || "");
   clearTimer(key);
-  const room = get(key);
-  if (!room || room.status !== "waiting") return false;
+  const cached = get(key);
+  if (!cached || cached.status !== "waiting") return false;
+  syncRoom(cached);
+  // The Rust room token is authoritative even when the JS compatibility map is stale.
+  const room = applyRoom(invoke("get", { threadId: key }), cached) || cached;
+  if (room.status !== "waiting") return false;
+  const roomId = String(room.id || "");
+  const gameToken = String(room.gameToken || "");
+  const createdAt = Number(room.createdAt) || 0;
   const timer = setTimeout(() => {
     if (timers.get(key) !== timer) return;
     timers.delete(key);
-    const current = get(key);
-    if (current !== room || current.status !== "waiting") return;
-    Promise.resolve(callback?.({ room: current })).catch(() => {});
+    const validated = invoke("validate_lobby_timeout", {
+      threadId: key,
+      expectedRoomId: roomId,
+      expectedGameToken: gameToken,
+      expectedCreatedAt: createdAt
+    });
+    if (!validated) return;
+    const current = applyRoom(validated, room);
+    if (!current) return;
+    Promise.resolve(callback?.({ room: current, roomId, gameToken, createdAt })).catch(() => {});
   }, Math.max(0, Number(timeoutMs) || LOBBY_TIMEOUT_MS));
   timer.unref?.();
   timers.set(key, timer);
