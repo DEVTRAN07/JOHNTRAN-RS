@@ -495,6 +495,9 @@ function getSamEngineDiagnostics() {
   const required = [
     "sam_create_deck",
     "sam_sort_hand",
+    "sam_parse_play_text",
+    "sam_shuffle_deck",
+    "sam_deal_cards",
     "sam_normalize_text",
     "sam_parse_card_code",
     "sam_analyze_combo",

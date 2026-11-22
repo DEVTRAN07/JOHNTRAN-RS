@@ -41,7 +41,7 @@ function sortHandFallback(cards) {
   );
 }
 
-function shuffleDeck(random = Math.random) {
+function shuffleDeckFallback(random = Math.random) {
   const deck = createDeck();
   for (let index = deck.length - 1; index > 0; index -= 1) {
     const next = Math.max(0, Math.min(index, Math.floor(random() * (index + 1))));
@@ -50,23 +50,70 @@ function shuffleDeck(random = Math.random) {
   return deck;
 }
 
-function dealCards(playerIds, random = Math.random) {
-  const ids = Array.isArray(playerIds) ? playerIds.map(String) : [];
-  if (ids.length < 2 || ids.length > 4 || new Set(ids).size !== ids.length) {
-    throw new RangeError("Sâm cần từ 2 đến 4 người chơi riêng biệt.");
+function shuffleDeckFromSamples(deck, randomValues) {
+  const output = Array.isArray(deck) ? deck.slice() : [];
+  for (let index = output.length - 1, sampleIndex = 0; index > 0; index -= 1, sampleIndex += 1) {
+    const sample = Number(randomValues[sampleIndex] ?? 0);
+    const next = Math.max(0, Math.min(index, Math.floor(sample * (index + 1))));
+    [output[index], output[next]] = [output[next], output[index]];
   }
-  const deck = shuffleDeck(random);
+  return output;
+}
+
+function dealCardsFallback(ids, random = Math.random) {
+  const deck = shuffleDeckFallback(random);
   const dealtCount = ids.length * 10;
   const hands = Object.fromEntries(ids.map(uid => [uid, []]));
   for (let index = 0; index < dealtCount; index += 1) {
     hands[ids[index % ids.length]].push(deck[index]);
   }
-  for (const uid of ids) hands[uid] = sortHand(hands[uid]);
+  for (const uid of ids) hands[uid] = sortHandFallback(hands[uid]);
   return {
     hands,
     firstPlayerId: ids[Math.max(0, Math.min(ids.length - 1, Math.floor(random() * ids.length)))],
     remainingDeck: deck.slice(dealtCount)
   };
+}
+
+function shuffleDeck(random = Math.random) {
+  if (!nativeCore.getSamEngineDiagnostics?.().active) return shuffleDeckFallback(random);
+  const randomValues = Array.from({ length: 51 }, () => Number(random()));
+  const result = callSamNative("sam_shuffle_deck", [randomValues]);
+  if (result.used && typeof result.value === "string") {
+    try {
+      const deck = JSON.parse(result.value);
+      if (Array.isArray(deck) && deck.length === 52) return deck;
+    } catch {}
+  }
+  return shuffleDeckFromSamples(createDeck(), randomValues);
+}
+
+function dealCards(playerIds, random = Math.random) {
+  const ids = Array.isArray(playerIds) ? playerIds.map(String) : [];
+  if (ids.length < 2 || ids.length > 4 || new Set(ids).size !== ids.length) {
+    throw new RangeError("Sâm cần từ 2 đến 4 người chơi riêng biệt.");
+  }
+  if (!nativeCore.getSamEngineDiagnostics?.().active) return dealCardsFallback(ids, random);
+  const randomValues = Array.from({ length: 52 }, () => Number(random()));
+  const result = callSamNative("sam_deal_cards", [ids, randomValues]);
+  if (result.used && typeof result.value === "string") {
+    try {
+      const dealt = JSON.parse(result.value);
+      if (dealt && dealt.hands && typeof dealt.firstPlayerId === "string" &&
+          Array.isArray(dealt.remainingDeck)) return dealt;
+    } catch {}
+  }
+
+  const deck = shuffleDeckFromSamples(createDeck(), randomValues.slice(0, 51));
+  const dealtCount = ids.length * 10;
+  const hands = Object.fromEntries(ids.map(uid => [uid, []]));
+  for (let index = 0; index < dealtCount; index += 1) {
+    hands[ids[index % ids.length]].push(deck[index]);
+  }
+  for (const uid of ids) hands[uid] = sortHandFallback(hands[uid]);
+  const firstIndex = Math.max(0, Math.min(ids.length - 1,
+    Math.floor(randomValues[51] * ids.length)));
+  return { hands, firstPlayerId: ids[firstIndex], remainingDeck: deck.slice(dealtCount) };
 }
 
 function normalizeTextFallback(value) {

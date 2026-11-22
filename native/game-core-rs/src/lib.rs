@@ -965,6 +965,68 @@ pub fn sam_parse_play_text(hand: Vec<SamCard>, input: String) -> napi::Result<St
 }
 
 
+fn sam_random_index_inner(sample: f64, maximum: usize) -> usize {
+    let scaled = (sample * (maximum as f64 + 1.0)).floor();
+    if scaled.is_nan() { 0 } else { scaled.max(0.0).min(maximum as f64) as usize }
+}
+
+fn sam_shuffle_deck_with_samples(mut deck: Vec<SamCard>, random_values: &[f64]) -> Vec<SamCard> {
+    let mut sample_index = 0usize;
+    for index in (1..deck.len()).rev() {
+        let sample = random_values.get(sample_index).copied().unwrap_or(0.0);
+        let next = sam_random_index_inner(sample, index);
+        deck.swap(index, next);
+        sample_index += 1;
+    }
+    deck
+}
+
+fn sam_deal_cards_inner(player_ids: &[String], random_values: &[f64]) -> Result<Value, String> {
+    if player_ids.len() < 2 || player_ids.len() > 4 {
+        return Err("Sâm cần từ 2 đến 4 người chơi riêng biệt.".to_string());
+    }
+    let unique: std::collections::HashSet<&str> = player_ids.iter().map(String::as_str).collect();
+    if unique.len() != player_ids.len() || player_ids.iter().any(String::is_empty) {
+        return Err("Sâm cần từ 2 đến 4 người chơi riêng biệt.".to_string());
+    }
+
+    let deck = sam_shuffle_deck_with_samples(sam_create_deck(), random_values);
+    let dealt_count = player_ids.len() * 10;
+    let mut hands: Vec<Vec<SamCard>> = vec![Vec::with_capacity(10); player_ids.len()];
+    for index in 0..dealt_count {
+        hands[index % player_ids.len()].push(deck[index].clone());
+    }
+
+    let mut output_hands = serde_json::Map::new();
+    for (uid, hand) in player_ids.iter().zip(hands.iter_mut()) {
+        let sorted = sam_sort_hand_inner(std::mem::take(hand));
+        output_hands.insert(uid.clone(), sam_cards_to_value(&sorted));
+    }
+
+    let first_sample = random_values.get(51).copied().unwrap_or(0.0);
+    let first_index = sam_random_index_inner(first_sample, player_ids.len() - 1);
+    Ok(json!({
+        "hands": Value::Object(output_hands),
+        "firstPlayerId": player_ids[first_index],
+        "remainingDeck": sam_cards_to_value(&deck[dealt_count..])
+    }))
+}
+
+#[napi]
+pub fn sam_shuffle_deck(random_values: Vec<f64>) -> napi::Result<String> {
+    let deck = sam_shuffle_deck_with_samples(sam_create_deck(), &random_values);
+    serde_json::to_string(&sam_cards_to_value(&deck))
+        .map_err(|error| napi::Error::from_reason(format!("serialize Rust Sâm shuffled deck failed: {error}")))
+}
+
+#[napi]
+pub fn sam_deal_cards(player_ids: Vec<String>, random_values: Vec<f64>) -> napi::Result<String> {
+    let result = sam_deal_cards_inner(&player_ids, &random_values)
+        .map_err(napi::Error::from_reason)?;
+    serde_json::to_string(&result)
+        .map_err(|error| napi::Error::from_reason(format!("serialize Rust Sâm deal result failed: {error}")))
+}
+
 #[napi]
 pub fn sam_create_deck() -> Vec<SamCard> {
     let mut deck = Vec::with_capacity(52);
@@ -2270,6 +2332,51 @@ mod sam_play_text_tests {
         let result = sam_parse_play_text_inner(&cards, "10t");
         assert_eq!(result["ok"], true);
         assert_eq!(result["cards"][0]["id"], "10ch");
+    }
+}
+
+#[cfg(test)]
+mod sam_deal_tests {
+    use super::*;
+
+    #[test]
+    fn shuffle_is_deterministic_for_the_same_random_samples() {
+        let samples = vec![0.42; 51];
+        let first = sam_shuffle_deck_with_samples(sam_create_deck(), &samples);
+        let second = sam_shuffle_deck_with_samples(sam_create_deck(), &samples);
+        assert_eq!(first.iter().map(|card| card.id.clone()).collect::<Vec<_>>(),
+            second.iter().map(|card| card.id.clone()).collect::<Vec<_>>());
+        assert_eq!(first.len(), 52);
+        assert_eq!(first.iter().map(|card| card.id.as_str()).collect::<std::collections::HashSet<_>>().len(), 52);
+    }
+
+    #[test]
+    fn deals_ten_sorted_cards_per_player_and_returns_remaining_deck() {
+        for player_count in 2..=4 {
+            let ids: Vec<String> = (0..player_count).map(|index| format!("p{index}")).collect();
+            let result = sam_deal_cards_inner(&ids, &vec![0.42; 52]).unwrap();
+            assert_eq!(result["hands"].as_object().unwrap().len(), player_count);
+            for uid in &ids {
+                let hand = result["hands"][uid].as_array().unwrap();
+                assert_eq!(hand.len(), 10);
+                for pair in hand.windows(2) {
+                    let left = &pair[0];
+                    let right = &pair[1];
+                    assert!(left["rank"].as_f64().unwrap() < right["rank"].as_f64().unwrap()
+                        || (left["rank"] == right["rank"] && left["suit"] <= right["suit"]));
+                }
+            }
+            assert_eq!(result["remainingDeck"].as_array().unwrap().len(), 52 - player_count * 10);
+            assert!(ids.contains(&result["firstPlayerId"].as_str().unwrap().to_string()));
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_or_unsupported_player_counts() {
+        assert!(sam_deal_cards_inner(&["p1".to_string()], &vec![0.5; 52]).is_err());
+        assert!(sam_deal_cards_inner(&["p1".to_string(), "p1".to_string()], &vec![0.5; 52]).is_err());
+        let ids: Vec<String> = (0..5).map(|index| format!("p{index}")).collect();
+        assert!(sam_deal_cards_inner(&ids, &vec![0.5; 52]).is_err());
     }
 }
 

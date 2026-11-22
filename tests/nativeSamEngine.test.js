@@ -56,6 +56,10 @@ function runFixtures() {
     shuffle: engine.shuffleDeck(seededRandom()),
     dealt,
     normalize: engine.normalizeText("  ĐIỆN THOẠI! "),
+    dealInvalidPlayerCount: (() => {
+      try { engine.dealCards(["only-one"], seededRandom()); return false; }
+      catch (error) { return error instanceof RangeError; }
+    })(),
     parsedCard: engine.parseCardCode("10CH"),
     invalidCard: engine.parseCardCode("16b"),
     playPair: engine.parsePlayText(playHand, "doi 7"),
