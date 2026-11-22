@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(execute(&mut store, "join", json!({
             "threadId":"group-5","code":"E5F6","uid":"owner"
         }))["code"], "ALREADY_JOINED");
-        for index in 2..MAX_PLAYERS {
+        for index in 2..=MAX_PLAYERS {
             let uid = format!("p{index}");
             assert_eq!(execute(&mut store, "join", json!({
                 "threadId":"group-5","code":"E5F6","uid":uid,"name":"Player"

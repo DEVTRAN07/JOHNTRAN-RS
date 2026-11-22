@@ -12,8 +12,12 @@ if (nativeCore.getNoituRoomDiagnostics().active) {
   const groupRooms = new Map();
 
   function makeCode() {
-    const bytes = crypto.randomBytes(4);
-    return Array.from(bytes, byte => CODE_CHARS[byte % CODE_CHARS.length]).join("");
+    let code;
+    do {
+      const bytes = crypto.randomBytes(4);
+      code = Array.from(bytes, byte => CODE_CHARS[byte % CODE_CHARS.length]).join("");
+    } while (rooms.has(code));
+    return code;
   }
 
   function reviveGame(game) {
