@@ -12,7 +12,14 @@ test("Nối Từ service keeps classic sessions in Rust and preserves the legacy
   }
 
   const threadId = "noitu-service-rust-" + Date.now();
-  const started = game.start(threadId, "owner", "Owner");
+  const originalRandom = Math.random;
+  let started;
+  try {
+    Math.random = () => 0;
+    started = game.start(threadId, "owner", "Owner");
+  } finally {
+    Math.random = originalRandom;
+  }
   assert.equal(started.ok, true);
   assert.ok(started.session.players instanceof Map);
   assert.ok(started.session.used instanceof Set);
