@@ -639,23 +639,38 @@ impl SamServiceStore {
                 room["startCountdownBy"] = Value::Null;
                 room["startCountdownMessage"] = Value::Null;
 
+                let candidates_provided = payload.get("whiteHandCandidatesProvided")
+                    .and_then(Value::as_bool) == Some(true);
                 let mut best: Option<(usize, String, String, Vec<super::SamCard>)> = None;
-                for (index, player) in players.iter().enumerate() {
-                    let player_id = player_uid(player);
-                    let hand = cards_from_value(room["hands"].get(&player_id).unwrap_or(&Value::Null));
-                    if let Some(kind) = super::sam_detect_white_hand_inner(hand.clone()) {
-                        let replace = if let Some((best_index, _, best_kind, best_hand)) = best.as_ref() {
-                            super::sam_compare_white_hands(
-                                hand.clone(), kind.clone(),
-                                best_hand.clone(), best_kind.clone()
-                            ) < 0 || (
+                if candidates_provided {
+                    if let Some(override_value) = payload.get("whiteHandOverride").filter(|value| value.is_object()) {
+                        let winner_uid = text(override_value, "uid");
+                        let kind = text(override_value, "type");
+                        if let Some(index) = players.iter().position(|player| player_uid(player) == winner_uid) {
+                            let hand = cards_from_value(room["hands"].get(&winner_uid).unwrap_or(&Value::Null));
+                            if !kind.is_empty() {
+                                best = Some((index, winner_uid, kind, hand));
+                            }
+                        }
+                    }
+                } else {
+                    for (index, player) in players.iter().enumerate() {
+                        let player_id = player_uid(player);
+                        let hand = cards_from_value(room["hands"].get(&player_id).unwrap_or(&Value::Null));
+                        if let Some(kind) = super::sam_detect_white_hand_inner(hand.clone()) {
+                            let replace = if let Some((best_index, _, best_kind, best_hand)) = best.as_ref() {
                                 super::sam_compare_white_hands(
                                     hand.clone(), kind.clone(),
                                     best_hand.clone(), best_kind.clone()
-                                ) == 0 && index < *best_index
-                            )
-                        } else { true };
-                        if replace { best = Some((index, player_id, kind, hand)); }
+                                ) < 0 || (
+                                    super::sam_compare_white_hands(
+                                        hand.clone(), kind.clone(),
+                                        best_hand.clone(), best_kind.clone()
+                                    ) == 0 && index < *best_index
+                                )
+                            } else { true };
+                            if replace { best = Some((index, player_id, kind, hand)); }
+                        }
                     }
                 }
                 if let Some((_index, winner_uid, kind, _hand)) = best {

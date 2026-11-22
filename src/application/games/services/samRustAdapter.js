@@ -193,11 +193,28 @@ function start(threadId, uid, random = Math.random) {
   } catch {
     return { ok: false, code: "INVALID_DEAL" };
   }
+  const whiteHands = [];
+  for (let index = 0; index < current.players.length; index += 1) {
+    const player = current.players[index];
+    const playerId = String(player.uid);
+    const hand = dealt.hands[playerId] || [];
+    const type = engine.detectWhiteHand(hand);
+    if (type) whiteHands.push({ index, uid: playerId, type, hand });
+  }
+  whiteHands.sort((left, right) =>
+    engine.compareWhiteHands(left.hand, left.type, right.hand, right.type) ||
+    left.index - right.index
+  );
+  const winningWhiteHand = whiteHands[0]
+    ? { uid: whiteHands[0].uid, type: whiteHands[0].type }
+    : null;
   const result = invoke("start", {
     threadId: key,
     uid: String(uid || ""),
     hands: dealt.hands,
     firstPlayerId: dealt.firstPlayerId,
+    whiteHandCandidatesProvided: true,
+    whiteHandOverride: winningWhiteHand,
     now: Date.now()
   });
   const applied = applyOperationResult(result, current);
@@ -210,6 +227,7 @@ function play(threadId, uid, input) {
   const current = get(key);
   if (!current || current.status !== "playing") return { ok: false, code: "NO_GAME" };
   syncRoom(current);
+  if (current.cancelPending) return { ok: false, code: "CANCEL_PENDING" };
   let selected;
   if (Array.isArray(input)) {
     selected = input;
