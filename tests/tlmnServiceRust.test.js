@@ -298,6 +298,108 @@ test("Tiến Lên timeout auto-passes a response and auto-plays the lowest lead 
   game.removeRoom(leadThread);
 });
 
+test("Tiến Lên Rust turn timer rejects a stale callback after the same player gets the turn again", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "tlmn-rust-stale-turn-ticket-" + Date.now();
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" });
+  assert.equal(created.ok, true);
+  game.join(threadId, created.state.id, { uid: "p2", name: "Player 2" });
+  const room = game.get(threadId);
+  room.status = "playing";
+  room.activeUids = ["p1", "p2"];
+  room.turnUid = "p1";
+  room.playedCount = 4;
+  room.hands = { p1: [], p2: [] };
+  game.serialize(room);
+
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  const scheduled = [];
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cleared: false, unref() {} };
+    scheduled.push(timer);
+    return timer;
+  };
+  global.clearTimeout = timer => { if (timer) timer.cleared = true; };
+  let callbackCount = 0;
+  try {
+    assert.equal(game.watchTurn(threadId, () => { callbackCount++; }), true);
+    const staleTimer = scheduled.at(-1);
+    const staleTicket = {
+      uid: "p1",
+      turnVersion: Number(room._turnVersion),
+      roomId: String(room.id),
+      gameToken: String(room.gameToken),
+      playedCount: Number(room.playedCount)
+    };
+    assert.ok(staleTicket.turnVersion >= 0);
+
+    room.turnUid = "p2";
+    game.serialize(room);
+    room.turnUid = "p1";
+    game.serialize(room);
+    const currentSnapshot = game.serialize(room);
+    assert.ok(Number(currentSnapshot._turnVersion) > staleTicket.turnVersion);
+
+    const staleAction = game.timeoutTurn(threadId, "p1", staleTicket);
+    assert.equal(staleAction.code, "NO_TURN");
+    staleTimer.callback();
+    assert.equal(callbackCount, 0);
+  } finally {
+    game.removeRoom(threadId);
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+
+test("Tiến Lên Rust lobby timer rejects a restored replacement with a fresh game token", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "tlmn-rust-stale-lobby-ticket-" + Date.now();
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" });
+  assert.equal(created.ok, true);
+  const room = game.get(threadId);
+  const saved = game.serialize(room);
+
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  const scheduled = [];
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cleared: false, unref() {} };
+    scheduled.push(timer);
+    return timer;
+  };
+  global.clearTimeout = timer => { if (timer) timer.cleared = true; };
+  let callbackCount = 0;
+  try {
+    assert.equal(game.watchLobby(threadId, () => { callbackCount++; }, 60_000), true);
+    const staleTimer = scheduled.at(-1);
+    const restored = game.restore({
+      ...saved,
+      gameToken: "fresh-" + threadId,
+      createdAt: Number(saved.createdAt || 0) + 1
+    });
+    assert.ok(restored);
+    assert.equal(restored.gameToken, "fresh-" + threadId);
+
+    staleTimer.callback();
+    assert.equal(callbackCount, 0);
+  } finally {
+    game.removeRoom(threadId);
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+
 test("Tiến Lên timeout refuses to act while escrow cancellation is pending", t => {
   const diagnostics = game.getNativeDiagnostics?.();
   if (!diagnostics?.active) {
