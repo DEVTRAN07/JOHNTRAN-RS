@@ -1,6 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const nativeCore = require("../native");
 const {
   buildRegistry,
   getEventRegistry,
@@ -141,3 +142,64 @@ test("dispatch can skip Guard only when the listener confirmed its switch is OFF
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, ["guard", "custom", "anti"]);
 });
+
+test("Rust event registry matches JS subscription and command-handler ordering", t => {
+  const diagnostics = nativeCore.getEventRegistryDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust event-registry addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  function fixtures() {
+    const events = new Map([
+      ["join", { config: { event_type: ["message", "group_event", "message"] }, run() {} }],
+      ["broken", { config: { event_type: ["message"] } }],
+      ["no-types", { config: {}, run() {} }],
+      ["Guard", { config: { event_type: ["message", "reaction"] }, run() {} }],
+      ["bad-type", { config: { event_type: ["", 1, "reaction"] }, run() {} }]
+    ]);
+    const commands = new Map([
+      ["anti", { config: { event_type: ["message", "reaction", "message"] }, handleEvent() {} }],
+      ["autodown", { config: { event_type: ["message"] }, handleEvent() {} }],
+      ["legacy", { handleEvent() {} }],
+      ["normal", { run() {} }],
+      ["empty", { config: { event_type: [] }, handleEvent() {} }]
+    ]);
+    const built = buildRegistry(events, commands);
+    return {
+      events: [...built.eventHandlers.entries()].map(([type, entries]) => [
+        type,
+        entries.map(entry => [entry.name, entry.key])
+      ]),
+      commands: built.commandHandlers.map(entry => [
+        entry.name,
+        entry.key,
+        entry.eventTypes === null ? null : [...entry.eventTypes]
+      ])
+    };
+  }
+
+  const previous = process.env.JT_RUST_EVENT_REGISTRY;
+  try {
+    process.env.JT_RUST_EVENT_REGISTRY = "0";
+    const fallback = fixtures();
+    delete process.env.JT_RUST_EVENT_REGISTRY;
+    const native = fixtures();
+    assert.deepEqual(native, fallback);
+    assert.deepEqual(native.events, [
+      ["message", [["join", "join"], ["join", "join"], ["Guard", "guard"]]],
+      ["group_event", [["join", "join"]]],
+      ["reaction", [["Guard", "guard"], ["bad-type", "bad-type"]]]
+    ]);
+    assert.deepEqual(native.commands, [
+      ["anti", "anti", ["message", "reaction"]],
+      ["autodown", "autodown", ["message"]],
+      ["legacy", "legacy", null],
+      ["empty", "empty", []]
+    ]);
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_EVENT_REGISTRY;
+    else process.env.JT_RUST_EVENT_REGISTRY = previous;
+  }
+});
+

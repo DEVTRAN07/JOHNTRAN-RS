@@ -127,6 +127,44 @@ function getCommandRegistryDiagnostics() {
   };
 }
 
+let eventRegistryLastError = null;
+
+function tryEventRegistryOperation(operation, args = []) {
+  if (process.env.JT_RUST_EVENT_REGISTRY === "0" || !domainCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+  const fn = domainCoreNative.mod[operation] || domainCoreNative.mod[camelName];
+  if (typeof fn !== "function") {
+    eventRegistryLastError = "Rust event-registry export is missing: " + operation;
+    return { used: false, value: null };
+  }
+  try {
+    const value = fn(...args);
+    eventRegistryLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    eventRegistryLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getEventRegistryDiagnostics() {
+  const builder = domainCoreNative.ok
+    ? domainCoreNative.mod.event_registry_build_index || domainCoreNative.mod.eventRegistryBuildIndex
+    : null;
+  const enabled = process.env.JT_RUST_EVENT_REGISTRY !== "0";
+  return {
+    loaded: domainCoreNative.ok,
+    enabled,
+    active: enabled && typeof builder === "function",
+    exports: domainCoreNative.ok ? Object.keys(domainCoreNative.mod || {}) : [],
+    lastError: eventRegistryLastError,
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
+
+
 
 let storageSchemaLastError = null;
 
@@ -1318,6 +1356,8 @@ const nativeApi = {
   getGroupStateDiagnostics,
   tryCommandRegistryOperation,
   getCommandRegistryDiagnostics,
+  tryEventRegistryOperation,
+  getEventRegistryDiagnostics,
   tryStorageSchemaOperation,
   getStorageSchemaDiagnostics,
   NativeJsonStoreWriter: typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function"

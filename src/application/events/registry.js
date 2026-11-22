@@ -1,5 +1,7 @@
 "use strict";
 
+const nativeCore = require("../../../native");
+
 /**
  * Cached event subscriptions for the legacy plugin contract.
  *
@@ -8,35 +10,107 @@
  */
 const cache = new WeakMap();
 
-function buildRegistry(events, commands) {
+function buildRegistryFallback(eventEntries, commandEntries) {
   const eventHandlers = new Map();
   const commandHandlers = [];
 
-  if (events && typeof events[Symbol.iterator] === "function") {
-    for (const [name, module] of events) {
-      const types = module?.config?.event_type;
-      if (!Array.isArray(types) || typeof module.run !== "function") continue;
-      for (const type of types) {
-        if (typeof type !== "string" || !type) continue;
-        if (!eventHandlers.has(type)) eventHandlers.set(type, []);
-        eventHandlers.get(type).push({ name, module, key: String(name || module?.config?.name || "").toLowerCase() });
-      }
+  for (const [name, module] of eventEntries) {
+    const types = module?.config?.event_type;
+    if (!Array.isArray(types) || typeof module.run !== "function") continue;
+    for (const type of types) {
+      if (typeof type !== "string" || !type) continue;
+      if (!eventHandlers.has(type)) eventHandlers.set(type, []);
+      eventHandlers.get(type).push({ name, module, key: String(name || module?.config?.name || "").toLowerCase() });
     }
   }
 
-  if (commands && typeof commands[Symbol.iterator] === "function") {
-    for (const [name, module] of commands) {
-      if (typeof module?.handleEvent === "function") {
-        const configuredTypes = module?.config?.event_type;
-        const eventTypes = Array.isArray(configuredTypes)
-          ? new Set(configuredTypes.filter(type => typeof type === "string" && type))
-          : null;
-        commandHandlers.push({ name, module, eventTypes, key: String(name || module?.config?.name || "").toLowerCase() });
-      }
+  for (const [name, module] of commandEntries) {
+    if (typeof module?.handleEvent === "function") {
+      const configuredTypes = module?.config?.event_type;
+      const eventTypes = Array.isArray(configuredTypes)
+        ? new Set(configuredTypes.filter(type => typeof type === "string" && type))
+        : null;
+      commandHandlers.push({ name, module, eventTypes, key: String(name || module?.config?.name || "").toLowerCase() });
     }
   }
-
   return { eventHandlers, commandHandlers };
+}
+
+function buildRegistry(events, commands) {
+  const eventEntries = events && typeof events[Symbol.iterator] === "function"
+    ? [...events]
+    : [];
+  const commandEntries = commands && typeof commands[Symbol.iterator] === "function"
+    ? [...commands]
+    : [];
+
+  const payload = {
+    events: eventEntries.map(([name, module], owner) => ({
+      owner,
+      key: String(name || module?.config?.name || ""),
+      hasRun: typeof module?.run === "function",
+      types: Array.isArray(module?.config?.event_type)
+        ? module.config.event_type.map(type => typeof type === "string" ? type : null)
+        : null
+    })),
+    commands: commandEntries.map(([name, module], owner) => ({
+      owner,
+      key: String(name || module?.config?.name || ""),
+      hasHandleEvent: typeof module?.handleEvent === "function",
+      eventTypes: Array.isArray(module?.config?.event_type)
+        ? module.config.event_type.map(type => typeof type === "string" ? type : null)
+        : null
+    }))
+  };
+
+  const native = nativeCore.tryEventRegistryOperation(
+    "event_registry_build_index",
+    [JSON.stringify(payload)]
+  );
+  if (native.used && typeof native.value === "string") {
+    try {
+      const parsed = JSON.parse(native.value);
+      if (Array.isArray(parsed?.eventHandlers) && Array.isArray(parsed?.commandHandlers)) {
+        const eventHandlers = new Map();
+        for (const bucket of parsed.eventHandlers) {
+          if (typeof bucket?.type !== "string" || !Array.isArray(bucket.owners)) continue;
+          const handlers = [];
+          for (const value of bucket.owners) {
+            const owner = Number(value);
+            if (!Number.isInteger(owner) || owner < 0 || owner >= eventEntries.length) continue;
+            const [name, module] = eventEntries[owner];
+            handlers.push({
+              name,
+              module,
+              key: String(name || module?.config?.name || "").toLowerCase()
+            });
+          }
+          eventHandlers.set(bucket.type, handlers);
+        }
+
+        const commandHandlers = [];
+        for (const item of parsed.commandHandlers) {
+          const owner = Number(item?.owner);
+          if (!Number.isInteger(owner) || owner < 0 || owner >= commandEntries.length) continue;
+          const [name, module] = commandEntries[owner];
+          const eventTypes = Array.isArray(item.eventTypes)
+            ? new Set(item.eventTypes.filter(type => typeof type === "string" && type))
+            : null;
+          commandHandlers.push({
+            name,
+            module,
+            eventTypes,
+            key: typeof item.key === "string"
+              ? item.key
+              : String(name || module?.config?.name || "").toLowerCase()
+          });
+        }
+        return { eventHandlers, commandHandlers };
+      }
+    } catch {}
+  }
+
+  return buildRegistryFallback(eventEntries, commandEntries);
 }
 
 function getEventRegistry(events, commands) {
@@ -115,5 +189,7 @@ module.exports = {
   buildRegistry,
   getEventRegistry,
   invalidateEventRegistry,
-  dispatchEvent
+  dispatchEvent,
+  getNativeDiagnostics: nativeCore.getEventRegistryDiagnostics,
+  __test: { buildRegistryFallback }
 };

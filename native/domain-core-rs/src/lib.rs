@@ -387,13 +387,122 @@ pub fn command_registry_build_index(input_json: String) -> napi::Result<String> 
         .map_err(|error| napi::Error::from_reason(format!("serialize command alias index failed: {error}")))
 }
 
+fn event_registry_index_inner(input: &Value) -> Value {
+    let event_entries = input.get("events").and_then(Value::as_array);
+    let command_entries = input.get("commands").and_then(Value::as_array);
+
+    let mut event_types: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut event_type_indexes: HashMap<String, usize> = HashMap::new();
+    if let Some(entries) = event_entries {
+        for entry in entries {
+            if entry.get("hasRun").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let Some(owner) = entry.get("owner").and_then(Value::as_u64).map(|value| value as usize) else {
+                continue;
+            };
+            let Some(types) = entry.get("types").and_then(Value::as_array) else {
+                continue;
+            };
+            for value in types {
+                let Some(event_type) = value.as_str() else { continue; };
+                if event_type.is_empty() { continue; }
+                if let Some(index) = event_type_indexes.get(event_type).copied() {
+                    // Preserve duplicate subscriptions from the same module:
+                    // the legacy JS registry appended each configured item.
+                    event_types[index].1.push(owner);
+                } else {
+                    let index = event_types.len();
+                    event_type_indexes.insert(event_type.to_string(), index);
+                    event_types.push((event_type.to_string(), vec![owner]));
+                }
+            }
+        }
+    }
+
+    let mut command_handlers = Vec::new();
+    if let Some(entries) = command_entries {
+        for entry in entries {
+            if entry.get("hasHandleEvent").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let Some(owner) = entry.get("owner").and_then(Value::as_u64).map(|value| value as usize) else {
+                continue;
+            };
+            let event_types = match entry.get("eventTypes") {
+                Some(Value::Array(values)) => {
+                    let mut normalized = Vec::<String>::new();
+                    let mut seen = HashSet::<String>::new();
+                    for value in values {
+                        let Some(event_type) = value.as_str() else { continue; };
+                        if !event_type.is_empty() && seen.insert(event_type.to_string()) {
+                            normalized.push(event_type.to_string());
+                        }
+                    }
+                    json!(normalized)
+                }
+                _ => Value::Null,
+            };
+            let key = entry.get("key").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            command_handlers.push(json!({
+                "owner": owner,
+                "key": key,
+                "eventTypes": event_types
+            }));
+        }
+    }
+
+    json!({
+        "eventHandlers": event_types.into_iter().map(|(event_type, owners)| {
+            json!({ "type": event_type, "owners": owners })
+        }).collect::<Vec<_>>(),
+        "commandHandlers": command_handlers
+    })
+}
+
+#[napi]
+pub fn event_registry_build_index(input_json: String) -> napi::Result<String> {
+    let input: Value = serde_json::from_str(&input_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid event registry payload: {error}")))?;
+    serde_json::to_string(&event_registry_index_inner(&input))
+        .map_err(|error| napi::Error::from_reason(format!("serialize event registry index failed: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     #[test]
-    fn command_alias_index_normalizes_aliases_and_tracks_conflict_insertion_order() {
+    fn command_alias_index_normalizes_aliases_and_tracks_conflict_insertion_order() {    #[test]
+    fn event_registry_index_preserves_subscription_order_and_command_filters() {
+        let input = json!({
+            "events": [
+                {"owner":0,"hasRun":true,"key":"Join","types":["message","group_event","message"]},
+                {"owner":1,"hasRun":false,"key":"broken","types":["message"]},
+                {"owner":2,"hasRun":true,"key":"no-types","types":null},
+                {"owner":3,"hasRun":true,"key":"Guard","types":["message"]}
+            ],
+            "commands": [
+                {"owner":0,"hasHandleEvent":true,"key":"Anti","eventTypes":["message","reaction","message"]},
+                {"owner":1,"hasHandleEvent":true,"key":"Legacy","eventTypes":null},
+                {"owner":2,"hasHandleEvent":false,"key":"normal","eventTypes":["message"]},
+                {"owner":3,"hasHandleEvent":true,"key":"Empty","eventTypes":[]}
+            ]
+        });
+        let result = event_registry_index_inner(&input);
+        assert_eq!(result["eventHandlers"], json!([
+            {"type":"message","owners":[0,0,3]},
+            {"type":"group_event","owners":[0]}
+        ]));
+        assert_eq!(result["commandHandlers"], json!([
+            {"owner":0,"key":"anti","eventTypes":["message","reaction"]},
+            {"owner":1,"key":"legacy","eventTypes":null},
+            {"owner":3,"key":"empty","eventTypes":[]}
+        ]));
+    }
+
+
         let input = json!([
             {"owner":0,"aliases":[" First Conflict ","safe","duplicate",""]},
             {"owner":0,"aliases":["FIRST CONFLICT","duplicate"]},
