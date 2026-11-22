@@ -152,3 +152,50 @@ test("Tiến Lên service delegates valid plays and trick updates to Rust", t =>
   assert.equal(room.lastPlay.uid, "p1");
   game.removeRoom(threadId);
 });
+
+test("Tiến Lên service delegates start and previous-winner lead to Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "tlmn-rust-start-" + Date.now();
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" });
+  assert.equal(created.ok, true);
+  game.join(threadId, created.state.id, { uid: "p2", name: "Player 2" });
+  const room = game.get(threadId);
+  room.previousWinnerUid = "p2";
+  game.serialize(room);
+
+  const started = game.start(threadId, "p1", () => 0.37);
+  assert.equal(started.ok, true);
+  assert.equal(started.finished, false);
+  assert.equal(started.state, room);
+  assert.equal(room.status, "playing");
+  assert.equal(room.turnUid, "p2");
+  assert.equal(room.activeUids.length, 2);
+  assert.equal(room.hands.p1.length, 13);
+  assert.equal(room.hands.p2.length, 13);
+  assert.equal(room.deckLeft, 26);
+  game.removeRoom(threadId);
+});
+
+test("Tiến Lên Rust start refuses non-owner and countdown-locked start", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "tlmn-rust-start-guards-" + Date.now();
+  const created = game.create(threadId, { uid: "p1" });
+  assert.equal(created.ok, true);
+  game.join(threadId, created.state.id, { uid: "p2" });
+  const room = game.get(threadId);
+  assert.equal(game.start(threadId, "p2", () => 0.5).code, "NOT_OWNER");
+  room.startCountdownAt = Date.now() + 1000;
+  game.serialize(room);
+  assert.equal(game.start(threadId, "p1", () => 0.5).code, "STARTING");
+  room.startCountdownAt = null;
+  game.serialize(room);
+  game.removeRoom(threadId);
+});

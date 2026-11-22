@@ -514,6 +514,132 @@ fn play_room(room: &mut Value, actor: &str, selected_cards: Vec<super::SamCard>)
     }).as_object().cloned().unwrap_or_default())
 }
 
+fn start_room(room: &mut Value, actor: &str, payload: &Value) -> Value {
+    if text(room, "status") != "waiting" { return fail("ALREADY_STARTED"); }
+    if integer(room, "startCountdownAt", 0) > 0 { return fail("STARTING"); }
+    if text(room, "ownerId") != actor { return fail("NOT_OWNER"); }
+
+    let players = list(room, "players");
+    if players.len() < 2 { return fail("NEED_TWO_PLAYERS"); }
+    if players.len() > 4 { return fail("FULL"); }
+    let player_ids: Vec<String> = players.iter().map(player_uid).collect();
+    let unique_players: HashSet<String> = player_ids.iter().cloned().collect();
+    if unique_players.len() != player_ids.len() || player_ids.iter().any(String::is_empty) {
+        return fail("INVALID_PLAYERS");
+    }
+
+    let Some(hands) = payload.get("hands").and_then(Value::as_object) else {
+        return fail("INVALID_DEAL");
+    };
+    let remaining = list(payload, "remainingDeck");
+    let expected_remaining = 52usize.saturating_sub(player_ids.len() * 13);
+    if remaining.len() != expected_remaining { return fail("INVALID_DEAL"); }
+
+    let canonical: HashSet<String> = super::tlmn_create_deck_inner()
+        .into_iter().map(|card| card.id).collect();
+    let mut seen_cards = HashSet::new();
+    for uid in &player_ids {
+        let Some(hand_values) = hands.get(uid).and_then(Value::as_array) else {
+            return fail("INVALID_DEAL");
+        };
+        if hand_values.len() != 13 { return fail("INVALID_DEAL"); }
+        for card in cards_from_value(&Value::Array(hand_values.clone())) {
+            if !canonical.contains(&card.id) || !seen_cards.insert(card.id.clone()) {
+                return fail("INVALID_DEAL");
+            }
+            let Some(parsed) = super::tlmn_parse_card_code_inner(&card.id) else {
+                return fail("INVALID_DEAL");
+            };
+            if parsed.rank != card.rank || parsed.suit != card.suit { return fail("INVALID_DEAL"); }
+        }
+    }
+    for card in cards_from_value(&Value::Array(remaining.clone())) {
+        if !canonical.contains(&card.id) || !seen_cards.insert(card.id.clone()) {
+            return fail("INVALID_DEAL");
+        }
+        let Some(parsed) = super::tlmn_parse_card_code_inner(&card.id) else {
+            return fail("INVALID_DEAL");
+        };
+        if parsed.rank != card.rank || parsed.suit != card.suit { return fail("INVALID_DEAL"); }
+    }
+    if seen_cards != canonical { return fail("INVALID_DEAL"); }
+
+    let stored_previous = text(room, "previousWinnerUid");
+    let requested_previous = text(payload, "previousWinnerUid");
+    let previous = if requested_previous.is_empty() { stored_previous } else { requested_previous };
+    let first_player = if player_ids.iter().any(|uid| uid == &previous) {
+        previous.clone()
+    } else {
+        text(payload, "firstPlayerId")
+    };
+    if !player_ids.iter().any(|uid| uid == &first_player) { return fail("INVALID_FIRST_PLAYER"); }
+
+    room["hands"] = Value::Object(hands.clone());
+    room["deckLeft"] = json!(remaining.len());
+    room["activeUids"] = json!(player_ids);
+    room["finishOrder"] = json!([]);
+    room["turnUid"] = json!(first_player);
+    room["lastPlayerUid"] = Value::Null;
+    room["currentCombo"] = Value::Null;
+    room["lastPlay"] = Value::Null;
+    room["passed"] = json!([]);
+    room["playedCount"] = json!(0);
+    room["startedAt"] = json!(integer(payload, "now", 0));
+    room["status"] = json!("playing");
+    for key in ["startCountdownAt", "startCountdownBy", "startCountdownMessage", "finishedAt", "results", "whiteHand"] {
+        room[key] = Value::Null;
+    }
+    room["previousWinnerUid"] = if !previous.is_empty() && player_ids.iter().any(|uid| uid == &previous) {
+        json!(previous)
+    } else { Value::Null };
+
+    // Reset transient round fields while preserving escrow, wallet and message metadata.
+    room["trickParticipants"] = json!([]);
+    room["trickTwoUnits"] = json!(0);
+    room["chopChainTwoUnits"] = json!(0);
+    room["chopChainUnits"] = json!(0);
+    room["chopChainEventIndex"] = Value::Null;
+    room["threeSpadesFinisherUid"] = Value::Null;
+    room["threeSpadesBlockedByUid"] = Value::Null;
+    room["threeSpadesAttemptUid"] = Value::Null;
+    room["threeSpadesThoiUid"] = Value::Null;
+    room["threeSpadesRescuerUid"] = Value::Null;
+    room["threeSpadesBlockEvents"] = json!([]);
+    room["chopEvents"] = json!([]);
+    room["forfeitUids"] = json!([]);
+
+    let mut candidates: Vec<(usize, String, String, Vec<super::SamCard>)> = Vec::new();
+    for (index, player) in players.iter().enumerate() {
+        let uid = player_uid(player);
+        let hand = cards_from_value(hands.get(&uid).unwrap_or(&Value::Null));
+        if let Some(kind) = super::tlmn_detect_white_hand_inner(hand.clone()) {
+            candidates.push((index, uid, kind, hand));
+        }
+    }
+    candidates.sort_by(|left, right| {
+        super::tlmn_compare_white_hands_inner(
+            left.3.clone(), &left.2, right.3.clone(), &right.2
+        ).partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+
+    if let Some((_, winner_uid, kind, _)) = candidates.first() {
+        room["whiteHand"] = json!({ "uid": winner_uid, "type": kind });
+        room["finishOrder"] = json!([winner_uid]);
+        return success_room(room, json!({
+            "finished": true,
+            "finishWhiteHand": true,
+            "whiteHand": { "uid": winner_uid, "type": kind },
+            "firstPlayerId": first_player
+        }).as_object().cloned().unwrap_or_default());
+    }
+
+    success_room(room, json!({
+        "finished": false,
+        "firstPlayerId": first_player
+    }).as_object().cloned().unwrap_or_default())
+}
+
 impl TlmnServiceStore {
     fn remove_room(&mut self, thread_id: &str) -> Option<Value> {
         let room = self.rooms_by_group.remove(thread_id)?;
@@ -663,6 +789,16 @@ impl TlmnServiceStore {
                 let mut extra = serde_json::Map::new();
                 extra.insert("player".to_string(), player);
                 Ok(success_room(&room, extra))
+            }
+            "start" => {
+                let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
+                    return Ok(fail("NO_ROOM"));
+                };
+                let result = start_room(&mut room, &text(&payload, "uid"), &payload);
+                if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                    self.save_room(room);
+                }
+                Ok(result)
             }
             "play" => {
                 let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
@@ -1044,6 +1180,100 @@ mod tests {
         assert_eq!(result["finishReason"], "emptyHand");
         assert_eq!(result["state"]["chopEvents"][0]["amount"], 15000);
         assert_eq!(result["state"]["chopEvents"][0]["reason"], "chop-chain");
+    }
+
+    #[test]
+    fn start_transitions_a_valid_deal_and_keeps_wallet_metadata() {
+        let mut store = TlmnServiceStore::default();
+        create(&mut store, "tlmn-start", "12370");
+        store.execute("join", json!({
+            "threadId":"tlmn-start","code":"12370","player":{"uid":"p2","name":"P2"}
+        })).unwrap();
+        let deal = super::super::tlmn_deal_cards_inner(
+            &["p1".to_string(), "p2".to_string()], &vec![0.37; 52]
+        ).unwrap();
+        let mut room = store.execute("get", json!({"threadId":"tlmn-start"})).unwrap();
+        room["reservePerPlayer"] = json!(900000);
+        room["locked"] = json!({"p1":900000,"p2":900000});
+        store.execute("replace", json!({"threadId":"tlmn-start","room":room})).unwrap();
+
+        let started = store.execute("start", json!({
+            "threadId":"tlmn-start","uid":"p1",
+            "hands":deal["hands"],
+            "remainingDeck":deal["remainingDeck"],
+            "firstPlayerId":"p2",
+            "now":1234
+        })).unwrap();
+        assert_eq!(started["ok"], true);
+        assert_eq!(started["finished"], false);
+        assert_eq!(started["state"]["status"], "playing");
+        assert_eq!(started["state"]["turnUid"], "p2");
+        assert_eq!(started["state"]["deckLeft"], 26);
+        assert_eq!(started["state"]["hands"]["p1"].as_array().unwrap().len(), 13);
+        assert_eq!(started["state"]["hands"]["p2"].as_array().unwrap().len(), 13);
+        assert_eq!(started["state"]["reservePerPlayer"], 900000);
+        assert_eq!(started["state"]["locked"]["p1"], 900000);
+    }
+
+    #[test]
+    fn start_rejects_non_owner_countdown_and_invalid_deal() {
+        let mut store = TlmnServiceStore::default();
+        create(&mut store, "tlmn-start-guards", "12371");
+        store.execute("join", json!({
+            "threadId":"tlmn-start-guards","code":"12371","player":{"uid":"p2","name":"P2"}
+        })).unwrap();
+        let deal = super::super::tlmn_deal_cards_inner(
+            &["p1".to_string(), "p2".to_string()], &vec![0.31; 52]
+        ).unwrap();
+        let payload = json!({
+            "threadId":"tlmn-start-guards","uid":"p1",
+            "hands":deal["hands"],"remainingDeck":deal["remainingDeck"],
+            "firstPlayerId":deal["firstPlayerId"]
+        });
+        let mut non_owner = payload.clone();
+        non_owner["uid"] = json!("p2");
+        assert_eq!(store.execute("start", non_owner).unwrap()["code"], "NOT_OWNER");
+        let mut room = store.execute("get", json!({"threadId":"tlmn-start-guards"})).unwrap();
+        room["startCountdownAt"] = json!(5555);
+        store.execute("replace", json!({"threadId":"tlmn-start-guards","room":room})).unwrap();
+        assert_eq!(store.execute("start", payload.clone()).unwrap()["code"], "STARTING");
+        let mut room = store.execute("get", json!({"threadId":"tlmn-start-guards"})).unwrap();
+        room["startCountdownAt"] = Value::Null;
+        store.execute("replace", json!({"threadId":"tlmn-start-guards","room":room})).unwrap();
+        let mut invalid = payload;
+        invalid["remainingDeck"] = json!([]);
+        assert_eq!(store.execute("start", invalid).unwrap()["code"], "INVALID_DEAL");
+    }
+
+    #[test]
+    fn start_detects_white_hand_and_preserves_priority_in_rust() {
+        let mut store = TlmnServiceStore::default();
+        create(&mut store, "tlmn-start-white", "12372");
+        store.execute("join", json!({
+            "threadId":"tlmn-start-white","code":"12372","player":{"uid":"p2","name":"P2"}
+        })).unwrap();
+        let canonical = super::super::tlmn_create_deck_inner();
+        let dragon: Vec<super::SamCard> = (3..=14).map(|rank| {
+            canonical.iter().find(|card| card.rank == rank as f64 && card.suit == "b").unwrap().clone()
+        }).chain(std::iter::once(canonical.iter().find(|card| card.rank == 15.0 && card.suit == "c").unwrap().clone())).collect();
+        let used: HashSet<String> = dragon.iter().map(|card| card.id.clone()).collect();
+        let rest: Vec<super::SamCard> = canonical.into_iter().filter(|card| !used.contains(&card.id)).collect();
+        let p2: Vec<super::SamCard> = rest[..13].to_vec();
+        let remaining: Vec<super::SamCard> = rest[13..].to_vec();
+        let hands = json!({
+            "p1":super::sam_cards_to_value(&dragon),
+            "p2":super::sam_cards_to_value(&p2)
+        });
+        let result = store.execute("start", json!({
+            "threadId":"tlmn-start-white","uid":"p1",
+            "hands":hands,
+            "remainingDeck":super::sam_cards_to_value(&remaining),
+            "firstPlayerId":"p2","now":999
+        })).unwrap();
+        assert_eq!(result["finishWhiteHand"], true);
+        assert_eq!(result["whiteHand"]["uid"], "p1");
+        assert_eq!(result["whiteHand"]["type"], "dragonStraight");
+        assert_eq!(result["state"]["finishOrder"][0], "p1");
     }
 
     #[test]

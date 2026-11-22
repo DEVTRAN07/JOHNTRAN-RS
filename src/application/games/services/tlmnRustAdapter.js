@@ -8,6 +8,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
   const legacyRestore = legacy.restore;
   const legacyClearTimer = legacy.clearTimer;
   const legacyFinishRoom = legacy.finishRoom;
+  const legacyResolveWhiteHand = legacy._test?.resolveWhiteHand;
 
   function diagnostics() {
     return nativeCore.getTlmnServiceDiagnostics?.() || { active: false };
@@ -205,6 +206,102 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     return applyResult(result, current);
   }
 
+  function start(threadId, uid, random = Math.random) {
+    const key = String(threadId || "");
+    const room = get(key);
+    if (!room) return { ok: false, code: "NO_ROOM" };
+    if (room.status !== "waiting") return { ok: false, code: "ALREADY_STARTED" };
+    if (Number(room.startCountdownAt) > 0) return { ok: false, code: "STARTING" };
+    if (room.ownerId !== String(uid)) return { ok: false, code: "NOT_OWNER" };
+    if (!Array.isArray(room.players) || room.players.length < 2) {
+      return { ok: false, code: "NEED_TWO_PLAYERS" };
+    }
+    if (room.players.length > 4) return { ok: false, code: "FULL" };
+
+    const engine = require("../../../domain/games/engines/tlmnEngine");
+    const dealt = engine.dealCards(room.players.map(player => String(player.uid)), random);
+    const previousWinner = String(room.previousWinnerUid || "");
+    if (previousWinner && room.players.some(item => String(item.uid) === previousWinner)) {
+      dealt.firstPlayerId = previousWinner;
+    }
+
+    // Preserve the explicitly requested, coin-free practice table.
+    // Every normal human table receives a fair Rust shuffle/deal.
+    if (room.practice && room.practiceWinnerUid &&
+        dealt.hands[String(room.practiceWinnerUid)]) {
+      const winnerUid = String(room.practiceWinnerUid);
+      const deck = engine.createDeck();
+      const takeHighest = (rank, count) =>
+        engine.sortHand(deck.filter(card => card.rank === rank)).slice(-count);
+      const practiceHand = engine.sortHand([
+        { rank: 3, suit: "b", id: "3b" },
+        ...takeHighest(15, 3),
+        ...takeHighest(14, 3),
+        ...takeHighest(13, 2),
+        ...takeHighest(12, 2),
+        ...takeHighest(11, 2)
+      ]);
+      const usedIds = new Set(practiceHand.map(card => card.id));
+      const remaining = engine.shuffleDeck(random).filter(card => !usedIds.has(card.id));
+      const opponents = room.players.map(item => String(item.uid)).filter(id => id !== winnerUid);
+      const hands = { [winnerUid]: practiceHand };
+      for (const opponentUid of opponents) hands[opponentUid] = [];
+      const opponentDealCount = opponents.length * 13;
+      remaining.slice(0, opponentDealCount).forEach((card, index) => {
+        hands[opponents[index % opponents.length]].push(card);
+      });
+      for (const opponentUid of opponents) hands[opponentUid] = engine.sortHand(hands[opponentUid]);
+      dealt.hands = hands;
+      dealt.remainingDeck = remaining.slice(opponentDealCount);
+      dealt.firstPlayerId = winnerUid;
+    }
+
+    syncRoom(room);
+    const result = applyResult(invoke("start", {
+      threadId: key,
+      uid: String(uid),
+      hands: dealt.hands,
+      firstPlayerId: dealt.firstPlayerId,
+      remainingDeck: dealt.remainingDeck,
+      previousWinnerUid: previousWinner,
+      now: Date.now()
+    }), room);
+    if (!result?.ok) return result;
+    clearTimer(key);
+
+    if (result.finishWhiteHand || room.whiteHand) {
+      const whiteHand = result.whiteHand || room.whiteHand;
+      delete result.finishWhiteHand;
+      const resolved = typeof legacyResolveWhiteHand === "function"
+        ? legacyResolveWhiteHand(room)
+        : null;
+      if (!resolved) {
+        room.whiteHand = whiteHand;
+        room.finishOrder = [whiteHand.uid];
+        legacyFinishRoom(room);
+      }
+      syncRoom(room);
+      return {
+        ...result,
+        finished: true,
+        whiteHand: room.whiteHand || whiteHand,
+        results: room.results,
+        room: snapshot(room),
+        state: room,
+        firstPlayerId: dealt.firstPlayerId
+      };
+    }
+
+    delete result.finishWhiteHand;
+    return {
+      ...result,
+      finished: false,
+      room: snapshot(room),
+      state: room,
+      firstPlayerId: dealt.firstPlayerId
+    };
+  }
+
   function play(threadId, uid, input) {
     const key = String(threadId || "");
     const room = get(key);
@@ -377,6 +474,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     create,
     join,
     joinWaiting,
+    start,
     play,
     pass,
     updateBet,
