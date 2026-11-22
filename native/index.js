@@ -482,7 +482,7 @@ function getTlmnServiceDiagnostics() {
 
 function getTlmnEngineDiagnostics() {
   const required = [
-    "tlmn_create_deck", "tlmn_normalize_text", "tlmn_card_code",
+    "tlmn_create_deck", "tlmn_shuffle_deck", "tlmn_deal_cards", "tlmn_normalize_text", "tlmn_card_code",
     "tlmn_parse_card_code", "tlmn_compare_cards", "tlmn_sort_hand",
     "tlmn_parse_rank", "tlmn_parse_rank_sequence", "tlmn_analyze_combo",
     "tlmn_can_beat", "tlmn_validate_play", "tlmn_remove_cards",

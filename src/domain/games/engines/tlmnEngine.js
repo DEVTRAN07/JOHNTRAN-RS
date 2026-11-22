@@ -63,8 +63,8 @@ function sortHandFallback(cards) {
   return (Array.isArray(cards) ? cards : []).slice().sort(compareCardsFallback);
 }
 
-function shuffleDeck(random = Math.random) {
-  const deck = createDeck();
+function shuffleDeckFallback(random = Math.random) {
+  const deck = createDeckFallback();
   for (let i = deck.length - 1; i > 0; i -= 1) {
     const j = Math.max(0, Math.min(i, Math.floor(random() * (i + 1))));
     [deck[i], deck[j]] = [deck[j], deck[i]];
@@ -72,24 +72,65 @@ function shuffleDeck(random = Math.random) {
   return deck;
 }
 
-function dealCards(playerIds, random = Math.random) {
-  const ids = Array.isArray(playerIds) ? playerIds.map(String) : [];
-  if (ids.length < 2 || ids.length > 4 || new Set(ids).size !== ids.length) {
-    throw new RangeError("Tiến Lên cần từ 2 đến 4 người chơi riêng biệt.");
+function shuffleDeckFromSamples(randomValues) {
+  const deck = createDeckFallback();
+  for (let i = deck.length - 1, sampleIndex = 0; i > 0; i -= 1, sampleIndex += 1) {
+    const sample = Number(randomValues[sampleIndex] ?? 0);
+    const j = Math.max(0, Math.min(i, Math.floor(sample * (i + 1))));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
   }
-  const deck = shuffleDeck(random);
+  return deck;
+}
+
+function shuffleDeck(random = Math.random) {
+  if (!nativeCore.getTlmnEngineDiagnostics?.().active) return shuffleDeckFallback(random);
+  const samples = Array.from({ length: 51 }, () => Number(random()));
+  const result = callTlmnNative("tlmn_shuffle_deck", [samples]);
+  if (result.used && typeof result.value === "string") {
+    try {
+      const deck = JSON.parse(result.value);
+      if (Array.isArray(deck) && deck.length === 52) return deck;
+    } catch {}
+  }
+  return shuffleDeckFromSamples(samples);
+}
+
+function dealCardsFallback(ids, random = Math.random) {
+  const deck = shuffleDeckFallback(random);
   const dealtCount = ids.length * 13;
   const hands = Object.fromEntries(ids.map(uid => [uid, []]));
   for (let index = 0; index < dealtCount; index += 1) {
     hands[ids[index % ids.length]].push(deck[index]);
   }
-  for (const uid of ids) hands[uid] = sortHand(hands[uid]);
+  for (const uid of ids) hands[uid] = sortHandFallback(hands[uid]);
   const firstPlayerId = ids[Math.max(0, Math.min(ids.length - 1, Math.floor(random() * ids.length)))];
-  return {
-    hands,
-    firstPlayerId,
-    remainingDeck: deck.slice(ids.length * 13)
-  };
+  return { hands, firstPlayerId, remainingDeck: deck.slice(dealtCount) };
+}
+
+function dealCards(playerIds, random = Math.random) {
+  const ids = Array.isArray(playerIds) ? playerIds.map(String) : [];
+  if (ids.length < 2 || ids.length > 4 || new Set(ids).size !== ids.length) {
+    throw new RangeError("Tiến Lên cần từ 2 đến 4 người chơi riêng biệt.");
+  }
+  if (!nativeCore.getTlmnEngineDiagnostics?.().active) return dealCardsFallback(ids, random);
+  const samples = Array.from({ length: 52 }, () => Number(random()));
+  const result = callTlmnNative("tlmn_deal_cards", [ids, samples]);
+  if (result.used && typeof result.value === "string") {
+    try {
+      const dealt = JSON.parse(result.value);
+      if (dealt && dealt.hands && typeof dealt.firstPlayerId === "string" &&
+          Array.isArray(dealt.remainingDeck)) return dealt;
+    } catch {}
+  }
+  const deck = shuffleDeckFromSamples(samples.slice(0, 51));
+  const dealtCount = ids.length * 13;
+  const hands = Object.fromEntries(ids.map(uid => [uid, []]));
+  for (let index = 0; index < dealtCount; index += 1) {
+    hands[ids[index % ids.length]].push(deck[index]);
+  }
+  for (const uid of ids) hands[uid] = sortHandFallback(hands[uid]);
+  const firstIndex = Math.max(0, Math.min(ids.length - 1, Math.floor(samples[51] * ids.length)));
+  return { hands, firstPlayerId: ids[firstIndex], remainingDeck: deck.slice(dealtCount) };
 }
 
 function parseRankFallback(value) {

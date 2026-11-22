@@ -160,3 +160,22 @@ test("Tiến Lên Rust rules preserve JS outputs for dealing, combinations, chop
     else process.env.JT_RUST_TLMN_ENGINE = previous;
   }
 });
+
+test("Tiến Lên Rust shuffle/deal preserve the seeded JS random sequence", t => {
+  if (!engine.getNativeDiagnostics().loaded) {
+    t.skip("native game-core addon is not built in this environment");
+    return;
+  }
+  const previous = process.env.JT_RUST_TLMN_ENGINE;
+  try {
+    process.env.JT_RUST_TLMN_ENGINE = "0";
+    const fallbackShuffle = engine.shuffleDeck(seededRandom(71));
+    const fallbackDeal = engine.dealCards(["p1", "p2", "p3"], seededRandom(73));
+    delete process.env.JT_RUST_TLMN_ENGINE;
+    assert.deepEqual(engine.shuffleDeck(seededRandom(71)), fallbackShuffle);
+    assert.deepEqual(engine.dealCards(["p1", "p2", "p3"], seededRandom(73)), fallbackDeal);
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_TLMN_ENGINE;
+    else process.env.JT_RUST_TLMN_ENGINE = previous;
+  }
+});
