@@ -180,7 +180,6 @@ if (nativeCore.getNoituRoomDiagnostics().active) {
 
 
 const crypto = require("node:crypto");
-const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const rooms = new Map();
 const groupRooms = new Map();
 const MAX_PLAYERS = 8;
