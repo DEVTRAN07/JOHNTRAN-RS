@@ -355,7 +355,7 @@ fn play_room(room: &mut Value, actor: &str, selected_cards: Vec<super::SamCard>)
     }).sum();
     room["trickTwoUnits"] = json!(integer(room, "trickTwoUnits", 0).max(0).saturating_add(played_two_units));
 
-    let chops = if let Some(previous) = previous_combo.as_ref() {
+    let chops = three_spades_thoi_uid.is_none() && if let Some(previous) = previous_combo.as_ref() {
         let is_pair_run = combo.combo_type == "pairRun";
         let is_four_kind = combo.combo_type == "fourKind";
         (previous.combo_type == "single" && previous.main_rank == 15.0 &&
@@ -980,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn play_records_chop_chain_and_finishes_three_spades_thoi_signal() {
+    fn three_spades_thoi_finishes_without_adding_a_chop_chain_event() {
         let mut store = TlmnServiceStore::default();
         prepare_playing_room(&mut store, "tlmn-play-chop", "12362");
         let mut room = store.execute("get", json!({"threadId":"tlmn-play-chop"})).unwrap();
@@ -1010,7 +1010,40 @@ mod tests {
         assert_eq!(thoi["threeSpadesRescuerUid"], "p2");
         assert_eq!(thoi["state"]["forfeitUids"][0], "p1");
         assert_eq!(thoi["state"]["finishOrder"][0], "p2");
-        assert_eq!(thoi["state"]["chopEvents"][0]["amount"], 15000);
+        assert_eq!(thoi["state"]["chopEvents"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn ordinary_four_kind_chopping_a_two_records_the_chop_amount() {
+        let mut store = TlmnServiceStore::default();
+        prepare_playing_room(&mut store, "tlmn-play-normal-chop", "12363");
+        let mut room = store.execute("get", json!({"threadId":"tlmn-play-normal-chop"})).unwrap();
+        room["hands"]["p1"] = json!([
+            {"rank":3,"suit":"b","id":"3b"},{"rank":8,"suit":"b","id":"8b"}
+        ]);
+        room["hands"]["p2"] = json!([
+            {"rank":4,"suit":"b","id":"4b"},{"rank":4,"suit":"ch","id":"4ch"},
+            {"rank":4,"suit":"r","id":"4r"},{"rank":4,"suit":"c","id":"4c"}
+        ]);
+        room["currentCombo"] = json!({
+            "type":"single","length":1,"mainRank":15,
+            "cards":[{"rank":15,"suit":"b","id":"15b"}]
+        });
+        room["lastPlay"] = json!({"uid":"p1","cards":[{"rank":15,"suit":"b","id":"15b"}]});
+        room["lastPlayerUid"] = json!("p1");
+        room["turnUid"] = json!("p2");
+        store.execute("replace", json!({"threadId":"tlmn-play-normal-chop","room":room})).unwrap();
+
+        let result = store.execute("play", json!({
+            "threadId":"tlmn-play-normal-chop","uid":"p2",
+            "cards":[
+              {"rank":4,"suit":"b","id":"4b"},{"rank":4,"suit":"ch","id":"4ch"},
+              {"rank":4,"suit":"r","id":"4r"},{"rank":4,"suit":"c","id":"4c"}
+            ]
+        })).unwrap();
+        assert_eq!(result["finishReason"], "emptyHand");
+        assert_eq!(result["state"]["chopEvents"][0]["amount"], 15000);
+        assert_eq!(result["state"]["chopEvents"][0]["reason"], "chop-chain");
     }
 
     #[test]
