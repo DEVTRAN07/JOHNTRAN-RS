@@ -4,6 +4,9 @@ const crypto = require("node:crypto");
 
 function createTlmnRustAdapter(legacy, nativeCore) {
   const { roomsByGroup, roomsByCode, timers } = legacy;
+  const legacyRemoveRoom = legacy.removeRoom;
+  const legacyRestore = legacy.restore;
+  const legacyClearTimer = legacy.clearTimer;
 
   function diagnostics() {
     return nativeCore.getTlmnServiceDiagnostics?.() || { active: false };
@@ -209,7 +212,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
   }
 
   function clearTimer(threadId) {
-    return legacy.clearTimer(threadId);
+    return legacyClearTimer(threadId);
   }
 
   function removeRoom(threadId) {
@@ -218,7 +221,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     if (!room) return null;
     syncRoom(room);
     invoke("remove", { threadId: key });
-    return legacy.removeRoom(key);
+    return legacyRemoveRoom(key);
   }
 
   function stop(threadId, uid) {
@@ -257,14 +260,14 @@ function createTlmnRustAdapter(legacy, nativeCore) {
 
   function restore(saved) {
     if (!saved || typeof saved !== "object" || !saved.threadId) return null;
-    const room = legacy.restore(saved);
+    const room = legacyRestore(saved);
     if (!room) return null;
     const result = invoke("restore", {
       threadId: String(room.threadId),
       room: toWireRoom(room)
     });
     if (!result) {
-      legacy.removeRoom(room.threadId);
+      legacyRemoveRoom(room.threadId);
       return null;
     }
     return applyRoom(result, room);
