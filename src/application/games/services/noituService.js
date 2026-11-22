@@ -192,9 +192,18 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
 
   function setSoloProcessing(threadId, processing) {
     const key = String(threadId);
+    const session = get(key);
+    const legacyWrongAttempts = Number.isFinite(Number(session?.soloWrongAttempts))
+      ? Number(session.soloWrongAttempts)
+      : undefined;
+    const legacyEndsAt = Number.isFinite(Number(session?.soloTurnEndsAt))
+      ? Number(session.soloTurnEndsAt)
+      : undefined;
     const response = invoke("solo_set_processing", {
       threadId: key,
-      processing: Boolean(processing)
+      processing: Boolean(processing),
+      ...(legacyWrongAttempts !== undefined ? { legacyWrongAttempts } : {}),
+      ...(legacyEndsAt !== undefined ? { legacyEndsAt } : {})
     });
     if (response?.session) applySession(key, response.session);
     return Boolean(response?.ok);

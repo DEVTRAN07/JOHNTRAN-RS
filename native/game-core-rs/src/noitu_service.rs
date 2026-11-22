@@ -153,6 +153,17 @@ impl NoituServiceStore {
                 }
                 let processing = payload.get("processing").and_then(Value::as_bool).unwrap_or(false);
                 session["processing"] = json!(processing);
+                // Merge legacy fields before applying this Rust state transition.
+                // This prevents a compatibility caller's direct session mutation
+                // from being discarded by a preceding processing-lock update.
+                let wrong_attempts = number_field(&session, "soloWrongAttempts", 0)
+                    .max(number_field(&payload, "legacyWrongAttempts", 0));
+                session["soloWrongAttempts"] = json!(wrong_attempts);
+                if session.get("soloTurnEndsAt").and_then(Value::as_i64).is_none() {
+                    if let Some(deadline) = payload.get("legacyEndsAt").and_then(Value::as_i64) {
+                        session["soloTurnEndsAt"] = json!(deadline);
+                    }
+                }
                 self.save(session.clone());
                 Ok(json!({ "ok": true, "processing": processing, "session": session }))
             }

@@ -98,8 +98,14 @@ test("Rust Nối Từ service owns Solo turn deadlines, stale timer tokens, proc
   assert.equal(first.endsAt, 61_000);
   assert.equal(game.checkSoloTurn(threadId, 1, 60_999).remainingMs, 1);
 
+  // The adapter must retain older callers that still mutate the session object directly.
+  const legacySession = game.get(threadId);
+  legacySession.soloWrongAttempts = 2;
+  legacySession.soloTurnEndsAt = 60_500;
   assert.equal(game.setSoloProcessing(threadId, true), true);
+  assert.equal(game.get(threadId).soloWrongAttempts, 2);
   assert.equal(game.checkSoloTurn(threadId, 1, 61_000).processing, true);
+  assert.equal(game.checkSoloTurn(threadId, 1, 60_000).remainingMs, 500);
   assert.equal(game.setSoloProcessing(threadId, false), true);
 
   const second = game.beginSoloTurn(threadId, 2_000, 60_000);
