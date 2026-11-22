@@ -161,7 +161,7 @@ function selectByRank(hand, rank, count) {
   return sortHand(hand).filter(card => card.rank === rank).slice(-count);
 }
 
-function parsePlayText(hand, input) {
+function parsePlayTextFallback(hand, input) {
   const cards = Array.isArray(hand) ? hand : [];
   const source = normalizeText(input).replace(/^(danh|play)\s+/, "").trim();
   if (!source) return { ok: false, code: "EMPTY_PLAY" };
@@ -283,6 +283,18 @@ function parsePlayText(hand, input) {
     return { ok: false, code: "CARD_NOT_IN_HAND" };
   }
   return { ok: true, cards: sortHand(selected) };
+}
+
+function parsePlayText(hand, input) {
+  const cards = Array.isArray(hand) ? hand : [];
+  const result = callTlmnNative("tlmn_parse_play_text", [cards, String(input || "")]);
+  if (result.used && typeof result.value === "string") {
+    try {
+      const parsed = JSON.parse(result.value);
+      if (parsed && typeof parsed.ok === "boolean") return parsed;
+    } catch {}
+  }
+  return parsePlayTextFallback(hand, input);
 }
 
 function analyzeComboFallback(inputCards) {

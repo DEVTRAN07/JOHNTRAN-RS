@@ -119,7 +119,50 @@ test("Tiến Lên service delegates pass and clears a completed trick in Rust", 
   game.removeRoom(threadId);
 });
 
-test("Tiến Lên service delegates valid plays and trick updates to Rust", t => {
+test("Tiến Lên service delegates valid plays and trick updates to Rust", t => {test("Tiến Lên Rust service parses move text and preserves parser errors", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "tlmn-rust-play-parser-" + Date.now();
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" });
+  assert.equal(created.ok, true);
+  game.join(threadId, created.state.id, { uid: "p2", name: "Player 2" });
+  const room = game.get(threadId);
+  Object.assign(room, {
+    status: "playing",
+    activeUids: ["p1", "p2"],
+    hands: {
+      p1: [
+        { rank: 3, suit: "b", id: "3b" },
+        { rank: 3, suit: "c", id: "3c" },
+        { rank: 4, suit: "b", id: "4b" }
+      ],
+      p2: [{ rank: 5, suit: "b", id: "5b" }]
+    },
+    turnUid: "p1",
+    lastPlayerUid: null,
+    currentCombo: null,
+    lastPlay: null,
+    passed: new Set()
+  });
+  game.serialize(room);
+
+  const invalid = game.play(threadId, "p1", "doi 8");
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, "NOT_ENOUGH_CARDS");
+  assert.equal(room.hands.p1.length, 3);
+
+  const played = game.play(threadId, "p1", "doi3");
+  assert.equal(played.ok, true);
+  assert.equal(played.combo.type, "pair");
+  assert.equal(room.hands.p1.length, 1);
+  assert.equal(room.turnUid, "p2");
+  game.removeRoom(threadId);
+});
+
+
   const diagnostics = game.getNativeDiagnostics?.();
   if (!diagnostics?.active) {
     t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");

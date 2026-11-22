@@ -19,6 +19,7 @@ mod sam_service;
 use sam_service::SamServiceStore;
 mod tlmn_service;
 use tlmn_service::TlmnServiceStore;
+pub(crate) mod tlmn_parser;
 mod ghepchu_service;
 use ghepchu_service::GhepchuServiceStore;
 
@@ -1705,6 +1706,13 @@ pub fn tlmn_parse_rank(value: String) -> Option<u32> { tlmn_parse_rank_inner(&va
 
 #[napi]
 pub fn tlmn_parse_rank_sequence(value: String) -> Vec<u32> { tlmn_parse_rank_sequence_inner(&value) }
+
+#[napi]
+pub fn tlmn_parse_play_text(hand: Vec<SamCard>, input: String) -> napi::Result<String> {
+    let parsed = tlmn_parser::parse_play_text(&hand, &input);
+    serde_json::to_string(&parsed)
+        .map_err(|error| napi::Error::from_reason(format!("serialize Rust Tiến Lên parsed play failed: {error}")))
+}
 
 #[napi]
 pub fn tlmn_analyze_combo(cards: Vec<SamCard>) -> Option<SamCombo> { tlmn_analyze_combo_inner(cards) }

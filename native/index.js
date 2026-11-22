@@ -568,7 +568,7 @@ function getTlmnEngineDiagnostics() {
   const required = [
     "tlmn_create_deck", "tlmn_shuffle_deck", "tlmn_deal_cards", "tlmn_normalize_text", "tlmn_card_code",
     "tlmn_parse_card_code", "tlmn_compare_cards", "tlmn_sort_hand",
-    "tlmn_parse_rank", "tlmn_parse_rank_sequence", "tlmn_analyze_combo",
+    "tlmn_parse_rank", "tlmn_parse_rank_sequence", "tlmn_parse_play_text", "tlmn_analyze_combo",
     "tlmn_can_beat", "tlmn_validate_play", "tlmn_remove_cards",
     "tlmn_detect_white_hand", "tlmn_white_hand_high_card",
     "tlmn_white_hand_compare_cards", "tlmn_compare_white_hands",

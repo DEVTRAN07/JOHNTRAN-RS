@@ -313,21 +313,14 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     if (room.cancelPending) return { ok: false, code: "CANCEL_PENDING" };
     if (room.status !== "playing") return { ok: false, code: "NO_GAME" };
     const actor = String(uid || "");
-    const hand = room.hands?.[actor] || [];
-    let cards;
+    const payload = { threadId: key, uid: actor };
     if (Array.isArray(input)) {
-      cards = input;
+      payload.cards = input;
     } else {
-      const parsed = require("../../../domain/games/engines/tlmnEngine").parsePlayText(hand, input);
-      if (!parsed.ok) return parsed;
-      cards = parsed.cards;
+      payload.input = String(input || "");
     }
     syncRoom(room);
-    const result = applyResult(invoke("play", {
-      threadId: key,
-      uid: actor,
-      cards
-    }), room);
+    const result = applyResult(invoke("play", payload), room);
     if (!result?.ok) return result;
     const finishReason = result.finishReason;
     if (finishReason) {

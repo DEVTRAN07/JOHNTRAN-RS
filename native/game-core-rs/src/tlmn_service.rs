@@ -1890,7 +1890,21 @@ impl TlmnServiceStore {
                 let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
                     return Ok(fail("NO_GAME"));
                 };
-                let cards = cards_from_value(payload.get("cards").unwrap_or(&Value::Null));
+                let cards = if payload.get("cards").and_then(Value::as_array).is_some() {
+                    cards_from_value(payload.get("cards").unwrap_or(&Value::Null))
+                } else if let Some(input) = payload.get("input").and_then(Value::as_str) {
+                    let actor = text(&payload, "uid");
+                    let hand = cards_from_value(
+                        room.get("hands").and_then(|hands| hands.get(&actor)).unwrap_or(&Value::Null)
+                    );
+                    let parsed = super::tlmn_parser::parse_play_text(&hand, input);
+                    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Ok(parsed);
+                    }
+                    cards_from_value(parsed.get("cards").unwrap_or(&Value::Null))
+                } else {
+                    return Ok(fail("EMPTY_PLAY"));
+                };
                 let result = play_room(&mut room, &text(&payload, "uid"), cards);
                 if result.get("ok").and_then(Value::as_bool) == Some(true) {
                     self.save_room(room);
