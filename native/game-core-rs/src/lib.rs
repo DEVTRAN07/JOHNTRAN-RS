@@ -1,7 +1,10 @@
 use napi_derive::napi;
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+mod noitu_room;
+use noitu_room::NoituRoomStore;
 
 const BOARD_SIZE: usize = 16;
 const CELL_COUNT: usize = BOARD_SIZE * BOARD_SIZE;
@@ -1467,7 +1470,7 @@ fn noitu_find_successor(
         .or_else(|| remaining_players.first().cloned())
 }
 
-fn noitu_session_operation_inner(operation: &str, payload: Value) -> Result<Value, String> {
+pub(crate) fn noitu_session_operation_inner(operation: &str, payload: Value) -> Result<Value, String> {
     if operation == "create" {
         let start_phrase = noitu_session_string(&payload, "startPhrase", "");
         let phrase = parse_phrase_inner(&start_phrase)
@@ -1773,5 +1776,33 @@ mod noitu_session_tests {
         })).unwrap();
         assert_eq!(passed["result"]["nextPlayer"]["uid"], "user-3");
         assert_eq!(passed["session"]["turnUid"], "user-3");
+    }
+}
+
+
+#[napi]
+pub struct NativeNoituRoomManager {
+    state: Mutex<NoituRoomStore>,
+}
+
+#[napi]
+impl NativeNoituRoomManager {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(NoituRoomStore::default()),
+        }
+    }
+
+    #[napi]
+    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
+        let input = serde_json::from_str::<Value>(&payload)
+            .map_err(|error| napi::Error::from_reason(format!("invalid Nối Từ room payload: {error}")))?;
+        let mut state = self.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let output = state.execute(&operation, input)
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&output)
+            .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ room result failed: {error}")))
     }
 }

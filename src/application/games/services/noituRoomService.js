@@ -3,6 +3,186 @@
 const crypto = require("node:crypto");
 const engine = require("../../../domain/games/engines/noituEngine");
 
+const nativeCore = require("../../../../native");
+
+if (nativeCore.getNoituRoomDiagnostics().active) {
+  const MAX_PLAYERS = 8;
+  const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const rooms = new Map();
+  const groupRooms = new Map();
+
+  function makeCode() {
+    const bytes = crypto.randomBytes(4);
+    return Array.from(bytes, byte => CODE_CHARS[byte % CODE_CHARS.length]).join("");
+  }
+
+  function reviveGame(game) {
+    if (!game || typeof game !== "object") return null;
+    const players = Array.isArray(game.players) ? game.players : [];
+    const used = Array.isArray(game.used) ? game.used : [];
+    return {
+      ...game,
+      players: new Map(players.map(player => [String(player.uid), player])),
+      used: new Set(used.map(String)),
+      history: Array.isArray(game.history) ? game.history.map(String) : []
+    };
+  }
+
+  function hydrateRoom(room) {
+    if (!room || typeof room !== "object") return null;
+    const players = Array.isArray(room.players) ? room.players : [];
+    return {
+      ...room,
+      players: new Map(players.map(player => [String(player.uid), player])),
+      game: reviveGame(room.game)
+    };
+  }
+
+  function publicRoom(room) {
+    if (!room || typeof room !== "object") return null;
+    const players = Array.isArray(room.players)
+      ? room.players.map(player => ({ ...player }))
+      : room.players instanceof Map
+        ? [...room.players.values()].map(player => ({ ...player }))
+        : [];
+    return {
+      ...room,
+      players,
+      game: reviveGame(room.game),
+      maxPlayers: MAX_PLAYERS
+    };
+  }
+
+  function refreshCompatibilityMaps() {
+    const result = nativeCore.tryNoituRoomOperation("list", {});
+    if (!result.used || !Array.isArray(result.value)) return;
+    rooms.clear();
+    groupRooms.clear();
+    for (const raw of result.value) {
+      const room = hydrateRoom(raw);
+      if (!room) continue;
+      rooms.set(String(room.code), room);
+      groupRooms.set(String(room.threadId), String(room.code));
+    }
+  }
+
+  function execute(operation, payload = {}) {
+    const result = nativeCore.tryNoituRoomOperation(operation, payload);
+    if (!result.used) {
+      throw new Error("Rust Nối Từ room manager không khả dụng: " +
+        (nativeCore.getNoituRoomDiagnostics().lastError || "addon chưa được build"));
+    }
+    refreshCompatibilityMaps();
+    return result.value;
+  }
+
+  function snapshot(room) {
+    return publicRoom(room);
+  }
+
+  function get(threadId) {
+    return hydrateRoom(execute("get", { threadId: String(threadId) }));
+  }
+
+  function create(threadId, uid, name = "Người chơi", options = {}) {
+    const result = execute("create", {
+      threadId: String(threadId),
+      uid: String(uid),
+      name: String(name || "Người chơi"),
+      code: String(options.code || makeCode()).toUpperCase(),
+      now: Number.isFinite(options.now) ? options.now : Date.now()
+    });
+    return result && typeof result === "object" && "room" in result
+      ? { ...result, room: publicRoom(result.room) }
+      : result;
+  }
+
+  function join(threadId, code, uid, name = "Người chơi") {
+    const result = execute("join", {
+      threadId: String(threadId),
+      code: String(code || "").trim().toUpperCase(),
+      uid: String(uid),
+      name: String(name || "Người chơi")
+    });
+    return result && typeof result === "object" && "room" in result
+      ? { ...result, room: publicRoom(result.room) }
+      : result;
+  }
+
+  function start(threadId, uid, options = {}) {
+    const random = typeof options.random === "function" ? options.random : Math.random;
+    const index = Math.min(14, Math.max(0, Math.floor(random() * 15)));
+    const started = execute("start", {
+      threadId: String(threadId),
+      uid: String(uid),
+      now: Number.isFinite(options.now) ? options.now : Date.now(),
+      startPhrase: engine.START_PHRASES[index]
+    });
+    if (!started || typeof started !== "object") return started;
+    return {
+      ...started,
+      room: publicRoom(started.room),
+      game: reviveGame(started.game)
+    };
+  }
+
+  function play(threadId, uid, value, now = Date.now()) {
+    const result = execute("play", {
+      threadId: String(threadId),
+      uid: String(uid),
+      value: String(value || ""),
+      now
+    });
+    return result && typeof result === "object"
+      ? { ...result, room: publicRoom(result.room) }
+      : result;
+  }
+
+  function pass(threadId, uid) {
+    const result = execute("pass", { threadId: String(threadId), uid: String(uid) });
+    return result && typeof result === "object"
+      ? { ...result, room: publicRoom(result.room) }
+      : result;
+  }
+
+  function leave(threadId, uid) {
+    const result = execute("leave", { threadId: String(threadId), uid: String(uid) });
+    return result && typeof result === "object"
+      ? { ...result, room: publicRoom(result.room) }
+      : result;
+  }
+
+  function finish(threadId) {
+    return publicRoom(execute("finish", { threadId: String(threadId) }));
+  }
+
+  function stop(threadId, uid) {
+    const result = execute("stop", { threadId: String(threadId), uid: String(uid) });
+    return result && typeof result === "object"
+      ? { ...result, room: publicRoom(result.room) }
+      : result;
+  }
+
+  refreshCompatibilityMaps();
+  module.exports = {
+    MAX_PLAYERS,
+    get,
+    snapshot,
+    create,
+    join,
+    start,
+    play,
+    pass,
+    leave,
+    finish,
+    stop,
+    rooms,
+    groupRooms,
+    getNativeDiagnostics: nativeCore.getNoituRoomDiagnostics
+  };
+} else {
+
+
 const rooms = new Map();
 const groupRooms = new Map();
 const MAX_PLAYERS = 8;
@@ -179,3 +359,5 @@ module.exports = {
   rooms,
   groupRooms
 };
+
+}

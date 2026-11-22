@@ -45,6 +45,34 @@ test("room Nối Từ answers follow player turns and preserve scores", () => {
   room.finish("room-group-3");
 });
 
+
+test("Rust room manager owns room state and preserves the existing service API", t => {
+  const diagnostics = room.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ room addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "room-rust-integration";
+  const created = room.create(threadId, "owner", "Owner", { code: "RUST", now: 10 });
+  assert.equal(created.ok, true);
+  assert.equal(room.join(threadId, "RUST", "player-2", "Player 2").ok, true);
+
+  const started = room.start(threadId, "owner", { random: () => 0, now: 20 });
+  assert.equal(started.ok, true);
+  assert.ok(started.game.players instanceof Map);
+  assert.ok(room.get(threadId).players instanceof Map);
+
+  assert.equal(room.play(threadId, "owner", "sinh viên", 21).ok, true);
+  assert.equal(room.play(threadId, "player-2", "viên chức", 22).ok, true);
+  assert.equal(room.get(threadId).players.get("owner").points, 1);
+  assert.equal(room.get(threadId).players.get("player-2").points, 1);
+
+  assert.equal(room.stop(threadId, "not-owner").code, "NOT_OWNER");
+  assert.equal(room.stop(threadId, "owner").ok, true);
+  assert.equal(room.get(threadId), null);
+});
+
 test("room owner can cancel and waiting-room owner can leave safely", () => {
   room.create("room-group-4", "owner", "Owner", { code: "D4E5" });
   room.join("room-group-4", "D4E5", "player-2", "Player 2");

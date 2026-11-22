@@ -24,6 +24,15 @@ const gameCoreNative = tryLoad("game-core-rs", "game_core_rs.node");
 const domainCoreNative = tryLoad("domain-core-rs", "domain_core_rs.node");
 let noituEngineLastError = null;
 let noituSessionLastError = null;
+let noituRoomLastError = null;
+let noituRoomManager = null;
+const NoituRoomManagerClass = gameCoreNative.ok
+  ? gameCoreNative.mod.NativeNoituRoomManager
+  : null;
+if (typeof NoituRoomManagerClass === "function") {
+  try { noituRoomManager = new NoituRoomManagerClass(); }
+  catch (error) { noituRoomLastError = String(error?.stack || error?.message || error); }
+}
 let tlmnEngineLastError = null;
 
 let groupStateLastError = null;
@@ -657,6 +666,34 @@ function tryNoituSessionOperation(operation, payload = {}) {
   }
 }
 
+
+function tryNoituRoomOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_NOITU_ROOM === "0" || !noituRoomManager) {
+    return { used: false, value: null };
+  }
+  try {
+    const raw = noituRoomManager.execute(String(operation || ""), JSON.stringify(payload || {}));
+    const value = JSON.parse(String(raw ?? "null"));
+    noituRoomLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    noituRoomLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getNoituRoomDiagnostics() {
+  const enabled = process.env.JT_RUST_NOITU_ROOM !== "0";
+  return {
+    loaded: gameCoreNative.ok,
+    enabled,
+    active: enabled && Boolean(noituRoomManager) &&
+      typeof noituRoomManager.execute === "function",
+    lastError: noituRoomLastError,
+    loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
+  };
+}
+
 function getNoituEngineDiagnostics() {
   const required = [
     ["noitu_normalize_syllable", "noituNormalizeSyllable"],
@@ -863,6 +900,8 @@ const nativeApi = {
   tryNoituParsePhrase,
   tryNoituSessionOperation,
   getNoituEngineDiagnostics,
+  tryNoituRoomOperation,
+  getNoituRoomDiagnostics,
   trySamOperation,
   getSamEngineDiagnostics,
   tryTlmnOperation,
