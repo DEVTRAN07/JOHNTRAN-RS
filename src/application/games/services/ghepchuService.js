@@ -85,7 +85,7 @@ function normalizeAnswer(value) {
   return input
     .normalize("NFC")
     .toLocaleLowerCase("vi-VN")
-    .replace(/[^\\p{L}]/gu, "");
+    .replace(/[^\p{L}]/gu, "");
 }
 
 function normalizePhrase(value) {
@@ -95,8 +95,8 @@ function normalizePhrase(value) {
   return input
     .normalize("NFC")
     .toLocaleLowerCase("vi-VN")
-    .replace(/[^\\p{L}\\s]/gu, " ")
-    .replace(/\\s+/g, " ")
+    .replace(/[^\p{L}\s]/gu, " ")
+    .replace(/\s+/g, " ")
     .trim();
 }
 
@@ -106,7 +106,7 @@ function isPlayablePhrase(value) {
   if (native.used && typeof native.value === "boolean") return native.value;
   const phrase = normalizePhrase(input);
   const words = phrase.split(" ").filter(Boolean);
-  const letters = Array.from(phrase.replace(/\\s/g, ""));
+  const letters = Array.from(phrase.replace(/\s/g, ""));
   return words.length >= 2 &&
     words.length <= 3 &&
     letters.length >= 5 &&
