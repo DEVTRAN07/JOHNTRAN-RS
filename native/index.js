@@ -32,6 +32,8 @@ let noituQuickServiceLastError = null;
 let noituQuickServiceManager = null;
 let caroServiceLastError = null;
 let caroServiceManager = null;
+let samServiceLastError = null;
+let samServiceManager = null;
 const NoituRoomManagerClass = gameCoreNative.ok
   ? gameCoreNative.mod.NativeNoituRoomManager
   : null;
@@ -59,6 +61,13 @@ const CaroServiceManagerClass = gameCoreNative.ok
 if (typeof CaroServiceManagerClass === "function") {
   try { caroServiceManager = new CaroServiceManagerClass(); }
   catch (error) { caroServiceLastError = String(error?.stack || error?.message || error); }
+}
+const SamServiceManagerClass = gameCoreNative.ok
+  ? gameCoreNative.mod.NativeSamServiceManager
+  : null;
+if (typeof SamServiceManagerClass === "function") {
+  try { samServiceManager = new SamServiceManagerClass(); }
+  catch (error) { samServiceLastError = String(error?.stack || error?.message || error); }
 }
 let tlmnEngineLastError = null;
 
@@ -512,6 +521,33 @@ function getSamEngineDiagnostics() {
   };
 }
 
+
+function trySamServiceOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_SAM_SERVICE === "0" || !samServiceManager) {
+    return { used: false, value: null };
+  }
+  try {
+    const raw = samServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
+    const value = JSON.parse(String(raw ?? "null"));
+    samServiceLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    samServiceLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getSamServiceDiagnostics() {
+  const enabled = process.env.JT_RUST_SAM_SERVICE !== "0";
+  return {
+    loaded: gameCoreNative.ok,
+    enabled,
+    active: enabled && Boolean(samServiceManager) &&
+      typeof samServiceManager.execute === "function",
+    lastError: samServiceLastError,
+    loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
+  };
+}
 
 function trySamCalculateSettlement(room, now = Date.now()) {
   if (process.env.JT_RUST_SAM_SETTLEMENT === "0" || !gameCoreNative.ok) {
@@ -1072,6 +1108,8 @@ const nativeApi = {
   trySamCalculateSettlement,
   trySamFinishRoom,
   getSamSettlementDiagnostics,
+  trySamServiceOperation,
+  getSamServiceDiagnostics,
   tryTlmnOperation,
   getTlmnEngineDiagnostics,
   tryGroupStateOperation,

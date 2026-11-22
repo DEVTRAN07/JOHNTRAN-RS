@@ -660,3 +660,7 @@ module.exports = {
   play, pass, callSam, timeoutTurn, leave, stop, removeRoom, serialize,
   restore, watchTurn, watchLobby, clearTimer, finish, calculateSettlement
 };
+
+if (nativeCore.getSamServiceDiagnostics?.().active) {
+  Object.assign(module.exports, require("./samRustAdapter"));
+}

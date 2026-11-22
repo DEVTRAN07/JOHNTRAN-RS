@@ -11,7 +11,9 @@ mod noitu_quick_service;
 use noitu_quick_service::NoituQuickServiceStore;
 mod caro_service;
 use caro_service::CaroServiceStore;
-mod sam_settlement;
+pub(crate) mod sam_settlement;
+mod sam_service;
+use sam_service::SamServiceStore;
 
 const BOARD_SIZE: usize = 16;
 const CELL_COUNT: usize = BOARD_SIZE * BOARD_SIZE;
@@ -1913,5 +1915,32 @@ pub fn sam_finish_room(room_json: String, winner_uid: String, reason: String, no
     let output = sam_settlement::finish_room(&room, &winner_uid, &reason, now as i64);
     serde_json::to_string(&output)
         .map_err(|error| napi::Error::from_reason(format!("serialize Sâm finish result failed: {error}")))
+}
+
+#[napi]
+pub struct NativeSamServiceManager {
+    state: Mutex<SamServiceStore>,
+}
+
+#[napi]
+impl NativeSamServiceManager {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(SamServiceStore::default()),
+        }
+    }
+
+    #[napi]
+    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
+        let input = serde_json::from_str::<Value>(&payload)
+            .map_err(|error| napi::Error::from_reason(format!("invalid Sâm service payload: {error}")))?;
+        let mut state = self.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let output = state.execute(&operation, input)
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&output)
+            .map_err(|error| napi::Error::from_reason(format!("serialize Sâm service result failed: {error}")))
+    }
 }
 
