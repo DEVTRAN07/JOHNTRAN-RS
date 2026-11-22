@@ -3,6 +3,7 @@ const path = require("path");
 const logger = require("../../../utils/logger");
 const { getJsonPersistenceStatus } = require("./diagnostics");
 const { normalizeStoreData, countStoreRecords } = require("./schema");
+const nativeCore = require("../../../native");
 
 const { Worker } = require("node:worker_threads");
 
@@ -320,9 +321,21 @@ class JsonStore {
     }
     const tmpFile = `${this.file}.tmp`;
     try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(tmpFile, JSON.stringify(this.data, null, 2), "utf8");
-      fs.renameSync(tmpFile, this.file);
+      const serialized = JSON.stringify(this.data, null, 2);
+      const nativeWrite = nativeCore.tryStorageSchemaOperation(
+        "storage_write_atomic",
+        [this.file, tmpFile, serialized]
+      );
+      if (nativeWrite?.used) {
+        if (nativeWrite.value !== true) {
+          throw new Error("Rust JSON atomic writer did not confirm the file replacement");
+        }
+      } else {
+        // Last-resort Node fallback is kept for older builds or disabled native code.
+        fs.mkdirSync(path.dirname(this.file), { recursive: true });
+        fs.writeFileSync(tmpFile, serialized, "utf8");
+        fs.renameSync(tmpFile, this.file);
+      }
       this.pendingFlush = false;
       this.persistedSequence = this.writerSequence;
       this.lastFlushAt = Date.now();
