@@ -45,7 +45,7 @@ test("normalization retains the JS error for a non-plain table value", () => {
  );
 });
 test("record count preserves array-root compatibility", () => {
- assert.equal(countStoreRecords([{}]), 1);
+ assert.equal(countStoreRecords([{ u1: {} }]), 1);
 });
 test("Rust schema paths do not invoke record toJSON methods", t => {
  const diagnostics = require("../native").getStorageSchemaDiagnostics?.();
