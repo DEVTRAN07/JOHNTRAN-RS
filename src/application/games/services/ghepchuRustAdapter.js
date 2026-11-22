@@ -60,7 +60,11 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
   }
 
   function isBusy(threadId, now = Date.now()) {
-    const session = get(threadId);
+    const key = String(threadId || "");
+    // Keep the live in-process session as the compatibility view: the Zalo
+    // command layer temporarily sets flags such as replyPending, and tests /
+    // callers can shorten endsAt without issuing a state transition.
+    const session = sessions.get(key) || get(key);
     if (!session) return false;
     return session.status === "starting" ||
       (session.status === "active" &&
