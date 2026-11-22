@@ -165,6 +165,50 @@ fn select_api_entry(payload: &Value) -> Value {
     }).unwrap_or(Value::Null)
 }
 
+fn extract_suggestion_words(payload: &Value) -> Value {
+    let mut containers: Vec<&Value> = vec![payload];
+    for key in ["suggestions", "results", "words", "items"] {
+        if let Some(value) = payload.get(key) {
+            containers.push(value);
+        }
+    }
+    if let Some(data) = payload.get("data") {
+        containers.push(data);
+        for key in ["suggestions", "results", "words", "items"] {
+            if let Some(value) = data.get(key) {
+                containers.push(value);
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut words = Vec::new();
+    for container in containers {
+        let Some(items) = container.as_array() else { continue; };
+        for item in items {
+            let candidate = if let Some(value) = item.as_str() {
+                Some(value)
+            } else {
+                item.get("word").and_then(Value::as_str)
+                    .or_else(|| item.get("term").and_then(Value::as_str))
+                    .or_else(|| item.get("value").and_then(Value::as_str))
+                    .or_else(|| item.get("text").and_then(Value::as_str))
+                    .or_else(|| item.get("label").and_then(Value::as_str))
+                    .or_else(|| item.get("suggestion").and_then(Value::as_str))
+            };
+            let Some(candidate) = candidate.map(str::trim).filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            let phrase = normalize_phrase(candidate);
+            if is_playable_phrase(&phrase) && seen.insert(phrase.clone()) {
+                words.push(Value::String(phrase));
+            }
+        }
+    }
+
+    Value::Array(words)
+}
+
 pub fn format_puzzle_letters(value: &str) -> Vec<String> {
     let phrase = normalize_phrase(value);
     let mut letters = Vec::new();
@@ -246,6 +290,9 @@ impl GhepchuServiceStore {
             "fallback_word_bank" => Ok(fallback_word_bank_json()),
             "select_fallback_entry" => Ok(select_fallback_entry(&payload)),
             "select_api_entry" => Ok(select_api_entry(&payload)),
+            "extract_suggestion_words" => Ok(extract_suggestion_words(
+                payload.get("payload").unwrap_or(&Value::Null)
+            )),
             "normalize_answer" => {
                 Ok(json!(normalize_answer(&text(&payload, "value"))))
             }
@@ -622,6 +669,20 @@ mod tests {
             "sample": 0.0
         })).unwrap();
         assert_eq!(cycled["answer"], "trí tuệ");
+    }
+
+    #[test]
+    fn extracts_and_deduplicates_playable_words_from_dictionary_response_shapes() {
+        let mut store = GhepchuServiceStore::default();
+        let words = store.execute("extract_suggestion_words", json!({
+            "payload": {
+                "suggestions": ["trí tuệ", "xin", { "word": "học sinh" }],
+                "data": {
+                    "results": ["mặt trời", "TRÍ TUỆ", { "term": "bầu trời" }]
+                }
+            }
+        })).unwrap();
+        assert_eq!(words, json!(["trí tuệ", "học sinh", "mặt trời", "bầu trời"]));
     }
 
     #[test]

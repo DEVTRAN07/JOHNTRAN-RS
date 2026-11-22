@@ -180,6 +180,8 @@ function randomize(items, random = Math.random) {
 }
 
 function extractSuggestionWords(payload) {
+  const native = tryNativeGhepchuHelper("extract_suggestion_words", { payload: payload ?? null });
+  if (native.used && Array.isArray(native.value)) return native.value.map(String);
   const containers = [
     payload,
     payload?.suggestions,
