@@ -686,3 +686,42 @@ test("Caro game event uses a safe default for a malformed configured prefix", as
     else global.config = previous;
   }
 });
+
+
+test("Caro Rust service owns PvP and Solo state transitions", {
+  skip: typeof game.getNativeDiagnostics !== "function" || !game.getNativeDiagnostics().active
+}, () => {
+  const pvpThread = "caro-rust-pvp-state";
+  const created = game.startPvp(pvpThread, {
+    uid: "rust-host", name: "Rust Host", symbol: "O", now: 100
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.session.status, "waiting");
+
+  const joined = game.join(pvpThread, "rust-guest", "Rust Guest");
+  assert.equal(joined.ok, true);
+  assert.equal(joined.session.turnSymbol, "X");
+  assert.equal(joined.session.turnUid, "rust-guest");
+
+  assert.equal(game.move(pvpThread, "rust-host", 1).code, "NOT_TURN");
+  assert.equal(game.move(pvpThread, "rust-guest", 1).ok, true);
+  assert.equal(game.get(pvpThread).turnSymbol, "O");
+  assert.equal(game.move(pvpThread, "rust-host", 2).ok, true);
+
+  const resigned = game.resign(pvpThread, "rust-guest");
+  assert.equal(resigned.ok, true);
+  assert.equal(resigned.winnerSymbol, "O");
+  assert.equal(game.finish(pvpThread), true);
+  assert.equal(game.get(pvpThread), null);
+
+  const soloThread = "caro-rust-solo-state";
+  const solo = game.startSolo(soloThread, {
+    uid: "rust-human", name: "Rust Human", symbol: "O", humanFirst: true
+  });
+  assert.equal(solo.ok, true);
+  assert.equal(solo.session.turnUid, "rust-human");
+  assert.equal(game.move(soloThread, "rust-human", 136).ok, true);
+  assert.equal(game.botMove(soloThread).ok, true);
+  assert.equal(game.get(soloThread).turnUid, "rust-human");
+  assert.equal(game.finish(soloThread), true);
+});

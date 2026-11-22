@@ -5,6 +5,8 @@ use std::sync::{Mutex, OnceLock};
 
 mod noitu_room;
 use noitu_room::NoituRoomStore;
+mod caro_service;
+use caro_service::CaroServiceStore;
 
 const BOARD_SIZE: usize = 16;
 const CELL_COUNT: usize = BOARD_SIZE * BOARD_SIZE;
@@ -73,7 +75,7 @@ fn windows() -> &'static [[usize; WIN_LENGTH]] {
     }).as_slice()
 }
 
-fn check_winner_with_virtual_move(board: &[Option<String>], cell_index: usize, symbol: &str) -> bool {
+pub(crate) fn check_winner_with_virtual_move(board: &[Option<String>], cell_index: usize, symbol: &str) -> bool {
     if !valid_board(board) || cell_index >= CELL_COUNT { return false; }
     let row = (cell_index / BOARD_SIZE) as isize;
     let col = (cell_index % BOARD_SIZE) as isize;
@@ -101,7 +103,7 @@ fn find_immediate_move(board: &[Option<String>], symbol: &str) -> Option<u32> {
         .map(|index| index as u32 + 1)
 }
 
-fn choose_ai_move_inner(board: &[Option<String>], ai_symbol: &str) -> Option<u32> {
+pub(crate) fn choose_ai_move_inner(board: &[Option<String>], ai_symbol: &str) -> Option<u32> {
     if !valid_board(board) || (ai_symbol != "X" && ai_symbol != "O") { return None; }
     let opponent = if ai_symbol == "X" { "O" } else { "X" };
     if let Some(cell) = find_immediate_move(board, ai_symbol) { return Some(cell); }
@@ -1804,5 +1806,33 @@ impl NativeNoituRoomManager {
             .map_err(napi::Error::from_reason)?;
         serde_json::to_string(&output)
             .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ room result failed: {error}")))
+    }
+}
+
+
+#[napi]
+pub struct NativeCaroServiceManager {
+    state: Mutex<CaroServiceStore>,
+}
+
+#[napi]
+impl NativeCaroServiceManager {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(CaroServiceStore::default()),
+        }
+    }
+
+    #[napi]
+    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
+        let input = serde_json::from_str::<Value>(&payload)
+            .map_err(|error| napi::Error::from_reason(format!("invalid Caro service payload: {error}")))?;
+        let mut state = self.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let output = state.execute(&operation, input)
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&output)
+            .map_err(|error| napi::Error::from_reason(format!("serialize Caro service result failed: {error}")))
     }
 }

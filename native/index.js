@@ -26,12 +26,21 @@ let noituEngineLastError = null;
 let noituSessionLastError = null;
 let noituRoomLastError = null;
 let noituRoomManager = null;
+let caroServiceLastError = null;
+let caroServiceManager = null;
 const NoituRoomManagerClass = gameCoreNative.ok
   ? gameCoreNative.mod.NativeNoituRoomManager
   : null;
 if (typeof NoituRoomManagerClass === "function") {
   try { noituRoomManager = new NoituRoomManagerClass(); }
   catch (error) { noituRoomLastError = String(error?.stack || error?.message || error); }
+}
+const CaroServiceManagerClass = gameCoreNative.ok
+  ? gameCoreNative.mod.NativeCaroServiceManager
+  : null;
+if (typeof CaroServiceManagerClass === "function") {
+  try { caroServiceManager = new CaroServiceManagerClass(); }
+  catch (error) { caroServiceLastError = String(error?.stack || error?.message || error); }
 }
 let tlmnEngineLastError = null;
 
@@ -694,6 +703,33 @@ function getNoituRoomDiagnostics() {
   };
 }
 
+function tryCaroServiceOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_CARO_SERVICE === "0" || !caroServiceManager) {
+    return { used: false, value: null };
+  }
+  try {
+    const raw = caroServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
+    const value = JSON.parse(String(raw ?? "null"));
+    caroServiceLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    caroServiceLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getCaroServiceDiagnostics() {
+  const enabled = process.env.JT_RUST_CARO_SERVICE !== "0";
+  return {
+    loaded: gameCoreNative.ok,
+    enabled,
+    active: enabled && Boolean(caroServiceManager) &&
+      typeof caroServiceManager.execute === "function",
+    lastError: caroServiceLastError,
+    loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
+  };
+}
+
 function getNoituEngineDiagnostics() {
   const required = [
     ["noitu_normalize_syllable", "noituNormalizeSyllable"],
@@ -902,6 +938,8 @@ const nativeApi = {
   getNoituEngineDiagnostics,
   tryNoituRoomOperation,
   getNoituRoomDiagnostics,
+  tryCaroServiceOperation,
+  getCaroServiceDiagnostics,
   trySamOperation,
   getSamEngineDiagnostics,
   tryTlmnOperation,

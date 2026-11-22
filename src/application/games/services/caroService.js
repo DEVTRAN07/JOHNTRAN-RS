@@ -1,7 +1,202 @@
 "use strict";
 
 const engine = require("../../../domain/games/engines/caroEngine");
+const nativeCore = require("../../../../native");
 
+if (nativeCore.getCaroServiceDiagnostics().active) {
+  const MOVE_TIMEOUT_MS = 60 * 1000;
+  const LOBBY_TIMEOUT_MS = 5 * 60 * 1000;
+  const sessions = new Map();
+  const timers = new Map();
+
+  function clearTimer(threadId) {
+    const key = String(threadId);
+    const timer = timers.get(key);
+    if (timer) clearTimeout(timer);
+    timers.delete(key);
+  }
+
+  function run(operation, payload = {}, refresh = true) {
+    const result = nativeCore.tryCaroServiceOperation(operation, payload);
+    if (!result.used) {
+      throw new Error("Rust Caro service không khả dụng: " +
+        (nativeCore.getCaroServiceDiagnostics().lastError || "addon chưa được build"));
+    }
+    if (refresh) refreshSessions();
+    return result.value;
+  }
+
+  function refreshSessions() {
+    const result = nativeCore.tryCaroServiceOperation("list", {});
+    if (!result.used || !Array.isArray(result.value)) return;
+    sessions.clear();
+    for (const session of result.value) {
+      if (session && session.threadId != null) sessions.set(String(session.threadId), session);
+    }
+  }
+
+  function get(threadId) {
+    return run("get", { threadId: String(threadId) }, false);
+  }
+
+  function isBusy(threadId) {
+    const session = get(threadId);
+    return Boolean(session && session.status !== "ended");
+  }
+
+  function isPlaying(threadId) {
+    return get(threadId)?.status === "active";
+  }
+
+  function startSolo(threadId, options = {}) {
+    return run("start_solo", {
+      threadId: String(threadId),
+      uid: String(options.uid),
+      name: String(options.name || "Người chơi"),
+      symbol: String(options.symbol || "X"),
+      botName: String(options.botName || "Bot AI"),
+      humanFirst: options.humanFirst !== false,
+      now: Number.isFinite(options.now) ? options.now : Date.now()
+    });
+  }
+
+  function startPvp(threadId, options = {}) {
+    return run("start_pvp", {
+      threadId: String(threadId),
+      uid: String(options.uid),
+      name: String(options.name || "Người tạo phòng"),
+      symbol: String(options.symbol || "X"),
+      now: Number.isFinite(options.now) ? options.now : Date.now()
+    });
+  }
+
+  function join(threadId, uid, name) {
+    const result = run("join", {
+      threadId: String(threadId),
+      uid: String(uid),
+      name: String(name || "Người chơi"),
+      now: Date.now()
+    });
+    if (result?.ok) clearTimer(threadId);
+    return result;
+  }
+
+  function move(threadId, uid, cellNumber) {
+    const result = run("move", {
+      threadId: String(threadId),
+      uid: String(uid),
+      cellNumber: Number(cellNumber),
+      now: Date.now()
+    });
+    if (result?.finished) clearTimer(threadId);
+    return result;
+  }
+
+  function botMove(threadId) {
+    const result = run("bot_move", { threadId: String(threadId), now: Date.now() });
+    if (result?.finished) clearTimer(threadId);
+    return result;
+  }
+
+  function resign(threadId, uid) {
+    const result = run("resign", { threadId: String(threadId), uid: String(uid), now: Date.now() });
+    if (result?.ok) clearTimer(threadId);
+    return result;
+  }
+
+  function leave(threadId, uid) {
+    const result = run("leave", { threadId: String(threadId), uid: String(uid), now: Date.now() });
+    if (result?.ok) clearTimer(threadId);
+    return result;
+  }
+
+  function stop(threadId) {
+    const result = run("stop", { threadId: String(threadId), now: Date.now() });
+    if (result) clearTimer(threadId);
+    return result;
+  }
+
+  function finish(threadId) {
+    clearTimer(threadId);
+    return run("finish", { threadId: String(threadId) });
+  }
+
+  function watchTurn(threadId, onTimeout) {
+    const key = String(threadId);
+    clearTimer(key);
+    const session = get(key);
+    if (!session || session.status !== "active") return false;
+    const symbol = session.turnSymbol;
+    const player = session.players?.[symbol];
+    if (!player || player.kind !== "human" || !player.uid) return false;
+    const expectedMoves = session.moves;
+    const expectedGeneration = session._generation;
+
+    const timer = setTimeout(() => {
+      if (timers.get(key) !== timer) return;
+      timers.delete(key);
+      const current = get(key);
+      if (!current || current.status !== "active" ||
+          current._generation !== expectedGeneration ||
+          current.moves !== expectedMoves ||
+          current.turnSymbol !== symbol ||
+          current.turnUid !== player.uid) return;
+      Promise.resolve(onTimeout?.({
+        session: current,
+        player: current.players?.[symbol] || player,
+        symbol
+      })).catch(() => {});
+    }, MOVE_TIMEOUT_MS);
+    timer.unref?.();
+    timers.set(key, timer);
+    return true;
+  }
+
+  function watchLobby(threadId, onTimeout) {
+    const key = String(threadId);
+    clearTimer(key);
+    const session = get(key);
+    if (!session || session.status !== "waiting") return false;
+    const expectedGeneration = session._generation;
+
+    const timer = setTimeout(() => {
+      if (timers.get(key) !== timer) return;
+      timers.delete(key);
+      const current = get(key);
+      if (!current || current.status !== "waiting" ||
+          current._generation !== expectedGeneration) return;
+      const expiredSession = run("expire_lobby", { threadId: key });
+      if (!expiredSession) return;
+      Promise.resolve(onTimeout?.({ session: expiredSession })).catch(() => {});
+    }, LOBBY_TIMEOUT_MS);
+    timer.unref?.();
+    timers.set(key, timer);
+    return true;
+  }
+
+  refreshSessions();
+  module.exports = {
+    MOVE_TIMEOUT_MS,
+    LOBBY_TIMEOUT_MS,
+    sessions,
+    get,
+    isBusy,
+    isPlaying,
+    startSolo,
+    startPvp,
+    join,
+    move,
+    botMove,
+    resign,
+    leave,
+    stop,
+    finish,
+    watchTurn,
+    watchLobby,
+    timers,
+    getNativeDiagnostics: nativeCore.getCaroServiceDiagnostics
+  };
+} else {
 const MOVE_TIMEOUT_MS = 60 * 1000;
 const LOBBY_TIMEOUT_MS = 5 * 60 * 1000;
 const sessions = new Map();
@@ -290,3 +485,5 @@ module.exports = {
   watchLobby,
   timers
 };
+
+}
