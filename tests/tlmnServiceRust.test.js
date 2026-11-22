@@ -528,7 +528,7 @@ test("Tiến Lên Rust service atomically deals a full deck and chooses a valid 
   let code = String(10000 + (Date.now() % 89999));
   while (game.getByCode(code)) code = String(10000 + ((Number(code) + 1) % 89999));
   const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
-    id: code,
+    code,
     gameToken: "tlmn-atomic-deal-token-" + threadId,
     now: 1_000
   });
@@ -566,7 +566,7 @@ test("Tiến Lên Rust practice deal preserves the fixed winner hand and deals r
   let code = String(10000 + (Date.now() % 89999));
   while (game.getByCode(code)) code = String(10000 + ((Number(code) + 1) % 89999));
   const created = game.create(threadId, { uid: "owner", name: "Owner" }, {
-    id: code,
+    code,
     practice: true,
     gameToken: "tlmn-practice-deal-token-" + threadId,
     now: 1_000
