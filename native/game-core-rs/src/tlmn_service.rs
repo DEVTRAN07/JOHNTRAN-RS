@@ -230,6 +230,113 @@ fn pass_room(room: &mut Value, actor: &str) -> Value {
 
 
 
+fn leave_room(room: &mut Value, actor: &str, now: i64) -> Value {
+    let mut players = list(room, "players");
+    if !players.iter().any(|player| player_uid(player) == actor) {
+        return fail("NOT_PLAYER");
+    }
+    let status = text(room, "status");
+
+    if status == "waiting" {
+        players.retain(|player| player_uid(player) != actor);
+        room["players"] = Value::Array(players.clone());
+        if text(room, "ownerId") == actor {
+            let next_owner = players.first();
+            room["ownerId"] = next_owner
+                .map(|player| Value::String(player_uid(player)))
+                .unwrap_or(Value::Null);
+            room["ownerName"] = next_owner
+                .map(|player| json!(text(player, "name")))
+                .unwrap_or_else(|| json!(""));
+        }
+        if players.is_empty() {
+            return json!({
+                "ok": true, "empty": true, "forfeited": false,
+                "room": Value::Null, "state": Value::Null, "finished": false
+            });
+        }
+        return success_room(room, json!({
+            "forfeited": false, "finished": false
+        }).as_object().cloned().unwrap_or_default());
+    }
+
+    if status != "playing" { return fail("NOT_PLAYING"); }
+
+    let mut active = string_values(room, "activeUids");
+    active.retain(|uid| uid != actor);
+    set_string_values(room, "activeUids", active.clone());
+
+    let mut passed = string_values(room, "passed");
+    passed.retain(|uid| uid != actor);
+    set_string_values(room, "passed", passed.clone());
+
+    if !room.get("forfeitUids").is_some_and(Value::is_array) {
+        room["forfeitUids"] = json!([]);
+    }
+    let mut forfeits = string_values(room, "forfeitUids");
+    if !forfeits.iter().any(|uid| uid == actor) {
+        forfeits.push(actor.to_string());
+    }
+    set_string_values(room, "forfeitUids", forfeits);
+
+    if text(room, "ownerId") == actor && !active.is_empty() {
+        let successor = players.iter().find(|player| {
+            let uid = player_uid(player);
+            active.iter().any(|active_uid| active_uid == &uid)
+        });
+        room["ownerId"] = successor
+            .map(|player| Value::String(player_uid(player)))
+            .unwrap_or(Value::Null);
+        room["ownerName"] = successor
+            .map(|player| json!(text(player, "name")))
+            .unwrap_or_else(|| json!(""));
+    }
+
+    if active.len() <= 1 {
+        let finished = finish_room(room, now);
+        if let Some(object) = finished.as_object() {
+            let mut result = object.clone();
+            result.insert("forfeited".to_string(), json!(true));
+            return Value::Object(result);
+        }
+        return finished;
+    }
+
+    let last_player = text(room, "lastPlayerUid");
+    if last_player == actor {
+        room["currentCombo"] = Value::Null;
+        room["lastPlay"] = Value::Null;
+        room["lastPlayerUid"] = Value::Null;
+        room["passed"] = json!([]);
+        room["turnUid"] = next_active(room, actor).map(Value::String).unwrap_or(Value::Null);
+    } else if !room.get("currentCombo").unwrap_or(&Value::Null).is_null() {
+        let leader_still_playing = active.iter().any(|uid| uid == &last_player);
+        let required_passes = active.len().saturating_sub(if leader_still_playing { 1 } else { 0 });
+        if passed.len() >= required_passes {
+            let previous_leader = last_player.clone();
+            room["currentCombo"] = Value::Null;
+            room["lastPlay"] = Value::Null;
+            room["passed"] = json!([]);
+            room["trickTwoUnits"] = json!(0);
+            room["chopChainUnits"] = json!(0);
+            room["chopChainEventIndex"] = Value::Null;
+            room["turnUid"] = if leader_still_playing {
+                json!(previous_leader)
+            } else {
+                next_active(room, &previous_leader).map(Value::String).unwrap_or(Value::Null)
+            };
+        } else if text(room, "turnUid") == actor {
+            room["turnUid"] = next_active(room, actor).map(Value::String).unwrap_or(Value::Null);
+        }
+    } else if text(room, "turnUid") == actor {
+        room["turnUid"] = next_active(room, actor).map(Value::String).unwrap_or(Value::Null);
+    }
+
+    success_room(room, json!({
+        "forfeited": true, "finished": false
+    }).as_object().cloned().unwrap_or_default())
+}
+
 fn timeout_room(room: &mut Value, actor: &str) -> Value {
     if boolean(room, "cancelPending") { return fail("CANCEL_PENDING"); }
     if text(room, "status") != "playing" { return fail("NO_GAME"); }
@@ -1131,6 +1238,20 @@ impl TlmnServiceStore {
                 }
                 Ok(result)
             }
+            "leave" => {
+                let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
+                    return Ok(fail("NO_ROOM"));
+                };
+                let result = leave_room(&mut room, &text(&payload, "uid"), integer(&payload, "now", 0));
+                if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if result.get("empty").and_then(Value::as_bool) == Some(true) {
+                        self.remove_room(&thread_id);
+                    } else {
+                        self.save_room(room);
+                    }
+                }
+                Ok(result)
+            }
             "timeout" => {
                 let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
                     return Ok(fail("NO_GAME"));
@@ -1373,6 +1494,109 @@ mod tests {
         assert_eq!(waiting["reservePerPlayer"], 123456);
         assert_eq!(waiting["locked"]["p1"], 123456);
         assert!(waiting["hands"].is_null());
+    }
+
+    #[test]
+    fn leave_waiting_room_transfers_owner_and_removes_last_room() {
+        let mut store = TlmnServiceStore::default();
+        create(&mut store, "tlmn-leave-waiting", "12380");
+        store.execute("join", json!({
+            "threadId":"tlmn-leave-waiting","code":"12380",
+            "player":{"uid":"p2","name":"Player 2"}
+        })).unwrap();
+
+        let left = store.execute("leave", json!({
+            "threadId":"tlmn-leave-waiting","uid":"p1","now":100
+        })).unwrap();
+        assert_eq!(left["ok"], true);
+        assert_eq!(left["forfeited"], false);
+        assert_eq!(left["state"]["ownerId"], "p2");
+        assert_eq!(left["state"]["ownerName"], "Player 2");
+        assert_eq!(left["state"]["players"].as_array().unwrap().len(), 1);
+
+        let last = store.execute("leave", json!({
+            "threadId":"tlmn-leave-waiting","uid":"p2","now":200
+        })).unwrap();
+        assert_eq!(last["ok"], true);
+        assert_eq!(last["empty"], true);
+        assert_eq!(store.execute("get", json!({"threadId":"tlmn-leave-waiting"})).unwrap(), Value::Null);
+        assert_eq!(store.execute("get_by_code", json!({"code":"12380"})).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn leave_playing_leader_resets_trick_and_transfers_owner() {
+        let mut store = TlmnServiceStore::default();
+        make_playing(&mut store, "tlmn-leave-leader", "12381", &["p1","p2","p3"]);
+        let mut room = store.execute("get", json!({"threadId":"tlmn-leave-leader"})).unwrap();
+        room["ownerId"] = json!("p1");
+        room["ownerName"] = json!("p1");
+        room["turnUid"] = json!("p2");
+        room["lastPlayerUid"] = json!("p1");
+        room["passed"] = json!(["p2"]);
+        store.execute("replace", json!({"threadId":"tlmn-leave-leader","room":room})).unwrap();
+
+        let left = store.execute("leave", json!({
+            "threadId":"tlmn-leave-leader","uid":"p1","now":300
+        })).unwrap();
+        assert_eq!(left["ok"], true);
+        assert_eq!(left["forfeited"], true);
+        assert_eq!(left["state"]["ownerId"], "p2");
+        assert_eq!(left["state"]["turnUid"], "p2");
+        assert!(left["state"]["currentCombo"].is_null());
+        assert!(left["state"]["lastPlay"].is_null());
+        assert!(left["state"]["lastPlayerUid"].is_null());
+        assert_eq!(left["state"]["passed"].as_array().unwrap().len(), 0);
+        assert_eq!(left["state"]["forfeitUids"][0], "p1");
+    }
+
+    #[test]
+    fn leave_after_pass_completes_trick_and_last_forfeit_finishes_room() {
+        let mut store = TlmnServiceStore::default();
+        make_playing(&mut store, "tlmn-leave-pass-cycle", "12382", &["p1","p2","p3"]);
+        let mut room = store.execute("get", json!({"threadId":"tlmn-leave-pass-cycle"})).unwrap();
+        room["turnUid"] = json!("p3");
+        room["passed"] = json!(["p2"]);
+        room["lastPlayerUid"] = json!("p1");
+        room["currentCombo"] = json!({
+            "type":"single","length":1,"mainRank":3,
+            "cards":[{"rank":3,"suit":"b","id":"3b"}]
+        });
+        room["lastPlay"] = json!({"uid":"p1","cards":[{"rank":3,"suit":"b","id":"3b"}]});
+        store.execute("replace", json!({"threadId":"tlmn-leave-pass-cycle","room":room})).unwrap();
+
+        let left = store.execute("leave", json!({
+            "threadId":"tlmn-leave-pass-cycle","uid":"p3","now":400
+        })).unwrap();
+        assert_eq!(left["ok"], true);
+        assert_eq!(left["forfeited"], true);
+        assert!(left["state"]["currentCombo"].is_null());
+        assert!(left["state"]["lastPlay"].is_null());
+        assert_eq!(left["state"]["turnUid"], "p1");
+        assert_eq!(left["state"]["passed"].as_array().unwrap().len(), 0);
+
+        let last = store.execute("leave", json!({
+            "threadId":"tlmn-leave-pass-cycle","uid":"p2","now":500
+        })).unwrap();
+        assert_eq!(last["ok"], true);
+        assert_eq!(last["finished"], true);
+        assert_eq!(last["state"]["status"], "finished");
+        assert_eq!(last["state"]["settlement"]["winnerUid"], "p1");
+        assert_eq!(last["state"]["forfeitUids"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn leave_rejects_non_players_and_finished_rooms() {
+        let mut store = TlmnServiceStore::default();
+        create(&mut store, "tlmn-leave-guards", "12383");
+        assert_eq!(store.execute("leave", json!({
+            "threadId":"tlmn-leave-guards","uid":"outsider"
+        })).unwrap()["code"], "NOT_PLAYER");
+        let mut room = store.execute("get", json!({"threadId":"tlmn-leave-guards"})).unwrap();
+        room["status"] = json!("finished");
+        store.execute("replace", json!({"threadId":"tlmn-leave-guards","room":room})).unwrap();
+        assert_eq!(store.execute("leave", json!({
+            "threadId":"tlmn-leave-guards","uid":"p1"
+        })).unwrap()["code"], "NOT_PLAYING");
     }
 
     fn make_playing(store: &mut TlmnServiceStore, thread: &str, code: &str, players: &[&str]) {

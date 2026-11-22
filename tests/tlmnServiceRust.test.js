@@ -314,3 +314,54 @@ test("Tiến Lên timeout refuses to act while escrow cancellation is pending", 
   assert.equal(game.timeoutTurn(threadId, "p1").code, "CANCEL_PENDING");
   game.removeRoom(threadId);
 });
+
+test("Tiến Lên service delegates waiting and playing leave transitions to Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const waitingThread = "tlmn-rust-leave-waiting-" + Date.now();
+  const created = game.create(waitingThread, { uid: "p1", name: "Player 1" });
+  assert.equal(created.ok, true);
+  game.join(waitingThread, created.state.id, { uid: "p2", name: "Player 2" });
+  const waitingRoom = game.get(waitingThread);
+  const ownerLeft = game.leave(waitingThread, "p1");
+  assert.equal(ownerLeft.ok, true);
+  assert.equal(waitingRoom.ownerId, "p2");
+  assert.equal(waitingRoom.ownerName, "Player 2");
+  const empty = game.leave(waitingThread, "p2");
+  assert.equal(empty.ok, true);
+  assert.equal(empty.empty, true);
+  assert.equal(game.get(waitingThread), null);
+
+  const playingThread = "tlmn-rust-leave-playing-" + Date.now();
+  const createdPlaying = game.create(playingThread, { uid: "p1", name: "Leader" });
+  assert.equal(createdPlaying.ok, true);
+  game.join(playingThread, createdPlaying.state.id, { uid: "p2", name: "Player 2" });
+  game.join(playingThread, createdPlaying.state.id, { uid: "p3", name: "Player 3" });
+  const room = game.get(playingThread);
+  room.status = "playing";
+  room.activeUids = ["p1", "p2", "p3"];
+  room.turnUid = "p2";
+  room.lastPlayerUid = "p1";
+  room.currentCombo = {
+    type: "single", length: 1, mainRank: 3,
+    cards: [{ rank: 3, suit: "b", id: "3b" }]
+  };
+  room.lastPlay = { uid: "p1", cards: [{ rank: 3, suit: "b", id: "3b" }] };
+  room.passed = new Set(["p2"]);
+  room.hands = { p1: [], p2: [], p3: [] };
+  game.serialize(room);
+
+  const left = game.leave(playingThread, "p3");
+  assert.equal(left.ok, true);
+  assert.equal(left.forfeited, true);
+  assert.equal(room.currentCombo, null);
+  assert.equal(room.lastPlay, null);
+  assert.equal(room.turnUid, "p1");
+  assert.equal(room.passed.size, 0);
+  assert.equal(room.forfeitUids.includes("p3"), true);
+  game.removeRoom(playingThread);
+});
