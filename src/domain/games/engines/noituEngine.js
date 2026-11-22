@@ -64,6 +64,52 @@ function parsePhrase(value) {
   return parsePhraseFallback(value);
 }
 
+
+function toRustSession(session) {
+  return {
+    ...session,
+    players: session.players instanceof Map
+      ? Array.from(session.players.values(), player => ({
+          uid: String(player.uid),
+          name: String(player.name || "Player"),
+          points: Number(player.points) || 0
+        }))
+      : [],
+    used: session.used instanceof Set ? Array.from(session.used, String) : [],
+    history: Array.isArray(session.history) ? session.history.map(String) : []
+  };
+}
+
+function fromRustSession(session) {
+  if (!session || typeof session !== "object") return null;
+  const players = Array.isArray(session.players) ? session.players : [];
+  const used = Array.isArray(session.used) ? session.used : [];
+  return {
+    ...session,
+    players: new Map(players.map(player => [String(player.uid), player])),
+    used: new Set(used.map(String)),
+    history: Array.isArray(session.history) ? session.history.map(String) : []
+  };
+}
+
+function callNoituSessionNative(operation, session, fields = {}) {
+  if (typeof nativeCore.tryNoituSessionOperation !== "function") {
+    return { used: false, value: null };
+  }
+  const payload = { ...fields };
+  if (session) payload.session = toRustSession(session);
+  const result = nativeCore.tryNoituSessionOperation(operation, payload);
+  if (!result?.used || !result.value?.session) return { used: false, value: null };
+  return result;
+}
+
+function applyNativeSession(session, response) {
+  const updated = fromRustSession(response?.session);
+  if (!updated) return null;
+  Object.assign(session, updated);
+  return response.result || null;
+}
+
 function nextPlayer(session) {
   const players = [...session.players.values()];
   if (!players.length) {
@@ -79,9 +125,21 @@ function nextPlayer(session) {
 
 function createSession(threadId, ownerId, ownerName = "Player", random = Math.random, now = Date.now()) {
   const index = Math.min(START_PHRASES.length - 1, Math.max(0, Math.floor(random() * START_PHRASES.length)));
-  const currentPhrase = parsePhrase(START_PHRASES[index]);
   const uid = String(ownerId);
   const name = String(ownerName || "Player");
+  const nativeResult = callNoituSessionNative("create", null, {
+    threadId: String(threadId),
+    ownerId: uid,
+    ownerName: name,
+    startPhrase: START_PHRASES[index],
+    now
+  });
+  if (nativeResult.used) {
+    const session = fromRustSession(nativeResult.value.session);
+    if (session) return session;
+  }
+
+  const currentPhrase = parsePhrase(START_PHRASES[index]);
   return {
     threadId: String(threadId),
     ownerId: uid,
@@ -99,6 +157,13 @@ function createSession(threadId, ownerId, ownerName = "Player", random = Math.ra
 }
 
 function join(session, uid, name = "Player") {
+  if (session) {
+    const nativeResult = callNoituSessionNative("join", session, {
+      uid: String(uid),
+      name: String(name || "Player")
+    });
+    if (nativeResult.used) return applyNativeSession(session, nativeResult.value);
+  }
   if (!session || session.status !== "active") return { ok: false, code: "NO_GAME" };
   const key = String(uid);
   if (session.players.has(key)) return { ok: false, code: "ALREADY_JOINED" };
@@ -108,6 +173,10 @@ function join(session, uid, name = "Player") {
 }
 
 function leave(session, uid) {
+  if (session) {
+    const nativeResult = callNoituSessionNative("leave", session, { uid: String(uid) });
+    if (nativeResult.used) return applyNativeSession(session, nativeResult.value);
+  }
   if (!session || session.status !== "active") return { ok: false, code: "NO_GAME" };
   const key = String(uid);
   const player = session.players.get(key);
@@ -128,6 +197,14 @@ function leave(session, uid) {
 }
 
 function play(session, uid, value, now = Date.now()) {
+  if (session) {
+    const nativeResult = callNoituSessionNative("play", session, {
+      uid: String(uid),
+      value: String(value || ""),
+      now
+    });
+    if (nativeResult.used) return applyNativeSession(session, nativeResult.value);
+  }
   if (!session || session.status !== "active") return { ok: false, code: "NO_GAME" };
   const key = String(uid);
   if (!session.players.has(key)) return { ok: false, code: "NOT_JOINED" };
@@ -150,6 +227,10 @@ function play(session, uid, value, now = Date.now()) {
 }
 
 function pass(session, uid) {
+  if (session) {
+    const nativeResult = callNoituSessionNative("pass", session, { uid: String(uid) });
+    if (nativeResult.used) return applyNativeSession(session, nativeResult.value);
+  }
   if (!session || session.status !== "active") return { ok: false, code: "NO_GAME" };
   const key = String(uid);
   if (!session.players.has(key)) return { ok: false, code: "NOT_JOINED" };

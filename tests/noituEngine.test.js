@@ -38,6 +38,30 @@ test("wrong links, malformed phrases and out-of-turn messages are rejected", () 
   assert.equal(session.moves, 0);
 });
 
+
+test("Rust Nối Từ session state machine is used when the native addon is available", t => {
+  const diagnostics = engine.getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust Nối Từ addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const session = engine.createSession("group-rust", "user-1", "A", () => 0, 100);
+  assert.ok(session.players instanceof Map);
+  assert.ok(session.used instanceof Set);
+  assert.equal(engine.join(session, "user-2", "B").ok, true);
+
+  const first = engine.play(session, "user-1", "sinh viên", 101);
+  assert.equal(first.ok, true);
+  assert.equal(first.nextPlayer.uid, "user-2");
+  const second = engine.play(session, "user-2", "viên chức", 102);
+  assert.equal(second.ok, true);
+  assert.equal(second.nextPlayer.uid, "user-1");
+  assert.equal(session.moves, 2);
+  assert.equal(session.players.get("user-1").points, 1);
+  assert.equal(session.players.get("user-2").points, 1);
+});
+
 test("duplicate phrases and pass/leave actions are handled", () => {
   const session = engine.createSession("group-1", "user-1", "A", () => 0);
   engine.join(session, "user-2", "B");

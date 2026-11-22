@@ -23,6 +23,7 @@ const commandParserNative = tryLoad("command-core-rs", "command_core_rs.node");
 const gameCoreNative = tryLoad("game-core-rs", "game_core_rs.node");
 const domainCoreNative = tryLoad("domain-core-rs", "domain_core_rs.node");
 let noituEngineLastError = null;
+let noituSessionLastError = null;
 let tlmnEngineLastError = null;
 
 let groupStateLastError = null;
@@ -631,11 +632,36 @@ function tryNoituParsePhrase(value) {
   return runNoituNative(["noitu_parse_phrase", "noituParsePhrase"], value);
 }
 
+function tryNoituSessionOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_NOITU_ENGINE === "0" || !gameCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const run = gameCoreNative.mod.noitu_session_operation ||
+    gameCoreNative.mod.noituSessionOperation;
+  if (typeof run !== "function") {
+    noituSessionLastError = "Rust Nối Từ session export is missing";
+    return { used: false, value: null };
+  }
+  try {
+    const raw = run(String(operation || ""), JSON.stringify(payload || {}));
+    const value = JSON.parse(String(raw || "{}"));
+    if (!value || typeof value !== "object" || !value.session) {
+      throw new Error("Rust Nối Từ session operation returned an invalid result");
+    }
+    noituSessionLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    noituSessionLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
 function getNoituEngineDiagnostics() {
   const required = [
     ["noitu_normalize_syllable", "noituNormalizeSyllable"],
     ["noitu_normalize_phrase", "noituNormalizePhrase"],
-    ["noitu_parse_phrase", "noituParsePhrase"]
+    ["noitu_parse_phrase", "noituParsePhrase"],
+    ["noitu_session_operation", "noituSessionOperation"]
   ];
   const complete = required.every(names => names.some(name => typeof gameCoreNative.mod?.[name] === "function"));
   const enabled = process.env.JT_RUST_NOITU_ENGINE !== "0";
@@ -643,7 +669,7 @@ function getNoituEngineDiagnostics() {
     loaded: gameCoreNative.ok,
     enabled,
     active: enabled && gameCoreNative.ok && complete,
-    lastError: noituEngineLastError,
+    lastError: noituSessionLastError || noituEngineLastError,
     loadError: gameCoreNative.ok ? null : String(gameCoreNative.err?.message || gameCoreNative.err)
   };
 }
@@ -834,6 +860,7 @@ const nativeApi = {
   tryNoituNormalizeSyllable,
   tryNoituNormalizePhrase,
   tryNoituParsePhrase,
+  tryNoituSessionOperation,
   getNoituEngineDiagnostics,
   trySamOperation,
   getSamEngineDiagnostics,
