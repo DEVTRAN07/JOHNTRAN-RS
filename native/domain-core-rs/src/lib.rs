@@ -443,6 +443,29 @@ pub fn anti_protection_state(values: Vec<bool>) -> Vec<AntiProtectionEntry> {
     anti_protection_state_inner(values)
 }
 
+fn anti_set_protection_state_inner(
+    mut values: Vec<bool>,
+    feature: &str,
+    enabled: bool,
+) -> Option<Vec<AntiProtectionEntry>> {
+    let index = ANTI_PROTECTION_KEYS_RUST
+        .iter()
+        .position(|key| *key == feature)?;
+    values.resize(ANTI_PROTECTION_KEYS_RUST.len(), false);
+    values.truncate(ANTI_PROTECTION_KEYS_RUST.len());
+    values[index] = enabled;
+    Some(anti_protection_state_inner(values))
+}
+
+#[napi]
+pub fn anti_set_protection_state(
+    values: Vec<bool>,
+    feature: String,
+    enabled: bool,
+) -> Option<Vec<AntiProtectionEntry>> {
+    anti_set_protection_state_inner(values, &feature, enabled)
+}
+
 #[cfg(test)]
 mod anti_protection_tests {
     use super::*;
@@ -470,6 +493,21 @@ mod anti_protection_tests {
         assert!(entries[2].enabled);
         assert_eq!(entries[20].key, "anti_word");
         assert!(!entries[20].enabled);
+    }
+
+    #[test]
+    fn setter_changes_only_the_selected_flag_and_normalizes_the_full_state() {
+        let result = anti_set_protection_state_inner(
+            vec![false, true, false],
+            "anti_link",
+            true,
+        ).expect("known anti feature should be accepted");
+        assert_eq!(result.len(), ANTI_PROTECTION_KEYS_RUST.len());
+        assert!(!result[0].enabled);
+        assert!(result[1].enabled);
+        assert!(result[4].enabled);
+        assert!(!result[20].enabled);
+        assert!(anti_set_protection_state_inner(vec![], "anti_unknown", true).is_none());
     }
 
     #[test]

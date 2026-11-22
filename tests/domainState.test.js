@@ -65,6 +65,23 @@ test("Anti protection updates mutate only the selected key and preserve unrelate
   assert.equal(state.anti_sticker, true);
 });
 
+
+test("Rust anti-protection setter drives the state transition when its addon is available", t => {
+  const diagnostics = antiProtection.getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust domain-core addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const data = { bot_enabled: true, anti_link: false, unrelated: "preserved" };
+  const state = antiProtection.setAntiProtectionState(data, "anti_link", true);
+  assert.equal(data.anti_link, true);
+  assert.equal(data.bot_enabled, true);
+  assert.equal(data.unrelated, "preserved");
+  assert.equal(state.anti_link, true);
+  assert.equal(Object.keys(state).length, antiProtection.ANTI_PROTECTION_KEYS.length);
+});
+
 test("Anti protection validation rejects unknown keys, non-booleans and invalid data", () => {
   assert.throws(() => antiProtection.setAntiProtectionState({}, "anti_unknown", true), /không hợp lệ/);
   assert.throws(() => antiProtection.setAntiProtectionState({}, "anti_link", "on"), /boolean/);

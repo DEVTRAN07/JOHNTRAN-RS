@@ -308,7 +308,8 @@ function getAntiProtectionDiagnostics() {
   const required = [
     "anti_is_supported_feature",
     "anti_protection_keys",
-    "anti_protection_state"
+    "anti_protection_state",
+    "anti_set_protection_state"
   ];
   const complete = required.every(operation => {
     const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
