@@ -16,14 +16,7 @@ function skipWhenRustUnavailable(t) {
 test("Rust quick service owns time, score, and Nối Từ game state", t => {
   if (!skipWhenRustUnavailable(t)) return;
   const threadId = "noitu-quick-rust-" + Date.now();
-  const originalRandom = Math.random;
-  let started;
-  try {
-    Math.random = () => 0;
-    started = quick.start(threadId, "p1", "Player 1", { now: 1_000 });
-  } finally {
-    Math.random = originalRandom;
-  }
+  const started = quick.start(threadId, "p1", "Player 1", { now: 1_000, random: () => 0 });
   assert.equal(started.ok, true);
   const session = quick.get(threadId);
   assert.equal(session, quick.get(threadId), "cached session identity must remain stable");

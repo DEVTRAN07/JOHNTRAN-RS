@@ -140,15 +140,15 @@ function nextPlayer(session) {
   return player;
 }
 
-function createSession(threadId, ownerId, ownerName = "Player", random = Math.random, now = Date.now()) {
-  const index = Math.min(START_PHRASES.length - 1, Math.max(0, Math.floor(random() * START_PHRASES.length)));
+function createSession(threadId, ownerId, ownerName = "Player", random, now = Date.now()) {
+  const randomValue = typeof random === "function" ? Number(random()) : undefined;
   const uid = String(ownerId);
   const name = String(ownerName || "Player");
   const nativeResult = callNoituSessionNative("create", null, {
     threadId: String(threadId),
     ownerId: uid,
     ownerName: name,
-    startPhrase: START_PHRASES[index],
+    ...(Number.isFinite(randomValue) ? { randomValue } : {}),
     now
   });
   if (nativeResult.used) {
@@ -156,7 +156,9 @@ function createSession(threadId, ownerId, ownerName = "Player", random = Math.ra
     if (session) return session;
   }
 
-  const currentPhrase = parsePhrase(START_PHRASES[index]);
+  const fallbackSample = Number.isFinite(randomValue) ? randomValue : Math.random();
+  const fallbackIndex = Math.min(START_PHRASES.length - 1, Math.max(0, Math.floor(fallbackSample * START_PHRASES.length)));
+  const currentPhrase = parsePhrase(START_PHRASES[fallbackIndex]);
   return {
     threadId: String(threadId),
     ownerId: uid,

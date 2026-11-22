@@ -192,14 +192,14 @@ impl NoituRoomStore {
         }
 
         let now = payload.get("now").cloned().unwrap_or_else(|| json!(0));
-        let start_phrase = text_field(&payload, "startPhrase", "học sinh");
         let owner_id = text_field(&room, "ownerId", "");
         let owner_name = text_field(&room, "ownerName", "Player");
         let created = crate::noitu_session_operation_inner("create", json!({
             "threadId": thread_id,
             "ownerId": owner_id,
             "ownerName": owner_name,
-            "startPhrase": start_phrase,
+            "startPhrase": payload.get("startPhrase").cloned().unwrap_or(Value::Null),
+            "randomValue": payload.get("randomValue").cloned().unwrap_or(Value::Null),
             "now": now
         }))?;
         let mut game = created.get("session").cloned()

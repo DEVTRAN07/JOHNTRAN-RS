@@ -1877,9 +1877,49 @@ fn noitu_find_successor(
         .or_else(|| remaining_players.first().cloned())
 }
 
+
+const NOITU_START_PHRASES: [&str; 15] = [
+    "học sinh", "bông hoa", "bầu trời", "máy tính", "mặt trời",
+    "đường phố", "trường học", "sách vở", "bóng đá", "điện thoại",
+    "nước biển", "cây xanh", "cá voi", "mưa rào", "bàn học",
+];
+
+fn noitu_select_start_phrase(payload: &Value) -> Result<String, String> {
+    if let Some(phrase) = payload
+        .get("startPhrase")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|phrase| !phrase.is_empty())
+    {
+        return Ok(phrase.to_string());
+    }
+
+    if let Some(sample) = payload.get("randomValue").and_then(Value::as_f64) {
+        if sample.is_finite() {
+            let normalized = sample.clamp(0.0, 1.0 - f64::EPSILON);
+            let index = (normalized * NOITU_START_PHRASES.len() as f64).floor() as usize;
+            return Ok(NOITU_START_PHRASES[index].to_string());
+        }
+    }
+
+    // Rejection sampling avoids modulo bias while keeping phrase selection in Rust.
+    let phrase_count = NOITU_START_PHRASES.len() as u32;
+    let accepted_limit = u32::MAX - (u32::MAX % phrase_count);
+    loop {
+        let mut bytes = [0_u8; 4];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|error| format!("không thể chọn cụm từ Nối Từ ngẫu nhiên: {error}"))?;
+        let sample = u32::from_ne_bytes(bytes);
+        if sample < accepted_limit {
+            let index = (sample % phrase_count) as usize;
+            return Ok(NOITU_START_PHRASES[index].to_string());
+        }
+    }
+}
+
 pub(crate) fn noitu_session_operation_inner(operation: &str, payload: Value) -> Result<Value, String> {
     if operation == "create" {
-        let start_phrase = noitu_session_string(&payload, "startPhrase", "");
+        let start_phrase = noitu_select_start_phrase(&payload)?;
         let phrase = parse_phrase_inner(&start_phrase)
             .ok_or_else(|| "invalid Nối Từ starter phrase".to_string())?;
         let uid = noitu_session_string(&payload, "ownerId", "");
@@ -2100,6 +2140,21 @@ mod noitu_session_tests {
         }))
         .expect("session creation should succeed")["session"].clone()
     }
+
+    #[test]
+    fn starter_phrase_selection_is_owned_by_rust_and_supports_deterministic_injection() {
+        assert_eq!(noitu_select_start_phrase(&json!({ "randomValue": 0.0 })).unwrap(), "học sinh");
+        assert_eq!(noitu_select_start_phrase(&json!({ "randomValue": 1.0 })).unwrap(), "bàn học");
+        assert_eq!(
+            noitu_select_start_phrase(&json!({ "startPhrase": "  cụm từ thử  " })).unwrap(),
+            "cụm từ thử"
+        );
+
+        let generated = noitu_select_start_phrase(&json!({})).unwrap();
+        assert!(NOITU_START_PHRASES.contains(&generated.as_str()));
+        assert!(parse_phrase_inner(&generated).is_some());
+    }
+
 
     #[test]
     fn creates_session_and_rotates_turns_after_valid_moves() {

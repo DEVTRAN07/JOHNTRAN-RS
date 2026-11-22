@@ -57,12 +57,12 @@ impl NoituQuickServiceStore {
 
                 let player_id = text_field(&payload, "playerId", "");
                 let player_name = text_field(&payload, "playerName", "Người chơi");
-                let start_phrase = text_field(&payload, "startPhrase", "học sinh");
                 let created = crate::noitu_session_operation_inner("create", json!({
                     "threadId": thread_id,
                     "ownerId": player_id,
                     "ownerName": player_name,
-                    "startPhrase": start_phrase,
+                    "startPhrase": payload.get("startPhrase").cloned().unwrap_or(Value::Null),
+                    "randomValue": payload.get("randomValue").cloned().unwrap_or(Value::Null),
                     "now": now
                 }))?;
                 let game = created.get("session").cloned()

@@ -94,19 +94,17 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return Map.prototype.get.call(sessions, String(threadId)) || null;
   }
 
-  function start(threadId, uid, name) {
+  function start(threadId, uid, name, options = {}) {
     const key = String(threadId);
+    const randomValue = typeof options.random === "function" ? Number(options.random()) : undefined;
     const current = get(key);
     if (current?.status === "active") return { ok: false, code: "RUNNING", session: current };
-    const choices = engine.START_PHRASES;
-    const random = Math.random();
-    const index = Math.min(choices.length - 1, Math.max(0, Math.floor(random * choices.length)));
     const response = invoke("start", {
       threadId: key,
       ownerId: String(uid),
       ownerName: String(name || "Player"),
-      startPhrase: choices[index],
-      now: Date.now()
+      ...(Number.isFinite(randomValue) ? { randomValue } : {}),
+      now: Number.isFinite(options.now) ? options.now : Date.now()
     });
     if (!response?.ok || !response.session) return response;
     return { ok: true, session: applySession(key, response.session) };
@@ -185,11 +183,11 @@ const sessions = new Map();
 function get(threadId) {
   return sessions.get(String(threadId)) || null;
 }
-function start(threadId, uid, name) {
+function start(threadId, uid, name, options = {}) {
   const key = String(threadId);
   const current = sessions.get(key);
   if (current?.status === "active") return { ok: false, code: "RUNNING", session: current };
-  const session = engine.createSession(key, uid, name);
+  const session = engine.createSession(key, uid, name, options.random, options.now);
   sessions.set(key, session);
   return { ok: true, session };
 }

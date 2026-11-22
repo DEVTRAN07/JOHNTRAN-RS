@@ -36,7 +36,8 @@ impl NoituServiceStore {
                     "threadId": thread_id,
                     "ownerId": text_field(&payload, "ownerId", ""),
                     "ownerName": text_field(&payload, "ownerName", "Player"),
-                    "startPhrase": text_field(&payload, "startPhrase", "học sinh"),
+                    "startPhrase": payload.get("startPhrase").cloned().unwrap_or(Value::Null),
+                    "randomValue": payload.get("randomValue").cloned().unwrap_or(Value::Null),
                     "now": payload.get("now").cloned().unwrap_or_else(|| json!(0))
                 }))?;
                 let session = created.get("session").cloned()

@@ -141,16 +141,13 @@ if (nativeCore.getNoituQuickServiceDiagnostics().active) {
 
   function start(threadId, uid, name = "Người chơi", options = {}) {
     const key = String(threadId);
-    const choices = engine.START_PHRASES;
-    const random = typeof options.random === "function" ? options.random : Math.random;
-    const randomValue = Number(random());
-    const index = Math.min(choices.length - 1, Math.max(0, Math.floor(randomValue * choices.length)));
+    const randomValue = typeof options.random === "function" ? Number(options.random()) : undefined;
     const now = Number.isFinite(options.now) ? options.now : Date.now();
     const response = invoke("start", {
       threadId: key,
       playerId: String(uid),
       playerName: String(name || "Người chơi"),
-      startPhrase: choices[index],
+      ...(Number.isFinite(randomValue) ? { randomValue } : {}),
       now
     });
     if (response?.session) {

@@ -107,13 +107,12 @@ if (nativeCore.getNoituRoomDiagnostics().active) {
   }
 
   function start(threadId, uid, options = {}) {
-    const random = typeof options.random === "function" ? options.random : Math.random;
-    const index = Math.min(14, Math.max(0, Math.floor(random() * 15)));
+    const randomValue = typeof options.random === "function" ? Number(options.random()) : undefined;
     const started = execute("start", {
       threadId: String(threadId),
       uid: String(uid),
-      now: Number.isFinite(options.now) ? options.now : Date.now(),
-      startPhrase: engine.START_PHRASES[index]
+      ...(Number.isFinite(randomValue) ? { randomValue } : {}),
+      now: Number.isFinite(options.now) ? options.now : Date.now()
     });
     if (!started || typeof started !== "object") return started;
     return {
