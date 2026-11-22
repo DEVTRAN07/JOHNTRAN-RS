@@ -312,8 +312,9 @@ function createTlmnRustAdapter(legacy, nativeCore) {
   function play(threadId, uid, input) {
     const key = String(threadId || "");
     const room = get(key);
-    if (!room || room.status !== "playing") return { ok: false, code: "NO_GAME" };
+    if (!room) return { ok: false, code: "NO_GAME" };
     if (room.cancelPending) return { ok: false, code: "CANCEL_PENDING" };
+    if (room.status !== "playing") return { ok: false, code: "NO_GAME" };
     const actor = String(uid || "");
     const hand = room.hands?.[actor] || [];
     let cards;
@@ -351,6 +352,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     const key = String(threadId || "");
     const room = get(key);
     if (!room) return { ok: false, code: "NO_GAME" };
+    if (room.cancelPending) return { ok: false, code: "CANCEL_PENDING" };
     syncRoom(room);
     const result = applyResult(invoke("pass", {
       threadId: key, uid: String(uid || "")

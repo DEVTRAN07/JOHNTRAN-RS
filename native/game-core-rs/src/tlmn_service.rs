@@ -156,8 +156,8 @@ fn add_three_spades_block_participant(room: &mut Value, uid: &str) {
 }
 
 fn pass_room(room: &mut Value, actor: &str) -> Value {
-    if text(room, "status") != "playing" { return fail("NO_GAME"); }
     if boolean(room, "cancelPending") { return fail("CANCEL_PENDING"); }
+    if text(room, "status") != "playing" { return fail("NO_GAME"); }
 
     let active_uids = string_values(room, "activeUids");
     if !active_uids.iter().any(|uid| uid == actor) { return fail("NOT_PLAYER"); }
@@ -289,8 +289,8 @@ fn chop_target_units(combo: Option<&super::SamCombo>) -> i64 {
 }
 
 fn play_room(room: &mut Value, actor: &str, selected_cards: Vec<super::SamCard>) -> Value {
-    if text(room, "status") != "playing" { return fail("NO_GAME"); }
     if boolean(room, "cancelPending") { return fail("CANCEL_PENDING"); }
+    if text(room, "status") != "playing" { return fail("NO_GAME"); }
     let active_uids = string_values(room, "activeUids");
     if !active_uids.iter().any(|uid| uid == actor) { return fail("NOT_PLAYER"); }
     if text(room, "turnUid") != actor {
