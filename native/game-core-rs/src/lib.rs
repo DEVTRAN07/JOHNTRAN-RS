@@ -695,6 +695,14 @@ fn sam_card_label_inner(card: &SamCard) -> String {
 }
 
 
+fn sam_cards_to_value(cards: &[SamCard]) -> Value {
+    Value::Array(cards.iter().map(|card| json!({
+        "rank": card.rank,
+        "suit": card.suit,
+        "id": card.id
+    })).collect())
+}
+
 fn sam_parse_rank_token_inner(token: &str) -> Option<i64> {
     match token {
         "j" => Some(11),
@@ -766,7 +774,7 @@ fn sam_parse_selection_inner(hand: &[SamCard], source: &str) -> Option<Value> {
         indexes.push(index);
     }
     let cards = sam_sort_hand_inner(indexes.into_iter().map(|index| hand[index].clone()).collect());
-    Some(json!({ "ok": true, "cards": cards_value(&cards) }))
+    Some(json!({ "ok": true, "cards": sam_cards_to_value(&cards) }))
 }
 
 fn sam_parse_rank_group_inner(hand: &[SamCard], source: &str) -> Option<Value> {
@@ -790,7 +798,7 @@ fn sam_parse_rank_group_inner(hand: &[SamCard], source: &str) -> Option<Value> {
                 cards.reverse();
             }
             let cards = sam_sort_hand_inner(cards);
-            return Some(json!({ "ok": true, "cards": cards_value(&cards) }));
+            return Some(json!({ "ok": true, "cards": sam_cards_to_value(&cards) }));
         }
     }
     None
@@ -850,7 +858,7 @@ fn sam_parse_straight_inner(hand: &[SamCard], source: &str) -> Option<Value> {
         selected.push(card.clone());
     }
     let selected = sam_sort_hand_inner(selected);
-    Some(json!({ "ok": true, "cards": cards_value(&selected) }))
+    Some(json!({ "ok": true, "cards": sam_cards_to_value(&selected) }))
 }
 
 fn sam_parse_card_tokens_inner(source: &str) -> Value {
@@ -905,16 +913,8 @@ fn sam_parse_card_tokens_inner(source: &str) -> Value {
     if cards.iter().any(|card| !seen.insert(card.id.clone())) {
         return json!({ "ok": false, "code": "DUPLICATE_CARD" });
     }
-    if cards.iter().any(|card| !source_hand_contains_card(card, &[])) {
-        // Membership is checked by the caller, after this parser has recognized
-        // the complete token sequence.
-    }
     let cards = sam_sort_hand_inner(cards);
-    json!({ "ok": true, "cards": cards_value(&cards) })
-}
-
-fn source_hand_contains_card(_card: &SamCard, _hand: &[SamCard]) -> bool {
-    false
+    json!({ "ok": true, "cards": sam_cards_to_value(&cards) })
 }
 
 fn sam_parse_play_text_inner(hand: &[SamCard], input: &str) -> Value {
