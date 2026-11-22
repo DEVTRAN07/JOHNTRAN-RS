@@ -1,269 +1,194 @@
-# JOHNTRAN gradual Rust migration
+# Lộ trình đưa JOHNTRAN-JS thành bot thuần Rust
 
-## Runtime boundary
+> **Đích cuối:** chính bot JOHNTRAN chạy bằng một chương trình Rust. Khi hoàn tất, máy chạy bot không cần Node.js, npm, N-API hay vendor/zalo-client. Đây là cuộc chuyển đổi ngay trong repository DEVTRAN07/JOHNTRAN-JS, không tạo repo/bot thứ hai và không chạy song song hai bot trong production.
 
-JOHNTRAN remains a Node.js application during the staged migration. Zalo login,
-the Zalo-Client SDK, WebSocket listener, plugin contract, panel and network
-requests stay in JavaScript until a replacement is proven compatible.
+## 1. Quy tắc chuyển đổi
 
-Rust modules are exposed through small N-API facades. Each migrated operation
-must have a JavaScript fallback so a deployment without Rust or a prebuilt
-native binary can still run.
+1. Đi từng module, từng phần nhỏ; không viết lại toàn bộ bot một lần.
+2. Giữ nguyên chức năng, tên lệnh, alias, quyền, cấu hình, dữ liệu cũ, cách phản hồi và hành vi Zalo. Không xóa tính năng chỉ để việc port Rust dễ hơn.
+3. Trong giai đoạn chuyển tiếp, JavaScript có thể làm adapter tạm thời để gọi Rust hoặc làm bản đối chiếu. Adapter/fallback không phải kiến trúc đích và phải được gỡ sau khi module Rust đạt parity.
+4. Mỗi module chỉ được coi là chuyển xong khi Rust trở thành nguồn xử lý chính, test tương đương đạt, đường dùng JS cũ đã bị loại bỏ và CI xác nhận.
+5. Commit trực tiếp lên main, không tạo feature branch. Mỗi nhóm thay đổi phải có commit và báo cáo rõ file nào đã đổi, test nào đã chạy, phần nào còn phụ thuộc.
+6. Không chuyển I/O mạng, timer hay xử lý bất đồng bộ sang Rust chỉ vì đổi ngôn ngữ. Phải giữ đúng thứ tự sự kiện, timeout, retry, cancellation và hành vi bên ngoài.
+7. Đo thời gian riêng cho xử lý nội bộ, queue, database, Zalo WebSocket/API và media. Rust không thể tự loại bỏ độ trễ từ Zalo hoặc mạng.
 
-## Stage 1 — command-token parser
+## 2. Hiện trạng
 
-- Rust crate: `native/command-core-rs`.
-- Runtime bridge: `native/index.js`.
-- Integration: `core/handle/handleCommand.js`.
-- Scope: match prefix, lowercase command name, split arguments using the
-  existing whitespace-based contract.
-- Rollback: set `JT_RUST_COMMAND_PARSER=0` to force the JavaScript parser.
-- Verification: Cargo unit tests, Node parity tests and a CI N-API smoke test.
+Repository hiện có các mảnh Rust trong native/ và rust/, nhưng entrypoint và vòng đời bot vẫn là Node.js:
 
-This small parsing operation is a safe first migration seam. It is not expected
-to materially change end-to-end reply latency.
+- index.js giám sát tiến trình; JohnTran.js và src/app/startBot.js khởi động bot.
+- core/login.js, core/listen.js, core/handle/ và core/runtime/ đảm nhiệm đăng nhập, nhận sự kiện, pipeline và điều phối.
+- vendor/zalo-client là SDK JavaScript đang cung cấp đăng nhập, WebSocket và Zalo API.
+- plugins/commands/ có 64 file lệnh; plugins/events/ có 9 file sự kiện.
+- utils/db.js, core/storage/, worker ghi JSON và adapter Supabase đang giữ dữ liệu.
+- core/, src/application/ và panel/ còn nhiều thành phần JavaScript.
+- Bộ kiểm thử hiện có 212 file *.test.js; đây là nguồn hợp đồng hành vi để port và đối chiếu trong quá trình chuyển đổi.
 
-## Stage 2 — Caro domain engine
+Những phần Rust đã có là nền tảng và bước chuyển tiếp, không có nghĩa bot đã chạy thuần Rust:
 
-- Rust crate: `native/game-core-rs`.
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `src/domain/games/engines/caroEngine.js`.
-- Scope: winning-line evaluation, move evaluation and AI move selection for the
-  existing 16×16 Caro rules. The JavaScript facade still owns and mutates the
-  session board so existing command/service APIs remain unchanged.
-- Rollback: set `JT_RUST_CARO_ENGINE=0` to force the JavaScript implementation.
-- Verification: Rust unit tests, JavaScript native/fallback parity fixtures and
-  a CI N-API smoke test.
+- Rust command parser.
+- Rust Caro engine và Caro session/state service.
+- Rust Nối Từ text/session engine và Nối Từ room manager.
+- Các phần luật Sâm/Tiến Lên, moderation/domain policy, HTTP policy và STK đã có triển khai Rust ở những phạm vi khác nhau.
 
-This is an architectural migration of deterministic domain logic. The Caro
-board workload is small, so it is not presented as a guaranteed end-to-end
-latency improvement.
+**Trạng thái gần nhất:** commit 6e2766d đã đưa Caro session state machine vào crate game-core Rust. GitHub Actions run 44973047541 hoàn tất với kết quả success. Bot đang chạy thực tế vẫn cần được build native addon và còn entrypoint Node.js.
 
-## Stage 3 — Nối Từ text engine
+## 3. Các giai đoạn chuyển đổi
 
-- Rust crate: `native/game-core-rs` (Unicode normalization dependency).
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `src/domain/games/engines/noituEngine.js`.
-- Scope: Vietnamese syllable normalization, phrase normalization and phrase
-  parsing. The JavaScript layer continues to own session state, player order,
-  duplicate history and turn transitions.
-- Rollback: set `JT_RUST_NOITU_ENGINE=0` to force the JavaScript functions.
-- Verification: Unicode edge-case fixtures, JS/Rust parity tests and a CI
-  N-API smoke test.
+### Giai đoạn 0 — Khóa hợp đồng hành vi và nền tảng kiểm thử
 
-## Stage 4 — Sâm card-rule engine
+- Kiểm kê toàn bộ command, event, service, storage schema, Zalo API đang dùng và các luồng đăng nhập.
+- Lập fixture đầu vào/đầu ra cho message, event Zalo, lỗi, phân quyền, dữ liệu và media.
+- Chuẩn hóa các hợp đồng Rust cho Message, Thread, User, Attachment, Mention, CommandContext, EventContext và kết quả gửi tin.
+- Mỗi module có bảng: file JS hiện tại → module .rs thay thế → dữ liệu vào/ra → test parity → điều kiện xóa JS.
+- Thiết lập benchmark baseline trước khi thay đổi.
 
-- Rust crate: `native/game-core-rs`.
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `src/domain/games/engines/samEngine.js`.
-- Scope: deck creation/sorting, Vietnamese text cleanup, card parsing, combo
-  analysis, beating rules, play validation, card removal, white-hand detection,
-  white-hand comparison and card formatting.
-- Shuffle/deal keeps the existing JavaScript random callback so seeded tests and
-  the current service contract retain their exact random-call order.
-- Rollback: set `JT_RUST_SAM_ENGINE=0` to force the JavaScript implementation.
-- Verification: Rust unit tests, N-API smoke tests and full JS/Rust fixture parity.
+**Hoàn tất khi:** có danh mục module và test hồi quy đủ để chứng minh không mất chức năng.
 
-## Stage 5 — Tiến Lên Miền Nam rules engine
+### Giai đoạn 1 — Hoàn thành domain và toàn bộ game service
 
-- Rust crate: `native/game-core-rs`, reusing the card/combo N-API data
-  structures introduced for Sâm.
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `src/domain/games/engines/tlmnEngine.js`.
-- Scope: deck/card metadata, card parsing and sorting, rank parsing, combo
-  analysis, pair-run/chop rules, play validation, removal, white-hand detection
-  and comparison, and card formatting.
-- Shuffle/deal continue to use the existing JavaScript random callback so the
-  exact seeded random-call order and room state contracts remain unchanged.
-- Command grammar parsing and room/service state remain in JavaScript for now.
-- Rollback: set `JT_RUST_TLMN_ENGINE=0` to force the JavaScript implementation.
-- Verification: Rust unit tests, N-API smoke test, full JavaScript/native
-  parity fixtures, and the existing TLMN service/command integration suite.
+Chuyển lần lượt các module còn lại, không gom tất cả vào một lần:
 
-## Stage 6 — group bot state policy
+- Caro: kiểm tra lại Rust service mới, tương thích timer, kết quả thắng/hòa, timeout và dọn phòng.
+- Nối Từ: hoàn tất service nhanh, service phòng, lượt chơi, điểm, lịch sử và các luồng event.
+- Sâm và Tiến Lên: chuyển room/service state, chia bài, lượt, đánh bài, bỏ lượt, chặt, kết thúc, timeout và tính kết quả; không chỉ dừng ở luật lá bài.
+- Ghép Chữ và các game còn lại: session, lobby, state transition, ranking và persistence.
+- Chuẩn hóa một game runtime chung trong Rust cho vòng đời session, turn, timeout và cleanup.
 
-- Rust crate: `native/domain-core-rs`.
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `src/domain/groups/botState.js`.
-- Scope: strict boolean group-enabled policy, `/bot on` and `/bot status`
-  exceptions, prefixed control-message parsing, group-state flag mapping and
-  ordered snapshots. Zalo group records and object merging remain in JavaScript.
-- Rollback: set `JT_RUST_GROUP_STATE=0` to force the JavaScript implementation.
-- Verification: Rust unit tests, JavaScript/Rust parity fixtures and CI
-  N-API smoke test.
+Các timer sẽ do Rust async runtime đảm nhiệm khi game runtime Rust được đưa vào sử dụng; trong lúc chuyển tiếp có thể giữ timer adapter JS nhưng phải kiểm tra generation/version để timer cũ không kết thúc nhầm ván mới.
 
-## Stage 7 — requester identity and greeting policy
+**Hoàn tất khi:** các game service Rust tự quản lý trạng thái; command/event không phải sửa Map/Set hay state JavaScript để hoàn tất một ván.
 
-- Rust crate: `native/domain-core-rs`.
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `src/domain/users/requesterGreeting.js` (legacy
-  import remains available at `core/runtime/requesterGreeting.js`).
-- Scope: UID string normalization, ordered/deduplicated admin IDs, explicit
-  owner resolution, admin/support membership and owner > admin > support >
-  member role priority. The existing Vietnamese greeting and prompt strings
-  remain in the JavaScript adapter.
-- JavaScript retains String() coercion and truthy owner-field selection before
-  calling N-API so legacy config values preserve their behaviour.
-- Rollback: set `JT_RUST_REQUESTER_GREETING=0`.
-- Verification: Rust unit tests, full JavaScript/Rust parity fixtures and a
-  CI N-API smoke test.
+### Giai đoạn 2 — Storage, config, cache và dữ liệu
 
-## Stage 8 — Anti-protection settings policy
+Port các thành phần nền tảng:
 
-- Rust crate: `native/domain-core-rs`.
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `src/domain/moderation/protectionState.js` (legacy
-  import remains available at `core/runtime/antiProtection.js`).
-- Scope: the ordered 21-key Anti registry, feature-key validation and strict
-  boolean state mapping. JavaScript retains the existing error messages,
-  input-type checks and in-place update of the caller's group data object.
-- Rollback: set `JT_RUST_ANTI_PROTECTION=0`.
-- Verification: Rust unit tests, JavaScript/Rust parity fixtures and CI
-  N-API smoke test.
+- Đọc/kiểm tra config, biến môi trường, đường dẫn account/cookie và bootstrap.
+- JSON store, atomic write, worker/queue ghi dữ liệu và schema.
+- Cache RAM, cache user/group/thread, TTL, deduplication và invalidation.
+- Adapter dữ liệu cho JSON và Supabase; giữ nguyên tên bảng, key, format dữ liệu và quy tắc merge cũ.
+- Message cache, topchat history, group state, user state và dữ liệu ranking.
+- Migration/backup/restore để bản Rust đọc được dữ liệu đang dùng; có kiểm tra checksum và phương án quay lại dữ liệu trước migration.
 
-## Stage 9 — command role and group permission policy
+Dùng async I/O và bounded queue; không serialize cả store lớn trên đường nhận message.
 
-- Rust crate: `native/domain-core-rs`.
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `core/runtime/middleware/permissions.js`.
-- Scope: role-level admin/support denial, ordered group restrictions
-  (admin-only > support-only > group-admin-only), and three-state group-admin
-  resolution. JavaScript retains the existing Zalo group-info lookup, cache,
-  async Promise boundary, and command-pipeline response objects.
-- The adapter preserves strict `isGroup === false`, the existing truthiness
-  checks, and the legacy loose creator-ID comparison before passing primitive
-  policy inputs to Rust.
-- Rollback: set `JT_RUST_PERMISSION_POLICY=0`.
-- Verification: Rust unit tests, JS/Rust decision parity, synchronous fast-path
-  and asynchronous live-admin-check tests, and CI N-API smoke test.
+**Hoàn tất khi:** bot Rust có thể khởi động, đọc/ghi và khôi phục dữ liệu thực mà không gọi utils/db.js hoặc JSON worker Node.
 
-## Stage 10 — restart backoff policy
+### Giai đoạn 3 — Thay thế Zalo Client bằng Rust (đường găng)
 
-- Rust crate: `native/domain-core-rs`.
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `core/runtime/restartPolicy.js`.
-- Scope: rolling-window timestamp filtering, attempt counting, cooldown
-  calculation and capped exponential delay. The JS supervisor continues to own
-  process restart, timers and shutdown lifecycle.
-- Rollback: set `JT_RUST_RESTART_POLICY=0`.
-- Verification: Rust unit tests, JavaScript/Rust plan parity fixtures and CI
-  N-API smoke test.
+Đây là phần rủi ro và quan trọng nhất vì bot phải kết nối được Zalo trước khi có thể chạy độc lập.
 
-## Stage 12 — shared HTTP request policy
+Port từ hành vi hiện tại của vendor/zalo-client và core/login.js, core/listen.js, core/message.js, core/http/:
 
-- Rust crate: `native/domain-core-rs`.
-- Runtime bridge: `native/index.js`.
-- Compatibility facade: `core/http/requestPolicy.js`.
-- Scope: bounded integer clamping and the combined timeout/retry/delay policy
-  calculation. JavaScript retains env/config property reads and `Number()`
-  coercion order; HTTP transport, DNS, privacy checks, retries, waits and Zalo
-  network operations remain in Node.
-- Rollback: set `JT_RUST_HTTP_REQUEST_POLICY=0`.
-- Verification: Rust unit tests, JS/Rust parity for config/env edge values,
-  property-getter and `valueOf()` evaluation order, and CI N-API smoke test.
+1. Cookie/session, account file, device info/IMEI, thông tin xác thực CK nếu luồng hiện tại hỗ trợ, login QR và lưu trạng thái đăng nhập.
+2. HTTP transport, cookie jar, request signing/headers, nén/giải nén và kiểm soát timeout.
+3. WebSocket handshake, cipher/key bootstrap, decode event, thứ tự DM/group, ping/heartbeat và reconnect.
+4. Gửi tin nhắn văn bản, mention, reply, reaction, thu hồi, chỉnh sửa và các message type hiện bot đang sử dụng.
+5. Group/user APIs: thông tin nhóm, thành viên, quyền admin, invite, kick, quản trị và các API được command/event dùng.
+6. Upload/download attachment, ảnh, sticker, voice, video và mapping message ID.
+7. Rate limit, retry, backoff, cancellation, lỗi phiên đăng nhập và khôi phục kết nối.
 
-## Stage 13 — command sliding-window rate limiter
+Không giả định protocol chỉ từ tên hàm SDK. Mỗi API phải có fixture request/response đã quan sát được, test decode/encode, kiểm tra thứ tự event và chạy thử trên tài khoản/nhóm thử nghiệm. Chỉ chuyển traffic sang Rust sau khi chứng minh login, reconnect, receive và send parity.
 
-- Rust crate: `native/domain-core-rs`.
-- Runtime bridge: `native/index.js` exports `NativeSlidingWindowLimiter`.
-- Compatibility facade: `core/runtime/rateLimiter.js`.
-- Scope: per-key timestamp windows, max-request decisions, insertion-order
-  capacity eviction, bounded rotating prune batches and clear semantics. Rust
-  owns the limiter state so the command hot path crosses N-API once per check.
-- JS retains the original class API, command key stringification, a fallback
-  implementation and snapshots for the existing `entries`/operation diagnostics.
-- **Default remains JavaScript.** The CI synthetic 100,000-operation benchmark
-  measured a 9.77 ms JS median versus 20.76 ms through N-API for Rust (about
-  2.1× slower on that runner). This is a local microbenchmark, not end-to-end
-  Zalo latency; it is enough to avoid enabling the native path by default.
-- Opt in to the Rust experiment with `JT_RUST_RATE_LIMITER=1`; set it to
-  `0` (or leave it unset) to use the faster measured JS path.
-- Verification: Rust unit tests, full JS/Rust state-and-decision parity,
-  cursor continuation when falling back to JS, CI N-API smoke test and a
-  three-trial JS/Rust throughput benchmark.
+**Hoàn tất khi:** Rust tự đăng nhập và giữ kết nối Zalo; bot nhận và gửi được các loại message đang hỗ trợ mà không nạp zalo-client hay dùng WebSocket Node.
 
-## Stage 14 — one-pass static STK composition
+### Giai đoạn 4 — Runtime, command/event dispatcher và middleware
 
-- Rust crate: `native/sticker-rs`.
-- Compatibility adapter: `core/stkDiscordService.js`.
-- Scope: decode the static avatar and Discord frame once, composite once, then
-  try the existing WebP quality ladder (92, 88, 84, 80) inside one asynchronous
-  N-API worker task. The first profile under the 480 KiB output budget is
-  selected; when none fits, the smallest profile is returned to the JS adapter
-  so its existing Canvas/FFmpeg fallback remains available.
-- The original `composeStaticSticker` and `composeStaticCircleSticker`
-  exports remain available for compatibility.
-- Animated GIF/WebP/video still uses the existing FFmpeg pipeline.
-- Verification: Rust release compilation, byte-for-byte equivalence with the old
-  single-quality encoder for the selected quality via the Node N-API integration
-  test, full Node test suite and CI addon smoke test.
+Chuyển các file lõi thành module Rust:
 
-## Stage 15 — SoundCloud client_id extraction
+- src/app/startBot.js, core/bootstrap.js: composition root/startup.
+- core/handle/handleCommand.js, src/application/commands/registry.js, dispatcher.js: parse, resolve alias, permission, cooldown, acknowledgement, error handling và dispatch.
+- core/listen.js, core/handle/handleEvent.js, src/application/events/registry.js, threadQueue.js: nhận message, phân loại event, chống dispatch trùng, ordering và queue theo nhóm.
+- Middleware quyền admin/support/group admin, rate limiter, anti protection, welcome/bye, anti-recall và bot on/off.
+- Logger, error journal, metrics, health, restart policy và graceful shutdown.
 
-- Rust crate: `native/domain-core-rs`.
-- Compatibility adapter: `src/application/media/music/soundcloud.js`.
-- Scope: scan each fetched bundle body and its URL in the legacy order, using
-  the same 32-character query, assignment, quoted-object and percent-encoded
-  patterns. Bundles are passed to Rust in batches after the existing parallel
-  HTTP fetch completes.
-- Node retains SoundCloud home-page and bundle HTTP requests, timeouts,
-  cancellation, OAuth, token/config/database/disk caches, stream resolution,
-  FFmpeg and audio downloads.
-- Rollback: set `JT_RUST_SOUNDCLOUD_PARSER=0`.
-- Verification: Rust domain-core unit tests, Node JS/Rust parity fixtures for
-  bundle/body priority, case handling, JSON, escaped delimiters and encoded
-  equals, plus CI N-API smoke test.
+**Hoàn tất khi:** luồng message từ WebSocket tới handler và trả message về Zalo chạy trong Rust; không còn dispatcher/listener Node.
 
-## Stage 16 — SoundCloud script URL attribute scanner
+### Giai đoạn 5 — Chuyển từng command và event sang .rs
 
-- Rust crate: `native/domain-core-rs`.
-- Compatibility adapter: `src/application/media/music/soundcloud.js`.
-- Scope: scan `script` and `link` tags for quoted `src`, `data-src` and
-  `href` values, including the existing escaped-slash and HTML-entity
-  normalization. Rust returns the raw attribute values in document order.
-- Node retains WHATWG URL resolution, SoundCloud host allow-list, JS/MJS
-  extension checks, duplicate removal, bundle priority and all HTTP requests.
-- Rollback: set `JT_RUST_SOUNDCLOUD_PARSER=0`.
-- Verification: Rust domain-core unit tests, Node raw-attribute parity tests,
-  final URL list parity tests and CI N-API smoke test.
+Giữ danh sách cũ để không bỏ sót tính năng. Chuyển từng lệnh hoặc nhóm lệnh nhỏ, test xong mới sang nhóm kế tiếp.
 
-## Later migration order
+Thứ tự ưu tiên:
 
-1. Continue auditing remaining pure media/text parsing and event-payload
-   helpers; keep HTTP, OAuth, FFmpeg, file access and async dispatch in JS.
-2. Media/image work: expand the existing Rust sticker path. Only activate
-   canvas/FFmpeg Rust prototypes after platform builds, output parity and
-   realistic performance tests pass.
-3. Stateful hot paths: consider cache, deduplication and queue internals only
-   when profiling shows measurable JavaScript CPU or event-loop pressure.
-4. Zalo protocol/session: keep the current SDK in Node unless a Rust replacement
-   proves login, reconnect, event-ordering, rate-limit and send behaviour parity.
+1. Lệnh nền tảng: menu, help, status, stats, bot, cmd, events, jobs, restart, update.
+2. Nhóm người dùng/nhóm: profile, ID, get link, welcome/bye, topchat, quản trị nhóm.
+3. Moderation: toàn bộ anti*, anti-link, anti-recall, anti-spam, anti-file/photo/video/voice/sticker và các event liên quan.
+4. Game: caro, noi, noitu, sam, tlmn và các event game tương ứng.
+5. Media: sticker/avatar, ảnh, nhạc/SoundCloud, TikTok, video, voice, lyric và download.
+6. Các lệnh tiện ích, tự động gửi, spam, thống kê, cấu hình và phần còn lại trong 64 command file.
 
-## Build and rollback
+Không chuyển plugin bằng cách chỉ gọi lại JS từ Rust. Mỗi handler cuối cùng phải có implementation Rust thực sự; dữ liệu CommandContext/EventContext thay thế các object global.* phụ thuộc Node.
 
-Install a Rust stable toolchain on the target machine, then run:
+**Hoàn tất khi:** toàn bộ lệnh và event được đăng ký, điều phối và thực thi bằng Rust; không còn require() plugin JavaScript.
 
-```bash
-npm run build:native
-npm test
-```
+### Giai đoạn 6 — Media, STK, ảnh, video, audio và download
 
-Disable the Rust command parser without removing the addon:
+- Tiếp tục hoàn thiện compositor STK Rust, avatar frame, WebP/GIF và asset pipeline.
+- Chuyển render canvas/menu/card sang Rust; giữ đúng kích thước, font, hiệu ứng, layout và đầu ra đã có.
+- Port metadata, parsing, provider adapters, download queue và giới hạn tài nguyên.
+- Dùng thư viện Rust phù hợp; với FFmpeg có thể gọi binary hệ thống qua process adapter trong Rust nếu cần codec đầy đủ. Không coi việc gọi FFmpeg là giữ Node.js.
+- Bắt buộc có timeout, file cleanup, bounded concurrency, RAM limit và kiểm tra file quá lớn.
+- Port từng provider (SoundCloud, TikTok và các nguồn đang hỗ trợ) với fixture thực tế; không tự ý bỏ provider đang có.
 
-```bash
-JT_RUST_COMMAND_PARSER=0 npm start
-```
+**Hoàn tất khi:** command media không phụ thuộc canvas, jimp, fluent-ffmpeg, axios hay các thư viện Node.
 
-Build native binaries on the deployment architecture. For example, build on
-Termux/Android for that target rather than copying a macOS or Linux binary.
+### Giai đoạn 7 — Supervisor, update, health và panel
 
-## Acceptance criteria for each module
+- Thay index.js supervisor, tiến trình restart/backoff và JohnTran.js bằng Rust process supervisor.
+- Thay health server, metrics, local panel bridge và API quản lý bot bằng Rust.
+- Chuyển chức năng cập nhật: kiểm tra release/commit, tải bản build phù hợp, backup config/data, thay binary an toàn và rollback nếu health check lỗi.
+- Port backend của panel/server.js và core/panelBridge.js; giữ tương thích API/route để giao diện quản trị không mất tính năng.
+- Frontend HTML/CSS/JS tĩnh chỉ là tài nguyên trình duyệt, không phải runtime bot. Nếu yêu cầu xóa cả JavaScript phía giao diện, đó là phạm vi riêng sau khi bot server đã thuần Rust.
 
-- Existing command names, aliases, roles, config and plugin contracts remain.
-- Rust and JavaScript versions pass the same fixtures.
-- CPU-heavy work does not execute synchronously on the Zalo event loop.
-- Native failures fall back safely and are visible in diagnostics.
-- CI builds on supported targets before production rollout.
-- Benchmarks separate local CPU/queue time from Zalo network/API latency.
+**Hoàn tất khi:** toàn bộ tiến trình server-side của bot và panel có thể chạy mà không cần Node.js.
 
-Rust cannot remove Zalo server response time, internet latency or upload time.
+### Giai đoạn 8 — Cutover sang bot thuần Rust và loại bỏ JavaScript runtime
+
+Chỉ làm khi tất cả giai đoạn trên đạt:
+
+- Tạo entrypoint Rust chính thức trong chính repository này và đổi hướng dẫn chạy sang binary/Cargo.
+- Chạy toàn bộ regression, protocol, command/event, storage migration, media và soak test dài ngày.
+- Kiểm tra reconnect, restart, login persistence, event ordering, data recovery, RAM/CPU và xử lý lỗi.
+- Build/kiểm thử các mục tiêu thực tế: Linux x86_64, Linux ARM64 và Android/Termux ARM64; build binary đúng nền tảng, không sao chép .node hoặc binary macOS sang Android.
+- Xóa native/ N-API bridge sau khi không còn consumer; xóa dependency Node, vendor/zalo-client, JS bot handlers, compatibility adapters, fallback và script Node chỉ dùng cho runtime.
+- Cập nhật tài liệu triển khai để không còn yêu cầu npm install, npm run build:native hay npm start.
+
+**Điều kiện chốt:** binary Rust tự đăng nhập, nhận/gửi event, thực thi đủ command/event, đọc/ghi dữ liệu, xử lý media, tự giám sát và khởi động lại. Không cần cài Node.js hoặc npm trên máy chạy bot.
+
+## 4. Cách làm cho từng module
+
+Mỗi lượt chuyển module sẽ thực hiện theo chu trình:
+
+1. Đọc toàn bộ implementation JS hiện tại và test liên quan.
+2. Xác định contract: input, output, side effect, thứ tự async, lỗi và state.
+3. Viết implementation .rs ở vị trí module tương ứng trong cấu trúc Rust của cùng repository.
+4. Thêm unit test Rust và parity test với hành vi cũ.
+5. Nối adapter chuyển tiếp để bot hiện tại vẫn chạy trong giai đoạn đó.
+6. Chạy cargo fmt, cargo test, N-API/integration tests và test hồi quy Node hiện hữu.
+7. Commit trực tiếp main; báo cáo module đã thay, test pass/fail, điều kiện còn thiếu.
+8. Khi một cụm module đã chuyển ổn định, xóa implementation/fallback JS tương ứng, không giữ hai bản vô thời hạn.
+
+Không chuyển sang module tiếp theo nếu module hiện tại làm hỏng chức năng cũ hoặc chưa rõ nguyên nhân khi test thất bại.
+
+## 5. Cổng chất lượng và hiệu năng
+
+- **Tương thích:** cùng input phải tạo cùng kết quả, message, permission decision, data mutation và error code.
+- **Độ bền:** không mất dữ liệu khi restart; ghi file atomic; có backup và migration kiểm soát.
+- **Đồng thời:** event ordering đúng; queue có giới hạn; task nặng không chặn nhận message.
+- **Tài nguyên:** giới hạn RAM, file size, task/media concurrency và tránh leak timer/worker.
+- **Bảo mật:** không log cookie, CK, token hay thông tin xác thực; bảo vệ panel và local bridge.
+- **Hiệu năng:** benchmark trước/sau theo từng module. Tách Rust CPU time khỏi thời gian chờ Zalo, HTTP, Supabase, upload/download.
+- **Vận hành:** login/reconnect/health/restart/update/rollback được test trên thiết bị triển khai thật.
+
+## 6. Thứ tự làm tiếp theo
+
+1. Xác nhận Caro service Rust mới trên CI và runtime sau khi build addon.
+2. Chuyển Nối Từ service còn lại và toàn bộ Sâm/Tiến Lên state service.
+3. Port các game/event còn lại rồi chuyển group/user/moderation state.
+4. Làm storage/config/cache Rust.
+5. Bắt đầu port Zalo login + WebSocket/API, kiểm tra protocol trên môi trường thử nghiệm.
+6. Thay dispatcher/runtime và chuyển command/event từng file.
+7. Port media/STK, supervisor/update/health/panel.
+8. Cutover và gỡ Node.js sau khi đạt toàn bộ điều kiện.
+
+**Không có bước tạo bot mới, không tạo nhánh Git và không bỏ chức năng đang có. Đích duy nhất là thay dần phần thực thi của JOHNTRAN hiện tại cho đến khi bot chạy thuần Rust.**
