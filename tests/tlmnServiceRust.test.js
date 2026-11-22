@@ -199,3 +199,41 @@ test("Tiến Lên Rust start refuses non-owner and countdown-locked start", t =>
   game.serialize(room);
   game.removeRoom(threadId);
 });
+
+
+test("Tiến Lên finalization and settlement are delegated to Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "tlmn-rust-finish-" + Date.now();
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" }, { bet: 1_000 });
+  assert.equal(created.ok, true);
+  game.join(threadId, created.state.id, { uid: "p2", name: "Player 2" });
+  const room = game.get(threadId);
+  Object.assign(room, {
+    status: "playing",
+    activeUids: ["p2"],
+    finishOrder: ["p1"],
+    hands: {
+      p1: [],
+      p2: [{ rank: 3, suit: "b", id: "3b" }]
+    },
+    turnUid: "p2",
+    settlement: null,
+    settled: false
+  });
+  game.serialize(room);
+
+  const results = game.finishRoom(room, 99_999);
+  assert.equal(room.status, "finished");
+  assert.equal(room.finishedAt, 99_999);
+  assert.deepEqual(results.map(item => item.uid), ["p1", "p2"]);
+  assert.equal(room.settlement.winnerUid, "p1");
+  assert.equal(room.settlement.transfers[0].amount, 1_000);
+  assert.equal(room.settlement.net.p1, 1_000);
+  assert.equal(room.settlement.net.p2, -1_000);
+  game.removeRoom(threadId);
+});
+

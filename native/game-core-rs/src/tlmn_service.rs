@@ -640,6 +640,282 @@ fn start_room(room: &mut Value, actor: &str, payload: &Value) -> Value {
     }).as_object().cloned().unwrap_or_default())
 }
 
+
+fn leftover_penalty(cards: &[super::SamCard], bet: i64, include_ordinary: bool) -> i64 {
+    let sorted = super::sam_sort_hand_inner(cards.to_vec());
+    let twos: Vec<&super::SamCard> = sorted.iter().filter(|card| card.rank as i64 == 15).collect();
+    let black = twos.iter().filter(|card| card.suit == "b" || card.suit == "ch").count() as i64;
+    let red = twos.iter().filter(|card| card.suit == "r" || card.suit == "c").count() as i64;
+    let black_pairs = black / 2;
+    let red_pairs = red / 2;
+    let mixed_pairs = (black % 2).min(red % 2);
+    let mut amount = black_pairs.saturating_mul(4).saturating_mul(bet)
+        .saturating_add(red_pairs.saturating_mul(8).saturating_mul(bet))
+        .saturating_add(mixed_pairs.saturating_mul(6).saturating_mul(bet));
+    if (black % 2) + (red % 2) - 2 * mixed_pairs > 0 {
+        let single_two_units = if black % 2 != 0 { 2_i64 } else { 4_i64 };
+        amount = amount.saturating_add(single_two_units.saturating_mul(bet));
+    }
+
+    let mut used = HashSet::new();
+    for card in &twos {
+        used.insert(card.id.clone());
+    }
+
+    let mut counts: HashMap<i64, usize> = HashMap::new();
+    for card in &sorted {
+        if !used.contains(&card.id) {
+            *counts.entry(card.rank as i64).or_insert(0) += 1;
+        }
+    }
+    let four_kinds: Vec<i64> = counts.iter()
+        .filter_map(|(rank, count)| if *count == 4 { Some(*rank) } else { None })
+        .collect();
+    for rank in four_kinds {
+        amount = amount.saturating_add(8_i64.saturating_mul(bet));
+        for card in sorted.iter().filter(|card| card.rank as i64 == rank) {
+            used.insert(card.id.clone());
+        }
+    }
+
+    let mut pair_ranks: Vec<i64> = counts.iter()
+        .filter_map(|(rank, count)| {
+            if *rank != 15 && *count >= 2 && *count < 4 { Some(*rank) } else { None }
+        })
+        .collect();
+    pair_ranks.sort_unstable();
+    let mut runs: Vec<Vec<i64>> = Vec::new();
+    for rank in pair_ranks {
+        if let Some(last) = runs.last_mut() {
+            if rank == last[last.len() - 1] + 1 {
+                last.push(rank);
+                continue;
+            }
+        }
+        runs.push(vec![rank]);
+    }
+
+    for run in runs {
+        let mut offset = 0usize;
+        while run.len().saturating_sub(offset) >= 4 {
+            amount = amount.saturating_add(12_i64.saturating_mul(bet));
+            for rank in &run[offset..offset + 4] {
+                let pair_ids: Vec<String> = sorted.iter()
+                    .filter(|card| card.rank as i64 == *rank && !used.contains(&card.id))
+                    .take(2)
+                    .map(|card| card.id.clone())
+                    .collect();
+                for id in pair_ids { used.insert(id); }
+            }
+            offset += 4;
+        }
+        if run.len().saturating_sub(offset) >= 3 {
+            amount = amount.saturating_add(6_i64.saturating_mul(bet));
+            for rank in &run[offset..offset + 3] {
+                let pair_ids: Vec<String> = sorted.iter()
+                    .filter(|card| card.rank as i64 == *rank && !used.contains(&card.id))
+                    .take(2)
+                    .map(|card| card.id.clone())
+                    .collect();
+                for id in pair_ids { used.insert(id); }
+            }
+        }
+    }
+
+    let loose_cards = sorted.iter().filter(|card| !used.contains(&card.id)).count() as i64;
+    if include_ordinary {
+        amount = amount.saturating_add(loose_cards.saturating_mul(bet));
+    }
+    amount
+}
+
+fn add_settlement_transfer(
+    transfers: &mut Vec<Value>,
+    house_fee: &mut i64,
+    from: &str,
+    to: &str,
+    amount: i64,
+    reason: &str,
+    charge_five_percent: bool,
+) {
+    let value = amount.max(0);
+    if from.is_empty() || to.is_empty() || from == to || value == 0 { return; }
+    let fee = if charge_five_percent { value / 20 } else { 0 };
+    let mut transfer = json!({ "from": from, "to": to, "amount": value, "reason": reason });
+    if fee > 0 {
+        transfer["receivedAmount"] = json!(value - fee);
+        transfer["fee"] = json!(fee);
+        *house_fee = (*house_fee).saturating_add(fee);
+    }
+    transfers.push(transfer);
+}
+
+fn calculate_settlement(room: &Value, calculated_at: i64) -> Value {
+    let players = list(room, "players");
+    let raw_bet = integer(room, "bet", 5_000);
+    let bet = if raw_bet == 0 { 5_000 } else { raw_bet.max(1) };
+    let thoi_uid = text(room, "threeSpadesThoiUid");
+    let rescuer_uid = text(room, "threeSpadesRescuerUid");
+    let has_thoi_three_spades = !thoi_uid.is_empty() && !rescuer_uid.is_empty();
+    let white_hand = room.get("whiteHand").unwrap_or(&Value::Null);
+    let white_winner = text(white_hand, "uid");
+    let finisher = text(room, "threeSpadesFinisherUid");
+    let blocked_by = text(room, "threeSpadesBlockedByUid");
+    let finish_order = string_values(room, "finishOrder");
+    let winner_uid = if !white_winner.is_empty() {
+        white_winner.clone()
+    } else if has_thoi_three_spades {
+        rescuer_uid.clone()
+    } else if !finisher.is_empty() && blocked_by.is_empty() {
+        finisher.clone()
+    } else {
+        finish_order.first().cloned().unwrap_or_default()
+    };
+
+    let mut transfers = Vec::new();
+    let mut house_fee = 0_i64;
+    if has_thoi_three_spades {
+        let opponents = (players.len() as i64 - 1).max(1);
+        add_settlement_transfer(
+            &mut transfers, &mut house_fee, &thoi_uid, &rescuer_uid,
+            26_i64.saturating_mul(bet).saturating_mul(opponents),
+            "thoi-ba-bich", true
+        );
+    } else if !white_winner.is_empty() {
+        let kind = text(white_hand, "type");
+        let multiplier = match kind.as_str() {
+            "dragonStraight" => 9_i64,
+            "sixPairRun" => 8_i64,
+            "fourTriples" => 7_i64,
+            "twoFourKinds" => 6_i64,
+            "twelveSameSuit" => 5_i64,
+            "fivePairRun" => 4_i64,
+            "fourTwos" => 3_i64,
+            "sixPairs" => 2_i64,
+            _ => 0_i64,
+        };
+        for player in &players {
+            let uid = player_uid(player);
+            if uid != winner_uid {
+                add_settlement_transfer(
+                    &mut transfers, &mut house_fee, &uid, &winner_uid,
+                    multiplier.saturating_mul(bet), &format!("white-hand-{kind}"), false
+                );
+            }
+        }
+    } else if !finisher.is_empty() && blocked_by.is_empty() {
+        let hands = room.get("hands").unwrap_or(&Value::Null);
+        for player in &players {
+            let uid = player_uid(player);
+            if uid == winner_uid { continue; }
+            let cards = cards_from_value(hands.get(&uid).unwrap_or(&Value::Null));
+            let dead_weapons = leftover_penalty(&cards, bet, false);
+            add_settlement_transfer(
+                &mut transfers, &mut house_fee, &uid, &winner_uid,
+                26_i64.saturating_mul(bet).saturating_add(dead_weapons),
+                "ket-ba-bich", true
+            );
+        }
+    } else {
+        let hands = room.get("hands").unwrap_or(&Value::Null);
+        for player in &players {
+            let uid = player_uid(player);
+            if uid == winner_uid { continue; }
+            let cards = cards_from_value(hands.get(&uid).unwrap_or(&Value::Null));
+            add_settlement_transfer(
+                &mut transfers, &mut house_fee, &uid, &winner_uid,
+                leftover_penalty(&cards, bet, true), "thoi-bai", false
+            );
+        }
+    }
+
+    for event in list(room, "chopEvents") {
+        add_settlement_transfer(
+            &mut transfers, &mut house_fee,
+            &text(&event, "from"), &text(&event, "to"),
+            integer(&event, "amount", 0), &text(&event, "reason"), false
+        );
+    }
+    for event in list(room, "threeSpadesBlockEvents") {
+        add_settlement_transfer(
+            &mut transfers, &mut house_fee,
+            &text(&event, "from"), &text(&event, "to"),
+            integer(&event, "amount", 0), "chan-ket-ba-bich", true
+        );
+    }
+
+    let mut net = serde_json::Map::new();
+    for player in &players {
+        net.insert(player_uid(player), json!(0));
+    }
+    for transfer in &transfers {
+        let from = text(transfer, "from");
+        let to = text(transfer, "to");
+        let amount = integer(transfer, "amount", 0);
+        let received = integer(transfer, "receivedAmount", amount);
+        let from_total = net.get(&from).and_then(Value::as_i64).unwrap_or(0);
+        let to_total = net.get(&to).and_then(Value::as_i64).unwrap_or(0);
+        net.insert(from, json!(from_total.saturating_sub(amount)));
+        net.insert(to, json!(to_total.saturating_add(received)));
+    }
+
+    json!({
+        "bet": bet,
+        "winnerUid": winner_uid,
+        "transfers": transfers,
+        "net": Value::Object(net),
+        "houseFee": house_fee,
+        "calculatedAt": calculated_at
+    })
+}
+
+fn finish_room(room: &mut Value, finished_at: i64) -> Value {
+    if text(room, "status") == "finished" {
+        return success_room(room, json!({
+            "finished": true,
+            "results": list(room, "results"),
+            "settlement": room.get("settlement").cloned().unwrap_or(Value::Null)
+        }).as_object().cloned().unwrap_or_default());
+    }
+
+    let players = list(room, "players");
+    let hands = room.get("hands").unwrap_or(&Value::Null);
+    let mut remaining = string_values(room, "activeUids");
+    remaining.sort_by(|left, right| {
+        let left_count = hands.get(left.as_str()).and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+        let right_count = hands.get(right.as_str()).and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+        let left_order = players.iter().position(|player| player_uid(player).as_str() == left.as_str()).unwrap_or(usize::MAX);
+        let right_order = players.iter().position(|player| player_uid(player).as_str() == right.as_str()).unwrap_or(usize::MAX);
+        left_count.cmp(&right_count).then_with(|| left_order.cmp(&right_order))
+    });
+    let mut finish_order = string_values(room, "finishOrder");
+    for uid in remaining.into_iter().chain(string_values(room, "forfeitUids")) {
+        if !finish_order.contains(&uid) { finish_order.push(uid); }
+    }
+    set_string_values(room, "finishOrder", finish_order.clone());
+    room["activeUids"] = json!([]);
+    room["turnUid"] = Value::Null;
+    room["status"] = json!("finished");
+    room["finishedAt"] = json!(finished_at);
+
+    let results: Vec<Value> = finish_order.iter().enumerate().map(|(index, uid)| {
+        let player = players.iter().find(|item| player_uid(item) == *uid);
+        let name = player.map(|item| text(item, "name")).filter(|name| !name.is_empty())
+            .unwrap_or_else(|| uid.clone());
+        let cards_left = hands.get(uid.as_str()).and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+        json!({ "uid": uid, "name": name, "place": index + 1, "cardsLeft": cards_left })
+    }).collect();
+    room["results"] = json!(results);
+    let settlement = calculate_settlement(room, finished_at);
+    room["settlement"] = settlement.clone();
+
+    success_room(room, json!({
+        "finished": true,
+        "results": results,
+        "settlement": settlement
+    }).as_object().cloned().unwrap_or_default())
+}
+
 impl TlmnServiceStore {
     fn remove_room(&mut self, thread_id: &str) -> Option<Value> {
         let room = self.rooms_by_group.remove(thread_id)?;
@@ -795,6 +1071,16 @@ impl TlmnServiceStore {
                     return Ok(fail("NO_ROOM"));
                 };
                 let result = start_room(&mut room, &text(&payload, "uid"), &payload);
+                if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                    self.save_room(room);
+                }
+                Ok(result)
+            }
+            "finish" => {
+                let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
+                    return Ok(fail("NO_ROOM"));
+                };
+                let result = finish_room(&mut room, integer(&payload, "now", 0));
                 if result.get("ok").and_then(Value::as_bool) == Some(true) {
                     self.save_room(room);
                 }
@@ -1338,4 +1624,65 @@ mod tests {
         store.execute("remove", json!({"threadId":"tlmn-e"})).unwrap();
         assert_eq!(store.execute("get_by_code", json!({"code":"12349"})).unwrap(), Value::Null);
     }
+
+    #[test]
+    fn leftover_penalty_matches_four_pair_run_using_two_cards_from_a_triple() {
+        let hand = vec![
+            super::super::SamCard { rank: 3.0, suit: "b".into(), id: "3b".into() },
+            super::super::SamCard { rank: 3.0, suit: "ch".into(), id: "3ch".into() },
+            super::super::SamCard { rank: 3.0, suit: "r".into(), id: "3r".into() },
+            super::super::SamCard { rank: 4.0, suit: "b".into(), id: "4b".into() },
+            super::super::SamCard { rank: 4.0, suit: "ch".into(), id: "4ch".into() },
+            super::super::SamCard { rank: 5.0, suit: "b".into(), id: "5b".into() },
+            super::super::SamCard { rank: 5.0, suit: "ch".into(), id: "5ch".into() },
+            super::super::SamCard { rank: 6.0, suit: "b".into(), id: "6b".into() },
+            super::super::SamCard { rank: 6.0, suit: "ch".into(), id: "6ch".into() },
+            super::super::SamCard { rank: 8.0, suit: "b".into(), id: "8b".into() },
+            super::super::SamCard { rank: 9.0, suit: "b".into(), id: "9b".into() },
+            super::super::SamCard { rank: 10.0, suit: "b".into(), id: "10b".into() },
+            super::super::SamCard { rank: 11.0, suit: "b".into(), id: "11b".into() },
+        ];
+        assert_eq!(leftover_penalty(&hand, 1_000, true), 17_000);
+        assert_eq!(leftover_penalty(&hand, 1_000, false), 16_000);
+    }
+
+    #[test]
+    fn finish_transition_calculates_and_persists_rust_settlement() {
+        let mut store = TlmnServiceStore::default();
+        create(&mut store, "tlmn-finish", "12373");
+        store.execute("join", json!({
+            "threadId":"tlmn-finish","code":"12373","player":{"uid":"p2","name":"Player 2"}
+        })).unwrap();
+        let mut room = store.execute("get", json!({"threadId":"tlmn-finish"})).unwrap();
+        room["bet"] = json!(1_000);
+        room["status"] = json!("playing");
+        room["activeUids"] = json!(["p2"]);
+        room["finishOrder"] = json!(["p1"]);
+        room["hands"] = json!({
+            "p1": [],
+            "p2": [{"rank":3,"suit":"b","id":"3b"}]
+        });
+        store.execute("replace", json!({"threadId":"tlmn-finish","room":room})).unwrap();
+
+        let finished = store.execute("finish", json!({
+            "threadId":"tlmn-finish","now":9_999
+        })).unwrap();
+        assert_eq!(finished["ok"], true);
+        assert_eq!(finished["state"]["status"], "finished");
+        assert_eq!(finished["state"]["finishedAt"], 9_999);
+        assert_eq!(finished["results"][0]["uid"], "p1");
+        assert_eq!(finished["results"][1]["cardsLeft"], 1);
+        assert_eq!(finished["settlement"]["winnerUid"], "p1");
+        assert_eq!(finished["settlement"]["transfers"][0]["from"], "p2");
+        assert_eq!(finished["settlement"]["transfers"][0]["amount"], 1_000);
+        assert_eq!(finished["settlement"]["net"]["p1"], 1_000);
+        assert_eq!(finished["settlement"]["net"]["p2"], -1_000);
+
+        let next = store.execute("create", json!({
+            "threadId":"tlmn-finish","id":"12374",
+            "gameToken":"next-round","owner":{"uid":"p1"}
+        })).unwrap();
+        assert_eq!(next["state"]["previousWinnerUid"], "p1");
+    }
+
 }

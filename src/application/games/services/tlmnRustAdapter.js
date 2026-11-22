@@ -7,8 +7,6 @@ function createTlmnRustAdapter(legacy, nativeCore) {
   const legacyRemoveRoom = legacy.removeRoom;
   const legacyRestore = legacy.restore;
   const legacyClearTimer = legacy.clearTimer;
-  const legacyFinishRoom = legacy.finishRoom;
-  const legacyResolveWhiteHand = legacy._test?.resolveWhiteHand;
 
   function diagnostics() {
     return nativeCore.getTlmnServiceDiagnostics?.() || { active: false };
@@ -134,6 +132,23 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     if (!room) return null;
     syncRoom(room);
     return invoke("snapshot", { threadId: String(room.threadId) });
+  }
+
+  function finishRoom(roomOrThreadId, now = Date.now()) {
+    const room = roomOrThreadId && typeof roomOrThreadId === "object"
+      ? roomOrThreadId
+      : get(roomOrThreadId);
+    if (!room || typeof room !== "object") return [];
+    const threadId = String(room.threadId || "");
+    if (!threadId) return [];
+    syncRoom(room);
+    const result = applyResult(invoke("finish", {
+      threadId,
+      now: Number(now) || Date.now()
+    }), room);
+    if (!result?.ok) return Array.isArray(room.results) ? room.results : [];
+    return Array.isArray(result.results) ? result.results
+      : Array.isArray(room.results) ? room.results : [];
   }
 
   function makeCode() {
@@ -272,20 +287,12 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     if (result.finishWhiteHand || room.whiteHand) {
       const whiteHand = result.whiteHand || room.whiteHand;
       delete result.finishWhiteHand;
-      const resolved = typeof legacyResolveWhiteHand === "function"
-        ? legacyResolveWhiteHand(room)
-        : null;
-      if (!resolved) {
-        room.whiteHand = whiteHand;
-        room.finishOrder = [whiteHand.uid];
-        legacyFinishRoom(room);
-      }
-      syncRoom(room);
+      const results = finishRoom(room);
       return {
         ...result,
         finished: true,
         whiteHand: room.whiteHand || whiteHand,
-        results: room.results,
+        results,
         room: snapshot(room),
         state: room,
         firstPlayerId: dealt.firstPlayerId
@@ -327,7 +334,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     const finishReason = result.finishReason;
     if (finishReason) {
       delete result.finishReason;
-      const results = legacyFinishRoom(room);
+      const results = finishRoom(room);
       syncRoom(room);
       return {
         ...result,
@@ -350,7 +357,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     }), room);
     if (result?.finishThreeSpades) {
       delete result.finishThreeSpades;
-      const results = legacyFinishRoom(room);
+      const results = finishRoom(room);
       syncRoom(room);
       return {
         ...result,
@@ -471,6 +478,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     getByCode,
     isBusy,
     snapshot,
+    finishRoom,
     create,
     join,
     joinWaiting,
