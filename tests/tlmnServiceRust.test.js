@@ -118,3 +118,37 @@ test("Tiến Lên service delegates pass and clears a completed trick in Rust", 
   assert.equal(room.passed.size, 0);
   game.removeRoom(threadId);
 });
+
+test("Tiến Lên service delegates valid plays and trick updates to Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "tlmn-rust-play-" + Date.now();
+  const created = game.create(threadId, { uid: "p1" });
+  assert.equal(created.ok, true);
+  game.join(threadId, created.state.id, { uid: "p2" });
+  const room = game.get(threadId);
+  room.status = "playing";
+  room.activeUids = ["p1", "p2"];
+  room.hands = {
+    p1: [{ rank: 3, suit: "b", id: "3b" }, { rank: 5, suit: "b", id: "5b" }],
+    p2: [{ rank: 4, suit: "b", id: "4b" }, { rank: 6, suit: "b", id: "6b" }]
+  };
+  room.turnUid = "p1";
+  room.currentCombo = null;
+  room.lastPlayerUid = null;
+  room.lastPlay = null;
+  room.passed.clear();
+  game.serialize(room);
+
+  const played = game.play(threadId, "p1", "3b");
+  assert.equal(played.ok, true);
+  assert.equal(played.combo.type, "single");
+  assert.equal(played.handCount, 1);
+  assert.equal(room.turnUid, "p2");
+  assert.equal(room.hands.p1.length, 1);
+  assert.equal(room.lastPlay.uid, "p1");
+  game.removeRoom(threadId);
+});

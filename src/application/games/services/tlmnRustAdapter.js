@@ -205,6 +205,44 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     return applyResult(result, current);
   }
 
+  function play(threadId, uid, input) {
+    const key = String(threadId || "");
+    const room = get(key);
+    if (!room || room.status !== "playing") return { ok: false, code: "NO_GAME" };
+    if (room.cancelPending) return { ok: false, code: "CANCEL_PENDING" };
+    const actor = String(uid || "");
+    const hand = room.hands?.[actor] || [];
+    let cards;
+    if (Array.isArray(input)) {
+      cards = input;
+    } else {
+      const parsed = require("../../../domain/games/engines/tlmnEngine").parsePlayText(hand, input);
+      if (!parsed.ok) return parsed;
+      cards = parsed.cards;
+    }
+    syncRoom(room);
+    const result = applyResult(invoke("play", {
+      threadId: key,
+      uid: actor,
+      cards
+    }), room);
+    if (!result?.ok) return result;
+    const finishReason = result.finishReason;
+    if (finishReason) {
+      delete result.finishReason;
+      const results = legacyFinishRoom(room);
+      syncRoom(room);
+      return {
+        ...result,
+        finished: true,
+        results,
+        room: snapshot(room),
+        state: room
+      };
+    }
+    return result;
+  }
+
   function pass(threadId, uid) {
     const key = String(threadId || "");
     const room = get(key);
@@ -339,6 +377,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     create,
     join,
     joinWaiting,
+    play,
     pass,
     updateBet,
     updateMode,

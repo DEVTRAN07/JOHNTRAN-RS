@@ -228,6 +228,292 @@ fn pass_room(room: &mut Value, actor: &str) -> Value {
         .as_object().cloned().unwrap_or_default())
 }
 
+
+fn cards_from_value(value: &Value) -> Vec<super::SamCard> {
+    value.as_array().map(|cards| cards.iter().filter_map(|card| {
+        Some(super::SamCard {
+            rank: card.get("rank")?.as_f64()?,
+            suit: card.get("suit")?.as_str()?.to_string(),
+            id: card.get("id")?.as_str()?.to_string()
+        })
+    }).collect()).unwrap_or_default()
+}
+
+fn combo_from_value(value: &Value) -> Option<super::SamCombo> {
+    if value.is_null() { return None; }
+    let cards = cards_from_value(value.get("cards").unwrap_or(&Value::Null));
+    if cards.is_empty() { return None; }
+    let top = cards.last()?;
+    let combo_type = value.get("type").or_else(|| value.get("combo_type"))
+        .and_then(Value::as_str)?.to_string();
+    let length = value.get("length").and_then(Value::as_u64).unwrap_or(cards.len() as u64) as u32;
+    let main_rank = value.get("mainRank").or_else(|| value.get("main_rank"))
+        .and_then(Value::as_f64).unwrap_or(top.rank);
+    let high_suit = value.get("highSuit").or_else(|| value.get("high_suit"))
+        .and_then(Value::as_i64).unwrap_or_else(|| super::tlmn_suit_weight(&top.suit).unwrap_or(-1) as i64) as i32;
+    Some(super::SamCombo {
+        combo_type,
+        card_count: cards.len() as u32,
+        cards,
+        length,
+        main_rank,
+        high_suit
+    })
+}
+
+fn combo_to_value(combo: &super::SamCombo) -> Value {
+    json!({
+        "type": combo.combo_type,
+        "cards": super::sam_cards_to_value(&combo.cards),
+        "length": combo.length,
+        "mainRank": combo.main_rank,
+        "highSuit": combo.high_suit,
+        "cardCount": combo.card_count
+    })
+}
+
+fn chop_target_units(combo: Option<&super::SamCombo>) -> i64 {
+    let Some(combo) = combo else { return 0; };
+    if combo.combo_type == "single" && combo.main_rank == 15.0 {
+        let suit = combo.cards.first().map(|card| card.suit.as_str()).unwrap_or("");
+        return if suit == "b" || suit == "ch" { 3 } else { 6 };
+    }
+    if combo.combo_type == "pair" && combo.main_rank == 15.0 {
+        let red_count = combo.cards.iter().filter(|card| card.suit == "r" || card.suit == "c").count();
+        return match red_count { 0 => 6, 2 => 12, _ => 9 };
+    }
+    if combo.combo_type == "pairRun" && combo.length == 3 { return 9; }
+    if combo.combo_type == "fourKind" { return 8; }
+    if combo.combo_type == "pairRun" && combo.length >= 4 { return 12; }
+    0
+}
+
+fn play_room(room: &mut Value, actor: &str, selected_cards: Vec<super::SamCard>) -> Value {
+    if text(room, "status") != "playing" { return fail("NO_GAME"); }
+    if boolean(room, "cancelPending") { return fail("CANCEL_PENDING"); }
+    let active_uids = string_values(room, "activeUids");
+    if !active_uids.iter().any(|uid| uid == actor) { return fail("NOT_PLAYER"); }
+    if text(room, "turnUid") != actor {
+        return json!({ "ok": false, "code": "NOT_TURN", "currentUid": room["turnUid"] });
+    }
+
+    let hand = cards_from_value(room.get("hands").and_then(|hands| hands.get(actor)).unwrap_or(&Value::Null));
+    let current_combo = combo_from_value(room.get("currentCombo").unwrap_or(&Value::Null));
+    let validation = super::tlmn_validate_play_inner(hand.clone(), selected_cards, current_combo.clone(), false);
+    let Some(combo) = validation.combo.clone() else {
+        return json!({
+            "ok": false,
+            "code": validation.code.unwrap_or_else(|| "INVALID_COMBINATION".to_string())
+        });
+    };
+
+    let was_passed = string_values(room, "passed").iter().any(|uid| uid == actor);
+    if was_passed && !(combo.combo_type == "pairRun" && combo.length >= 4) {
+        return fail("ALREADY_PASSED");
+    }
+    if !validation.ok {
+        return json!({
+            "ok": false,
+            "code": validation.code.unwrap_or_else(|| "INVALID_PLAY".to_string()),
+            "combo": combo_to_value(&combo)
+        });
+    }
+
+    let previous_combo = current_combo;
+    let previous_leader = text(room, "lastPlayerUid");
+    let previous_leader_hand = cards_from_value(
+        room.get("hands").and_then(|hands| hands.get(&previous_leader)).unwrap_or(&Value::Null)
+    );
+    let three_spades_thoi_uid = if previous_combo.is_some() && !previous_leader.is_empty()
+        && previous_leader != actor
+        && previous_leader_hand.len() == 1
+        && previous_leader_hand[0].id == "3b"
+    {
+        Some(previous_leader.clone())
+    } else { None };
+
+    if previous_combo.is_none() {
+        room["trickParticipants"] = json!([]);
+        room["trickTwoUnits"] = json!(0);
+        room["chopChainTwoUnits"] = json!(0);
+        room["chopChainUnits"] = json!(0);
+        room["chopChainEventIndex"] = Value::Null;
+    }
+    if !room.get("trickParticipants").is_some_and(Value::is_array) {
+        room["trickParticipants"] = json!([]);
+    }
+    if !string_values(room, "trickParticipants").iter().any(|uid| uid == actor) {
+        room["trickParticipants"].as_array_mut().expect("trick participants array")
+            .push(json!(actor));
+    }
+    add_three_spades_block_participant(room, actor);
+
+    let played_two_units: i64 = combo.cards.iter().map(|card| {
+        if card.rank == 15.0 {
+            if card.suit == "b" || card.suit == "ch" { 3 } else { 6 }
+        } else { 0 }
+    }).sum();
+    room["trickTwoUnits"] = json!(integer(room, "trickTwoUnits", 0).max(0).saturating_add(played_two_units));
+
+    let chops = if let Some(previous) = previous_combo.as_ref() {
+        let is_pair_run = combo.combo_type == "pairRun";
+        let is_four_kind = combo.combo_type == "fourKind";
+        (previous.combo_type == "single" && previous.main_rank == 15.0 &&
+            ((is_pair_run && combo.length >= 3) || is_four_kind)) ||
+        (previous.combo_type == "pair" && previous.main_rank == 15.0 &&
+            is_pair_run && combo.length >= 4) ||
+        (previous.combo_type == "pairRun" && previous.length == 3 &&
+            ((is_pair_run && combo.length >= 3) || is_four_kind)) ||
+        (previous.combo_type == "fourKind" &&
+            (is_four_kind || (is_pair_run && combo.length >= 4))) ||
+        (previous.combo_type == "pairRun" && previous.length >= 4 &&
+            is_pair_run && combo.length >= 4)
+    } else { false };
+
+    if chops {
+        let previous_chain_units = integer(room, "chopChainUnits", 0).max(0);
+        let previous = previous_combo.as_ref().expect("chop requires previous combo");
+        let target_has_two = previous.cards.iter().any(|card| card.rank == 15.0);
+        let mut target_units = chop_target_units(Some(previous));
+        if target_has_two {
+            let total_two_units = integer(room, "trickTwoUnits", 0).max(0);
+            let already_counted_two_units = integer(room, "chopChainTwoUnits", 0).max(0);
+            let uncounted = total_two_units.saturating_sub(already_counted_two_units);
+            target_units = if uncounted > 0 { uncounted } else { chop_target_units(Some(previous)) };
+            room["chopChainTwoUnits"] = json!(already_counted_two_units.max(total_two_units));
+        }
+        let total_units = previous_chain_units.saturating_add(target_units);
+        let bet = integer(room, "bet", 5_000).max(1);
+        if !room.get("chopEvents").is_some_and(Value::is_array) { room["chopEvents"] = json!([]); }
+        let event_index = integer(room, "chopChainEventIndex", -1);
+        if event_index >= 0 {
+            if let Some(events) = room["chopEvents"].as_array_mut() {
+                let index = event_index as usize;
+                if index < events.len() { events.remove(index); }
+            }
+        }
+        room["chopEvents"].as_array_mut().expect("chop events array").push(json!({
+            "from": previous_leader,
+            "to": actor,
+            "amount": total_units.saturating_mul(bet),
+            "reason": "chop-chain"
+        }));
+        room["chopChainUnits"] = json!(total_units);
+        let len = list(room, "chopEvents").len();
+        room["chopChainEventIndex"] = json!(len.saturating_sub(1));
+    }
+
+    let previous_contains_three_spades = previous_combo.as_ref()
+        .is_some_and(|previous| previous.cards.iter().any(|card| card.id == "3b"));
+    let finisher_before_block = text(room, "threeSpadesFinisherUid");
+    if previous_contains_three_spades && !finisher_before_block.is_empty()
+        && previous_leader == finisher_before_block
+    {
+        room["threeSpadesBlockedByUid"] = json!(actor);
+        room["threeSpadesAttemptUid"] = json!(finisher_before_block);
+        let participants = string_values(room, "trickParticipants");
+        for uid in participants {
+            add_three_spades_block_participant(room, &uid);
+        }
+        let mut finish_order = string_values(room, "finishOrder");
+        finish_order.retain(|uid| uid != &finisher_before_block);
+        set_string_values(room, "finishOrder", finish_order);
+        if !room.get("forfeitUids").is_some_and(Value::is_array) { room["forfeitUids"] = json!([]); }
+        let mut forfeits = string_values(room, "forfeitUids");
+        if !forfeits.contains(&finisher_before_block) { forfeits.push(finisher_before_block); }
+        set_string_values(room, "forfeitUids", forfeits);
+        room["threeSpadesFinisherUid"] = Value::Null;
+    }
+
+    let played_ids: HashSet<String> = combo.cards.iter().map(|card| card.id.clone()).collect();
+    let remaining: Vec<super::SamCard> = hand.into_iter().filter(|card| !played_ids.contains(&card.id)).collect();
+    let mut hands = room.get("hands").and_then(Value::as_object).cloned().unwrap_or_default();
+    hands.insert(actor.to_string(), super::sam_cards_to_value(&super::tlmn_sort_hand_inner(remaining.clone())));
+    room["hands"] = Value::Object(hands);
+    room["currentCombo"] = combo_to_value(&combo);
+    room["lastPlayerUid"] = json!(actor);
+
+    let player_name = list(room, "players").iter()
+        .find(|player| player_uid(player) == actor)
+        .map(|player| text(player, "name"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| actor.to_string());
+    room["lastPlay"] = json!({
+        "uid": actor,
+        "name": player_name,
+        "cards": super::sam_cards_to_value(&combo.cards)
+    });
+    room["playedCount"] = json!(integer(room, "playedCount", 0).saturating_add(1));
+    if was_passed {
+        let mut passed = string_values(room, "passed");
+        passed.retain(|uid| uid != actor);
+        set_string_values(room, "passed", passed);
+    }
+
+    if let Some(thoi_uid) = three_spades_thoi_uid {
+        room["threeSpadesThoiUid"] = json!(thoi_uid);
+        room["threeSpadesRescuerUid"] = json!(actor);
+        let mut finish_order = string_values(room, "finishOrder");
+        let mut new_order = vec![actor.to_string()];
+        new_order.extend(finish_order.drain(..).filter(|uid| uid != actor));
+        set_string_values(room, "finishOrder", new_order);
+        let mut active = string_values(room, "activeUids");
+        active.retain(|uid| uid != &thoi_uid);
+        set_string_values(room, "activeUids", active);
+        if !room.get("forfeitUids").is_some_and(Value::is_array) { room["forfeitUids"] = json!([]); }
+        let mut forfeits = string_values(room, "forfeitUids");
+        if !forfeits.contains(&thoi_uid) { forfeits.push(thoi_uid.clone()); }
+        set_string_values(room, "forfeitUids", forfeits);
+        return success_room(room, json!({
+            "finished": true,
+            "finishReason": "threeSpadesThoi",
+            "threeSpadesThoi": true,
+            "threeSpadesThoiUid": thoi_uid,
+            "threeSpadesRescuerUid": actor,
+            "combo": combo_to_value(&combo),
+            "handCount": remaining.len()
+        }).as_object().cloned().unwrap_or_default());
+    }
+
+    let hand_count = remaining.len();
+    if hand_count == 0 {
+        if !room.get("finishOrder").is_some_and(Value::is_array) { room["finishOrder"] = json!([]); }
+        let mut finish_order = string_values(room, "finishOrder");
+        finish_order.push(actor.to_string());
+        set_string_values(room, "finishOrder", finish_order);
+        let mut active = string_values(room, "activeUids");
+        active.retain(|uid| uid != actor);
+        set_string_values(room, "activeUids", active);
+        if combo.cards.iter().any(|card| card.id == "3b") {
+            room["threeSpadesFinisherUid"] = json!(actor);
+            room["threeSpadesAttemptUid"] = json!(actor);
+            room["threeSpadesBlockedByUid"] = Value::Null;
+        } else if text(room, "threeSpadesFinisherUid").is_empty() {
+            return success_room(room, json!({
+                "finished": true,
+                "finishReason": "emptyHand",
+                "combo": combo_to_value(&combo),
+                "handCount": hand_count
+            }).as_object().cloned().unwrap_or_default());
+        }
+        if string_values(room, "activeUids").len() <= 1 && text(room, "threeSpadesFinisherUid").is_empty() {
+            return success_room(room, json!({
+                "finished": true,
+                "finishReason": "emptyHand",
+                "combo": combo_to_value(&combo),
+                "handCount": hand_count
+            }).as_object().cloned().unwrap_or_default());
+        }
+    }
+
+    room["turnUid"] = next_active(room, actor).map(Value::String).unwrap_or(Value::Null);
+    success_room(room, json!({
+        "finished": text(room, "status") == "finished",
+        "combo": combo_to_value(&combo),
+        "handCount": hand_count
+    }).as_object().cloned().unwrap_or_default())
+}
+
 impl TlmnServiceStore {
     fn remove_room(&mut self, thread_id: &str) -> Option<Value> {
         let room = self.rooms_by_group.remove(thread_id)?;
@@ -377,6 +663,17 @@ impl TlmnServiceStore {
                 let mut extra = serde_json::Map::new();
                 extra.insert("player".to_string(), player);
                 Ok(success_room(&room, extra))
+            }
+            "play" => {
+                let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
+                    return Ok(fail("NO_GAME"));
+                };
+                let cards = cards_from_value(payload.get("cards").unwrap_or(&Value::Null));
+                let result = play_room(&mut room, &text(&payload, "uid"), cards);
+                if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                    self.save_room(room);
+                }
+                Ok(result)
             }
             "pass" => {
                 let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
@@ -626,6 +923,94 @@ mod tests {
             "cards":[{"rank":3,"suit":"b","id":"3b"}]
         });
         store.execute("replace", json!({"threadId":thread,"room":room})).unwrap();
+    }
+
+    fn prepare_playing_room(store: &mut TlmnServiceStore, thread: &str, code: &str) -> Value {
+        create(store, thread, code);
+        store.execute("join", json!({"threadId":thread,"code":code,"player":{"uid":"p2","name":"P2"}})).unwrap();
+        let mut room = store.execute("get", json!({"threadId":thread})).unwrap();
+        room["status"] = json!("playing");
+        room["activeUids"] = json!(["p1","p2"]);
+        room["hands"] = json!({
+            "p1":[{"rank":3,"suit":"b","id":"3b"},{"rank":5,"suit":"b","id":"5b"},{"rank":5,"suit":"ch","id":"5ch"}],
+            "p2":[{"rank":4,"suit":"b","id":"4b"},{"rank":6,"suit":"b","id":"6b"},{"rank":6,"suit":"ch","id":"6ch"}]
+        });
+        room["turnUid"] = json!("p1");
+        room["lastPlayerUid"] = Value::Null;
+        room["currentCombo"] = Value::Null;
+        room["passed"] = json!([]);
+        room["trickParticipants"] = json!([]);
+        room["finishOrder"] = json!([]);
+        room["forfeitUids"] = json!([]);
+        room["chopEvents"] = json!([]);
+        room["playedCount"] = json!(0);
+        store.execute("replace", json!({"threadId":thread,"room":room})).unwrap();
+        room
+    }
+
+    #[test]
+    fn play_validates_cards_and_updates_hand_turn_and_combo() {
+        let mut store = TlmnServiceStore::default();
+        prepare_playing_room(&mut store, "tlmn-play", "12360");
+        let played = store.execute("play", json!({
+            "threadId":"tlmn-play","uid":"p1",
+            "cards":[{"rank":3,"suit":"b","id":"3b"}]
+        })).unwrap();
+        assert_eq!(played["ok"], true);
+        assert_eq!(played["combo"]["type"], "single");
+        assert_eq!(played["handCount"], 2);
+        assert_eq!(played["state"]["turnUid"], "p2");
+        assert_eq!(played["state"]["hands"]["p1"].as_array().unwrap().len(), 2);
+        assert_eq!(played["state"]["lastPlay"]["uid"], "p1");
+        assert_eq!(store.execute("play", json!({
+            "threadId":"tlmn-play","uid":"p2",
+            "cards":[{"rank":6,"suit":"b","id":"6b"}]
+        })).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn play_rejects_invalid_turn_combo_and_passed_user_without_four_pair_run() {
+        let mut store = TlmnServiceStore::default();
+        prepare_playing_room(&mut store, "tlmn-play-checks", "12361");
+        assert_eq!(store.execute("play", json!({"threadId":"tlmn-play-checks","uid":"p2","cards":[{"rank":4,"suit":"b","id":"4b"}]})).unwrap()["code"], "NOT_TURN");
+        let mut room = store.execute("get", json!({"threadId":"tlmn-play-checks"})).unwrap();
+        room["passed"] = json!(["p1"]);
+        store.execute("replace", json!({"threadId":"tlmn-play-checks","room":room})).unwrap();
+        assert_eq!(store.execute("play", json!({"threadId":"tlmn-play-checks","uid":"p1","cards":[{"rank":3,"suit":"b","id":"3b"}]})).unwrap()["code"], "ALREADY_PASSED");
+    }
+
+    #[test]
+    fn play_records_chop_chain_and_finishes_three_spades_thoi_signal() {
+        let mut store = TlmnServiceStore::default();
+        prepare_playing_room(&mut store, "tlmn-play-chop", "12362");
+        let mut room = store.execute("get", json!({"threadId":"tlmn-play-chop"})).unwrap();
+        room["hands"]["p1"] = json!([{"rank":3,"suit":"b","id":"3b"}]);
+        room["hands"]["p2"] = json!([
+            {"rank":4,"suit":"b","id":"4b"},{"rank":4,"suit":"ch","id":"4ch"},
+            {"rank":4,"suit":"r","id":"4r"},{"rank":4,"suit":"c","id":"4c"}
+        ]);
+        room["currentCombo"] = json!({
+            "type":"single","length":1,"mainRank":15,
+            "cards":[{"rank":15,"suit":"b","id":"15b"}]
+        });
+        room["lastPlay"] = json!({"uid":"p1","cards":[{"rank":15,"suit":"b","id":"15b"}]});
+        room["lastPlayerUid"] = json!("p1");
+        room["turnUid"] = json!("p2");
+        store.execute("replace", json!({"threadId":"tlmn-play-chop","room":room})).unwrap();
+
+        let thoi = store.execute("play", json!({
+            "threadId":"tlmn-play-chop","uid":"p2",
+            "cards":[
+              {"rank":4,"suit":"b","id":"4b"},{"rank":4,"suit":"ch","id":"4ch"},
+              {"rank":4,"suit":"r","id":"4r"},{"rank":4,"suit":"c","id":"4c"}
+            ]
+        })).unwrap();
+        assert_eq!(thoi["finishReason"], "threeSpadesThoi");
+        assert_eq!(thoi["threeSpadesThoiUid"], "p1");
+        assert_eq!(thoi["threeSpadesRescuerUid"], "p2");
+        assert_eq!(thoi["state"]["forfeitUids"][0], "p1");
+        assert_eq!(thoi["state"]["finishOrder"][0], "p2");
+        assert_eq!(thoi["state"]["chopEvents"][0]["amount"], 40000);
     }
 
     #[test]
