@@ -133,6 +133,7 @@ if (nativeCore.getNoituQuickServiceDiagnostics().active) {
     const currentTime = Number.isFinite(Number(now)) ? Number(now) : Date.now();
     const result = invoke("remaining_ms", {
       threadId: String(session.threadId || ""),
+      session: toWireSession(session),
       now: currentTime
     });
     return Math.max(0, Number(result) || 0);

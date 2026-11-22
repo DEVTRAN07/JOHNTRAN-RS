@@ -46,6 +46,9 @@ test("Rust quick service owns time, score, and Nối Từ game state", t => {
   assert.equal(session.wrong, 1);
   assert.equal(quick.finish(threadId).status, "finished");
   assert.equal(quick.get(threadId), null);
+  // The original API calculates remaining time from the supplied snapshot,
+  // even after the live session has been removed from the Rust store.
+  assert.equal(quick.remainingMs(session, 3_000), 54_000);
 });
 
 test("Rust quick service enforces owner checks and expires stale sessions", t => {

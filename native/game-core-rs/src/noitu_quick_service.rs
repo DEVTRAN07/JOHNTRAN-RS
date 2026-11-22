@@ -173,7 +173,10 @@ impl NoituQuickServiceStore {
                 Ok(json!({ "ok": true, "session": ended }))
             }
             "remaining_ms" => {
-                let remaining = self.sessions.get(&thread_id)
+                let snapshot = payload.get("session")
+                    .filter(|value| value.is_object())
+                    .or_else(|| self.sessions.get(&thread_id));
+                let remaining = snapshot
                     .map(|session| remaining_ms(session, number_field(&payload, "now", 0)))
                     .unwrap_or(0);
                 Ok(json!(remaining))
@@ -267,6 +270,17 @@ mod tests {
         assert_eq!(expired["session"]["status"], "finished");
         assert_eq!(expired["session"]["game"]["status"], "finished");
         assert!(execute(&mut store, "get", json!({"threadId":"quick-c"})).is_null());
+    }
+
+    #[test]
+    fn remaining_time_uses_a_supplied_snapshot_even_after_session_removal() {
+        let mut store = NoituQuickServiceStore::default();
+        let remaining = execute(&mut store, "remaining_ms", json!({
+            "threadId":"already-finished",
+            "session":{"expiresAt":57_000},
+            "now":3_000
+        }));
+        assert_eq!(remaining, json!(54_000));
     }
 
     #[test]
