@@ -182,41 +182,29 @@ function joinWaiting(threadId, player) {
   return applyOperationResult(result, current);
 }
 
-function start(threadId, uid, random = Math.random) {
+function start(threadId, uid, random) {
   const key = String(threadId || "");
   const current = get(key);
   if (!current) return { ok: false, code: "NO_ROOM" };
   syncRoom(current);
-  let dealt;
-  try {
-    dealt = engine.dealCards(current.players.map(player => String(player.uid)), random);
-  } catch {
-    return { ok: false, code: "INVALID_DEAL" };
-  }
-  const whiteHands = [];
-  for (let index = 0; index < current.players.length; index += 1) {
-    const player = current.players[index];
-    const playerId = String(player.uid);
-    const hand = dealt.hands[playerId] || [];
-    const type = engine.detectWhiteHand(hand);
-    if (type) whiteHands.push({ index, uid: playerId, type, hand });
-  }
-  whiteHands.sort((left, right) =>
-    engine.compareWhiteHands(left.hand, left.type, right.hand, right.type) ||
-    left.index - right.index
-  );
-  const winningWhiteHand = whiteHands[0]
-    ? { uid: whiteHands[0].uid, type: whiteHands[0].type }
-    : null;
-  const result = invoke("start", {
+
+  const payload = {
     threadId: key,
     uid: String(uid || ""),
-    hands: dealt.hands,
-    firstPlayerId: dealt.firstPlayerId,
-    whiteHandCandidatesProvided: true,
-    whiteHandOverride: winningWhiteHand,
     now: Date.now()
-  });
+  };
+  if (typeof random === "function") {
+    try {
+      payload.randomValues = Array.from({ length: 52 }, () => {
+        const sample = Number(random());
+        return Number.isFinite(sample) ? sample : 0;
+      });
+    } catch {
+      return { ok: false, code: "INVALID_DEAL" };
+    }
+  }
+
+  const result = invoke("deal_and_start", payload);
   const applied = applyOperationResult(result, current);
   if (applied?.state?.winnerUid) previousWinners.set(key, String(applied.state.winnerUid));
   return applied;

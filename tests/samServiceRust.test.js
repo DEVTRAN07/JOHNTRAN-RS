@@ -165,3 +165,43 @@ test("Sâm service delegates room lifecycle and serialization to Rust", t => {
   assert.equal(restored.lockPending.p1.transactionId, "sam-lock-test");
   game.removeRoom(threadId);
 });
+
+test("Sâm Rust service deals cards and resolves white hands through one Rust operation", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Sâm service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "sam-rust-deal-" + Date.now();
+  let code = String(10000 + (Date.now() % 89999));
+  while (game.getByCode(code)) code = String(10000 + ((Number(code) + 1) % 89999));
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+    id: code,
+    gameToken: "sam-rust-deal-token-" + threadId,
+    now: 1_000
+  });
+  assert.equal(created.ok, true);
+  assert.equal(game.join(threadId, code, { uid: "p2", name: "Player 2" }).ok, true);
+
+  let randomState = 0x51a7c0de;
+  let randomCalls = 0;
+  const deterministicRandom = () => {
+    randomCalls += 1;
+    randomState = (Math.imul(randomState, 1_664_525) + 1_013_904_223) >>> 0;
+    return randomState / 0x1_0000_0000;
+  };
+  const started = game.start(threadId, "p1", deterministicRandom);
+  assert.equal(started.ok, true);
+  assert.equal(randomCalls, 52);
+
+  const room = game.get(threadId);
+  assert.ok(["playing", "finished"].includes(room.status));
+  assert.equal(room.players.length, 2);
+  assert.equal(room.hands.p1.length, 10);
+  assert.equal(room.hands.p2.length, 10);
+  assert.equal(new Set([...room.hands.p1, ...room.hands.p2].map(card => card.id)).size, 20);
+  if (room.status === "finished") assert.ok(room.whiteHand?.uid);
+
+  game.removeRoom(threadId);
+});

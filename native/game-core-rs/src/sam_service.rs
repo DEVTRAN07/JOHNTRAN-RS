@@ -1,6 +1,28 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+fn sam_deal_random_values(payload: &Value) -> Result<Vec<f64>, String> {
+    if let Some(values) = payload.get("randomValues").and_then(Value::as_array) {
+        return Ok(values.iter().map(|value| {
+            value.as_f64()
+                .or_else(|| value.as_i64().map(|number| number as f64))
+                .filter(|number| number.is_finite())
+                .unwrap_or(0.0)
+        }).collect());
+    }
+
+    let mut samples = Vec::with_capacity(52);
+    for _ in 0..52 {
+        let mut bytes = [0_u8; 8];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|error| format!("không thể tạo bộ bài Sâm an toàn: {error}"))?;
+        // 53 random bits give a uniform finite sample in [0, 1).
+        let value = u64::from_ne_bytes(bytes) >> 11;
+        samples.push(value as f64 / 9_007_199_254_740_992.0);
+    }
+    Ok(samples)
+}
+
 #[derive(Default)]
 pub struct SamServiceStore {
     rooms_by_thread: HashMap<String, Value>,
@@ -500,7 +522,49 @@ impl SamServiceStore {
     pub fn execute(&mut self, operation: &str, payload: Value) -> Result<Value, String> {
         let thread_id = text(&payload, "threadId");
         match operation {
-            "create" => {
+            "create" => {            "deal_and_start" => {
+                let Some(room) = self.rooms_by_thread.get(&thread_id).cloned() else {
+                    return Ok(error("NO_ROOM"));
+                };
+                if text(&room, "status") != "waiting" {
+                    return Ok(error("ALREADY_STARTED"));
+                }
+                if integer(&room, "startCountdownAt", 0) > 0 {
+                    return Ok(error("STARTING"));
+                }
+                let uid = text(&payload, "uid");
+                if text(&room, "ownerId") != uid {
+                    return Ok(error("NOT_OWNER"));
+                }
+                let players = array(&room, "players");
+                if players.len() < 2 {
+                    return Ok(error("NEED_TWO_PLAYERS"));
+                }
+                if players.len() > 4 {
+                    return Ok(error("FULL"));
+                }
+
+                let player_ids: Vec<String> = players.iter().map(player_uid).collect();
+                let samples = match sam_deal_random_values(&payload) {
+                    Ok(samples) => samples,
+                    Err(_) => return Ok(error("RANDOM_GENERATION_FAILED")),
+                };
+                let dealt = match super::sam_deal_cards_inner(&player_ids, &samples) {
+                    Ok(dealt) => dealt,
+                    Err(_) => return Ok(error("INVALID_DEAL")),
+                };
+
+                // Reuse the Rust start transition so previous-winner selection,
+                // white-hand priority and the final room state stay in one runtime.
+                self.execute("start", json!({
+                    "threadId": thread_id,
+                    "uid": uid,
+                    "hands": dealt.get("hands").cloned().unwrap_or(Value::Null),
+                    "firstPlayerId": dealt.get("firstPlayerId").cloned().unwrap_or(Value::Null),
+                    "now": payload.get("now").cloned().unwrap_or_else(|| json!(0))
+                }))
+            }
+
                 let owner = payload.get("owner").cloned().unwrap_or(Value::Null);
                 let owner_player = make_player(&owner);
                 if thread_id.is_empty() || text(&owner_player, "uid").is_empty() {
@@ -1070,7 +1134,66 @@ mod tests {
     }
 
     #[test]
-    fn turn_timeout_version_rejects_an_old_turn_after_turn_returns_to_same_player() {
+    fn turn_timeout_version_rejects_an_old_turn_after_turn_returns_to_same_player() {    #[test]
+    fn deal_and_start_performs_dealing_and_white_hand_resolution_in_rust() {
+        let mut store = SamServiceStore::default();
+        create_room(&mut store, "sam-deal-and-start", "12340");
+        store.execute("join", json!({
+            "threadId":"sam-deal-and-start",
+            "code":"12340",
+            "player":{"uid":"p2","name":"Player 2"}
+        })).unwrap();
+
+        let samples: Vec<f64> = (0..52)
+            .map(|index| {
+                let value = ((index * 1_664_525 + 1_013_904_223) % 4_294_967_296) as f64;
+                value / 4_294_967_296.0
+            })
+            .collect();
+        let result = store.execute("deal_and_start", json!({
+            "threadId":"sam-deal-and-start",
+            "uid":"p1",
+            "randomValues":samples,
+            "now":2_000
+        })).unwrap();
+
+        assert_eq!(result["ok"], true);
+        let state = store.execute("get", json!({"threadId":"sam-deal-and-start"})).unwrap();
+        let hands = state["hands"].as_object().unwrap();
+        assert_eq!(hands.len(), 2);
+        let mut ids = HashSet::new();
+        for uid in ["p1", "p2"] {
+            let hand = hands.get(uid).unwrap().as_array().unwrap();
+            assert_eq!(hand.len(), 10);
+            for dealt_card in hand {
+                assert!(ids.insert(text(dealt_card, "id")));
+            }
+        }
+        assert_eq!(ids.len(), 20);
+        assert!(["p1", "p2"].contains(&text(&state, "firstPlayerUid").as_str()));
+        assert!(["playing", "finished"].contains(&text(&state, "status").as_str()));
+        if text(&state, "status") == "finished" {
+            assert!(!state["whiteHand"].is_null());
+        }
+    }
+
+    #[test]
+    fn deal_and_start_rejects_non_owner_and_insufficient_lobbies_without_mutating_state() {
+        let mut store = SamServiceStore::default();
+        create_room(&mut store, "sam-deal-guard", "12341");
+        assert_eq!(store.execute("deal_and_start", json!({
+            "threadId":"sam-deal-guard","uid":"stranger"
+        })).unwrap()["code"], "NOT_OWNER");
+        assert_eq!(store.execute("deal_and_start", json!({
+            "threadId":"sam-deal-guard","uid":"p1"
+        })).unwrap()["code"], "NEED_TWO_PLAYERS");
+        assert_eq!(
+            store.execute("get", json!({"threadId":"sam-deal-guard"})).unwrap()["status"],
+            "waiting"
+        );
+    }
+
+
         let mut store = SamServiceStore::default();
         start_room(&mut store, "sam-timeout-version", "12345");
         let room = store.execute("get", json!({"threadId":"sam-timeout-version"})).unwrap();
