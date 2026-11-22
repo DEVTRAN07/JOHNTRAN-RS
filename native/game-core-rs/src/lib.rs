@@ -2363,7 +2363,7 @@ mod sam_deal_tests {
                     let left = &pair[0];
                     let right = &pair[1];
                     assert!(left["rank"].as_f64().unwrap() < right["rank"].as_f64().unwrap()
-                        || (left["rank"] == right["rank"] && left["suit"] <= right["suit"]));
+                        || (left["rank"] == right["rank"] && sam_suit_weight(left["suit"].as_str().unwrap()) <= sam_suit_weight(right["suit"].as_str().unwrap())));
                 }
             }
             assert_eq!(result["remainingDeck"].as_array().unwrap().len(), 52 - player_count * 10);
