@@ -1,3 +1,8 @@
+"use strict";
+
+const nativeCore = require("../../native");
+const NativeLruCacheManager = nativeCore.NativeLruCacheManager;
+
 class LRUCache {
   constructor({ max = 1000, ttl = 300000 } = {}) {
     this.max = max;
@@ -7,6 +12,35 @@ class LRUCache {
     this.misses = 0;
     this.lastPruned = 0;
     this.inFlight = new Map();
+    this.nativeManager = null;
+
+    if (process.env.JT_RUST_LRU_CACHE !== "0" &&
+        typeof NativeLruCacheManager === "function" &&
+        typeof max === "number" && !Number.isNaN(max) && max >= 0 &&
+        typeof ttl === "number") {
+      try {
+        this.nativeManager = new NativeLruCacheManager(max, ttl);
+      } catch {
+        this.nativeManager = null;
+      }
+    }
+  }
+
+  get nativeEnabled() {
+    return Boolean(this.nativeManager);
+  }
+
+  _disableNative() {
+    if (this.nativeManager) {
+      try {
+        const nativeStats = JSON.parse(this.nativeManager.stats());
+        this.hits = Number(nativeStats.hits) || 0;
+        this.misses = Number(nativeStats.misses) || 0;
+      } catch {
+        // Keep the JS counters if the addon could not report them.
+      }
+    }
+    this.nativeManager = null;
   }
 
   _isExpired(entry) {
@@ -14,6 +48,24 @@ class LRUCache {
   }
 
   has(key) {
+    if (this.nativeManager) {
+      if (typeof key !== "string") {
+        this._disableNative();
+      } else {
+        try {
+          const present = this.nativeManager.has(key, Date.now());
+          if (!present || !this.store.has(key)) {
+            if (present) this.nativeManager.invalidate(key);
+            this.store.delete(key);
+            return false;
+          }
+          return true;
+        } catch {
+          this._disableNative();
+        }
+      }
+    }
+
     const entry = this.store.get(key);
     if (!entry) return false;
     if (this._isExpired(entry)) {
@@ -24,6 +76,30 @@ class LRUCache {
   }
 
   get(key) {
+    if (this.nativeManager) {
+      if (typeof key !== "string") {
+        this._disableNative();
+      } else {
+        try {
+          const hit = this.nativeManager.get(key, Date.now());
+          if (!hit) {
+            this.store.delete(key);
+            return undefined;
+          }
+          const entry = this.store.get(key);
+          if (!entry) {
+            this._disableNative();
+            return this.get(key);
+          }
+          this.store.delete(key);
+          this.store.set(key, entry);
+          return entry.value;
+        } catch {
+          this._disableNative();
+        }
+      }
+    }
+
     if (!this.has(key)) {
       this.misses++;
       return undefined;
@@ -36,6 +112,23 @@ class LRUCache {
   }
 
   set(key, value, ttl = this.ttl) {
+    if (this.nativeManager) {
+      if (typeof key !== "string" || typeof ttl !== "number") {
+        this._disableNative();
+      } else {
+        try {
+          const now = Date.now();
+          const evicted = this.nativeManager.set(key, ttl, now);
+          if (this.store.has(key)) this.store.delete(key);
+          this.store.set(key, { value, expiresAt: now + ttl });
+          for (const expiredKey of evicted) this.store.delete(expiredKey);
+          return;
+        } catch {
+          this._disableNative();
+        }
+      }
+    }
+
     if (this.store.has(key)) this.store.delete(key);
     this.store.set(key, { value, expiresAt: Date.now() + ttl });
     while (this.store.size > this.max) {
@@ -45,6 +138,19 @@ class LRUCache {
   }
 
   invalidate(key) {
+    if (this.nativeManager) {
+      if (typeof key !== "string") {
+        this._disableNative();
+      } else {
+        try {
+          const removed = this.nativeManager.invalidate(key);
+          const jsRemoved = this.store.delete(key);
+          return removed || jsRemoved;
+        } catch {
+          this._disableNative();
+        }
+      }
+    }
     return this.store.delete(key);
   }
 
@@ -67,11 +173,34 @@ class LRUCache {
   }
 
   clear() {
+    if (this.nativeManager) {
+      try {
+        this.nativeManager.clear();
+      } catch {
+        this._disableNative();
+      }
+    }
     this.store.clear();
     this.inFlight.clear();
   }
 
   stats() {
+    if (this.nativeManager) {
+      try {
+        const nativeStats = JSON.parse(this.nativeManager.stats());
+        return {
+          size: nativeStats.size,
+          max: this.max,
+          ttl: this.ttl,
+          hits: nativeStats.hits,
+          misses: nativeStats.misses,
+          hitRate: nativeStats.hitRate
+        };
+      } catch {
+        this._disableNative();
+      }
+    }
+
     const total = this.hits + this.misses;
     return {
       size: this.store.size,
@@ -84,6 +213,17 @@ class LRUCache {
   }
 
   pruneExpired() {
+    if (this.nativeManager) {
+      try {
+        const removedKeys = this.nativeManager.pruneExpired(Date.now());
+        for (const key of removedKeys) this.store.delete(key);
+        this.lastPruned = Date.now();
+        return removedKeys.length;
+      } catch {
+        this._disableNative();
+      }
+    }
+
     let removed = 0;
     const now = Date.now();
     for (const [key, entry] of this.store) {
@@ -101,4 +241,13 @@ function createCache(options = {}) {
   return new LRUCache(options);
 }
 
-module.exports = { LRUCache, createCache };
+function getNativeDiagnostics() {
+  const enabled = process.env.JT_RUST_LRU_CACHE !== "0";
+  return {
+    loaded: typeof NativeLruCacheManager === "function",
+    enabled,
+    active: enabled && typeof NativeLruCacheManager === "function"
+  };
+}
+
+module.exports = { LRUCache, createCache, getNativeDiagnostics };

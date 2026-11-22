@@ -1245,6 +1245,9 @@ const nativeApi = {
   NativeJsonStoreWriter: typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function"
     ? domainCoreNative.mod.NativeJsonStoreWriter
     : null,
+  NativeLruCacheManager: typeof domainCoreNative.mod?.NativeLruCacheManager === "function"
+    ? domainCoreNative.mod.NativeLruCacheManager
+    : null,
   tryRequesterOperation,
   getRequesterGreetingDiagnostics,
   tryAntiProtectionOperation,

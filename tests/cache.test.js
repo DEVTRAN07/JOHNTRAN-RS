@@ -26,6 +26,73 @@ test("remember clears in-flight marker after loader rejection and can retry", as
   assert.equal(await cache.remember("retry", async () => "recovered"), "recovered");
 });
 
+test("Rust LRU metadata preserves JS payload identity and eviction order", t => {
+  const cache = new LRUCache({ max: 2, ttl: 1_000 });
+  if (!cache.nativeEnabled) {
+    t.skip("Rust LRU cache manager is not built or has been disabled");
+    return;
+  }
+
+  const first = { nested: { value: 1 } };
+  const second = { nested: { value: 2 } };
+  const third = { nested: { value: 3 } };
+  cache.set("a", first);
+  cache.set("b", second);
+  assert.equal(cache.get("a"), first);
+  cache.set("c", third);
+
+  assert.equal(cache.get("b"), undefined);
+  assert.equal(cache.get("a"), first);
+  assert.equal(cache.get("c"), third);
+  assert.deepEqual(cache.stats(), {
+    size: 2,
+    max: 2,
+    ttl: 1_000,
+    hits: 3,
+    misses: 1,
+    hitRate: "0.75"
+  });
+});
+
+test("Rust LRU manager keeps the exact expiry boundary and prune semantics", t => {
+  const cache = new LRUCache({ max: 2, ttl: 10 });
+  if (!cache.nativeEnabled) {
+    t.skip("Rust LRU cache manager is not built or has been disabled");
+    return;
+  }
+
+  const originalNow = Date.now;
+  let now = 100;
+  Date.now = () => now;
+  try {
+    cache.set("expires-at-110", "value");
+    now = 110;
+    assert.equal(cache.get("expires-at-110"), "value",
+      "has/get expires only when expiresAt is strictly less than now");
+    assert.equal(cache.pruneExpired(), 1,
+      "pruneExpired removes entries whose expiresAt is equal to now");
+    assert.equal(cache.get("expires-at-110"), undefined);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test("Rust LRU can be disabled without changing the JavaScript fallback", () => {
+  const previous = process.env.JT_RUST_LRU_CACHE;
+  process.env.JT_RUST_LRU_CACHE = "0";
+  try {
+    const cache = new LRUCache({ max: 1, ttl: 1_000 });
+    assert.equal(cache.nativeEnabled, false);
+    cache.set("a", 1);
+    cache.set("b", 2);
+    assert.equal(cache.get("a"), undefined);
+    assert.equal(cache.get("b"), 2);
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_LRU_CACHE;
+    else process.env.JT_RUST_LRU_CACHE = previous;
+  }
+});
+
 test("LRU cache still evicts oldest entry and respects TTL", async () => {
   const cache = new LRUCache({ max: 2, ttl: 10 });
   cache.set("a", 1); cache.set("b", 2); cache.get("a"); cache.set("c", 3);

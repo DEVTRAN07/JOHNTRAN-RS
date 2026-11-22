@@ -1,6 +1,6 @@
 use napi_derive::napi;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -1424,6 +1424,243 @@ mod native_rate_limiter_tests {
     }
 }
 
+
+#[derive(Clone, Copy)]
+struct NativeLruCacheEntry {
+    expires_at: f64,
+    version: u64,
+}
+
+struct NativeLruCacheState {
+    max_entries: usize,
+    default_ttl_ms: f64,
+    entries: HashMap<String, NativeLruCacheEntry>,
+    order: VecDeque<(String, u64)>,
+    sequence: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl NativeLruCacheState {
+    fn new(max_entries: f64, default_ttl_ms: f64) -> Self {
+        let max_entries = if !max_entries.is_finite() {
+            usize::MAX
+        } else if max_entries < 0.0 {
+            0
+        } else {
+            max_entries.floor().min(usize::MAX as f64) as usize
+        };
+        Self {
+            max_entries,
+            default_ttl_ms,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            sequence: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn next_version(&mut self) -> u64 {
+        self.sequence = self.sequence.saturating_add(1);
+        self.sequence
+    }
+
+    fn has(&mut self, key: &str, now_ms: f64) -> bool {
+        // Match the JavaScript get/has boundary: expiresAt === now is still live.
+        let expired = self.entries.get(key)
+            .map(|entry| entry.expires_at < now_ms)
+            .unwrap_or(false);
+        if expired {
+            self.entries.remove(key);
+            return false;
+        }
+        self.entries.contains_key(key)
+    }
+
+    fn get(&mut self, key: &str, now_ms: f64) -> bool {
+        if !self.has(key, now_ms) {
+            self.misses = self.misses.saturating_add(1);
+            return false;
+        }
+
+        self.hits = self.hits.saturating_add(1);
+        let version = self.next_version();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.version = version;
+        }
+        self.order.push_back((key.to_string(), version));
+        true
+    }
+
+    fn set(&mut self, key: String, ttl_ms: f64, now_ms: f64) -> Vec<String> {
+        let version = self.next_version();
+        self.entries.insert(key.clone(), NativeLruCacheEntry {
+            expires_at: now_ms + ttl_ms,
+            version,
+        });
+        self.order.push_back((key, version));
+
+        let mut evicted = Vec::new();
+        while self.entries.len() > self.max_entries {
+            let Some((oldest_key, oldest_version)) = self.order.pop_front() else {
+                break;
+            };
+            let is_current = self.entries.get(&oldest_key)
+                .map(|entry| entry.version == oldest_version)
+                .unwrap_or(false);
+            if is_current {
+                self.entries.remove(&oldest_key);
+                evicted.push(oldest_key);
+            }
+        }
+        evicted
+    }
+
+    fn invalidate(&mut self, key: &str) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        // Match the old cache contract: clear() does not reset hit/miss counters.
+    }
+
+    fn prune_expired(&mut self, now_ms: f64) -> Vec<String> {
+        // Match pruneExpired's inclusive boundary (expiresAt <= now).
+        let expired: Vec<String> = self.entries.iter()
+            .filter_map(|(key, entry)| {
+                (entry.expires_at <= now_ms).then(|| key.clone())
+            })
+            .collect();
+        for key in &expired {
+            self.entries.remove(key);
+        }
+        expired
+    }
+
+    fn stats_json(&self) -> String {
+        let total = self.hits.saturating_add(self.misses);
+        let hit_rate = if total > 0 {
+            format!("{:.2}", self.hits as f64 / total as f64)
+        } else {
+            "0".to_string()
+        };
+        json!({
+            "size": self.entries.len(),
+            "max": self.max_entries,
+            "ttl": self.default_ttl_ms,
+            "hits": self.hits,
+            "misses": self.misses,
+            "hitRate": hit_rate
+        }).to_string()
+    }
+}
+
+#[napi]
+pub struct NativeLruCacheManager {
+    state: Mutex<NativeLruCacheState>,
+}
+
+#[napi]
+impl NativeLruCacheManager {
+    #[napi(constructor)]
+    pub fn new(max_entries: f64, default_ttl_ms: f64) -> Self {
+        Self {
+            state: Mutex::new(NativeLruCacheState::new(max_entries, default_ttl_ms)),
+        }
+    }
+
+    #[napi]
+    pub fn has(&self, key: String, now_ms: f64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.has(&key, now_ms)
+    }
+
+    #[napi]
+    pub fn get(&self, key: String, now_ms: f64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.get(&key, now_ms)
+    }
+
+    #[napi]
+    pub fn set(&self, key: String, ttl_ms: f64, now_ms: f64) -> Vec<String> {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.set(key, ttl_ms, now_ms)
+    }
+
+    #[napi]
+    pub fn invalidate(&self, key: String) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.invalidate(&key)
+    }
+
+    #[napi]
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.clear();
+    }
+
+    #[napi(js_name = "pruneExpired")]
+    pub fn prune_expired(&self, now_ms: f64) -> Vec<String> {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.prune_expired(now_ms)
+    }
+
+    #[napi]
+    pub fn stats(&self) -> String {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.stats_json()
+    }
+}
+
+#[cfg(test)]
+mod native_lru_cache_tests {
+    use super::*;
+
+    #[test]
+    fn get_refreshes_lru_order_and_set_evicts_the_oldest_live_entry() {
+        let mut cache = NativeLruCacheState::new(2.0, 1_000.0);
+        assert!(cache.set("a".to_string(), 1_000.0, 100.0).is_empty());
+        assert!(cache.set("b".to_string(), 1_000.0, 100.0).is_empty());
+        assert!(cache.get("a", 101.0));
+        assert_eq!(cache.set("c".to_string(), 1_000.0, 102.0), vec!["b"]);
+        assert!(cache.has("a", 103.0));
+        assert!(!cache.has("b", 103.0));
+        assert!(cache.has("c", 103.0));
+    }
+
+    #[test]
+    fn expiry_preserves_strict_get_boundary_and_inclusive_prune_boundary() {
+        let mut cache = NativeLruCacheState::new(4.0, 10.0);
+        cache.set("edge".to_string(), 10.0, 100.0);
+        assert!(cache.has("edge", 110.0), "has/get use expiresAt < now");
+        assert_eq!(cache.prune_expired(110.0), vec!["edge"]);
+        assert!(!cache.has("edge", 110.0));
+    }
+
+    #[test]
+    fn clear_keeps_hit_and_miss_counters_and_stats_format() {
+        let mut cache = NativeLruCacheState::new(2.0, 1_000.0);
+        cache.set("a".to_string(), 1_000.0, 100.0);
+        assert!(cache.get("a", 101.0));
+        assert!(!cache.get("missing", 101.0));
+        cache.clear();
+        let stats: Value = serde_json::from_str(&cache.stats_json()).unwrap();
+        assert_eq!(stats["size"], 0);
+        assert_eq!(stats["hits"], 1);
+        assert_eq!(stats["misses"], 1);
+        assert_eq!(stats["hitRate"], "0.50");
+    }
+
+    #[test]
+    fn zero_capacity_evicts_the_inserted_key() {
+        let mut cache = NativeLruCacheState::new(0.0, 1_000.0);
+        assert_eq!(cache.set("a".to_string(), 1_000.0, 100.0), vec!["a"]);
+        assert!(!cache.has("a", 101.0));
+    }
+}
 
 #[napi(object)]
 pub struct SoundCloudScriptSource {
