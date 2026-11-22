@@ -130,6 +130,21 @@ fn valid_code(code: &str) -> bool {
     code.len() == 5 && code.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+fn generate_game_token() -> Result<String, String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|error| format!("không thể tạo mã phiên Tiến Lên: {error}"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15]
+    ))
+}
+
 fn clean_name(value: &Value, fallback: &str) -> String {
     let raw = value.as_str().unwrap_or(fallback);
     raw.chars()
@@ -1536,6 +1551,23 @@ fn restore_room(saved: &Value, expected_thread: &str, now: i64) -> Option<Value>
 }
 
 impl TlmnServiceStore {
+    fn generate_room_code(&self) -> Result<String, String> {
+        // Rejection sampling avoids modulo bias across the 90,000 valid room codes.
+        let range = (u32::MAX as u64) + 1;
+        let upper = 90_000_u64;
+        let accepted_limit = range - (range % upper);
+        for _ in 0..256 {
+            let mut bytes = [0_u8; 4];
+            getrandom::getrandom(&mut bytes)
+                .map_err(|error| format!("không thể tạo mã phòng Tiến Lên: {error}"))?;
+            let sample = u32::from_ne_bytes(bytes) as u64;
+            if sample >= accepted_limit { continue; }
+            let code = format!("{:05}", 10_000 + (sample % upper));
+            if !self.threads_by_code.contains_key(&code) { return Ok(code); }
+        }
+        Err("không thể tạo mã phòng Tiến Lên không trùng".to_string())
+    }
+
     fn remove_room(&mut self, thread_id: &str) -> Option<Value> {
         let room = self.rooms_by_group.remove(thread_id)?;
         self.threads_by_code.remove(&text(&room, "id"));
@@ -1591,10 +1623,27 @@ impl TlmnServiceStore {
                     self.remove_room(&thread_id);
                 }
 
-                let id = text(&payload, "id").trim().to_string();
+                let requested_id = text(&payload, "id").trim().to_string();
+                let id = if requested_id.is_empty() {
+                    match self.generate_room_code() {
+                        Ok(code) => code,
+                        Err(_) => return Ok(fail("RANDOM_GENERATION_FAILED")),
+                    }
+                } else {
+                    requested_id
+                };
                 if !valid_code(&id) || self.threads_by_code.contains_key(&id) {
                     return Ok(fail("CODE_COLLISION"));
                 }
+                let requested_token = text(&payload, "gameToken").trim().to_string();
+                let game_token = if requested_token.is_empty() {
+                    match generate_game_token() {
+                        Ok(token) => token,
+                        Err(_) => return Ok(fail("RANDOM_GENERATION_FAILED")),
+                    }
+                } else {
+                    requested_token
+                };
                 let bet_raw = integer(&payload, "bet", 5_000);
                 let bet = (if bet_raw == 0 { 5_000 } else { bet_raw }).max(1_000);
                 let requested_mode = text(&payload, "mode");
@@ -1610,7 +1659,7 @@ impl TlmnServiceStore {
                 let created_at = integer(&payload, "now", 0);
                 let room = json!({
                     "id": id,
-                    "gameToken": text(&payload, "gameToken"),
+                    "gameToken": game_token,
                     "threadId": thread_id,
                     "ownerId": owner_id,
                     "ownerName": text(&owner, "name"),
@@ -2059,7 +2108,36 @@ mod tests {
     }
 
     #[test]
-    fn creates_and_joins_room_with_ai_and_previous_winner_metadata() {
+    fn creates_and_joins_room_with_ai_and_previous_winner_metadata() {    #[test]
+    fn creates_unique_room_codes_and_uuid_tokens_inside_rust() {
+        let mut store = TlmnServiceStore::default();
+        let mut codes = HashSet::new();
+        let mut tokens = HashSet::new();
+        for index in 0..32 {
+            let thread_id = format!("tlmn-generated-{index}");
+            let result = store.execute("create", json!({
+                "threadId": thread_id,
+                "owner": {"uid": format!("owner-{index}"), "name": "Owner"},
+                "now": 1_000_i64 + index as i64
+            })).unwrap();
+            assert_eq!(result["ok"], true);
+            let room = &result["state"];
+            let code = text(room, "id");
+            let token = text(room, "gameToken");
+            assert!(valid_code(&code));
+            assert!(codes.insert(code));
+            assert_eq!(token.len(), 36);
+            assert_eq!(&token[8..9], "-");
+            assert_eq!(&token[13..14], "-");
+            assert_eq!(&token[18..19], "-");
+            assert_eq!(&token[23..24], "-");
+            assert_eq!(&token[14..15], "4");
+            assert!(matches!(&token[19..20], "8" | "9" | "a" | "b"));
+            assert!(tokens.insert(token));
+        }
+    }
+
+
         let mut store = TlmnServiceStore::default();
         let created = create(&mut store, "tlmn-a", "12345");
         assert_eq!(created["ok"], true);

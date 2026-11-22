@@ -1,7 +1,5 @@
 "use strict";
 
-const crypto = require("node:crypto");
-
 function createTlmnRustAdapter(legacy, nativeCore) {
   const { roomsByGroup, roomsByCode, timers } = legacy;
   const legacyRemoveRoom = legacy.removeRoom;
@@ -150,13 +148,6 @@ function createTlmnRustAdapter(legacy, nativeCore) {
       : Array.isArray(room.results) ? room.results : [];
   }
 
-  function makeCode() {
-    let code;
-    do { code = String(crypto.randomInt(10000, 100000)); }
-    while (roomsByCode.has(code));
-    return code;
-  }
-
   function create(threadId, owner, options = {}) {
     const groupId = String(threadId || "");
     if (!groupId || !owner?.uid) return { ok: false, code: "INVALID_INPUT" };
@@ -165,10 +156,10 @@ function createTlmnRustAdapter(legacy, nativeCore) {
       syncRoom(existing);
       return { ok: false, code: "ROOM_EXISTS", room: snapshot(existing), state: existing };
     }
-    const id = String(options.code || makeCode()).trim();
+    const id = options.code == null ? "" : String(options.code).trim();
     const bet = Math.max(1000, Math.floor(Number(options.bet) || 5000));
     const mode = options.mode === "demla" ? "demla" : "nhatnhi";
-    const gameToken = String(options.gameToken || crypto.randomUUID());
+    const gameToken = String(options.gameToken || "");
     const previousWinnerUid = String(options.previousWinnerUid || "");
     const result = invoke("create", {
       threadId: groupId,

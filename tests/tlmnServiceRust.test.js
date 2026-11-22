@@ -599,3 +599,29 @@ test("Tiến Lên Rust practice deal preserves the fixed winner hand and deals r
   assert.equal(new Set([...room.hands.owner, ...room.hands.opponent].map(card => card.id)).size, 26);
   game.removeRoom(threadId);
 });
+
+test("Tiến Lên Rust service generates room codes and UUID game tokens", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const suffix = Date.now();
+  const firstThread = "tlmn-rust-generated-identifiers-a-" + suffix;
+  const secondThread = "tlmn-rust-generated-identifiers-b-" + suffix;
+  const first = game.create(firstThread, { uid: "p1", name: "Player 1" });
+  const second = game.create(secondThread, { uid: "p2", name: "Player 2" });
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+
+  for (const room of [first.state, second.state]) {
+    assert.match(room.id, /^\d{5}$/);
+    assert.match(room.gameToken, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  }
+  assert.notEqual(first.state.id, second.state.id);
+  assert.notEqual(first.state.gameToken, second.state.gameToken);
+
+  game.removeRoom(firstThread);
+  game.removeRoom(secondThread);
+});
