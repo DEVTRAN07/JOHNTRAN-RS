@@ -229,6 +229,46 @@ fn pass_room(room: &mut Value, actor: &str) -> Value {
 }
 
 
+
+fn timeout_room(room: &mut Value, actor: &str) -> Value {
+    if boolean(room, "cancelPending") { return fail("CANCEL_PENDING"); }
+    if text(room, "status") != "playing" { return fail("NO_GAME"); }
+
+    let pass_result = pass_room(room, actor);
+    if pass_result.get("ok").and_then(Value::as_bool) == Some(true) {
+        let mut result = pass_result;
+        if let Some(object) = result.as_object_mut() {
+            object.insert("action".to_string(), json!("pass"));
+            object.insert("timedOut".to_string(), json!(true));
+        }
+        return result;
+    }
+    if pass_result.get("code").and_then(Value::as_str) != Some("CANNOT_PASS_ON_LEAD") {
+        return pass_result;
+    }
+    if text(room, "turnUid") != actor {
+        return fail("NO_GAME");
+    }
+
+    let hand = cards_from_value(
+        room.get("hands").and_then(|hands| hands.get(actor)).unwrap_or(&Value::Null)
+    );
+    let sorted = super::tlmn_sort_hand_inner(hand);
+    let Some(card) = sorted.first().cloned() else {
+        return fail("NO_VALID_CARD");
+    };
+    let played = play_room(room, actor, vec![card]);
+    if played.get("ok").and_then(Value::as_bool) != Some(true) {
+        return played;
+    }
+    let mut result = played;
+    if let Some(object) = result.as_object_mut() {
+        object.insert("action".to_string(), json!("play"));
+        object.insert("timedOut".to_string(), json!(true));
+    }
+    result
+}
+
 fn cards_from_value(value: &Value) -> Vec<super::SamCard> {
     value.as_array().map(|cards| cards.iter().filter_map(|card| {
         Some(super::SamCard {
@@ -1086,6 +1126,16 @@ impl TlmnServiceStore {
                     return Ok(fail("NO_ROOM"));
                 };
                 let result = finish_room(&mut room, integer(&payload, "now", 0));
+                if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                    self.save_room(room);
+                }
+                Ok(result)
+            }
+            "timeout" => {
+                let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
+                    return Ok(fail("NO_GAME"));
+                };
+                let result = timeout_room(&mut room, &text(&payload, "uid"));
                 if result.get("ok").and_then(Value::as_bool) == Some(true) {
                     self.save_room(room);
                 }

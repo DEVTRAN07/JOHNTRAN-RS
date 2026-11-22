@@ -237,3 +237,80 @@ test("Tiến Lên finalization and settlement are delegated to Rust", t => {
   game.removeRoom(threadId);
 });
 
+test("Tiến Lên timeout auto-passes a response and auto-plays the lowest lead card in Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const passThread = "tlmn-rust-timeout-pass-" + Date.now();
+  const passRoom = game.create(passThread, { uid: "p1" });
+  assert.equal(passRoom.ok, true);
+  game.join(passThread, passRoom.state.id, { uid: "p2" });
+  const responseRoom = game.get(passThread);
+  responseRoom.status = "playing";
+  responseRoom.activeUids = ["p1", "p2"];
+  responseRoom.hands = {
+    p1: [{ rank: 3, suit: "b", id: "3b" }],
+    p2: [{ rank: 4, suit: "b", id: "4b" }, { rank: 6, suit: "b", id: "6b" }]
+  };
+  responseRoom.turnUid = "p2";
+  responseRoom.lastPlayerUid = "p1";
+  responseRoom.currentCombo = {
+    type: "single", length: 1, mainRank: 3,
+    cards: [{ rank: 3, suit: "b", id: "3b" }]
+  };
+  responseRoom.lastPlay = { uid: "p1", cards: [{ rank: 3, suit: "b", id: "3b" }] };
+  game.serialize(responseRoom);
+  const passed = game.timeoutTurn(passThread, "p2");
+  assert.equal(passed.ok, true);
+  assert.equal(passed.action, "pass");
+  assert.equal(passed.timedOut, true);
+  assert.equal(responseRoom.turnUid, "p1");
+  assert.equal(responseRoom.currentCombo, null);
+  game.removeRoom(passThread);
+
+  const leadThread = "tlmn-rust-timeout-play-" + Date.now();
+  const leadCreated = game.create(leadThread, { uid: "p1" });
+  assert.equal(leadCreated.ok, true);
+  game.join(leadThread, leadCreated.state.id, { uid: "p2" });
+  const leadRoom = game.get(leadThread);
+  leadRoom.status = "playing";
+  leadRoom.activeUids = ["p1", "p2"];
+  leadRoom.hands = {
+    p1: [{ rank: 5, suit: "b", id: "5b" }, { rank: 3, suit: "b", id: "3b" }],
+    p2: [{ rank: 4, suit: "b", id: "4b" }]
+  };
+  leadRoom.turnUid = "p1";
+  leadRoom.lastPlayerUid = null;
+  leadRoom.currentCombo = null;
+  leadRoom.lastPlay = null;
+  leadRoom.passed.clear();
+  game.serialize(leadRoom);
+  const played = game.timeoutTurn(leadThread, "p1");
+  assert.equal(played.ok, true);
+  assert.equal(played.action, "play");
+  assert.equal(played.timedOut, true);
+  assert.equal(played.combo.cards[0].id, "3b");
+  assert.equal(leadRoom.hands.p1.length, 1);
+  assert.equal(leadRoom.turnUid, "p2");
+  game.removeRoom(leadThread);
+});
+
+test("Tiến Lên timeout refuses to act while escrow cancellation is pending", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "tlmn-rust-timeout-cancel-" + Date.now();
+  const created = game.create(threadId, { uid: "p1" });
+  assert.equal(created.ok, true);
+  const room = game.get(threadId);
+  room.status = "finished";
+  room.cancelPending = true;
+  game.serialize(room);
+  assert.equal(game.timeoutTurn(threadId, "p1").code, "CANCEL_PENDING");
+  game.removeRoom(threadId);
+});

@@ -309,6 +309,35 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     };
   }
 
+  function timeoutTurn(threadId, uid) {
+    const key = String(threadId || "");
+    const room = get(key);
+    if (!room) return { ok: false, code: "NO_GAME" };
+    if (room.cancelPending) return { ok: false, code: "CANCEL_PENDING" };
+    syncRoom(room);
+    const result = applyResult(invoke("timeout", {
+      threadId: key, uid: String(uid || "")
+    }), room);
+    if (!result?.ok) return result;
+
+    const finishThreeSpades = Boolean(result.finishThreeSpades);
+    const finishReason = result.finishReason;
+    if (finishThreeSpades || finishReason) {
+      delete result.finishThreeSpades;
+      delete result.finishReason;
+      const results = finishRoom(room);
+      syncRoom(room);
+      return {
+        ...result,
+        finished: true,
+        results,
+        room: snapshot(room),
+        state: room
+      };
+    }
+    return result;
+  }
+
   function play(threadId, uid, input) {
     const key = String(threadId || "");
     const room = get(key);
@@ -487,6 +516,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     start,
     play,
     pass,
+    timeoutTurn,
     updateBet,
     updateMode,
     clearTimer,
