@@ -135,16 +135,18 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
     const timer = setTimeout(() => {
       if (timers.get(key) !== timer) return;
       timers.delete(key);
-      const current = get(key);
-      if (!current || current.status !== "active" ||
-          current._generation !== expectedGeneration ||
-          current.moves !== expectedMoves ||
-          current.turnSymbol !== symbol ||
-          current.turnUid !== player.uid) return;
+      const timeoutSnapshot = run("validate_turn_timeout", {
+        threadId: key,
+        expectedGeneration,
+        expectedMoves,
+        expectedSymbol: symbol,
+        expectedUid: String(player.uid)
+      }, false);
+      if (!timeoutSnapshot?.session) return;
       Promise.resolve(onTimeout?.({
-        session: current,
-        player: current.players?.[symbol] || player,
-        symbol
+        session: timeoutSnapshot.session,
+        player: timeoutSnapshot.player || player,
+        symbol: timeoutSnapshot.symbol || symbol
       })).catch(() => {});
     }, MOVE_TIMEOUT_MS);
     timer.unref?.();
@@ -162,10 +164,10 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
     const timer = setTimeout(() => {
       if (timers.get(key) !== timer) return;
       timers.delete(key);
-      const current = get(key);
-      if (!current || current.status !== "waiting" ||
-          current._generation !== expectedGeneration) return;
-      const expiredSession = run("expire_lobby", { threadId: key });
+      const expiredSession = run("expire_lobby", {
+        threadId: key,
+        expectedGeneration
+      });
       if (!expiredSession) return;
       Promise.resolve(onTimeout?.({ session: expiredSession })).catch(() => {});
     }, LOBBY_TIMEOUT_MS);

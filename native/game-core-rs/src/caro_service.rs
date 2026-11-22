@@ -364,6 +364,46 @@ impl CaroServiceStore {
                 let thread_id = string_field(&payload, "threadId", "");
                 Ok(json!(self.sessions.remove(&thread_id).is_some()))
             }
+            "validate_turn_timeout" => {
+                let thread_id = string_field(&payload, "threadId", "");
+                let Some(session) = self.sessions.get(&thread_id) else {
+                    return Ok(Value::Null);
+                };
+                if session_status(session) != "active" {
+                    return Ok(Value::Null);
+                }
+
+                let expected_generation = payload.get("expectedGeneration").and_then(Value::as_u64);
+                let actual_generation = session.get("_generation").and_then(Value::as_u64);
+                let expected_moves = payload.get("expectedMoves").and_then(Value::as_u64);
+                let actual_moves = session.get("moves").and_then(Value::as_u64);
+                let expected_symbol = string_field(&payload, "expectedSymbol", "");
+                let expected_uid = string_field(&payload, "expectedUid", "");
+
+                if expected_generation.is_none() || actual_generation != expected_generation ||
+                    expected_moves.is_none() || actual_moves != expected_moves ||
+                    expected_symbol.is_empty() || expected_uid.is_empty() ||
+                    string_field(session, "turnSymbol", "") != expected_symbol ||
+                    string_field(session, "turnUid", "") != expected_uid
+                {
+                    return Ok(Value::Null);
+                }
+
+                let Some(current_player) = player_at(session, &expected_symbol) else {
+                    return Ok(Value::Null);
+                };
+                if current_player.get("kind").and_then(Value::as_str) != Some("human") ||
+                    current_player.get("uid").and_then(Value::as_str) != Some(expected_uid.as_str())
+                {
+                    return Ok(Value::Null);
+                }
+
+                Ok(json!({
+                    "session": session,
+                    "player": current_player,
+                    "symbol": expected_symbol
+                }))
+            }
             "expire_lobby" => {
                 let thread_id = string_field(&payload, "threadId", "");
                 let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
@@ -371,6 +411,12 @@ impl CaroServiceStore {
                 };
                 if session_status(&session) != "waiting" {
                     return Ok(Value::Null);
+                }
+                if let Some(expected_generation) = payload.get("expectedGeneration").and_then(Value::as_u64) {
+                    let actual_generation = session.get("_generation").and_then(Value::as_u64);
+                    if actual_generation != Some(expected_generation) {
+                        return Ok(Value::Null);
+                    }
                 }
                 session["status"] = json!("ended");
                 self.save(session.clone());
@@ -480,6 +526,67 @@ mod tests {
         }));
         assert_eq!(resigned["winnerSymbol"], "X");
         assert_eq!(resigned["reason"], "resign");
+    }
+
+    #[test]
+    fn turn_timeout_snapshot_is_validated_by_rust_against_generation_and_turn() {
+        let mut store = CaroServiceStore::default();
+        create_pvp(&mut store, "group-timeout", "X");
+        execute(&mut store, "join", json!({
+            "threadId": "group-timeout", "uid": "guest", "name": "Guest", "now": 20
+        }));
+
+        let session = execute(&mut store, "get", json!({ "threadId": "group-timeout" }));
+        let generation = session["_generation"].as_u64().unwrap();
+        let snapshot_payload = json!({
+            "threadId": "group-timeout",
+            "expectedGeneration": generation,
+            "expectedMoves": 0,
+            "expectedSymbol": "X",
+            "expectedUid": "host"
+        });
+        let snapshot = execute(&mut store, "validate_turn_timeout", snapshot_payload.clone());
+        assert_eq!(snapshot["session"]["status"], "active");
+        assert_eq!(snapshot["player"]["uid"], "host");
+        assert_eq!(snapshot["symbol"], "X");
+
+        execute(&mut store, "move", json!({
+            "threadId": "group-timeout", "uid": "host", "cellNumber": 1, "now": 21
+        }));
+        assert!(execute(&mut store, "validate_turn_timeout", snapshot_payload).is_null());
+    }
+
+    #[test]
+    fn lobby_expiry_rejects_a_stale_generation_after_room_replacement() {
+        let mut store = CaroServiceStore::default();
+        create_pvp(&mut store, "group-lobby-generation", "X");
+        let old = execute(&mut store, "get", json!({
+            "threadId": "group-lobby-generation"
+        }));
+        let old_generation = old["_generation"].as_u64().unwrap();
+
+        execute(&mut store, "stop", json!({ "threadId": "group-lobby-generation", "now": 20 }));
+        create_pvp(&mut store, "group-lobby-generation", "O");
+        let current = execute(&mut store, "get", json!({
+            "threadId": "group-lobby-generation"
+        }));
+        let current_generation = current["_generation"].as_u64().unwrap();
+        assert_ne!(old_generation, current_generation);
+
+        let stale = execute(&mut store, "expire_lobby", json!({
+            "threadId": "group-lobby-generation",
+            "expectedGeneration": old_generation
+        }));
+        assert!(stale.is_null());
+        assert_eq!(execute(&mut store, "get", json!({
+            "threadId": "group-lobby-generation"
+        }))["status"], "waiting");
+
+        let expired = execute(&mut store, "expire_lobby", json!({
+            "threadId": "group-lobby-generation",
+            "expectedGeneration": current_generation
+        }));
+        assert_eq!(expired["status"], "ended");
     }
 
     #[test]
