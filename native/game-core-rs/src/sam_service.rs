@@ -1,4 +1,4 @@
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -36,10 +36,6 @@ fn bool_value(value: &Value, key: &str) -> bool {
 
 fn array(value: &Value, key: &str) -> Vec<Value> {
     value.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
-}
-
-fn contains_string(values: &[Value], needle: &str) -> bool {
-    values.iter().any(|value| value.as_str() == Some(needle))
 }
 
 fn card_from_value(value: &Value) -> Option<super::SamCard> {
@@ -145,6 +141,7 @@ fn room_snapshot(room: &Value) -> Value {
 
 fn success_room(room: &Value, extra: Value) -> Value {
     let mut output = extra.as_object().cloned().unwrap_or_default();
+    output.entry("ok".to_string()).or_insert(json!(true));
     output.insert("room".to_string(), room_snapshot(room));
     output.insert("state".to_string(), room.clone());
     Value::Object(output)
