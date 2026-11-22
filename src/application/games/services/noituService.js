@@ -194,7 +194,8 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
   function checkSoloTurn(threadId, token, now = Date.now()) {
     const key = String(threadId);
     const session = get(key);
-    const legacyEndsAt = Number.isFinite(Number(session?.soloTurnEndsAt))
+    const legacyEndsAt = session?.soloTurnEndsAt != null &&
+      Number.isFinite(Number(session.soloTurnEndsAt))
       ? Number(session.soloTurnEndsAt)
       : undefined;
     return invoke("solo_check_turn", {
@@ -208,10 +209,12 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
   function setSoloProcessing(threadId, processing) {
     const key = String(threadId);
     const session = get(key);
-    const legacyWrongAttempts = Number.isFinite(Number(session?.soloWrongAttempts))
+    const legacyWrongAttempts = session?.soloWrongAttempts != null &&
+      Number.isFinite(Number(session.soloWrongAttempts))
       ? Number(session.soloWrongAttempts)
       : undefined;
-    const legacyEndsAt = Number.isFinite(Number(session?.soloTurnEndsAt))
+    const legacyEndsAt = session?.soloTurnEndsAt != null &&
+      Number.isFinite(Number(session.soloTurnEndsAt))
       ? Number(session.soloTurnEndsAt)
       : undefined;
     const response = invoke("solo_set_processing", {
@@ -227,7 +230,8 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
   function registerSoloMistake(threadId, maxWrong = 3) {
     const key = String(threadId);
     const session = get(key);
-    const legacyWrongAttempts = Number.isFinite(Number(session?.soloWrongAttempts))
+    const legacyWrongAttempts = session?.soloWrongAttempts != null &&
+      Number.isFinite(Number(session.soloWrongAttempts))
       ? Number(session.soloWrongAttempts)
       : undefined;
     const response = invoke("solo_register_mistake", {

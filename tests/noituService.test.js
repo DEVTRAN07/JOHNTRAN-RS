@@ -114,6 +114,7 @@ test("Rust Nối Từ service owns Solo turn deadlines, stale timer tokens, proc
   assert.equal(game.checkSoloTurn(threadId, 2, 61_999).expired, false);
   assert.equal(game.checkSoloTurn(threadId, 2, 62_000).expired, true);
 
+  game.update(threadId, { soloWrongAttempts: 0 });
   const mistakes = [1, 2, 3].map(() => game.registerSoloMistake(threadId, 3));
   assert.deepEqual(mistakes.map(item => item.wrongAttempts), [1, 2, 3]);
   assert.deepEqual(mistakes.map(item => item.lost), [false, false, true]);
@@ -148,6 +149,9 @@ test("Rust Nối Từ service creates the complete Solo session atomically", t =
   assert.equal(session.soloWrongAttempts, 0);
   assert.equal(session.soloTurnToken, 0);
   assert.equal(session.processing, false);
+  const unscheduledTurn = game.checkSoloTurn(threadId, 0, 600);
+  assert.equal(unscheduledTurn.current, true);
+  assert.equal(unscheduledTurn.expired, false, "null deadline means the host has not scheduled a Solo timer yet");
 
   const duplicate = game.createSoloSession(threadId, "another-human", "Other", { random: () => 0 });
   assert.equal(duplicate.ok, false);
