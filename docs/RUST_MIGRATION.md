@@ -14,7 +14,7 @@
 
 ## 2. Hiện trạng
 
-Phân loại vai trò bot trong nhóm (owner/deputy/member/unknown) đã chuyển sang Rust domain-core; JavaScript giữ cache theo phiên và I/O gọi Zalo getGroupInfo.
+Phân loại vai trò bot trong nhóm và quyết định tri-state admin từ metadata nhóm đã cache đã chuyển sang Rust domain-core; JavaScript giữ WeakMap cache theo phiên, TTL, coalescing request, timeout và I/O gọi Zalo getGroupInfo.
 
 Repository hiện có các mảnh Rust trong native/ và rust/, nhưng entrypoint và vòng đời bot vẫn là Node.js:
 

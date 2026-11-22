@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const nativeCore = require("../native");
 const { getGroupAdminState } = require("../core/runtime/groupAdmin");
 const autokick = require("../plugins/commands/autokick");
 const guard = require("../plugins/events/guard");
@@ -32,6 +33,46 @@ test("group-admin lookup returns unknown for partial metadata or API failures", 
   assert.equal(await getGroupAdminState({
     async getGroupInfo() { throw new Error("Zalo unavailable"); }
   }, "group", "member"), null);
+});
+
+test("cached group-admin tri-state resolution matches Rust and JavaScript fallback", async () => {
+  const previous = process.env.JT_RUST_GROUP_STATE;
+  const modes = nativeCore.getGroupStateDiagnostics().active ? [true, false] : [false];
+  const expected = [true, true, false, null, null];
+
+  async function collect(useRust) {
+    if (useRust) delete process.env.JT_RUST_GROUP_STATE;
+    else process.env.JT_RUST_GROUP_STATE = "0";
+
+    const entries = {
+      owner: { creatorId: "target", adminIds: [] },
+      deputy: { creatorId: "owner", adminIds: ["target"] },
+      member: { creatorId: "owner", adminIds: ["admin"] },
+      partial: { creatorId: "owner" }
+    };
+    const api = {
+      async getGroupInfo(groupId) {
+        return {
+          gridInfoMap: entries[groupId] ? { [groupId]: entries[groupId] } : {}
+        };
+      }
+    };
+    const results = [];
+    for (const groupId of ["owner", "deputy", "member", "partial", "missing"]) {
+      results.push(await getGroupAdminState(api, groupId, "target"));
+    }
+    return results;
+  }
+
+  try {
+    const outputs = [];
+    for (const useRust of modes) outputs.push(await collect(useRust));
+    for (const result of outputs) assert.deepEqual(result, expected);
+    if (outputs.length === 2) assert.deepEqual(outputs[0], outputs[1]);
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_GROUP_STATE;
+    else process.env.JT_RUST_GROUP_STATE = previous;
+  }
 });
 
 test("autokick does not warn or kick when group-admin status is unknown", async () => {

@@ -1,5 +1,7 @@
 "use strict";
 
+const nativeCore = require("../../native");
+
 // Five-second cache balances lower API pressure with prompt visibility of role changes.
 const ADMIN_CACHE_TTL_MS = 5000;
 const UNKNOWN_CACHE_TTL_MS = 1000;
@@ -70,7 +72,7 @@ function remember(state, groupId, group, now = Date.now()) {
   return entry;
 }
 
-function resolveState(entry, userId) {
+function resolveStateFallback(entry, userId) {
   const group = entry?.group;
   if (!group) return null;
   const uid = String(userId);
@@ -78,6 +80,28 @@ function resolveState(entry, userId) {
   if (Array.isArray(group.adminIds) && group.adminIds.includes(uid)) return true;
   if (group.creatorId != null && Array.isArray(group.adminIds)) return false;
   return null;
+}
+
+function resolveState(entry, userId) {
+  const group = entry?.group;
+  if (!group) return null;
+  const uid = String(userId);
+  const creatorPresent = group.creatorId != null;
+  const adminsPresent = Array.isArray(group.adminIds);
+  const result = nativeCore.tryGroupStateOperation("group_classify_bot_role", [
+    true,
+    creatorPresent,
+    creatorPresent ? String(group.creatorId) : "",
+    adminsPresent,
+    adminsPresent ? group.adminIds.map(String) : [],
+    uid
+  ]);
+  if (result.used) {
+    if (result.value === "owner" || result.value === "deputy") return true;
+    if (result.value === "member") return false;
+    if (result.value === "unknown") return null;
+  }
+  return resolveStateFallback(entry, userId);
 }
 
 /**
