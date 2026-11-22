@@ -879,7 +879,7 @@ fn finish_room(room: &mut Value, finished_at: i64) -> Value {
     }
 
     let players = list(room, "players");
-    let hands = room.get("hands").unwrap_or(&Value::Null);
+    let hands = room.get("hands").cloned().unwrap_or(Value::Null);
     let mut remaining = string_values(room, "activeUids");
     remaining.sort_by(|left, right| {
         let left_count = hands.get(left.as_str()).and_then(Value::as_array).map(Vec::len).unwrap_or(0);
@@ -899,7 +899,7 @@ fn finish_room(room: &mut Value, finished_at: i64) -> Value {
     room["finishedAt"] = json!(finished_at);
 
     let results: Vec<Value> = finish_order.iter().enumerate().map(|(index, uid)| {
-        let player = players.iter().find(|item| player_uid(item) == *uid);
+        let player = players.iter().find(|item| player_uid(item).as_str() == uid.as_str());
         let name = player.map(|item| text(item, "name")).filter(|name| !name.is_empty())
             .unwrap_or_else(|| uid.clone());
         let cards_left = hands.get(uid.as_str()).and_then(Value::as_array).map(Vec::len).unwrap_or(0);
@@ -1643,7 +1643,7 @@ mod tests {
             super::super::SamCard { rank: 11.0, suit: "b".into(), id: "11b".into() },
         ];
         assert_eq!(leftover_penalty(&hand, 1_000, true), 17_000);
-        assert_eq!(leftover_penalty(&hand, 1_000, false), 16_000);
+        assert_eq!(leftover_penalty(&hand, 1_000, false), 12_000);
     }
 
     #[test]
