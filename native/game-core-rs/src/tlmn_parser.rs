@@ -45,7 +45,6 @@ fn select_by_rank(hand: &[SamCard], rank: u32, count: usize) -> Vec<SamCard> {
         .filter(|card| card.rank == rank as f64)
         .cloned()
         .collect();
-    tlmn_sort_hand_inner(selected.clone());
     selected = tlmn_sort_hand_inner(selected);
     if selected.len() > count {
         selected.drain(0..selected.len() - count);
@@ -247,7 +246,10 @@ pub(crate) fn parse_play_text(hand: &[SamCard], input: &str) -> Value {
             .collect();
         selected = tlmn_sort_hand_inner(selected);
         return if selected.len() >= 3 {
-            success(selected.into_iter().rev().take(3).collect())
+            {
+                let start = selected.len() - 3;
+                success(selected.drain(start..).collect())
+            }
         } else {
             error("NOT_ENOUGH_CARDS")
         };
@@ -341,7 +343,11 @@ mod tests {
 
         let triple = parse_play_text(&hand, "sam co 3");
         assert_eq!(triple["ok"], true);
-        assert_eq!(triple["cards"].as_array().unwrap().len(), 3);
+        let triple_ids: Vec<&str> = triple["cards"].as_array().unwrap()
+            .iter().map(|card| card["id"].as_str().unwrap()).collect();
+        let expected_triple_ids: Vec<String> = select_by_rank(&hand, 3, 3)
+            .iter().map(|card| card.id.clone()).collect();
+        assert_eq!(triple_ids, expected_triple_ids.iter().map(String::as_str).collect::<Vec<_>>());
 
         let pair_run = parse_play_text(&hand, "3dt");
         assert_eq!(pair_run["ok"], true);
