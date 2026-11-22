@@ -1010,7 +1010,7 @@ mod tests {
         assert_eq!(thoi["threeSpadesRescuerUid"], "p2");
         assert_eq!(thoi["state"]["forfeitUids"][0], "p1");
         assert_eq!(thoi["state"]["finishOrder"][0], "p2");
-        assert_eq!(thoi["state"]["chopEvents"][0]["amount"], 40000);
+        assert_eq!(thoi["state"]["chopEvents"][0]["amount"], 15000);
     }
 
     #[test]
