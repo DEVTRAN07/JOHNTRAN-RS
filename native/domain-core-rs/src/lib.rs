@@ -473,7 +473,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn command_alias_index_normalizes_aliases_and_tracks_conflict_insertion_order() {
         let input = json!([
             {"owner":0,"aliases":[" First Conflict ","safe","duplicate",""]},
@@ -524,6 +523,7 @@ mod tests {
     }
 
 
+    #[test]
     fn command_alias_index_ignores_non_string_empty_aliases_and_bad_descriptors() {
         let input = json!([
             {"owner":0,"aliases":["  ","help",null,10]},
