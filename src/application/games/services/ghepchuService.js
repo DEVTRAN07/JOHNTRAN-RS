@@ -57,7 +57,9 @@ const PREFIXES = Object.freeze([
   "mưa", "nắng", "gió", "bão", "mây", "sấm", "chớp", "lửa", "đá", "cát"
 ]);
 
-let nativeCore = null;\n\nconst sessions = new Map();
+let nativeCore = null;
+
+const sessions = new Map();
 const suggestionCache = new Map();
 const lookupCache = new Map();
 const termLookupCache = new Map();
