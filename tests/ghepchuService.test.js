@@ -158,6 +158,34 @@ test("falls back to the local phrase bank when the dictionary API is unavailable
   assert.ok(result.session.puzzle.answer.includes(" "));
 });
 
+test("uses each fallback phrase once before cycling through the local bank", async () => {
+  const options = {
+    now: 1000,
+    random: () => 0,
+    getJson: async () => { throw new Error("dictionary unavailable"); },
+    onApiError: () => {}
+  };
+  let result = await game.start("fallback-rotation", "user-1", "Player", "", options);
+  assert.equal(result.ok, true);
+
+  const seen = new Set([game.normalizeAnswer(result.session.puzzle.answer)]);
+  for (let index = 1; index < game.FALLBACK_WORD_BANK.length; index++) {
+    result = await game.submit(
+      "fallback-rotation",
+      "user-1",
+      result.session.puzzle.answer,
+      options
+    );
+    assert.equal(result.ok, true);
+    assert.equal(result.session.puzzle.source, "fallback");
+    const key = game.normalizeAnswer(result.session.puzzle.answer);
+    assert.equal(seen.has(key), false, "a fallback phrase must not repeat before the bank is exhausted");
+    seen.add(key);
+  }
+  assert.equal(seen.size, game.FALLBACK_WORD_BANK.length);
+  game.remove("fallback-rotation");
+});
+
 test("round automatically becomes finished after its deadline", async () => {
   const { session } = await startRound();
 

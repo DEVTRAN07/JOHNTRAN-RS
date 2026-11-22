@@ -5,6 +5,39 @@ use unicode_normalization::UnicodeNormalization;
 const ROUND_SECONDS: i64 = 90;
 const CORRECT_POINTS: i64 = 10;
 
+const FALLBACK_WORD_BANK: &[(&str, &str)] = &[
+    ("trí tuệ", "Khả năng suy nghĩ, hiểu biết và nhận thức."),
+    ("học sinh", "Người học tập tại trường phổ thông."),
+    ("mặt trời", "Ngôi sao chiếu sáng và sưởi ấm Trái Đất."),
+    ("bầu trời", "Khoảng không gian rộng lớn phía trên chúng ta."),
+    ("máy tính", "Thiết bị dùng để xử lý thông tin và dữ liệu."),
+    ("bông hoa", "Bộ phận thường có màu sắc đẹp của cây."),
+    ("cây xanh", "Thực vật có thân, cành và lá."),
+    ("tình bạn", "Mối quan hệ thân thiết giữa những người quý mến nhau."),
+    ("sáng tạo", "Tạo ra ý tưởng hoặc sản phẩm mới mẻ."),
+    ("kiên trì", "Bền bỉ theo đuổi mục tiêu, không dễ bỏ cuộc."),
+    ("thành công", "Đạt được kết quả tốt như mong muốn."),
+    ("hạnh phúc", "Trạng thái vui vẻ và hài lòng trong cuộc sống."),
+    ("đại dương", "Vùng biển rộng lớn bao phủ phần lớn Trái Đất."),
+    ("quả bóng", "Dụng cụ hình tròn thường dùng trong thể thao."),
+    ("cánh đồng", "Khu đất rộng dùng để trồng lúa hoặc hoa màu."),
+    ("đồng hồ", "Vật dụng dùng để xem giờ."),
+    ("ngôi sao", "Thiên thể phát sáng trên bầu trời đêm."),
+    ("mùa hè", "Mùa nóng nhất trong năm ở miền Bắc Việt Nam."),
+    ("việt nam", "Tên đất nước hình chữ S."),
+    ("trường học", "Nơi thầy cô dạy và học sinh học tập."),
+    ("gia đình", "Nơi có những người thân yêu cùng gắn bó."),
+    ("bình minh", "Khoảnh khắc mặt trời bắt đầu mọc."),
+    ("hoàng hôn", "Khoảnh khắc mặt trời lặn cuối ngày."),
+    ("âm nhạc", "Nghệ thuật sử dụng âm thanh và giai điệu."),
+    ("thư viện", "Nơi lưu giữ và cho mượn sách."),
+    ("bảo vệ", "Giữ gìn để tránh bị tổn hại."),
+    ("lòng tốt", "Sự tử tế và sẵn lòng giúp đỡ người khác."),
+    ("ước mơ", "Điều đẹp đẽ mà mỗi người mong muốn đạt được."),
+    ("khám phá", "Tìm hiểu điều mới lạ chưa biết."),
+    ("môi trường", "Không gian sống của con người và sinh vật."),
+];
+
 #[derive(Default)]
 pub struct GhepchuServiceStore {
     sessions: HashMap<String, Value>,
@@ -63,6 +96,73 @@ pub fn is_playable_phrase(value: &str) -> bool {
             let count = word.chars().count();
             (1..=9).contains(&count)
         })
+}
+
+fn normalized_used_answers(payload: &Value) -> HashSet<String> {
+    payload.get("usedAnswers")
+        .and_then(Value::as_array)
+        .map(|items| items.iter()
+            .filter_map(Value::as_str)
+            .map(normalize_answer)
+            .collect())
+        .unwrap_or_default()
+}
+
+fn sampled_index(length: usize, sample: &Value) -> usize {
+    if length <= 1 { return 0; }
+    let value = sample.as_f64()
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    (value * length as f64).floor().clamp(0.0, (length - 1) as f64) as usize
+}
+
+fn fallback_word_bank_json() -> Value {
+    Value::Array(FALLBACK_WORD_BANK.iter().map(|(answer, definition)| {
+        json!({ "answer": answer, "definition": definition })
+    }).collect())
+}
+
+fn select_fallback_entry(payload: &Value) -> Value {
+    let used = normalized_used_answers(payload);
+    let all: Vec<Value> = FALLBACK_WORD_BANK.iter().map(|(answer, definition)| {
+        json!({
+            "answer": normalize_phrase(answer),
+            "definition": definition,
+            "dictionarySource": "Kho dự phòng JOHNTRAN",
+            "source": "fallback"
+        })
+    }).collect();
+    let available: Vec<&Value> = all.iter()
+        .filter(|entry| !used.contains(&normalize_answer(
+            entry.get("answer").and_then(Value::as_str).unwrap_or("")
+        )))
+        .collect();
+    let pool: Vec<&Value> = if available.is_empty() { all.iter().collect() } else { available };
+    pool.get(sampled_index(pool.len(), payload.get("sample").unwrap_or(&Value::Null)))
+        .map(|entry| (*entry).clone())
+        .unwrap_or(Value::Null)
+}
+
+fn select_api_entry(payload: &Value) -> Value {
+    let Some(entries) = payload.get("entries").and_then(Value::as_array) else {
+        return Value::Null;
+    };
+    let used = normalized_used_answers(payload);
+    let available: Vec<&Value> = entries.iter().filter(|item| {
+        let key = item.get("key").and_then(Value::as_str)
+            .or_else(|| item.get("entry").and_then(|entry| {
+                entry.get("answer").and_then(Value::as_str)
+            }))
+            .unwrap_or("");
+        !used.contains(&normalize_answer(key))
+    }).collect();
+    available.get(sampled_index(
+        available.len(),
+        payload.get("sample").unwrap_or(&Value::Null)
+    )).map(|item| {
+        item.get("entry").cloned().unwrap_or_else(|| (*item).clone())
+    }).unwrap_or(Value::Null)
 }
 
 pub fn format_puzzle_letters(value: &str) -> Vec<String> {
@@ -143,6 +243,9 @@ impl GhepchuServiceStore {
         let now = integer(&payload, "now", 0);
 
         match operation {
+            "fallback_word_bank" => Ok(fallback_word_bank_json()),
+            "select_fallback_entry" => Ok(select_fallback_entry(&payload)),
+            "select_api_entry" => Ok(select_api_entry(&payload)),
             "normalize_answer" => {
                 Ok(json!(normalize_answer(&text(&payload, "value"))))
             }
@@ -494,6 +597,53 @@ mod tests {
             "samples":[0.0, 0.0, 0.0, 0.0, 0.0]
         })).unwrap();
         assert_eq!(result, json!(["r", "í", "T", "u", "ệ", "T"]));
+    }
+
+    #[test]
+    fn owns_the_fallback_dictionary_and_skips_used_phrases_before_cycling() {
+        let mut store = GhepchuServiceStore::default();
+        let bank = store.execute("fallback_word_bank", json!({})).unwrap();
+        assert_eq!(bank.as_array().unwrap().len(), 30);
+        assert_eq!(bank[0]["answer"], "trí tuệ");
+
+        let selected = store.execute("select_fallback_entry", json!({
+            "usedAnswers": ["trítuệ"],
+            "sample": 0.0
+        })).unwrap();
+        assert_eq!(selected["answer"], "học sinh");
+        assert_eq!(selected["source"], "fallback");
+
+        let used: Vec<String> = bank.as_array().unwrap().iter()
+            .filter_map(|entry| entry.get("answer").and_then(Value::as_str))
+            .map(normalize_answer)
+            .collect();
+        let cycled = store.execute("select_fallback_entry", json!({
+            "usedAnswers": used,
+            "sample": 0.0
+        })).unwrap();
+        assert_eq!(cycled["answer"], "trí tuệ");
+    }
+
+    #[test]
+    fn selects_api_dictionary_entries_that_have_not_been_used() {
+        let mut store = GhepchuServiceStore::default();
+        let selected = store.execute("select_api_entry", json!({
+            "entries": [
+                { "key": "trítuệ", "entry": { "answer": "trí tuệ", "source": "api" } },
+                { "key": "họcsinh", "entry": { "answer": "học sinh", "source": "api" } }
+            ],
+            "usedAnswers": ["trí tuệ"],
+            "sample": 0.0
+        })).unwrap();
+        assert_eq!(selected["answer"], "học sinh");
+        assert_eq!(selected["source"], "api");
+
+        let unavailable = store.execute("select_api_entry", json!({
+            "entries": [{ "key": "trítuệ", "entry": { "answer": "trí tuệ" } }],
+            "usedAnswers": ["trítuệ"],
+            "sample": 0.0
+        })).unwrap();
+        assert!(unavailable.is_null());
     }
 
     #[test]

@@ -10,8 +10,9 @@ const API_POOL_MAX = 160;
 const API_CACHE_TTL_MS = 10 * 60 * 1000;
 const LOOKUP_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const HINT_TEXT = "Chữ cái VIẾT HOA là chữ cái đầu tiên của từ cần tìm!";
+const nativeCore = require("../../../../native");
 
-const FALLBACK_WORD_BANK = Object.freeze([
+const JS_FALLBACK_WORD_BANK = Object.freeze([
   { answer: "trí tuệ", definition: "Khả năng suy nghĩ, hiểu biết và nhận thức." },
   { answer: "học sinh", definition: "Người học tập tại trường phổ thông." },
   { answer: "mặt trời", definition: "Ngôi sao chiếu sáng và sưởi ấm Trái Đất." },
@@ -57,8 +58,6 @@ const PREFIXES = Object.freeze([
   "mưa", "nắng", "gió", "bão", "mây", "sấm", "chớp", "lửa", "đá", "cát"
 ]);
 
-let nativeCore = null;
-
 const sessions = new Map();
 const suggestionCache = new Map();
 const lookupCache = new Map();
@@ -79,6 +78,17 @@ function tryNativeGhepchuHelper(operation, payload) {
     return { used: false, value: null };
   }
 }
+
+const fallbackBankResult = tryNativeGhepchuHelper("fallback_word_bank", {});
+const FALLBACK_WORD_BANK = Object.freeze(
+  fallbackBankResult.used && Array.isArray(fallbackBankResult.value) &&
+    fallbackBankResult.value.length
+    ? fallbackBankResult.value.map(item => Object.freeze({
+        answer: String(item?.answer || ""),
+        definition: String(item?.definition || "")
+      }))
+    : JS_FALLBACK_WORD_BANK
+);
 
 function normalizeAnswer(value) {
   const input = String(value || "");
@@ -373,14 +383,36 @@ function getDictionaryStats() {
 }
 
 function takePuzzleEntry(session, random = Math.random) {
-  const available = [...apiWordPool.entries()].filter(([key]) => !session.usedAnswers.has(key));
+  const entries = [...apiWordPool.entries()];
+  if (!entries.length) return null;
+
+  const native = tryNativeGhepchuHelper("select_api_entry", {
+    entries: entries.map(([key, entry]) => ({ key, entry })),
+    usedAnswers: Array.from(session.usedAnswers || [], String),
+    sample: random()
+  });
+  if (native.used) return native.value && typeof native.value === "object"
+    ? native.value
+    : null;
+
+  const available = entries.filter(([key]) => !session.usedAnswers.has(key));
   if (!available.length) return null;
   const index = Math.max(0, Math.min(available.length - 1, Math.floor(random() * available.length)));
   return available[index][1];
 }
 
 function takeFallbackEntry(session, random = Math.random) {
-  const available = FALLBACK_WORD_BANK.filter(item => !session.usedAnswers.has(normalizeAnswer(item.answer)));
+  const native = tryNativeGhepchuHelper("select_fallback_entry", {
+    usedAnswers: Array.from(session.usedAnswers || [], String),
+    sample: random()
+  });
+  if (native.used && native.value && typeof native.value === "object") {
+    return native.value;
+  }
+
+  const available = FALLBACK_WORD_BANK.filter(item =>
+    !session.usedAnswers.has(normalizeAnswer(item.answer))
+  );
   const pool = available.length ? available : FALLBACK_WORD_BANK;
   const index = Math.max(0, Math.min(pool.length - 1, Math.floor(random() * pool.length)));
   const item = pool[index];
@@ -640,7 +672,6 @@ module.exports = {
   clearDictionaryCache
 };
 
-nativeCore = require("../../../../native");
 if (nativeCore.getGhepchuServiceDiagnostics?.().active) {
   Object.assign(module.exports, require("./ghepchuRustAdapter")
     .createGhepchuRustAdapter(module.exports, nativeCore));
