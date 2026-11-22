@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(execute(&mut store, "pass", json!({
             "threadId": "group-pass", "uid": "p1"
         }))["result"]["nextPlayer"]["uid"], "p2");
-        let snapshot = execute(&mut store, "get", json!({ "threadId": "group-pass" }));
+        let mut snapshot = execute(&mut store, "get", json!({ "threadId": "group-pass" }));
         snapshot["mode"] = json!("solo_bot");
         execute(&mut store, "replace", json!({
             "threadId": "group-pass", "session": snapshot
