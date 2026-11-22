@@ -51,6 +51,76 @@ impl NoituServiceStore {
                 self.save(session.clone());
                 Ok(json!({ "ok": true, "session": session }))
             }
+            "solo_create" => {
+                if thread_id.trim().is_empty() {
+                    return Ok(failure("INVALID_INPUT", None));
+                }
+                if let Some(current) = self.sessions.get(&thread_id) {
+                    if current.get("status").and_then(Value::as_str) == Some("active") {
+                        return Ok(failure("RUNNING", Some(current)));
+                    }
+                }
+
+                let owner_id = text_field(&payload, "ownerId", "");
+                if owner_id.trim().is_empty() {
+                    return Ok(failure("INVALID_INPUT", None));
+                }
+                let owner_name = text_field(&payload, "ownerName", "Người chơi");
+                let bot_uid = text_field(&payload, "botUid", "");
+                if bot_uid.trim().is_empty() || bot_uid == owner_id {
+                    return Ok(failure("INVALID_INPUT", None));
+                }
+                let now = payload.get("now").cloned().unwrap_or_else(|| json!(0));
+                let random_value = payload.get("randomValue").cloned().unwrap_or(Value::Null);
+                let opening = crate::noitu_ai::execute("choose_opening", json!({
+                    "randomValue": random_value
+                }))?;
+                let start_phrase = opening.get("phrase").and_then(Value::as_str)
+                    .ok_or_else(|| "Rust Nối Từ AI không chọn được từ mở màn".to_string())?;
+
+                let created = crate::noitu_session_operation_inner("create", json!({
+                    "threadId": thread_id,
+                    "ownerId": owner_id,
+                    "ownerName": owner_name,
+                    "startPhrase": start_phrase,
+                    "now": now
+                }))?;
+                let Some(mut session) = created.get("session").cloned() else {
+                    return Err("Rust Nối Từ Solo không tạo được session người chơi".to_string());
+                };
+
+                let joined = crate::noitu_session_operation_inner("join", json!({
+                    "session": session,
+                    "uid": bot_uid,
+                    "name": "JOHNTRAN AI"
+                }))?;
+                let Some(joined_session) = joined.get("session").cloned() else {
+                    return Err("Rust Nối Từ Solo không thêm được người chơi AI".to_string());
+                };
+                session = joined_session;
+                let join_result = joined.get("result").cloned().unwrap_or(Value::Null);
+                if join_result.get("ok").and_then(Value::as_bool) != Some(true) {
+                    return Ok(failure("AI_INIT_FAILED", Some(&session)));
+                }
+
+                let opening_phrase = session.get("currentPhrase").cloned().unwrap_or(Value::Null);
+                let opening_display = opening_phrase.get("display").cloned().unwrap_or(Value::Null);
+                let opening_normalized = opening_phrase.get("normalized").cloned().unwrap_or(Value::Null);
+                session["mode"] = json!("solo_bot");
+                session["humanUid"] = json!(owner_id);
+                session["botUid"] = json!(bot_uid);
+                session["turnUid"] = json!(owner_id);
+                session["currentPhrase"] = opening_phrase;
+                session["used"] = json!([opening_normalized]);
+                session["history"] = json!([opening_display]);
+                session["soloWrongAttempts"] = json!(0);
+                session["soloTurnToken"] = json!(0);
+                session["processing"] = json!(false);
+                session["soloTurnStartedAt"] = Value::Null;
+                session["soloTurnEndsAt"] = Value::Null;
+                self.save(session.clone());
+                Ok(json!({ "ok": true, "session": session }))
+            }
             "import" | "replace" => {
                 let session = payload.get("session").cloned()
                     .ok_or_else(|| "Nối Từ session import thiếu session".to_string())?;

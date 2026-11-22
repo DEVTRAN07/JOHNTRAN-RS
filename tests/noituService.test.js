@@ -122,3 +122,38 @@ test("Rust Nối Từ service owns Solo turn deadlines, stale timer tokens, proc
   game.stop(threadId);
   assert.equal(game.get(threadId), null);
 });
+
+
+test("Rust Nối Từ service creates the complete Solo session atomically", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "noitu-solo-create-" + Date.now();
+  const created = game.createSoloSession(threadId, "human", "Human", { random: () => 0, now: 500 });
+  assert.equal(created.ok, true);
+  const session = created.session;
+  assert.equal(game.get(threadId), session);
+  assert.equal(session.mode, "solo_bot");
+  assert.equal(session.humanUid, "human");
+  assert.equal(session.botUid, "johntran-ai:" + threadId);
+  assert.equal(session.turnUid, "human");
+  assert.equal(session.currentPhrase.display, "học sinh");
+  assert.deepEqual([...session.players.keys()], ["human", "johntran-ai:" + threadId]);
+  assert.equal(session.players.get("johntran-ai:" + threadId).name, "JOHNTRAN AI");
+  assert.deepEqual([...session.used], ["hoc sinh"]);
+  assert.deepEqual(session.history, ["học sinh"]);
+  assert.equal(session.soloWrongAttempts, 0);
+  assert.equal(session.soloTurnToken, 0);
+  assert.equal(session.processing, false);
+
+  const duplicate = game.createSoloSession(threadId, "another-human", "Other", { random: () => 0 });
+  assert.equal(duplicate.ok, false);
+  assert.equal(duplicate.code, "RUNNING");
+  assert.equal(game.get(threadId), session);
+
+  game.stop(threadId);
+  assert.equal(game.get(threadId), null);
+});

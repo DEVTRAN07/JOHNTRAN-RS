@@ -570,30 +570,10 @@ async function updateNoituScore(Users, uid, points = 1, options = {}) {
   }
 }
 
-function createSoloBotSession(threadId, uid, name = "Người chơi", random = Math.random) {
-  const result = game.start(threadId, uid, name);
-  if (!result.ok) return result;
-  const session = result.session;
-  const botUid = "johntran-ai:" + String(threadId);
-  const joined = game.join(threadId, botUid, "JOHNTRAN AI");
-  const opening = noituEngine.parsePhrase(noituBotAI.chooseOpeningPhrase(random));
-  if (!joined.ok || !opening) {
-    game.stop(threadId);
-    return { ok: false, code: "AI_INIT_FAILED" };
-  }
-  game.update(threadId, {
-    mode: "solo_bot",
-    humanUid: String(uid),
-    botUid,
-    currentPhrase: opening,
-    used: new Set([opening.normalized]),
-    history: [opening.display],
-    turnUid: String(uid),
-    soloWrongAttempts: 0,
-    soloTurnToken: 0,
-    processing: false
+function createSoloBotSession(threadId, uid, name = "Người chơi", random) {
+  return game.createSoloSession(threadId, uid, name, {
+    ...(typeof random === "function" ? { random } : {})
   });
-  return { ok: true, session };
 }
 
 

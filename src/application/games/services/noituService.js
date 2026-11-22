@@ -110,6 +110,21 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return { ok: true, session: applySession(key, response.session) };
   }
 
+  function createSoloSession(threadId, uid, name = "Người chơi", options = {}) {
+    const key = String(threadId);
+    const randomValue = typeof options.random === "function" ? Number(options.random()) : undefined;
+    const response = invoke("solo_create", {
+      threadId: key,
+      ownerId: String(uid),
+      ownerName: String(name || "Người chơi"),
+      botUid: "johntran-ai:" + key,
+      ...(Number.isFinite(randomValue) ? { randomValue } : {}),
+      now: Number.isFinite(options.now) ? options.now : Date.now()
+    });
+    if (!response?.ok || !response.session) return response;
+    return { ok: true, session: applySession(key, response.session) };
+  }
+
   function join(threadId, uid, name) {
     const key = String(threadId);
     const response = invoke("join", {
@@ -228,7 +243,7 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return nativeCore.getNoituServiceDiagnostics();
   }
 
-  module.exports = { get, start, join, leave, play, pass, stop, update, beginSoloTurn, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions, getNativeDiagnostics };
+  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions, getNativeDiagnostics };
 } else {
 "use strict";
 
@@ -243,6 +258,32 @@ function start(threadId, uid, name, options = {}) {
   const current = sessions.get(key);
   if (current?.status === "active") return { ok: false, code: "RUNNING", session: current };
   const session = engine.createSession(key, uid, name, options.random, options.now);
+  sessions.set(key, session);
+  return { ok: true, session };
+}
+function createSoloSession(threadId, uid, name = "Người chơi", options = {}) {
+  const key = String(threadId);
+  const current = get(key);
+  if (current?.status === "active") return { ok: false, code: "RUNNING", session: current };
+  const session = engine.createSession(
+    key,
+    String(uid),
+    String(name || "Người chơi"),
+    options.random,
+    Number.isFinite(options.now) ? options.now : Date.now()
+  );
+  const botUid = "johntran-ai:" + key;
+  const joined = engine.join(session, botUid, "JOHNTRAN AI");
+  if (!joined?.ok) return { ok: false, code: "AI_INIT_FAILED" };
+  session.mode = "solo_bot";
+  session.humanUid = String(uid);
+  session.botUid = botUid;
+  session.turnUid = String(uid);
+  session.soloWrongAttempts = 0;
+  session.soloTurnToken = 0;
+  session.processing = false;
+  session.soloTurnStartedAt = null;
+  session.soloTurnEndsAt = null;
   sessions.set(key, session);
   return { ok: true, session };
 }
@@ -327,6 +368,6 @@ function registerSoloMistake(threadId, maxWrong = 3) {
     session
   };
 }
-module.exports = { get, start, join, leave, play, pass, stop, update, beginSoloTurn, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions };
+module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions };
 
 }
