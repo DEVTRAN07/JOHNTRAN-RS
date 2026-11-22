@@ -87,7 +87,7 @@ function parseCardCodeFallback(value) {
   return { rank, suit, id: String(rank) + suit };
 }
 
-function parsePlayText(hand, input) {
+function parsePlayTextFallback(hand, input) {
   const source = normalizeText(input).replace(/^(danh|play)\s+/, "").trim();
   if (!source) return { ok: false, code: "EMPTY_PLAY" };
 
@@ -156,6 +156,17 @@ function parsePlayText(hand, input) {
   if (new Set(ids).size !== ids.length) return { ok: false, code: "DUPLICATE_CARD" };
   if (ids.some(id => !hand.some(card => card.id === id))) return { ok: false, code: "CARD_NOT_IN_HAND" };
   return { ok: true, cards: sortHand(cards) };
+}
+
+function parsePlayText(hand, input) {
+  const nativeResult = callSamNative("sam_parse_play_text", [hand, String(input || "")]);
+  if (nativeResult.used && typeof nativeResult.value === "string") {
+    try {
+      const parsed = JSON.parse(nativeResult.value);
+      if (parsed && typeof parsed.ok === "boolean") return parsed;
+    } catch {}
+  }
+  return parsePlayTextFallback(hand, input);
 }
 
 function analyzeComboFallback(inputCards) {

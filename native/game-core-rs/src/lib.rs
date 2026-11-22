@@ -694,6 +694,277 @@ fn sam_card_label_inner(card: &SamCard) -> String {
     format!("{}{}", rank, suit)
 }
 
+
+fn sam_parse_rank_token_inner(token: &str) -> Option<i64> {
+    match token {
+        "j" => Some(11),
+        "q" => Some(12),
+        "k" => Some(13),
+        "a" => Some(14),
+        "2" => Some(15),
+        "10" => Some(10),
+        _ => {
+            let rank = token.parse::<i64>().ok()?;
+            (3..=9).contains(&rank).then_some(rank)
+        }
+    }
+}
+
+fn sam_is_play_separator(character: char) -> bool {
+    is_js_whitespace(character)
+        || matches!(character, ',' | ';' | '.' | '+' | '/' | '|')
+}
+
+fn sam_is_sequence_separator(character: char) -> bool {
+    is_js_whitespace(character) || matches!(character, ',' | '.' | '_' | '-')
+}
+
+fn sam_parse_command_rank(source: &str, aliases: &[&str]) -> Option<i64> {
+    for alias in aliases {
+        if let Some(rest) = source.strip_prefix(alias) {
+            let token = rest.trim_matches(is_js_whitespace);
+            if let Some(rank) = sam_parse_rank_token_inner(token) {
+                return Some(rank);
+            }
+        }
+    }
+    None
+}
+
+fn sam_parse_selection_inner(hand: &[SamCard], source: &str) -> Option<Value> {
+    let aliases = ["chon", "select", "vitri", "vi tri"];
+    let mut remainder = None;
+    for alias in aliases {
+        if let Some(rest) = source.strip_prefix(alias) {
+            if rest.chars().next().is_some_and(is_js_whitespace) {
+                remainder = Some(rest);
+                break;
+            }
+        }
+    }
+    let Some(remainder) = remainder else { return None; };
+
+    let tokens: Vec<&str> = remainder
+        .split(|character: char| is_js_whitespace(character) || matches!(character, ',' | ';'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Some(json!({ "ok": false, "code": "INVALID_SELECTION" }));
+    }
+
+    let mut indexes = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let parsed = token.parse::<f64>().ok();
+        let Some(number) = parsed.filter(|number| number.is_finite() && number.fract() == 0.0
+            && *number >= 1.0 && *number <= hand.len() as f64) else {
+            return Some(json!({ "ok": false, "code": "INVALID_SELECTION" }));
+        };
+        let index = number as usize - 1;
+        if indexes.contains(&index) {
+            return Some(json!({ "ok": false, "code": "INVALID_SELECTION" }));
+        }
+        indexes.push(index);
+    }
+    let cards = sam_sort_hand_inner(indexes.into_iter().map(|index| hand[index].clone()).collect());
+    Some(json!({ "ok": true, "cards": cards_value(&cards) }))
+}
+
+fn sam_parse_rank_group_inner(hand: &[SamCard], source: &str) -> Option<Value> {
+    let commands: [(&[&str], usize, bool); 4] = [
+        (&["doi", "pair"], 2, false),
+        (&["samco", "sam co", "sam", "triple"], 3, false),
+        (&["tuquy", "tu quy", "four"], 4, true),
+        (&[], 0, false),
+    ];
+    for (aliases, required, exact_count) in commands {
+        if aliases.is_empty() { continue; }
+        if let Some(rank) = sam_parse_command_rank(source, aliases) {
+            let mut cards: Vec<SamCard> = sam_sort_hand_inner(hand.to_vec())
+                .into_iter().filter(|card| card.rank == rank as f64).collect();
+            let valid = if exact_count { cards.len() == required } else { cards.len() >= required };
+            if !valid {
+                return Some(json!({ "ok": false, "code": "NOT_ENOUGH_CARDS" }));
+            }
+            if !exact_count {
+                cards = cards.into_iter().rev().take(required).collect();
+                cards.reverse();
+            }
+            let cards = sam_sort_hand_inner(cards);
+            return Some(json!({ "ok": true, "cards": cards_value(&cards) }));
+        }
+    }
+    None
+}
+
+fn sam_parse_straight_inner(hand: &[SamCard], source: &str) -> Option<Value> {
+    let rest = if let Some(rest) = source.strip_prefix("sanh") {
+        rest
+    } else if let Some(rest) = source.strip_prefix("straight") {
+        rest
+    } else {
+        return None;
+    };
+    if !rest.chars().next().is_some_and(is_js_whitespace) {
+        return None;
+    }
+    let compact: String = rest.chars()
+        .filter(|character| !sam_is_sequence_separator(*character))
+        .flat_map(char::to_lowercase)
+        .collect();
+
+    let chars: Vec<char> = compact.chars().collect();
+    let mut index = 0usize;
+    let mut ranks: Vec<i64> = Vec::new();
+    let mut invalid = false;
+    while index < chars.len() {
+        let token = if chars[index] == '1' && chars.get(index + 1) == Some(&'0') {
+            index += 2;
+            "10".to_string()
+        } else {
+            let token = chars[index].to_string();
+            index += 1;
+            token
+        };
+        if let Some(rank) = sam_parse_rank_token_inner(&token) {
+            ranks.push(rank);
+        } else {
+            invalid = true;
+            break;
+        }
+    }
+
+    let invalid_sequence = invalid || ranks.len() < 3 || ranks.contains(&15)
+        || ranks.iter().enumerate().any(|(position, rank)| {
+            position > 0 && *rank != ranks[position - 1] + 1
+        });
+    if invalid_sequence {
+        return Some(json!({ "ok": false, "code": "INVALID_STRAIGHT" }));
+    }
+
+    let sorted = sam_sort_hand_inner(hand.to_vec());
+    let mut selected = Vec::with_capacity(ranks.len());
+    for rank in ranks {
+        let Some(card) = sorted.iter().rev().find(|card| card.rank == rank as f64) else {
+            return Some(json!({ "ok": false, "code": "NOT_ENOUGH_CARDS" }));
+        };
+        selected.push(card.clone());
+    }
+    let selected = sam_sort_hand_inner(selected);
+    Some(json!({ "ok": true, "cards": cards_value(&selected) }))
+}
+
+fn sam_parse_card_tokens_inner(source: &str) -> Value {
+    let characters: Vec<char> = source.chars().collect();
+    let mut index = 0usize;
+    let mut cards = Vec::new();
+
+    while index < characters.len() {
+        if sam_is_play_separator(characters[index]) {
+            index += 1;
+            continue;
+        }
+
+        let rank_token = if characters[index] == '1'
+            && characters.get(index + 1) == Some(&'0')
+        {
+            index += 2;
+            "10".to_string()
+        } else if matches!(characters[index], '3'..='9' | 'j' | 'q' | 'k' | 'a' | '2') {
+            let token = characters[index].to_string();
+            index += 1;
+            token
+        } else {
+            return json!({ "ok": false, "code": "UNRECOGNIZED_PLAY" });
+        };
+
+        let suit_token = if characters.get(index) == Some(&'c')
+            && characters.get(index + 1) == Some(&'h')
+        {
+            index += 2;
+            "ch".to_string()
+        } else if characters.get(index).is_some_and(|character| matches!(character, 'b' | 'r' | 'c' | 't')) {
+            let token = characters[index].to_string();
+            index += 1;
+            token
+        } else {
+            return json!({ "ok": false, "code": "UNRECOGNIZED_PLAY" });
+        };
+
+        let code = format!("{rank_token}{suit_token}");
+        let Some(card) = sam_parse_card_code_inner(&code) else {
+            return json!({ "ok": false, "code": "INVALID_CARD" });
+        };
+        cards.push(card);
+    }
+
+    if cards.is_empty() {
+        return json!({ "ok": false, "code": "UNRECOGNIZED_PLAY" });
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    if cards.iter().any(|card| !seen.insert(card.id.clone())) {
+        return json!({ "ok": false, "code": "DUPLICATE_CARD" });
+    }
+    if cards.iter().any(|card| !source_hand_contains_card(card, &[])) {
+        // Membership is checked by the caller, after this parser has recognized
+        // the complete token sequence.
+    }
+    let cards = sam_sort_hand_inner(cards);
+    json!({ "ok": true, "cards": cards_value(&cards) })
+}
+
+fn source_hand_contains_card(_card: &SamCard, _hand: &[SamCard]) -> bool {
+    false
+}
+
+fn sam_parse_play_text_inner(hand: &[SamCard], input: &str) -> Value {
+    let normalized = sam_normalize_text_inner(input);
+    let mut source = normalized.as_str();
+    for prefix in ["danh", "play"] {
+        if let Some(rest) = source.strip_prefix(prefix) {
+            if rest.chars().next().is_some_and(is_js_whitespace) {
+                source = rest.trim_start_matches(is_js_whitespace);
+                break;
+            }
+        }
+    }
+    source = source.trim_matches(is_js_whitespace);
+    if source.is_empty() {
+        return json!({ "ok": false, "code": "EMPTY_PLAY" });
+    }
+
+    if let Some(selection) = sam_parse_selection_inner(hand, source) {
+        return selection;
+    }
+    if let Some(group) = sam_parse_rank_group_inner(hand, source) {
+        return group;
+    }
+    if let Some(straight) = sam_parse_straight_inner(hand, source) {
+        return straight;
+    }
+
+    let parsed = sam_parse_card_tokens_inner(source);
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        return parsed;
+    }
+    let cards = parsed.get("cards").and_then(Value::as_array).cloned().unwrap_or_default();
+    let ids: std::collections::HashSet<&str> = hand.iter().map(|card| card.id.as_str()).collect();
+    if cards.iter().any(|card| card.get("id").and_then(Value::as_str)
+        .is_none_or(|id| !ids.contains(id)))
+    {
+        return json!({ "ok": false, "code": "CARD_NOT_IN_HAND" });
+    }
+    json!({ "ok": true, "cards": Value::Array(cards) })
+}
+
+#[napi]
+pub fn sam_parse_play_text(hand: Vec<SamCard>, input: String) -> napi::Result<String> {
+    let parsed = sam_parse_play_text_inner(&hand, &input);
+    serde_json::to_string(&parsed)
+        .map_err(|error| napi::Error::from_reason(format!("serialize Sâm parsed play failed: {error}")))
+}
+
+
 #[napi]
 pub fn sam_create_deck() -> Vec<SamCard> {
     let mut deck = Vec::with_capacity(52);
@@ -1941,6 +2212,64 @@ impl NativeSamServiceManager {
             .map_err(napi::Error::from_reason)?;
         serde_json::to_string(&output)
             .map_err(|error| napi::Error::from_reason(format!("serialize Sâm service result failed: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod sam_play_text_tests {
+    use super::*;
+
+    fn card(rank: f64, suit: &str) -> SamCard {
+        SamCard { rank, suit: suit.to_string(), id: format!("{}{}", rank as u32, suit) }
+    }
+
+    fn hand() -> Vec<SamCard> {
+        vec![
+            card(3.0, "b"), card(4.0, "b"), card(5.0, "b"), card(6.0, "b"),
+            card(7.0, "ch"), card(7.0, "r"), card(9.0, "b"),
+            card(9.0, "c"), card(9.0, "r"),
+            card(12.0, "b"), card(12.0, "r"), card(12.0, "c"), card(12.0, "ch")
+        ]
+    }
+
+    #[test]
+    fn parses_rank_groups_and_vietnamese_command_aliases() {
+        let cards = hand();
+        assert_eq!(sam_parse_play_text_inner(&cards, "doi 7")["cards"].as_array().unwrap().len(), 2);
+        assert_eq!(sam_parse_play_text_inner(&cards, "samco 9")["cards"].as_array().unwrap().len(), 3);
+        assert_eq!(sam_parse_play_text_inner(&cards, "sam co 9")["cards"].as_array().unwrap().len(), 3);
+        assert_eq!(sam_parse_play_text_inner(&cards, "tuquy Q")["cards"].as_array().unwrap().len(), 4);
+        assert_eq!(sam_parse_play_text_inner(&cards, "pair 7")["ok"], true);
+    }
+
+    #[test]
+    fn parses_straights_selection_and_multiple_card_codes() {
+        let cards = hand();
+        assert_eq!(sam_parse_play_text_inner(&cards, "sanh 3456")["cards"].as_array().unwrap().len(), 4);
+        assert_eq!(sam_parse_play_text_inner(&cards, "straight 3-4-5-6")["ok"], true);
+        assert_eq!(sam_parse_play_text_inner(&cards, "chon 1,2")["cards"].as_array().unwrap().len(), 2);
+        assert_eq!(sam_parse_play_text_inner(&cards, "vi tri 1;2")["ok"], true);
+        assert_eq!(sam_parse_play_text_inner(&cards, "3b,4b")["cards"].as_array().unwrap().len(), 2);
+        assert_eq!(sam_parse_play_text_inner(&cards, "danh 3b + 4b")["ok"], true);
+    }
+
+    #[test]
+    fn returns_compatible_codes_for_invalid_sam_inputs() {
+        let cards = hand();
+        assert_eq!(sam_parse_play_text_inner(&cards, "")["code"], "EMPTY_PLAY");
+        assert_eq!(sam_parse_play_text_inner(&cards, "chon 1,1")["code"], "INVALID_SELECTION");
+        assert_eq!(sam_parse_play_text_inner(&cards, "sanh 3458")["code"], "INVALID_STRAIGHT");
+        assert_eq!(sam_parse_play_text_inner(&cards, "3b,3b")["code"], "DUPLICATE_CARD");
+        assert_eq!(sam_parse_play_text_inner(&cards, "8b")["code"], "CARD_NOT_IN_HAND");
+        assert_eq!(sam_parse_play_text_inner(&cards, "unknown")["code"], "UNRECOGNIZED_PLAY");
+    }
+
+    #[test]
+    fn accepts_high_card_rank_and_club_aliases() {
+        let cards = vec![card(10.0, "ch"), card(11.0, "ch"), card(12.0, "ch")];
+        let result = sam_parse_play_text_inner(&cards, "10t");
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["cards"][0]["id"], "10ch");
     }
 }
 
