@@ -1,6 +1,100 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+fn tlmn_deal_random_values(payload: &Value, count: usize) -> Result<Vec<f64>, String> {
+    if let Some(values) = payload.get("randomValues").and_then(Value::as_array) {
+        return Ok((0..count).map(|index| {
+            values.get(index)
+                .and_then(|value| value.as_f64().or_else(|| value.as_i64().map(|number| number as f64)))
+                .filter(|number| number.is_finite())
+                .unwrap_or(0.0)
+        }).collect());
+    }
+
+    let mut samples = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut bytes = [0_u8; 8];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|error| format!("không thể tạo bộ bài Tiến Lên an toàn: {error}"))?;
+        let value = u64::from_ne_bytes(bytes) >> 11;
+        samples.push(value as f64 / 9_007_199_254_740_992.0);
+    }
+    Ok(samples)
+}
+
+fn tlmn_practice_deal_cards_inner(
+    player_ids: &[String],
+    winner_uid: &str,
+    random_values: &[f64],
+) -> Result<Value, String> {
+    if player_ids.len() < 2 || player_ids.len() > 4 ||
+        !player_ids.iter().any(|uid| uid == winner_uid) {
+        return Err("bàn practice Tiến Lên không hợp lệ".to_string());
+    }
+
+    let deck = super::tlmn_create_deck_inner();
+    let three_spades = deck.iter()
+        .find(|card| card.id == "3b")
+        .cloned()
+        .ok_or_else(|| "không tìm thấy 3 bích trong bộ bài".to_string())?;
+    let mut practice_hand = vec![three_spades];
+
+    // Match the historic practice hand: 3 twos, 3 aces, 2 kings,
+    // 2 queens and 2 jacks, taking the highest suits for each rank.
+    for (rank, count) in [(15.0, 3usize), (14.0, 3), (13.0, 2), (12.0, 2), (11.0, 2)] {
+        let cards = super::tlmn_sort_hand_inner(
+            deck.iter().filter(|card| card.rank == rank).cloned().collect()
+        );
+        if cards.len() < count {
+            return Err("bộ bài practice thiếu lá".to_string());
+        }
+        practice_hand.extend(cards.into_iter().skip(4usize.saturating_sub(count)));
+    }
+    let practice_hand = super::tlmn_sort_hand_inner(practice_hand);
+    if practice_hand.len() != 13 {
+        return Err("tay bài practice không đủ 13 lá".to_string());
+    }
+    let used_ids: HashSet<String> = practice_hand.iter().map(|card| card.id.clone()).collect();
+
+    // The legacy JS path shuffled a fresh deck after the initial random deal;
+    // those 51 samples start at offset 52 to preserve deterministic injection.
+    let shuffled = super::tlmn_shuffle_deck_with_samples(
+        super::tlmn_create_deck_inner(),
+        random_values.get(52..103).unwrap_or(&[])
+    );
+    let mut remaining: Vec<super::SamCard> = shuffled.into_iter()
+        .filter(|card| !used_ids.contains(&card.id))
+        .collect();
+
+    let opponents: Vec<String> = player_ids.iter()
+        .filter(|uid| uid.as_str() != winner_uid)
+        .cloned()
+        .collect();
+    let opponent_deal_count = opponents.len() * 13;
+    if remaining.len() < opponent_deal_count {
+        return Err("không đủ bài cho các đối thủ practice".to_string());
+    }
+    let deck_left = remaining.split_off(opponent_deal_count);
+    let mut opponent_hands: Vec<Vec<super::SamCard>> =
+        (0..opponents.len()).map(|_| Vec::with_capacity(13)).collect();
+    for (index, card) in remaining.into_iter().enumerate() {
+        opponent_hands[index % opponents.len()].push(card);
+    }
+
+    let mut hands = serde_json::Map::new();
+    hands.insert(winner_uid.to_string(), super::sam_cards_to_value(&practice_hand));
+    for (uid, hand) in opponents.iter().zip(opponent_hands.into_iter()) {
+        let sorted = super::tlmn_sort_hand_inner(hand);
+        hands.insert(uid.clone(), super::sam_cards_to_value(&sorted));
+    }
+
+    Ok(json!({
+        "hands": Value::Object(hands),
+        "firstPlayerId": winner_uid,
+        "remainingDeck": super::sam_cards_to_value(&deck_left)
+    }))
+}
+
 #[derive(Default)]
 pub struct TlmnServiceStore {
     rooms_by_group: HashMap<String, Value>,
@@ -1599,6 +1693,65 @@ impl TlmnServiceStore {
                 let mut extra = serde_json::Map::new();
                 extra.insert("player".to_string(), player);
                 Ok(success_room(&room, extra))
+            }
+            "deal_and_start" => {
+                let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {
+                    return Ok(fail("NO_ROOM"));
+                };
+                if text(&room, "status") != "waiting" {
+                    return Ok(fail("ALREADY_STARTED"));
+                }
+                if integer(&room, "startCountdownAt", 0) > 0 {
+                    return Ok(fail("STARTING"));
+                }
+                let uid = text(&payload, "uid");
+                if text(&room, "ownerId") != uid {
+                    return Ok(fail("NOT_OWNER"));
+                }
+
+                let players = list(&room, "players");
+                if players.len() < 2 {
+                    return Ok(fail("NEED_TWO_PLAYERS"));
+                }
+                if players.len() > 4 {
+                    return Ok(fail("FULL"));
+                }
+                let player_ids: Vec<String> = players.iter().map(player_uid).collect();
+                let unique: HashSet<String> = player_ids.iter().cloned().collect();
+                if unique.len() != player_ids.len() || player_ids.iter().any(String::is_empty) {
+                    return Ok(fail("INVALID_PLAYERS"));
+                }
+
+                let practice_winner = text(&room, "practiceWinnerUid");
+                let practice = boolean(&room, "practice") &&
+                    !practice_winner.is_empty() &&
+                    player_ids.iter().any(|player_id| player_id == &practice_winner);
+                let sample_count = if practice { 103 } else { 52 };
+                let samples = match tlmn_deal_random_values(&payload, sample_count) {
+                    Ok(samples) => samples,
+                    Err(_) => return Ok(fail("RANDOM_GENERATION_FAILED")),
+                };
+                let dealt = if practice {
+                    match tlmn_practice_deal_cards_inner(&player_ids, &practice_winner, &samples) {
+                        Ok(dealt) => dealt,
+                        Err(_) => return Ok(fail("INVALID_DEAL")),
+                    }
+                } else {
+                    match super::tlmn_deal_cards_inner(&player_ids, &samples[..52]) {
+                        Ok(dealt) => dealt,
+                        Err(_) => return Ok(fail("INVALID_DEAL")),
+                    }
+                };
+
+                let mut start_payload = payload.clone();
+                start_payload["hands"] = dealt.get("hands").cloned().unwrap_or(Value::Null);
+                start_payload["remainingDeck"] = dealt.get("remainingDeck").cloned().unwrap_or(Value::Null);
+                start_payload["firstPlayerId"] = dealt.get("firstPlayerId").cloned().unwrap_or(Value::Null);
+                let result = start_room(&mut room, &uid, &start_payload);
+                if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                    self.save_room(room);
+                }
+                Ok(result)
             }
             "start" => {
                 let Some(mut room) = self.rooms_by_group.get(&thread_id).cloned() else {

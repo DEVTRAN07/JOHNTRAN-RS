@@ -220,7 +220,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     return applyResult(result, current);
   }
 
-  function start(threadId, uid, random = Math.random) {
+  function start(threadId, uid, random) {
     const key = String(threadId || "");
     const room = get(key);
     if (!room) return { ok: false, code: "NO_ROOM" };
@@ -232,54 +232,27 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     }
     if (room.players.length > 4) return { ok: false, code: "FULL" };
 
-    const engine = require("../../../domain/games/engines/tlmnEngine");
-    const dealt = engine.dealCards(room.players.map(player => String(player.uid)), random);
-    const previousWinner = String(room.previousWinnerUid || "");
-    if (previousWinner && room.players.some(item => String(item.uid) === previousWinner)) {
-      dealt.firstPlayerId = previousWinner;
-    }
-
-    // Preserve the explicitly requested, coin-free practice table.
-    // Every normal human table receives a fair Rust shuffle/deal.
-    if (room.practice && room.practiceWinnerUid &&
-        dealt.hands[String(room.practiceWinnerUid)]) {
-      const winnerUid = String(room.practiceWinnerUid);
-      const deck = engine.createDeck();
-      const takeHighest = (rank, count) =>
-        engine.sortHand(deck.filter(card => card.rank === rank)).slice(-count);
-      const practiceHand = engine.sortHand([
-        { rank: 3, suit: "b", id: "3b" },
-        ...takeHighest(15, 3),
-        ...takeHighest(14, 3),
-        ...takeHighest(13, 2),
-        ...takeHighest(12, 2),
-        ...takeHighest(11, 2)
-      ]);
-      const usedIds = new Set(practiceHand.map(card => card.id));
-      const remaining = engine.shuffleDeck(random).filter(card => !usedIds.has(card.id));
-      const opponents = room.players.map(item => String(item.uid)).filter(id => id !== winnerUid);
-      const hands = { [winnerUid]: practiceHand };
-      for (const opponentUid of opponents) hands[opponentUid] = [];
-      const opponentDealCount = opponents.length * 13;
-      remaining.slice(0, opponentDealCount).forEach((card, index) => {
-        hands[opponents[index % opponents.length]].push(card);
-      });
-      for (const opponentUid of opponents) hands[opponentUid] = engine.sortHand(hands[opponentUid]);
-      dealt.hands = hands;
-      dealt.remainingDeck = remaining.slice(opponentDealCount);
-      dealt.firstPlayerId = winnerUid;
+    const practice = Boolean(room.practice && room.practiceWinnerUid &&
+      room.players.some(item => String(item.uid) === String(room.practiceWinnerUid)));
+    const payload = {
+      threadId: key,
+      uid: String(uid),
+      now: Date.now()
+    };
+    if (typeof random === "function") {
+      try {
+        const sampleCount = practice ? 103 : 52;
+        payload.randomValues = Array.from({ length: sampleCount }, () => {
+          const sample = Number(random());
+          return Number.isFinite(sample) ? sample : 0;
+        });
+      } catch {
+        return { ok: false, code: "INVALID_DEAL" };
+      }
     }
 
     syncRoom(room);
-    const result = applyResult(invoke("start", {
-      threadId: key,
-      uid: String(uid),
-      hands: dealt.hands,
-      firstPlayerId: dealt.firstPlayerId,
-      remainingDeck: dealt.remainingDeck,
-      previousWinnerUid: previousWinner,
-      now: Date.now()
-    }), room);
+    const result = applyResult(invoke("deal_and_start", payload), room);
     if (!result?.ok) return result;
     clearTimer(key);
 
@@ -294,7 +267,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
         results,
         room: snapshot(room),
         state: room,
-        firstPlayerId: dealt.firstPlayerId
+        firstPlayerId: result.firstPlayerId || room.turnUid
       };
     }
 
@@ -304,7 +277,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
       finished: false,
       room: snapshot(room),
       state: room,
-      firstPlayerId: dealt.firstPlayerId
+      firstPlayerId: result.firstPlayerId || room.turnUid
     };
   }
 

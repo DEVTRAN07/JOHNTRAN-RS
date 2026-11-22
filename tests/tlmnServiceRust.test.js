@@ -517,3 +517,85 @@ test("Tiến Lên restore validation and state normalization are handled by Rust
   game.removeRoom(threadId);
 });
 
+test("Tiến Lên Rust service atomically deals a full deck and chooses a valid first player", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "tlmn-rust-atomic-deal-" + Date.now();
+  let code = String(10000 + (Date.now() % 89999));
+  while (game.getByCode(code)) code = String(10000 + ((Number(code) + 1) % 89999));
+  const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+    id: code,
+    gameToken: "tlmn-atomic-deal-token-" + threadId,
+    now: 1_000
+  });
+  assert.equal(created.ok, true);
+  assert.equal(game.join(threadId, code, { uid: "p2", name: "Player 2" }).ok, true);
+
+  let randomState = 0x71a2b3c4;
+  let randomCalls = 0;
+  const random = () => {
+    randomCalls += 1;
+    randomState = (Math.imul(randomState, 1_664_525) + 1_013_904_223) >>> 0;
+    return randomState / 0x1_0000_0000;
+  };
+  const started = game.start(threadId, "p1", random);
+  assert.equal(started.ok, true);
+  assert.equal(randomCalls, 52);
+  const room = game.get(threadId);
+  assert.ok(["playing", "finished"].includes(room.status));
+  assert.equal(room.hands.p1.length, 13);
+  assert.equal(room.hands.p2.length, 13);
+  assert.equal(room.deckLeft, 26);
+  assert.ok(["p1", "p2"].includes(room.turnUid));
+  assert.equal(new Set([...room.hands.p1, ...room.hands.p2].map(card => card.id)).size, 26);
+  game.removeRoom(threadId);
+});
+
+test("Tiến Lên Rust practice deal preserves the fixed winner hand and deals remaining cards", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "tlmn-rust-practice-deal-" + Date.now();
+  let code = String(10000 + (Date.now() % 89999));
+  while (game.getByCode(code)) code = String(10000 + ((Number(code) + 1) % 89999));
+  const created = game.create(threadId, { uid: "owner", name: "Owner" }, {
+    id: code,
+    practice: true,
+    gameToken: "tlmn-practice-deal-token-" + threadId,
+    now: 1_000
+  });
+  assert.equal(created.ok, true);
+  assert.equal(game.get(threadId).practiceWinnerUid, "owner");
+  assert.equal(game.join(threadId, code, { uid: "opponent", name: "Opponent" }).ok, true);
+
+  let randomCalls = 0;
+  let state = 0x2a6f31c9;
+  const random = () => {
+    randomCalls += 1;
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+    return state / 0x1_0000_0000;
+  };
+  const started = game.start(threadId, "owner", random);
+  assert.equal(started.ok, true);
+  assert.equal(randomCalls, 103);
+  const room = game.get(threadId);
+  const practiceHand = room.hands.owner;
+  assert.equal(room.status, "playing");
+  assert.equal(practiceHand.length, 13);
+  assert.ok(practiceHand.some(card => card.id === "3b"));
+  for (const [rank, count] of [[15, 3], [14, 3], [13, 2], [12, 2], [11, 2]]) {
+    assert.equal(practiceHand.filter(card => Number(card.rank) === rank).length, count);
+  }
+  assert.equal(room.hands.opponent.length, 13);
+  assert.equal(room.deckLeft, 26);
+  assert.equal(room.turnUid, "owner");
+  assert.equal(new Set([...room.hands.owner, ...room.hands.opponent].map(card => card.id)).size, 26);
+  game.removeRoom(threadId);
+});
