@@ -291,28 +291,36 @@ test("persistent Rust event registry compiles once and survives cache reuse unti
     ["legacy", { handleEvent() {} }]
   ]);
 
-  const first = getEventRegistry(events, commands);
-  assert.ok(first.nativeManager instanceof nativeCore.NativeEventRegistryManager);
-  assert.equal(getEventRegistry(events, commands), first);
+  const previous = process.env.JT_RUST_EVENT_REGISTRY;
+  try {
+    delete process.env.JT_RUST_EVENT_REGISTRY;
+    assert.equal(nativeCore.getEventRegistryDiagnostics().persistentManagerActive, true);
+    const first = getEventRegistry(events, commands);
+    assert.ok(first.nativeManager instanceof nativeCore.NativeEventRegistryManager);
+    assert.equal(getEventRegistry(events, commands), first);
 
-  const commandPlan = first.nativeManager.planDispatch("message", true, false, false, false, false);
-  assert.deepEqual(commandPlan.events, [0, 1]);
-  assert.deepEqual(commandPlan.commands, [0]);
-  const legacyPlan = first.nativeManager.planDispatch("message", false, false, false, false, false);
-  assert.deepEqual(legacyPlan.commands, [0, 1], "untyped legacy handlers still receive non-command events");
+    const commandPlan = first.nativeManager.planDispatch("message", true, false, false, false, false);
+    assert.deepEqual(commandPlan.events, [0, 1]);
+    assert.deepEqual(commandPlan.commands, [0]);
+    const legacyPlan = first.nativeManager.planDispatch("message", false, false, false, false, false);
+    assert.deepEqual(legacyPlan.commands, [0, 1], "untyped legacy handlers still receive non-command events");
 
-  events.set("extra", {
-    config: { event_type: ["message"], allowCommandMessages: true },
-    run() {}
-  });
-  assert.equal(getEventRegistry(events, commands), first, "cached snapshot remains stable before explicit invalidation");
+    events.set("extra", {
+      config: { event_type: ["message"], allowCommandMessages: true },
+      run() {}
+    });
+    assert.equal(getEventRegistry(events, commands), first, "cached snapshot remains stable before explicit invalidation");
 
-  invalidateEventRegistry(events);
-  const refreshed = getEventRegistry(events, commands);
-  assert.notEqual(refreshed, first);
-  assert.notEqual(refreshed.nativeManager, first.nativeManager);
-  assert.deepEqual(
-    refreshed.nativeManager.planDispatch("message", false, false, false, false, false).events,
-    [0, 1, 2]
-  );
+    invalidateEventRegistry(events);
+    const refreshed = getEventRegistry(events, commands);
+    assert.notEqual(refreshed, first);
+    assert.notEqual(refreshed.nativeManager, first.nativeManager);
+    assert.deepEqual(
+      refreshed.nativeManager.planDispatch("message", false, false, false, false, false).events,
+      [0, 1, 2]
+    );
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_EVENT_REGISTRY;
+    else process.env.JT_RUST_EVENT_REGISTRY = previous;
+  }
 });
