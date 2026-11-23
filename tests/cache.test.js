@@ -77,6 +77,18 @@ test("Rust LRU manager keeps the exact expiry boundary and prune semantics", t =
   }
 });
 
+test("LRU supports explicit timestamps with the same native and JavaScript TTL boundaries", () => {
+  const cache = new LRUCache({ max: 2, ttl: 10 });
+  cache.set("live-at-boundary", "value", 10, 100);
+  assert.equal(cache.has("live-at-boundary", 110), true);
+  assert.equal(cache.get("live-at-boundary", 110), "value");
+  assert.equal(cache.get("live-at-boundary", 111), undefined);
+
+  cache.set("prune-at-boundary", "value", 10, 200);
+  assert.equal(cache.pruneExpired(210), 1);
+  assert.equal(cache.get("prune-at-boundary", 210), undefined);
+});
+
 test("Rust LRU can be disabled without changing the JavaScript fallback", () => {
   const previous = process.env.JT_RUST_LRU_CACHE;
   process.env.JT_RUST_LRU_CACHE = "0";

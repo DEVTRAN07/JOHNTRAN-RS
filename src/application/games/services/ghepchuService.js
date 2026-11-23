@@ -11,6 +11,7 @@ const API_CACHE_TTL_MS = 10 * 60 * 1000;
 const LOOKUP_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const HINT_TEXT = "Chữ cái VIẾT HOA là chữ cái đầu tiên của từ cần tìm!";
 const nativeCore = require("../../../../native");
+const { LRUCache } = require("../../../../core/cache/lru");
 
 const JS_FALLBACK_WORD_BANK = Object.freeze([
   { answer: "trí tuệ", definition: "Khả năng suy nghĩ, hiểu biết và nhận thức." },
@@ -59,10 +60,10 @@ const JS_PREFIXES = Object.freeze([
 ]);
 
 const sessions = new Map();
-const suggestionCache = new Map();
-const lookupCache = new Map();
-const termLookupCache = new Map();
-const apiWordPool = new Map();
+const suggestionCache = new LRUCache({ max: 256, ttl: API_CACHE_TTL_MS });
+const lookupCache = new LRUCache({ max: 512, ttl: API_CACHE_TTL_MS });
+const termLookupCache = new LRUCache({ max: 1024, ttl: API_CACHE_TTL_MS });
+const apiWordPool = new LRUCache({ max: API_POOL_MAX, ttl: Number.MAX_SAFE_INTEGER });
 let refreshPromise = null;
 
 function tryNativeGhepchuHelper(operation, payload) {
@@ -218,9 +219,9 @@ function getApiTimeout(options = {}) {
 async function fetchSuggestions(prefix, options = {}) {
   const timeout = getApiTimeout(options);
   const key = normalizePhrase(prefix);
-  const cached = suggestionCache.get(key);
   const now = Number(options.now) || Date.now();
-  if (cached && cached.expiresAt > now) return cached.words;
+  const cached = suggestionCache.get(key, now);
+  if (cached !== undefined) return cached;
 
   const url = API_BASE + "/suggest?q=" + encodeURIComponent(key) + "&limit=20";
   const response = await getHttpJson(options)(url, {
@@ -230,7 +231,7 @@ async function fetchSuggestions(prefix, options = {}) {
   });
   const payload = response?.data ?? response;
   const words = extractSuggestionWords(payload);
-  suggestionCache.set(key, { words, expiresAt: now + API_CACHE_TTL_MS });
+  suggestionCache.set(key, words, API_CACHE_TTL_MS, now);
   return words;
 }
 
@@ -238,8 +239,8 @@ async function lookupVietnameseWord(word, options = {}) {
   const timeout = getApiTimeout(options);
   const key = normalizePhrase(word);
   const now = Number(options.now) || Date.now();
-  const cached = lookupCache.get(key);
-  if (cached && cached.expiresAt > now) return cached.entry;
+  const cached = lookupCache.get(key, now);
+  if (cached !== undefined) return cached;
 
   const url = API_BASE + "/lookup?word=" + encodeURIComponent(key) +
     "&lang=vi&def_lang=vi";
@@ -250,7 +251,7 @@ async function lookupVietnameseWord(word, options = {}) {
   });
   const payload = response?.data ?? response;
   if (!payload?.exists || !Array.isArray(payload.results)) {
-    lookupCache.set(key, { entry: null, expiresAt: now + API_CACHE_TTL_MS });
+    lookupCache.set(key, null, API_CACHE_TTL_MS, now);
     return null;
   }
 
@@ -261,7 +262,7 @@ async function lookupVietnameseWord(word, options = {}) {
     item.definition.trim()
   );
   if (!vietnamese || !meaning) {
-    lookupCache.set(key, { entry: null, expiresAt: now + API_CACHE_TTL_MS });
+    lookupCache.set(key, null, API_CACHE_TTL_MS, now);
     return null;
   }
 
@@ -273,7 +274,7 @@ async function lookupVietnameseWord(word, options = {}) {
   };
   if (!isPlayablePhrase(entry.answer)) return null;
 
-  lookupCache.set(key, { entry, expiresAt: now + LOOKUP_CACHE_TTL_MS });
+  lookupCache.set(key, entry, LOOKUP_CACHE_TTL_MS, now);
   return entry;
 }
 
@@ -333,9 +334,6 @@ async function refreshApiWordPool(options = {}) {
       }
     }
 
-    while (apiWordPool.size > API_POOL_MAX) {
-      apiWordPool.delete(apiWordPool.keys().next().value);
-    }
     return added;
   })().finally(() => {
     refreshPromise = null;
@@ -347,8 +345,8 @@ async function lookupVietnameseTerm(term, options = {}) {
   const key = normalizePhrase(term);
   if (!key) return null;
   const now = Number(options.now) || Date.now();
-  const cached = termLookupCache.get(key);
-  if (cached && cached.expiresAt > now) return cached.entry;
+  const cached = termLookupCache.get(key, now);
+  if (cached !== undefined) return cached;
 
   const url = API_BASE + "/lookup?word=" + encodeURIComponent(key) +
     "&lang=vi&def_lang=vi";
@@ -359,7 +357,7 @@ async function lookupVietnameseTerm(term, options = {}) {
   });
   const payload = response?.data ?? response;
   if (!payload?.exists || !Array.isArray(payload.results)) {
-    termLookupCache.set(key, { entry: null, expiresAt: now + API_CACHE_TTL_MS });
+    termLookupCache.set(key, null, API_CACHE_TTL_MS, now);
     return null;
   }
 
@@ -370,7 +368,7 @@ async function lookupVietnameseTerm(term, options = {}) {
     item.definition.trim()
   );
   if (!vietnamese || !meaning) {
-    termLookupCache.set(key, { entry: null, expiresAt: now + API_CACHE_TTL_MS });
+    termLookupCache.set(key, null, API_CACHE_TTL_MS, now);
     return null;
   }
 
@@ -380,7 +378,7 @@ async function lookupVietnameseTerm(term, options = {}) {
     dictionarySource: meaning.source || "dict.minhqnd.com",
     source: "api"
   };
-  termLookupCache.set(key, { entry, expiresAt: now + LOOKUP_CACHE_TTL_MS });
+  termLookupCache.set(key, entry, LOOKUP_CACHE_TTL_MS, now);
   return entry;
 }
 

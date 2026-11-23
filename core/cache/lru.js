@@ -43,17 +43,30 @@ class LRUCache {
     this.nativeManager = null;
   }
 
-  _isExpired(entry) {
-    return entry.expiresAt < Date.now();
+  _isExpired(entry, now = Date.now()) {
+    return entry.expiresAt < now;
   }
 
-  has(key) {
+  get size() {
+    return this.store.size;
+  }
+
+  keys() {
+    return this.store.keys();
+  }
+
+  *entries() {
+    for (const [key, entry] of this.store) yield [key, entry.value];
+  }
+
+  has(key, now = Date.now()) {
+    const timestamp = Number.isFinite(Number(now)) ? Number(now) : Date.now();
     if (this.nativeManager) {
       if (typeof key !== "string") {
         this._disableNative();
       } else {
         try {
-          const present = this.nativeManager.has(key, Date.now());
+          const present = this.nativeManager.has(key, timestamp);
           if (!present || !this.store.has(key)) {
             if (present) this.nativeManager.invalidate(key);
             this.store.delete(key);
@@ -68,20 +81,21 @@ class LRUCache {
 
     const entry = this.store.get(key);
     if (!entry) return false;
-    if (this._isExpired(entry)) {
+    if (this._isExpired(entry, timestamp)) {
       this.store.delete(key);
       return false;
     }
     return true;
   }
 
-  get(key) {
+  get(key, now = Date.now()) {
+    const timestamp = Number.isFinite(Number(now)) ? Number(now) : Date.now();
     if (this.nativeManager) {
       if (typeof key !== "string") {
         this._disableNative();
       } else {
         try {
-          const hit = this.nativeManager.get(key, Date.now());
+          const hit = this.nativeManager.get(key, timestamp);
           if (!hit) {
             this.store.delete(key);
             return undefined;
@@ -100,7 +114,7 @@ class LRUCache {
       }
     }
 
-    if (!this.has(key)) {
+    if (!this.has(key, timestamp)) {
       this.misses++;
       return undefined;
     }
@@ -111,16 +125,16 @@ class LRUCache {
     return entry.value;
   }
 
-  set(key, value, ttl = this.ttl) {
+  set(key, value, ttl = this.ttl, now = Date.now()) {
+    const timestamp = Number.isFinite(Number(now)) ? Number(now) : Date.now();
     if (this.nativeManager) {
       if (typeof key !== "string" || typeof ttl !== "number") {
         this._disableNative();
       } else {
         try {
-          const now = Date.now();
-          const evicted = this.nativeManager.set(key, ttl, now);
+          const evicted = this.nativeManager.set(key, ttl, timestamp);
           if (this.store.has(key)) this.store.delete(key);
-          this.store.set(key, { value, expiresAt: now + ttl });
+          this.store.set(key, { value, expiresAt: timestamp + ttl });
           for (const expiredKey of evicted) this.store.delete(expiredKey);
           return;
         } catch {
@@ -130,7 +144,7 @@ class LRUCache {
     }
 
     if (this.store.has(key)) this.store.delete(key);
-    this.store.set(key, { value, expiresAt: Date.now() + ttl });
+    this.store.set(key, { value, expiresAt: timestamp + ttl });
     while (this.store.size > this.max) {
       const oldest = this.store.keys().next().value;
       this.store.delete(oldest);
@@ -212,12 +226,13 @@ class LRUCache {
     };
   }
 
-  pruneExpired() {
+  pruneExpired(now = Date.now()) {
+    const timestamp = Number.isFinite(Number(now)) ? Number(now) : Date.now();
     if (this.nativeManager) {
       try {
-        const removedKeys = this.nativeManager.pruneExpired(Date.now());
+        const removedKeys = this.nativeManager.pruneExpired(timestamp);
         for (const key of removedKeys) this.store.delete(key);
-        this.lastPruned = Date.now();
+        this.lastPruned = timestamp;
         return removedKeys.length;
       } catch {
         this._disableNative();
@@ -225,14 +240,13 @@ class LRUCache {
     }
 
     let removed = 0;
-    const now = Date.now();
     for (const [key, entry] of this.store) {
-      if (entry.expiresAt <= now) {
+      if (entry.expiresAt <= timestamp) {
         this.store.delete(key);
         removed++;
       }
     }
-    this.lastPruned = Date.now();
+    this.lastPruned = timestamp;
     return removed;
   }
 }

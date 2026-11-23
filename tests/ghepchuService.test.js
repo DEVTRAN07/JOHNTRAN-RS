@@ -108,6 +108,26 @@ test("suggest endpoint accepts phrases with multiple words and rejects single wo
   assert.deepEqual(words, ["trí tuệ", "học sinh", "mặt trời"]);
 });
 
+test("Ghép Chữ dictionary suggestion cache uses the shared LRU TTL", async () => {
+  game.clearDictionaryCache();
+  let calls = 0;
+  const getJson = async url => {
+    calls += 1;
+    return mockDictionary(url);
+  };
+
+  const first = await game.fetchSuggestions("trí", { now: 1_000, getJson });
+  const cached = await game.fetchSuggestions("trí", { now: 1_001, getJson });
+  const atBoundary = await game.fetchSuggestions("trí", { now: 601_000, getJson });
+  assert.deepEqual(cached, first);
+  assert.deepEqual(atBoundary, first);
+  assert.equal(calls, 1, "expiresAt === now remains available");
+
+  await game.fetchSuggestions("trí", { now: 601_001, getJson });
+  assert.equal(calls, 2, "the dictionary request refreshes after the TTL boundary");
+  game.clearDictionaryCache();
+});
+
 test("lookup endpoint requires a Vietnamese definition before adding a phrase", async () => {
   const entry = await game.lookupVietnameseWord("trí tuệ", { getJson: mockDictionary });
 
