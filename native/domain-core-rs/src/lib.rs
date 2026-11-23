@@ -237,6 +237,88 @@ impl NativeJsonStoreWriter {
 
 
 #[napi]
+pub struct NativeJsonWriterCoordinator {
+    revision: f64,
+    persisted_revision: f64,
+}
+
+#[napi]
+impl NativeJsonWriterCoordinator {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self { revision: 0.0, persisted_revision: 0.0 }
+    }
+
+    #[napi(js_name = "nextSequence")]
+    pub fn next_sequence(&mut self) -> napi::Result<f64> {
+        const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+        if self.revision >= MAX_SAFE_INTEGER {
+            return Err(napi::Error::from_reason(
+                "JSON writer sequence exhausted the JavaScript safe integer range",
+            ));
+        }
+        self.revision += 1.0;
+        Ok(self.revision)
+    }
+
+    #[napi(js_name = "revision")]
+    pub fn revision(&self) -> f64 { self.revision }
+
+    #[napi(js_name = "persistedRevision")]
+    pub fn persisted_revision(&self) -> f64 { self.persisted_revision }
+
+    #[napi(js_name = "isPending")]
+    pub fn is_pending(&self) -> bool {
+        self.persisted_revision < self.revision
+    }
+
+    #[napi(js_name = "markPersisted")]
+    pub fn mark_persisted(&mut self, sequence: f64) -> bool {
+        if !sequence.is_finite()
+            || sequence < 0.0
+            || sequence.fract() != 0.0
+            || sequence > self.revision
+        {
+            return false;
+        }
+        self.persisted_revision = self.persisted_revision.max(sequence);
+        true
+    }
+}
+
+#[cfg(test)]
+mod json_writer_coordinator_tests {
+    use super::*;
+
+    #[test]
+    fn allocates_monotonic_sequences_and_tracks_durable_acknowledgements() {
+        let mut coordinator = NativeJsonWriterCoordinator::new();
+        assert_eq!(coordinator.revision(), 0.0);
+        assert_eq!(coordinator.persisted_revision(), 0.0);
+        assert!(!coordinator.is_pending());
+
+        assert_eq!(coordinator.next_sequence().unwrap(), 1.0);
+        assert_eq!(coordinator.next_sequence().unwrap(), 2.0);
+        assert_eq!(coordinator.next_sequence().unwrap(), 3.0);
+        assert!(coordinator.is_pending());
+
+        assert!(coordinator.mark_persisted(2.0));
+        assert_eq!(coordinator.persisted_revision(), 2.0);
+        assert!(coordinator.is_pending());
+        assert!(coordinator.mark_persisted(1.0));
+        assert_eq!(coordinator.persisted_revision(), 2.0);
+
+        assert!(!coordinator.mark_persisted(4.0));
+        assert!(!coordinator.mark_persisted(-1.0));
+        assert!(!coordinator.mark_persisted(2.5));
+        assert!(coordinator.is_pending());
+
+        assert!(coordinator.mark_persisted(3.0));
+        assert!(!coordinator.is_pending());
+    }
+}
+
+#[napi]
 pub struct NativeJsonWriterScheduler {
     debounce_ms: f64,
     retry_base_ms: f64,

@@ -73,6 +73,17 @@ class JsonStore {
     this.writerFailed = false;
     this.writerSequence = 0;
     this.persistedSequence = 0;
+    this.writerCoordinator = null;
+    this.writerCoordinatorRust = false;
+    if (process.env.JT_RUST_STORAGE_COORDINATOR !== "0" &&
+        typeof nativeCore.NativeJsonWriterCoordinator === "function") {
+      try {
+        this.writerCoordinator = new nativeCore.NativeJsonWriterCoordinator();
+        this.writerCoordinatorRust = true;
+      } catch {
+        this.writerCoordinator = null;
+      }
+    }
     this.flushRequestSequence = 0;
     this.flushRequests = new Map();
 
@@ -166,6 +177,79 @@ class JsonStore {
     return Object.keys(this.table(table)).length;
   }
 
+  currentWriterSequence() {
+    try {
+      if (this.writerCoordinator) return this.writerCoordinator.revision();
+    } catch {
+      this.disableWriterCoordinator();
+    }
+    return this.writerSequence;
+  }
+
+  currentPersistedSequence() {
+    try {
+      if (this.writerCoordinator) return this.writerCoordinator.persistedRevision();
+    } catch {
+      this.disableWriterCoordinator();
+    }
+    return this.persistedSequence;
+  }
+
+  hasPendingWriterMutation() {
+    try {
+      if (this.writerCoordinator) return this.writerCoordinator.isPending();
+    } catch {
+      this.disableWriterCoordinator();
+    }
+    return this.persistedSequence < this.writerSequence;
+  }
+
+  nextWriterSequence() {
+    try {
+      if (this.writerCoordinator) {
+        const sequence = this.writerCoordinator.nextSequence();
+        this.writerSequence = sequence;
+        return sequence;
+      }
+    } catch {
+      this.disableWriterCoordinator();
+    }
+    this.writerSequence += 1;
+    return this.writerSequence;
+  }
+
+  markWriterPersisted(sequence) {
+    const target = Number(sequence);
+    if (!Number.isSafeInteger(target) || target < 0) return false;
+    try {
+      if (this.writerCoordinator) {
+        const accepted = this.writerCoordinator.markPersisted(target);
+        if (accepted) this.persistedSequence = this.writerCoordinator.persistedRevision();
+        return accepted;
+      }
+    } catch {
+      this.disableWriterCoordinator();
+    }
+    if (target > this.writerSequence) return false;
+    this.persistedSequence = Math.max(this.persistedSequence, target);
+    return true;
+  }
+
+  disableWriterCoordinator() {
+    if (!this.writerCoordinator) return;
+    try {
+      this.writerSequence = Math.max(this.writerSequence, this.writerCoordinator.revision());
+      this.persistedSequence = Math.max(
+        this.persistedSequence,
+        this.writerCoordinator.persistedRevision()
+      );
+    } catch {
+      // Keep the last mirrored values when the native coordinator is unavailable.
+    }
+    this.writerCoordinator = null;
+    this.writerCoordinatorRust = false;
+  }
+
   startWriterWorker(tables) {
     try {
       const worker = new Worker(path.join(__dirname, "jsonWriterWorker.js"), {
@@ -213,12 +297,18 @@ class JsonStore {
     }
 
     if (message.type === "flush-status") {
-      this.persistedSequence = Math.max(this.persistedSequence, Number(message.sequence) || 0);
-      this.pendingFlush = this.persistedSequence < this.writerSequence;
-      if (message.ok) {
-        this.lastFlushAt = Date.now();
-        this.lastFlushError = null;
+      if (message.ok === true) {
+        const accepted = this.markWriterPersisted(Number(message.sequence));
+        this.pendingFlush = this.hasPendingWriterMutation();
+        if (accepted) {
+          this.lastFlushAt = Date.now();
+          this.lastFlushError = null;
+        } else {
+          this.lastFlushError = "JSON writer returned an invalid persisted sequence";
+        }
       } else {
+        // A failed flush is not a durable acknowledgement.
+        this.pendingFlush = true;
         this.lastFlushError = String(message.error || "JSON writer worker flush failed");
       }
       return;
@@ -235,15 +325,18 @@ class JsonStore {
       if (!request) return;
       this.flushRequests.delete(Number(message.id));
       clearTimeout(request.timer);
-      if (message.ok === true) {
-        this.persistedSequence = Math.max(this.persistedSequence, Number(message.sequence) || 0);
-        this.pendingFlush = this.persistedSequence < this.writerSequence;
+      const accepted = message.ok === true && this.markWriterPersisted(Number(message.sequence));
+      if (accepted) {
+        this.pendingFlush = this.hasPendingWriterMutation();
         this.lastFlushAt = Date.now();
         this.lastFlushError = null;
         request.resolve(true);
       } else {
         this.pendingFlush = true;
-        this.lastFlushError = String(message.error || "JSON writer worker flush failed");
+        this.lastFlushError = String(message.error ||
+          (message.ok === true
+            ? "JSON writer returned an invalid persisted sequence"
+            : "JSON writer worker flush failed"));
         request.reject(new Error(this.lastFlushError));
       }
       if (this.flushRequests.size === 0) this.writerWorker?.unref();
@@ -274,7 +367,7 @@ class JsonStore {
   enqueueWriterMutation(op, table, key, record = undefined) {
     const worker = this.writerWorker;
     if (!worker || this.writerFailed) return false;
-    const sequence = ++this.writerSequence;
+    const sequence = this.nextWriterSequence();
     try {
       worker.postMessage({
         op,
@@ -285,7 +378,7 @@ class JsonStore {
       });
       return true;
     } catch (error) {
-      this.writerSequence--;
+      if (!this.writerCoordinator) this.writerSequence--;
       this.failWriter(error);
       return false;
     }
@@ -308,7 +401,7 @@ class JsonStore {
       }, timeout);
       this.flushRequests.set(id, { resolve, reject, timer });
       try {
-        worker.postMessage({ op: "flush", id, sequence: this.writerSequence });
+        worker.postMessage({ op: "flush", id, sequence: this.currentWriterSequence() });
       } catch (error) {
         clearTimeout(timer);
         this.flushRequests.delete(id);
@@ -360,8 +453,8 @@ class JsonStore {
         fs.writeFileSync(tmpFile, serialized, "utf8");
         fs.renameSync(tmpFile, this.file);
       }
-      this.pendingFlush = false;
-      this.persistedSequence = this.writerSequence;
+      this.markWriterPersisted(this.currentWriterSequence());
+      this.pendingFlush = this.hasPendingWriterMutation();
       this.lastFlushAt = Date.now();
       this.lastFlushError = null;
       return true;
@@ -392,8 +485,9 @@ class JsonStore {
         ready: this.writerReady,
         rust: this.writerRust,
         schedulerRust: this.writerSchedulerRust,
-        sequence: this.writerSequence,
-        persistedSequence: this.persistedSequence
+        coordinatorRust: this.writerCoordinatorRust,
+        sequence: this.currentWriterSequence(),
+        persistedSequence: this.currentPersistedSequence()
       },
       lastWriteAt: this.lastWriteAt || null,
       lastFlushAt: this.lastFlushAt || null

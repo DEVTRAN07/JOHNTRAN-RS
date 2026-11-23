@@ -80,6 +80,33 @@ test("Rust JSON writer applies sequenced mutations and advances persisted revisi
   }
 });
 
+test("Rust JSON writer coordinator owns mutation sequences and durable acknowledgements", t => {
+  const Coordinator = native.NativeJsonWriterCoordinator;
+  if (typeof Coordinator !== "function") {
+    t.skip("Rust JSON writer coordinator addon is not built");
+    return;
+  }
+
+  const coordinator = new Coordinator();
+  assert.equal(coordinator.revision(), 0);
+  assert.equal(coordinator.persistedRevision(), 0);
+  assert.equal(coordinator.isPending(), false);
+  assert.equal(coordinator.nextSequence(), 1);
+  assert.equal(coordinator.nextSequence(), 2);
+  assert.equal(coordinator.nextSequence(), 3);
+  assert.equal(coordinator.isPending(), true);
+  assert.equal(coordinator.markPersisted(2), true);
+  assert.equal(coordinator.persistedRevision(), 2);
+  assert.equal(coordinator.isPending(), true);
+  assert.equal(coordinator.markPersisted(1), true);
+  assert.equal(coordinator.persistedRevision(), 2);
+  assert.equal(coordinator.markPersisted(4), false);
+  assert.equal(coordinator.markPersisted(-1), false);
+  assert.equal(coordinator.markPersisted(2.5), false);
+  assert.equal(coordinator.markPersisted(3), true);
+  assert.equal(coordinator.isPending(), false);
+});
+
 test("Rust JSON writer flushThrough enforces a durable revision barrier", t => {
   const diagnostics = native.getStorageSchemaDiagnostics?.();
   if (!diagnostics?.active || typeof native.NativeJsonStoreWriter !== "function") {
