@@ -143,6 +143,62 @@ test("dispatch can skip Guard only when the listener confirmed its switch is OFF
   assert.deepEqual(calls, ["guard", "custom", "anti"]);
 });
 
+test("Rust event registry matches JS subscription and command-handler ordering", t => {test("Rust event dispatch planner matches JS filtering for command-message and skip flags", async t => {
+  const diagnostics = nativeCore.getEventRegistryDiagnostics();
+  if (!diagnostics.active || typeof nativeCore.tryEventRegistryOperation !== "function") {
+    t.skip("Rust event-registry addon is not available");
+    return;
+  }
+
+  const run = async mode => {
+    const events = new Map([
+      ["topchatcounter", { config: { event_type: ["message"], allowCommandMessages: true }, run() {} }],
+      ["noitu", { config: { event_type: ["message"], allowCommandMessages: true }, run() {} }],
+      ["guard", { config: { event_type: ["message"] }, run() {} }],
+      ["custom", { config: { event_type: ["message", "reaction"], allowCommandMessages: true }, run() {} }],
+      ["blocked", { config: { event_type: ["message"], ignoreCommandMessages: true, allowCommandMessages: true }, run() {} }]
+    ]);
+    const commands = new Map([
+      ["anti", { config: { event_type: ["message"], allowCommandMessages: true }, handleEvent() {} }],
+      ["noitu", { config: { event_type: ["message"], allowCommandMessages: true }, handleEvent() {} }],
+      ["tlmn", { handleEvent() {} }],
+      ["custom-command", { config: { event_type: ["message"], allowCommandMessages: true }, handleEvent() {} }],
+      ["blocked-command", { config: { event_type: ["message"], ignoreCommandMessages: true, allowCommandMessages: true }, handleEvent() {} }],
+      ["legacy", { handleEvent() {} }]
+    ]);
+    const called = [];
+    const previous = process.env.JT_RUST_EVENT_REGISTRY;
+    if (mode === "fallback") process.env.JT_RUST_EVENT_REGISTRY = "0";
+    else delete process.env.JT_RUST_EVENT_REGISTRY;
+    try {
+      const counts = dispatchEvent({
+        events,
+        commands,
+        eventType: "message",
+        dispatchOptions: {
+          isCommandMessage: true,
+          skipTopchatCounter: true,
+          skipGameConsumers: true,
+          skipAnti: true,
+          skipGuard: true
+        },
+        onEventModule: async (_module, name) => called.push("event:" + name),
+        onCommandModule: async (_module, name) => called.push("command:" + name)
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      return { counts, called };
+    } finally {
+      if (previous === undefined) delete process.env.JT_RUST_EVENT_REGISTRY;
+      else process.env.JT_RUST_EVENT_REGISTRY = previous;
+    }
+  };
+
+  const fallback = await run("fallback");
+  const native = await run("native");
+  assert.deepEqual(native, fallback);
+  assert.deepEqual(native.called, ["event:custom", "command:custom-command"]);
+});
+
 test("Rust event registry matches JS subscription and command-handler ordering", t => {
   const diagnostics = nativeCore.getEventRegistryDiagnostics();
   if (!diagnostics.active) {

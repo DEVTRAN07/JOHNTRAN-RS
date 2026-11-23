@@ -14,26 +14,26 @@ function buildRegistryFallback(eventEntries, commandEntries) {
   const eventHandlers = new Map();
   const commandHandlers = [];
 
-  for (const [name, module] of eventEntries) {
+  for (const [owner, [name, module]] of eventEntries.entries()) {
     const types = module?.config?.event_type;
     if (!Array.isArray(types) || typeof module.run !== "function") continue;
     for (const type of types) {
       if (typeof type !== "string" || !type) continue;
       if (!eventHandlers.has(type)) eventHandlers.set(type, []);
-      eventHandlers.get(type).push({ name, module, key: String(name || module?.config?.name || "").toLowerCase() });
+      eventHandlers.get(type).push({ owner, name, module, key: String(name || module?.config?.name || "").toLowerCase() });
     }
   }
 
-  for (const [name, module] of commandEntries) {
+  for (const [owner, [name, module]] of commandEntries.entries()) {
     if (typeof module?.handleEvent === "function") {
       const configuredTypes = module?.config?.event_type;
       const eventTypes = Array.isArray(configuredTypes)
         ? new Set(configuredTypes.filter(type => typeof type === "string" && type))
         : null;
-      commandHandlers.push({ name, module, eventTypes, key: String(name || module?.config?.name || "").toLowerCase() });
+      commandHandlers.push({ owner, name, module, eventTypes, key: String(name || module?.config?.name || "").toLowerCase() });
     }
   }
-  return { eventHandlers, commandHandlers };
+  return { eventHandlers, commandHandlers, eventEntries, commandEntries };
 }
 
 function buildRegistry(events, commands) {
@@ -80,6 +80,7 @@ function buildRegistry(events, commands) {
             if (!Number.isInteger(owner) || owner < 0 || owner >= eventEntries.length) continue;
             const [name, module] = eventEntries[owner];
             handlers.push({
+              owner,
               name,
               module,
               key: String(name || module?.config?.name || "").toLowerCase()
@@ -97,6 +98,7 @@ function buildRegistry(events, commands) {
             ? new Set(item.eventTypes.filter(type => typeof type === "string" && type))
             : null;
           commandHandlers.push({
+            owner,
             name,
             module,
             eventTypes,
@@ -105,7 +107,7 @@ function buildRegistry(events, commands) {
               : String(name || module?.config?.name || "").toLowerCase()
           });
         }
-        return { eventHandlers, commandHandlers };
+        return { eventHandlers, commandHandlers, eventEntries, commandEntries };
       }
     } catch {}
   }
@@ -142,48 +144,104 @@ function dispatchEvent({
   // Always use the original event/command maps. Filtering temporary Maps here
   // would defeat the WeakMap cache and rebuild the full registry per command.
   const registry = getEventRegistry(events, commands);
-  const eventEntries = registry.eventHandlers.get(eventType) || [];
   const isCommandMessage = dispatchOptions.isCommandMessage === true;
   const skipTopchatCounter = dispatchOptions.skipTopchatCounter === true;
   const skipGameConsumers = dispatchOptions.skipGameConsumers === true;
   const skipAntiHandler = dispatchOptions.skipAnti === true;
   const skipGuardHandler = dispatchOptions.skipGuard === true;
 
-  let eventModules = 0;
-  for (const entry of eventEntries) {
-    const key = entry.key;
-    if (skipTopchatCounter && key === "topchatcounter") continue;
-    if (skipGameConsumers && (key === "noitu" || key === "tlmn")) continue;
-    if (skipGuardHandler && key === "guard") continue;
-    if (isCommandMessage && (
-      entry.module?.config?.ignoreCommandMessages === true ||
-      (key !== "guard" && entry.module?.config?.allowCommandMessages !== true)
-    )) continue;
+  const planPayload = {
+    eventType: String(eventType || ""),
+    isCommandMessage,
+    skipTopchatCounter,
+    skipGameConsumers,
+    skipAnti: skipAntiHandler,
+    skipGuard: skipGuardHandler,
+    events: registry.eventEntries.map(([name, module], owner) => ({
+      owner,
+      key: String(name || module?.config?.name || "").toLowerCase(),
+      ignoreCommandMessages: module?.config?.ignoreCommandMessages === true,
+      allowCommandMessages: module?.config?.allowCommandMessages === true
+    })),
+    eventHandlers: [...registry.eventHandlers.entries()].map(([type, handlers]) => ({
+      type,
+      owners: handlers.map(entry => entry.owner)
+    })),
+    commandHandlers: registry.commandHandlers.map(entry => ({
+      owner: entry.owner,
+      key: entry.key,
+      eventTypes: entry.eventTypes === null ? null : [...entry.eventTypes],
+      ignoreCommandMessages: entry.module?.config?.ignoreCommandMessages === true,
+      allowCommandMessages: entry.module?.config?.allowCommandMessages === true
+    }))
+  };
 
-    eventModules++;
+  const nativePlan = nativeCore.tryEventRegistryOperation(
+    "event_registry_plan_dispatch",
+    [JSON.stringify(planPayload)]
+  );
+  let selected;
+  if (nativePlan.used && typeof nativePlan.value === "string") {
+    try {
+      const parsed = JSON.parse(nativePlan.value);
+      if (Array.isArray(parsed?.events) && Array.isArray(parsed?.commands)) selected = parsed;
+    } catch {}
+  }
+
+  if (!selected) {
+    const eventOwners = [];
+    for (const entry of registry.eventHandlers.get(eventType) || []) {
+      const key = entry.key;
+      if (skipTopchatCounter && key === "topchatcounter") continue;
+      if (skipGameConsumers && (key === "noitu" || key === "tlmn")) continue;
+      if (skipGuardHandler && key === "guard") continue;
+      if (isCommandMessage && (
+        entry.module?.config?.ignoreCommandMessages === true ||
+        (key !== "guard" && entry.module?.config?.allowCommandMessages !== true)
+      )) continue;
+      eventOwners.push(entry.owner);
+    }
+
+    const commandOwners = [];
+    for (const entry of registry.commandHandlers) {
+      if (entry.eventTypes && !entry.eventTypes.has(eventType)) continue;
+      const key = entry.key;
+      if (skipAntiHandler && key === "anti") continue;
+      if (skipGameConsumers && (key === "noitu" || key === "tlmn")) continue;
+      if (isCommandMessage && (
+        entry.module?.config?.ignoreCommandMessages === true ||
+        (key !== "anti" && entry.module?.config?.allowCommandMessages !== true)
+      )) continue;
+      commandOwners.push(entry.owner);
+    }
+    selected = { events: eventOwners, commands: commandOwners };
+  }
+
+  const selectedEventEntries = selected.events
+    .map(owner => Number(owner))
+    .filter(owner => Number.isInteger(owner) && owner >= 0 && owner < registry.eventEntries.length)
+    .map(owner => {
+      const [name, module] = registry.eventEntries[owner];
+      return { name, module };
+    });
+  const commandEntriesByOwner = new Map(registry.commandHandlers.map(entry => [entry.owner, entry]));
+  const selectedCommandEntries = selected.commands
+    .map(owner => Number(owner))
+    .filter(owner => Number.isInteger(owner) && commandEntriesByOwner.has(owner))
+    .map(owner => commandEntriesByOwner.get(owner));
+
+  for (const entry of selectedEventEntries) {
     Promise.resolve()
       .then(() => onEventModule?.(entry.module, entry.name))
       .catch((error) => onError(error, "event", entry.name));
   }
-
-  let commandModules = 0;
-  for (const entry of registry.commandHandlers) {
-    if (entry.eventTypes && !entry.eventTypes.has(eventType)) continue;
-    const key = entry.key;
-    if (skipAntiHandler && key === "anti") continue;
-    if (skipGameConsumers && (key === "noitu" || key === "tlmn")) continue;
-    if (isCommandMessage && (
-      entry.module?.config?.ignoreCommandMessages === true ||
-      (key !== "anti" && entry.module?.config?.allowCommandMessages !== true)
-    )) continue;
-
-    commandModules++;
+  for (const entry of selectedCommandEntries) {
     Promise.resolve()
       .then(() => onCommandModule?.(entry.module, entry.name))
       .catch((error) => onError(error, "command", entry.name));
   }
 
-  return { eventModules, commandModules };
+  return { eventModules: selectedEventEntries.length, commandModules: selectedCommandEntries.length };
 }
 module.exports = {
   buildRegistry,

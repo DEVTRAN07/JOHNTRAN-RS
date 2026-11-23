@@ -468,6 +468,74 @@ pub fn event_registry_build_index(input_json: String) -> napi::Result<String> {
         .map_err(|error| napi::Error::from_reason(format!("serialize event registry index failed: {error}")))
 }
 
+fn event_registry_dispatch_plan_inner(input: &Value) -> Value {
+    let event_type = input.get("eventType").and_then(Value::as_str).unwrap_or("");
+    let is_command_message = input.get("isCommandMessage").and_then(Value::as_bool).unwrap_or(false);
+    let skip_topchat = input.get("skipTopchatCounter").and_then(Value::as_bool).unwrap_or(false);
+    let skip_games = input.get("skipGameConsumers").and_then(Value::as_bool).unwrap_or(false);
+    let skip_anti = input.get("skipAnti").and_then(Value::as_bool).unwrap_or(false);
+    let skip_guard = input.get("skipGuard").and_then(Value::as_bool).unwrap_or(false);
+
+    let event_policies = input.get("events").and_then(Value::as_array);
+    let event_buckets = input.get("eventHandlers").and_then(Value::as_array);
+    let command_handlers = input.get("commandHandlers").and_then(Value::as_array);
+
+    let mut selected_events = Vec::<usize>::new();
+    if let Some(buckets) = event_buckets {
+        for bucket in buckets {
+            if bucket.get("type").and_then(Value::as_str) != Some(event_type) {
+                continue;
+            }
+            let Some(owners) = bucket.get("owners").and_then(Value::as_array) else { continue; };
+            for value in owners {
+                let Some(owner) = value.as_u64().map(|number| number as usize) else { continue; };
+                let Some(policy) = event_policies.and_then(|entries| entries.iter().find(|entry| {
+                    entry.get("owner").and_then(Value::as_u64).map(|number| number as usize) == Some(owner)
+                })) else { continue; };
+                let key = policy.get("key").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                if skip_topchat && key == "topchatcounter" { continue; }
+                if skip_games && (key == "noitu" || key == "tlmn") { continue; }
+                if skip_guard && key == "guard" { continue; }
+                let ignore = policy.get("ignoreCommandMessages").and_then(Value::as_bool) == Some(true);
+                let allow = policy.get("allowCommandMessages").and_then(Value::as_bool) == Some(true);
+                if is_command_message && (ignore || (key != "guard" && !allow)) { continue; }
+                selected_events.push(owner);
+            }
+        }
+    }
+
+    let mut selected_commands = Vec::<usize>::new();
+    if let Some(entries) = command_handlers {
+        for entry in entries {
+            let Some(owner) = entry.get("owner").and_then(Value::as_u64).map(|number| number as usize) else {
+                continue;
+            };
+            if let Some(types) = entry.get("eventTypes").and_then(Value::as_array) {
+                if !types.iter().any(|value| value.as_str() == Some(event_type)) {
+                    continue;
+                }
+            }
+            let key = entry.get("key").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            if skip_anti && key == "anti" { continue; }
+            if skip_games && (key == "noitu" || key == "tlmn") { continue; }
+            let ignore = entry.get("ignoreCommandMessages").and_then(Value::as_bool) == Some(true);
+            let allow = entry.get("allowCommandMessages").and_then(Value::as_bool) == Some(true);
+            if is_command_message && (ignore || (key != "anti" && !allow)) { continue; }
+            selected_commands.push(owner);
+        }
+    }
+
+    json!({ "events": selected_events, "commands": selected_commands })
+}
+
+#[napi]
+pub fn event_registry_plan_dispatch(input_json: String) -> napi::Result<String> {
+    let input: Value = serde_json::from_str(&input_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid event dispatch payload: {error}")))?;
+    serde_json::to_string(&event_registry_dispatch_plan_inner(&input))
+        .map_err(|error| napi::Error::from_reason(format!("serialize event dispatch plan failed: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,7 +606,54 @@ mod tests {
     }
 
     #[test]
-    fn bot_group_role_classification_preserves_owner_deputy_member_and_unknown() {
+    fn bot_group_role_classification_preserves_owner_deputy_member_and_unknown() {    #[test]
+    fn event_dispatch_plan_preserves_order_and_all_command_message_skip_rules() {
+        let input = json!({
+            "eventType":"message",
+            "isCommandMessage":true,
+            "skipTopchatCounter":true,
+            "skipGameConsumers":true,
+            "skipAnti":true,
+            "skipGuard":true,
+            "events":[
+                {"owner":0,"key":"topchatcounter","allowCommandMessages":true},
+                {"owner":1,"key":"noitu","allowCommandMessages":true},
+                {"owner":2,"key":"guard","allowCommandMessages":true},
+                {"owner":3,"key":"custom","allowCommandMessages":true},
+                {"owner":4,"key":"blocked","ignoreCommandMessages":true,"allowCommandMessages":true},
+                {"owner":5,"key":"default-deny"}
+            ],
+            "eventHandlers":[{"type":"message","owners":[0,1,2,3,4,5]}],
+            "commandHandlers":[
+                {"owner":0,"key":"anti","eventTypes":["message"],"allowCommandMessages":true},
+                {"owner":1,"key":"noitu","eventTypes":["message"],"allowCommandMessages":true},
+                {"owner":2,"key":"tlmn","eventTypes":null,"allowCommandMessages":true},
+                {"owner":3,"key":"custom","eventTypes":["message"],"allowCommandMessages":true},
+                {"owner":4,"key":"ignored","eventTypes":["message"],"allowCommandMessages":true,"ignoreCommandMessages":true},
+                {"owner":5,"key":"legacy","eventTypes":null,"allowCommandMessages":false}
+            ]
+        });
+        assert_eq!(event_registry_dispatch_plan_inner(&input), json!({ "events":[3], "commands":[3] }));
+    }
+
+    #[test]
+    fn event_dispatch_plan_keeps_untyped_legacy_handlers_and_duplicate_subscriptions() {
+        let input = json!({
+            "eventType":"reaction",
+            "events":[
+                {"owner":0,"key":"join","allowCommandMessages":false},
+                {"owner":1,"key":"anti","allowCommandMessages":true}
+            ],
+            "eventHandlers":[{"type":"reaction","owners":[0,0,1]}],
+            "commandHandlers":[
+                {"owner":2,"key":"legacy","eventTypes":null},
+                {"owner":3,"key":"typed","eventTypes":["message"]}
+            ]
+        });
+        assert_eq!(event_registry_dispatch_plan_inner(&input), json!({ "events":[0,0,1], "commands":[2] }));
+    }
+
+
         assert_eq!(group_classify_bot_role_inner(true, true, "bot", true, &vec![], "bot"), "owner");
         assert_eq!(group_classify_bot_role_inner(true, true, "owner", true, &vec!["bot".to_string()], "bot"), "deputy");
         assert_eq!(group_classify_bot_role_inner(true, true, "owner", true, &vec!["admin".to_string()], "bot"), "member");
