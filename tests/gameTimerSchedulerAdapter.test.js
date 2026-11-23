@@ -50,6 +50,7 @@ test("Caro timer adapter dispatches only Rust-confirmed due callbacks", t => {
 
     const later = scheduler.timers.get("room:later");
     assert.ok(later);
+    assert.equal(scheduler.stats().armed, 1, "all game deadlines share one physical Node wakeup");
     clock.setNow(12_000);
     later.callback();
     assert.deepEqual(calls, ["first", "later"]);
@@ -92,6 +93,54 @@ test("Caro timer adapter cancels stale handles and only dispatches the replaceme
   }
 });
 
+test("game timer registry multiplexes many deadlines through one Node wakeup", t => {
+  if (typeof native.NativeGameTimerScheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const clock = fakeClock();
+  const calls = [];
+  const scheduler = createGameTimerScheduler(native, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout
+  });
+  try {
+    scheduler.schedule("group-a:turn", 12_000, () => calls.push("a"));
+    scheduler.schedule("group-b:turn", 11_000, () => calls.push("b"));
+    scheduler.schedule("group-c:lobby", 10_500, () => calls.push("c"));
+
+    assert.equal(scheduler.stats().active, 3);
+    assert.equal(scheduler.stats().armed, 1);
+    assert.equal(clock.tasks.filter(timer => !timer.cleared).length, 1);
+
+    const firstWake = clock.tasks.filter(timer => !timer.cleared).at(-1);
+    assert.equal(firstWake.delay, 500);
+    clock.setNow(10_500);
+    firstWake.callback();
+    assert.deepEqual(calls, ["c"]);
+    assert.equal(scheduler.stats().active, 2);
+    assert.equal(scheduler.stats().armed, 1);
+    assert.equal(clock.tasks.filter(timer => !timer.cleared).length, 1);
+
+    const secondWake = clock.tasks.filter(timer => !timer.cleared).at(-1);
+    clock.setNow(11_000);
+    secondWake.callback();
+    assert.deepEqual(calls, ["c", "b"]);
+    assert.equal(scheduler.stats().active, 1);
+
+    const thirdWake = clock.tasks.filter(timer => !timer.cleared).at(-1);
+    clock.setNow(12_000);
+    thirdWake.callback();
+    assert.deepEqual(calls, ["c", "b", "a"]);
+    assert.equal(scheduler.stats().active, 0);
+    assert.equal(scheduler.stats().armed, 0);
+  } finally {
+    scheduler.clear();
+  }
+});
+
 test("Caro timer adapter retains the Node fallback when the Rust scheduler is unavailable", () => {
   const clock = fakeClock();
   const calls = [];
@@ -104,6 +153,7 @@ test("Caro timer adapter retains the Node fallback when the Rust scheduler is un
   assert.equal(scheduler.schedule("fallback", 11_500, () => calls.push("fallback")), true);
   const handle = scheduler.timers.get("fallback");
   assert.equal(handle.delay, 1500);
+  assert.equal(scheduler.stats().armed, 1);
   clock.setNow(11_500);
   handle.callback();
   assert.deepEqual(calls, ["fallback"]);

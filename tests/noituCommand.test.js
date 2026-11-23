@@ -358,8 +358,11 @@ test("Solo timer starts with a sixty-second turn and uses the prompt message", (
     }, session);
     assert.equal(session.soloTurnEndsAt - session.soloTurnStartedAt, 60000);
     const timerStatus = command._test.getGameTimerDiagnostics();
-    assert.ok(timerStatus.native, "Rust timer registry should own Solo Bot deadlines when the addon is built");
-    assert.ok(timerStatus.active >= 3, "sleepy, afraid and expiry deadlines should be registered in Rust");
+    const expectedNative = process.env.JT_RUST_GAME_TIMERS !== "0" &&
+      typeof require("../native").NativeGameTimerScheduler === "function";
+    assert.equal(timerStatus.native, expectedNative);
+    assert.ok(timerStatus.active >= 3, "sleepy, afraid and expiry deadlines should be registered in the shared timer registry");
+    assert.equal(timerStatus.armed, 1, "Solo Bot stages should share one physical Node wakeup");
   } finally {
     command._test.stopNoituGames(threadId);
   }

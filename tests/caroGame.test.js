@@ -403,13 +403,16 @@ test("a cleared Caro turn timer cannot remove the replacement timer", () => {
 
     assert.equal(game.move(threadId, "host", 136).ok, true);
     assert.equal(game.watchTurn(threadId, () => { expired++; }), true);
-    const newTimer = scheduled.at(-1);
+    const physicalWake = scheduled.at(-1);
+    const newTimer = game.timers.get(threadId);
 
     oldTimer.callback();
 
     assert.equal(game.timers.get(threadId), newTimer,
       "an old callback must not delete the current turn timer");
     assert.equal(newTimer.cleared, false);
+    assert.equal(physicalWake.cleared, false,
+      "a stale physical wakeup must not cancel the replacement deadline");
     assert.equal(expired, 0);
   } finally {
     game.finish(threadId);

@@ -4,16 +4,18 @@ const MAX_NODE_TIMEOUT_MS = 2_147_483_647;
 
 function createGameTimerScheduler(nativeCore = {}, options = {}) {
   const now = typeof options.now === "function" ? options.now : () => Date.now();
-  // Resolve globals when a timer is armed so tests/platform adapters may
-  // replace the process timer functions after this module has loaded.
   const setTimer = options.setTimeout || ((callback, delay) => global.setTimeout(callback, delay));
   const clearTimerHandle = options.clearTimeout || (handle => global.clearTimeout(handle));
   const onError = typeof options.onError === "function" ? options.onError : () => {};
 
   const entries = new Map();
+  // Compatibility handles are virtual per game key. Only one real Node timer
+  // wakes the complete Rust registry, regardless of how many games are active.
   const handles = new Map();
   let fallbackGeneration = 1;
   let nativeScheduler = null;
+  let wakeHandle = null;
+  let wakeToken = null;
 
   if (process.env.JT_RUST_GAME_TIMERS !== "0" &&
       typeof nativeCore.NativeGameTimerScheduler === "function") {
@@ -28,6 +30,14 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
     try { onError(error); } catch {}
   }
 
+  function clearWake() {
+    if (wakeHandle) {
+      try { clearTimerHandle(wakeHandle); } catch {}
+    }
+    wakeHandle = null;
+    wakeToken = null;
+  }
+
   function invoke(entry, generation) {
     try {
       Promise.resolve(entry.callback({
@@ -40,31 +50,39 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
     }
   }
 
-  function clearEntryHandle(entry) {
+  function markHandleCleared(entry) {
     if (!entry?.handle) return;
-    try { clearTimerHandle(entry.handle); } catch {}
-    entry.handle = null;
+    entry.handle.cleared = true;
     handles.delete(entry.key);
-  }
-
-  function arm(entry) {
-    const delay = Math.min(
-      MAX_NODE_TIMEOUT_MS,
-      Math.max(0, Number(entry.deadlineAt) - Number(now()))
-    );
-    const handle = setTimer(() => wake(entry), delay);
-    entry.handle = handle;
-    handles.set(entry.key, handle);
-    handle?.unref?.();
-    return handle;
   }
 
   function disableNativeScheduler() {
     if (!nativeScheduler) return;
     try { nativeScheduler.clear(); } catch {}
     nativeScheduler = null;
-    for (const entry of entries.values()) clearEntryHandle(entry);
-    for (const entry of entries.values()) arm(entry);
+  }
+
+  function fallbackNextDelay(nowValue) {
+    let nextDeadline = Infinity;
+    for (const entry of entries.values()) {
+      if (entry.deadlineAt < nextDeadline) nextDeadline = entry.deadlineAt;
+    }
+    return Number.isFinite(nextDeadline) ? nextDeadline - nowValue : -1;
+  }
+
+  function fallbackDue(nowValue) {
+    return [...entries.values()]
+      .filter(entry => entry.deadlineAt <= nowValue)
+      .sort((left, right) =>
+        left.deadlineAt - right.deadlineAt ||
+        left.generation - right.generation ||
+        (left.key < right.key ? -1 : left.key > right.key ? 1 : 0)
+      )
+      .map(entry => ({
+        key: entry.key,
+        deadlineAt: entry.deadlineAt,
+        generation: entry.generation
+      }));
   }
 
   function dispatchDue(items) {
@@ -73,39 +91,93 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
       const generation = Number(item?.generation);
       const entry = entries.get(key);
       if (!entry || entry.generation !== generation) continue;
+
       entries.delete(key);
-      clearEntryHandle(entry);
+      markHandleCleared(entry);
       invoke(entry, generation);
     }
   }
 
-  function wake(entry) {
-    if (entries.get(entry.key) !== entry) return;
-    entry.handle = null;
-    handles.delete(entry.key);
+  function nextDelay(nowValue) {
+    if (nativeScheduler) {
+      try {
+        const delay = Number(nativeScheduler.nextDelay(nowValue));
+        if (Number.isFinite(delay) && delay >= 0) return delay;
+        if (delay === -1 && entries.size === 0) return -1;
+        // Rust lost or rejected an active ticket. Keep callbacks safe by
+        // falling back to the JavaScript mirror rather than dropping a game.
+        disableNativeScheduler();
+      } catch {
+        disableNativeScheduler();
+      }
+    }
+    return fallbackNextDelay(nowValue);
+  }
 
+  function armNext() {
+    clearWake();
+    if (!entries.size) return true;
+
+    const currentTime = Number(now());
+    const delayValue = nextDelay(currentTime);
+    if (!Number.isFinite(delayValue) || delayValue < 0) {
+      reportError(new Error("No valid next deadline for active game timers"));
+      return false;
+    }
+
+    const delay = Math.min(MAX_NODE_TIMEOUT_MS, Math.max(0, delayValue));
+    const token = {};
+    wakeToken = token;
+    try {
+      wakeHandle = setTimer(() => wake(token), delay);
+      wakeHandle?.unref?.();
+      return true;
+    } catch (error) {
+      wakeHandle = null;
+      wakeToken = null;
+      reportError(error);
+      return false;
+    }
+  }
+
+  function wake(token) {
+    // A cleared/older Node wakeup must never consume the current deadline set.
+    if (token !== wakeToken) return;
+    wakeHandle = null;
+    wakeToken = null;
+
+    const currentTime = Number(now());
     if (nativeScheduler) {
       let due;
       try {
-        due = JSON.parse(nativeScheduler.takeDue(Number(now())));
+        due = JSON.parse(nativeScheduler.takeDue(currentTime));
         if (!Array.isArray(due)) throw new Error("Rust game timer returned a non-array due list");
       } catch {
         disableNativeScheduler();
-        return;
+        due = fallbackDue(currentTime);
       }
       dispatchDue(due);
-      // OS timer precision is not authoritative. Re-arm early wakeups until
-      // Rust confirms the absolute deadline has actually been reached.
-      if (entries.get(entry.key) === entry) arm(entry);
-      return;
+    } else {
+      dispatchDue(fallbackDue(currentTime));
     }
 
-    if (Number(entry.deadlineAt) > Number(now())) {
-      arm(entry);
-      return;
-    }
-    entries.delete(entry.key);
-    invoke(entry, entry.generation);
+    armNext();
+  }
+
+  function createCompatibilityHandle(entry) {
+    return {
+      key: entry.key,
+      generation: entry.generation,
+      delay: Math.max(0, entry.deadlineAt - Number(now())),
+      cleared: false,
+      unref() { return this; },
+      // Kept for deterministic adapter tests and older integrations that used
+      // timer.callback(); the token check still rejects stale generations.
+      callback() {
+        if (entries.get(entry.key) !== entry) return;
+        if (wakeToken) wake(wakeToken);
+      }
+    };
   }
 
   function schedule(key, deadlineAt, callback) {
@@ -134,19 +206,20 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
       callback,
       handle: null
     };
+    entry.handle = createCompatibilityHandle(entry);
     entries.set(normalizedKey, entry);
-    try {
-      arm(entry);
-      return true;
-    } catch (error) {
+    handles.set(normalizedKey, entry.handle);
+
+    if (!armNext()) {
       entries.delete(normalizedKey);
-      handles.delete(normalizedKey);
+      markHandleCleared(entry);
       if (nativeScheduler) {
         try { nativeScheduler.cancel(normalizedKey); } catch { disableNativeScheduler(); }
       }
-      reportError(error);
+      armNext();
       return false;
     }
+    return true;
   }
 
   function cancel(key) {
@@ -163,7 +236,8 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
     const entry = entries.get(normalizedKey);
     if (entry) {
       entries.delete(normalizedKey);
-      clearEntryHandle(entry);
+      markHandleCleared(entry);
+      armNext();
       return true;
     }
     handles.delete(normalizedKey);
@@ -174,15 +248,20 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
     if (nativeScheduler) {
       try { nativeScheduler.clear(); } catch { disableNativeScheduler(); }
     }
-    for (const entry of entries.values()) clearEntryHandle(entry);
+    for (const entry of entries.values()) markHandleCleared(entry);
     const removed = entries.size;
     entries.clear();
     handles.clear();
+    clearWake();
     return removed;
   }
 
   function stats() {
-    return { native: Boolean(nativeScheduler), active: entries.size, armed: handles.size };
+    return {
+      native: Boolean(nativeScheduler),
+      active: entries.size,
+      armed: wakeHandle ? 1 : 0
+    };
   }
 
   return {
