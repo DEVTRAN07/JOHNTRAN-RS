@@ -5,6 +5,7 @@ const path = require("node:path");
 const { parentPort, workerData, threadId } = require("node:worker_threads");
 const { normalizeStoreData } = require("./schema");
 const nativeCore = require("../../../native");
+const { flushUntilRevision } = require("./flushBarrier");
 
 const file = path.resolve(String(workerData?.file || ""));
 const tables = Array.isArray(workerData?.tables) ? workerData.tables : [];
@@ -253,44 +254,19 @@ function flushSnapshot(targetRevision = null) {
 }
 
 async function flushUntil(targetRevision) {
-  const target = Math.max(0, Number(targetRevision) || 0);
+  const persisted = await flushUntilRevision({
+    targetRevision,
+    currentRevision,
+    persistedRevision: currentPersistedRevision,
+    flushSnapshot
+  });
 
-  if (nativeWriter && typeof nativeWriter.flushThrough === "function") {
-    if (currentPersistedRevision() >= target) return currentPersistedRevision();
-    if (currentRevision() < target) {
-      throw new Error(
-        "JSON writer flush barrier target " + target +
-        " is ahead of applied revision " + currentRevision()
-      );
-    }
-
-    await flushSnapshot(target);
-    const persisted = currentPersistedRevision();
-    if (persisted < target) {
-      throw new Error(
-        "JSON writer persisted revision " + persisted +
-        " did not reach requested barrier " + target
-      );
-    }
-    // Messages after this barrier have not yet been applied by messageChain.
-    if (flushTimer) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
-    return persisted;
+  // Messages after this barrier have not yet been applied by messageChain.
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
   }
-
-  // Compatibility path for older N-API builds and the Node storage fallback.
-  while (currentPersistedRevision() < target) {
-    if (currentRevision() < target) {
-      throw new Error(
-        "JSON writer flush barrier target " + target +
-        " is ahead of applied revision " + currentRevision()
-      );
-    }
-    await flushSnapshot(target);
-  }
-  return currentPersistedRevision();
+  return persisted;
 }
 
 function applyMutation(message) {
