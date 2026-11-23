@@ -6,6 +6,7 @@ const path = require("node:path");
 const { performance } = require("node:perf_hooks");
 
 const folderMenu = require("../core/runtime/folderMenu");
+const avatarUrl = require("../core/runtime/avatarUrl");
 const { createAdminGroupsStore } = require("../core/runtime/adminGroups");
 const { SlidingWindowLimiter, getNativeDiagnostics } = require("../core/runtime/rateLimiter");
 const cooldown = require("../core/runtime/middleware/cooldown");
@@ -353,6 +354,44 @@ function benchmarkMenuLookup() {
   };
 }
 
+function benchmarkAvatarLookup() {
+  const uid = "avatar-benchmark-user-099";
+  const response = {
+    data: {
+      avatars: Array.from({ length: 100 }, (_, index) => ({
+        userId: "avatar-benchmark-user-" + String(index).padStart(3, "0"),
+        avatar_url: index === 99
+          ? "https://cdn.example/benchmark-target.jpg"
+          : "https://cdn.example/benchmark-" + index + ".jpg"
+      }))
+    }
+  };
+  const expected = avatarUrl.__test.pickAvatarByUidFallback(response, uid);
+  const actual = avatarUrl.pickAvatarByUid(response, uid);
+  if (actual !== expected) {
+    throw new Error("Rust avatar lookup differs from the JavaScript reference");
+  }
+
+  const javascript = measure("avatar-lookup (JS reference)", 3000, () => {
+    avatarUrl.__test.pickAvatarByUidFallback(response, uid);
+  });
+  const diagnostics = avatarUrl.getNativeDiagnostics?.() || {};
+  if (diagnostics.active !== true) {
+    return { available: false, nativeActive: false, javascript };
+  }
+  const rust = measure("avatar-lookup (Rust + JSON boundary)", 3000, () => {
+    avatarUrl.pickAvatarByUid(response, uid);
+  });
+  return {
+    available: true,
+    nativeActive: true,
+    javascript,
+    rust,
+    rustSpeedupVsJavascript: Number((javascript.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
+    note: "Includes JS JSON serialization and N-API costs; profile network calls are excluded."
+  };
+}
+
 async function benchmarkTopchatCommandFilter() {
   const counter = require("../plugins/events/topchatCounter");
   const { ThreadType } = require("zalo-client");
@@ -453,6 +492,7 @@ async function main() {
     cooldownManager: benchmarkCooldownManager(),
     eventRegistry: benchmarkEventRegistry(),
     menu: benchmarkMenuLookup(),
+    avatarLookup: benchmarkAvatarLookup(),
     adminGroups: benchmarkAdminGroupRead(),
     topchatCommandFilter: await benchmarkTopchatCommandFilter()
   };
