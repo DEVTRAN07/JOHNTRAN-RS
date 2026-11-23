@@ -106,6 +106,43 @@ test("menu shortcut cache refreshes on map size changes and explicit hot-reload 
   assert.equal(folderMenu.resolveMenuGroup(commands, "guest", "tools").count, 1);
 });
 
+
+test("Rust menu group index matches the JavaScript reference across visibility classes", () => {
+  global.users = { admin: ["admin-1"], support: ["support-1"] };
+  global.config = { admin_bot: [], support_bot: [] };
+  const preview = command("preview", "Tự tạo");
+  preview.config.test = true;
+  const commands = new Map([
+    ["menu", command("menu", "Tiện ích")],
+    ["getavt", command("getavt", "Tiện ích")],
+    ["scl", command("scl", "Nhạc")],
+    ["noitu", command("noitu", "AI")],
+    ["anti", command("anti", "Nhóm")],
+    ["adduser", command("adduser", "Nhóm")],
+    ["stats", command("stats", "Hệ thống", 1)],
+    ["restart", command("restart", "Hệ thống", 2)],
+    ["weather", command("weather", "Thời tiết")],
+    ["preview", preview]
+  ]);
+
+  for (const userId of ["guest", "support-1", "admin-1"]) {
+    const actual = folderMenu.collectMenuGroups(commands, userId);
+    const reference = folderMenu.__test.collectMenuGroupsFallback(commands, userId);
+    assert.deepEqual(actual, reference, "native menu index should preserve JS contract for " + userId);
+    assert.ok(!actual.some(group => group.commands.some(item => item.name === "menu")));
+  }
+
+  const guest = folderMenu.collectMenuGroups(commands, "guest");
+  const support = folderMenu.collectMenuGroups(commands, "support-1");
+  const admin = folderMenu.collectMenuGroups(commands, "admin-1");
+  assert.ok(!guest.some(group => group.slug === "bot" || group.slug === "admin"));
+  assert.equal(support.find(group => group.slug === "bot")?.count, 1);
+  assert.ok(!support.some(group => group.slug === "admin"));
+  assert.equal(admin.find(group => group.slug === "admin")?.count, 1);
+  assert.equal(admin.find(group => group.slug === "bot")?.count, 1);
+  assert.equal(guest.find(group => group.slug === "test")?.count, 1);
+});
+
 test("bare command can own a folder shortcut instead of opening the folder detail card", () => {
   const anti = command("anti", "Anti", 0);
   anti.config.preferCommandOnBare = true;
