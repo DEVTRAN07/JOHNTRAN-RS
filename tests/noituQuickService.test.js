@@ -85,3 +85,29 @@ test("Rust quick service supports Map-compatible import, delete, and clear", t =
   assert.equal(quick.get(first), null);
   assert.equal(quick.get(second), null);
 });
+
+test("Rust quick expiry tickets reject early and stale callbacks after time bonuses", t => {
+  if (!skipWhenRustUnavailable(t)) return;
+  const threadId = "noitu-quick-expiry-ticket-" + Date.now();
+  const started = quick.start(threadId, "p1", "Player 1", { now: 1_000, random: () => 0 });
+  assert.equal(started.ok, true);
+
+  const first = quick.scheduleExpiry(threadId, 1_000);
+  assert.equal(first.deadlineAt, 61_000);
+  assert.equal(quick.expire(threadId, first.deadlineAt, first.token, 60_999), null);
+
+  const correct = quick.submit(threadId, "p1", "sinh viên", 2_000);
+  assert.equal(correct.ok, true);
+  assert.equal(correct.session.expiresAt, 62_000);
+  assert.equal(quick.expire(threadId, first.deadlineAt, first.token, 61_000), null);
+
+  const second = quick.scheduleExpiry(threadId, 2_000);
+  assert.equal(second.deadlineAt, 62_000);
+  assert.notEqual(second.token, first.token);
+  assert.equal(quick.expire(threadId, first.deadlineAt, first.token, 62_000), null);
+
+  const ended = quick.expire(threadId, second.deadlineAt, second.token, 62_000);
+  assert.equal(ended.status, "finished");
+  assert.equal(ended.game.status, "finished");
+  assert.equal(quick.get(threadId), null);
+});

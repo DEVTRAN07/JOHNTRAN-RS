@@ -190,6 +190,36 @@ if (nativeCore.getNoituQuickServiceDiagnostics().active) {
     return snapshot(session);
   }
 
+  function scheduleExpiry(threadId, now = Date.now()) {
+    const key = String(threadId);
+    const response = invoke("schedule_expiry", {
+      threadId: key,
+      now: Number.isFinite(now) ? now : Date.now()
+    });
+    if (!response?.session) return null;
+    const session = applySession(key, response.session);
+    Map.prototype.set.call(sessions, key, session);
+    return {
+      deadlineAt: Number(response.deadlineAt),
+      token: Number(response.timeoutToken),
+      session: snapshot(session)
+    };
+  }
+
+  function expire(threadId, deadlineAt, token, now = Date.now()) {
+    const key = String(threadId);
+    const response = invoke("expire", {
+      threadId: key,
+      expectedDeadlineAt: Number(deadlineAt),
+      expectedTimeoutToken: Number(token),
+      now: Number.isFinite(now) ? now : Date.now()
+    });
+    if (!response?.session) return null;
+    const session = applySession(key, response.session);
+    Map.prototype.delete.call(sessions, key);
+    return snapshot(session);
+  }
+
   function stop(threadId, uid) {
     const key = String(threadId);
     const response = invoke("stop", { threadId: key, playerId: String(uid) });
@@ -213,6 +243,8 @@ if (nativeCore.getNoituQuickServiceDiagnostics().active) {
     start,
     submit,
     finish,
+    scheduleExpiry,
+    expire,
     stop,
     remainingMs,
     sessions,
@@ -327,6 +359,27 @@ function finish(threadId) {
   return snapshot(session);
 }
 
+function scheduleExpiry(threadId, now = Date.now()) {
+  const session = get(threadId);
+  if (!session || session.status !== "active") return null;
+  const deadlineAt = Number(session.expiresAt) || 0;
+  if (deadlineAt <= 0) return null;
+  const token = (Number(session._expiryToken) || 0) + 1;
+  session._expiryToken = token;
+  session.expiryDeadlineAt = deadlineAt;
+  return { deadlineAt, token, session: snapshot(session) };
+}
+
+function expire(threadId, deadlineAt, token, now = Date.now()) {
+  const session = get(threadId);
+  if (!session || session.status !== "active") return null;
+  if (Number(session.expiryDeadlineAt) !== Number(deadlineAt) ||
+      Number(session._expiryToken) !== Number(token) ||
+      Number(session.expiresAt) !== Number(deadlineAt) ||
+      Number(now) < Number(deadlineAt)) return null;
+  return finish(threadId);
+}
+
 function stop(threadId, uid) {
   const session = sessions.get(String(threadId));
   if (!session) return { ok: false, code: "NO_GAME" };
@@ -342,6 +395,8 @@ module.exports = {
   start,
   submit,
   finish,
+  scheduleExpiry,
+  expire,
   stop,
   remainingMs,
   sessions

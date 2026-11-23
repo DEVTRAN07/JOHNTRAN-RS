@@ -273,20 +273,25 @@ async function finishQuickNoitu(api, event, session, caption = "⌛ Hết 60 gi�
 
 function scheduleQuickNoituExpiry(api, event, threadId) {
   clearQuickNoituTimer(threadId);
-  const session = quickNoitu.get(threadId);
-  if (!session || session.status !== "active") return;
-  const delay = Math.max(20, quickNoitu.remainingMs(session));
   const key = String(threadId);
+  const session = quickNoitu.get(key);
+  if (!session || session.status !== "active") return;
+  const ticket = quickNoitu.scheduleExpiry(key, Date.now());
+  if (!ticket || !Number.isFinite(Number(ticket.deadlineAt))) return;
+  const delay = Math.max(20, Number(ticket.deadlineAt) - Date.now());
   const timer = setTimeout(async () => {
     if (quickNoituTimers.get(key) !== timer) return;
     quickNoituTimers.delete(key);
     const current = quickNoitu.get(key);
     if (current !== session || current.status !== "active") return;
-    if (quickNoitu.remainingMs(current) > 0) {
-      scheduleQuickNoituExpiry(api, event, key);
+    const ended = quickNoitu.expire(key, ticket.deadlineAt, ticket.token, Date.now());
+    if (!ended) {
+      if (quickNoitu.get(key) === session && session.status === "active") {
+        scheduleQuickNoituExpiry(api, event, key);
+      }
       return;
     }
-    await finishQuickNoitu(api, event, quickNoitu.finish(key));
+    await finishQuickNoitu(api, event, ended);
   }, delay);
   timer.unref?.();
   quickNoituTimers.set(key, timer);
