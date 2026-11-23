@@ -537,6 +537,8 @@ impl GhepchuServiceStore {
                     "replyPending": false,
                     "startedAt": now,
                     "endsAt": now.saturating_add(ROUND_SECONDS * 1_000),
+                    "expiryDeadlineAt": now.saturating_add(ROUND_SECONDS * 1_000),
+                    "_expiryToken": 0,
                     "finishedAt": Value::Null,
                     "score": 0,
                     "streak": 0,
@@ -568,6 +570,7 @@ impl GhepchuServiceStore {
                 }
                 session["status"] = json!("active");
                 session["processing"] = json!(false);
+                session["expiryDeadlineAt"] = json!(integer(&session, "endsAt", 0));
                 self.sessions.insert(thread_id, session.clone());
                 Ok(json!({ "ok": true, "session": session }))
             }
@@ -732,6 +735,52 @@ impl GhepchuServiceStore {
                     .map(|session| remaining_seconds(session, now)).unwrap_or(0);
                 Ok(json!(remaining))
             }
+            "schedule_expiry" => {
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if text(&session, "status") != "active" {
+                    return Ok(Value::Null);
+                }
+                let deadline = integer(&session, "endsAt", 0);
+                if deadline <= 0 {
+                    return Ok(Value::Null);
+                }
+                let token = integer(&session, "_expiryToken", 0).saturating_add(1);
+                session["expiryDeadlineAt"] = json!(deadline);
+                session["_expiryToken"] = json!(token);
+                self.sessions.insert(thread_id, session.clone());
+                Ok(json!({
+                    "session": session,
+                    "deadlineAt": deadline,
+                    "timeoutToken": token
+                }))
+            }
+            "expire" => {
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if text(&session, "status") != "active" {
+                    return Ok(Value::Null);
+                }
+                let deadline = integer(&payload, "expectedDeadlineAt", -1);
+                let token = integer(&payload, "expectedTimeoutToken", -1);
+                let now = integer(&payload, "now", 0);
+                if deadline < 0 || token < 0 ||
+                    integer(&session, "expiryDeadlineAt", -2) != deadline ||
+                    integer(&session, "_expiryToken", -2) != token ||
+                    integer(&session, "endsAt", -1) != deadline ||
+                    now < deadline ||
+                    js_truthy(session.get("processing").unwrap_or(&Value::Null)) ||
+                    js_truthy(session.get("replyPending").unwrap_or(&Value::Null))
+                {
+                    return Ok(Value::Null);
+                }
+                session["status"] = json!("finished");
+                session["finishedAt"] = json!(now);
+                self.sessions.insert(thread_id, session.clone());
+                Ok(session)
+            }
             "finish" => {
                 let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
                     return Ok(Value::Null);
@@ -795,6 +844,68 @@ mod tests {
             "sessionToken": token,
             "now": now
         })).unwrap()
+    }
+
+    #[test]
+    fn expiry_ticket_rejects_early_stale_and_processing_callbacks() {
+        let mut store = GhepchuServiceStore::default();
+        reserve(&mut store, "ghep-expiry-ticket", "ghep-token", 1_000);
+        let activated = store.execute("activate", json!({
+            "threadId":"ghep-expiry-ticket",
+            "sessionToken":"ghep-token",
+            "puzzle":puzzle("trí tuệ"),
+            "now":1_000
+        })).unwrap();
+        assert_eq!(activated["ok"], true);
+
+        let first = store.execute("schedule_expiry", json!({
+            "threadId":"ghep-expiry-ticket"
+        })).unwrap();
+        assert_eq!(first["deadlineAt"], 91_000);
+
+        let early = store.execute("expire", json!({
+            "threadId":"ghep-expiry-ticket",
+            "expectedDeadlineAt":first["deadlineAt"],
+            "expectedTimeoutToken":first["timeoutToken"],
+            "now":90_999
+        })).unwrap();
+        assert!(early.is_null());
+
+        let mut processing = store.sessions.get("ghep-expiry-ticket").cloned().unwrap();
+        processing["processing"] = json!(true);
+        store.sessions.insert("ghep-expiry-ticket".to_string(), processing);
+        let blocked = store.execute("expire", json!({
+            "threadId":"ghep-expiry-ticket",
+            "expectedDeadlineAt":first["deadlineAt"],
+            "expectedTimeoutToken":first["timeoutToken"],
+            "now":91_000
+        })).unwrap();
+        assert!(blocked.is_null());
+
+        let mut resumed = store.sessions.get("ghep-expiry-ticket").cloned().unwrap();
+        resumed["processing"] = json!(false);
+        resumed["replyPending"] = json!(false);
+        store.sessions.insert("ghep-expiry-ticket".to_string(), resumed);
+        let second = store.execute("schedule_expiry", json!({
+            "threadId":"ghep-expiry-ticket"
+        })).unwrap();
+        assert_ne!(first["timeoutToken"], second["timeoutToken"]);
+        let stale = store.execute("expire", json!({
+            "threadId":"ghep-expiry-ticket",
+            "expectedDeadlineAt":first["deadlineAt"],
+            "expectedTimeoutToken":first["timeoutToken"],
+            "now":91_000
+        })).unwrap();
+        assert!(stale.is_null());
+
+        let expired = store.execute("expire", json!({
+            "threadId":"ghep-expiry-ticket",
+            "expectedDeadlineAt":second["deadlineAt"],
+            "expectedTimeoutToken":second["timeoutToken"],
+            "now":91_000
+        })).unwrap();
+        assert_eq!(expired["status"], "finished");
+        assert_eq!(expired["finishedAt"], 91_000);
     }
 
     #[test]

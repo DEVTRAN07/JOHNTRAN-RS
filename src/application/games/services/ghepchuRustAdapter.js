@@ -212,6 +212,33 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
     return result ? applySession(result, session) : null;
   }
 
+  function scheduleExpiry(threadId, now = Date.now()) {
+    const key = String(threadId || "");
+    const result = invoke("schedule_expiry", {
+      threadId: key,
+      now: Number.isFinite(Number(now)) ? Number(now) : Date.now()
+    });
+    if (!result?.session) return null;
+    const session = applySession(result.session, get(key));
+    return {
+      deadlineAt: Number(result.deadlineAt),
+      token: Number(result.timeoutToken),
+      session
+    };
+  }
+
+  function expire(threadId, deadlineAt, token, now = Date.now()) {
+    const key = String(threadId || "");
+    const result = invoke("expire", {
+      threadId: key,
+      expectedDeadlineAt: Number(deadlineAt),
+      expectedTimeoutToken: Number(token),
+      now: Number.isFinite(Number(now)) ? Number(now) : Date.now()
+    });
+    if (!result) return null;
+    return applySession(result, get(key));
+  }
+
   function stop(threadId, playerId, now = Date.now()) {
     const key = String(threadId || "");
     const current = get(key);
@@ -247,6 +274,8 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
     submit,
     skip,
     finish,
+    scheduleExpiry,
+    expire,
     stop,
     remove,
     clear,

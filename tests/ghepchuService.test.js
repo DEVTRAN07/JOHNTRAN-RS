@@ -463,3 +463,38 @@ test("Ghép Chữ Rust service generates a UUID v4 session token", async t => {
   game.remove("ghepchu-token-a");
   game.remove("ghepchu-token-b");
 });
+
+test("Ghép Chữ Rust expiry tickets reject early, processing and stale callbacks", async t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Ghép Chữ service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "ghepchu-expiry-ticket-" + Date.now();
+  const started = await game.start(threadId, "expiry-player", "Player", "", {
+    now: 1_000,
+    random: () => 0,
+    getJson: mockDictionary
+  });
+  assert.equal(started.ok, true);
+
+  const first = game.scheduleExpiry(threadId, 1_000);
+  assert.ok(first);
+  assert.equal(first.deadlineAt, 91_000);
+  assert.equal(game.expire(threadId, first.deadlineAt, first.token, 90_999), null);
+
+  const session = game.get(threadId);
+  session.processing = true;
+  assert.equal(game.expire(threadId, first.deadlineAt, first.token, 91_000), null);
+  session.processing = false;
+
+  const second = game.scheduleExpiry(threadId, 1_000);
+  assert.notEqual(second.token, first.token);
+  assert.equal(game.expire(threadId, first.deadlineAt, first.token, 91_000), null);
+
+  const expired = game.expire(threadId, second.deadlineAt, second.token, 91_000);
+  assert.equal(expired.status, "finished");
+  assert.equal(expired.finishedAt, 91_000);
+  game.remove(threadId);
+});

@@ -815,27 +815,31 @@ function clearGhepChuTimer(threadId) {
 
 function scheduleGhepChuExpiry(api, event, threadId, minDelayMs = 20) {
   clearGhepChuTimer(threadId);
-  const session = ghepChu.get(threadId);
-  if (!session || session.status !== "active") return;
-  const delay = Math.max(minDelayMs, ghepChu.remainingSeconds(session) * 1000);
   const key = String(threadId);
+  const session = ghepChu.get(key);
+  if (!session || session.status !== "active") return;
+  const ticket = ghepChu.scheduleExpiry(key, Date.now());
+  if (!ticket || !Number.isFinite(Number(ticket.deadlineAt))) return;
+  const delay = Math.max(minDelayMs, Number(ticket.deadlineAt) - Date.now());
   const timer = setTimeout(async () => {
     if (ghepChuTimers.get(key) !== timer) return;
     ghepChuTimers.delete(key);
     const current = ghepChu.get(key);
     if (current !== session || current.status !== "active") return;
-    // A valid answer may arrive before the deadline but still be resolving
-    // the dictionary, saving points, or sending its updated card.
+    // Rust also checks these flags, so a callback cannot close a round while
+    // dictionary work, point persistence or the updated card is still pending.
     if (current.processing || current.replyPending) {
       scheduleGhepChuExpiry(api, event, key, 250);
       return;
     }
-    if (ghepChu.remainingSeconds(current) > 0) {
-      scheduleGhepChuExpiry(api, event, key);
+    const expired = ghepChu.expire(key, ticket.deadlineAt, ticket.token, Date.now());
+    if (!expired) {
+      if (ghepChu.get(key) === session && session.status === "active") {
+        scheduleGhepChuExpiry(api, event, key, 250);
+      }
       return;
     }
-    ghepChu.finish(key);
-    await sendGhepChuCard(api, event, current, "⌛ Hết giờ! Đây là kết quả ván Ghép Chữ của bạn.");
+    await sendGhepChuCard(api, event, expired, "⌛ Hết giờ! Đây là kết quả ván Ghép Chữ của bạn.");
   }, delay);
   timer.unref?.();
   ghepChuTimers.set(key, timer);

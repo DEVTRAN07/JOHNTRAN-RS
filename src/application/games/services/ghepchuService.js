@@ -639,6 +639,28 @@ function finish(threadId, now = Date.now()) {
   return session;
 }
 
+function scheduleExpiry(threadId, now = Date.now()) {
+  const session = get(threadId);
+  if (!session || session.status !== "active") return null;
+  const deadlineAt = Number(session.endsAt) || 0;
+  if (deadlineAt <= 0) return null;
+  const token = (Number(session._expiryToken) || 0) + 1;
+  session.expiryDeadlineAt = deadlineAt;
+  session._expiryToken = token;
+  return { deadlineAt, token, session };
+}
+
+function expire(threadId, deadlineAt, token, now = Date.now()) {
+  const session = get(threadId);
+  if (!session || session.status !== "active") return null;
+  if (Number(session.expiryDeadlineAt) !== Number(deadlineAt) ||
+      Number(session._expiryToken) !== Number(token) ||
+      Number(session.endsAt) !== Number(deadlineAt) ||
+      Number(now) < Number(deadlineAt) ||
+      session.processing === true || session.replyPending === true) return null;
+  return finish(threadId, Number(now));
+}
+
 function stop(threadId, playerId, now = Date.now()) {
   const session = get(threadId);
   if (!session || !["active", "starting"].includes(session.status)) return { ok: false, code: "NO_GAME" };
@@ -690,6 +712,8 @@ module.exports = {
   submit,
   skip,
   finish,
+  scheduleExpiry,
+  expire,
   stop,
   remove,
   clear,
