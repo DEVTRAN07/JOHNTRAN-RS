@@ -3813,10 +3813,9 @@ fn menu_group_for_command_rust(name: &str, category: &str, is_test: bool) -> Opt
                 Some("admin")
             }
         }
-        "test" | "thunghiem" | "kiemthu" | "testing" if is_test => Some("test"),
         "test" | "thunghiem" | "kiemthu" | "testing" => Some("test"),
-        "giaitri" | "hanhdong" | "ai" | "khac" => Some("hidden"),
         _ if is_test => Some("test"),
+        "giaitri" | "hanhdong" | "ai" | "khac" => Some("hidden"),
         _ => Some("hidden"),
     }
 }
@@ -3917,6 +3916,17 @@ mod menu_group_tests {
         assert_eq!(groups[1]["slug"], "game");
         assert_eq!(groups[2]["slug"], "hidden");
         assert_eq!(groups[2]["commands"][0]["name"], "custom");
+    }
+
+    #[test]
+    fn explicit_test_flag_precedes_hidden_category_fallback() {
+        let result = menu_group_build_index_inner(&json!({
+            "commands": [
+                {"name":"preview","category":"Giải trí","test":true,"role":0}
+            ]
+        }));
+        assert_eq!(result[0]["slug"], "test");
+        assert_eq!(result[0]["commands"][0]["name"], "preview");
     }
 
     #[test]
