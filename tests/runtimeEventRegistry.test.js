@@ -259,3 +259,58 @@ test("Rust event registry matches JS subscription and command-handler ordering",
   }
 });
 
+
+
+test("persistent Rust event registry compiles once and survives cache reuse until invalidation", t => {
+  if (typeof nativeCore.NativeEventRegistryManager !== "function") {
+    t.skip("persistent Rust event registry addon is not built");
+    return;
+  }
+
+  const events = new Map([
+    ["guard", {
+      config: {
+        event_type: ["message"],
+        allowCommandMessages: false
+      },
+      run() {}
+    }],
+    ["custom", {
+      config: {
+        event_type: ["message", "reaction"],
+        allowCommandMessages: true
+      },
+      run() {}
+    }]
+  ]);
+  const commands = new Map([
+    ["anti", {
+      config: { event_type: ["message"], allowCommandMessages: true },
+      handleEvent() {}
+    }],
+    ["legacy", { handleEvent() {} }]
+  ]);
+
+  const first = getEventRegistry(events, commands);
+  assert.ok(first.nativeManager instanceof nativeCore.NativeEventRegistryManager);
+  assert.equal(getEventRegistry(events, commands), first);
+
+  const commandPlan = first.nativeManager.planDispatch("message", true, false, false, false, false);
+  assert.deepEqual(commandPlan.events, [0, 1]);
+  assert.deepEqual(commandPlan.commands, [0, 1]);
+
+  events.set("extra", {
+    config: { event_type: ["message"], allowCommandMessages: true },
+    run() {}
+  });
+  assert.equal(getEventRegistry(events, commands), first, "cached snapshot remains stable before explicit invalidation");
+
+  invalidateEventRegistry(events);
+  const refreshed = getEventRegistry(events, commands);
+  assert.notEqual(refreshed, first);
+  assert.notEqual(refreshed.nativeManager, first.nativeManager);
+  assert.deepEqual(
+    refreshed.nativeManager.planDispatch("message", false, false, false, false, false).events,
+    [0, 1, 2]
+  );
+});
