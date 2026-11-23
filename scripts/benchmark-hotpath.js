@@ -174,6 +174,7 @@ function benchmarkEventRegistry() {
 
   const eventEntries = [];
   const eventOwners = [];
+  const eventOwnerIds = [];
   const commandEntries = [];
   for (let owner = 0; owner < 120; owner++) {
     const key = owner % 24 === 0 ? "topchatcounter"
@@ -193,6 +194,9 @@ function benchmarkEventRegistry() {
       ignoreCommandMessages: owner % 29 === 0,
       allowCommandMessages: owner % 4 !== 0
     });
+    for (const type of (owner % 11 === 0 ? ["message", "reaction", "message"] : ["message"])) {
+      if (type === "message") eventOwnerIds.push(owner);
+    }
 
     const commandKey = owner % 23 === 0 ? "anti"
       : owner % 17 === 0 ? "noitu"
@@ -210,7 +214,7 @@ function benchmarkEventRegistry() {
 
   const snapshot = { events: eventEntries, commands: commandEntries };
   const manager = new Manager(JSON.stringify(snapshot));
-  const eventHandlers = [{ type: "message", owners: eventOwners.map(entry => entry.owner) }];
+  const eventHandlers = [{ type: "message", owners: eventOwnerIds }];
   const legacyPayload = {
     eventType: "message",
     isCommandMessage: true,
@@ -231,7 +235,8 @@ function benchmarkEventRegistry() {
 
   function javascriptPlan() {
     const events = [];
-    for (const entry of eventOwners) {
+    for (const owner of eventOwnerIds) {
+      const entry = eventOwners[owner];
       if (entry.key === "topchatcounter" || entry.key === "guard" ||
           entry.key === "noitu" || entry.key === "tlmn" ||
           entry.ignoreCommandMessages || !entry.allowCommandMessages) continue;
