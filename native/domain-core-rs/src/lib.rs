@@ -1109,12 +1109,7 @@ fn permission_evaluate_group_inner(
     0
 }
 
-fn permission_resolve_group_admin_state_inner(
-    group_info_present: bool,
-    has_user_id: bool,
-    creator_matches: bool,
-    admin_list_matches: bool,
-) -> i32 {fn permission_js_number_from_string(value: &str) -> Option<f64> {
+fn permission_js_number_from_string(value: &str) -> Option<f64> {
     let value = trim_js(value);
     if value.is_empty() { return Some(0.0); }
     match value {
@@ -1305,7 +1300,7 @@ mod permission_policy_tests {
     }
 
     #[test]
-    fn group_admin_resolution_keeps_unknown_false_and_true_as_distinct_states() {    #[test]
+    #[test]
     fn group_admin_value_resolution_preserves_javascript_loose_and_strict_equality() {
         let resolve = |group_info: Value, uid: Value, has_user_id: bool| {
             permission_resolve_group_admin_state_from_value(&json!({
