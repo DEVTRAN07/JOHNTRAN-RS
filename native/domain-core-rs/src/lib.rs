@@ -3441,9 +3441,10 @@ mod native_cooldown_manager_tests {
             );
         }
         assert_eq!(manager.command_size("limited".into()), MAX_COOLDOWN_USERS as u32);
-        // The first 25 users were evicted; recent users retain their cooldown.
-        assert_eq!(manager.consume("limited".into(), "user-24".into(), 60_000.0, 1_001.0), 0.0);
+        // Check a retained user before touching an evicted user: inserting
+        // the evicted user must then evict the next-oldest retained entry.
         assert_eq!(manager.consume("limited".into(), "user-25".into(), 60_000.0, 1_001.0), 59_999.0);
+        assert_eq!(manager.consume("limited".into(), "user-24".into(), 60_000.0, 1_001.0), 0.0);
     }
 
     #[test]
