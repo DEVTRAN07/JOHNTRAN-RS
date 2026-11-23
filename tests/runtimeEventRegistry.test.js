@@ -297,7 +297,9 @@ test("persistent Rust event registry compiles once and survives cache reuse unti
 
   const commandPlan = first.nativeManager.planDispatch("message", true, false, false, false, false);
   assert.deepEqual(commandPlan.events, [0, 1]);
-  assert.deepEqual(commandPlan.commands, [0, 1]);
+  assert.deepEqual(commandPlan.commands, [0]);
+  const legacyPlan = first.nativeManager.planDispatch("message", false, false, false, false, false);
+  assert.deepEqual(legacyPlan.commands, [0, 1], "untyped legacy handlers still receive non-command events");
 
   events.set("extra", {
     config: { event_type: ["message"], allowCommandMessages: true },
