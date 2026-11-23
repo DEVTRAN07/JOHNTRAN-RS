@@ -8,6 +8,7 @@ const { performance } = require("node:perf_hooks");
 const folderMenu = require("../core/runtime/folderMenu");
 const { createAdminGroupsStore } = require("../core/runtime/adminGroups");
 const { SlidingWindowLimiter, getNativeDiagnostics } = require("../core/runtime/rateLimiter");
+const cooldown = require("../core/runtime/middleware/cooldown");
 
 function measure(label, iterations, operation) {
   const samples = [];
@@ -90,6 +91,73 @@ function benchmarkRateLimiter() {
   } finally {
     if (previous === undefined) delete process.env.JT_RUST_RATE_LIMITER;
     else process.env.JT_RUST_RATE_LIMITER = previous;
+  }
+}
+
+function benchmarkCooldownManager() {
+  const previous = process.env.JT_RUST_COOLDOWN_MANAGER;
+  const iterations = 100000;
+  const users = 1000;
+  const trials = 3;
+
+  function run(useRust) {
+    process.env.JT_RUST_COOLDOWN_MANAGER = useRust ? "1" : "0";
+    const samples = [];
+    let nativeActive = false;
+
+    for (let trial = 0; trial < trials + 1; trial++) {
+      const cooldowns = new Map();
+      const diagnostics = cooldown.getNativeDiagnostics();
+      nativeActive = Boolean(diagnostics.active);
+      const started = performance.now();
+
+      for (let index = 0; index < iterations; index++) {
+        cooldown.consumeCooldown({
+          cooldowns,
+          commandName: "benchmark",
+          userId: "user-" + (index % users),
+          cooldownMs: 60000,
+          now: 1000000
+        });
+      }
+
+      const elapsed = performance.now() - started;
+      if (trial > 0) samples.push(elapsed);
+    }
+
+    const sorted = samples.slice().sort((left, right) => left - right);
+    const medianMs = sorted[Math.floor(sorted.length / 2)];
+    return {
+      iterations,
+      users,
+      trials,
+      nativeActive,
+      medianTotalMs: Number(medianMs.toFixed(2)),
+      avgUs: Number((medianMs * 1000 / iterations).toFixed(3))
+    };
+  }
+
+  try {
+    if (!cooldown.getNativeDiagnostics().loaded) {
+      return {
+        available: false,
+        reason: "Rust domain-core addon or NativeCooldownManager is not built",
+        javascript: run(false)
+      };
+    }
+
+    const javascript = run(false);
+    const rust = run(true);
+    return {
+      available: true,
+      javascript,
+      rust,
+      speedup: Number((javascript.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
+      note: "Synthetic cooldown throughput only; includes synchronous N-API call overhead and excludes Zalo network/API latency."
+    };
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_COOLDOWN_MANAGER;
+    else process.env.JT_RUST_COOLDOWN_MANAGER = previous;
   }
 }
 
@@ -219,6 +287,7 @@ async function main() {
     node: process.version,
     note: "Synthetic in-process measurements only; Zalo network/API latency is not included.",
     rateLimiter: benchmarkRateLimiter(),
+    cooldownManager: benchmarkCooldownManager(),
     menu: benchmarkMenuLookup(),
     adminGroups: benchmarkAdminGroupRead(),
     topchatCommandFilter: await benchmarkTopchatCommandFilter()
