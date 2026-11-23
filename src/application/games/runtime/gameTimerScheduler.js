@@ -407,7 +407,16 @@ function createSharedGameTimerScheduler(namespace, nativeCore = {}, options = {}
   };
 }
 
+function shutdownSharedGameTimerScheduler(nativeCore) {
+  const shared = sharedSchedulers.get(nativeCore);
+  if (!shared) return false;
+  shared.shutdown();
+  sharedSchedulers.delete(nativeCore);
+  return true;
+}
+
 module.exports = {
   createGameTimerScheduler,
-  createSharedGameTimerScheduler
+  createSharedGameTimerScheduler,
+  shutdownSharedGameTimerScheduler
 };

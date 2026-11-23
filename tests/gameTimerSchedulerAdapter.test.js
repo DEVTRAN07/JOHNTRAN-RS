@@ -5,7 +5,8 @@ const test = require("node:test");
 const native = require("../native");
 const {
   createGameTimerScheduler,
-  createSharedGameTimerScheduler
+  createSharedGameTimerScheduler,
+  shutdownSharedGameTimerScheduler
 } = require("../src/application/games/runtime/gameTimerScheduler");
 
 function fakeClock() {
@@ -408,5 +409,67 @@ test("Caro, Sâm, Tiến Lên and Nối Từ share one Rust timer registry witho
     else process.env.JT_RUST_GAME_TIMER_RUNTIME = originalRuntimeFlag;
     if (originalTimersFlag === undefined) delete process.env.JT_RUST_GAME_TIMERS;
     else process.env.JT_RUST_GAME_TIMERS = originalTimersFlag;
+  }
+});
+
+test("shared game timer services dispatch multiple namespaces through one Rust wake worker", async t => {
+  if (typeof native.NativeGameTimerScheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const runtimeFlag = process.env.JT_RUST_GAME_TIMER_RUNTIME;
+  const schedulerFlag = process.env.JT_RUST_GAME_TIMERS;
+  process.env.JT_RUST_GAME_TIMER_RUNTIME = "1";
+  process.env.JT_RUST_GAME_TIMERS = "1";
+
+  const isolatedNative = Object.create(native);
+  const caro = createSharedGameTimerScheduler("caro", isolatedNative);
+  const sam = createSharedGameTimerScheduler("sam", isolatedNative);
+  const events = [];
+  let guard;
+
+  try {
+    assert.equal(caro.stats().wakeBackend, "rust");
+    assert.equal(sam.stats().wakeBackend, "rust");
+
+    const completed = new Promise((resolve, reject) => {
+      guard = setTimeout(() => reject(new Error("shared Rust game timer worker did not dispatch every namespace")), 3000);
+      const check = () => {
+        if (events.length === 2) {
+          clearTimeout(guard);
+          resolve();
+        }
+      };
+
+      const caroDeadline = Date.now() + 60;
+      const samDeadline = Date.now() + 110;
+      assert.equal(caro.schedule("same-group", caroDeadline, () => {
+        events.push({ namespace: "caro", deadlineAt: caroDeadline });
+        check();
+      }), true);
+      assert.equal(sam.schedule("same-group", samDeadline, () => {
+        events.push({ namespace: "sam", deadlineAt: samDeadline });
+        check();
+      }), true);
+    });
+
+    await completed;
+    assert.deepEqual(events, [
+      { namespace: "caro", deadlineAt: events[0].deadlineAt },
+      { namespace: "sam", deadlineAt: events[1].deadlineAt }
+    ]);
+    assert.equal(events[0].deadlineAt < events[1].deadlineAt, true);
+    assert.equal(caro.timers.size, 0);
+    assert.equal(sam.timers.size, 0);
+  } finally {
+    if (guard) clearTimeout(guard);
+    caro.clear();
+    sam.clear();
+    shutdownSharedGameTimerScheduler(isolatedNative);
+    if (runtimeFlag === undefined) delete process.env.JT_RUST_GAME_TIMER_RUNTIME;
+    else process.env.JT_RUST_GAME_TIMER_RUNTIME = runtimeFlag;
+    if (schedulerFlag === undefined) delete process.env.JT_RUST_GAME_TIMERS;
+    else process.env.JT_RUST_GAME_TIMERS = schedulerFlag;
   }
 });
