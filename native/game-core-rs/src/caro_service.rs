@@ -634,7 +634,6 @@ mod tests {
     }
 
     #[test]
-    fn turn_timeout_snapshot_is_validated_by_rust_against_generation_and_turn() {    #[test]
     fn turn_timeout_ticket_is_owned_by_rust_and_rejects_early_or_stale_callbacks() {
         let mut store = CaroServiceStore::default();
         create_pvp(&mut store, "group-timeout-deadline", "X");
