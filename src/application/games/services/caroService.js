@@ -2,18 +2,17 @@
 
 const engine = require("../../../domain/games/engines/caroEngine");
 const nativeCore = require("../../../../native");
+const { createGameTimerScheduler } = require("../runtime/gameTimerScheduler");
 
 if (nativeCore.getCaroServiceDiagnostics().active) {
   const MOVE_TIMEOUT_MS = 60 * 1000;
   const LOBBY_TIMEOUT_MS = 5 * 60 * 1000;
   const sessions = new Map();
-  const timers = new Map();
+  const timerScheduler = createGameTimerScheduler(nativeCore);
+  const timers = timerScheduler.timers;
 
   function clearTimer(threadId) {
-    const key = String(threadId);
-    const timer = timers.get(key);
-    if (timer) clearTimeout(timer);
-    timers.delete(key);
+    return timerScheduler.cancel(String(threadId));
   }
 
   function cacheSession(session, fallbackThreadId = "") {
@@ -159,9 +158,7 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
     });
     if (!ticket?.session || !Number.isFinite(Number(ticket.deadlineAt))) return false;
 
-    const timer = setTimeout(() => {
-      if (timers.get(key) !== timer) return;
-      timers.delete(key);
+    return timerScheduler.schedule(key, Number(ticket.deadlineAt), () => {
       const timeoutSnapshot = run("validate_turn_timeout", {
         threadId: key,
         expectedGeneration: ticket.expectedGeneration,
@@ -173,15 +170,12 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
         now: Date.now()
       }, false);
       if (!timeoutSnapshot?.session) return;
-      Promise.resolve(onTimeout?.({
+      return onTimeout?.({
         session: timeoutSnapshot.session,
         player: timeoutSnapshot.player || ticket.player,
         symbol: timeoutSnapshot.symbol || ticket.symbol
-      })).catch(() => {});
-    }, Math.max(0, Number(ticket.deadlineAt) - Date.now()));
-    timer.unref?.();
-    timers.set(key, timer);
-    return true;
+      });
+    });
   }
 
   function watchLobby(threadId, onTimeout) {
@@ -194,9 +188,7 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
     });
     if (!ticket?.session || !Number.isFinite(Number(ticket.deadlineAt))) return false;
 
-    const timer = setTimeout(() => {
-      if (timers.get(key) !== timer) return;
-      timers.delete(key);
+    return timerScheduler.schedule(key, Number(ticket.deadlineAt), () => {
       const expiredSession = run("expire_lobby", {
         threadId: key,
         expectedGeneration: ticket.expectedGeneration,
@@ -205,11 +197,8 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
         now: Date.now()
       });
       if (!expiredSession) return;
-      Promise.resolve(onTimeout?.({ session: expiredSession })).catch(() => {});
-    }, Math.max(0, Number(ticket.deadlineAt) - Date.now()));
-    timer.unref?.();
-    timers.set(key, timer);
-    return true;
+      return onTimeout?.({ session: expiredSession });
+    });
   }
 
   refreshSessions();
