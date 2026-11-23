@@ -143,7 +143,7 @@ test("dispatch can skip Guard only when the listener confirmed its switch is OFF
   assert.deepEqual(calls, ["guard", "custom", "anti"]);
 });
 
-test("Rust event registry matches JS subscription and command-handler ordering", t => {test("Rust event dispatch planner matches JS filtering for command-message and skip flags", async t => {
+test("Rust event dispatch planner matches JS filtering for command-message and skip flags", async t => {
   const diagnostics = nativeCore.getEventRegistryDiagnostics();
   if (!diagnostics.active || typeof nativeCore.tryEventRegistryOperation !== "function") {
     t.skip("Rust event-registry addon is not available");
