@@ -13,15 +13,6 @@ const FLUSH_DELAY_MS = Math.max(50, Number(workerData?.flushDelayMs) || 400);
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30000;
 
-if (process.env.JT_RUST_STORAGE_QUEUE !== "0" &&
-    typeof nativeCore.NativeJsonWriterQueue === "function") {
-  try {
-    nativeMessageQueue = new nativeCore.NativeJsonWriterQueue();
-  } catch {
-    nativeMessageQueue = null;
-  }
-}
-
 let data = {};
 let nativeWriter = null;
 let nativeScheduler = null;
@@ -32,6 +23,15 @@ let nativeMessageQueue = null;
 let queuedMessages = new Map();
 let drainPromise = null;
 let revision = 0;
+
+if (process.env.JT_RUST_STORAGE_QUEUE !== "0" &&
+    typeof nativeCore.NativeJsonWriterQueue === "function") {
+  try {
+    nativeMessageQueue = new nativeCore.NativeJsonWriterQueue();
+  } catch {
+    nativeMessageQueue = null;
+  }
+}
 let persistedRevision = 0;
 let flushTimer = null;
 let flushPromise = null;
