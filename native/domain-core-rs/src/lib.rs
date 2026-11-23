@@ -3299,3 +3299,168 @@ mod storage_schema_tests {
 
 }
 
+
+
+// Per-command cooldown storage. The Node adapter keeps the public Map-based
+// fallback for compatibility; this manager is opt-in until target-device
+// benchmarks confirm that crossing the N-API boundary is worthwhile.
+const MAX_COOLDOWN_USERS: usize = 5000;
+const COOLDOWN_PRUNE_EVERY: u64 = 256;
+
+#[derive(Default)]
+struct NativeCooldownBucket {
+    last_used: HashMap<String, f64>,
+    insertion_order: VecDeque<String>,
+}
+
+fn prune_native_cooldown_bucket(
+    bucket: &mut NativeCooldownBucket,
+    now: f64,
+    cooldown_ms: f64,
+) {
+    bucket.last_used.retain(|_, last_used| {
+        last_used.is_finite() && now - *last_used < cooldown_ms
+    });
+    let live_users = &bucket.last_used;
+    bucket.insertion_order.retain(|user_id| live_users.contains_key(user_id));
+}
+
+#[napi]
+pub struct NativeCooldownManager {
+    commands: HashMap<String, NativeCooldownBucket>,
+    operations: u64,
+}
+
+#[napi]
+impl NativeCooldownManager {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            commands: HashMap::new(),
+            operations: 0,
+        }
+    }
+
+    /// Returns the remaining cooldown in milliseconds, or zero when allowed.
+    #[napi]
+    pub fn consume(
+        &mut self,
+        command_name: String,
+        user_id: String,
+        cooldown_ms: f64,
+        now: f64,
+    ) -> f64 {
+        if !(cooldown_ms > 0.0) {
+            return 0.0;
+        }
+
+        let bucket = self.commands.entry(command_name).or_default();
+        if let Some(last_used) = bucket.last_used.get(&user_id).copied() {
+            let elapsed = now - last_used;
+            if elapsed < cooldown_ms {
+                self.operations = self.operations.saturating_add(1);
+                if self.operations % COOLDOWN_PRUNE_EVERY == 0 {
+                    prune_native_cooldown_bucket(bucket, now, cooldown_ms);
+                }
+                return cooldown_ms - elapsed;
+            }
+        }
+
+        if !bucket.last_used.contains_key(&user_id) {
+            bucket.insertion_order.push_back(user_id.clone());
+        }
+        bucket.last_used.insert(user_id, now);
+
+        if bucket.last_used.len() > MAX_COOLDOWN_USERS {
+            prune_native_cooldown_bucket(bucket, now, cooldown_ms);
+            while bucket.last_used.len() > MAX_COOLDOWN_USERS {
+                let Some(oldest_user_id) = bucket.insertion_order.pop_front() else {
+                    break;
+                };
+                bucket.last_used.remove(&oldest_user_id);
+            }
+        } else {
+            self.operations = self.operations.saturating_add(1);
+            if self.operations % COOLDOWN_PRUNE_EVERY == 0 {
+                prune_native_cooldown_bucket(bucket, now, cooldown_ms);
+            }
+        }
+
+        0.0
+    }
+
+    #[napi]
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        self.operations = 0;
+    }
+
+    #[napi(js_name = "commandSize")]
+    pub fn command_size(&self, command_name: String) -> u32 {
+        self.commands
+            .get(&command_name)
+            .map(|bucket| bucket.last_used.len().min(u32::MAX as usize) as u32)
+            .unwrap_or(0)
+    }
+
+    #[napi]
+    pub fn operations(&self) -> f64 {
+        self.operations as f64
+    }
+}
+
+#[cfg(test)]
+mod native_cooldown_manager_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_repeated_use_until_expiry_and_isolates_command_and_user() {
+        let mut manager = NativeCooldownManager::new();
+        assert_eq!(manager.consume("stk".into(), "u1".into(), 5_000.0, 10_000.0), 0.0);
+        assert_eq!(manager.consume("stk".into(), "u1".into(), 5_000.0, 12_000.0), 3_000.0);
+        assert_eq!(manager.consume("stk".into(), "u1".into(), 5_000.0, 15_000.0), 0.0);
+        assert_eq!(manager.consume("scl".into(), "u1".into(), 5_000.0, 15_000.0), 0.0);
+        assert_eq!(manager.consume("stk".into(), "u2".into(), 5_000.0, 15_000.0), 0.0);
+    }
+
+    #[test]
+    fn zero_and_negative_cooldowns_do_not_allocate_state() {
+        let mut manager = NativeCooldownManager::new();
+        assert_eq!(manager.consume("help".into(), "u1".into(), 0.0, 1_000.0), 0.0);
+        assert_eq!(manager.consume("help".into(), "u1".into(), -1.0, 1_000.0), 0.0);
+        assert_eq!(manager.command_size("help".into()), 0);
+    }
+
+    #[test]
+    fn capacity_pruning_preserves_map_insertion_order() {
+        let mut manager = NativeCooldownManager::new();
+        for index in 0..(MAX_COOLDOWN_USERS + 25) {
+            assert_eq!(
+                manager.consume("limited".into(), format!("user-{index}"), 60_000.0, 1_000.0),
+                0.0
+            );
+        }
+        assert_eq!(manager.command_size("limited".into()), MAX_COOLDOWN_USERS as u32);
+        // The first 25 users were evicted; recent users retain their cooldown.
+        assert_eq!(manager.consume("limited".into(), "user-24".into(), 60_000.0, 1_001.0), 0.0);
+        assert_eq!(manager.consume("limited".into(), "user-25".into(), 60_000.0, 1_001.0), 59_999.0);
+    }
+
+    #[test]
+    fn pruning_removes_expired_and_non_finite_timestamps() {
+        let mut bucket = NativeCooldownBucket::default();
+        bucket.last_used.insert("expired".into(), 100.0);
+        bucket.last_used.insert("active".into(), 950.0);
+        bucket.last_used.insert("invalid".into(), f64::NAN);
+        bucket.insertion_order = vec![
+            "expired".into(),
+            "active".into(),
+            "invalid".into(),
+        ].into();
+
+        prune_native_cooldown_bucket(&mut bucket, 1_000.0, 200.0);
+        assert_eq!(bucket.last_used.len(), 1);
+        assert_eq!(bucket.last_used.get("active"), Some(&950.0));
+        assert_eq!(bucket.insertion_order, VecDeque::from(vec!["active".to_string()]));
+    }
+}
