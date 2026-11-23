@@ -2037,6 +2037,11 @@ impl NativeLruCacheState {
     // grow this queue without bound. Compact only after crossing a loose
     // threshold to keep normal cache hits O(1) while bounding stale metadata.
     fn compact_order_if_needed(&mut self) {
+        if self.entries.is_empty() {
+            self.order.clear();
+            return;
+        }
+
         let max_order_len = self.entries.len().saturating_mul(2).saturating_add(64);
         if self.order.len() <= max_order_len {
             return;
