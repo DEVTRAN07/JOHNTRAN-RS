@@ -171,6 +171,44 @@ function getEventRegistryDiagnostics() {
 
 
 
+
+let avatarParserLastError = null;
+
+function tryAvatarOperation(operation, args = []) {
+  if (process.env.JT_RUST_AVATAR_URLS === "0" || !domainCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+  const fn = domainCoreNative.mod[operation] || domainCoreNative.mod[camelName];
+  if (typeof fn !== "function") {
+    avatarParserLastError = "Rust avatar parser export is missing: " + operation;
+    return { used: false, value: null };
+  }
+  try {
+    const value = fn(...args);
+    avatarParserLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    avatarParserLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getAvatarParserDiagnostics() {
+  const operation = domainCoreNative.ok
+    ? domainCoreNative.mod.avatar_pick_by_uid || domainCoreNative.mod.avatarPickByUid
+    : null;
+  const enabled = process.env.JT_RUST_AVATAR_URLS !== "0";
+  return {
+    loaded: domainCoreNative.ok,
+    enabled,
+    active: enabled && typeof operation === "function",
+    lastError: avatarParserLastError,
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
+
+
 let menuGroupLastError = null;
 
 function tryMenuGroupOperation(operation, args = []) {
@@ -1416,6 +1454,8 @@ const nativeApi = {
   getEventRegistryDiagnostics,
   tryMenuGroupOperation,
   getMenuGroupDiagnostics,
+  tryAvatarOperation,
+  getAvatarParserDiagnostics,
   tryStorageSchemaOperation,
   getStorageSchemaDiagnostics,
   NativeJsonStoreWriter: typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function"
