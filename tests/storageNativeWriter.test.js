@@ -46,6 +46,40 @@ test("Rust JSON writer owns load, mutation, count, serialization and atomic flus
   }
 });
 
+test("Rust JSON writer applies sequenced mutations and advances persisted revision only after flush", t => {
+  const diagnostics = native.getStorageSchemaDiagnostics?.();
+  if (!diagnostics?.active || typeof native.NativeJsonStoreWriter !== "function") {
+    t.skip("Rust JSON writer manager is not built or has been explicitly disabled");
+    return;
+  }
+
+  const { directory, file } = tempStore();
+  const temporary = file + ".worker.tmp";
+  try {
+    const writer = new native.NativeJsonStoreWriter(file, ["Users"]);
+    assert.equal(writer.revision(), 0);
+    assert.equal(writer.persistedRevision(), 0);
+
+    assert.equal(writer.applySetSequenced("Users", "one", { balance: 10 }, 5), true);
+    assert.equal(writer.revision(), 5);
+    assert.equal(writer.applySetSequenced("Users", "stale", { balance: 99 }, 5), false);
+    assert.equal(writer.applyDeleteSequenced("Users", "one", 4), false);
+    assert.equal(writer.applyDeleteSequenced("Users", "one", 7), true);
+    assert.equal(writer.applySetSequenced("Users", "latest", { balance: 42 }, 8), true);
+    assert.equal(writer.revision(), 8);
+    assert.equal(writer.persistedRevision(), 0);
+
+    assert.equal(writer.flush(temporary), true);
+    assert.equal(writer.persistedRevision(), 8);
+    const persisted = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(persisted.Users.one, undefined);
+    assert.deepEqual(persisted.Users.latest, { balance: 42 });
+    assert.equal(persisted.Users.stale, undefined);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("Rust JSON writer exports a snapshot for compatibility fallback", t => {
   const diagnostics = native.getStorageSchemaDiagnostics?.();
   if (!diagnostics?.active || typeof native.NativeJsonStoreWriter !== "function") {

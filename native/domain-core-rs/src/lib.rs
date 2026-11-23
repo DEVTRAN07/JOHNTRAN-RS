@@ -68,6 +68,8 @@ pub fn storage_count_store_records(
 pub struct NativeJsonStoreWriter {
     target_path: String,
     data: Value,
+    revision: f64,
+    persisted_revision: f64,
 }
 
 #[napi]
@@ -81,7 +83,12 @@ impl NativeJsonStoreWriter {
             Err(error) => return Err(napi::Error::from_reason(format!("read JSON store: {error}"))),
         };
         let data = storage_normalize_store_value(parsed, &table_names)?;
-        Ok(Self { target_path, data })
+        Ok(Self {
+            target_path,
+            data,
+            revision: 0.0,
+            persisted_revision: 0.0,
+        })
     }
 
     #[napi(js_name = "applySet")]
@@ -98,7 +105,27 @@ impl NativeJsonStoreWriter {
         table_data.as_object_mut()
             .expect("table was normalized to an object")
             .insert(key, record);
+        self.revision += 1.0;
         Ok(())
+    }
+
+    #[napi(js_name = "applySetSequenced")]
+    pub fn apply_set_sequenced(
+        &mut self,
+        table: String,
+        key: String,
+        record: Value,
+        sequence: f64,
+    ) -> napi::Result<bool> {
+        if !sequence.is_finite() || sequence < 0.0 || sequence.fract() != 0.0 {
+            return Err(napi::Error::from_reason("JSON writer sequence must be a non-negative integer"));
+        }
+        if sequence <= self.revision {
+            return Ok(false);
+        }
+        self.apply_set(table, key, record)?;
+        self.revision = sequence;
+        Ok(true)
     }
 
     #[napi(js_name = "applyDelete")]
@@ -115,7 +142,36 @@ impl NativeJsonStoreWriter {
         table_data.as_object_mut()
             .expect("table was normalized to an object")
             .remove(&key);
+        self.revision += 1.0;
         Ok(())
+    }
+
+    #[napi(js_name = "applyDeleteSequenced")]
+    pub fn apply_delete_sequenced(
+        &mut self,
+        table: String,
+        key: String,
+        sequence: f64,
+    ) -> napi::Result<bool> {
+        if !sequence.is_finite() || sequence < 0.0 || sequence.fract() != 0.0 {
+            return Err(napi::Error::from_reason("JSON writer sequence must be a non-negative integer"));
+        }
+        if sequence <= self.revision {
+            return Ok(false);
+        }
+        self.apply_delete(table, key)?;
+        self.revision = sequence;
+        Ok(true)
+    }
+
+    #[napi(js_name = "revision")]
+    pub fn revision(&self) -> f64 {
+        self.revision
+    }
+
+    #[napi(js_name = "persistedRevision")]
+    pub fn persisted_revision(&self) -> f64 {
+        self.persisted_revision
     }
 
     #[napi(js_name = "entryCount")]
@@ -132,10 +188,14 @@ impl NativeJsonStoreWriter {
     }
 
     #[napi]
-    pub fn flush(&self, temporary_path: String) -> napi::Result<bool> {
+    pub fn flush(&mut self, temporary_path: String) -> napi::Result<bool> {
         let serialized = serde_json::to_string_pretty(&self.data)
             .map_err(|error| napi::Error::from_reason(format!("serialize JSON store: {error}")))?;
-        storage_write_atomic(self.target_path.clone(), temporary_path, serialized)
+        let written = storage_write_atomic(self.target_path.clone(), temporary_path, serialized)?;
+        if written {
+            self.persisted_revision = self.revision;
+        }
+        Ok(written)
     }
 }
 

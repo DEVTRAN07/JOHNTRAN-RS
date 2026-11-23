@@ -24,6 +24,20 @@ let flushPromise = null;
 let consecutiveFailures = 0;
 let lastError = null;
 
+function currentRevision() {
+  if (typeof nativeWriter?.revision === "function") {
+    return Math.max(0, Number(nativeWriter.revision()) || 0);
+  }
+  return revision;
+}
+
+function currentPersistedRevision() {
+  if (typeof nativeWriter?.persistedRevision === "function") {
+    return Math.max(0, Number(nativeWriter.persistedRevision()) || 0);
+  }
+  return persistedRevision;
+}
+
 function send(message) {
   try { parentPort.postMessage(message); } catch { /* parent is shutting down */ }
 }
@@ -88,9 +102,10 @@ function reportFlush(ok, snapshotRevision, durationMs, error = null) {
 
 function flushSnapshot() {
   if (flushPromise) return flushPromise;
-  if (persistedRevision >= revision) return Promise.resolve(true);
+  const current = currentRevision();
+  if (currentPersistedRevision() >= current) return Promise.resolve(true);
 
-  const snapshotRevision = revision;
+  const snapshotRevision = current;
   const startedAt = Date.now();
   let serialized = null;
   if (!nativeWriter) {
@@ -113,6 +128,12 @@ function flushSnapshot() {
         if (nativeWriter.flush(tempFile) !== true) {
           throw new Error("Rust JSON writer did not confirm the file replacement");
         }
+        if (typeof nativeWriter.persistedRevision === "function") {
+          persistedRevision = Math.max(persistedRevision, currentPersistedRevision());
+        } else {
+          // Older N-API builds do not expose revision tracking yet.
+          persistedRevision = Math.max(persistedRevision, snapshotRevision);
+        }
       } else {
         const nativeWrite = nativeCore.tryStorageSchemaOperation(
           "storage_write_atomic",
@@ -129,7 +150,9 @@ function flushSnapshot() {
           await fs.rename(tempFile, file);
         }
       }
-      persistedRevision = Math.max(persistedRevision, snapshotRevision);
+      if (!nativeWriter) {
+        persistedRevision = Math.max(persistedRevision, snapshotRevision);
+      }
       consecutiveFailures = 0;
       lastError = null;
       reportFlush(true, snapshotRevision, Date.now() - startedAt);
@@ -145,7 +168,7 @@ function flushSnapshot() {
   })().finally(() => {
     flushPromise = null;
     // Mutations received while the file write was in flight need a newer snapshot.
-    if (revision > persistedRevision && !flushTimer) scheduleFlush();
+    if (currentRevision() > currentPersistedRevision() && !flushTimer) scheduleFlush();
   });
 
   return flushPromise;
@@ -153,15 +176,15 @@ function flushSnapshot() {
 
 async function flushUntil(targetRevision) {
   const target = Math.max(0, Number(targetRevision) || 0);
-  while (persistedRevision < target) {
+  while (currentPersistedRevision() < target) {
     await flushSnapshot();
   }
-  return persistedRevision;
+  return currentPersistedRevision();
 }
 
 function applyMutation(message) {
   const sequence = Math.max(0, Number(message.sequence) || 0);
-  if (sequence <= revision) return;
+  if (sequence <= currentRevision()) return;
   const table = String(message.table || "");
   const key = String(message.key ?? "");
   if (!table || !key) throw new Error("JSON writer received an invalid mutation");
@@ -171,11 +194,26 @@ function applyMutation(message) {
 
   if (nativeWriter) {
     try {
-      if (message.op === "delete") nativeWriter.applyDelete(table, key);
-      else nativeWriter.applySet(table, key, message.record);
+      if (typeof nativeWriter.applySetSequenced === "function" &&
+          typeof nativeWriter.applyDeleteSequenced === "function" &&
+          typeof nativeWriter.revision === "function") {
+        const applied = message.op === "delete"
+          ? nativeWriter.applyDeleteSequenced(table, key, sequence)
+          : nativeWriter.applySetSequenced(table, key, message.record, sequence);
+        if (applied !== true) return;
+      } else {
+        // Compatibility with an older N-API build; current builds track this in Rust.
+        if (message.op === "delete") nativeWriter.applyDelete(table, key);
+        else nativeWriter.applySet(table, key, message.record);
+        revision = sequence;
+      }
     } catch {
       // Preserve JSON.stringify/toJSON behavior for values outside serde_json's data model.
+      const nativeRevision = currentRevision();
+      const nativePersistedRevision = currentPersistedRevision();
       data = JSON.parse(nativeWriter.exportSnapshot());
+      revision = nativeRevision;
+      persistedRevision = nativePersistedRevision;
       nativeWriter = null;
       send({ type: "writer-mode", rustWriter: false });
     }
@@ -210,7 +248,7 @@ async function handleMessage(message) {
         type: "flush-result",
         id: message.id,
         ok: false,
-        sequence: persistedRevision,
+        sequence: currentPersistedRevision(),
         error: lastError || error?.message || String(error)
       });
     }
