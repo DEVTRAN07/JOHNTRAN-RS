@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+use napi::Env;
 use napi_derive::napi;
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
@@ -270,8 +271,18 @@ impl NativeGameTimerScheduler {
     }
 
     #[napi(js_name = "startWakeLoop")]
-    pub fn start_wake_loop(&mut self, callback: GameTimerWakeCallback) -> napi::Result<bool> {
+    pub fn start_wake_loop(
+        &mut self,
+        env: Env,
+        mut callback: GameTimerWakeCallback,
+    ) -> napi::Result<bool> {
         if self.worker.is_some() { return Ok(false); }
+
+        // The wake loop is background infrastructure, not a reason to keep
+        // Node alive. The Rust scheduler owns this callback until shutdown.
+        callback.unref(&env).map_err(|error| napi::Error::from_reason(format!(
+            "could not unref Rust game timer callback: {error}"
+        )))?;
         let shared = Arc::clone(&self.shared);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);

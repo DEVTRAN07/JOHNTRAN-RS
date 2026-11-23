@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
 const test = require("node:test");
 const native = require("../native");
 
@@ -143,4 +144,26 @@ test("Rust game timer worker stops cleanly and can be started again", async t =>
     scheduler.stopWakeLoop();
     scheduler.clear();
   }
+});
+
+test("idle Rust game timer worker does not keep the Node event loop alive", t => {
+  if (typeof native.NativeGameTimerScheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const nativeEntry = require.resolve("../native");
+  const script = [
+    "const addon = require(" + JSON.stringify(nativeEntry) + ");",
+    "if (typeof addon.NativeGameTimerScheduler !== 'function') process.exit(2);",
+    "const scheduler = new addon.NativeGameTimerScheduler();",
+    "scheduler.startWakeLoop(() => {});"
+  ].join("\n");
+  const child = spawnSync(process.execPath, ["-e", script], {
+    encoding: "utf8",
+    timeout: 2000
+  });
+
+  assert.equal(child.error, undefined, child.error?.message || "child process failed to exit");
+  assert.equal(child.status, 0, child.stderr || "idle Rust timer child exited unexpectedly");
 });
