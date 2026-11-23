@@ -369,20 +369,24 @@ mod json_writer_scheduler_tests {
     fn retry_backoff_is_bounded_and_resets_after_a_successful_flush() {
         let mut scheduler = NativeJsonWriterScheduler::new(400.0, 1_000.0, 5_000.0);
         assert_eq!(scheduler.schedule_retry(0.0), 1_000.0);
-        assert_eq!(scheduler.schedule_retry(100.0), 900.0);
+        assert_eq!(scheduler.schedule_retry(100.0), 2_000.0);
         assert_eq!(scheduler.retry_count(), 2);
-        assert!(scheduler.take_if_due(1_000.0));
+        assert!(!scheduler.take_if_due(2_099.0));
+        assert!(scheduler.take_if_due(2_100.0));
 
-        assert_eq!(scheduler.schedule_retry(1_000.0), 4_000.0);
-        assert_eq!(scheduler.schedule_retry(1_001.0), 3_999.0);
+        assert_eq!(scheduler.schedule_retry(2_100.0), 4_000.0);
+        assert!(scheduler.take_if_due(6_100.0));
+        assert_eq!(scheduler.schedule_retry(6_100.0), 5_000.0);
         assert_eq!(scheduler.retry_count(), 4);
-        assert!(scheduler.take_if_due(5_000.0));
+        assert!(!scheduler.take_if_due(11_099.0));
+        assert!(scheduler.take_if_due(11_100.0));
 
-        assert_eq!(scheduler.schedule_retry(5_000.0), 5_000.0);
-        assert!(scheduler.take_if_due(10_000.0));
+        assert_eq!(scheduler.schedule_retry(11_100.0), 5_000.0);
+        assert!(scheduler.take_if_due(16_100.0));
         scheduler.flush_succeeded();
         assert_eq!(scheduler.retry_count(), 0);
-        assert_eq!(scheduler.schedule_retry(10_000.0), 1_000.0);
+        assert_eq!(scheduler.remaining_delay(16_100.0), 0.0);
+        assert_eq!(scheduler.schedule_retry(16_100.0), 1_000.0);
     }
 
     #[test]

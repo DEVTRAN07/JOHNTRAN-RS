@@ -125,23 +125,29 @@ test("Rust JSON writer scheduler preserves debounce and retry backoff boundaries
   const scheduler = new Scheduler(400, 1_000, 5_000);
   assert.equal(scheduler.scheduleDebounce(100), 400);
   assert.equal(scheduler.scheduleDebounce(250), 250);
-  assert.equal(scheduler.scheduleRetry(300), 1_000);
-  assert.equal(scheduler.remainingDelay(300), 1_000);
   assert.equal(scheduler.takeIfDue(499), false);
   assert.equal(scheduler.remainingDelay(499), 1);
   assert.equal(scheduler.takeIfDue(500), true);
 
+  const retry = new Scheduler(400, 1_000, 5_000);
+  assert.equal(retry.scheduleDebounce(100), 400);
+  assert.equal(retry.scheduleRetry(150), 1_000);
+  assert.equal(retry.remainingDelay(150), 1_000);
+  assert.equal(retry.takeIfDue(500), false);
+  assert.equal(retry.takeIfDue(1_150), true);
+
   assert.equal(scheduler.scheduleRetry(1_000), 1_000);
-  assert.equal(scheduler.scheduleRetry(1_100), 900);
+  assert.equal(scheduler.scheduleRetry(1_100), 2_000);
   assert.equal(scheduler.retryCount(), 2);
-  assert.equal(scheduler.takeIfDue(2_000), true);
-  assert.equal(scheduler.scheduleRetry(2_000), 4_000);
-  assert.equal(scheduler.takeIfDue(6_000), true);
+  assert.equal(scheduler.takeIfDue(2_000), false);
+  assert.equal(scheduler.takeIfDue(3_100), true);
+  assert.equal(scheduler.scheduleRetry(3_100), 4_000);
+  assert.equal(scheduler.takeIfDue(7_100), true);
   scheduler.flushSucceeded();
   assert.equal(scheduler.retryCount(), 0);
-  assert.equal(scheduler.scheduleRetry(6_000), 1_000);
+  assert.equal(scheduler.scheduleRetry(7_100), 1_000);
   scheduler.flushSucceeded();
-  assert.equal(scheduler.remainingDelay(6_000), 0);
+  assert.equal(scheduler.remainingDelay(7_100), 0);
 });
 
 test("Rust JSON writer exports a snapshot for compatibility fallback", t => {
