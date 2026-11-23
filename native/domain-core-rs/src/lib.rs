@@ -3714,7 +3714,7 @@ mod native_event_registry_manager_tests {
     #[test]
     fn persistent_manager_reports_snapshot_counts_and_rejects_bad_json() {
         let manager = NativeEventRegistryManager::new(fixture()).unwrap();
-        assert_eq!(manager.event_count(), 6);
+        assert_eq!(manager.event_count(), 7);
         assert_eq!(manager.command_handler_count(), 6);
         assert!(NativeEventRegistryManager::new("not-json".into()).is_err());
     }
