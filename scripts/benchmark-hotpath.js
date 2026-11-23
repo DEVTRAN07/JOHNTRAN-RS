@@ -9,6 +9,7 @@ const folderMenu = require("../core/runtime/folderMenu");
 const { createAdminGroupsStore } = require("../core/runtime/adminGroups");
 const { SlidingWindowLimiter, getNativeDiagnostics } = require("../core/runtime/rateLimiter");
 const cooldown = require("../core/runtime/middleware/cooldown");
+const nativeCore = require("../native");
 
 function measure(label, iterations, operation) {
   const samples = [];
@@ -161,6 +162,149 @@ function benchmarkCooldownManager() {
   }
 }
 
+function benchmarkEventRegistry() {
+  const diagnostics = nativeCore.getEventRegistryDiagnostics();
+  const Manager = nativeCore.NativeEventRegistryManager;
+  if (!diagnostics.loaded || typeof Manager !== "function") {
+    return {
+      available: false,
+      reason: "Persistent Rust event registry manager is not built"
+    };
+  }
+
+  const eventEntries = [];
+  const eventOwners = [];
+  const commandEntries = [];
+  for (let owner = 0; owner < 120; owner++) {
+    const key = owner % 24 === 0 ? "topchatcounter"
+      : owner % 19 === 0 ? "guard"
+      : owner % 17 === 0 ? "noitu"
+      : owner % 13 === 0 ? "tlmn"
+      : "event-" + owner;
+    eventEntries.push({
+      owner,
+      key,
+      hasRun: true,
+      types: owner % 11 === 0 ? ["message", "reaction", "message"] : ["message"],
+      ignoreCommandMessages: owner % 29 === 0,
+      allowCommandMessages: owner % 4 !== 0
+    });
+    eventOwners.push({ owner, key,
+      ignoreCommandMessages: owner % 29 === 0,
+      allowCommandMessages: owner % 4 !== 0
+    });
+
+    const commandKey = owner % 23 === 0 ? "anti"
+      : owner % 17 === 0 ? "noitu"
+      : owner % 13 === 0 ? "tlmn"
+      : "command-" + owner;
+    commandEntries.push({
+      owner,
+      key: commandKey,
+      hasHandleEvent: true,
+      eventTypes: owner % 7 === 0 ? null : owner % 9 === 0 ? [] : ["message"],
+      ignoreCommandMessages: owner % 31 === 0,
+      allowCommandMessages: owner % 5 !== 0
+    });
+  }
+
+  const snapshot = { events: eventEntries, commands: commandEntries };
+  const manager = new Manager(JSON.stringify(snapshot));
+  const eventHandlers = [{ type: "message", owners: eventOwners.map(entry => entry.owner) }];
+  const legacyPayload = {
+    eventType: "message",
+    isCommandMessage: true,
+    skipTopchatCounter: true,
+    skipGameConsumers: true,
+    skipAnti: true,
+    skipGuard: true,
+    events: eventOwners,
+    eventHandlers,
+    commandHandlers: commandEntries.map(entry => ({
+      owner: entry.owner,
+      key: entry.key,
+      eventTypes: entry.eventTypes,
+      ignoreCommandMessages: entry.ignoreCommandMessages,
+      allowCommandMessages: entry.allowCommandMessages
+    }))
+  };
+
+  function javascriptPlan() {
+    const events = [];
+    for (const entry of eventOwners) {
+      if (entry.key === "topchatcounter" || entry.key === "guard" ||
+          entry.key === "noitu" || entry.key === "tlmn" ||
+          entry.ignoreCommandMessages || !entry.allowCommandMessages) continue;
+      events.push(entry.owner);
+    }
+    const commands = [];
+    for (const entry of commandEntries) {
+      if (entry.eventTypes !== null && !entry.eventTypes.includes("message")) continue;
+      if (entry.key === "anti" || entry.key === "noitu" || entry.key === "tlmn") continue;
+      if (entry.ignoreCommandMessages || !entry.allowCommandMessages) continue;
+      commands.push(entry.owner);
+    }
+    return { events, commands };
+  }
+
+  const expected = javascriptPlan();
+  const persistent = manager.planDispatch("message", true, true, true, true, true);
+  const legacyRaw = nativeCore.tryEventRegistryOperation(
+    "event_registry_plan_dispatch", [JSON.stringify(legacyPayload)]
+  );
+  if (!legacyRaw.used) {
+    return { available: false, reason: "Legacy Rust event planner is not available" };
+  }
+  const legacy = JSON.parse(String(legacyRaw.value));
+  if (JSON.stringify(persistent) !== JSON.stringify(expected) ||
+      JSON.stringify(legacy) !== JSON.stringify(expected)) {
+    throw new Error("Event registry benchmark implementations returned different plans");
+  }
+
+  const iterations = 30000;
+  const trials = 3;
+  function measureTrials(operation) {
+    const samples = [];
+    for (let trial = 0; trial < trials + 1; trial++) {
+      const started = performance.now();
+      for (let index = 0; index < iterations; index++) operation();
+      const elapsed = performance.now() - started;
+      if (trial > 0) samples.push(elapsed);
+    }
+    samples.sort((left, right) => left - right);
+    const medianMs = samples[Math.floor(samples.length / 2)];
+    return {
+      iterations,
+      trials,
+      medianTotalMs: Number(medianMs.toFixed(2)),
+      avgUs: Number((medianMs * 1000 / iterations).toFixed(3))
+    };
+  }
+
+  const javascript = measureTrials(javascriptPlan);
+  const legacyRust = measureTrials(() => {
+    const raw = nativeCore.tryEventRegistryOperation(
+      "event_registry_plan_dispatch", [JSON.stringify(legacyPayload)]
+    );
+    if (!raw.used) throw new Error("Legacy event registry planner stopped working");
+    JSON.parse(String(raw.value));
+  });
+  const persistentRust = measureTrials(() => {
+    manager.planDispatch("message", true, true, true, true, true);
+  });
+
+  return {
+    available: true,
+    handlersPerFamily: 120,
+    javascript,
+    legacyRustJsonPerEvent: legacyRust,
+    persistentRustManager: persistentRust,
+    speedupVsJavascript: Number((javascript.avgUs / Math.max(persistentRust.avgUs, 0.001)).toFixed(2)),
+    speedupVsLegacyRust: Number((legacyRust.avgUs / Math.max(persistentRust.avgUs, 0.001)).toFixed(2)),
+    note: "Synthetic event selection throughput only; excludes handler execution, Zalo network/API and JS callback scheduling."
+  };
+}
+
 function benchmarkMenuLookup() {
   global.users = { admin: ["bench-admin"], support: ["bench-support"] };
   const categories = ["Tiện ích", "Hệ thống", "Nhóm", "Nhạc", "Game", "Giải trí", "AI"];
@@ -288,6 +432,7 @@ async function main() {
     note: "Synthetic in-process measurements only; Zalo network/API latency is not included.",
     rateLimiter: benchmarkRateLimiter(),
     cooldownManager: benchmarkCooldownManager(),
+    eventRegistry: benchmarkEventRegistry(),
     menu: benchmarkMenuLookup(),
     adminGroups: benchmarkAdminGroupRead(),
     topchatCommandFilter: await benchmarkTopchatCommandFilter()
