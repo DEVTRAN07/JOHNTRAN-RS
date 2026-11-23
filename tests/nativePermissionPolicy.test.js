@@ -42,7 +42,13 @@ function runFixtures() {
     [{ creatorId: "u1" }, ""],
     [{ creatorId: "u1" }, null],
     [{}, 0],
-    [{}, false]
+    [{}, false],
+    [{ creatorId: " 123 " }, 123],
+    [{ creatorId: "0x10" }, 16],
+    [{ creatorId: false }, 0],
+    [{ creatorId: 0 }, false],
+    [{ adminIds: ["123"] }, 123],
+    [{ adminIds: [true] }, 1]
   ];
 
   return {

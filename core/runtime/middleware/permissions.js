@@ -172,32 +172,25 @@ function evaluateGroupPermissions({
 
 function resolveGroupAdminState(groupInfo, UIDUsage) {
   const groupInfoPresent = Boolean(groupInfo);
-  let hasUserId = false;
-  let creatorMatches = false;
-  let adminListMatches = false;
+  const hasUserId = UIDUsage !== undefined && UIDUsage !== null && UIDUsage !== "";
+  const fallbackState = resolveGroupAdminStateFallback(groupInfo, UIDUsage);
 
-  if (groupInfoPresent) {
-    hasUserId = UIDUsage !== undefined && UIDUsage !== null && UIDUsage !== "";
-    if (hasUserId) {
-      // Preserve the legacy loose creatorId comparison and strict includes
-      // behaviour for adminIds before handing the final policy to Rust.
-      creatorMatches = groupInfo.creatorId == UIDUsage;
-      if (!creatorMatches) {
-        adminListMatches = Array.isArray(groupInfo.adminIds) &&
-          groupInfo.adminIds.includes(UIDUsage);
-      }
-    }
+  let payload;
+  try {
+    payload = JSON.stringify({
+      groupInfo: groupInfoPresent ? groupInfo : null,
+      uid: UIDUsage === undefined ? null : UIDUsage,
+      groupInfoPresent,
+      hasUserId
+    });
+  } catch {
+    return fallbackState;
   }
 
-  const fallbackState = !groupInfoPresent
-    ? TRIT.UNKNOWN
-    : fromBoolean(hasUserId && (creatorMatches || adminListMatches));
-  const result = nativeCore.tryPermissionPolicyOperation("permission_resolve_group_admin_state", [
-    groupInfoPresent,
-    hasUserId,
-    creatorMatches,
-    adminListMatches
-  ]);
+  const result = nativeCore.tryPermissionPolicyOperation(
+    "permission_resolve_group_admin_state",
+    [payload]
+  );
   return result.used && [-1, 0, 1].includes(result.value)
     ? result.value
     : fallbackState;

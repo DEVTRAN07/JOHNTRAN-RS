@@ -1114,6 +1114,119 @@ fn permission_resolve_group_admin_state_inner(
     has_user_id: bool,
     creator_matches: bool,
     admin_list_matches: bool,
+) -> i32 {fn permission_js_number_from_string(value: &str) -> Option<f64> {
+    let value = trim_js(value);
+    if value.is_empty() { return Some(0.0); }
+    match value {
+        "Infinity" | "+Infinity" => return Some(f64::INFINITY),
+        "-Infinity" => return Some(f64::NEG_INFINITY),
+        "NaN" | "+NaN" | "-NaN" => return Some(f64::NAN),
+        _ => {}
+    }
+    if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok().map(|number| number as f64);
+    }
+    if let Some(binary) = value.strip_prefix("0b").or_else(|| value.strip_prefix("0B")) {
+        return u64::from_str_radix(binary, 2).ok().map(|number| number as f64);
+    }
+    if let Some(octal) = value.strip_prefix("0o").or_else(|| value.strip_prefix("0O")) {
+        return u64::from_str_radix(octal, 8).ok().map(|number| number as f64);
+    }
+    value.parse::<f64>().ok()
+}
+
+fn permission_js_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Null => Some(0.0),
+        Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => permission_js_number_from_string(text),
+        // Zalo IDs are primitive strings/numbers. Arrays convert to a string
+        // under JavaScript abstract equality; plain objects convert to NaN.
+        Value::Array(items) => {
+            let joined = items.iter().map(|item| match item {
+                Value::Null => String::new(),
+                Value::String(text) => text.clone(),
+                Value::Number(number) => number.to_string(),
+                Value::Bool(flag) => flag.to_string(),
+                Value::Array(_) => String::new(),
+                Value::Object(_) => "[object Object]".to_string(),
+            }).collect::<Vec<_>>().join(",");
+            permission_js_number_from_string(&joined)
+        }
+        Value::Object(_) => Some(f64::NAN),
+    }
+}
+
+fn permission_js_abstract_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Bool(flag), other) => {
+            let number = Value::from(if *flag { 1 } else { 0 });
+            permission_js_abstract_equal(&number, other)
+        }
+        (other, Value::Bool(flag)) => {
+            let number = Value::from(if *flag { 1 } else { 0 });
+            permission_js_abstract_equal(other, &number)
+        }
+        (Value::Number(_), Value::String(_))
+        | (Value::String(_), Value::Number(_)) => {
+            match (permission_js_number(left), permission_js_number(right)) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            }
+        }
+        (Value::Array(_) | Value::Object(_), Value::String(_) | Value::Number(_))
+        | (Value::String(_) | Value::Number(_), Value::Array(_) | Value::Object(_)) => {
+            match (permission_js_number(left), permission_js_number(right)) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn permission_js_strict_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        // JavaScript Array.includes compares object references, not structures.
+        (Value::Array(_) | Value::Object(_), Value::Array(_) | Value::Object(_)) => false,
+        _ => false,
+    }
+}
+
+fn permission_resolve_group_admin_state_from_value(input: &Value) -> i32 {
+    let group_info_present = input.get("groupInfoPresent").and_then(Value::as_bool).unwrap_or(false);
+    let has_user_id = input.get("hasUserId").and_then(Value::as_bool).unwrap_or(false);
+    if !group_info_present {
+        return -1;
+    }
+    if !has_user_id {
+        return 0;
+    }
+
+    let group_info = input.get("groupInfo").unwrap_or(&Value::Null);
+    let uid = input.get("uid").unwrap_or(&Value::Null);
+    let creator_matches = group_info.get("creatorId")
+        .is_some_and(|creator| permission_js_abstract_equal(creator, uid));
+    let admin_list_matches = group_info.get("adminIds")
+        .and_then(Value::as_array)
+        .is_some_and(|admins| admins.iter().any(|admin| permission_js_strict_equal(admin, uid)));
+    permission_resolve_group_admin_state_inner(true, true, creator_matches, admin_list_matches)
+}
+
+fn permission_resolve_group_admin_state_inner(
+    group_info_present: bool,
+    has_user_id: bool,
+    creator_matches: bool,
+    admin_list_matches: bool,
 ) -> i32 {
     if !group_info_present {
         return -1;
@@ -1162,18 +1275,10 @@ pub fn permission_evaluate_group(
 }
 
 #[napi]
-pub fn permission_resolve_group_admin_state(
-    group_info_present: bool,
-    has_user_id: bool,
-    creator_matches: bool,
-    admin_list_matches: bool,
-) -> i32 {
-    permission_resolve_group_admin_state_inner(
-        group_info_present,
-        has_user_id,
-        creator_matches,
-        admin_list_matches,
-    )
+pub fn permission_resolve_group_admin_state(input_json: String) -> napi::Result<i32> {
+    let input: Value = serde_json::from_str(&input_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid group-admin state payload: {error}")))?;
+    Ok(permission_resolve_group_admin_state_from_value(&input))
 }
 
 #[cfg(test)]
@@ -1197,6 +1302,33 @@ mod permission_policy_tests {
         assert_eq!(permission_evaluate_group_inner(false, false, false, true, false, false, false), 3);
         assert_eq!(permission_evaluate_group_inner(false, true, true, true, true, true, false), 0);
         assert_eq!(permission_evaluate_group_inner(false, false, false, true, false, false, true), 0);
+    }
+
+    #[test]
+    fn group_admin_resolution_keeps_unknown_false_and_true_as_distinct_states() {    #[test]
+    fn group_admin_value_resolution_preserves_javascript_loose_and_strict_equality() {
+        let resolve = |group_info: Value, uid: Value, has_user_id: bool| {
+            permission_resolve_group_admin_state_from_value(&json!({
+                "groupInfoPresent": true,
+                "hasUserId": has_user_id,
+                "groupInfo": group_info,
+                "uid": uid
+            }))
+        };
+
+        assert_eq!(resolve(json!({"creatorId":123}), json!("123"), true), 1);
+        assert_eq!(resolve(json!({"creatorId":" 123 "}), json!(123), true), 1);
+        assert_eq!(resolve(json!({"creatorId":"0x10"}), json!(16), true), 1);
+        assert_eq!(resolve(json!({"creatorId":false}), json!(0), true), 1);
+        assert_eq!(resolve(json!({"creatorId":0}), json!(false), true), 1);
+        assert_eq!(resolve(json!({"adminIds":[123]}), json!("123"), true), 0);
+        assert_eq!(resolve(json!({"adminIds":[123]}), json!(123), true), 1);
+        assert_eq!(resolve(json!({"adminIds":["123"]}), json!(123), true), 0);
+        assert_eq!(resolve(json!({"adminIds":[true]}), json!(1), true), 0);
+        assert_eq!(resolve(json!({"creatorId":"u1"}), json!(""), false), 0);
+        assert_eq!(permission_resolve_group_admin_state_from_value(&json!({
+            "groupInfoPresent": false, "hasUserId": true
+        })), -1);
     }
 
     #[test]
