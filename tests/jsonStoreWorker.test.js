@@ -74,6 +74,11 @@ test("JSON writer retains the Node fallback when Rust storage is disabled", { sk
     facade.saveData("Threads", "threadId", "fallback-group", { bot_enabled: true });
     assert.equal(await store.flushAndWait(), true);
     assert.equal(store.getOperationalStatus().writer.rust, false);
+    const rustDiagnostics = require("../native").getStorageSchemaDiagnostics?.();
+    if (rustDiagnostics?.loaded && typeof require("../native").NativeJsonWriterQueue === "function") {
+      assert.equal(store.getOperationalStatus().writer.queueRust, true,
+        "the Rust FIFO queue should preserve startup and mutation order while storage uses Node fallback");
+    }
     const persisted = JSON.parse(await fs.readFile(file, "utf8"));
     assert.equal(persisted.Threads["fallback-group"].data.bot_enabled, true);
   } finally {

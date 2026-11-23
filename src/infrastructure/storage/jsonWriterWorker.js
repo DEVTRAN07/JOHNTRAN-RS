@@ -126,6 +126,9 @@ async function initialize() {
     const queued = startupQueue;
     startupQueue = [];
     for (const message of queued) enqueue(message);
+    // Messages received during async fallback loading were already ticketed
+    // in Rust and are now ready for ordered processing.
+    void drainNativeMessageQueue();
   } catch (error) {
     send({ type: "ready", ok: false, error: error?.message || String(error) });
     startupQueue = [];
@@ -388,7 +391,7 @@ function disableNativeMessageQueue() {
 }
 
 function drainNativeMessageQueue() {
-  if (!nativeMessageQueue || drainPromise) return drainPromise;
+  if (!initialized || !nativeMessageQueue || drainPromise) return drainPromise;
   drainPromise = (async () => {
     while (nativeMessageQueue) {
       let ticket;
@@ -431,6 +434,10 @@ function drainNativeMessageQueue() {
 
 function enqueue(message) {
   if (!nativeMessageQueue) {
+    if (!initialized) {
+      startupQueue.push(message);
+      return;
+    }
     enqueueFallback(message);
     return;
   }
@@ -449,10 +456,6 @@ function enqueue(message) {
 }
 
 parentPort.on("message", message => {
-  if (!initialized) {
-    startupQueue.push(message);
-    return;
-  }
   enqueue(message);
 });
 
