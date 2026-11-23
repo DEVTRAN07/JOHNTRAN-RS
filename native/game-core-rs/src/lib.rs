@@ -28,12 +28,12 @@ use ghepchu_service::GhepchuServiceStore;
 const MAX_TIMER_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const TIMER_HEAP_COMPACT_SLACK: usize = 64;
 
-use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
+use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-type GameTimerWakeCallback = ThreadsafeFunction<String>;
+type GameTimerWakeCallback = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
 
 #[derive(Clone)]
 struct GameTimerEntry {
@@ -192,7 +192,7 @@ fn game_timer_wake_worker(
                     if !due.is_empty() {
                         let payload = serde_json::to_string(&Value::Array(due))
                             .unwrap_or_else(|_| "[]".to_string());
-                        let _ = callback.call(Ok(payload), ThreadsafeFunctionCallMode::NonBlocking);
+                        let _ = callback.call(payload, ThreadsafeFunctionCallMode::NonBlocking);
                     }
                 }
             }
