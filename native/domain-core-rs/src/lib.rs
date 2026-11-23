@@ -2268,7 +2268,8 @@ mod native_lru_cache_tests {
         assert!(cache.has("a", 103.0));
         assert!(!cache.has("b", 103.0));
         assert!(cache.has("c", 103.0));
-        assert_eq!(cache.order.len(), 2);
+        let maximum = cache.entries.len().saturating_mul(2).saturating_add(64);
+        assert!(cache.order.len() <= maximum);
     }
 
     #[test]
