@@ -80,6 +80,31 @@ test("Rust JSON writer applies sequenced mutations and advances persisted revisi
   }
 });
 
+test("Rust JSON writer FIFO queue preserves monotonic tickets and queue order", t => {
+  const Queue = native.NativeJsonWriterQueue;
+  if (typeof Queue !== "function") {
+    t.skip("Rust JSON writer queue addon is not built");
+    return;
+  }
+
+  const queue = new Queue();
+  assert.equal(queue.isEmpty(), true);
+  assert.equal(queue.len(), 0);
+  assert.equal(queue.pop(), 0);
+  assert.equal(queue.push(), 1);
+  assert.equal(queue.push(), 2);
+  assert.equal(queue.push(), 3);
+  assert.equal(queue.len(), 3);
+  assert.equal(queue.pop(), 1);
+  assert.equal(queue.pop(), 2);
+  assert.equal(queue.pop(), 3);
+  assert.equal(queue.pop(), 0);
+  assert.equal(queue.isEmpty(), true);
+  assert.equal(queue.push(), 4);
+  assert.equal(queue.clear(), 1);
+  assert.equal(queue.isEmpty(), true);
+});
+
 test("Rust JSON writer coordinator owns mutation sequences and durable acknowledgements", t => {
   const Coordinator = native.NativeJsonWriterCoordinator;
   if (typeof Coordinator !== "function") {

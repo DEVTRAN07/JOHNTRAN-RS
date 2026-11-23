@@ -13,12 +13,24 @@ const FLUSH_DELAY_MS = Math.max(50, Number(workerData?.flushDelayMs) || 400);
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30000;
 
+if (process.env.JT_RUST_STORAGE_QUEUE !== "0" &&
+    typeof nativeCore.NativeJsonWriterQueue === "function") {
+  try {
+    nativeMessageQueue = new nativeCore.NativeJsonWriterQueue();
+  } catch {
+    nativeMessageQueue = null;
+  }
+}
+
 let data = {};
 let nativeWriter = null;
 let nativeScheduler = null;
 let initialized = false;
 let startupQueue = [];
 let messageChain = Promise.resolve();
+let nativeMessageQueue = null;
+let queuedMessages = new Map();
+let drainPromise = null;
 let revision = 0;
 let persistedRevision = 0;
 let flushTimer = null;
@@ -88,7 +100,8 @@ async function initialize() {
         ok: true,
         entries: nativeWriter.entryCount(),
         rustWriter: true,
-        rustScheduler: Boolean(nativeScheduler)
+        rustScheduler: Boolean(nativeScheduler),
+        rustQueue: Boolean(nativeMessageQueue)
       });
     } else {
       let parsed = {};
@@ -105,7 +118,8 @@ async function initialize() {
         ok: true,
         entries: Object.keys(data).length,
         rustWriter: false,
-        rustScheduler: Boolean(nativeScheduler)
+        rustScheduler: Boolean(nativeScheduler),
+        rustQueue: Boolean(nativeMessageQueue)
       });
     }
 
@@ -343,12 +357,95 @@ async function handleMessage(message) {
   }
 }
 
-function enqueue(message) {
+function enqueueFallback(message) {
   messageChain = messageChain
     .then(() => handleMessage(message))
     .catch(error => {
       send({ type: "worker-error", error: error?.message || String(error) });
     });
+}
+
+function disableNativeMessageQueue() {
+  if (!nativeMessageQueue) return;
+  const queue = nativeMessageQueue;
+  nativeMessageQueue = null;
+
+  // Recover queued payloads in FIFO order before switching to the compatibility chain.
+  try {
+    while (true) {
+      const ticket = queue.pop();
+      if (!ticket) break;
+      const message = queuedMessages.get(ticket);
+      queuedMessages.delete(ticket);
+      if (message) enqueueFallback(message);
+    }
+  } catch {
+    for (const message of queuedMessages.values()) enqueueFallback(message);
+    queuedMessages.clear();
+  }
+
+  send({ type: "queue-mode", rustQueue: false });
+}
+
+function drainNativeMessageQueue() {
+  if (!nativeMessageQueue || drainPromise) return drainPromise;
+  drainPromise = (async () => {
+    while (nativeMessageQueue) {
+      let ticket;
+      try {
+        ticket = nativeMessageQueue.pop();
+      } catch {
+        disableNativeMessageQueue();
+        return;
+      }
+      if (!ticket) break;
+
+      const message = queuedMessages.get(ticket);
+      queuedMessages.delete(ticket);
+      if (!message) {
+        send({
+          type: "worker-error",
+          error: "Rust JSON writer queue lost payload for ticket " + ticket
+        });
+        continue;
+      }
+
+      try {
+        await handleMessage(message);
+      } catch (error) {
+        send({ type: "worker-error", error: error?.message || String(error) });
+      }
+    }
+  })().finally(() => {
+    drainPromise = null;
+    if (nativeMessageQueue) {
+      try {
+        if (!nativeMessageQueue.isEmpty()) void drainNativeMessageQueue();
+      } catch {
+        disableNativeMessageQueue();
+      }
+    }
+  });
+  return drainPromise;
+}
+
+function enqueue(message) {
+  if (!nativeMessageQueue) {
+    enqueueFallback(message);
+    return;
+  }
+
+  try {
+    const ticket = nativeMessageQueue.push();
+    if (!Number.isSafeInteger(ticket) || ticket <= 0) {
+      throw new Error("Rust JSON writer queue returned an invalid ticket");
+    }
+    queuedMessages.set(ticket, message);
+    void drainNativeMessageQueue();
+  } catch {
+    disableNativeMessageQueue();
+    enqueueFallback(message);
+  }
 }
 
 parentPort.on("message", message => {

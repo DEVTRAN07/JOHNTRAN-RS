@@ -237,6 +237,93 @@ impl NativeJsonStoreWriter {
 
 
 #[napi]
+pub struct NativeJsonWriterQueue {
+    next_ticket: u64,
+    queue: VecDeque<u64>,
+}
+
+#[napi]
+impl NativeJsonWriterQueue {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self { next_ticket: 1, queue: VecDeque::new() }
+    }
+
+    #[napi]
+    pub fn push(&mut self) -> napi::Result<f64> {
+        const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+        if self.next_ticket > MAX_SAFE_INTEGER {
+            return Err(napi::Error::from_reason(
+                "JSON writer queue ticket exhausted the JavaScript safe integer range",
+            ));
+        }
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.queue.push_back(ticket);
+        Ok(ticket as f64)
+    }
+
+    #[napi]
+    pub fn pop(&mut self) -> f64 {
+        self.queue.pop_front().map(|ticket| ticket as f64).unwrap_or(0.0)
+    }
+
+    #[napi]
+    pub fn len(&self) -> u32 {
+        self.queue.len().min(u32::MAX as usize) as u32
+    }
+
+    #[napi(js_name = "isEmpty")]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    #[napi]
+    pub fn clear(&mut self) -> u32 {
+        let removed = self.queue.len().min(u32::MAX as usize) as u32;
+        self.queue.clear();
+        removed
+    }
+}
+
+#[cfg(test)]
+mod json_writer_queue_tests {
+    use super::*;
+
+    #[test]
+    fn queue_preserves_fifo_and_allocates_monotonic_tickets() {
+        let mut queue = NativeJsonWriterQueue::new();
+        assert!(queue.is_empty());
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.pop(), 0.0);
+
+        assert_eq!(queue.push().unwrap(), 1.0);
+        assert_eq!(queue.push().unwrap(), 2.0);
+        assert_eq!(queue.push().unwrap(), 3.0);
+        assert_eq!(queue.len(), 3);
+        assert!(!queue.is_empty());
+
+        assert_eq!(queue.pop(), 1.0);
+        assert_eq!(queue.pop(), 2.0);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.pop(), 3.0);
+        assert_eq!(queue.pop(), 0.0);
+        assert!(queue.is_empty());
+        assert_eq!(queue.push().unwrap(), 4.0);
+    }
+
+    #[test]
+    fn clear_removes_pending_tickets_without_reusing_them() {
+        let mut queue = NativeJsonWriterQueue::new();
+        queue.push().unwrap();
+        queue.push().unwrap();
+        assert_eq!(queue.clear(), 2);
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.push().unwrap(), 3.0);
+    }
+}
+
+#[napi]
 pub struct NativeJsonWriterCoordinator {
     revision: f64,
     persisted_revision: f64,

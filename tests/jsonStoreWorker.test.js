@@ -49,6 +49,8 @@ test("JSON persistence serializes and writes in a dedicated worker", { skip: !wr
         "the background Worker should use Rust debounce and retry scheduling");
       assert.equal(store.getOperationalStatus().writer.coordinatorRust, true,
         "JsonStore should allocate mutation sequences and track durable acknowledgements in Rust");
+      assert.equal(store.getOperationalStatus().writer.queueRust, true,
+        "the writer Worker should process its FIFO queue through Rust tickets");
     }
     assert.equal(mainThreadStringifyCalls, 0,
       "database serialization must happen in the writer thread, not the Zalo event loop");
