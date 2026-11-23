@@ -3719,3 +3719,225 @@ mod native_event_registry_manager_tests {
         assert!(NativeEventRegistryManager::new("not-json".into()).is_err());
     }
 }
+
+
+// Menu command-group classification is a pure domain operation. The JS layer
+// keeps ownership of Maps, permissions identity checks, cache invalidation and
+// rendering; Rust receives one immutable command snapshot when a menu index is
+// first built for a visibility class.
+const MENU_GROUPS_RUST: [(&str, &str, &str, &str); 11] = [
+    ("Info", "info", "💡", "Thông tin tài khoản & hướng dẫn"),
+    ("Utility", "public", "🌐", "Tiện ích dùng chung cho mọi người"),
+    ("Music", "music", "🎵", "Tìm kiếm và nghe nhạc"),
+    ("Game", "game", "🎮", "Game và hoạt động giải trí"),
+    ("Tools", "tools", "🧰", "Công cụ tự động và xử lý tác vụ"),
+    ("Anti", "anti", "🛡️", "Bảo vệ nhóm và chống spam"),
+    ("Group", "manager", "👥", "Quản lý thành viên và tin nhắn"),
+    ("Admin", "admin", "👑", "Lệnh dành cho quản trị viên"),
+    ("Bot", "bot", "🤖", "Theo dõi và điều khiển hoạt động bot"),
+    ("Special", "hidden", "🔒", "Các lệnh đặc biệt, không hiển thị công khai"),
+    ("Test", "test", "🧪", "Các lệnh đang thử nghiệm"),
+];
+
+fn menu_group_normalize(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    for ch in value.trim().to_lowercase().chars() {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        let normalized = match ch {
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ'
+            | 'â' | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ'
+            | 'ơ' | 'ờ' | 'ớ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            'đ' => 'd',
+            c if c.is_ascii_alphanumeric() => c,
+            _ => continue,
+        };
+        output.push(normalized);
+    }
+    output
+}
+
+fn menu_group_for_command_rust(name: &str, category: &str, is_test: bool) -> Option<&'static str> {
+    if name.is_empty() || name == "menu" {
+        return None;
+    }
+
+    let explicit = match name {
+        "id" | "infofb" => Some("info"),
+        "card" | "getavt" | "getlink" | "getvd" | "getvoice" | "tiktok" => Some("public"),
+        "scl" | "lyric" => Some("music"),
+        "noitu" => Some("game"),
+        "autodown" | "autosend" | "stk" => Some("tools"),
+        "anti" | "antinude" | "antirecall" | "antilink" | "antispam" | "autokick" => Some("anti"),
+        "adduser" | "delmsg" => Some("manager"),
+        "adc" | "admin" | "reloadconfig" | "restart" | "spam" | "spamsticker" | "theme" => Some("admin"),
+        "bot" | "cmd" | "command" | "events" | "jobs" | "stats" | "status" | "mybot" => Some("bot"),
+        "girl" | "hon" | "noi" | "vdgirl" => Some("hidden"),
+        _ => None,
+    };
+    if explicit.is_some() {
+        return explicit;
+    }
+
+    let category = menu_group_normalize(category);
+    match category.as_str() {
+        "game" => Some("game"),
+        "tienich" => {
+            if matches!(name, "id" | "infofb") {
+                Some("info")
+            } else if matches!(name, "card" | "getavt" | "getlink" | "getvd" | "getvoice" | "tiktok") {
+                Some("public")
+            } else {
+                Some("tools")
+            }
+        }
+        "nhac" | "music" => Some("music"),
+        "anti" => Some("anti"),
+        "nhom" | "quanlynhom" | "group" | "groupmanagement" => {
+            if matches!(name, "anti" | "antinude" | "antirecall" | "antilink" | "antispam" | "autokick") {
+                Some("anti")
+            } else {
+                Some("manager")
+            }
+        }
+        "hethong" => {
+            if matches!(name, "bot" | "cmd" | "command" | "events" | "jobs" | "stats" | "status") {
+                Some("bot")
+            } else {
+                Some("admin")
+            }
+        }
+        "test" | "thunghiem" | "kiemthu" | "testing" if is_test => Some("test"),
+        "test" | "thunghiem" | "kiemthu" | "testing" => Some("test"),
+        "giaitri" | "hanhdong" | "ai" | "khac" => Some("hidden"),
+        _ if is_test => Some("test"),
+        _ => Some("hidden"),
+    }
+}
+
+fn menu_group_build_index_inner(input: &Value) -> Value {
+    let is_bot_admin = input.get("isBotAdmin").and_then(Value::as_bool).unwrap_or(false);
+    let is_support = input.get("isSupport").and_then(Value::as_bool).unwrap_or(false);
+    let mut buckets: Vec<Vec<Value>> = (0..MENU_GROUPS_RUST.len()).map(|_| Vec::new()).collect();
+
+    if let Some(commands) = input.get("commands").and_then(Value::as_array) {
+        for command in commands {
+            let role = command.get("role").and_then(Value::as_f64).unwrap_or(f64::NAN);
+            let visible = role == 0.0
+                || (role == 1.0 && (is_bot_admin || is_support))
+                || (role == 2.0 && is_bot_admin);
+            if !visible {
+                continue;
+            }
+
+            let name = command.get("name").and_then(Value::as_str).unwrap_or("");
+            let category = command.get("category").and_then(Value::as_str).unwrap_or("");
+            let is_test = command.get("test").and_then(Value::as_bool).unwrap_or(false);
+            let Some(slug) = menu_group_for_command_rust(name, category, is_test) else {
+                continue;
+            };
+            let Some(index) = MENU_GROUPS_RUST.iter().position(|group| group.1 == slug) else {
+                continue;
+            };
+
+            let usage = command.get("usage").cloned().unwrap_or_else(|| Value::String(name.to_string()));
+            let description = command.get("description").cloned()
+                .unwrap_or_else(|| Value::String("Chưa có mô tả".to_string()));
+            buckets[index].push(json!({
+                "name": name,
+                "usage": usage,
+                "description": description,
+                "role": command.get("role").cloned().unwrap_or(json!(0))
+            }));
+        }
+    }
+
+    let mut output = Vec::new();
+    for (index, group) in MENU_GROUPS_RUST.iter().enumerate() {
+        let commands = std::mem::take(&mut buckets[index]);
+        if commands.is_empty() {
+            continue;
+        }
+        output.push(json!({
+            "name": group.0,
+            "slug": group.1,
+            "icon": group.2,
+            "description": group.3,
+            "count": commands.len(),
+            "commands": commands
+        }));
+    }
+    Value::Array(output)
+}
+
+#[napi]
+pub fn menu_group_build_index(input_json: String) -> napi::Result<String> {
+    let input: Value = serde_json::from_str(&input_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid menu group payload: {error}")))?;
+    serde_json::to_string(&menu_group_build_index_inner(&input))
+        .map_err(|error| napi::Error::from_reason(format!("serialize menu group index failed: {error}")))
+}
+
+#[cfg(test)]
+mod menu_group_tests {
+    use super::*;
+
+    #[test]
+    fn menu_group_normalization_matches_vietnamese_shortcuts() {
+        assert_eq!(menu_group_normalize(" Tiện ích "), "tienich");
+        assert_eq!(menu_group_normalize("HỆ THỐNG"), "hethong");
+        assert_eq!(menu_group_normalize("Tất cả"), "tatca");
+        assert_eq!(menu_group_normalize("Đồ chơi"), "dochoi");
+    }
+
+    #[test]
+    fn menu_group_index_preserves_explicit_groups_and_hides_menu_command() {
+        let input = json!({
+            "isBotAdmin": false,
+            "isSupport": false,
+            "commands": [
+                {"name":"menu","category":"Tiện ích","role":0,"usage":"menu"},
+                {"name":"getavt","category":"Tiện ích","role":0,"usage":"getavt","description":"Avatar"},
+                {"name":"noitu","category":"Game","role":0,"usage":"noitu"},
+                {"name":"custom","category":"Tự tạo","role":0,"usage":"custom"},
+                {"name":"secret","category":"Hệ thống","role":2,"usage":"secret"}
+            ]
+        });
+        let result = menu_group_build_index_inner(&input);
+        let groups = result.as_array().unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0]["slug"], "public");
+        assert_eq!(groups[0]["commands"][0]["description"], "Avatar");
+        assert_eq!(groups[1]["slug"], "game");
+        assert_eq!(groups[2]["slug"], "hidden");
+        assert_eq!(groups[2]["commands"][0]["name"], "custom");
+    }
+
+    #[test]
+    fn menu_group_index_applies_support_and_admin_visibility() {
+        let commands = json!([
+            {"name":"stats","category":"Hệ thống","role":1,"usage":"stats"},
+            {"name":"restart","category":"Hệ thống","role":2,"usage":"restart"},
+            {"name":"getlink","category":"Tiện ích","role":0,"usage":"getlink"}
+        ]);
+        let support = menu_group_build_index_inner(&json!({
+            "isBotAdmin":false,"isSupport":true,"commands":commands
+        }));
+        assert_eq!(support[0]["slug"], "public");
+        assert_eq!(support[1]["slug"], "bot");
+        assert_eq!(support[1]["count"], 1);
+        let admin = menu_group_build_index_inner(&json!({
+            "isBotAdmin":true,"isSupport":false,"commands":commands
+        }));
+        assert_eq!(admin[1]["slug"], "admin");
+        assert_eq!(admin[1]["count"], 1);
+        assert_eq!(admin[2]["slug"], "bot");
+        assert_eq!(admin[2]["count"], 1);
+    }
+}
