@@ -668,3 +668,80 @@ test("Tiến Lên Rust service generates room codes and UUID game tokens", t => 
   game.removeRoom(firstThread);
   game.removeRoom(secondThread);
 });
+
+test("Tiến Lên turn and lobby deadlines are issued and validated by Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const originalNow = Date.now;
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  const scheduled = [];
+  let now = 10_000;
+  let turnCallbacks = 0;
+  let lobbyCallbacks = 0;
+  Date.now = () => now;
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cleared: false, unref() {} };
+    scheduled.push(timer);
+    return timer;
+  };
+  global.clearTimeout = timer => { if (timer) timer.cleared = true; };
+
+  const threadId = "tlmn-rust-deadline-" + originalNow();
+  const lobbyThread = threadId + "-lobby";
+  try {
+    const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+      id: "54331", gameToken: "tlmn-deadline-" + threadId, now
+    });
+    assert.equal(created.ok, true);
+    assert.equal(game.join(threadId, created.state.id, { uid: "p2", name: "Player 2" }).ok, true);
+    let randomState = 0x423a91d7;
+    const random = () => {
+      randomState = (Math.imul(randomState, 1_664_525) + 1_013_904_223) >>> 0;
+      return randomState / 0x1_0000_0000;
+    };
+    assert.equal(game.start(threadId, "p1", random).ok, true);
+    assert.equal(game.watchTurn(threadId, () => { turnCallbacks++; }, 60_000), true);
+    const earlyTurnTimer = scheduled.at(-1);
+    assert.equal(earlyTurnTimer.delay, 60_000);
+    const firstDeadline = game.get(threadId).turnDeadlineAt;
+    assert.equal(firstDeadline, now + 60_000);
+    earlyTurnTimer.callback();
+    assert.equal(turnCallbacks, 0);
+
+    assert.equal(game.watchTurn(threadId, () => { turnCallbacks++; }, 60_000), true);
+    const validTurnTimer = scheduled.at(-1);
+    now = game.get(threadId).turnDeadlineAt;
+    validTurnTimer.callback();
+    assert.equal(turnCallbacks, 1);
+
+    game.removeRoom(threadId);
+    const lobby = game.create(lobbyThread, { uid: "p1", name: "Player 1" }, {
+      id: "54332", gameToken: "tlmn-deadline-lobby-" + lobbyThread, now
+    });
+    assert.equal(lobby.ok, true);
+    assert.equal(game.watchLobby(lobbyThread, () => { lobbyCallbacks++; }, 60_000), true);
+    const earlyLobbyTimer = scheduled.at(-1);
+    assert.equal(earlyLobbyTimer.delay, 60_000);
+    assert.equal(game.get(lobbyThread).lobbyDeadlineAt, now + 60_000);
+    earlyLobbyTimer.callback();
+    assert.equal(lobbyCallbacks, 0);
+
+    assert.equal(game.watchLobby(lobbyThread, () => { lobbyCallbacks++; }, 60_000), true);
+    const validLobbyTimer = scheduled.at(-1);
+    now = game.get(lobbyThread).lobbyDeadlineAt;
+    validLobbyTimer.callback();
+    assert.equal(lobbyCallbacks, 1);
+  } finally {
+    game.removeRoom(threadId);
+    game.removeRoom(lobbyThread);
+    Date.now = originalNow;
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+

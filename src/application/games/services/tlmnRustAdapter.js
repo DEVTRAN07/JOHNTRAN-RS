@@ -482,27 +482,26 @@ function createTlmnRustAdapter(legacy, nativeCore) {
   function watchTurn(threadId, callback, timeoutMs = legacy.MOVE_TIMEOUT_MS || 60_000) {
     const key = String(threadId || "");
     legacyClearTimer(key);
-    const cached = get(key);
-    if (!cached || cached.status !== "playing" || !cached.turnUid) return false;
-    syncRoom(cached);
-    const room = applyRoom(invoke("get", { threadId: key }), cached) || cached;
-    if (room.status !== "playing" || !room.turnUid) return false;
-
-    const uid = String(room.turnUid);
-    const playedCount = Number(room.playedCount) || 0;
-    const turnVersion = Number(room._turnVersion) || 0;
-    const roomId = String(room.id || "");
-    const gameToken = String(room.gameToken || "");
+    const ticket = invoke("schedule_turn_timeout", {
+      threadId: key,
+      now: Date.now(),
+      timeoutMs: Math.max(1, Number(timeoutMs) || legacy.MOVE_TIMEOUT_MS || 60_000)
+    });
+    if (!ticket?.room || !Number.isFinite(Number(ticket.deadlineAt))) return false;
+    const room = applyRoom(ticket.room, get(key)) || ticket.room;
     const timer = setTimeout(() => {
       if (timers.get(key) !== timer) return;
       timers.delete(key);
       const validated = invoke("validate_turn_timeout", {
         threadId: key,
-        expectedTurnUid: uid,
-        expectedRoomId: roomId,
-        expectedGameToken: gameToken,
-        expectedTurnVersion: turnVersion,
-        expectedPlayedCount: playedCount
+        expectedTurnUid: ticket.expectedTurnUid,
+        expectedRoomId: ticket.expectedRoomId,
+        expectedGameToken: ticket.expectedGameToken,
+        expectedTurnVersion: ticket.expectedTurnVersion,
+        expectedPlayedCount: ticket.expectedPlayedCount,
+        expectedDeadlineAt: ticket.deadlineAt,
+        expectedTimeoutToken: ticket.timeoutToken,
+        now: Date.now()
       });
       if (!validated) return;
       const current = applyRoom(validated, room);
@@ -510,16 +509,16 @@ function createTlmnRustAdapter(legacy, nativeCore) {
       Promise.resolve(callback?.({
         room: current,
         snapshot: snapshot(current),
-        uid,
+        uid: ticket.expectedTurnUid,
         player: Array.isArray(current.players)
-          ? current.players.find(item => String(item.uid) === uid) || null
+          ? current.players.find(item => String(item.uid) === ticket.expectedTurnUid) || null
           : null,
-        playedCount,
-        turnVersion,
-        roomId,
-        gameToken
+        playedCount: ticket.expectedPlayedCount,
+        turnVersion: ticket.expectedTurnVersion,
+        roomId: ticket.expectedRoomId,
+        gameToken: ticket.expectedGameToken
       })).catch(() => {});
-    }, Math.max(0, Number(timeoutMs) || legacy.MOVE_TIMEOUT_MS || 60_000));
+    }, Math.max(0, Number(ticket.deadlineAt) - Date.now()));
     timer.unref?.();
     timers.set(key, timer);
     return true;
@@ -528,23 +527,24 @@ function createTlmnRustAdapter(legacy, nativeCore) {
   function watchLobby(threadId, callback, timeoutMs = legacy.LOBBY_TIMEOUT_MS || 5 * 60_000) {
     const key = String(threadId || "");
     legacyClearTimer(key);
-    const cached = get(key);
-    if (!cached || cached.status !== "waiting") return false;
-    syncRoom(cached);
-    const room = applyRoom(invoke("get", { threadId: key }), cached) || cached;
-    if (room.status !== "waiting") return false;
-
-    const roomId = String(room.id || "");
-    const gameToken = String(room.gameToken || "");
-    const createdAt = Number(room.createdAt) || 0;
+    const ticket = invoke("schedule_lobby_timeout", {
+      threadId: key,
+      now: Date.now(),
+      timeoutMs: Math.max(1, Number(timeoutMs) || legacy.LOBBY_TIMEOUT_MS || 5 * 60_000)
+    });
+    if (!ticket?.room || !Number.isFinite(Number(ticket.deadlineAt))) return false;
+    const room = applyRoom(ticket.room, get(key)) || ticket.room;
     const timer = setTimeout(() => {
       if (timers.get(key) !== timer) return;
       timers.delete(key);
       const validated = invoke("validate_lobby_timeout", {
         threadId: key,
-        expectedRoomId: roomId,
-        expectedGameToken: gameToken,
-        expectedCreatedAt: createdAt
+        expectedRoomId: ticket.expectedRoomId,
+        expectedGameToken: ticket.expectedGameToken,
+        expectedCreatedAt: ticket.expectedCreatedAt,
+        expectedDeadlineAt: ticket.deadlineAt,
+        expectedTimeoutToken: ticket.timeoutToken,
+        now: Date.now()
       });
       if (!validated) return;
       const current = applyRoom(validated, room);
@@ -552,11 +552,11 @@ function createTlmnRustAdapter(legacy, nativeCore) {
       Promise.resolve(callback?.({
         room: snapshot(current),
         state: current,
-        roomId,
-        gameToken,
-        createdAt
+        roomId: ticket.expectedRoomId,
+        gameToken: ticket.expectedGameToken,
+        createdAt: ticket.expectedCreatedAt
       })).catch(() => {});
-    }, Math.max(0, Number(timeoutMs) || legacy.LOBBY_TIMEOUT_MS || 5 * 60_000));
+    }, Math.max(0, Number(ticket.deadlineAt) - Date.now()));
     timer.unref?.();
     timers.set(key, timer);
     return true;
