@@ -4176,11 +4176,12 @@ mod avatar_url_tests {
     fn avatar_uid_lookup_never_uses_another_users_avatar() {
         let wanted = "wanted-member-123";
         let wrong = "wanted-member-1234";
-        let response = json!({
-            "data": {
-                format!("{wrong}_0"): {"avatar": "https://cdn.example/wrong.jpg"}
-            }
-        });
+        let mut scoped = serde_json::Map::new();
+        scoped.insert(
+            format!("{wrong}_0"),
+            json!({"avatar": "https://cdn.example/wrong.jpg"})
+        );
+        let response = json!({"data": scoped});
         assert_eq!(avatar_pick_by_uid_inner(&response, wanted), "");
     }
 
