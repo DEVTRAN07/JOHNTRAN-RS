@@ -1,5 +1,7 @@
 "use strict";
 
+const nativeCore = require("../../native");
+
 // Lightweight, UID-aware avatar extraction shared across commands and Canvas.
 const AVATAR_FIELDS = [
   "url", "href", "avatar", "avatarUrl", "avatar_url", "avatarURL", "avatarUri", "avatar_uri",
@@ -89,7 +91,7 @@ function isUidRecordKey(key) {
   return /^\d{5,}$/.test(value) || /.+_0$/.test(value);
 }
 
-function pickAvatarByUid(response, uid) {
+function pickAvatarByUidFallback(response, uid) {
   const target = String(uid || "").trim();
   if (!target || response == null) return "";
   if (isHttpUrl(response)) return response.trim();
@@ -157,4 +159,35 @@ function pickAvatarByUid(response, uid) {
   return sawUidScopedRecord ? "" : pickAvatar(response);
 }
 
-module.exports = { pickAvatar, pickExplicitAvatar, pickAvatarByUid, uidMatches };
+
+function pickAvatarByUid(response, uid) {
+  const target = String(uid || "").trim();
+  if (!target || response == null) return "";
+
+  // JSON snapshotting is guarded because SDK responses can contain getters,
+  // proxies or circular references. Those cases retain the safe JS path.
+  let serialized;
+  try {
+    serialized = JSON.stringify(response);
+  } catch {
+    return pickAvatarByUidFallback(response, target);
+  }
+  if (typeof serialized !== "string") {
+    return pickAvatarByUidFallback(response, target);
+  }
+
+  const native = nativeCore.tryAvatarOperation(
+    "avatar_pick_by_uid",
+    [serialized, target]
+  );
+  if (native.used && typeof native.value === "string") {
+    return native.value;
+  }
+  return pickAvatarByUidFallback(response, target);
+}
+
+module.exports = {
+  pickAvatar, pickExplicitAvatar, pickAvatarByUid, uidMatches,
+  getNativeDiagnostics: nativeCore.getAvatarParserDiagnostics,
+  __test: { pickAvatarByUidFallback }
+};
