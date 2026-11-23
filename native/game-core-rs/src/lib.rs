@@ -192,7 +192,7 @@ fn game_timer_wake_worker(
                     if !due.is_empty() {
                         let payload = serde_json::to_string(&Value::Array(due))
                             .unwrap_or_else(|_| "[]".to_string());
-                        let _ = callback.call(payload, ThreadsafeFunctionCallMode::NonBlocking);
+                        let _ = callback.call(Ok(payload), ThreadsafeFunctionCallMode::NonBlocking);
                     }
                 }
             }
