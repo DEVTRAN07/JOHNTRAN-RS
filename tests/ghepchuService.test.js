@@ -484,6 +484,10 @@ test("Ghép Chữ Rust expiry tickets reject early and stale callbacks", async t
   assert.equal(first.deadlineAt, 91_000);
   assert.equal(game.expire(threadId, first.deadlineAt, first.token, 90_999), null);
 
+  assert.equal(game.setReplyPending(threadId, true), true);
+  assert.equal(game.expire(threadId, first.deadlineAt, first.token, 91_000), null);
+  assert.equal(game.setReplyPending(threadId, false), true);
+
   const second = game.scheduleExpiry(threadId, 1_000);
   assert.notEqual(second.token, first.token);
   assert.equal(game.expire(threadId, first.deadlineAt, first.token, 91_000), null);

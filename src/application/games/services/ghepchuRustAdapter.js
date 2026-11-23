@@ -239,6 +239,20 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
     return applySession(result, get(key));
   }
 
+  function setReplyPending(threadId, pending) {
+    const key = String(threadId || "");
+    const current = get(key);
+    if (!current || current.status !== "active") return false;
+    const result = invoke("set_reply_pending", {
+      threadId: key,
+      sessionToken: String(current.sessionToken || ""),
+      pending: Boolean(pending)
+    });
+    if (!result) return false;
+    applySession(result, current);
+    return true;
+  }
+
   function stop(threadId, playerId, now = Date.now()) {
     const key = String(threadId || "");
     const current = get(key);
@@ -276,6 +290,7 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
     finish,
     scheduleExpiry,
     expire,
+    setReplyPending,
     stop,
     remove,
     clear,

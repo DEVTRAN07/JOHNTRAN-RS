@@ -720,6 +720,20 @@ impl GhepchuServiceStore {
                 self.sessions.insert(thread_id, session);
                 Ok(json!(true))
             }
+            "set_reply_pending" => {
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if text(&session, "sessionToken") != session_token ||
+                    text(&session, "status") != "active"
+                {
+                    return Ok(Value::Null);
+                }
+                let pending = payload.get("pending").and_then(Value::as_bool).unwrap_or(false);
+                session["replyPending"] = json!(pending);
+                self.sessions.insert(thread_id, session.clone());
+                Ok(session)
+            }
             "get" => Ok(self.sessions.get(&thread_id).cloned().unwrap_or(Value::Null)),
             "is_busy" => {
                 let Some(session) = self.sessions.get(&thread_id) else { return Ok(json!(false)); };
@@ -870,6 +884,25 @@ mod tests {
             "now":90_999
         })).unwrap();
         assert!(early.is_null());
+
+        let pending = store.execute("set_reply_pending", json!({
+            "threadId":"ghep-expiry-ticket",
+            "sessionToken":"ghep-token",
+            "pending":true
+        })).unwrap();
+        assert_eq!(pending["replyPending"], true);
+        let blocked_reply = store.execute("expire", json!({
+            "threadId":"ghep-expiry-ticket",
+            "expectedDeadlineAt":first["deadlineAt"],
+            "expectedTimeoutToken":first["timeoutToken"],
+            "now":91_000
+        })).unwrap();
+        assert!(blocked_reply.is_null());
+        store.execute("set_reply_pending", json!({
+            "threadId":"ghep-expiry-ticket",
+            "sessionToken":"ghep-token",
+            "pending":false
+        })).unwrap();
 
         let mut processing = store.sessions.get("ghep-expiry-ticket").cloned().unwrap();
         processing["processing"] = json!(true);

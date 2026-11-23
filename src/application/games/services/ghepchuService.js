@@ -639,6 +639,13 @@ function finish(threadId, now = Date.now()) {
   return session;
 }
 
+function setReplyPending(threadId, pending) {
+  const session = get(threadId);
+  if (!session || session.status !== "active") return false;
+  session.replyPending = Boolean(pending);
+  return true;
+}
+
 function scheduleExpiry(threadId, now = Date.now()) {
   const session = get(threadId);
   if (!session || session.status !== "active") return null;
@@ -714,6 +721,7 @@ module.exports = {
   finish,
   scheduleExpiry,
   expire,
+  setReplyPending,
   stop,
   remove,
   clear,

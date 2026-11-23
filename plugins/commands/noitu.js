@@ -930,7 +930,7 @@ async function handleGhepChuText({ api, event, eventType, isSelf = false, Users 
     return true;
   }
 
-  session.replyPending = true;
+  if (!ghepChu.setReplyPending(threadId, true)) return true;
   try {
   if (action === "skip") {
     const result = await ghepChu.skip(threadId, uid);
@@ -970,7 +970,7 @@ async function handleGhepChuText({ api, event, eventType, isSelf = false, Users 
   );
   return true;
   } finally {
-    session.replyPending = false;
+    ghepChu.setReplyPending(threadId, false);
   }
 }
 
