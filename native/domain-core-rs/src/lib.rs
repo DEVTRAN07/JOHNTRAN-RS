@@ -3951,3 +3951,261 @@ mod menu_group_tests {
         assert_eq!(admin[2]["count"], 1);
     }
 }
+
+
+// UID-scoped avatar lookup. The caller keeps the Zalo response object in JS,
+// while Rust performs the bounded traversal over a JSON snapshot. This avoids
+// ever accepting an avatar from a record explicitly belonging to another UID.
+fn avatar_value_string(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Bool(value) => if *value { Some("true".to_string()) } else { None },
+        Value::Number(value) => {
+            let number = value.as_f64().unwrap_or(0.0);
+            if number == 0.0 { None } else { Some(value.to_string()) }
+        }
+        Value::String(value) => if value.is_empty() { None } else { Some(value.clone()) },
+        Value::Array(values) => {
+            let joined = values.iter().map(|item| match item {
+                Value::Null => String::new(),
+                Value::String(value) => value.clone(),
+                Value::Bool(value) => value.to_string(),
+                Value::Number(value) => value.to_string(),
+                Value::Array(nested) => nested.iter().map(|child| match child {
+                    Value::Null => String::new(),
+                    Value::String(value) => value.clone(),
+                    Value::Bool(value) => value.to_string(),
+                    Value::Number(value) => value.to_string(),
+                    Value::Array(_) => String::new(),
+                    Value::Object(_) => "[object Object]".to_string(),
+                }).collect::<Vec<_>>().join(","),
+                Value::Object(_) => "[object Object]".to_string(),
+            }).collect::<Vec<_>>().join(",");
+            if joined.is_empty() { None } else { Some(joined) }
+        }
+        Value::Object(_) => Some("[object Object]".to_string()),
+    }
+}
+
+fn avatar_uid_matches(candidate: &Value, target: &str) -> bool {
+    let Some(id) = avatar_value_string(candidate) else { return false; };
+    id == target || id == format!("{target}_0") || id.starts_with(&format!("{target}_"))
+}
+
+fn avatar_is_uid_record_key(key: &str) -> bool {
+    (key.len() >= 5 && key.bytes().all(|byte| byte.is_ascii_digit()))
+        || (key.len() > 2 && key.ends_with("_0"))
+}
+
+fn avatar_is_http_url(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    value.starts_with("http://") || value.starts_with("https://")
+}
+
+fn avatar_pick_url(value: &Value, depth: usize) -> String {
+    if depth > 5 {
+        return String::new();
+    }
+    match value {
+        Value::String(text) if avatar_is_http_url(text) => return text.trim().to_string(),
+        Value::Array(items) => {
+            for item in items {
+                let found = avatar_pick_url(item, depth + 1);
+                if !found.is_empty() { return found; }
+            }
+            return String::new();
+        }
+        Value::Object(object) => {
+            const FIELDS: [&str; 23] = [
+                "url", "href", "avatar", "avatarUrl", "avatar_url", "avatarURL", "avatarUri", "avatar_uri",
+                "photoUrl", "photo_url", "profilePicture", "profile_picture",
+                "profilePictureUrl", "profile_picture_url", "hdAvatar", "hd_avatar",
+                "largeAvatar", "large_avatar", "fullAvatar", "full_avatar",
+                "imageUrl", "image_url", "src"
+            ];
+            for key in FIELDS {
+                if let Some(candidate) = object.get(key) {
+                    if let Value::String(text) = candidate {
+                        if avatar_is_http_url(text) { return text.trim().to_string(); }
+                    }
+                    if candidate.is_object() || candidate.is_array() {
+                        let nested = avatar_pick_url(candidate, depth + 1);
+                        if !nested.is_empty() { return nested; }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    String::new()
+}
+
+fn avatar_pick_by_uid_inner(response: &Value, target: &str) -> String {
+    let target = target.trim();
+    if target.is_empty() || response.is_null() {
+        return String::new();
+    }
+    if let Value::String(url) = response {
+        return if avatar_is_http_url(url) { url.trim().to_string() } else { String::new() };
+    }
+    if !response.is_object() && !response.is_array() {
+        return String::new();
+    }
+
+    let mut queue = VecDeque::<&Value>::new();
+    queue.push_back(response);
+    let mut inspected = 0usize;
+    let mut saw_uid_scoped_record = false;
+
+    while let Some(current) = queue.pop_front() {
+        if current.is_null() || (!current.is_object() && !current.is_array()) {
+            continue;
+        }
+        inspected += 1;
+        if inspected > 160 {
+            break;
+        }
+
+        if let Some(items) = current.as_array() {
+            let identified: Vec<&Value> = items.iter().filter(|item| {
+                item.is_object() && ["userId", "user_id", "uid"].iter()
+                    .any(|key| item.get(*key).map(|value| !value.is_null()).unwrap_or(false))
+            }).collect();
+
+            if !identified.is_empty() {
+                saw_uid_scoped_record = true;
+                for item in identified {
+                    let id = ["userId", "user_id", "uid"].iter()
+                        .find_map(|key| item.get(*key).filter(|value| !value.is_null()));
+                    if let Some(id) = id {
+                        if avatar_uid_matches(id, target) {
+                            return avatar_pick_url(item, 0);
+                        }
+                    }
+                }
+            } else {
+                for item in items {
+                    if item.is_object() || item.is_array() {
+                        queue.push_back(item);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let object = current.as_object().expect("checked object");
+        let record_id = ["userId", "user_id", "uid"].iter()
+            .find_map(|key| object.get(*key).filter(|value| !value.is_null()));
+        if let Some(record_id) = record_id {
+            if let Some(id) = avatar_value_string(record_id) {
+                if !id.is_empty() {
+                    saw_uid_scoped_record = true;
+                    if avatar_uid_matches(record_id, target) {
+                        return avatar_pick_url(current, 0);
+                    }
+                    // Never inspect descendants of an explicitly different user's record.
+                    continue;
+                }
+            }
+        }
+
+        let mut matching_uid_record: Option<&Value> = None;
+        for (key, value) in object {
+            if (value.is_object() || value.is_array()) && avatar_is_uid_record_key(key) {
+                saw_uid_scoped_record = true;
+                if avatar_uid_matches(&Value::String(key.clone()), target) {
+                    matching_uid_record = Some(value);
+                    break;
+                }
+            }
+        }
+        if let Some(record) = matching_uid_record {
+            let avatar = avatar_pick_url(record, 0);
+            if !avatar.is_empty() {
+                return avatar;
+            }
+            queue.push_front(record);
+        }
+
+        for value in object.values() {
+            if value.is_object() || value.is_array() {
+                queue.push_back(value);
+            }
+        }
+    }
+
+    if saw_uid_scoped_record {
+        String::new()
+    } else {
+        avatar_pick_url(response, 0)
+    }
+}
+
+#[napi]
+pub fn avatar_pick_by_uid(input_json: String, uid: String) -> napi::Result<String> {
+    let input: Value = serde_json::from_str(&input_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid avatar response JSON: {error}")))?;
+    Ok(avatar_pick_by_uid_inner(&input, &uid))
+}
+
+#[cfg(test)]
+mod avatar_url_tests {
+    use super::*;
+
+    #[test]
+    fn avatar_uid_lookup_matches_nested_uid_zero_records() {
+        let uid = "wanted-user-123";
+        let response = json!({
+            "data": {
+                "avatars": [
+                    {"userId": format!("{uid}_0"), "avatar_url": "https://cdn.example/correct.jpg"}
+                ]
+            }
+        });
+        assert_eq!(
+            avatar_pick_by_uid_inner(&response, uid),
+            "https://cdn.example/correct.jpg"
+        );
+    }
+
+    #[test]
+    fn avatar_uid_lookup_never_uses_another_users_avatar() {
+        let wanted = "wanted-member-123";
+        let wrong = "wanted-member-1234";
+        let response = json!({
+            "data": {
+                format!("{wrong}_0"): {"avatar": "https://cdn.example/wrong.jpg"}
+            }
+        });
+        assert_eq!(avatar_pick_by_uid_inner(&response, wanted), "");
+    }
+
+    #[test]
+    fn avatar_uid_lookup_allows_single_user_avatar_only_responses() {
+        let response = json!({"avatarUrl": "https://cdn.example/single.jpg"});
+        assert_eq!(
+            avatar_pick_by_uid_inner(&response, "one-user"),
+            "https://cdn.example/single.jpg"
+        );
+    }
+
+    #[test]
+    fn avatar_uid_lookup_prefers_an_identified_matching_array_record() {
+        let response = json!({
+            "users": [
+                {"userId":"different-user","avatar":"https://cdn.example/wrong.jpg"},
+                {"user_id":"wanted-user","avatar":{"href":"https://cdn.example/right.jpg"}}
+            ]
+        });
+        assert_eq!(
+            avatar_pick_by_uid_inner(&response, "wanted-user"),
+            "https://cdn.example/right.jpg"
+        );
+    }
+
+    #[test]
+    fn avatar_uid_lookup_rejects_invalid_urls_and_blank_uids() {
+        assert_eq!(avatar_pick_by_uid_inner(&json!({"avatar":"file:///tmp/avatar.png"}), "uid"), "");
+        assert_eq!(avatar_pick_by_uid_inner(&json!({"avatar":"https://cdn.example/a.jpg"}), " "), "");
+    }
+}
