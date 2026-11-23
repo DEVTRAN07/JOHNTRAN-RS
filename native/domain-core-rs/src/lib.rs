@@ -3465,3 +3465,257 @@ mod native_cooldown_manager_tests {
         assert_eq!(bucket.insertion_order, VecDeque::from(vec!["active".to_string()]));
     }
 }
+
+
+// Persistent event registry used by the Node event listener. The registry
+// snapshot is parsed once at construction; each incoming event passes only
+// its type and a small set of flags across N-API.
+#[derive(Clone)]
+struct NativeEventPolicy {
+    owner: u32,
+    key: String,
+    ignore_command_messages: bool,
+    allow_command_messages: bool,
+}
+
+#[derive(Clone)]
+struct NativeCommandEventPolicy {
+    owner: u32,
+    key: String,
+    event_types: Option<Vec<String>>,
+    ignore_command_messages: bool,
+    allow_command_messages: bool,
+}
+
+#[napi(object)]
+pub struct NativeEventDispatchPlan {
+    pub events: Vec<u32>,
+    pub commands: Vec<u32>,
+}
+
+#[napi]
+pub struct NativeEventRegistryManager {
+    event_handlers: HashMap<String, Vec<NativeEventPolicy>>,
+    command_handlers: Vec<NativeCommandEventPolicy>,
+}
+
+#[napi]
+impl NativeEventRegistryManager {
+    #[napi(constructor)]
+    pub fn new(input_json: String) -> napi::Result<Self> {
+        let input: Value = serde_json::from_str(&input_json)
+            .map_err(|error| napi::Error::from_reason(format!(
+                "invalid persistent event registry payload: {error}"
+            )))?;
+
+        let mut event_handlers: HashMap<String, Vec<NativeEventPolicy>> = HashMap::new();
+        if let Some(entries) = input.get("events").and_then(Value::as_array) {
+            for entry in entries {
+                if entry.get("hasRun").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let Some(owner) = entry.get("owner").and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok()) else {
+                    continue;
+                };
+                let key = entry.get("key").and_then(Value::as_str)
+                    .unwrap_or("").to_lowercase();
+                let ignore_command_messages = entry
+                    .get("ignoreCommandMessages").and_then(Value::as_bool) == Some(true);
+                let allow_command_messages = entry
+                    .get("allowCommandMessages").and_then(Value::as_bool) == Some(true);
+                let Some(types) = entry.get("types").and_then(Value::as_array) else {
+                    continue;
+                };
+
+                for value in types {
+                    let Some(event_type) = value.as_str() else { continue; };
+                    if event_type.is_empty() {
+                        continue;
+                    }
+                    event_handlers.entry(event_type.to_string()).or_default().push(
+                        NativeEventPolicy {
+                            owner,
+                            key: key.clone(),
+                            ignore_command_messages,
+                            allow_command_messages,
+                        }
+                    );
+                }
+            }
+        }
+
+        let mut command_handlers = Vec::new();
+        if let Some(entries) = input.get("commands").and_then(Value::as_array) {
+            for entry in entries {
+                if entry.get("hasHandleEvent").and_then(Value::as_bool) != Some(true) {
+                    continue;
+                }
+                let Some(owner) = entry.get("owner").and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok()) else {
+                    continue;
+                };
+                let event_types = match entry.get("eventTypes") {
+                    Some(Value::Array(values)) => {
+                        let mut normalized = Vec::<String>::new();
+                        let mut seen = HashSet::<String>::new();
+                        for value in values {
+                            let Some(event_type) = value.as_str() else { continue; };
+                            if !event_type.is_empty() && seen.insert(event_type.to_string()) {
+                                normalized.push(event_type.to_string());
+                            }
+                        }
+                        Some(normalized)
+                    }
+                    _ => None,
+                };
+                command_handlers.push(NativeCommandEventPolicy {
+                    owner,
+                    key: entry.get("key").and_then(Value::as_str)
+                        .unwrap_or("").to_lowercase(),
+                    event_types,
+                    ignore_command_messages: entry
+                        .get("ignoreCommandMessages").and_then(Value::as_bool) == Some(true),
+                    allow_command_messages: entry
+                        .get("allowCommandMessages").and_then(Value::as_bool) == Some(true),
+                });
+            }
+        }
+
+        Ok(Self { event_handlers, command_handlers })
+    }
+
+    #[napi(js_name = "planDispatch")]
+    pub fn plan_dispatch(
+        &self,
+        event_type: String,
+        is_command_message: bool,
+        skip_topchat_counter: bool,
+        skip_game_consumers: bool,
+        skip_anti: bool,
+        skip_guard: bool,
+    ) -> NativeEventDispatchPlan {
+        let mut events = Vec::new();
+        if let Some(handlers) = self.event_handlers.get(&event_type) {
+            for entry in handlers {
+                if skip_topchat_counter && entry.key == "topchatcounter" {
+                    continue;
+                }
+                if skip_game_consumers && (entry.key == "noitu" || entry.key == "tlmn") {
+                    continue;
+                }
+                if skip_guard && entry.key == "guard" {
+                    continue;
+                }
+                if is_command_message && (
+                    entry.ignore_command_messages ||
+                    (entry.key != "guard" && !entry.allow_command_messages)
+                ) {
+                    continue;
+                }
+                events.push(entry.owner);
+            }
+        }
+
+        let mut commands = Vec::new();
+        for entry in &self.command_handlers {
+            if let Some(types) = &entry.event_types {
+                if !types.iter().any(|candidate| candidate == &event_type) {
+                    continue;
+                }
+            }
+            if skip_anti && entry.key == "anti" {
+                continue;
+            }
+            if skip_game_consumers && (entry.key == "noitu" || entry.key == "tlmn") {
+                continue;
+            }
+            if is_command_message && (
+                entry.ignore_command_messages ||
+                (entry.key != "anti" && !entry.allow_command_messages)
+            ) {
+                continue;
+            }
+            commands.push(entry.owner);
+        }
+
+        NativeEventDispatchPlan { events, commands }
+    }
+
+    #[napi(js_name = "eventCount")]
+    pub fn event_count(&self) -> u32 {
+        self.event_handlers.values()
+            .map(|handlers| handlers.len())
+            .sum::<usize>()
+            .min(u32::MAX as usize) as u32
+    }
+
+    #[napi(js_name = "commandHandlerCount")]
+    pub fn command_handler_count(&self) -> u32 {
+        self.command_handlers.len().min(u32::MAX as usize) as u32
+    }
+}
+
+#[cfg(test)]
+mod native_event_registry_manager_tests {
+    use super::*;
+
+    fn fixture() -> String {
+        serde_json::to_string(&json!({
+            "events": [
+                {"owner":0,"key":"topchatcounter","hasRun":true,"types":["message"],"allowCommandMessages":true},
+                {"owner":1,"key":"noitu","hasRun":true,"types":["message"],"allowCommandMessages":true},
+                {"owner":2,"key":"guard","hasRun":true,"types":["message"],"allowCommandMessages":false},
+                {"owner":3,"key":"custom","hasRun":true,"types":["message","reaction","message"],"allowCommandMessages":true},
+                {"owner":4,"key":"blocked","hasRun":true,"types":["message"],"ignoreCommandMessages":true,"allowCommandMessages":true},
+                {"owner":5,"key":"broken","hasRun":false,"types":["message"],"allowCommandMessages":true}
+            ],
+            "commands": [
+                {"owner":0,"key":"anti","hasHandleEvent":true,"eventTypes":["message","reaction"],"allowCommandMessages":true},
+                {"owner":1,"key":"noitu","hasHandleEvent":true,"eventTypes":["message"],"allowCommandMessages":true},
+                {"owner":2,"key":"tlmn","hasHandleEvent":true,"eventTypes":null,"allowCommandMessages":true},
+                {"owner":3,"key":"custom-command","hasHandleEvent":true,"eventTypes":["message"],"allowCommandMessages":true},
+                {"owner":4,"key":"blocked-command","hasHandleEvent":true,"eventTypes":["message"],"ignoreCommandMessages":true,"allowCommandMessages":true},
+                {"owner":5,"key":"empty","hasHandleEvent":true,"eventTypes":[]}
+            ]
+        })).unwrap()
+    }
+
+    #[test]
+    fn persistent_manager_matches_command_message_skip_rules_and_order() {
+        let manager = NativeEventRegistryManager::new(fixture()).unwrap();
+        let plan = manager.plan_dispatch(
+            "message".into(), true, true, true, true, true
+        );
+        assert_eq!(plan.events, vec![3, 3]);
+        assert_eq!(plan.commands, vec![3]);
+    }
+
+    #[test]
+    fn persistent_manager_keeps_legacy_untyped_handlers_and_filters_typed_handlers() {
+        let manager = NativeEventRegistryManager::new(fixture()).unwrap();
+        let plan = manager.plan_dispatch(
+            "reaction".into(), false, false, false, false, false
+        );
+        assert_eq!(plan.events, vec![3]);
+        assert_eq!(plan.commands, vec![0, 2]);
+    }
+
+    #[test]
+    fn persistent_manager_preserves_guard_exception_for_command_messages() {
+        let manager = NativeEventRegistryManager::new(fixture()).unwrap();
+        let plan = manager.plan_dispatch(
+            "message".into(), true, false, false, false, false
+        );
+        assert_eq!(plan.events, vec![2, 3]);
+        assert_eq!(plan.commands, vec![0, 3]);
+    }
+
+    #[test]
+    fn persistent_manager_reports_snapshot_counts_and_rejects_bad_json() {
+        let manager = NativeEventRegistryManager::new(fixture()).unwrap();
+        assert_eq!(manager.event_count(), 6);
+        assert_eq!(manager.command_handler_count(), 6);
+        assert!(NativeEventRegistryManager::new("not-json".into()).is_err());
+    }
+}
