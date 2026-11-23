@@ -24,6 +24,7 @@ const FOLDER_META = Object.freeze({
 });
 
 const ALL_FOLDER_KEYS = new Set(["tong", "all", "total", "tatca", "allcommands"]);
+const nativeCore = require("../../native");
 const { isBotAdmin, isSupportUser } = require("./requesterGreeting");
 
 function normalizeFolder(value) {
@@ -280,7 +281,7 @@ function menuGroupForCommand(command) {
   return "hidden";
 }
 
-function collectMenuGroups(commands, userId) {
+function collectMenuGroupsFallback(commands, userId) {
   const buckets = new Map(MENU_GROUPS.map(group => [group.slug, []]));
   for (const command of commands.values()) {
     if (!canSee(command, userId)) continue;
@@ -300,6 +301,55 @@ function collectMenuGroups(commands, userId) {
     const items = buckets.get(group.slug).sort((a, b) => a.name.localeCompare(b.name, "vi"));
     return { ...group, count: items.length, commands: items };
   }).filter(group => group.count > 0);
+}
+
+function collectMenuGroups(commands, userId) {
+  const isAdmin = Boolean(isBotAdmin(userId));
+  const isSupport = Boolean(isSupportUser(userId));
+  const payload = {
+    isBotAdmin: isAdmin,
+    isSupport,
+    commands: [...commands.values()].map(command => {
+      const config = command?.config || {};
+      const name = String(config.name || "").toLowerCase();
+      return {
+        name,
+        category: String(config.category || ""),
+        test: config.test === true,
+        role: Number(config.role || 0),
+        usage: config.usage || name,
+        description: config.description || "Chưa có mô tả"
+      };
+    })
+  };
+
+  const native = nativeCore.tryMenuGroupOperation(
+    "menu_group_build_index",
+    [JSON.stringify(payload)]
+  );
+  if (native.used && typeof native.value === "string") {
+    try {
+      const parsed = JSON.parse(native.value);
+      if (Array.isArray(parsed) && parsed.every(group =>
+        group && typeof group.name === "string" &&
+        typeof group.slug === "string" &&
+        Array.isArray(group.commands)
+      )) {
+        // Keep the repository's Vietnamese-aware ordering contract in JS;
+        // classification, visibility and grouping are performed by Rust.
+        return parsed.map(group => ({
+          ...group,
+          commands: group.commands.slice().sort((a, b) =>
+            String(a.name || "").localeCompare(String(b.name || ""), "vi")
+          )
+        }));
+      }
+    } catch {
+      // Preserve the tested JavaScript implementation if native output is bad.
+    }
+  }
+
+  return collectMenuGroupsFallback(commands, userId);
 }
 
 function resolveMenuGroup(commands, userId, value) {
@@ -331,5 +381,7 @@ module.exports = {
   normalizeFolder, ALL_FOLDER_KEYS,
   MENU_GROUPS, menuGroupForCommand, collectMenuGroups, resolveMenuGroup, collectMenuGroupCommands,
   invalidateMenuGroupIndex,
-  shouldOpenMenuShortcut
+  shouldOpenMenuShortcut,
+  getNativeDiagnostics: nativeCore.getMenuGroupDiagnostics,
+  __test: { collectMenuGroupsFallback }
 };
