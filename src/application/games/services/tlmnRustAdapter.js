@@ -1,9 +1,12 @@
 "use strict";
 
+const { createGameTimerScheduler } = require("../runtime/gameTimerScheduler");
+
 function createTlmnRustAdapter(legacy, nativeCore) {
-  const { roomsByGroup, roomsByCode, timers } = legacy;
+  const { roomsByGroup, roomsByCode } = legacy;
+  const timerScheduler = createGameTimerScheduler(nativeCore);
+  const timers = timerScheduler.timers;
   const legacyRemoveRoom = legacy.removeRoom;
-  const legacyClearTimer = legacy.clearTimer;
 
   function diagnostics() {
     return nativeCore.getTlmnServiceDiagnostics?.() || { active: false };
@@ -393,13 +396,14 @@ function createTlmnRustAdapter(legacy, nativeCore) {
   }
 
   function clearTimer(threadId) {
-    return legacyClearTimer(threadId);
+    return timerScheduler.cancel(String(threadId || ""));
   }
 
   function removeRoom(threadId) {
     const key = String(threadId || "");
     const room = get(key);
     if (!room) return null;
+    clearTimer(key);
     syncRoom(room);
     invoke("remove", { threadId: key });
     return legacyRemoveRoom(key);
@@ -481,7 +485,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
 
   function watchTurn(threadId, callback, timeoutMs = legacy.MOVE_TIMEOUT_MS || 60_000) {
     const key = String(threadId || "");
-    legacyClearTimer(key);
+    clearTimer(key);
     const ticket = invoke("schedule_turn_timeout", {
       threadId: key,
       now: Date.now(),
@@ -489,9 +493,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     });
     if (!ticket?.room || !Number.isFinite(Number(ticket.deadlineAt))) return false;
     const room = applyRoom(ticket.room, get(key)) || ticket.room;
-    const timer = setTimeout(() => {
-      if (timers.get(key) !== timer) return;
-      timers.delete(key);
+    return timerScheduler.schedule(key, Number(ticket.deadlineAt), () => {
       const validated = invoke("validate_turn_timeout", {
         threadId: key,
         expectedTurnUid: ticket.expectedTurnUid,
@@ -506,7 +508,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
       if (!validated) return;
       const current = applyRoom(validated, room);
       if (!current) return;
-      Promise.resolve(callback?.({
+      return callback?.({
         room: current,
         snapshot: snapshot(current),
         uid: ticket.expectedTurnUid,
@@ -517,16 +519,13 @@ function createTlmnRustAdapter(legacy, nativeCore) {
         turnVersion: ticket.expectedTurnVersion,
         roomId: ticket.expectedRoomId,
         gameToken: ticket.expectedGameToken
-      })).catch(() => {});
-    }, Math.max(0, Number(ticket.deadlineAt) - Date.now()));
-    timer.unref?.();
-    timers.set(key, timer);
-    return true;
+      });
+    });
   }
 
   function watchLobby(threadId, callback, timeoutMs = legacy.LOBBY_TIMEOUT_MS || 5 * 60_000) {
     const key = String(threadId || "");
-    legacyClearTimer(key);
+    clearTimer(key);
     const ticket = invoke("schedule_lobby_timeout", {
       threadId: key,
       now: Date.now(),
@@ -534,9 +533,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     });
     if (!ticket?.room || !Number.isFinite(Number(ticket.deadlineAt))) return false;
     const room = applyRoom(ticket.room, get(key)) || ticket.room;
-    const timer = setTimeout(() => {
-      if (timers.get(key) !== timer) return;
-      timers.delete(key);
+    return timerScheduler.schedule(key, Number(ticket.deadlineAt), () => {
       const validated = invoke("validate_lobby_timeout", {
         threadId: key,
         expectedRoomId: ticket.expectedRoomId,
@@ -549,17 +546,14 @@ function createTlmnRustAdapter(legacy, nativeCore) {
       if (!validated) return;
       const current = applyRoom(validated, room);
       if (!current) return;
-      Promise.resolve(callback?.({
+      return callback?.({
         room: snapshot(current),
         state: current,
         roomId: ticket.expectedRoomId,
         gameToken: ticket.expectedGameToken,
         createdAt: ticket.expectedCreatedAt
-      })).catch(() => {});
-    }, Math.max(0, Number(ticket.deadlineAt) - Date.now()));
-    timer.unref?.();
-    timers.set(key, timer);
-    return true;
+      });
+    });
   }
 
   return {

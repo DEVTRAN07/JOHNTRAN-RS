@@ -110,3 +110,122 @@ test("Caro timer adapter retains the Node fallback when the Rust scheduler is un
   assert.equal(scheduler.stats().active, 0);
   scheduler.clear();
 });
+
+const samGame = require("../src/application/games/services/samService");
+const samEngine = require("../core/games/samEngine");
+const tlmnGame = require("../src/application/games/services/tlmnService");
+
+test("Sâm service uses Rust timer registry for turn and lobby deadlines", async t => {
+  if (!samGame.getNativeDiagnostics?.().active) {
+    t.skip("Rust Sâm service addon is not active");
+    return;
+  }
+
+  const originalNow = Date.now;
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  let now = 50_000;
+  const scheduled = [];
+  Date.now = () => now;
+  global.setTimeout = (callback, delay) => {
+    const handle = { callback, delay, cleared: false, unref() {} };
+    scheduled.push(handle);
+    return handle;
+  };
+  global.clearTimeout = handle => { if (handle) handle.cleared = true; };
+
+  const turnThread = "sam-rust-timer-turn-" + originalNow();
+  const lobbyThread = "sam-rust-timer-lobby-" + originalNow();
+  const originalDetector = samEngine.detectWhiteHand;
+  let turnCallbacks = 0;
+  let lobbyCallbacks = 0;
+
+  try {
+    samEngine.detectWhiteHand = () => null;
+    assert.equal(samGame.create(turnThread, { uid: "a", name: "A" }, { id: "92101" }).ok, true);
+    assert.equal(samGame.join(turnThread, "92101", { uid: "b", name: "B" }).ok, true);
+    const started = samGame.start(turnThread, "a", () => 0.32);
+    assert.equal(started.ok, true);
+    assert.equal(samGame.watchTurn(turnThread, () => { turnCallbacks++; }, 1000), true);
+
+    const turnHandle = scheduled.at(-1);
+    assert.equal(turnHandle.delay, 1000);
+    const deadline = now + 1000;
+    now = deadline;
+    turnHandle.callback();
+    await Promise.resolve();
+    assert.equal(turnCallbacks, 1);
+
+    assert.equal(samGame.create(lobbyThread, { uid: "host", name: "Host" }, { id: "92102" }).ok, true);
+    assert.equal(samGame.watchLobby(lobbyThread, () => { lobbyCallbacks++; }, 1200), true);
+    const lobbyHandle = scheduled.at(-1);
+    assert.equal(lobbyHandle.delay, 1200);
+    now += 1200;
+    lobbyHandle.callback();
+    await Promise.resolve();
+    assert.equal(lobbyCallbacks, 1);
+  } finally {
+    samEngine.detectWhiteHand = originalDetector;
+    samGame.removeRoom(turnThread);
+    samGame.removeRoom(lobbyThread);
+    Date.now = originalNow;
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+
+test("Tiến Lên service uses Rust timer registry for turn and lobby deadlines", async t => {
+  if (!require("../native").getTlmnServiceDiagnostics?.().active) {
+    t.skip("Rust Tiến Lên service addon is not active");
+    return;
+  }
+
+  const originalNow = Date.now;
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  let now = 80_000;
+  const scheduled = [];
+  Date.now = () => now;
+  global.setTimeout = (callback, delay) => {
+    const handle = { callback, delay, cleared: false, unref() {} };
+    scheduled.push(handle);
+    return handle;
+  };
+  global.clearTimeout = handle => { if (handle) handle.cleared = true; };
+
+  const turnThread = "tlmn-rust-timer-turn-" + originalNow();
+  const lobbyThread = "tlmn-rust-timer-lobby-" + originalNow();
+  let turnCallbacks = 0;
+  let lobbyCallbacks = 0;
+
+  try {
+    const created = tlmnGame.create(turnThread, { uid: "a", name: "A" }, { code: "92103", now });
+    assert.equal(created.ok, true);
+    assert.equal(tlmnGame.join(turnThread, "92103", { uid: "b", name: "B" }).ok, true);
+    assert.equal(tlmnGame.start(turnThread, "a", () => 0.37).ok, true);
+    assert.equal(tlmnGame.watchTurn(turnThread, () => { turnCallbacks++; }, 1100), true);
+
+    const turnHandle = scheduled.at(-1);
+    assert.equal(turnHandle.delay, 1100);
+    now += 1100;
+    turnHandle.callback();
+    await Promise.resolve();
+    assert.equal(turnCallbacks, 1);
+
+    const lobbyCreated = tlmnGame.create(lobbyThread, { uid: "host", name: "Host" }, { code: "92104", now });
+    assert.equal(lobbyCreated.ok, true);
+    assert.equal(tlmnGame.watchLobby(lobbyThread, () => { lobbyCallbacks++; }, 1300), true);
+    const lobbyHandle = scheduled.at(-1);
+    assert.equal(lobbyHandle.delay, 1300);
+    now += 1300;
+    lobbyHandle.callback();
+    await Promise.resolve();
+    assert.equal(lobbyCallbacks, 1);
+  } finally {
+    tlmnGame.removeRoom(turnThread);
+    tlmnGame.removeRoom(lobbyThread);
+    Date.now = originalNow;
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
