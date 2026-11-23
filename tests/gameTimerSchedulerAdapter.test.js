@@ -359,7 +359,9 @@ test("Caro, Sâm, Tiến Lên and Nối Từ share one Rust timer registry witho
   }
 
   const originalRuntimeFlag = process.env.JT_RUST_GAME_TIMER_RUNTIME;
+  const originalTimersFlag = process.env.JT_RUST_GAME_TIMERS;
   process.env.JT_RUST_GAME_TIMER_RUNTIME = "0";
+  process.env.JT_RUST_GAME_TIMERS = "1";
   const clock = fakeClock();
   const isolatedNative = Object.create(native);
   const caro = createSharedGameTimerScheduler("caro", isolatedNative, {
@@ -404,5 +406,7 @@ test("Caro, Sâm, Tiến Lên and Nối Từ share one Rust timer registry witho
     noitu.clear();
     if (originalRuntimeFlag === undefined) delete process.env.JT_RUST_GAME_TIMER_RUNTIME;
     else process.env.JT_RUST_GAME_TIMER_RUNTIME = originalRuntimeFlag;
+    if (originalTimersFlag === undefined) delete process.env.JT_RUST_GAME_TIMERS;
+    else process.env.JT_RUST_GAME_TIMERS = originalTimersFlag;
   }
 });

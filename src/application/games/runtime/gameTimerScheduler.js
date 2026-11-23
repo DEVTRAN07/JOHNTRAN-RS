@@ -339,7 +339,7 @@ function createSharedGameTimerScheduler(namespace, nativeCore = {}, options = {}
   }
 
   const prefix = String(namespace || "").trim();
-  if (!prefix || prefix.includes("\\0")) {
+  if (!prefix) {
     throw new TypeError("game timer namespace cannot be empty");
   }
 
@@ -360,11 +360,13 @@ function createSharedGameTimerScheduler(namespace, nativeCore = {}, options = {}
 
   function schedule(key, deadlineAt, callback) {
     const localKey = String(key ?? "");
-    if (!localKey.trim() || typeof callback !== "function") return false;
+    const deadline = Number(deadlineAt);
+    if (!localKey.trim() || !Number.isSafeInteger(deadline) ||
+        deadline < 0 || typeof callback !== "function") return false;
     cancel(localKey);
 
     const globalKey = namespacedKey(localKey);
-    const accepted = shared.schedule(globalKey, deadlineAt, metadata => {
+    const accepted = shared.schedule(globalKey, deadline, metadata => {
       timers.delete(localKey);
       return callback({ ...metadata, key: localKey });
     });
