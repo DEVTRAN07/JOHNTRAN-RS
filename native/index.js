@@ -171,6 +171,44 @@ function getEventRegistryDiagnostics() {
 
 
 
+let menuGroupLastError = null;
+
+function tryMenuGroupOperation(operation, args = []) {
+  if (process.env.JT_RUST_MENU_GROUPS === "0" || !domainCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+  const fn = domainCoreNative.mod[operation] || domainCoreNative.mod[camelName];
+  if (typeof fn !== "function") {
+    menuGroupLastError = "Rust menu-group export is missing: " + operation;
+    return { used: false, value: null };
+  }
+  try {
+    const value = fn(...args);
+    menuGroupLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    menuGroupLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getMenuGroupDiagnostics() {
+  const operation = domainCoreNative.ok
+    ? domainCoreNative.mod.menu_group_build_index || domainCoreNative.mod.menuGroupBuildIndex
+    : null;
+  const enabled = process.env.JT_RUST_MENU_GROUPS !== "0";
+  return {
+    loaded: domainCoreNative.ok,
+    enabled,
+    active: enabled && typeof operation === "function",
+    lastError: menuGroupLastError,
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
+
+
+
 let storageSchemaLastError = null;
 
 function tryGroupStateOperation(operation, args = []) {
@@ -1376,6 +1414,8 @@ const nativeApi = {
   getCommandRegistryDiagnostics,
   tryEventRegistryOperation,
   getEventRegistryDiagnostics,
+  tryMenuGroupOperation,
+  getMenuGroupDiagnostics,
   tryStorageSchemaOperation,
   getStorageSchemaDiagnostics,
   NativeJsonStoreWriter: typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function"
