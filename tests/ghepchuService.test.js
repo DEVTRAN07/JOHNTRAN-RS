@@ -479,6 +479,15 @@ test("Ghép Chữ Rust expiry tickets reject early and stale callbacks", async t
   });
   assert.equal(started.ok, true);
 
+  const updatedProfile = game.updatePlayerProfile(
+    threadId,
+    "Updated Player",
+    "https://example.com/avatar.png"
+  );
+  assert.ok(updatedProfile);
+  assert.equal(game.get(threadId).playerName, "Updated Player");
+  assert.equal(game.get(threadId).requesterAvatarUrl, "https://example.com/avatar.png");
+
   const first = game.scheduleExpiry(threadId, 1_000);
   assert.ok(first);
   assert.equal(first.deadlineAt, 91_000);

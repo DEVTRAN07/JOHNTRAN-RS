@@ -882,8 +882,11 @@ async function startGhepChu({ api, event }) {
     .catch(() => fallbackProfile);
   const [result, profile] = await Promise.all([startPromise, profilePromise]);
   if (!result.ok) return send(api, event, "⚠️ Không thể bắt đầu ván Ghép Chữ lúc này.");
-  result.session.playerName = String(profile.requesterName || fallbackProfile.requesterName).slice(0, 32);
-  result.session.requesterAvatarUrl = String(profile.requesterAvatarUrl || "");
+  ghepChu.updatePlayerProfile(
+    threadId,
+    String(profile.requesterName || fallbackProfile.requesterName).slice(0, 32),
+    String(profile.requesterAvatarUrl || "")
+  );
   scheduleGhepChuExpiry(api, event, threadId);
   return sendGhepChuCard(
     api,

@@ -734,6 +734,29 @@ impl GhepchuServiceStore {
                 self.sessions.insert(thread_id, session.clone());
                 Ok(session)
             }
+            "update_player_profile" => {
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(Value::Null);
+                };
+                let status = text(&session, "status");
+                if text(&session, "sessionToken") != session_token ||
+                    (status != "starting" && status != "active")
+                {
+                    return Ok(Value::Null);
+                }
+                if let Some(name) = payload.get("playerName").and_then(Value::as_str) {
+                    let name = name.chars().take(32).collect::<String>();
+                    if !name.is_empty() {
+                        session["playerName"] = json!(name);
+                    }
+                }
+                let avatar_url = payload.get("avatarUrl")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                session["requesterAvatarUrl"] = json!(avatar_url);
+                self.sessions.insert(thread_id, session.clone());
+                Ok(session)
+            }
             "get" => Ok(self.sessions.get(&thread_id).cloned().unwrap_or(Value::Null)),
             "is_busy" => {
                 let Some(session) = self.sessions.get(&thread_id) else { return Ok(json!(false)); };
@@ -871,6 +894,15 @@ mod tests {
             "now":1_000
         })).unwrap();
         assert_eq!(activated["ok"], true);
+
+        let profiled = store.execute("update_player_profile", json!({
+            "threadId":"ghep-expiry-ticket",
+            "sessionToken":"ghep-token",
+            "playerName":"Updated Player",
+            "avatarUrl":"https://example.com/avatar.png"
+        })).unwrap();
+        assert_eq!(profiled["playerName"], "Updated Player");
+        assert_eq!(profiled["requesterAvatarUrl"], "https://example.com/avatar.png");
 
         let first = store.execute("schedule_expiry", json!({
             "threadId":"ghep-expiry-ticket"

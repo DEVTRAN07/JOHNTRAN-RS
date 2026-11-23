@@ -639,6 +639,14 @@ function finish(threadId, now = Date.now()) {
   return session;
 }
 
+function updatePlayerProfile(threadId, playerName, avatarUrl = "") {
+  const session = get(threadId);
+  if (!session || !["starting", "active"].includes(session.status)) return null;
+  session.playerName = String(playerName || "Người chơi").slice(0, 32);
+  session.requesterAvatarUrl = String(avatarUrl || "");
+  return session;
+}
+
 function setReplyPending(threadId, pending) {
   const session = get(threadId);
   if (!session || session.status !== "active") return false;
@@ -721,6 +729,7 @@ module.exports = {
   finish,
   scheduleExpiry,
   expire,
+  updatePlayerProfile,
   setReplyPending,
   stop,
   remove,

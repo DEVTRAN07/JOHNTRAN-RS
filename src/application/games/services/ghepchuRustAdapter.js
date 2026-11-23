@@ -239,6 +239,19 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
     return applySession(result, get(key));
   }
 
+  function updatePlayerProfile(threadId, playerName, avatarUrl = "") {
+    const key = String(threadId || "");
+    const current = get(key);
+    if (!current || !["starting", "active"].includes(current.status)) return null;
+    const result = invoke("update_player_profile", {
+      threadId: key,
+      sessionToken: String(current.sessionToken || ""),
+      playerName: String(playerName || "Người chơi").slice(0, 32),
+      avatarUrl: String(avatarUrl || "")
+    });
+    return result ? applySession(result, current) : null;
+  }
+
   function setReplyPending(threadId, pending) {
     const key = String(threadId || "");
     const current = get(key);
@@ -290,6 +303,7 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
     finish,
     scheduleExpiry,
     expire,
+    updatePlayerProfile,
     setReplyPending,
     stop,
     remove,
