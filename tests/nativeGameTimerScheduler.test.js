@@ -71,7 +71,11 @@ test("Rust game timer scheduler compacts repeated replacements and supports clea
   assert.equal(scheduler.clear(), 2);
   assert.equal(scheduler.len(), 0);
   assert.equal(scheduler.queuedCount(), 0);
-  assert.equal(scheduler.stats(), JSON.stringify({ active: 0, queued: 0 }));
+  assert.deepEqual(JSON.parse(scheduler.stats()), {
+    active: 0,
+    queued: 0,
+    wakeLoop: false
+  });
 });
 
 test("Rust game timer scheduler rejects invalid timer keys and timestamps", t => {
@@ -86,4 +90,57 @@ test("Rust game timer scheduler rejects invalid timer keys and timestamps", t =>
   assert.throws(() => scheduler.schedule("bad", -1), /non-negative safe integer/);
   assert.throws(() => scheduler.schedule("bad", 1.5), /non-negative safe integer/);
   assert.throws(() => scheduler.nextDelay(Number.NaN), /non-negative safe integer/);
+});
+
+test("Rust game timer worker wakes JavaScript through a weak ThreadsafeFunction", async t => {
+  const Scheduler = require("../native").NativeGameTimerScheduler;
+  if (typeof Scheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const scheduler = new Scheduler();
+  let guard;
+  try {
+    const duePromise = new Promise((resolve, reject) => {
+      guard = setTimeout(() => reject(new Error("Rust timer worker did not wake JavaScript")), 3000);
+      assert.equal(scheduler.startWakeLoop(payload => resolve(JSON.parse(payload))), true);
+    });
+
+    const deadlineAt = Date.now() + 40;
+    const generation = scheduler.schedule("rust-background-wake", deadlineAt);
+    assert.ok(generation > 0);
+    const due = await duePromise;
+    assert.equal(due.length, 1);
+    assert.equal(due[0].key, "rust-background-wake");
+    assert.equal(due[0].deadlineAt, deadlineAt);
+    assert.equal(due[0].generation, generation);
+    assert.equal(scheduler.len(), 0);
+    assert.equal(JSON.parse(scheduler.stats()).wakeLoop, true);
+  } finally {
+    if (guard) clearTimeout(guard);
+    scheduler.stopWakeLoop();
+    scheduler.clear();
+  }
+});
+
+test("Rust game timer worker stops cleanly and can be started again", async t => {
+  const Scheduler = require("../native").NativeGameTimerScheduler;
+  if (typeof Scheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const scheduler = new Scheduler();
+  try {
+    assert.equal(scheduler.startWakeLoop(() => {}), true);
+    assert.equal(scheduler.startWakeLoop(() => {}), false);
+    assert.equal(scheduler.stopWakeLoop(), true);
+    assert.equal(scheduler.stopWakeLoop(), false);
+    assert.equal(scheduler.startWakeLoop(() => {}), true);
+    assert.equal(JSON.parse(scheduler.stats()).wakeLoop, true);
+  } finally {
+    scheduler.stopWakeLoop();
+    scheduler.clear();
+  }
 });

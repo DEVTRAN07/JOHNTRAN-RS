@@ -325,3 +325,26 @@ test("Tiến Lên service uses Rust timer registry for turn and lobby deadlines"
     global.clearTimeout = originalClearTimeout;
   }
 });
+
+test("game timer adapter can delegate wakeups to the Rust background runtime", async t => {
+  if (typeof native.NativeGameTimerScheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const scheduler = createGameTimerScheduler(native, { rustWake: true });
+  let guard;
+  try {
+    assert.equal(scheduler.rustWakeEnabled, true);
+    const finished = new Promise((resolve, reject) => {
+      guard = setTimeout(() => reject(new Error("Rust-backed adapter timer did not fire")), 3000);
+      assert.equal(scheduler.schedule("rust-adapter-wakeup", Date.now() + 40, () => resolve(true)), true);
+    });
+    assert.equal(await finished, true);
+    assert.equal(scheduler.stats().wakeBackend, "rust");
+    assert.equal(scheduler.stats().active, 0);
+  } finally {
+    if (guard) clearTimeout(guard);
+    scheduler.shutdown();
+  }
+});

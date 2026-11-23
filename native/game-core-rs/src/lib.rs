@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 mod noitu_room;
 use noitu_room::NoituRoomStore;
@@ -28,48 +28,34 @@ use ghepchu_service::GhepchuServiceStore;
 const MAX_TIMER_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const TIMER_HEAP_COMPACT_SLACK: usize = 64;
 
+use napi::threadsafe_function::{
+    ThreadsafeFunction,
+    ThreadsafeFunctionCallMode,
+    UnknownReturnValue,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+type GameTimerWakeCallback =
+    ThreadsafeFunction<String, UnknownReturnValue, String, napi::Status, false, true>;
+
 #[derive(Clone)]
 struct GameTimerEntry {
     deadline_at_ms: u64,
     generation: u64,
 }
 
-#[napi]
-pub struct NativeGameTimerScheduler {
+#[derive(Default)]
+struct GameTimerState {
     next_generation: u64,
     timers: HashMap<String, GameTimerEntry>,
     deadlines: BinaryHeap<Reverse<(u64, u64, String)>>,
 }
 
-#[napi]
-impl NativeGameTimerScheduler {
-    #[napi(constructor)]
-    pub fn new() -> Self {
-        Self {
-            next_generation: 1,
-            timers: HashMap::new(),
-            deadlines: BinaryHeap::new(),
-        }
-    }
-
-    fn validate_key(key: &str) -> napi::Result<()> {
-        if key.trim().is_empty() {
-            return Err(napi::Error::from_reason("game timer key cannot be empty"));
-        }
-        Ok(())
-    }
-
-    fn validate_clock(value: f64, label: &str) -> napi::Result<u64> {
-        if !value.is_finite()
-            || value < 0.0
-            || value.fract() != 0.0
-            || value > MAX_TIMER_SAFE_INTEGER as f64
-        {
-            return Err(napi::Error::from_reason(format!(
-                "{label} must be a non-negative safe integer timestamp"
-            )));
-        }
-        Ok(value as u64)
+impl GameTimerState {
+    fn new() -> Self {
+        Self { next_generation: 1, timers: HashMap::new(), deadlines: BinaryHeap::new() }
     }
 
     fn is_current(&self, deadline: u64, generation: u64, key: &str) -> bool {
@@ -83,9 +69,7 @@ impl NativeGameTimerScheduler {
             let Some(Reverse((deadline, generation, key))) = self.deadlines.peek() else {
                 break;
             };
-            if self.is_current(*deadline, *generation, key) {
-                break;
-            }
+            if self.is_current(*deadline, *generation, key) { break; }
             self.deadlines.pop();
         }
     }
@@ -95,129 +79,277 @@ impl NativeGameTimerScheduler {
             self.deadlines.clear();
             return;
         }
-
         let max_heap_entries = self.timers.len()
             .saturating_mul(2)
             .saturating_add(TIMER_HEAP_COMPACT_SLACK);
-        if self.deadlines.len() <= max_heap_entries {
-            return;
-        }
-
+        if self.deadlines.len() <= max_heap_entries { return; }
         self.deadlines = self.timers.iter()
             .map(|(key, entry)| Reverse((
-                entry.deadline_at_ms,
-                entry.generation,
-                key.clone(),
+                entry.deadline_at_ms, entry.generation, key.clone()
             )))
             .collect();
     }
 
-    #[napi]
-    pub fn schedule(&mut self, key: String, deadline_at_ms: f64) -> napi::Result<f64> {
-        Self::validate_key(&key)?;
-        let deadline = Self::validate_clock(deadline_at_ms, "game timer deadline")?;
+    fn schedule(&mut self, key: String, deadline: u64) -> napi::Result<f64> {
+        if key.trim().is_empty() {
+            return Err(napi::Error::from_reason("game timer key cannot be empty"));
+        }
         if self.next_generation > MAX_TIMER_SAFE_INTEGER {
             return Err(napi::Error::from_reason(
                 "game timer generation exhausted the JavaScript safe integer range",
             ));
         }
-
         let generation = self.next_generation;
         self.next_generation += 1;
         self.timers.insert(key.clone(), GameTimerEntry {
-            deadline_at_ms: deadline,
-            generation,
+            deadline_at_ms: deadline, generation
         });
         self.deadlines.push(Reverse((deadline, generation, key)));
         self.compact_if_needed();
         Ok(generation as f64)
     }
 
+    fn cancel(&mut self, key: &str) -> bool {
+        let removed = self.timers.remove(key).is_some();
+        if removed { self.compact_if_needed(); }
+        removed
+    }
+
+    fn next_delay(&mut self, now: u64) -> f64 {
+        self.discard_stale_head();
+        let Some(Reverse((deadline, _, _))) = self.deadlines.peek() else {
+            return -1.0;
+        };
+        deadline.saturating_sub(now) as f64
+    }
+
+    fn take_due(&mut self, now: u64) -> Vec<Value> {
+        let mut due = Vec::new();
+        loop {
+            self.discard_stale_head();
+            let Some(Reverse((deadline, generation, key))) = self.deadlines.peek() else {
+                break;
+            };
+            if *deadline > now { break; }
+            let deadline = *deadline;
+            let generation = *generation;
+            let key = key.clone();
+            self.deadlines.pop();
+            if !self.is_current(deadline, generation, &key) { continue; }
+            self.timers.remove(&key);
+            due.push(json!({
+                "key": key, "deadlineAt": deadline, "generation": generation
+            }));
+        }
+        self.compact_if_needed();
+        due
+    }
+
+    fn clear(&mut self) -> u32 {
+        let removed = self.timers.len().min(u32::MAX as usize) as u32;
+        self.timers.clear();
+        self.deadlines.clear();
+        removed
+    }
+}
+
+struct GameTimerShared {
+    state: Mutex<GameTimerState>,
+    changed: Condvar,
+}
+
+fn system_epoch_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+        .as_millis().min(MAX_TIMER_SAFE_INTEGER as u128) as u64
+}
+
+fn game_timer_wake_worker(
+    shared: Arc<GameTimerShared>,
+    stop: Arc<AtomicBool>,
+    callback: GameTimerWakeCallback,
+) {
+    loop {
+        if stop.load(Ordering::Acquire) || callback.aborted() { break; }
+        let state_lock = shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = state_lock;
+        state.discard_stale_head();
+        if stop.load(Ordering::Acquire) || callback.aborted() { break; }
+
+        let next_deadline = state.deadlines.peek()
+            .map(|Reverse((deadline, _, _))| *deadline);
+        match next_deadline {
+            None => {
+                let _guard = shared.changed.wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Some(deadline) => {
+                let now = system_epoch_ms();
+                if deadline > now {
+                    let delay = Duration::from_millis(
+                        deadline.saturating_sub(now).min(60_000)
+                    );
+                    let _guard = shared.changed.wait_timeout(state, delay)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                } else {
+                    let due = state.take_due(now);
+                    drop(state);
+                    if !due.is_empty() {
+                        let payload = serde_json::to_string(&Value::Array(due))
+                            .unwrap_or_else(|_| "[]".to_string());
+                        let _ = callback.call(payload, ThreadsafeFunctionCallMode::NonBlocking);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[napi]
+pub struct NativeGameTimerScheduler {
+    shared: Arc<GameTimerShared>,
+    worker_stop: Option<Arc<AtomicBool>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+#[napi]
+impl NativeGameTimerScheduler {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(GameTimerShared {
+                state: Mutex::new(GameTimerState::new()),
+                changed: Condvar::new(),
+            }),
+            worker_stop: None,
+            worker: None,
+        }
+    }
+
+    fn validate_clock(value: f64, label: &str) -> napi::Result<u64> {
+        if !value.is_finite() || value < 0.0 || value.fract() != 0.0
+            || value > MAX_TIMER_SAFE_INTEGER as f64
+        {
+            return Err(napi::Error::from_reason(format!(
+                "{label} must be a non-negative safe integer timestamp"
+            )));
+        }
+        Ok(value as u64)
+    }
+
+    #[napi]
+    pub fn schedule(&mut self, key: String, deadline_at_ms: f64) -> napi::Result<f64> {
+        let deadline = Self::validate_clock(deadline_at_ms, "game timer deadline")?;
+        let generation = self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .schedule(key, deadline)?;
+        self.shared.changed.notify_one();
+        Ok(generation)
+    }
+
     #[napi]
     pub fn cancel(&mut self, key: String) -> bool {
-        let removed = self.timers.remove(&key).is_some();
-        if removed {
-            self.compact_if_needed();
-        }
+        let removed = self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancel(&key);
+        if removed { self.shared.changed.notify_one(); }
         removed
     }
 
     #[napi(js_name = "nextDelay")]
     pub fn next_delay(&mut self, now_ms: f64) -> napi::Result<f64> {
         let now = Self::validate_clock(now_ms, "game timer clock")?;
-        self.discard_stale_head();
-        let Some(Reverse((deadline, _, _))) = self.deadlines.peek() else {
-            return Ok(-1.0);
-        };
-        Ok(deadline.saturating_sub(now) as f64)
+        Ok(self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_delay(now))
     }
 
     #[napi(js_name = "takeDue")]
     pub fn take_due(&mut self, now_ms: f64) -> napi::Result<String> {
         let now = Self::validate_clock(now_ms, "game timer clock")?;
-        let mut due = Vec::new();
-
-        loop {
-            self.discard_stale_head();
-            let Some(Reverse((deadline, generation, key))) = self.deadlines.peek() else {
-                break;
-            };
-            if *deadline > now {
-                break;
-            }
-
-            let deadline = *deadline;
-            let generation = *generation;
-            let key = key.clone();
-            self.deadlines.pop();
-
-            if !self.is_current(deadline, generation, &key) {
-                continue;
-            }
-
-            self.timers.remove(&key);
-            due.push(json!({
-                "key": key,
-                "deadlineAt": deadline,
-                "generation": generation
-            }));
-        }
-
-        self.compact_if_needed();
+        let due = self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_due(now);
         serde_json::to_string(&Value::Array(due))
             .map_err(|error| napi::Error::from_reason(format!("serialize due game timers: {error}")))
     }
 
+    #[napi(js_name = "startWakeLoop")]
+    pub fn start_wake_loop(&mut self, callback: GameTimerWakeCallback) -> napi::Result<bool> {
+        if self.worker.is_some() { return Ok(false); }
+        let shared = Arc::clone(&self.shared);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::Builder::new()
+            .name("jt-game-timer".to_string())
+            .spawn(move || game_timer_wake_worker(shared, worker_stop, callback))
+            .map_err(|error| napi::Error::from_reason(format!(
+                "could not start Rust game timer worker: {error}"
+            )))?;
+        self.worker_stop = Some(stop);
+        self.worker = Some(worker);
+        Ok(true)
+    }
+
+    #[napi(js_name = "stopWakeLoop")]
+    pub fn stop_wake_loop(&mut self) -> bool { self.stop_worker() }
+
+    fn stop_worker(&mut self) -> bool {
+        let Some(stop) = self.worker_stop.take() else { return false; };
+        stop.store(true, Ordering::Release);
+        self.shared.changed.notify_all();
+        if let Some(worker) = self.worker.take() {
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
+            }
+        }
+        true
+    }
+
     #[napi(js_name = "isPending")]
     pub fn is_pending(&self, key: String) -> bool {
-        self.timers.contains_key(&key)
+        self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .timers.contains_key(&key)
     }
 
     #[napi]
     pub fn len(&self) -> u32 {
-        self.timers.len().min(u32::MAX as usize) as u32
+        self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .timers.len().min(u32::MAX as usize) as u32
     }
 
     #[napi(js_name = "queuedCount")]
     pub fn queued_count(&self) -> u32 {
-        self.deadlines.len().min(u32::MAX as usize) as u32
+        self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .deadlines.len().min(u32::MAX as usize) as u32
     }
 
     #[napi]
     pub fn clear(&mut self) -> u32 {
-        let removed = self.timers.len().min(u32::MAX as usize) as u32;
-        self.timers.clear();
-        self.deadlines.clear();
+        let removed = self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.shared.changed.notify_all();
         removed
     }
 
     #[napi]
     pub fn stats(&self) -> String {
+        let state = self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         serde_json::to_string(&json!({
-            "active": self.timers.len(),
-            "queued": self.deadlines.len()
-        })).unwrap_or_else(|_| "{\"active\":0,\"queued\":0}".to_string())
+            "active": state.timers.len(),
+            "queued": state.deadlines.len(),
+            "wakeLoop": self.worker.is_some()
+        })).unwrap_or_else(|_| "{\"active\":0,\"queued\":0,\"wakeLoop\":false}".to_string())
     }
+}
+
+impl Drop for NativeGameTimerScheduler {
+    fn drop(&mut self) { self.stop_worker(); }
 }
 
 #[cfg(test)]

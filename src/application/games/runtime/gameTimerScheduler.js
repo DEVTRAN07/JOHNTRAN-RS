@@ -14,6 +14,7 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
   const handles = new Map();
   let fallbackGeneration = 1;
   let nativeScheduler = null;
+  let rustWakeLoopActive = false;
   let wakeHandle = null;
   let wakeToken = null;
 
@@ -58,8 +59,23 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
 
   function disableNativeScheduler() {
     if (!nativeScheduler) return;
+    try { nativeScheduler.stopWakeLoop?.(); } catch {}
     try { nativeScheduler.clear(); } catch {}
+    rustWakeLoopActive = false;
     nativeScheduler = null;
+  }
+
+  function handleRustWake(payload) {
+    if (!rustWakeLoopActive || !nativeScheduler) return;
+    try {
+      const due = JSON.parse(String(payload || "[]"));
+      if (!Array.isArray(due)) throw new Error("Rust game timer returned a non-array due list");
+      dispatchDue(due);
+    } catch (error) {
+      reportError(error);
+      disableNativeScheduler();
+      armNext();
+    }
   }
 
   function fallbackNextDelay(nowValue) {
@@ -122,6 +138,7 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
   function armNext() {
     clearWake();
     if (!entries.size) return true;
+    if (rustWakeLoopActive) return true;
 
     const currentTime = Number(now());
     const delayValue = nextDelay(currentTime);
@@ -180,6 +197,17 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
       // timer.callback(); the token check still rejects stale generations.
       callback() {
         if (entries.get(entry.key) !== entry) return;
+        if (rustWakeLoopActive && nativeScheduler) {
+          try {
+            const due = JSON.parse(nativeScheduler.takeDue(Number(now())));
+            dispatchDue(Array.isArray(due) ? due : []);
+          } catch (error) {
+            reportError(error);
+            disableNativeScheduler();
+            armNext();
+          }
+          return;
+        }
         if (wakeToken) wake(wakeToken);
       }
     };
@@ -261,11 +289,33 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
     return removed;
   }
 
+  const rustWakeRequested = options.rustWake === true ||
+    process.env.JT_RUST_GAME_TIMER_RUNTIME === "1";
+  if (nativeScheduler && rustWakeRequested &&
+      typeof nativeScheduler.startWakeLoop === "function") {
+    try {
+      rustWakeLoopActive = nativeScheduler.startWakeLoop(handleRustWake) === true;
+    } catch (error) {
+      reportError(error);
+      rustWakeLoopActive = false;
+    }
+  }
+
+  function shutdown() {
+    const removed = clear();
+    if (nativeScheduler) {
+      try { nativeScheduler.stopWakeLoop?.(); } catch {}
+    }
+    rustWakeLoopActive = false;
+    return removed;
+  }
+
   function stats() {
     return {
       native: Boolean(nativeScheduler),
       active: entries.size,
-      armed: wakeHandle ? 1 : 0
+      armed: rustWakeLoopActive ? (entries.size ? 1 : 0) : wakeHandle ? 1 : 0,
+      wakeBackend: rustWakeLoopActive ? "rust" : "node"
     };
   }
 
@@ -273,8 +323,10 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
     schedule,
     cancel,
     clear,
+    shutdown,
     stats,
     get nativeEnabled() { return Boolean(nativeScheduler); },
+    get rustWakeEnabled() { return rustWakeLoopActive; },
     timers: handles
   };
 }
