@@ -91,18 +91,25 @@ test("Rust JSON writer FIFO queue preserves monotonic tickets and queue order", 
   assert.equal(queue.isEmpty(), true);
   assert.equal(queue.len(), 0);
   assert.equal(queue.pop(), 0);
+  assert.equal(queue.beginDrain(), false);
   assert.equal(queue.push(), 1);
   assert.equal(queue.push(), 2);
   assert.equal(queue.push(), 3);
   assert.equal(queue.len(), 3);
+  assert.equal(queue.beginDrain(), true);
+  assert.equal(queue.isDraining(), true);
+  assert.equal(queue.beginDrain(), false);
   assert.equal(queue.pop(), 1);
   assert.equal(queue.pop(), 2);
   assert.equal(queue.pop(), 3);
   assert.equal(queue.pop(), 0);
+  assert.equal(queue.finishDrain(), false);
+  assert.equal(queue.isDraining(), false);
   assert.equal(queue.isEmpty(), true);
   assert.equal(queue.push(), 4);
   assert.equal(queue.clear(), 1);
   assert.equal(queue.isEmpty(), true);
+  assert.equal(queue.beginDrain(), false);
 });
 
 test("Rust JSON writer coordinator owns mutation sequences and durable acknowledgements", t => {

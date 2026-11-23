@@ -391,7 +391,19 @@ function disableNativeMessageQueue() {
 }
 
 function drainNativeMessageQueue() {
-  if (!initialized || !nativeMessageQueue || drainPromise) return drainPromise;
+  if (!initialized || !nativeMessageQueue) return;
+
+  // Rust grants exactly one asynchronous consumer a drain lease. Messages
+  // posted while handleMessage() awaits are appended to the same FIFO queue.
+  let acquired = false;
+  try {
+    acquired = nativeMessageQueue.beginDrain();
+  } catch {
+    disableNativeMessageQueue();
+    return;
+  }
+  if (!acquired) return;
+
   drainPromise = (async () => {
     while (nativeMessageQueue) {
       let ticket;
@@ -421,12 +433,14 @@ function drainNativeMessageQueue() {
     }
   })().finally(() => {
     drainPromise = null;
-    if (nativeMessageQueue) {
-      try {
-        if (!nativeMessageQueue.isEmpty()) void drainNativeMessageQueue();
-      } catch {
-        disableNativeMessageQueue();
-      }
+    if (!nativeMessageQueue) return;
+
+    try {
+      // finishDrain() atomically releases the lease and reports whether new
+      // messages arrived while the previous handler was awaiting async I/O.
+      if (nativeMessageQueue.finishDrain()) void drainNativeMessageQueue();
+    } catch {
+      disableNativeMessageQueue();
     }
   });
   return drainPromise;

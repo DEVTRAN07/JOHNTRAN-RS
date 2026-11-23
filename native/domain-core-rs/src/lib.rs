@@ -240,13 +240,18 @@ impl NativeJsonStoreWriter {
 pub struct NativeJsonWriterQueue {
     next_ticket: u64,
     queue: VecDeque<u64>,
+    draining: bool,
 }
 
 #[napi]
 impl NativeJsonWriterQueue {
     #[napi(constructor)]
     pub fn new() -> Self {
-        Self { next_ticket: 1, queue: VecDeque::new() }
+        Self {
+            next_ticket: 1,
+            queue: VecDeque::new(),
+            draining: false,
+        }
     }
 
     #[napi]
@@ -268,6 +273,26 @@ impl NativeJsonWriterQueue {
         self.queue.pop_front().map(|ticket| ticket as f64).unwrap_or(0.0)
     }
 
+    #[napi(js_name = "beginDrain")]
+    pub fn begin_drain(&mut self) -> bool {
+        if self.draining || self.queue.is_empty() {
+            return false;
+        }
+        self.draining = true;
+        true
+    }
+
+    #[napi(js_name = "finishDrain")]
+    pub fn finish_drain(&mut self) -> bool {
+        self.draining = false;
+        !self.queue.is_empty()
+    }
+
+    #[napi(js_name = "isDraining")]
+    pub fn is_draining(&self) -> bool {
+        self.draining
+    }
+
     #[napi]
     pub fn len(&self) -> u32 {
         self.queue.len().min(u32::MAX as usize) as u32
@@ -282,6 +307,7 @@ impl NativeJsonWriterQueue {
     pub fn clear(&mut self) -> u32 {
         let removed = self.queue.len().min(u32::MAX as usize) as u32;
         self.queue.clear();
+        self.draining = false;
         removed
     }
 }
@@ -317,9 +343,36 @@ mod json_writer_queue_tests {
         let mut queue = NativeJsonWriterQueue::new();
         queue.push().unwrap();
         queue.push().unwrap();
+        assert!(queue.begin_drain());
+        assert!(queue.is_draining());
         assert_eq!(queue.clear(), 2);
+        assert!(!queue.is_draining());
         assert_eq!(queue.len(), 0);
         assert_eq!(queue.push().unwrap(), 3.0);
+    }
+
+    #[test]
+    fn drain_lease_prevents_parallel_consumers_and_signals_pending_work() {
+        let mut queue = NativeJsonWriterQueue::new();
+        assert!(!queue.begin_drain());
+
+        assert_eq!(queue.push().unwrap(), 1.0);
+        assert!(queue.begin_drain());
+        assert!(queue.is_draining());
+        assert!(!queue.begin_drain());
+
+        assert_eq!(queue.pop(), 1.0);
+        assert_eq!(queue.push().unwrap(), 2.0);
+        assert_eq!(queue.push().unwrap(), 3.0);
+
+        // finishDrain releases the lease and tells JS another pass is needed.
+        assert!(queue.finish_drain());
+        assert!(!queue.is_draining());
+        assert!(queue.begin_drain());
+        assert_eq!(queue.pop(), 2.0);
+        assert_eq!(queue.pop(), 3.0);
+        assert!(!queue.finish_drain());
+        assert!(!queue.begin_drain());
     }
 }
 
