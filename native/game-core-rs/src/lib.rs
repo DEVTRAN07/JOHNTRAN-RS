@@ -3,6 +3,8 @@
 use napi_derive::napi;
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Mutex, OnceLock};
 
 mod noitu_room;
@@ -22,6 +24,274 @@ use tlmn_service::TlmnServiceStore;
 pub(crate) mod tlmn_parser;
 mod ghepchu_service;
 use ghepchu_service::GhepchuServiceStore;
+
+const MAX_TIMER_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const TIMER_HEAP_COMPACT_SLACK: usize = 64;
+
+#[derive(Clone)]
+struct GameTimerEntry {
+    deadline_at_ms: u64,
+    generation: u64,
+}
+
+#[napi]
+pub struct NativeGameTimerScheduler {
+    next_generation: u64,
+    timers: HashMap<String, GameTimerEntry>,
+    deadlines: BinaryHeap<Reverse<(u64, u64, String)>>,
+}
+
+#[napi]
+impl NativeGameTimerScheduler {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            next_generation: 1,
+            timers: HashMap::new(),
+            deadlines: BinaryHeap::new(),
+        }
+    }
+
+    fn validate_key(key: &str) -> napi::Result<()> {
+        if key.trim().is_empty() {
+            return Err(napi::Error::from_reason("game timer key cannot be empty"));
+        }
+        Ok(())
+    }
+
+    fn validate_clock(value: f64, label: &str) -> napi::Result<u64> {
+        if !value.is_finite()
+            || value < 0.0
+            || value.fract() != 0.0
+            || value > MAX_TIMER_SAFE_INTEGER as f64
+        {
+            return Err(napi::Error::from_reason(format!(
+                "{label} must be a non-negative safe integer timestamp"
+            )));
+        }
+        Ok(value as u64)
+    }
+
+    fn is_current(&self, deadline: u64, generation: u64, key: &str) -> bool {
+        self.timers.get(key).map(|entry| {
+            entry.deadline_at_ms == deadline && entry.generation == generation
+        }).unwrap_or(false)
+    }
+
+    fn discard_stale_head(&mut self) {
+        loop {
+            let Some(Reverse((deadline, generation, key))) = self.deadlines.peek() else {
+                break;
+            };
+            if self.is_current(*deadline, *generation, key) {
+                break;
+            }
+            self.deadlines.pop();
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.timers.is_empty() {
+            self.deadlines.clear();
+            return;
+        }
+
+        let max_heap_entries = self.timers.len()
+            .saturating_mul(2)
+            .saturating_add(TIMER_HEAP_COMPACT_SLACK);
+        if self.deadlines.len() <= max_heap_entries {
+            return;
+        }
+
+        self.deadlines = self.timers.iter()
+            .map(|(key, entry)| Reverse((
+                entry.deadline_at_ms,
+                entry.generation,
+                key.clone(),
+            )))
+            .collect();
+    }
+
+    #[napi]
+    pub fn schedule(&mut self, key: String, deadline_at_ms: f64) -> napi::Result<f64> {
+        Self::validate_key(&key)?;
+        let deadline = Self::validate_clock(deadline_at_ms, "game timer deadline")?;
+        if self.next_generation > MAX_TIMER_SAFE_INTEGER {
+            return Err(napi::Error::from_reason(
+                "game timer generation exhausted the JavaScript safe integer range",
+            ));
+        }
+
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        self.timers.insert(key.clone(), GameTimerEntry {
+            deadline_at_ms: deadline,
+            generation,
+        });
+        self.deadlines.push(Reverse((deadline, generation, key)));
+        self.compact_if_needed();
+        Ok(generation as f64)
+    }
+
+    #[napi]
+    pub fn cancel(&mut self, key: String) -> bool {
+        let removed = self.timers.remove(&key).is_some();
+        if removed {
+            self.compact_if_needed();
+        }
+        removed
+    }
+
+    #[napi(js_name = "nextDelay")]
+    pub fn next_delay(&mut self, now_ms: f64) -> napi::Result<f64> {
+        let now = Self::validate_clock(now_ms, "game timer clock")?;
+        self.discard_stale_head();
+        let Some(Reverse((deadline, _, _))) = self.deadlines.peek() else {
+            return Ok(-1.0);
+        };
+        Ok(deadline.saturating_sub(now) as f64)
+    }
+
+    #[napi(js_name = "takeDue")]
+    pub fn take_due(&mut self, now_ms: f64) -> napi::Result<String> {
+        let now = Self::validate_clock(now_ms, "game timer clock")?;
+        let mut due = Vec::new();
+
+        loop {
+            self.discard_stale_head();
+            let Some(Reverse((deadline, generation, key))) = self.deadlines.peek() else {
+                break;
+            };
+            if *deadline > now {
+                break;
+            }
+
+            let deadline = *deadline;
+            let generation = *generation;
+            let key = key.clone();
+            self.deadlines.pop();
+
+            if !self.is_current(deadline, generation, &key) {
+                continue;
+            }
+
+            self.timers.remove(&key);
+            due.push(json!({
+                "key": key,
+                "deadlineAt": deadline,
+                "generation": generation
+            }));
+        }
+
+        self.compact_if_needed();
+        serde_json::to_string(&Value::Array(due))
+            .map_err(|error| napi::Error::from_reason(format!("serialize due game timers: {error}")))
+    }
+
+    #[napi(js_name = "isPending")]
+    pub fn is_pending(&self, key: String) -> bool {
+        self.timers.contains_key(&key)
+    }
+
+    #[napi]
+    pub fn len(&self) -> u32 {
+        self.timers.len().min(u32::MAX as usize) as u32
+    }
+
+    #[napi(js_name = "queuedCount")]
+    pub fn queued_count(&self) -> u32 {
+        self.deadlines.len().min(u32::MAX as usize) as u32
+    }
+
+    #[napi]
+    pub fn clear(&mut self) -> u32 {
+        let removed = self.timers.len().min(u32::MAX as usize) as u32;
+        self.timers.clear();
+        self.deadlines.clear();
+        removed
+    }
+
+    #[napi]
+    pub fn stats(&self) -> String {
+        serde_json::to_string(&json!({
+            "active": self.timers.len(),
+            "queued": self.deadlines.len()
+        })).unwrap_or_else(|_| "{\"active\":0,\"queued\":0}".to_string())
+    }
+}
+
+#[cfg(test)]
+mod game_timer_scheduler_tests {
+    use super::*;
+
+    #[test]
+    fn timers_are_emitted_in_deadline_order_and_only_when_due() {
+        let mut scheduler = NativeGameTimerScheduler::new();
+        scheduler.schedule("later".to_string(), 1_500.0).unwrap();
+        scheduler.schedule("first".to_string(), 1_100.0).unwrap();
+        scheduler.schedule("same-time-second".to_string(), 1_100.0).unwrap();
+
+        assert_eq!(scheduler.next_delay(1_000.0).unwrap(), 100.0);
+        assert_eq!(serde_json::from_str::<Value>(&scheduler.take_due(1_099.0).unwrap()).unwrap(), json!([]));
+
+        let due: Value = serde_json::from_str(&scheduler.take_due(1_100.0).unwrap()).unwrap();
+        let rows = due.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["key"], "first");
+        assert_eq!(rows[1]["key"], "same-time-second");
+        assert_eq!(scheduler.next_delay(1_100.0).unwrap(), 400.0);
+        assert_eq!(scheduler.len(), 1);
+
+        let later: Value = serde_json::from_str(&scheduler.take_due(1_500.0).unwrap()).unwrap();
+        assert_eq!(later[0]["key"], "later");
+        assert_eq!(scheduler.next_delay(1_500.0).unwrap(), -1.0);
+        assert_eq!(scheduler.len(), 0);
+    }
+
+    #[test]
+    fn rescheduling_and_cancellation_invalidate_stale_heap_tickets() {
+        let mut scheduler = NativeGameTimerScheduler::new();
+        let old = scheduler.schedule("room:turn".to_string(), 1_000.0).unwrap();
+        let latest = scheduler.schedule("room:turn".to_string(), 2_000.0).unwrap();
+        assert!(latest > old);
+        assert_eq!(scheduler.next_delay(1_000.0).unwrap(), 1_000.0);
+        assert_eq!(scheduler.take_due(1_500.0).unwrap(), "[]");
+        assert!(scheduler.cancel("room:turn".to_string()));
+        assert!(!scheduler.cancel("room:turn".to_string()));
+        assert_eq!(scheduler.next_delay(1_500.0).unwrap(), -1.0);
+        assert_eq!(scheduler.take_due(5_000.0).unwrap(), "[]");
+        assert_eq!(scheduler.len(), 0);
+    }
+
+    #[test]
+    fn stale_heap_metadata_is_compacted_during_repeated_reschedules() {
+        let mut scheduler = NativeGameTimerScheduler::new();
+        for index in 0..20_000 {
+            scheduler.schedule(
+                "same-key".to_string(),
+                10_000.0 + index as f64,
+            ).unwrap();
+        }
+
+        assert_eq!(scheduler.len(), 1);
+        assert!(scheduler.queued_count() <= 66);
+        let due: Value = serde_json::from_str(&scheduler.take_due(30_000.0).unwrap()).unwrap();
+        assert_eq!(due.as_array().unwrap().len(), 1);
+        assert_eq!(due[0]["deadlineAt"], 29_999);
+    }
+
+    #[test]
+    fn clear_removes_active_timers_and_all_heap_metadata() {
+        let mut scheduler = NativeGameTimerScheduler::new();
+        scheduler.schedule("a".to_string(), 10.0).unwrap();
+        scheduler.schedule("b".to_string(), 20.0).unwrap();
+        scheduler.schedule("a".to_string(), 30.0).unwrap();
+        assert_eq!(scheduler.clear(), 2);
+        assert_eq!(scheduler.len(), 0);
+        assert_eq!(scheduler.queued_count(), 0);
+        assert_eq!(scheduler.next_delay(0.0).unwrap(), -1.0);
+    }
+}
 
 const BOARD_SIZE: usize = 16;
 const CELL_COUNT: usize = BOARD_SIZE * BOARD_SIZE;

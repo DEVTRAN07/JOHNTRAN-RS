@@ -1372,6 +1372,9 @@ const nativeApi = {
   NativeJsonWriterQueue: typeof domainCoreNative.mod?.NativeJsonWriterQueue === "function"
     ? domainCoreNative.mod.NativeJsonWriterQueue
     : null,
+  NativeGameTimerScheduler: typeof gameCoreNative.mod?.NativeGameTimerScheduler === "function"
+    ? gameCoreNative.mod.NativeGameTimerScheduler
+    : null,
   NativeLruCacheManager: typeof domainCoreNative.mod?.NativeLruCacheManager === "function"
     ? domainCoreNative.mod.NativeLruCacheManager
     : null,
