@@ -153,11 +153,16 @@ function getEventRegistryDiagnostics() {
   const builder = domainCoreNative.ok
     ? domainCoreNative.mod.event_registry_build_index || domainCoreNative.mod.eventRegistryBuildIndex
     : null;
+  const manager = domainCoreNative.ok
+    ? domainCoreNative.mod.NativeEventRegistryManager
+    : null;
   const enabled = process.env.JT_RUST_EVENT_REGISTRY !== "0";
   return {
     loaded: domainCoreNative.ok,
     enabled,
     active: enabled && typeof builder === "function",
+    persistentManagerLoaded: typeof manager === "function",
+    persistentManagerActive: enabled && typeof manager === "function",
     exports: domainCoreNative.ok ? Object.keys(domainCoreNative.mod || {}) : [],
     lastError: eventRegistryLastError,
     loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
