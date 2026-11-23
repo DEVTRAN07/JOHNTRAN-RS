@@ -33,7 +33,7 @@ function buildRegistryFallback(eventEntries, commandEntries) {
       commandHandlers.push({ owner, name, module, eventTypes, key: String(name || module?.config?.name || "").toLowerCase() });
     }
   }
-  return { eventHandlers, commandHandlers, eventEntries, commandEntries };
+  return { eventHandlers, commandHandlers, eventEntries, commandEntries, nativeManager };
 }
 
 function buildRegistry(events, commands) {
@@ -49,6 +49,8 @@ function buildRegistry(events, commands) {
       owner,
       key: String(name || module?.config?.name || ""),
       hasRun: typeof module?.run === "function",
+      ignoreCommandMessages: module?.config?.ignoreCommandMessages === true,
+      allowCommandMessages: module?.config?.allowCommandMessages === true,
       types: Array.isArray(module?.config?.event_type)
         ? module.config.event_type.map(type => typeof type === "string" ? type : null)
         : null
@@ -57,11 +59,23 @@ function buildRegistry(events, commands) {
       owner,
       key: String(name || module?.config?.name || ""),
       hasHandleEvent: typeof module?.handleEvent === "function",
+      ignoreCommandMessages: module?.config?.ignoreCommandMessages === true,
+      allowCommandMessages: module?.config?.allowCommandMessages === true,
       eventTypes: Array.isArray(module?.config?.event_type)
         ? module.config.event_type.map(type => typeof type === "string" ? type : null)
         : null
     }))
   };
+
+  let nativeManager = null;
+  if (process.env.JT_RUST_EVENT_REGISTRY !== "0" &&
+      typeof nativeCore.NativeEventRegistryManager === "function") {
+    try {
+      nativeManager = new nativeCore.NativeEventRegistryManager(JSON.stringify(payload));
+    } catch {
+      nativeManager = null;
+    }
+  }
 
   const native = nativeCore.tryEventRegistryOperation(
     "event_registry_build_index",
@@ -107,7 +121,7 @@ function buildRegistry(events, commands) {
               : String(name || module?.config?.name || "").toLowerCase()
           });
         }
-        return { eventHandlers, commandHandlers, eventEntries, commandEntries };
+        return { eventHandlers, commandHandlers, eventEntries, commandEntries, nativeManager };
       }
     } catch {}
   }
@@ -150,42 +164,63 @@ function dispatchEvent({
   const skipAntiHandler = dispatchOptions.skipAnti === true;
   const skipGuardHandler = dispatchOptions.skipGuard === true;
 
-  const planPayload = {
-    eventType: String(eventType || ""),
-    isCommandMessage,
-    skipTopchatCounter,
-    skipGameConsumers,
-    skipAnti: skipAntiHandler,
-    skipGuard: skipGuardHandler,
-    events: registry.eventEntries.map(([name, module], owner) => ({
-      owner,
-      key: String(name || module?.config?.name || "").toLowerCase(),
-      ignoreCommandMessages: module?.config?.ignoreCommandMessages === true,
-      allowCommandMessages: module?.config?.allowCommandMessages === true
-    })),
-    eventHandlers: [...registry.eventHandlers.entries()].map(([type, handlers]) => ({
-      type,
-      owners: handlers.map(entry => entry.owner)
-    })),
-    commandHandlers: registry.commandHandlers.map(entry => ({
-      owner: entry.owner,
-      key: entry.key,
-      eventTypes: entry.eventTypes === null ? null : [...entry.eventTypes],
-      ignoreCommandMessages: entry.module?.config?.ignoreCommandMessages === true,
-      allowCommandMessages: entry.module?.config?.allowCommandMessages === true
-    }))
-  };
-
-  const nativePlan = nativeCore.tryEventRegistryOperation(
-    "event_registry_plan_dispatch",
-    [JSON.stringify(planPayload)]
-  );
   let selected;
-  if (nativePlan.used && typeof nativePlan.value === "string") {
+  if (registry.nativeManager) {
     try {
-      const parsed = JSON.parse(nativePlan.value);
-      if (Array.isArray(parsed?.events) && Array.isArray(parsed?.commands)) selected = parsed;
-    } catch {}
+      const plan = registry.nativeManager.planDispatch(
+        String(eventType || ""),
+        isCommandMessage,
+        skipTopchatCounter,
+        skipGameConsumers,
+        skipAntiHandler,
+        skipGuardHandler
+      );
+      if (Array.isArray(plan?.events) && Array.isArray(plan?.commands)) {
+        selected = plan;
+      }
+    } catch {
+      // Keep the previous planner and JS fallback as a safe compatibility path.
+      registry.nativeManager = null;
+    }
+  }
+
+  if (!selected) {
+    const planPayload = {
+      eventType: String(eventType || ""),
+      isCommandMessage,
+      skipTopchatCounter,
+      skipGameConsumers,
+      skipAnti: skipAntiHandler,
+      skipGuard: skipGuardHandler,
+      events: registry.eventEntries.map(([name, module], owner) => ({
+        owner,
+        key: String(name || module?.config?.name || "").toLowerCase(),
+        ignoreCommandMessages: module?.config?.ignoreCommandMessages === true,
+        allowCommandMessages: module?.config?.allowCommandMessages === true
+      })),
+      eventHandlers: [...registry.eventHandlers.entries()].map(([type, handlers]) => ({
+        type,
+        owners: handlers.map(entry => entry.owner)
+      })),
+      commandHandlers: registry.commandHandlers.map(entry => ({
+        owner: entry.owner,
+        key: entry.key,
+        eventTypes: entry.eventTypes === null ? null : [...entry.eventTypes],
+        ignoreCommandMessages: entry.module?.config?.ignoreCommandMessages === true,
+        allowCommandMessages: entry.module?.config?.allowCommandMessages === true
+      }))
+    };
+
+    const nativePlan = nativeCore.tryEventRegistryOperation(
+      "event_registry_plan_dispatch",
+      [JSON.stringify(planPayload)]
+    );
+    if (nativePlan.used && typeof nativePlan.value === "string") {
+      try {
+        const parsed = JSON.parse(nativePlan.value);
+        if (Array.isArray(parsed?.events) && Array.isArray(parsed?.commands)) selected = parsed;
+      } catch {}
+    }
   }
 
   if (!selected) {
