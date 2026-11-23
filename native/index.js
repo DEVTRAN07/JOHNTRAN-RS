@@ -1406,6 +1406,7 @@ const nativeApi = {
   tryResolveHttpRequestPolicy,
   getHttpRequestPolicyDiagnostics,
   NativeSlidingWindowLimiter: domainCoreNative.ok ? domainCoreNative.mod.NativeSlidingWindowLimiter : null,
+  NativeEventRegistryManager: domainCoreNative.ok ? domainCoreNative.mod.NativeEventRegistryManager : null,
   NativeCooldownManager: domainCoreNative.ok ? domainCoreNative.mod.NativeCooldownManager : null,
   getCooldownManagerDiagnostics,
   getRateLimiterDiagnostics,
