@@ -3956,15 +3956,12 @@ mod menu_group_tests {
 // UID-scoped avatar lookup. The caller keeps the Zalo response object in JS,
 // while Rust performs the bounded traversal over a JSON snapshot. This avoids
 // ever accepting an avatar from a record explicitly belonging to another UID.
-fn avatar_value_string(value: &Value) -> Option<String> {
+fn avatar_js_string(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
-        Value::Bool(value) => if *value { Some("true".to_string()) } else { None },
-        Value::Number(value) => {
-            let number = value.as_f64().unwrap_or(0.0);
-            if number == 0.0 { None } else { Some(value.to_string()) }
-        }
-        Value::String(value) => if value.is_empty() { None } else { Some(value.clone()) },
+        Value::Bool(value) => Some(value.to_string()),
+        Value::Number(value) => Some(value.to_string()),
+        Value::String(value) => Some(value.clone()),
         Value::Array(values) => {
             let joined = values.iter().map(|item| match item {
                 Value::Null => String::new(),
@@ -3981,12 +3978,19 @@ fn avatar_value_string(value: &Value) -> Option<String> {
                 }).collect::<Vec<_>>().join(","),
                 Value::Object(_) => "[object Object]".to_string(),
             }).collect::<Vec<_>>().join(",");
-            if joined.is_empty() { None } else { Some(joined) }
+            Some(joined)
         }
         Value::Object(_) => Some("[object Object]".to_string()),
     }
 }
 
+fn avatar_value_string(value: &Value) -> Option<String> {
+    match value {
+        Value::Null | Value::Bool(false) | Value::String("") => None,
+        Value::Number(number) if number.as_f64() == Some(0.0) => None,
+        _ => avatar_js_string(value),
+    }
+}
 fn avatar_uid_matches(candidate: &Value, target: &str) -> bool {
     let Some(id) = avatar_value_string(candidate) else { return false; };
     id == target || id == format!("{target}_0") || id.starts_with(&format!("{target}_"))
@@ -4097,7 +4101,7 @@ fn avatar_pick_by_uid_inner(response: &Value, target: &str) -> String {
         let record_id = ["userId", "user_id", "uid"].iter()
             .find_map(|key| object.get(*key).filter(|value| !value.is_null()));
         if let Some(record_id) = record_id {
-            if let Some(id) = avatar_value_string(record_id) {
+            if let Some(id) = avatar_js_string(record_id) {
                 if !id.is_empty() {
                     saw_uid_scoped_record = true;
                     if avatar_uid_matches(record_id, target) {
