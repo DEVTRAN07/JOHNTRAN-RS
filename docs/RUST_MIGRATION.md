@@ -33,9 +33,13 @@ Những phần Rust đã có là nền tảng và bước chuyển tiếp, khôn
 - Rust Nối Từ text/session engine và Nối Từ room manager.
 - Các phần luật Sâm/Tiến Lên, moderation/domain policy, HTTP policy và STK đã có triển khai Rust ở những phạm vi khác nhau.
 
-**Trạng thái cập nhật 22-11-2026:** migration đã tiếp tục qua nhiều game service và adapter; các commit mới nhất đưa state machine Ghép Chữ vào Rust và giữ tương thích với các cờ runtime đang được command Zalo sử dụng. CI run 44984706187 trên commit a0582e0 hoàn tất **success**, gồm Rust build/test, các smoke test Caro/Nối Từ/Sâm/Tiến Lên/Ghép Chữ, toàn bộ Node test suite, test command, test tổng thể và benchmark. Bot vẫn đang chạy qua Node.js + N-API trong giai đoạn chuyển tiếp; chưa phải bot thuần Rust.
+**Trạng thái cập nhật 23-11-2026:** commit `e6a4b35` trên `main` đã được CI run [45175637301](https://github.com/DEVTRAN07/JOHNTRAN-JS/actions/runs/45175637301) xác nhận **success**. Pipeline đã qua Rust build/test và smoke test Caro, Nối Từ, Sâm, Tiến Lên, Ghép Chữ, storage schema/writer, LRU, Node regression suite, writer worker verification, command tests, test tổng thể, benchmark và render canvas. Commit trước đó `44c549e` cũng đã qua CI đầy đủ. Repo vẫn là Node.js + Rust N-API trong giai đoạn chuyển tiếp; **chưa phải bot thuần Rust**.
 
-**Phạm vi đang làm:** Giai đoạn 1/8 — Game Services. Ghép Chữ đã đưa UUID token phiên, reserve/activate state machine, expiry deadline/ticket và quyết định kết thúc ván sang Rust; Rust chặn callback sớm/cũ và không kết thúc khi processing/replyPending; Node chỉ giữ setTimeout, gửi card và side-effect Zalo. Chuẩn hóa cụm từ/đáp án, tạo ô chữ, entropy hệ điều hành cho xáo chữ/chọn từ/chọn prefix, lọc và dựng puzzle cũng ở Rust; JavaScript vẫn giữ HTTP/cache từ điển. Caro đã chuyển deadline, timeout ticket, generation/token và kiểm tra hết hạn lượt/phòng chờ sang Rust; Node chỉ còn gọi setTimeout và thực thi callback/side-effect Zalo. Sâm đã chuyển parser nước đi dạng text, tạo mã phòng 5 số, UUID game token, chia bài, chọn người đi đầu, phát hiện/so sánh Sâm trắng và khởi tạo ván vào Rust; adapter chỉ truyền input thô/mã/token do caller chỉ định; mặc định Rust lấy entropy hệ điều hành, random injection chỉ phục vụ test/parity. Sâm đã chuyển deadline, timeout ticket và kiểm tra hết hạn lượt/phòng chờ vào Rust, đồng thời vẫn giữ roomId/gameToken/turnVersion/playedCount để chặn callback cũ; Node chỉ phát setTimeout và thực hiện callback/side-effect Zalo. Tiến Lên đã chuyển parser cú pháp đánh bài, tạo mã phòng 5 số, UUID game token, xáo/chia bài, chọn người mở màn và chia tay bài practice cố định vào Rust; adapter chỉ truyền mã/token khi caller tự chỉ định; mặc định Rust lấy entropy hệ điều hành, random injection chỉ dành cho test/parity. Bộ chọn nước đi AI thường và nhanh cũng đã chuyển vét tổ hợp, xác thực luật, điều kiện sau bỏ lượt và chấm điểm sang Rust; JS chỉ còn đường fallback tương thích. Rust cũng đã có state machine start, xét bài trắng, deadline/timeout ticket của lượt và phòng chờ theo turnVersion/gameToken/playedCount; Node chỉ giữ setTimeout và side-effect Zalo. Nối Từ Tốc Độ đã chuyển phép tính thời gian còn lại, expiry deadline, ticket token và thao tác kết thúc session theo deadline sang Rust; Node chỉ giữ setTimeout và gửi thông báo kết thúc. JavaScript vẫn giữ HTTP/cache của dịch vụ từ điển và lớp tương thích cho tới khi Rust HTTP client, timer/runtime và các game còn lại đạt parity. Không đánh dấu Giai đoạn 1 hoàn tất khi timer/game persistence vẫn phụ thuộc JS. Giai đoạn 2 đã chuyển schema JSON, pretty serialization của flushSync và snapshot/mutation/serialization/atomic flush của background writer sang Rust; Node Worker giữ queue, revision, debounce/retry/flush barrier cùng fallback JS cho giá trị không chuyển đổi được. JsonStore và Supabase giữ API tương thích. Cache LRU đã chuyển metadata TTL, LRU order, eviction, hit/miss, invalidate và prune sang Rust; JS giữ object payload và in-flight Promise để đảm bảo identity/API cũ. Nối Từ phòng đã chuyển sinh mã phòng ngẫu nhiên và kiểm tra trùng sang Rust; adapter JS chỉ truyền mã do người dùng chỉ định nếu có, còn fallback cũ vẫn được giữ cho môi trường chưa build addon. Việc chọn cụm từ mở đầu cho Nối Từ thường, Nối Từ Tốc Độ và Nối Từ phòng cũng đã chuyển vào Rust; entropy mặc định được lấy trong Rust, còn random injection tường minh chỉ phục vụ test/parity. Nối Từ Solo đã chuyển khởi tạo ván (người chơi, AI, từ mở màn và state), token thế hệ lượt, deadline, kiểm tra callback cũ, cờ processing và bộ đếm 3 lần sai vào Rust; Node chỉ giữ bộ hẹn giờ, tra từ điển/AI async và side-effect Zalo như reaction/thu hồi/gửi kết quả. AI Nối Từ đã chuyển kho từ mở màn, kho câu trả lời offline, bộ lọc từ đã dùng, chọn nước đi, tra nghĩa curated và lọc/deduplicate gợi ý từ điển sang Rust; Node chỉ giữ adapter HTTP/cache từ điển để lấy gợi ý động và thực hiện side-effect.
+**Phạm vi đang làm:** Giai đoạn 1/8 — các state machine/service cốt lõi của Caro, Nối Từ thường/Tốc Độ/phòng/Solo, Sâm, Tiến Lên và Ghép Chữ đã có phần triển khai Rust và adapter tương thích. Ghép Chữ hiện để Rust sở hữu session token, reserve/activate, trạng thái trả lời đang chờ (`replyPending`), thông tin profile người chơi, transition đúng/sai/bỏ qua, deadline/expiry ticket và quyết định kết thúc; Rust từ chối callback sớm/cũ hoặc callback đến khi còn processing/replyPending. Chuẩn hóa đáp án/cụm từ, tạo ô chữ, entropy cho chọn/xáo từ và dựng puzzle cũng chạy ở Rust. Bốn cache từ điển Ghép Chữ (gợi ý, tra từ, tra nghĩa, pool từ API) đã chuyển TTL/LRU/giới hạn dung lượng sang `NativeLruCacheManager`; payload JS vẫn giữ nguyên identity để không phá caller. Các service game khác cũng có Rust state transition, luật, timeout ticket/token và test smoke tương ứng; Node vẫn giữ scheduler `setTimeout`, callback Zalo, một phần state/side-effect và các adapter trong giai đoạn chuyển tiếp. Vì vậy Giai đoạn 1 **chưa hoàn tất**: còn runtime/timer chung chạy bằng Rust async, persistence/ranking/cleanup và dọn các state JS sau khi parity được xác nhận.
+
+Giai đoạn 2/8 — storage/cache đã chuyển một phần: Rust xử lý schema JSON, pretty serialization, snapshot/mutation và atomic file replacement; `NativeJsonStoreWriter` là writer dữ liệu và `NativeLruCacheManager` quản lý metadata TTL/LRU/eviction/hit-miss/invalidate/prune. Node Worker hiện vẫn giữ hàng đợi message, sequence/revision, debounce, retry, flush barrier và fallback cho giá trị JSON không biểu diễn được bằng Rust; JsonStore/Supabase vẫn giữ API tương thích. Phần config/bootstrap, message/topchat cache, group/user/ranking data, backup/restore và toàn bộ writer scheduling vẫn cần port tiếp.
+
+Các phần **chưa chuyển sang Rust** gồm HTTP transport thực của dictionary/service, timer scheduler thực thi, Zalo login/cookie/session, WebSocket handshake/cipher/reconnect, Zalo send/receive API, dispatcher/runtime, nhiều command/event, media pipeline và supervisor/update/panel. Không đánh dấu bất kỳ giai đoạn nào hoàn tất chỉ vì đã có crate hoặc N-API wrapper; phải có parity test, CI và loại bỏ đường JS tương ứng.
 
 ## 3. Các giai đoạn chuyển đổi
 
@@ -51,17 +55,16 @@ Những phần Rust đã có là nền tảng và bước chuyển tiếp, khôn
 
 ### Giai đoạn 1 — Hoàn thành domain và toàn bộ game service
 
-Chuyển lần lượt các module còn lại, không gom tất cả vào một lần:
+Các state machine/service cốt lõi hiện đã có triển khai Rust và đều có bước smoke test trong CI:
 
-- Caro: kiểm tra lại Rust service mới, tương thích timer, kết quả thắng/hòa, timeout và dọn phòng.
-- Nối Từ: hoàn tất service nhanh, service phòng, lượt chơi, điểm, lịch sử và các luồng event.
-- Sâm và Tiến Lên: chuyển room/service state, chia bài, lượt, đánh bài, bỏ lượt, chặt, kết thúc, timeout và tính kết quả; không chỉ dừng ở luật lá bài.
-- Ghép Chữ và các game còn lại: session, lobby, state transition, ranking và persistence.
-- Chuẩn hóa một game runtime chung trong Rust cho vòng đời session, turn, timeout và cleanup.
+- Caro: state bàn cờ, lượt, điều kiện thắng/hòa, timeout ticket/generation và quản lý phòng.
+- Nối Từ: engine văn bản, AI decision, session thường/Solo, game Tốc Độ và room manager; Node vẫn giữ dictionary HTTP động và Zalo effects.
+- Sâm/Tiến Lên: parser, luật, chia bài, chọn lượt, play/pass/leave/finish và timeout/token; Node vẫn giữ timer scheduler cùng các side-effect gửi bài/ảnh.
+- Ghép Chữ: session, profile, replyPending, submit/skip, expiry ticket và puzzle helpers; cache từ điển đã dùng Rust LRU, nhưng HTTP transport vẫn là JS.
 
-Các timer sẽ do Rust async runtime đảm nhiệm khi game runtime Rust được đưa vào sử dụng; trong lúc chuyển tiếp có thể giữ timer adapter JS nhưng phải kiểm tra generation/version để timer cũ không kết thúc nhầm ván mới.
+Phần còn lại của Giai đoạn 1 là xây game runtime chung bằng Rust async (scheduler, cancellation, timeout và cleanup), chuyển persistence/ranking cần thiết vào Rust, kiểm tra event ordering/soak test, rồi xóa từng state Map/Set và adapter JS tương ứng sau khi parity đạt. Trong thời gian chuyển tiếp, Node vẫn phát timer và gọi callback/side-effect Zalo; Rust phải tiếp tục xác thực generation/token/deadline để timer cũ không tác động nhầm session mới.
 
-**Hoàn tất khi:** các game service Rust tự quản lý trạng thái; command/event không phải sửa Map/Set hay state JavaScript để hoàn tất một ván.
+**Hoàn tất khi:** Rust runtime tự sở hữu vòng đời state/timer của các game đã port; command/event không cần sửa state JavaScript để hoàn tất ván; persistence/ranking có parity và CI/soak test chứng minh không mất dữ liệu hoặc callback.
 
 ### Giai đoạn 2 — Storage, config, cache và dữ liệu
 
@@ -186,13 +189,13 @@ Không chuyển sang module tiếp theo nếu module hiện tại làm hỏng ch
 
 ## 6. Thứ tự làm tiếp theo
 
-1. Xác nhận Caro service Rust mới trên CI và runtime sau khi build addon.
-2. Chuyển Nối Từ service còn lại và toàn bộ Sâm/Tiến Lên state service.
-3. Port các game/event còn lại rồi chuyển group/user/moderation state.
-4. Làm storage/config/cache Rust.
-5. Bắt đầu port Zalo login + WebSocket/API, kiểm tra protocol trên môi trường thử nghiệm.
-6. Thay dispatcher/runtime và chuyển command/event từng file.
-7. Port media/STK, supervisor/update/health/panel.
-8. Cutover và gỡ Node.js sau khi đạt toàn bộ điều kiện.
+1. Hoàn thiện writer queue/revision/debounce/retry/flush barrier bằng Rust trong khi giữ Node Worker làm transport tạm thời; kiểm tra crash/restart và dữ liệu pending.
+2. Hoàn thành game runtime Rust async: scheduler deadline, cancellation/generation, cleanup, persistence và ranking; xóa timer/state JS theo từng game sau parity.
+3. Port HTTP client thực cho dictionary/API động, sau đó chuyển tiếp các cache còn lại và message/topchat cache.
+4. Chuyển nốt group/user/moderation state và các game/event chưa có Rust service.
+5. Port Zalo login/session/cookie, HTTP/WebSocket/cipher/reconnect và send/receive API theo fixture protocol đã quan sát.
+6. Thay dispatcher/runtime, port command/event từng module và gỡ adapter/fallback JS tương ứng.
+7. Port media/STK, supervisor/update/health/panel và kiểm thử ARM64/Termux.
+8. Cutover sang binary Rust và gỡ Node.js/N-API chỉ sau khi đạt toàn bộ điều kiện.
 
 **Không có bước tạo bot mới, không tạo nhánh Git và không bỏ chức năng đang có. Đích duy nhất là thay dần phần thực thi của JOHNTRAN hiện tại cho đến khi bot chạy thuần Rust.**

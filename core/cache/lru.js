@@ -103,7 +103,7 @@ class LRUCache {
           const entry = this.store.get(key);
           if (!entry) {
             this._disableNative();
-            return this.get(key);
+            return this.get(key, timestamp);
           }
           this.store.delete(key);
           this.store.set(key, entry);
