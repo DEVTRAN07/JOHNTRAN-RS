@@ -315,7 +315,6 @@ test("Caro lifecycle distinguishes occupied and active groups", () => {
 });
 
 
-test("a cleared Caro turn timer cannot remove the replacement timer", () => {
 test("Caro schedules human-turn and lobby deadlines from Rust tickets", () => {
   const originalSetTimeout = global.setTimeout;
   const originalClearTimeout = global.clearTimeout;
