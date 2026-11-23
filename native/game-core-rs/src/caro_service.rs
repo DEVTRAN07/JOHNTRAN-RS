@@ -364,6 +364,53 @@ impl CaroServiceStore {
                 let thread_id = string_field(&payload, "threadId", "");
                 Ok(json!(self.sessions.remove(&thread_id).is_some()))
             }
+            "validate_turn_timeout" => {            "schedule_turn_timeout" => {
+                let thread_id = string_field(&payload, "threadId", "");
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if session_status(&session) != "active" {
+                    return Ok(Value::Null);
+                }
+                let symbol = string_field(&session, "turnSymbol", "");
+                let uid = string_field(&session, "turnUid", "");
+                if symbol.is_empty() || uid.is_empty() {
+                    return Ok(Value::Null);
+                }
+                let Some(current_player) = player_at(&session, &symbol).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if current_player.get("kind").and_then(Value::as_str) != Some("human") ||
+                    current_player.get("uid").and_then(Value::as_str) != Some(uid.as_str())
+                {
+                    return Ok(Value::Null);
+                }
+
+                let now = timestamp_field(&payload, "now");
+                let timeout_ms = payload.get("timeoutMs").and_then(Value::as_i64)
+                    .unwrap_or(60_000).clamp(1, 3_600_000);
+                let deadline_at = now.saturating_add(timeout_ms);
+                let timeout_token = session.get("_turnTimeoutToken")
+                    .and_then(Value::as_u64).unwrap_or(0).saturating_add(1);
+                let generation = session.get("_generation").and_then(Value::as_u64).unwrap_or(0);
+                let moves = session.get("moves").and_then(Value::as_u64).unwrap_or(0);
+
+                session["turnDeadlineAt"] = json!(deadline_at);
+                session["_turnTimeoutToken"] = json!(timeout_token);
+                self.save(session.clone());
+
+                Ok(json!({
+                    "session": session,
+                    "player": current_player,
+                    "symbol": symbol,
+                    "expectedGeneration": generation,
+                    "expectedMoves": moves,
+                    "expectedSymbol": symbol,
+                    "expectedUid": uid,
+                    "deadlineAt": deadline_at,
+                    "timeoutToken": timeout_token
+                }))
+            }
             "validate_turn_timeout" => {
                 let thread_id = string_field(&payload, "threadId", "");
                 let Some(session) = self.sessions.get(&thread_id) else {
@@ -379,6 +426,19 @@ impl CaroServiceStore {
                 let actual_moves = session.get("moves").and_then(Value::as_u64);
                 let expected_symbol = string_field(&payload, "expectedSymbol", "");
                 let expected_uid = string_field(&payload, "expectedUid", "");
+
+                if expected_generation.is_none() || actual_generation != expected_generation ||
+                    expected_moves.is_none() || actual_moves != expected_moves ||                let expected_deadline = payload.get("expectedDeadlineAt").and_then(Value::as_i64);
+                if let Some(deadline) = expected_deadline {
+                    let actual_deadline = session.get("turnDeadlineAt").and_then(Value::as_i64);
+                    let expected_token = payload.get("expectedTimeoutToken").and_then(Value::as_u64);
+                    let actual_token = session.get("_turnTimeoutToken").and_then(Value::as_u64);
+                    if actual_deadline != Some(deadline) || expected_token.is_none() ||
+                        actual_token != expected_token || timestamp_field(&payload, "now") < deadline
+                    {
+                        return Ok(Value::Null);
+                    }
+                }
 
                 if expected_generation.is_none() || actual_generation != expected_generation ||
                     expected_moves.is_none() || actual_moves != expected_moves ||
@@ -404,6 +464,34 @@ impl CaroServiceStore {
                     "symbol": expected_symbol
                 }))
             }
+            "expire_lobby" => {            "schedule_lobby_timeout" => {
+                let thread_id = string_field(&payload, "threadId", "");
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if session_status(&session) != "waiting" {
+                    return Ok(Value::Null);
+                }
+
+                let now = timestamp_field(&payload, "now");
+                let timeout_ms = payload.get("timeoutMs").and_then(Value::as_i64)
+                    .unwrap_or(300_000).clamp(1, 86_400_000);
+                let deadline_at = now.saturating_add(timeout_ms);
+                let timeout_token = session.get("_lobbyTimeoutToken")
+                    .and_then(Value::as_u64).unwrap_or(0).saturating_add(1);
+                let generation = session.get("_generation").and_then(Value::as_u64).unwrap_or(0);
+
+                session["lobbyDeadlineAt"] = json!(deadline_at);
+                session["_lobbyTimeoutToken"] = json!(timeout_token);
+                self.save(session.clone());
+
+                Ok(json!({
+                    "session": session,
+                    "expectedGeneration": generation,
+                    "deadlineAt": deadline_at,
+                    "timeoutToken": timeout_token
+                }))
+            }
             "expire_lobby" => {
                 let thread_id = string_field(&payload, "threadId", "");
                 let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
@@ -418,7 +506,24 @@ impl CaroServiceStore {
                         return Ok(Value::Null);
                     }
                 }
+                session["status"] = json!("ended");                if let Some(expected_generation) = payload.get("expectedGeneration").and_then(Value::as_u64) {
+                    let actual_generation = session.get("_generation").and_then(Value::as_u64);
+                    if actual_generation != Some(expected_generation) {
+                        return Ok(Value::Null);
+                    }
+                }
+                if let Some(deadline) = payload.get("expectedDeadlineAt").and_then(Value::as_i64) {
+                    let actual_deadline = session.get("lobbyDeadlineAt").and_then(Value::as_i64);
+                    let expected_token = payload.get("expectedTimeoutToken").and_then(Value::as_u64);
+                    let actual_token = session.get("_lobbyTimeoutToken").and_then(Value::as_u64);
+                    if actual_deadline != Some(deadline) || expected_token.is_none() ||
+                        actual_token != expected_token || timestamp_field(&payload, "now") < deadline
+                    {
+                        return Ok(Value::Null);
+                    }
+                }
                 session["status"] = json!("ended");
+                session["lobbyDeadlineAt"] = Value::Null;
                 self.save(session.clone());
                 Ok(session)
             }
@@ -526,6 +631,101 @@ mod tests {
         }));
         assert_eq!(resigned["winnerSymbol"], "X");
         assert_eq!(resigned["reason"], "resign");
+    }
+
+    #[test]
+    fn turn_timeout_snapshot_is_validated_by_rust_against_generation_and_turn() {    #[test]
+    fn turn_timeout_ticket_is_owned_by_rust_and_rejects_early_or_stale_callbacks() {
+        let mut store = CaroServiceStore::default();
+        create_pvp(&mut store, "group-timeout-deadline", "X");
+        execute(&mut store, "join", json!({
+            "threadId": "group-timeout-deadline", "uid": "guest", "name": "Guest", "now": 20
+        }));
+
+        let first = execute(&mut store, "schedule_turn_timeout", json!({
+            "threadId": "group-timeout-deadline", "now": 100, "timeoutMs": 60_000
+        }));
+        assert_eq!(first["deadlineAt"], 60_100);
+        let early = execute(&mut store, "validate_turn_timeout", json!({
+            "threadId": "group-timeout-deadline",
+            "expectedGeneration": first["expectedGeneration"],
+            "expectedMoves": first["expectedMoves"],
+            "expectedSymbol": first["expectedSymbol"],
+            "expectedUid": first["expectedUid"],
+            "expectedDeadlineAt": first["deadlineAt"],
+            "expectedTimeoutToken": first["timeoutToken"],
+            "now": 60_099
+        }));
+        assert!(early.is_null(), "Rust must reject a timer callback before its deadline");
+
+        let second = execute(&mut store, "schedule_turn_timeout", json!({
+            "threadId": "group-timeout-deadline", "now": 200, "timeoutMs": 60_000
+        }));
+        assert_ne!(first["timeoutToken"], second["timeoutToken"]);
+        let stale = execute(&mut store, "validate_turn_timeout", json!({
+            "threadId": "group-timeout-deadline",
+            "expectedGeneration": first["expectedGeneration"],
+            "expectedMoves": first["expectedMoves"],
+            "expectedSymbol": first["expectedSymbol"],
+            "expectedUid": first["expectedUid"],
+            "expectedDeadlineAt": first["deadlineAt"],
+            "expectedTimeoutToken": first["timeoutToken"],
+            "now": 60_100
+        }));
+        assert!(stale.is_null(), "a replaced Rust timeout ticket must be rejected");
+
+        let valid = execute(&mut store, "validate_turn_timeout", json!({
+            "threadId": "group-timeout-deadline",
+            "expectedGeneration": second["expectedGeneration"],
+            "expectedMoves": second["expectedMoves"],
+            "expectedSymbol": second["expectedSymbol"],
+            "expectedUid": second["expectedUid"],
+            "expectedDeadlineAt": second["deadlineAt"],
+            "expectedTimeoutToken": second["timeoutToken"],
+            "now": 60_200
+        }));
+        assert_eq!(valid["session"]["status"], "active");
+        assert_eq!(valid["player"]["uid"], "host");
+    }
+
+    #[test]
+    fn lobby_timeout_ticket_is_owned_by_rust_and_rejects_early_or_stale_callbacks() {
+        let mut store = CaroServiceStore::default();
+        create_pvp(&mut store, "group-lobby-deadline", "X");
+        let first = execute(&mut store, "schedule_lobby_timeout", json!({
+            "threadId": "group-lobby-deadline", "now": 100, "timeoutMs": 300_000
+        }));
+        assert_eq!(first["deadlineAt"], 300_100);
+
+        let early = execute(&mut store, "expire_lobby", json!({
+            "threadId": "group-lobby-deadline",
+            "expectedGeneration": first["expectedGeneration"],
+            "expectedDeadlineAt": first["deadlineAt"],
+            "expectedTimeoutToken": first["timeoutToken"],
+            "now": 300_099
+        }));
+        assert!(early.is_null());
+
+        let second = execute(&mut store, "schedule_lobby_timeout", json!({
+            "threadId": "group-lobby-deadline", "now": 200, "timeoutMs": 300_000
+        }));
+        let stale = execute(&mut store, "expire_lobby", json!({
+            "threadId": "group-lobby-deadline",
+            "expectedGeneration": first["expectedGeneration"],
+            "expectedDeadlineAt": first["deadlineAt"],
+            "expectedTimeoutToken": first["timeoutToken"],
+            "now": 300_100
+        }));
+        assert!(stale.is_null());
+
+        let expired = execute(&mut store, "expire_lobby", json!({
+            "threadId": "group-lobby-deadline",
+            "expectedGeneration": second["expectedGeneration"],
+            "expectedDeadlineAt": second["deadlineAt"],
+            "expectedTimeoutToken": second["timeoutToken"],
+            "now": 300_200
+        }));
+        assert_eq!(expired["status"], "ended");
     }
 
     #[test]

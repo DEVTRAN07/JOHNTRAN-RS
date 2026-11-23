@@ -152,31 +152,33 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
   function watchTurn(threadId, onTimeout) {
     const key = String(threadId);
     clearTimer(key);
-    const session = get(key);
-    if (!session || session.status !== "active") return false;
-    const symbol = session.turnSymbol;
-    const player = session.players?.[symbol];
-    if (!player || player.kind !== "human" || !player.uid) return false;
-    const expectedMoves = session.moves;
-    const expectedGeneration = session._generation;
+    const ticket = run("schedule_turn_timeout", {
+      threadId: key,
+      now: Date.now(),
+      timeoutMs: MOVE_TIMEOUT_MS
+    });
+    if (!ticket?.session || !Number.isFinite(Number(ticket.deadlineAt))) return false;
 
     const timer = setTimeout(() => {
       if (timers.get(key) !== timer) return;
       timers.delete(key);
       const timeoutSnapshot = run("validate_turn_timeout", {
         threadId: key,
-        expectedGeneration,
-        expectedMoves,
-        expectedSymbol: symbol,
-        expectedUid: String(player.uid)
+        expectedGeneration: ticket.expectedGeneration,
+        expectedMoves: ticket.expectedMoves,
+        expectedSymbol: ticket.expectedSymbol,
+        expectedUid: ticket.expectedUid,
+        expectedDeadlineAt: ticket.deadlineAt,
+        expectedTimeoutToken: ticket.timeoutToken,
+        now: Date.now()
       }, false);
       if (!timeoutSnapshot?.session) return;
       Promise.resolve(onTimeout?.({
         session: timeoutSnapshot.session,
-        player: timeoutSnapshot.player || player,
-        symbol: timeoutSnapshot.symbol || symbol
+        player: timeoutSnapshot.player || ticket.player,
+        symbol: timeoutSnapshot.symbol || ticket.symbol
       })).catch(() => {});
-    }, MOVE_TIMEOUT_MS);
+    }, Math.max(0, Number(ticket.deadlineAt) - Date.now()));
     timer.unref?.();
     timers.set(key, timer);
     return true;
@@ -185,20 +187,26 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
   function watchLobby(threadId, onTimeout) {
     const key = String(threadId);
     clearTimer(key);
-    const session = get(key);
-    if (!session || session.status !== "waiting") return false;
-    const expectedGeneration = session._generation;
+    const ticket = run("schedule_lobby_timeout", {
+      threadId: key,
+      now: Date.now(),
+      timeoutMs: LOBBY_TIMEOUT_MS
+    });
+    if (!ticket?.session || !Number.isFinite(Number(ticket.deadlineAt))) return false;
 
     const timer = setTimeout(() => {
       if (timers.get(key) !== timer) return;
       timers.delete(key);
       const expiredSession = run("expire_lobby", {
         threadId: key,
-        expectedGeneration
+        expectedGeneration: ticket.expectedGeneration,
+        expectedDeadlineAt: ticket.deadlineAt,
+        expectedTimeoutToken: ticket.timeoutToken,
+        now: Date.now()
       });
       if (!expiredSession) return;
       Promise.resolve(onTimeout?.({ session: expiredSession })).catch(() => {});
-    }, LOBBY_TIMEOUT_MS);
+    }, Math.max(0, Number(ticket.deadlineAt) - Date.now()));
     timer.unref?.();
     timers.set(key, timer);
     return true;

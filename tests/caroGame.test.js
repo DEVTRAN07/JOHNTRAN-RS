@@ -316,6 +316,74 @@ test("Caro lifecycle distinguishes occupied and active groups", () => {
 
 
 test("a cleared Caro turn timer cannot remove the replacement timer", () => {
+test("Caro schedules human-turn and lobby deadlines from Rust tickets", () => {
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  const originalNow = Date.now;
+  const scheduled = [];
+  let now = 10_000;
+  Date.now = () => now;
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cleared: false, unref() {} };
+    scheduled.push(timer);
+    return timer;
+  };
+  global.clearTimeout = timer => { if (timer) timer.cleared = true; };
+
+  const turnThread = "caro-rust-turn-deadline-" + originalNow();
+  const lobbyThread = "caro-rust-lobby-deadline-" + originalNow();
+  let expiredTurns = 0;
+  let expiredLobbies = 0;
+
+  try {
+    assert.equal(game.startPvp(turnThread, { uid: "host", name: "Host", now }).ok, true);
+    assert.equal(game.join(turnThread, "guest", "Guest").ok, true);
+    assert.equal(game.watchTurn(turnThread, () => { expiredTurns += 1; }), true);
+    const turnTimer = scheduled.at(-1);
+    const turnSession = game.get(turnThread);
+    assert.equal(turnSession.turnDeadlineAt, now + game.MOVE_TIMEOUT_MS);
+    assert.equal(turnTimer.delay, game.MOVE_TIMEOUT_MS);
+
+    // A callback fired before the Rust deadline is rejected.
+    turnTimer.callback();
+    assert.equal(expiredTurns, 0);
+
+    // Schedule again and fire at the exact Rust-owned deadline.
+    assert.equal(game.watchTurn(turnThread, () => { expiredTurns += 1; }), true);
+    const validTurnTimer = scheduled.at(-1);
+    now = turnSession.turnDeadlineAt;
+    validTurnTimer.callback();
+    assert.equal(expiredTurns, 1);
+
+    now = 20_000;
+    assert.equal(game.startPvp(lobbyThread, { uid: "lobby-owner", name: "Lobby", now }).ok, true);
+    assert.equal(game.watchLobby(lobbyThread, () => { expiredLobbies += 1; }), true);
+    const lobbyTimer = scheduled.at(-1);
+    const lobbySession = game.get(lobbyThread);
+    assert.equal(lobbySession.lobbyDeadlineAt, now + game.LOBBY_TIMEOUT_MS);
+    assert.equal(lobbyTimer.delay, game.LOBBY_TIMEOUT_MS);
+
+    lobbyTimer.callback();
+    assert.equal(expiredLobbies, 0);
+    assert.equal(game.get(lobbyThread).status, "waiting");
+    now = lobbySession.lobbyDeadlineAt;
+    // Rescheduling produces a fresh Rust timeout ticket and deadline.
+    assert.equal(game.watchLobby(lobbyThread, () => { expiredLobbies += 1; }), true);
+    const finalLobbyTimer = scheduled.at(-1);
+    now = game.get(lobbyThread).lobbyDeadlineAt;
+    finalLobbyTimer.callback();
+    assert.equal(expiredLobbies, 1);
+    assert.equal(game.get(lobbyThread).status, "ended");
+  } finally {
+    game.finish(turnThread);
+    game.finish(lobbyThread);
+    Date.now = originalNow;
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+
+test("a cleared Caro turn timer cannot remove the replacement timer", () => {
   const threadId = "caro-stale-turn-timer";
   const originalSetTimeout = global.setTimeout;
   const originalClearTimeout = global.clearTimeout;
