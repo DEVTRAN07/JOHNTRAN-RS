@@ -1056,7 +1056,6 @@ mod tests {
     }
 
     #[test]
-    fn builds_compatible_puzzle_payloads_from_dictionary_entries() {    #[test]
     fn random_game_choices_use_rust_entropy_when_samples_are_not_injected() {
         let mut store = GhepchuServiceStore::default();
 
@@ -1093,7 +1092,8 @@ mod tests {
         assert_eq!(values.iter().collect::<HashSet<_>>().len(), 8);
     }
 
-
+    #[test]
+    fn builds_compatible_puzzle_payloads_from_dictionary_entries() {
         let mut store = GhepchuServiceStore::default();
         let puzzle = store.execute("build_puzzle", json!({
             "entry": {
@@ -1157,7 +1157,6 @@ mod tests {
     }
 
     #[test]
-    fn reserves_a_group_and_advances_correct_answers_once() {    #[test]
     fn reserve_start_generates_unique_uuid_tokens_when_none_are_supplied() {
         let mut store = GhepchuServiceStore::default();
         let mut tokens = HashSet::new();
@@ -1184,7 +1183,8 @@ mod tests {
         }
     }
 
-
+    #[test]
+    fn reserves_a_group_and_advances_correct_answers_once() {
         let mut store = GhepchuServiceStore::default();
         let reserved = reserve(&mut store, "ghepchu-a", "token-a", 1_000);
         assert_eq!(reserved["ok"], true);

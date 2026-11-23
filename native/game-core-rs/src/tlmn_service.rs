@@ -2219,7 +2219,6 @@ mod tests {
     }
 
     #[test]
-    fn creates_and_joins_room_with_ai_and_previous_winner_metadata() {    #[test]
     fn creates_unique_room_codes_and_uuid_tokens_inside_rust() {
         let mut store = TlmnServiceStore::default();
         let mut codes = HashSet::new();
@@ -2248,7 +2247,8 @@ mod tests {
         }
     }
 
-
+    #[test]
+    fn creates_and_joins_room_with_ai_and_previous_winner_metadata() {
         let mut store = TlmnServiceStore::default();
         let created = create(&mut store, "tlmn-a", "12345");
         assert_eq!(created["ok"], true);

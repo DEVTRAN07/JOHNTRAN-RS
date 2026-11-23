@@ -1538,7 +1538,6 @@ mod tests {
     }
 
     #[test]
-    fn creates_joins_isolates_and_restores_room_metadata() {    #[test]
     fn creates_unique_room_codes_and_uuid_tokens_inside_rust() {
         let mut store = SamServiceStore::default();
         let mut codes = HashSet::new();
@@ -1567,7 +1566,8 @@ mod tests {
         }
     }
 
-
+    #[test]
+    fn creates_joins_isolates_and_restores_room_metadata() {
         let mut store = SamServiceStore::default();
         let created = create_room(&mut store, "g1", "12345");
         assert_eq!(created["ok"], true);
