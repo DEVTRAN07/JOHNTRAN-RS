@@ -110,7 +110,7 @@ test("menu shortcut cache refreshes on map size changes and explicit hot-reload 
 test("Rust menu group index matches the JavaScript reference across visibility classes", () => {
   global.users = { admin: ["admin-1"], support: ["support-1"] };
   global.config = { admin_bot: [], support_bot: [] };
-  const preview = command("preview", "Tự tạo");
+  const preview = command("preview", "Giải trí");
   preview.config.test = true;
   const commands = new Map([
     ["menu", command("menu", "Tiện ích")],
