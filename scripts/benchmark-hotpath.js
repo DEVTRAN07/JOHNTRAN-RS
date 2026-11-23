@@ -320,8 +320,18 @@ function benchmarkMenuLookup() {
     commands.set(name, makeCommand(name, category, i % 17 === 0 ? 2 : i % 5 === 0 ? 1 : 0));
   }
 
-  // Baseline: the former resolver rebuilt and sorted every visible group.
-  const baseline = measure("menu-index-build (baseline)", 250, () => {
+  const expected = folderMenu.__test.collectMenuGroupsFallback(commands, "bench-admin");
+  const actual = folderMenu.collectMenuGroups(commands, "bench-admin");
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error("Rust menu group index differs from the JavaScript reference");
+  }
+
+  // Compare the complete index build, including JSON boundary costs, rather
+  // than benchmarking only the Rust inner function.
+  const baseline = measure("menu-group-index-build (JS reference)", 250, () => {
+    folderMenu.__test.collectMenuGroupsFallback(commands, "bench-admin");
+  });
+  const rust = measure("menu-group-index-build (Rust integration)", 250, () => {
     folderMenu.collectMenuGroups(commands, "bench-admin");
   });
 
@@ -331,9 +341,13 @@ function benchmarkMenuLookup() {
     folderMenu.resolveMenuGroup(commands, "bench-admin", "game");
   });
 
+  const diagnostics = folderMenu.getNativeDiagnostics?.() || {};
   return {
     commands: commands.size,
+    nativeActive: diagnostics.active === true,
     baseline,
+    rust,
+    rustSpeedupVsJavascript: Number((baseline.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
     cached,
     speedup: Number((baseline.avgUs / Math.max(cached.avgUs, 0.001)).toFixed(1))
   };
