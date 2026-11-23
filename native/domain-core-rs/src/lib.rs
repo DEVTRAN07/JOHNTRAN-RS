@@ -2032,6 +2032,22 @@ impl NativeLruCacheState {
         self.sequence
     }
 
+    // A hit appends a new version instead of mutating the deque in place.
+    // Old versions are skipped during eviction, so a hot key could otherwise
+    // grow this queue without bound. Compact only after crossing a loose
+    // threshold to keep normal cache hits O(1) while bounding stale metadata.
+    fn compact_order_if_needed(&mut self) {
+        let max_order_len = self.entries.len().saturating_mul(2).saturating_add(64);
+        if self.order.len() <= max_order_len {
+            return;
+        }
+
+        let entries = &self.entries;
+        self.order.retain(|(key, version)| {
+            entries.get(key).is_some_and(|entry| entry.version == *version)
+        });
+    }
+
     fn has(&mut self, key: &str, now_ms: f64) -> bool {
         // Match the JavaScript get/has boundary: expiresAt === now is still live.
         let expired = self.entries.get(key)
@@ -2039,6 +2055,7 @@ impl NativeLruCacheState {
             .unwrap_or(false);
         if expired {
             self.entries.remove(key);
+            self.compact_order_if_needed();
             return false;
         }
         self.entries.contains_key(key)
@@ -2056,6 +2073,7 @@ impl NativeLruCacheState {
             entry.version = version;
         }
         self.order.push_back((key.to_string(), version));
+        self.compact_order_if_needed();
         true
     }
 
@@ -2080,11 +2098,14 @@ impl NativeLruCacheState {
                 evicted.push(oldest_key);
             }
         }
+        self.compact_order_if_needed();
         evicted
     }
 
     fn invalidate(&mut self, key: &str) -> bool {
-        self.entries.remove(key).is_some()
+        let removed = self.entries.remove(key).is_some();
+        self.compact_order_if_needed();
+        removed
     }
 
     fn clear(&mut self) {
@@ -2103,6 +2124,7 @@ impl NativeLruCacheState {
         for key in &expired {
             self.entries.remove(key);
         }
+        self.compact_order_if_needed();
         expired
     }
 
@@ -2218,6 +2240,48 @@ mod native_lru_cache_tests {
         assert_eq!(stats["hits"], 1);
         assert_eq!(stats["misses"], 1);
         assert_eq!(stats["hitRate"], "0.50");
+    }
+
+    #[test]
+    fn repeated_hits_compact_stale_order_entries_and_preserve_lru_eviction() {
+        let mut cache = NativeLruCacheState::new(2.0, 1_000.0);
+        cache.set("a".to_string(), 1_000.0, 100.0);
+        cache.set("b".to_string(), 1_000.0, 100.0);
+
+        for _ in 0..50_000 {
+            assert!(cache.get("a", 101.0));
+            let maximum = cache.entries.len().saturating_mul(2).saturating_add(64);
+            assert!(
+                cache.order.len() <= maximum,
+                "LRU order metadata grew beyond its bound: {} > {}",
+                cache.order.len(),
+                maximum
+            );
+        }
+
+        assert_eq!(cache.set("c".to_string(), 1_000.0, 102.0), vec!["b"]);
+        assert!(cache.has("a", 103.0));
+        assert!(!cache.has("b", 103.0));
+        assert!(cache.has("c", 103.0));
+        assert_eq!(cache.order.len(), 2);
+    }
+
+    #[test]
+    fn invalidation_and_expiry_compact_stale_order_metadata() {
+        let mut cache = NativeLruCacheState::new(4.0, 10.0);
+        cache.set("hot".to_string(), 10.0, 100.0);
+        for _ in 0..2_000 {
+            assert!(cache.get("hot", 101.0));
+        }
+        assert!(cache.invalidate("hot"));
+        assert!(cache.order.is_empty());
+
+        cache.set("expires".to_string(), 10.0, 100.0);
+        for _ in 0..2_000 {
+            assert!(cache.get("expires", 100.0));
+        }
+        assert!(cache.prune_expired(110.0).contains(&"expires".to_string()));
+        assert!(cache.order.is_empty());
     }
 
     #[test]
