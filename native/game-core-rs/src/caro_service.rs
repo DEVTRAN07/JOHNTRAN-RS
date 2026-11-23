@@ -364,7 +364,7 @@ impl CaroServiceStore {
                 let thread_id = string_field(&payload, "threadId", "");
                 Ok(json!(self.sessions.remove(&thread_id).is_some()))
             }
-            "validate_turn_timeout" => {            "schedule_turn_timeout" => {
+            "schedule_turn_timeout" => {
                 let thread_id = string_field(&payload, "threadId", "");
                 let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
                     return Ok(Value::Null);
@@ -427,9 +427,7 @@ impl CaroServiceStore {
                 let expected_symbol = string_field(&payload, "expectedSymbol", "");
                 let expected_uid = string_field(&payload, "expectedUid", "");
 
-                if expected_generation.is_none() || actual_generation != expected_generation ||
-                    expected_moves.is_none() || actual_moves != expected_moves ||                let expected_deadline = payload.get("expectedDeadlineAt").and_then(Value::as_i64);
-                if let Some(deadline) = expected_deadline {
+                if let Some(deadline) = payload.get("expectedDeadlineAt").and_then(Value::as_i64) {
                     let actual_deadline = session.get("turnDeadlineAt").and_then(Value::as_i64);
                     let expected_token = payload.get("expectedTimeoutToken").and_then(Value::as_u64);
                     let actual_token = session.get("_turnTimeoutToken").and_then(Value::as_u64);
@@ -464,7 +462,7 @@ impl CaroServiceStore {
                     "symbol": expected_symbol
                 }))
             }
-            "expire_lobby" => {            "schedule_lobby_timeout" => {
+            "schedule_lobby_timeout" => {
                 let thread_id = string_field(&payload, "threadId", "");
                 let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
                     return Ok(Value::Null);
@@ -501,12 +499,6 @@ impl CaroServiceStore {
                     return Ok(Value::Null);
                 }
                 if let Some(expected_generation) = payload.get("expectedGeneration").and_then(Value::as_u64) {
-                    let actual_generation = session.get("_generation").and_then(Value::as_u64);
-                    if actual_generation != Some(expected_generation) {
-                        return Ok(Value::Null);
-                    }
-                }
-                session["status"] = json!("ended");                if let Some(expected_generation) = payload.get("expectedGeneration").and_then(Value::as_u64) {
                     let actual_generation = session.get("_generation").and_then(Value::as_u64);
                     if actual_generation != Some(expected_generation) {
                         return Ok(Value::Null);
