@@ -41,6 +41,8 @@ test("JSON persistence serializes and writes in a dedicated worker", { skip: !wr
     if (rustDiagnostics?.active) {
       assert.equal(store.getOperationalStatus().writer.rust, true,
         "the background Worker should keep its snapshot and serializer in Rust after ready/flush");
+      assert.equal(store.getOperationalStatus().writer.schedulerRust, true,
+        "the background Worker should use Rust debounce and retry scheduling");
     }
     assert.equal(mainThreadStringifyCalls, 0,
       "database serialization must happen in the writer thread, not the Zalo event loop");

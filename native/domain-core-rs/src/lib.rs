@@ -174,6 +174,42 @@ impl NativeJsonStoreWriter {
         self.persisted_revision
     }
 
+    #[napi(js_name = "flushThrough")]
+    pub fn flush_through(
+        &mut self,
+        target_revision: f64,
+        temporary_path: String,
+    ) -> napi::Result<bool> {
+        if !target_revision.is_finite()
+            || target_revision < 0.0
+            || target_revision.fract() != 0.0
+        {
+            return Err(napi::Error::from_reason(
+                "JSON writer flush barrier must be a non-negative integer",
+            ));
+        }
+        if self.persisted_revision >= target_revision {
+            return Ok(true);
+        }
+        // The Worker processes mutations and barriers in message order. A
+        // target ahead of this state indicates a broken/out-of-order message.
+        if self.revision < target_revision {
+            return Ok(false);
+        }
+
+        let serialized = serde_json::to_string_pretty(&self.data)
+            .map_err(|error| napi::Error::from_reason(format!("serialize JSON store: {error}")))?;
+        let written = storage_write_atomic(
+            self.target_path.clone(),
+            temporary_path,
+            serialized,
+        )?;
+        if written {
+            self.persisted_revision = self.revision;
+        }
+        Ok(written && self.persisted_revision >= target_revision)
+    }
+
     #[napi(js_name = "entryCount")]
     pub fn entry_count(&self) -> u32 {
         self.data.as_object()
@@ -268,7 +304,11 @@ impl NativeJsonWriterScheduler {
         let exponent = self.consecutive_failures.saturating_sub(1).min(30) as i32;
         let delay = (self.retry_base_ms * 2.0_f64.powi(exponent))
             .min(self.retry_max_ms);
-        self.schedule_at(now_ms, delay)
+        // A retry supersedes any still-pending debounce deadline. Otherwise a
+        // failed forced flush could be retried by an older, sooner timer.
+        let now = Self::safe_now(now_ms);
+        self.due_at_ms = Some(now + delay);
+        delay
     }
 
     #[napi(js_name = "takeIfDue")]
@@ -294,6 +334,7 @@ impl NativeJsonWriterScheduler {
     #[napi(js_name = "flushSucceeded")]
     pub fn flush_succeeded(&mut self) {
         self.consecutive_failures = 0;
+        self.due_at_ms = None;
     }
 
     #[napi(js_name = "retryCount")]
@@ -342,6 +383,16 @@ mod json_writer_scheduler_tests {
         scheduler.flush_succeeded();
         assert_eq!(scheduler.retry_count(), 0);
         assert_eq!(scheduler.schedule_retry(10_000.0), 1_000.0);
+    }
+
+    #[test]
+    fn retry_replaces_an_older_debounce_deadline() {
+        let mut scheduler = NativeJsonWriterScheduler::new(400.0, 1_000.0, 30_000.0);
+        assert_eq!(scheduler.schedule_debounce(100.0), 400.0);
+        assert_eq!(scheduler.schedule_retry(150.0), 1_000.0);
+        assert_eq!(scheduler.remaining_delay(150.0), 1_000.0);
+        assert!(!scheduler.take_if_due(500.0));
+        assert!(scheduler.take_if_due(1_150.0));
     }
 
     #[test]

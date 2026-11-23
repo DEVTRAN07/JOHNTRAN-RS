@@ -118,7 +118,11 @@ async function initialize() {
 }
 
 function scheduleFlush(delayMs = undefined, mode = "debounce") {
-  if (flushTimer) return;
+  if (flushTimer) {
+    if (mode !== "retry") return;
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
 
   let delay = Number(delayMs);
   if (nativeScheduler) {
@@ -127,6 +131,9 @@ function scheduleFlush(delayMs = undefined, mode = "debounce") {
         delay = nativeScheduler.scheduleDebounce(Date.now());
       } else if (mode === "remaining") {
         delay = nativeScheduler.remainingDelay(Date.now());
+      } else if (mode === "retry") {
+        // nextRetryDelay() already reserved the authoritative deadline in Rust.
+        delay = Number(delayMs);
       }
     } catch {
       disableNativeScheduler();
@@ -165,7 +172,7 @@ function reportFlush(ok, snapshotRevision, durationMs, error = null) {
   });
 }
 
-function flushSnapshot() {
+function flushSnapshot(targetRevision = null) {
   if (flushPromise) return flushPromise;
   const current = currentRevision();
   if (currentPersistedRevision() >= current) return Promise.resolve(true);
@@ -181,7 +188,7 @@ function flushSnapshot() {
       lastError = error?.message || String(error);
       const retryDelay = nextRetryDelay();
       reportFlush(false, snapshotRevision, Date.now() - startedAt, error);
-      scheduleFlush(retryDelay, "remaining");
+      scheduleFlush(retryDelay, "retry");
       return Promise.reject(error);
     }
   }
@@ -190,8 +197,14 @@ function flushSnapshot() {
   flushPromise = (async () => {
     try {
       if (nativeWriter) {
-        if (nativeWriter.flush(tempFile) !== true) {
-          throw new Error("Rust JSON writer did not confirm the file replacement");
+        const flushed = Number.isFinite(targetRevision) &&
+            typeof nativeWriter.flushThrough === "function"
+          ? nativeWriter.flushThrough(targetRevision, tempFile)
+          : nativeWriter.flush(tempFile);
+        if (flushed !== true) {
+          throw new Error(Number.isFinite(targetRevision)
+            ? "Rust JSON writer did not reach the requested flush barrier"
+            : "Rust JSON writer did not confirm the file replacement");
         }
         if (typeof nativeWriter.persistedRevision === "function") {
           persistedRevision = Math.max(persistedRevision, currentPersistedRevision());
@@ -227,7 +240,7 @@ function flushSnapshot() {
       const retryDelay = nextRetryDelay();
       try { await fs.unlink(tempFile); } catch { /* best effort */ }
       reportFlush(false, snapshotRevision, Date.now() - startedAt, error);
-      scheduleFlush(retryDelay, "remaining");
+      scheduleFlush(retryDelay, "retry");
       throw error;
     }
   })().finally(() => {
@@ -241,8 +254,41 @@ function flushSnapshot() {
 
 async function flushUntil(targetRevision) {
   const target = Math.max(0, Number(targetRevision) || 0);
+
+  if (nativeWriter && typeof nativeWriter.flushThrough === "function") {
+    if (currentPersistedRevision() >= target) return currentPersistedRevision();
+    if (currentRevision() < target) {
+      throw new Error(
+        "JSON writer flush barrier target " + target +
+        " is ahead of applied revision " + currentRevision()
+      );
+    }
+
+    await flushSnapshot(target);
+    const persisted = currentPersistedRevision();
+    if (persisted < target) {
+      throw new Error(
+        "JSON writer persisted revision " + persisted +
+        " did not reach requested barrier " + target
+      );
+    }
+    // Messages after this barrier have not yet been applied by messageChain.
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    return persisted;
+  }
+
+  // Compatibility path for older N-API builds and the Node storage fallback.
   while (currentPersistedRevision() < target) {
-    await flushSnapshot();
+    if (currentRevision() < target) {
+      throw new Error(
+        "JSON writer flush barrier target " + target +
+        " is ahead of applied revision " + currentRevision()
+      );
+    }
+    await flushSnapshot(target);
   }
   return currentPersistedRevision();
 }

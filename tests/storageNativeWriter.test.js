@@ -80,6 +80,41 @@ test("Rust JSON writer applies sequenced mutations and advances persisted revisi
   }
 });
 
+test("Rust JSON writer flushThrough enforces a durable revision barrier", t => {
+  const diagnostics = native.getStorageSchemaDiagnostics?.();
+  if (!diagnostics?.active || typeof native.NativeJsonStoreWriter !== "function") {
+    t.skip("Rust JSON writer manager is not built or has been explicitly disabled");
+    return;
+  }
+
+  const { directory, file } = tempStore();
+  const temporary = file + ".worker.tmp";
+  try {
+    const writer = new native.NativeJsonStoreWriter(file, ["Users"]);
+    assert.equal(writer.applySetSequenced("Users", "one", { balance: 10 }, 5), true);
+    assert.equal(writer.flushThrough(6, temporary), false);
+    assert.equal(writer.persistedRevision(), 0);
+    assert.equal(fs.existsSync(file), false);
+
+    assert.equal(writer.flushThrough(5, temporary), true);
+    assert.equal(writer.persistedRevision(), 5);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).Users.one.balance, 10);
+
+    assert.equal(writer.applySetSequenced("Users", "two", { balance: 20 }, 6), true);
+    // A barrier for revision 5 is already durable; it must not claim revision 6.
+    assert.equal(writer.flushThrough(5, temporary), true);
+    assert.equal(writer.persistedRevision(), 5);
+    assert.equal(writer.flushThrough(6, temporary), true);
+    assert.equal(writer.persistedRevision(), 6);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).Users.two.balance, 20);
+
+    assert.throws(() => writer.flushThrough(-1, temporary), /non-negative integer/);
+    assert.throws(() => writer.flushThrough(1.5, temporary), /non-negative integer/);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("Rust JSON writer scheduler preserves debounce and retry backoff boundaries", t => {
   const Scheduler = native.NativeJsonWriterScheduler;
   if (typeof Scheduler !== "function") {
@@ -90,6 +125,8 @@ test("Rust JSON writer scheduler preserves debounce and retry backoff boundaries
   const scheduler = new Scheduler(400, 1_000, 5_000);
   assert.equal(scheduler.scheduleDebounce(100), 400);
   assert.equal(scheduler.scheduleDebounce(250), 250);
+  assert.equal(scheduler.scheduleRetry(300), 1_000);
+  assert.equal(scheduler.remainingDelay(300), 1_000);
   assert.equal(scheduler.takeIfDue(499), false);
   assert.equal(scheduler.remainingDelay(499), 1);
   assert.equal(scheduler.takeIfDue(500), true);
@@ -103,6 +140,8 @@ test("Rust JSON writer scheduler preserves debounce and retry backoff boundaries
   scheduler.flushSucceeded();
   assert.equal(scheduler.retryCount(), 0);
   assert.equal(scheduler.scheduleRetry(6_000), 1_000);
+  scheduler.flushSucceeded();
+  assert.equal(scheduler.remainingDelay(6_000), 0);
 });
 
 test("Rust JSON writer exports a snapshot for compatibility fallback", t => {
