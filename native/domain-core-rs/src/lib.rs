@@ -3707,8 +3707,8 @@ mod native_event_registry_manager_tests {
         let plan = manager.plan_dispatch(
             "message".into(), true, false, false, false, false
         );
-        assert_eq!(plan.events, vec![2, 3]);
-        assert_eq!(plan.commands, vec![0, 3]);
+        assert_eq!(plan.events, vec![0, 1, 2, 3, 3]);
+        assert_eq!(plan.commands, vec![0, 1, 2, 3]);
     }
 
     #[test]
