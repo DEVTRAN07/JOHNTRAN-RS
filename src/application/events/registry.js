@@ -10,7 +10,7 @@ const nativeCore = require("../../../native");
  */
 const cache = new WeakMap();
 
-function buildRegistryFallback(eventEntries, commandEntries) {
+function buildRegistryFallback(eventEntries, commandEntries, nativeManager = null) {
   const eventHandlers = new Map();
   const commandHandlers = [];
 
@@ -126,7 +126,7 @@ function buildRegistry(events, commands) {
     } catch {}
   }
 
-  return buildRegistryFallback(eventEntries, commandEntries);
+  return buildRegistryFallback(eventEntries, commandEntries, nativeManager);
 }
 
 function getEventRegistry(events, commands) {
