@@ -35,14 +35,14 @@ function runFixtures() {
     cooldown.consumeCooldown({
       cooldowns: limited,
       commandName: "limited",
-      userId: "user-24",
+      userId: "user-25",
       cooldownMs: 60000,
       now: 1001
     }),
     cooldown.consumeCooldown({
       cooldowns: limited,
       commandName: "limited",
-      userId: "user-25",
+      userId: "user-24",
       cooldownMs: 60000,
       now: 1001
     })
