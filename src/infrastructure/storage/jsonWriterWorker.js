@@ -21,7 +21,6 @@ let startupQueue = [];
 let messageChain = Promise.resolve();
 let nativeMessageQueue = null;
 let queuedMessages = new Map();
-let drainPromise = null;
 let revision = 0;
 
 if (process.env.JT_RUST_STORAGE_QUEUE !== "0" &&
@@ -404,7 +403,6 @@ function drainNativeMessageQueue() {
   }
   if (!acquired) return;
 
-  drainPromise = (async () => {
     while (nativeMessageQueue) {
       let ticket;
       try {
@@ -432,7 +430,6 @@ function drainNativeMessageQueue() {
       }
     }
   })().finally(() => {
-    drainPromise = null;
     if (!nativeMessageQueue) return;
 
     try {
@@ -443,7 +440,6 @@ function drainNativeMessageQueue() {
       disableNativeMessageQueue();
     }
   });
-  return drainPromise;
 }
 
 function enqueue(message) {
