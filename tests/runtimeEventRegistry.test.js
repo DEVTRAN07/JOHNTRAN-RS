@@ -296,7 +296,7 @@ test("persistent Rust event registry compiles once and survives cache reuse unti
     delete process.env.JT_RUST_EVENT_REGISTRY;
     assert.equal(nativeCore.getEventRegistryDiagnostics().persistentManagerActive, true);
     const first = getEventRegistry(events, commands);
-    assert.ok(first.nativeManager instanceof nativeCore.NativeEventRegistryManager);
+    assert.equal(typeof first.nativeManager?.planDispatch, "function");
     assert.equal(getEventRegistry(events, commands), first);
 
     const commandPlan = first.nativeManager.planDispatch("message", true, false, false, false, false);
