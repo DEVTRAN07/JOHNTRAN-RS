@@ -3986,7 +3986,8 @@ fn avatar_js_string(value: &Value) -> Option<String> {
 
 fn avatar_value_string(value: &Value) -> Option<String> {
     match value {
-        Value::Null | Value::Bool(false) | Value::String("") => None,
+        Value::Null | Value::Bool(false) => None,
+        Value::String(text) if text.is_empty() => None,
         Value::Number(number) if number.as_f64() == Some(0.0) => None,
         _ => avatar_js_string(value),
     }
