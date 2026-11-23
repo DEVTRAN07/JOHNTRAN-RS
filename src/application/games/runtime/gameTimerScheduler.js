@@ -331,4 +331,81 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
   };
 }
 
-module.exports = { createGameTimerScheduler };
+const sharedSchedulers = new WeakMap();
+
+function createSharedGameTimerScheduler(namespace, nativeCore = {}, options = {}) {
+  if (!nativeCore || (typeof nativeCore !== "object" && typeof nativeCore !== "function")) {
+    throw new TypeError("nativeCore must be an object when creating a shared game timer scheduler");
+  }
+
+  const prefix = String(namespace || "").trim();
+  if (!prefix || prefix.includes("\\0")) {
+    throw new TypeError("game timer namespace cannot be empty");
+  }
+
+  let shared = sharedSchedulers.get(nativeCore);
+  if (!shared) {
+    shared = createGameTimerScheduler(nativeCore, options);
+    sharedSchedulers.set(nativeCore, shared);
+    process.once("exit", () => {
+      try { shared.shutdown(); } catch {}
+    });
+  }
+
+  const timers = new Map();
+
+  function namespacedKey(key) {
+    return prefix + ":" + String(key ?? "");
+  }
+
+  function schedule(key, deadlineAt, callback) {
+    const localKey = String(key ?? "");
+    if (!localKey.trim() || typeof callback !== "function") return false;
+    cancel(localKey);
+
+    const globalKey = namespacedKey(localKey);
+    const accepted = shared.schedule(globalKey, deadlineAt, metadata => {
+      timers.delete(localKey);
+      return callback({ ...metadata, key: localKey });
+    });
+    if (accepted) {
+      const handle = shared.timers.get(globalKey);
+      if (handle) timers.set(localKey, handle);
+    }
+    return accepted;
+  }
+
+  function cancel(key) {
+    const localKey = String(key ?? "");
+    const removed = shared.cancel(namespacedKey(localKey));
+    timers.delete(localKey);
+    return removed;
+  }
+
+  function clear() {
+    const keys = [...timers.keys()];
+    let removed = 0;
+    for (const key of keys) {
+      if (shared.cancel(namespacedKey(key))) removed++;
+    }
+    timers.clear();
+    return removed;
+  }
+
+  return {
+    schedule,
+    cancel,
+    clear,
+    // Clearing one service namespace must not stop the shared Rust worker.
+    shutdown: clear,
+    stats: () => shared.stats(),
+    get nativeEnabled() { return shared.nativeEnabled; },
+    get rustWakeEnabled() { return shared.rustWakeEnabled; },
+    timers
+  };
+}
+
+module.exports = {
+  createGameTimerScheduler,
+  createSharedGameTimerScheduler
+};

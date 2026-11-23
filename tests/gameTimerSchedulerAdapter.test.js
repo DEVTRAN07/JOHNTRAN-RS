@@ -3,7 +3,10 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const native = require("../native");
-const { createGameTimerScheduler } = require("../src/application/games/runtime/gameTimerScheduler");
+const {
+  createGameTimerScheduler,
+  createSharedGameTimerScheduler
+} = require("../src/application/games/runtime/gameTimerScheduler");
 
 function fakeClock() {
   let now = 10_000;
@@ -346,5 +349,60 @@ test("game timer adapter can delegate wakeups to the Rust background runtime", a
   } finally {
     if (guard) clearTimeout(guard);
     scheduler.shutdown();
+  }
+});
+
+test("Caro, Sâm, Tiến Lên and Nối Từ share one Rust timer registry without key collisions", t => {
+  if (typeof native.NativeGameTimerScheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const originalRuntimeFlag = process.env.JT_RUST_GAME_TIMER_RUNTIME;
+  process.env.JT_RUST_GAME_TIMER_RUNTIME = "0";
+  const clock = fakeClock();
+  const isolatedNative = Object.create(native);
+  const caro = createSharedGameTimerScheduler("caro", isolatedNative, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout
+  });
+  const sam = createSharedGameTimerScheduler("sam", isolatedNative);
+  const tlmn = createSharedGameTimerScheduler("tlmn", isolatedNative);
+  const noitu = createSharedGameTimerScheduler("command-noitu", isolatedNative);
+  const calls = [];
+
+  try {
+    assert.equal(caro.schedule("same-group", 11_000, () => calls.push("caro")), true);
+    assert.equal(sam.schedule("same-group", 11_000, () => calls.push("sam")), true);
+    assert.equal(tlmn.schedule("same-group", 11_000, () => calls.push("tlmn")), true);
+    assert.equal(noitu.schedule("same-group", 11_000, () => calls.push("noitu")), true);
+
+    const activeWakeups = clock.tasks.filter(timer => !timer.cleared);
+    assert.equal(activeWakeups.length, 1, "all games must share one real Node wakeup");
+    assert.equal(caro.timers.has("same-group"), true);
+    assert.equal(sam.timers.has("same-group"), true);
+    assert.equal(tlmn.timers.has("same-group"), true);
+    assert.equal(noitu.timers.has("same-group"), true);
+
+    assert.equal(caro.cancel("same-group"), true);
+    assert.equal(caro.timers.has("same-group"), false);
+    assert.equal(sam.timers.has("same-group"), true);
+    assert.equal(tlmn.timers.has("same-group"), true);
+    assert.equal(noitu.timers.has("same-group"), true);
+
+    clock.setNow(11_000);
+    clock.tasks.filter(timer => !timer.cleared).at(-1).callback();
+    assert.deepEqual(calls.sort(), ["noitu", "sam", "tlmn"]);
+    assert.equal(sam.timers.has("same-group"), false);
+    assert.equal(tlmn.timers.has("same-group"), false);
+    assert.equal(noitu.timers.has("same-group"), false);
+  } finally {
+    caro.clear();
+    sam.clear();
+    tlmn.clear();
+    noitu.clear();
+    if (originalRuntimeFlag === undefined) delete process.env.JT_RUST_GAME_TIMER_RUNTIME;
+    else process.env.JT_RUST_GAME_TIMER_RUNTIME = originalRuntimeFlag;
   }
 });

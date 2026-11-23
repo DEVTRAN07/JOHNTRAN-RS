@@ -2,7 +2,7 @@
 
 const engine = require("../../../domain/games/engines/samEngine");
 const nativeCore = require("../../../../native");
-const { createGameTimerScheduler } = require("../runtime/gameTimerScheduler");
+const { createSharedGameTimerScheduler } = require("../runtime/gameTimerScheduler");
 
 // Keep explicit monkey-patched engine hooks for older tests/integrations.
 // The normal production path never calls these JavaScript deal/white-hand routines.
@@ -23,7 +23,7 @@ const MOVE_TIMEOUT_MS = 60 * 1000;
 const LOBBY_TIMEOUT_MS = 5 * 60 * 1000;
 const roomsByThread = new Map();
 const roomsByCode = new Map();
-const timerScheduler = createGameTimerScheduler(nativeCore);
+const timerScheduler = createSharedGameTimerScheduler("sam", nativeCore);
 const timers = timerScheduler.timers;
 const previousWinners = new Map();
 

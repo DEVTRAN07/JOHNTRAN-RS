@@ -1,10 +1,10 @@
 "use strict";
 
-const { createGameTimerScheduler } = require("../runtime/gameTimerScheduler");
+const { createSharedGameTimerScheduler } = require("../runtime/gameTimerScheduler");
 
 function createTlmnRustAdapter(legacy, nativeCore) {
   const { roomsByGroup, roomsByCode } = legacy;
-  const timerScheduler = createGameTimerScheduler(nativeCore);
+  const timerScheduler = createSharedGameTimerScheduler("tlmn", nativeCore);
   const timers = timerScheduler.timers;
   const legacyRemoveRoom = legacy.removeRoom;
 

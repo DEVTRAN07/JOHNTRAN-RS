@@ -2,13 +2,13 @@
 
 const engine = require("../../../domain/games/engines/caroEngine");
 const nativeCore = require("../../../../native");
-const { createGameTimerScheduler } = require("../runtime/gameTimerScheduler");
+const { createSharedGameTimerScheduler } = require("../runtime/gameTimerScheduler");
 
 if (nativeCore.getCaroServiceDiagnostics().active) {
   const MOVE_TIMEOUT_MS = 60 * 1000;
   const LOBBY_TIMEOUT_MS = 5 * 60 * 1000;
   const sessions = new Map();
-  const timerScheduler = createGameTimerScheduler(nativeCore);
+  const timerScheduler = createSharedGameTimerScheduler("caro", nativeCore);
   const timers = timerScheduler.timers;
 
   function clearTimer(threadId) {
