@@ -124,6 +124,91 @@ test("Sâm Rust lobby timer rejects a replacement room with the same room code",
   }
 });
 
+test("Sâm turn and lobby timer deadlines are issued and validated by Rust", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Sâm service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const threadId = "sam-rust-timeout-deadline-" + Date.now();
+  const originalNow = Date.now;
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  const scheduled = [];
+  let now = 10_000;
+  let turnExpired = 0;
+  let lobbyExpired = 0;
+  Date.now = () => now;
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cleared: false, unref() {} };
+    scheduled.push(timer);
+    return timer;
+  };
+  global.clearTimeout = timer => { if (timer) timer.cleared = true; };
+
+  try {
+    const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+      id: "54329",
+      gameToken: "sam-rust-timeout-token-" + threadId,
+      now
+    });
+    assert.equal(created.ok, true);
+    assert.equal(game.join(threadId, "54329", { uid: "p2", name: "Player 2" }).ok, true);
+
+    let randomState = 0x41ac9e37;
+    const random = () => {
+      randomState = (Math.imul(randomState, 1_664_525) + 1_013_904_223) >>> 0;
+      return randomState / 0x1_0000_0000;
+    };
+    assert.equal(game.start(threadId, "p1", random).ok, true);
+    assert.equal(game.watchTurn(threadId, () => { turnExpired++; }, 60_000), true);
+    const firstTurnTimer = scheduled.at(-1);
+    assert.equal(firstTurnTimer.delay, 60_000);
+    const firstTurnDeadline = game.get(threadId).turnDeadlineAt;
+    assert.equal(firstTurnDeadline, now + 60_000);
+
+    firstTurnTimer.callback();
+    assert.equal(turnExpired, 0, "early timeout callback must be rejected");
+
+    assert.equal(game.watchTurn(threadId, () => { turnExpired++; }, 60_000), true);
+    const validTurnTimer = scheduled.at(-1);
+    const validTurnDeadline = game.get(threadId).turnDeadlineAt;
+    now = validTurnDeadline;
+    validTurnTimer.callback();
+    assert.equal(turnExpired, 1);
+
+    game.removeRoom(threadId);
+    const lobbyThread = threadId + "-lobby";
+    const lobbyCreated = game.create(lobbyThread, { uid: "p1", name: "Player 1" }, {
+      id: "54330",
+      gameToken: "sam-rust-timeout-lobby-" + lobbyThread,
+      now
+    });
+    assert.equal(lobbyCreated.ok, true);
+    assert.equal(game.watchLobby(lobbyThread, () => { lobbyExpired++; }, 60_000), true);
+    const lobbyTimer = scheduled.at(-1);
+    assert.equal(lobbyTimer.delay, 60_000);
+    const lobbyDeadline = game.get(lobbyThread).lobbyDeadlineAt;
+    assert.equal(lobbyDeadline, now + 60_000);
+
+    lobbyTimer.callback();
+    assert.equal(lobbyExpired, 0);
+    now = lobbyDeadline;
+    assert.equal(game.watchLobby(lobbyThread, () => { lobbyExpired++; }, 60_000), true);
+    const validLobbyTimer = scheduled.at(-1);
+    now = game.get(lobbyThread).lobbyDeadlineAt;
+    validLobbyTimer.callback();
+    assert.equal(lobbyExpired, 1);
+  } finally {
+    game.removeRoom(threadId);
+    game.removeRoom(threadId + "-lobby");
+    Date.now = originalNow;
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+
 test("Sâm service delegates room lifecycle and serialization to Rust", t => {
   const diagnostics = game.getNativeDiagnostics?.();
   if (!diagnostics?.active) {

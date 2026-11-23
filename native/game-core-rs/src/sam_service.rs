@@ -676,7 +676,11 @@ impl SamServiceStore {
                     "settled": false,
                     "createdAt": integer(&payload, "now", 0),
                     "startedAt": Value::Null,
-                    "finishedAt": Value::Null
+                    "finishedAt": Value::Null,
+                    "turnDeadlineAt": Value::Null,
+                    "_turnTimeoutToken": 0,
+                    "lobbyDeadlineAt": Value::Null,
+                    "_lobbyTimeoutToken": 0
                 });
                 self.save_room(room.clone());
                 Ok(json!({
@@ -757,6 +761,8 @@ impl SamServiceStore {
                 room["finishOrder"] = json!([]);
                 room["startedAt"] = json!(now_value(&payload));
                 room["status"] = json!("playing");
+                room["lobbyDeadlineAt"] = Value::Null;
+                room["turnDeadlineAt"] = Value::Null;
                 room["startCountdownAt"] = Value::Null;
                 room["startCountdownBy"] = Value::Null;
                 room["startCountdownMessage"] = Value::Null;
@@ -871,6 +877,41 @@ impl SamServiceStore {
                 self.save_room(room.clone());
                 Ok(success_room(&room, json!({ "ok": true })))
             }
+            "schedule_turn_timeout" => {
+                let Some(mut room) = self.rooms_by_thread.get(&thread_id).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if text(&room, "status") != "playing" {
+                    return Ok(Value::Null);
+                }
+                let uid = text(&room, "turnUid");
+                let room_id = text(&room, "id");
+                let game_token = text(&room, "gameToken");
+                if uid.is_empty() || room_id.is_empty() || game_token.is_empty() {
+                    return Ok(Value::Null);
+                }
+
+                let now = integer(&payload, "now", 0);
+                let timeout_ms = integer(&payload, "timeoutMs", 60_000).clamp(1, 3_600_000);
+                let deadline_at = now.saturating_add(timeout_ms);
+                let timeout_token = integer(&room, "_turnTimeoutToken", 0).saturating_add(1);
+                let turn_version = integer(&room, "_turnVersion", 0);
+                let played_count = integer(&room, "playedCount", 0);
+
+                room["turnDeadlineAt"] = json!(deadline_at);
+                room["_turnTimeoutToken"] = json!(timeout_token);
+                let saved = self.save_room(room);
+                Ok(json!({
+                    "room": saved,
+                    "expectedTurnUid": uid,
+                    "expectedRoomId": room_id,
+                    "expectedGameToken": game_token,
+                    "expectedTurnVersion": turn_version,
+                    "expectedPlayedCount": played_count,
+                    "deadlineAt": deadline_at,
+                    "timeoutToken": timeout_token
+                }))
+            }
             "validate_turn_timeout" => {
                 let Some(room) = self.rooms_by_thread.get(&thread_id) else {
                     return Ok(Value::Null);
@@ -884,7 +925,50 @@ impl SamServiceStore {
                     text(room, "turnUid") == text(&payload, "expectedTurnUid") &&
                     text(room, "id") == text(&payload, "expectedRoomId") &&
                     text(room, "gameToken") == text(&payload, "expectedGameToken");
-                Ok(if valid { room.clone() } else { Value::Null })
+                if !valid {
+                    return Ok(Value::Null);
+                }
+                if let Some(deadline) = payload.get("expectedDeadlineAt").and_then(Value::as_i64) {
+                    let actual_deadline = integer(room, "turnDeadlineAt", -1);
+                    let expected_token = integer(&payload, "expectedTimeoutToken", -1);
+                    let actual_token = integer(room, "_turnTimeoutToken", -2);
+                    if actual_deadline != deadline || expected_token < 0 ||
+                        actual_token != expected_token || integer(&payload, "now", 0) < deadline
+                    {
+                        return Ok(Value::Null);
+                    }
+                }
+                Ok(room.clone())
+            }
+            "schedule_lobby_timeout" => {
+                let Some(mut room) = self.rooms_by_thread.get(&thread_id).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if text(&room, "status") != "waiting" {
+                    return Ok(Value::Null);
+                }
+                let room_id = text(&room, "id");
+                let game_token = text(&room, "gameToken");
+                let created_at = integer(&room, "createdAt", 0);
+                if room_id.is_empty() || game_token.is_empty() {
+                    return Ok(Value::Null);
+                }
+
+                let now = integer(&payload, "now", 0);
+                let timeout_ms = integer(&payload, "timeoutMs", 300_000).clamp(1, 86_400_000);
+                let deadline_at = now.saturating_add(timeout_ms);
+                let timeout_token = integer(&room, "_lobbyTimeoutToken", 0).saturating_add(1);
+                room["lobbyDeadlineAt"] = json!(deadline_at);
+                room["_lobbyTimeoutToken"] = json!(timeout_token);
+                let saved = self.save_room(room);
+                Ok(json!({
+                    "room": saved,
+                    "expectedRoomId": room_id,
+                    "expectedGameToken": game_token,
+                    "expectedCreatedAt": created_at,
+                    "deadlineAt": deadline_at,
+                    "timeoutToken": timeout_token
+                }))
             }
             "validate_lobby_timeout" => {
                 let Some(room) = self.rooms_by_thread.get(&thread_id) else {
@@ -894,7 +978,20 @@ impl SamServiceStore {
                     text(room, "id") == text(&payload, "expectedRoomId") &&
                     text(room, "gameToken") == text(&payload, "expectedGameToken") &&
                     integer(room, "createdAt", 0) == integer(&payload, "expectedCreatedAt", -1);
-                Ok(if valid { room.clone() } else { Value::Null })
+                if !valid {
+                    return Ok(Value::Null);
+                }
+                if let Some(deadline) = payload.get("expectedDeadlineAt").and_then(Value::as_i64) {
+                    let actual_deadline = integer(room, "lobbyDeadlineAt", -1);
+                    let expected_token = integer(&payload, "expectedTimeoutToken", -1);
+                    let actual_token = integer(room, "_lobbyTimeoutToken", -2);
+                    if actual_deadline != deadline || expected_token < 0 ||
+                        actual_token != expected_token || integer(&payload, "now", 0) < deadline
+                    {
+                        return Ok(Value::Null);
+                    }
+                }
+                Ok(room.clone())
             }
             "timeout_turn" => {
                 let Some(mut room) = self.rooms_by_thread.get(&thread_id).cloned() else {
@@ -1252,6 +1349,114 @@ mod tests {
             store.execute("get", json!({"threadId":"sam-deal-guard"})).unwrap()["status"],
             "waiting"
         );
+    }
+
+    #[test]
+    fn turn_timeout_ticket_rejects_early_and_replaced_callbacks() {
+        let mut store = SamServiceStore::default();
+        start_room(&mut store, "sam-timeout-ticket", "12346");
+
+        let first = store.execute("schedule_turn_timeout", json!({
+            "threadId":"sam-timeout-ticket",
+            "now":10_000,
+            "timeoutMs":60_000
+        })).unwrap();
+        assert_eq!(first["deadlineAt"], 70_000);
+        let early = store.execute("validate_turn_timeout", json!({
+            "threadId":"sam-timeout-ticket",
+            "expectedTurnUid":first["expectedTurnUid"],
+            "expectedRoomId":first["expectedRoomId"],
+            "expectedGameToken":first["expectedGameToken"],
+            "expectedTurnVersion":first["expectedTurnVersion"],
+            "expectedPlayedCount":first["expectedPlayedCount"],
+            "expectedDeadlineAt":first["deadlineAt"],
+            "expectedTimeoutToken":first["timeoutToken"],
+            "now":69_999
+        })).unwrap();
+        assert!(early.is_null());
+
+        let second = store.execute("schedule_turn_timeout", json!({
+            "threadId":"sam-timeout-ticket",
+            "now":20_000,
+            "timeoutMs":60_000
+        })).unwrap();
+        assert_ne!(first["timeoutToken"], second["timeoutToken"]);
+        let stale = store.execute("validate_turn_timeout", json!({
+            "threadId":"sam-timeout-ticket",
+            "expectedTurnUid":first["expectedTurnUid"],
+            "expectedRoomId":first["expectedRoomId"],
+            "expectedGameToken":first["expectedGameToken"],
+            "expectedTurnVersion":first["expectedTurnVersion"],
+            "expectedPlayedCount":first["expectedPlayedCount"],
+            "expectedDeadlineAt":first["deadlineAt"],
+            "expectedTimeoutToken":first["timeoutToken"],
+            "now":70_000
+        })).unwrap();
+        assert!(stale.is_null());
+
+        let valid = store.execute("validate_turn_timeout", json!({
+            "threadId":"sam-timeout-ticket",
+            "expectedTurnUid":second["expectedTurnUid"],
+            "expectedRoomId":second["expectedRoomId"],
+            "expectedGameToken":second["expectedGameToken"],
+            "expectedTurnVersion":second["expectedTurnVersion"],
+            "expectedPlayedCount":second["expectedPlayedCount"],
+            "expectedDeadlineAt":second["deadlineAt"],
+            "expectedTimeoutToken":second["timeoutToken"],
+            "now":80_000
+        })).unwrap();
+        assert_eq!(valid["status"], "playing");
+    }
+
+    #[test]
+    fn lobby_timeout_ticket_rejects_early_and_replaced_callbacks() {
+        let mut store = SamServiceStore::default();
+        create_room(&mut store, "sam-lobby-timeout-ticket", "12347");
+
+        let first = store.execute("schedule_lobby_timeout", json!({
+            "threadId":"sam-lobby-timeout-ticket",
+            "now":10_000,
+            "timeoutMs":60_000
+        })).unwrap();
+        assert_eq!(first["deadlineAt"], 70_000);
+        let early = store.execute("validate_lobby_timeout", json!({
+            "threadId":"sam-lobby-timeout-ticket",
+            "expectedRoomId":first["expectedRoomId"],
+            "expectedGameToken":first["expectedGameToken"],
+            "expectedCreatedAt":first["expectedCreatedAt"],
+            "expectedDeadlineAt":first["deadlineAt"],
+            "expectedTimeoutToken":first["timeoutToken"],
+            "now":69_999
+        })).unwrap();
+        assert!(early.is_null());
+
+        let second = store.execute("schedule_lobby_timeout", json!({
+            "threadId":"sam-lobby-timeout-ticket",
+            "now":20_000,
+            "timeoutMs":60_000
+        })).unwrap();
+        assert_ne!(first["timeoutToken"], second["timeoutToken"]);
+        let stale = store.execute("validate_lobby_timeout", json!({
+            "threadId":"sam-lobby-timeout-ticket",
+            "expectedRoomId":first["expectedRoomId"],
+            "expectedGameToken":first["expectedGameToken"],
+            "expectedCreatedAt":first["expectedCreatedAt"],
+            "expectedDeadlineAt":first["deadlineAt"],
+            "expectedTimeoutToken":first["timeoutToken"],
+            "now":70_000
+        })).unwrap();
+        assert!(stale.is_null());
+
+        let valid = store.execute("validate_lobby_timeout", json!({
+            "threadId":"sam-lobby-timeout-ticket",
+            "expectedRoomId":second["expectedRoomId"],
+            "expectedGameToken":second["expectedGameToken"],
+            "expectedCreatedAt":second["expectedCreatedAt"],
+            "expectedDeadlineAt":second["deadlineAt"],
+            "expectedTimeoutToken":second["timeoutToken"],
+            "now":80_000
+        })).unwrap();
+        assert_eq!(valid["status"], "waiting");
     }
 
     #[test]
