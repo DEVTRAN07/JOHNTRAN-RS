@@ -375,6 +375,19 @@ function tryResolveHttpRequestPolicy(args = []) {
   }
 }
 
+function getCooldownManagerDiagnostics() {
+  const managerClass = domainCoreNative.ok
+    ? domainCoreNative.mod.NativeCooldownManager
+    : null;
+  const enabled = process.env.JT_RUST_COOLDOWN_MANAGER === "1";
+  return {
+    loaded: domainCoreNative.ok && typeof managerClass === "function",
+    enabled,
+    active: enabled && typeof managerClass === "function",
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
+
 function getRateLimiterDiagnostics() {
   const limiterClass = domainCoreNative.ok
     ? domainCoreNative.mod.NativeSlidingWindowLimiter
@@ -1393,6 +1406,8 @@ const nativeApi = {
   tryResolveHttpRequestPolicy,
   getHttpRequestPolicyDiagnostics,
   NativeSlidingWindowLimiter: domainCoreNative.ok ? domainCoreNative.mod.NativeSlidingWindowLimiter : null,
+  NativeCooldownManager: domainCoreNative.ok ? domainCoreNative.mod.NativeCooldownManager : null,
+  getCooldownManagerDiagnostics,
   getRateLimiterDiagnostics,
   __test: { parseCommandFallback },
   nativeAvailable: {
