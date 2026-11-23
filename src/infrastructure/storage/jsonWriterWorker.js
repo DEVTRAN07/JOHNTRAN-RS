@@ -403,6 +403,7 @@ function drainNativeMessageQueue() {
   }
   if (!acquired) return;
 
+  void (async () => {
     while (nativeMessageQueue) {
       let ticket;
       try {
