@@ -86,6 +86,7 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
   }
 
   function dispatchDue(items) {
+    const ready = [];
     for (const item of items) {
       const key = String(item?.key ?? "");
       const generation = Number(item?.generation);
@@ -94,8 +95,12 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
 
       entries.delete(key);
       markHandleCleared(entry);
-      invoke(entry, generation);
+      ready.push({ entry, generation });
     }
+
+    // Do not run user callbacks until all due tickets have been removed from
+    // the JS mirror. One callback may schedule a new deadline during dispatch.
+    for (const item of ready) invoke(item.entry, item.generation);
   }
 
   function nextDelay(nowValue) {

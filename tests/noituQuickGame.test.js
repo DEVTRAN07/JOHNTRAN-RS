@@ -89,20 +89,24 @@ test("an obsolete quick-game timer cannot replace the new game's timer", async (
   try {
     quick.start(threadId, "p1", "Old Player");
     command._test.scheduleQuickNoituExpiry(api, event, threadId);
-    const oldTimer = scheduled.at(-1);
+    const oldTimer = command._test.quickNoituTimers.get(threadId);
+    const oldWake = scheduled.at(-1);
 
     quick.finish(threadId);
     quick.start(threadId, "p2", "New Player");
     command._test.scheduleQuickNoituExpiry(api, { ...event, data: { uidFrom: "p2" } }, threadId);
-    const newTimer = scheduled.at(-1);
+    const newTimer = command._test.quickNoituTimers.get(threadId);
+    const newWake = scheduled.at(-1);
     const newSession = quick.get(threadId);
 
-    await oldTimer.callback();
+    oldTimer.callback();
+    oldWake.callback();
 
     assert.equal(quick.get(threadId), newSession, "the new quick game must remain active");
     assert.equal(command._test.quickNoituTimers.get(threadId), newTimer,
-      "the stale callback must not replace the new timer");
-    assert.equal(newTimer.cleared, false, "the active game's timer must remain scheduled");
+      "the stale callback must not replace the new timer handle");
+    assert.equal(newTimer.cleared, false, "the active game's virtual timer must remain scheduled");
+    assert.equal(newWake.cleared, false, "the active game's physical wakeup must remain scheduled");
   } finally {
     command._test.clearQuickNoituTimer(threadId);
     quick.finish(threadId);

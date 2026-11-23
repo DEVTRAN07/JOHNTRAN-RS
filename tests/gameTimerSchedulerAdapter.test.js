@@ -14,7 +14,11 @@ function fakeClock() {
     setNow(value) { now = value; },
     tasks,
     setTimeout(callback, delay) {
-      const timer = { id: nextId++, callback, delay, cleared: false, unref() {} };
+      const timer = { id: nextId++, delay, cleared: false, unref() {} };
+      timer.callback = () => {
+        timer.cleared = true;
+        callback();
+      };
       tasks.push(timer);
       return timer;
     },
@@ -136,6 +140,48 @@ test("game timer registry multiplexes many deadlines through one Node wakeup", t
     assert.deepEqual(calls, ["c", "b", "a"]);
     assert.equal(scheduler.stats().active, 0);
     assert.equal(scheduler.stats().armed, 0);
+  } finally {
+    scheduler.clear();
+  }
+});
+
+test("Rust timer registry stays enabled when a due callback schedules another timer", t => {
+  if (typeof native.NativeGameTimerScheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const clock = fakeClock();
+  const calls = [];
+  const scheduler = createGameTimerScheduler(native, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout
+  });
+
+  try {
+    scheduler.schedule("due-a", 11_000, () => {
+      calls.push("a");
+      assert.equal(scheduler.schedule("future", 12_000, () => calls.push("future")), true);
+    });
+    scheduler.schedule("due-b", 11_000, () => calls.push("b"));
+
+    const wake = clock.tasks.filter(timer => !timer.cleared).at(-1);
+    assert.equal(scheduler.stats().armed, 1);
+    clock.setNow(11_000);
+    wake.callback();
+
+    assert.deepEqual(calls, ["a", "b"]);
+    assert.equal(scheduler.nativeEnabled, true,
+      "all due tickets must be removed from both registries before callbacks run");
+    assert.equal(scheduler.stats().active, 1);
+    assert.equal(scheduler.stats().armed, 1);
+
+    const nextWake = clock.tasks.filter(timer => !timer.cleared).at(-1);
+    clock.setNow(12_000);
+    nextWake.callback();
+    assert.deepEqual(calls, ["a", "b", "future"]);
+    assert.equal(scheduler.stats().active, 0);
   } finally {
     scheduler.clear();
   }
