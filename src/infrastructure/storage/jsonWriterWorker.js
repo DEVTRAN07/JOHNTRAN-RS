@@ -14,6 +14,7 @@ const RETRY_MAX_MS = 30000;
 
 let data = {};
 let nativeWriter = null;
+let nativeScheduler = null;
 let initialized = false;
 let startupQueue = [];
 let messageChain = Promise.resolve();
@@ -42,8 +43,41 @@ function send(message) {
   try { parentPort.postMessage(message); } catch { /* parent is shutting down */ }
 }
 
+function disableNativeScheduler() {
+  if (!nativeScheduler) return;
+  try { consecutiveFailures = nativeScheduler.retryCount(); } catch { /* best effort */ }
+  nativeScheduler = null;
+  send({ type: "scheduler-mode", rustScheduler: false });
+}
+
+function nextRetryDelay() {
+  if (nativeScheduler) {
+    try {
+      return nativeScheduler.scheduleRetry(Date.now());
+    } catch {
+      disableNativeScheduler();
+    }
+  }
+  consecutiveFailures++;
+  return Math.min(RETRY_BASE_MS * (2 ** (consecutiveFailures - 1)), RETRY_MAX_MS);
+}
+
+function flushSucceeded() {
+  consecutiveFailures = 0;
+  try { nativeScheduler?.flushSucceeded(); } catch { disableNativeScheduler(); }
+}
+
 async function initialize() {
   try {
+    if (process.env.JT_RUST_STORAGE_SCHEDULER !== "0" &&
+        typeof nativeCore.NativeJsonWriterScheduler === "function") {
+      nativeScheduler = new nativeCore.NativeJsonWriterScheduler(
+        FLUSH_DELAY_MS,
+        RETRY_BASE_MS,
+        RETRY_MAX_MS
+      );
+    }
+
     if (process.env.JT_RUST_STORAGE_SCHEMA !== "0" &&
         typeof nativeCore.NativeJsonStoreWriter === "function") {
       nativeWriter = new nativeCore.NativeJsonStoreWriter(file, tables);
@@ -52,7 +86,8 @@ async function initialize() {
         type: "ready",
         ok: true,
         entries: nativeWriter.entryCount(),
-        rustWriter: true
+        rustWriter: true,
+        rustScheduler: Boolean(nativeScheduler)
       });
     } else {
       let parsed = {};
@@ -68,7 +103,8 @@ async function initialize() {
         type: "ready",
         ok: true,
         entries: Object.keys(data).length,
-        rustWriter: false
+        rustWriter: false,
+        rustScheduler: Boolean(nativeScheduler)
       });
     }
 
@@ -81,12 +117,41 @@ async function initialize() {
   }
 }
 
-function scheduleFlush(delayMs = FLUSH_DELAY_MS) {
+function scheduleFlush(delayMs = undefined, mode = "debounce") {
   if (flushTimer) return;
+
+  let delay = Number(delayMs);
+  if (nativeScheduler) {
+    try {
+      if (mode === "debounce") {
+        delay = nativeScheduler.scheduleDebounce(Date.now());
+      } else if (mode === "remaining") {
+        delay = nativeScheduler.remainingDelay(Date.now());
+      }
+    } catch {
+      disableNativeScheduler();
+    }
+  }
+  if (!Number.isFinite(delay) || delay <= 0) delay = FLUSH_DELAY_MS;
+
   flushTimer = setTimeout(() => {
     flushTimer = null;
+    if (nativeScheduler) {
+      try {
+        const now = Date.now();
+        if (!nativeScheduler.takeIfDue(now)) {
+          const remaining = nativeScheduler.remainingDelay(now);
+          if (remaining > 0) {
+            scheduleFlush(remaining, "remaining");
+            return;
+          }
+        }
+      } catch {
+        disableNativeScheduler();
+      }
+    }
     void flushSnapshot().catch(() => {});
-  }, Math.max(1, Number(delayMs) || 1));
+  }, Math.max(1, delay));
   flushTimer.unref?.();
 }
 
@@ -114,9 +179,9 @@ function flushSnapshot() {
       serialized = JSON.stringify(data, null, 2);
     } catch (error) {
       lastError = error?.message || String(error);
-      consecutiveFailures++;
+      const retryDelay = nextRetryDelay();
       reportFlush(false, snapshotRevision, Date.now() - startedAt, error);
-      scheduleFlush(Math.min(RETRY_BASE_MS * (2 ** (consecutiveFailures - 1)), RETRY_MAX_MS));
+      scheduleFlush(retryDelay, "remaining");
       return Promise.reject(error);
     }
   }
@@ -153,16 +218,16 @@ function flushSnapshot() {
       if (!nativeWriter) {
         persistedRevision = Math.max(persistedRevision, snapshotRevision);
       }
-      consecutiveFailures = 0;
+      flushSucceeded();
       lastError = null;
       reportFlush(true, snapshotRevision, Date.now() - startedAt);
       return true;
     } catch (error) {
       lastError = error?.message || String(error);
-      consecutiveFailures++;
+      const retryDelay = nextRetryDelay();
       try { await fs.unlink(tempFile); } catch { /* best effort */ }
       reportFlush(false, snapshotRevision, Date.now() - startedAt, error);
-      scheduleFlush(Math.min(RETRY_BASE_MS * (2 ** (consecutiveFailures - 1)), RETRY_MAX_MS));
+      scheduleFlush(retryDelay, "remaining");
       throw error;
     }
   })().finally(() => {

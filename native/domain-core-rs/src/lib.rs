@@ -201,6 +201,161 @@ impl NativeJsonStoreWriter {
 
 
 #[napi]
+pub struct NativeJsonWriterScheduler {
+    debounce_ms: f64,
+    retry_base_ms: f64,
+    retry_max_ms: f64,
+    due_at_ms: Option<f64>,
+    consecutive_failures: u32,
+}
+
+#[napi]
+impl NativeJsonWriterScheduler {
+    #[napi(constructor)]
+    pub fn new(debounce_ms: f64, retry_base_ms: f64, retry_max_ms: f64) -> Self {
+        let debounce_ms = if debounce_ms.is_finite() && debounce_ms > 0.0 {
+            debounce_ms.max(1.0)
+        } else {
+            400.0
+        };
+        let retry_base_ms = if retry_base_ms.is_finite() && retry_base_ms > 0.0 {
+            retry_base_ms.max(1.0)
+        } else {
+            1_000.0
+        };
+        let requested_max = if retry_max_ms.is_finite() && retry_max_ms > 0.0 {
+            retry_max_ms
+        } else {
+            30_000.0
+        };
+
+        Self {
+            debounce_ms,
+            retry_base_ms,
+            retry_max_ms: requested_max.max(retry_base_ms),
+            due_at_ms: None,
+            consecutive_failures: 0,
+        }
+    }
+
+    fn safe_now(now_ms: f64) -> f64 {
+        if now_ms.is_finite() { now_ms } else { 0.0 }
+    }
+
+    fn schedule_at(&mut self, now_ms: f64, delay_ms: f64) -> f64 {
+        let now = Self::safe_now(now_ms);
+        if let Some(due_at) = self.due_at_ms {
+            return (due_at - now).max(1.0);
+        }
+
+        let delay = if delay_ms.is_finite() && delay_ms > 0.0 {
+            delay_ms
+        } else {
+            1.0
+        };
+        self.due_at_ms = Some(now + delay);
+        delay
+    }
+
+    #[napi(js_name = "scheduleDebounce")]
+    pub fn schedule_debounce(&mut self, now_ms: f64) -> f64 {
+        self.schedule_at(now_ms, self.debounce_ms)
+    }
+
+    #[napi(js_name = "scheduleRetry")]
+    pub fn schedule_retry(&mut self, now_ms: f64) -> f64 {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let exponent = self.consecutive_failures.saturating_sub(1).min(30) as i32;
+        let delay = (self.retry_base_ms * 2.0_f64.powi(exponent))
+            .min(self.retry_max_ms);
+        self.schedule_at(now_ms, delay)
+    }
+
+    #[napi(js_name = "takeIfDue")]
+    pub fn take_if_due(&mut self, now_ms: f64) -> bool {
+        let now = Self::safe_now(now_ms);
+        match self.due_at_ms {
+            Some(due_at) if now >= due_at => {
+                self.due_at_ms = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[napi(js_name = "remainingDelay")]
+    pub fn remaining_delay(&self, now_ms: f64) -> f64 {
+        let now = Self::safe_now(now_ms);
+        self.due_at_ms
+            .map(|due_at| (due_at - now).max(1.0))
+            .unwrap_or(0.0)
+    }
+
+    #[napi(js_name = "flushSucceeded")]
+    pub fn flush_succeeded(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    #[napi(js_name = "retryCount")]
+    pub fn retry_count(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    #[napi]
+    pub fn reset(&mut self) {
+        self.due_at_ms = None;
+        self.consecutive_failures = 0;
+    }
+}
+
+#[cfg(test)]
+mod json_writer_scheduler_tests {
+    use super::*;
+
+    #[test]
+    fn debounce_keeps_the_first_deadline_and_rejects_early_callbacks() {
+        let mut scheduler = NativeJsonWriterScheduler::new(400.0, 1_000.0, 30_000.0);
+        assert_eq!(scheduler.schedule_debounce(100.0), 400.0);
+        assert_eq!(scheduler.schedule_debounce(250.0), 250.0);
+        assert!(!scheduler.take_if_due(499.0));
+        assert_eq!(scheduler.remaining_delay(499.0), 1.0);
+        assert!(scheduler.take_if_due(500.0));
+        assert_eq!(scheduler.remaining_delay(500.0), 0.0);
+        assert!(!scheduler.take_if_due(501.0));
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded_and_resets_after_a_successful_flush() {
+        let mut scheduler = NativeJsonWriterScheduler::new(400.0, 1_000.0, 5_000.0);
+        assert_eq!(scheduler.schedule_retry(0.0), 1_000.0);
+        assert_eq!(scheduler.schedule_retry(100.0), 900.0);
+        assert_eq!(scheduler.retry_count(), 2);
+        assert!(scheduler.take_if_due(1_000.0));
+
+        assert_eq!(scheduler.schedule_retry(1_000.0), 4_000.0);
+        assert_eq!(scheduler.schedule_retry(1_001.0), 3_999.0);
+        assert_eq!(scheduler.retry_count(), 4);
+        assert!(scheduler.take_if_due(5_000.0));
+
+        assert_eq!(scheduler.schedule_retry(5_000.0), 5_000.0);
+        assert!(scheduler.take_if_due(10_000.0));
+        scheduler.flush_succeeded();
+        assert_eq!(scheduler.retry_count(), 0);
+        assert_eq!(scheduler.schedule_retry(10_000.0), 1_000.0);
+    }
+
+    #[test]
+    fn reset_clears_due_time_and_failure_history() {
+        let mut scheduler = NativeJsonWriterScheduler::new(400.0, 1_000.0, 30_000.0);
+        scheduler.schedule_retry(10.0);
+        scheduler.reset();
+        assert_eq!(scheduler.retry_count(), 0);
+        assert_eq!(scheduler.remaining_delay(10.0), 0.0);
+        assert_eq!(scheduler.schedule_debounce(10.0), 400.0);
+    }
+}
+
+#[napi]
 pub fn storage_serialize_store_pretty(data: Value) -> napi::Result<String> {
     serde_json::to_string_pretty(&data)
         .map_err(|error| napi::Error::from_reason(format!("serialize JSON store: {error}")))

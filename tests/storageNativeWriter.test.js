@@ -80,6 +80,31 @@ test("Rust JSON writer applies sequenced mutations and advances persisted revisi
   }
 });
 
+test("Rust JSON writer scheduler preserves debounce and retry backoff boundaries", t => {
+  const Scheduler = native.NativeJsonWriterScheduler;
+  if (typeof Scheduler !== "function") {
+    t.skip("Rust JSON writer scheduler addon is not built");
+    return;
+  }
+
+  const scheduler = new Scheduler(400, 1_000, 5_000);
+  assert.equal(scheduler.scheduleDebounce(100), 400);
+  assert.equal(scheduler.scheduleDebounce(250), 250);
+  assert.equal(scheduler.takeIfDue(499), false);
+  assert.equal(scheduler.remainingDelay(499), 1);
+  assert.equal(scheduler.takeIfDue(500), true);
+
+  assert.equal(scheduler.scheduleRetry(1_000), 1_000);
+  assert.equal(scheduler.scheduleRetry(1_100), 900);
+  assert.equal(scheduler.retryCount(), 2);
+  assert.equal(scheduler.takeIfDue(2_000), true);
+  assert.equal(scheduler.scheduleRetry(2_000), 4_000);
+  assert.equal(scheduler.takeIfDue(6_000), true);
+  scheduler.flushSucceeded();
+  assert.equal(scheduler.retryCount(), 0);
+  assert.equal(scheduler.scheduleRetry(6_000), 1_000);
+});
+
 test("Rust JSON writer exports a snapshot for compatibility fallback", t => {
   const diagnostics = native.getStorageSchemaDiagnostics?.();
   if (!diagnostics?.active || typeof native.NativeJsonStoreWriter !== "function") {
