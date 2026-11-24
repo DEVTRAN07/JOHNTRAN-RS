@@ -58,24 +58,29 @@ impl ThreadQueueState {
                 "started": null
             }).to_string();
         };
-        let Some(lane) = self.lanes.get_mut(&thread_id) else {
-            return json!({
-                "ok": false,
-                "reason": "thread-lane-missing",
-                "started": null
-            }).to_string();
+        let next = {
+            let Some(lane) = self.lanes.get_mut(&thread_id) else {
+                return json!({
+                    "ok": false,
+                    "reason": "thread-lane-missing",
+                    "started": null
+                }).to_string();
+            };
+            if lane.active.as_deref() != Some(task_id) {
+                return json!({
+                    "ok": false,
+                    "reason": "task-not-active",
+                    "started": null
+                }).to_string();
+            }
+            lane.pending.pop_front()
         };
-        if lane.active.as_deref() != Some(task_id) {
-            return json!({
-                "ok": false,
-                "reason": "task-not-active",
-                "started": null
-            }).to_string();
-        }
 
         self.task_threads.remove(task_id);
-        if let Some(next) = lane.pending.pop_front() {
-            lane.active = Some(next.clone());
+        if let Some(next) = next {
+            if let Some(lane) = self.lanes.get_mut(&thread_id) {
+                lane.active = Some(next.clone());
+            }
             json!({ "ok": true, "threadId": thread_id, "started": next }).to_string()
         } else {
             self.lanes.remove(&thread_id);
