@@ -529,7 +529,7 @@ function benchmarkRecoveryResourcePolicy() {
   }
 }
 
-async function benchmarkJobQueueScheduler() {
+function benchmarkJobQueueScheduler() {
   const Native = nativeCore.NativeJobQueueScheduler;
   if (typeof Native !== "function") return { available: false };
   const rounds = 200;
@@ -577,7 +577,7 @@ async function benchmarkJobQueueScheduler() {
   };
 }
 
-function benchmarkTopchatCommandFilter() {
+async function benchmarkTopchatCommandFilter() {
   const counter = require("../plugins/events/topchatCounter");
   const { ThreadType } = require("zalo-client");
   const threadId = "hotpath-command-filter-benchmark";
