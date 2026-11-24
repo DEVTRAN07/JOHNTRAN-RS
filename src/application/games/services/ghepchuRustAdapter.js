@@ -41,15 +41,17 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
     return next;
   }
 
-  function get(threadId) {
+  function get(threadId, options = {}) {
     const key = String(threadId || "");
     if (!key) return null;
+    const cached = sessions.get(key);
+    if (cached && options?.refresh !== true) return cached;
     const raw = invoke("get", { threadId: key });
     if (!raw) {
       sessions.delete(key);
       return null;
     }
-    return applySession(raw);
+    return applySession(raw, cached || null);
   }
 
   function remainingSeconds(session, now = Date.now()) {

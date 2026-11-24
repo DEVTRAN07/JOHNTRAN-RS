@@ -558,6 +558,12 @@ test("Ghép Chữ hot lifecycle actions do not pre-read the Rust session", async
     assert.equal(started.ok, true);
     const sameSession = started.session;
 
+    assert.equal(game.get(threadId), sameSession);
+    assert.equal(game.get(threadId), sameSession);
+    sameSession.replyPending = true;
+    assert.equal(game.get(threadId).replyPending, true);
+    sameSession.replyPending = false;
+
     assert.equal(game.updatePlayerProfile(threadId, "Updated Player", "https://example.com/a.png"), sameSession);
     assert.equal(game.setReplyPending(threadId, true), true);
     assert.equal(game.setReplyPending(threadId, false), true);

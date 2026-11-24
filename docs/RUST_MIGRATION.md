@@ -429,3 +429,10 @@ Node regression kiểm tra default-on và hai opt-out. Integration regression hi
 Rust `GhepchuServiceStore` tự kiểm tra session, player, status và sessionToken trong `begin_submit/begin_skip/finish/stop`. Adapter nay dùng snapshot đã cache làm target giữ object identity; response mới từ Rust là nguồn quyết định. `submit/skip/finish/stop` không còn gọi `get` trước mutation. `updatePlayerProfile/setReplyPending` dùng cache trước và chỉ đọc Rust khi cache chưa có.
 
 Regression test đo operation `get` trong chuỗi update profile, reply pending, submit, skip, finish và stop: với session vừa tạo/cached, số lần pre-read bằng 0. Rust vẫn xác minh token/trạng thái; JS chỉ giữ Map-compatible object để các trường phụ do command layer gắn vào không bị mất.
+
+
+## Cập nhật 24-11-2026 — Ghép Chữ đọc session từ cache trước
+
+`ghepchuRustAdapter.get(threadId)` nay trả về đúng object đã được đồng bộ trong Map-compatible cache; chỉ gọi Rust khi cache miss hoặc truyền `{ refresh: true }`. Vì toàn bộ state transition production đi qua adapter và `applySession` cập nhật cache sau response Rust, các lần đọc liên tiếp không cần thêm N-API/JSON deserialize. Các thuộc tính tương thích mà plugin cũ gắn trực tiếp lên session (ví dụ `replyPending`) cũng không bị ghi đè chỉ vì một lệnh get.
+
+Regression test xác nhận repeated get dùng cùng object, giữ local compatibility flags và hot lifecycle vẫn không gọi operation Rust `get`.
