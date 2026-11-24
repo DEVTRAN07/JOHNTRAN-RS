@@ -143,7 +143,7 @@ mod tests {
                 "months":{"2026-11":{"gc":11,"all":20}}
             }}},
             {"userId":"c","data":{"noitu":{
-                "points":30,"modes":{"gc":30},
+                "points":30,"modes":{"q":30},
                 "months":{"2026-10":{"gc":30,"all":30}}
             }}}
         ]);
