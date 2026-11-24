@@ -8,6 +8,15 @@ const game = require("../../core/runtime/services/games/caroService");
 const workerRender = require("../../core/canvas/workerRender");
 const { sendStyledRawMessage } = require("../../core/message");
 const { extractPlainText, safePrimitiveString } = require("../../core/runtime/plainText");
+const { runThreadQueue } = require("../../src/application/events/threadQueue");
+
+function runCaroAction(context, operation) {
+  const threadId = safePrimitiveString(context?.event?.threadId);
+  if (!threadId || typeof operation !== "function") {
+    return Promise.resolve().then(() => operation?.());
+  }
+  return runThreadQueue("caro:" + threadId, operation);
+}
 
 function safeEventName(event, fallback = "Người chơi") {
   return safePrimitiveString(event?.data?.dName) ||
@@ -683,7 +692,9 @@ async function handleIncoming(context = {}) {
   const explicitChoice = /^(?:ch[oọ]n\s*)[12]$/u.test(lower);
   if (mode && (hasPendingChoice || explicitChoice)) {
     clearModeSelection(threadId, uid);
-    return module.exports.run({ ...context, args: [mode] });
+    // Already running inside this group's Caro queue; call the body directly
+    // to avoid enqueuing behind ourselves and deadlocking the lane.
+    return runCommand({ ...context, args: [mode] });
   }
 
   return false;
@@ -762,7 +773,7 @@ async function resetScores(Users, mode, allUsers, requesterUid) {
   return userIds.length;
 }
 
-module.exports.run = async function ({ args = [], api, event, Users, Threads }) {
+async function runCommand({ args = [], api, event, Users, Threads }) {
   const uid = safePrimitiveString(event?.data?.uidFrom);
   const threadId = safePrimitiveString(event?.threadId);
   const prefix = safeCommandPrefix("/");
@@ -921,10 +932,20 @@ module.exports.run = async function ({ args = [], api, event, Users, Threads }) 
   }
 
   return send(api, event, help(prefix));
-};
+}
 
-module.exports.handleIncoming = handleIncoming;
+module.exports.run = context => runCaroAction(
+  context,
+  () => runCommand(context || {})
+);
+
+module.exports.handleIncoming = context => runCaroAction(
+  context,
+  () => handleIncoming(context || {})
+);
+
 module.exports._test = {
+  runCaroAction,
   normalizeCaro,
   renderBoard,
   boardCaption,

@@ -833,3 +833,49 @@ test("Caro Rust service owns PvP and Solo state transitions", {
   assert.equal(game.get(soloThread).turnUid, "rust-human");
   assert.equal(game.finish(soloThread), true);
 });
+
+
+test("Caro command and incoming actions share a FIFO Rust lane per group", async () => {
+  const threadQueue = require("../src/application/events/threadQueue");
+  const threadId = "caro-rust-action-lane-" + process.pid;
+  const order = [];
+  let releaseFirst;
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+
+  const incoming = caroCommand._test.runCaroAction(
+    { event: { threadId } },
+    async () => {
+      order.push("incoming:start");
+      await gate;
+      order.push("incoming:end");
+    }
+  );
+  const command = caroCommand._test.runCaroAction(
+    { event: { threadId } },
+    async () => { order.push("command"); }
+  );
+  const otherGroup = caroCommand._test.runCaroAction(
+    { event: { threadId: threadId + ":other" } },
+    async () => { order.push("other-group"); }
+  );
+
+  await otherGroup;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(order, ["incoming:start", "other-group"],
+    "another group must proceed while this group's Caro action is active");
+
+  releaseFirst();
+  await Promise.all([incoming, command]);
+  assert.deepEqual(order, [
+    "incoming:start",
+    "other-group",
+    "incoming:end",
+    "command"
+  ], "command and incoming moves for one group must stay FIFO");
+
+  const diagnostics = threadQueue.getNativeDiagnostics();
+  if (diagnostics.active) {
+    assert.equal(diagnostics.queuedThreads, 0);
+    assert.equal(diagnostics.queuedTasks, 0);
+  }
+});
