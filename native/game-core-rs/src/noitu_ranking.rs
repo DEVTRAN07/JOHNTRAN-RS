@@ -103,6 +103,68 @@ pub(crate) fn leaderboard(rows: &Value, mode: &str, month: Option<&str>) -> Valu
 }
 
 
+
+pub(crate) fn add_score(
+    data: &Value,
+    points: &Value,
+    mode: &str,
+    month_key: &str,
+    add_move: bool,
+    add_bot_win: bool,
+) -> Value {
+    let mut updated_data = data.as_object().cloned().unwrap_or_default();
+    let mut profile = updated_data.get("noitu")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let delta = number_or_zero(Some(points)).max(0.0);
+    let total = number_or_zero(profile.get("points")).max(0.0);
+    profile.insert("points".to_string(), json!(total + delta));
+
+    if add_move {
+        let moves = number_or_zero(profile.get("moves")).max(0.0);
+        profile.insert("moves".to_string(), json!(moves + 1.0));
+    }
+    if add_bot_win {
+        let wins = number_or_zero(profile.get("botWins")).max(0.0);
+        profile.insert("botWins".to_string(), json!(wins + 1.0));
+    }
+
+    if !mode.is_empty() && mode != "all" {
+        let mut modes = profile.get("modes")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mode_total = number_or_zero(modes.get(mode)).max(0.0);
+        modes.insert(mode.to_string(), json!(mode_total + delta));
+        profile.insert("modes".to_string(), Value::Object(modes));
+
+        let mut months = profile.get("months")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut month_row = months.get(month_key)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let month_mode_total = number_or_zero(month_row.get(mode)).max(0.0);
+        let month_total = number_or_zero(month_row.get("all")).max(0.0);
+        month_row.insert(mode.to_string(), json!(month_mode_total + delta));
+        month_row.insert("all".to_string(), json!(month_total + delta));
+        months.insert(month_key.to_string(), Value::Object(month_row));
+        profile.insert("months".to_string(), Value::Object(months));
+    }
+
+    let profile_value = Value::Object(profile);
+    updated_data.insert("noitu".to_string(), profile_value.clone());
+    json!({
+        "changed": true,
+        "data": Value::Object(updated_data),
+        "profile": profile_value
+    })
+}
+
 pub(crate) fn reset_profile(data: &Value, mode: &str) -> Value {
     let Some(data_object) = data.as_object() else {
         return json!({ "changed": false, "data": data });
@@ -165,6 +227,52 @@ pub(crate) fn reset_profile(data: &Value, mode: &str) -> Value {
 mod tests {
     use super::*;
 
+
+
+    #[test]
+    fn add_score_updates_total_mode_month_moves_and_bot_wins_without_mutating_input() {
+        let data = json!({
+            "name":"Player",
+            "otherSetting":true,
+            "noitu":{
+                "points":11,
+                "moves":-2,
+                "botWins":"2",
+                "modes":{"gc":7},
+                "months":{"2026-11":{"gc":7,"all":11}}
+            }
+        });
+
+        let result = add_score(&data, &json!(4), "solo", "2026-11", true, true);
+        assert_eq!(result["changed"], true);
+        assert_eq!(result["profile"]["points"], 15.0);
+        assert_eq!(result["profile"]["moves"], 1.0);
+        assert_eq!(result["profile"]["botWins"], 3.0);
+        assert_eq!(result["profile"]["modes"]["gc"], 7);
+        assert_eq!(result["profile"]["modes"]["solo"], 4.0);
+        assert_eq!(result["profile"]["months"]["2026-11"]["gc"], 7);
+        assert_eq!(result["profile"]["months"]["2026-11"]["solo"], 4.0);
+        assert_eq!(result["profile"]["months"]["2026-11"]["all"], 15.0);
+        assert_eq!(result["data"]["otherSetting"], true);
+        assert_eq!(data["noitu"]["points"], 11, "input object must not be mutated");
+    }
+
+    #[test]
+    fn add_score_without_a_mode_only_updates_aggregate_fields() {
+        let data = json!({
+            "noitu":{
+                "points":5,
+                "moves":2,
+                "modes":{"gc":5},
+                "months":{"2026-11":{"gc":5,"all":5}}
+            }
+        });
+        let result = add_score(&data, &json!(3), "all", "2026-11", false, false);
+        assert_eq!(result["profile"]["points"], 8.0);
+        assert_eq!(result["profile"]["moves"], 2);
+        assert_eq!(result["profile"]["modes"]["gc"], 5);
+        assert_eq!(result["profile"]["months"]["2026-11"]["all"], 5);
+    }
 
     #[test]
     fn reset_profile_mode_removes_only_selected_points_from_totals_and_months() {

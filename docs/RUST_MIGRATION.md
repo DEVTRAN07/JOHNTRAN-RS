@@ -375,3 +375,10 @@ Không thay schema User, không tạo kho ranking phụ và không di chuyển I
 Mở rộng `noitu_ranking.rs` bằng pure transformation `reset_profile(data, mode)`. Rust tạo hồ sơ mới cho mode reset: trừ đúng điểm mode khỏi tổng và từng tháng, đặt mode về 0, giữ nguyên các mode khác; reset `solo` cũng reset `botWins`; reset `all` chỉ bỏ khóa `noitu`, không ảnh hưởng các trường User khác. Profile thiếu/không hợp lệ trả `changed=false`.
 
 Command tiếp tục gọi `Users.getAll/getData/setData` và giữ nguyên schema JSON/Supabase hiện tại. Chỉ phép tính biến đổi profile chuyển sang Rust thông qua `NoituServiceStore.reset_profile`; nếu addon không có hoặc lỗi, logic JS cũ chạy làm fallback. Rust tests kiểm tra reset theo mode/tháng, solo botWins, all reset và profile thiếu.
+
+
+## Cập nhật 24-11-2026 — Rust tính toán cộng điểm Nối Từ
+
+Thêm operation `add_score` trong `noitu_ranking.rs`. Rust tạo profile mới, cập nhật điểm tổng, số lượt, số trận thắng Solo, điểm theo mode và tổng điểm mode trong khóa tháng được truyền vào. Không tự lấy giờ trong Rust; ứng dụng vẫn xác định month key theo múi giờ hiện hành để giữ cùng kỳ thống kê. Hàm Rust không mutate input snapshot.
+
+`updateNoituScore` vẫn đọc User record, gọi `Users.setData` đúng một lần và giữ nguyên schema; phép tính profile chuyển sang Rust qua `NoituServiceStore.add_score`. Khi native addon chưa có hoặc lỗi, code JS trước đó làm fallback. Regression kiểm tra cộng điểm nhiều mode, moves, botWins, total/month aggregates và không ghi đè các mode cũ.

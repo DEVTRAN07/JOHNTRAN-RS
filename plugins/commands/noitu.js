@@ -561,23 +561,48 @@ async function updateNoituScore(Users, uid, points = 1, options = {}) {
     const data = record?.data && typeof record.data === "object"
       ? { ...record.data }
       : (record && typeof record === "object" ? { ...record } : {});
-    const profile = data.noitu && typeof data.noitu === "object" ? { ...data.noitu } : {};
-    const delta = Math.max(0, Number(points) || 0);
-    profile.points = Math.max(0, Number(profile.points) || 0) + delta;
-    if (options.move) profile.moves = Math.max(0, Number(profile.moves) || 0) + 1;
-    if (options.botWin) profile.botWins = Math.max(0, Number(profile.botWins) || 0) + 1;
-    if (options.mode && options.mode !== "all") {
-      profile.modes = { ...(profile.modes || {}) };
-      profile.modes[options.mode] = Math.max(0, Number(profile.modes[options.mode]) || 0) + delta;
-      const month = currentMonthKey();
-      profile.months = { ...(profile.months || {}) };
-      profile.months[month] = { ...(profile.months[month] || {}) };
-      profile.months[month][options.mode] = Math.max(0, Number(profile.months[month][options.mode]) || 0) + delta;
-      profile.months[month].all = Math.max(0, Number(profile.months[month].all) || 0) + delta;
+    const month = currentMonthKey();
+    let nextData = null;
+    let updatedProfile = null;
+    try {
+      const result = game.addScoreToProfile?.(data, points, {
+        mode: options.mode || "",
+        month,
+        move: options.move,
+        botWin: options.botWin
+      });
+      if (result?.changed === true) {
+        nextData = result.data;
+        updatedProfile = result.profile;
+      }
+    } catch (error) {
+      console.warn("[NOITU_SCORE_RUST_FALLBACK]", error?.message || error);
     }
-    data.noitu = profile;
-    await store.setData(String(uid), data);
-    return profile;
+
+    if (!nextData) {
+      const profile = data.noitu && typeof data.noitu === "object" ? { ...data.noitu } : {};
+      const delta = Math.max(0, Number(points) || 0);
+      profile.points = Math.max(0, Number(profile.points) || 0) + delta;
+      if (options.move) profile.moves = Math.max(0, Number(profile.moves) || 0) + 1;
+      if (options.botWin) profile.botWins = Math.max(0, Number(profile.botWins) || 0) + 1;
+      if (options.mode && options.mode !== "all") {
+        profile.modes = { ...(profile.modes || {}) };
+        profile.modes[options.mode] = Math.max(0, Number(profile.modes[options.mode]) || 0) + delta;
+        data.noitu = profile;
+        nextData = data;
+        nextData.noitu.months = { ...(profile.months || {}) };
+        nextData.noitu.months[month] = { ...(nextData.noitu.months[month] || {}) };
+        nextData.noitu.months[month][options.mode] = Math.max(0, Number(nextData.noitu.months[month][options.mode]) || 0) + delta;
+        nextData.noitu.months[month].all = Math.max(0, Number(nextData.noitu.months[month].all) || 0) + delta;
+      } else {
+        data.noitu = profile;
+        nextData = data;
+      }
+      updatedProfile = profile;
+    }
+
+    await store.setData(String(uid), nextData);
+    return updatedProfile;
   } catch (error) {
     console.error("[NOITU_SCORE]", error?.message || error);
     return false;

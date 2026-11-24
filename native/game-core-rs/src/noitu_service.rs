@@ -45,6 +45,17 @@ impl NoituServiceStore {
     pub fn execute(&mut self, operation: &str, payload: Value) -> Result<Value, String> {
         let thread_id = text_field(&payload, "threadId", "");
         match operation {
+            "add_score" => {
+                let data = payload.get("data").unwrap_or(&Value::Null);
+                let points = payload.get("points").unwrap_or(&Value::Null);
+                let mode = text_field(&payload, "mode", "");
+                let month = text_field(&payload, "month", "");
+                let add_move = payload.get("move").and_then(Value::as_bool).unwrap_or(false);
+                let add_bot_win = payload.get("botWin").and_then(Value::as_bool).unwrap_or(false);
+                Ok(crate::noitu_ranking::add_score(
+                    data, points, &mode, &month, add_move, add_bot_win
+                ))
+            }
             "reset_profile" => {
                 let data = payload.get("data").unwrap_or(&Value::Null);
                 let mode = text_field(&payload, "mode", "all");

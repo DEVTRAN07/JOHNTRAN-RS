@@ -381,6 +381,15 @@ test("Nối Từ score updates aggregate, per-mode and monthly rankings", async 
   assert.equal(data.noitu.modes.q, 2);
   assert.equal(data.noitu.months[month].all, 12);
   assert.equal(data.noitu.months[month].gc, 10);
+  assert.equal(data.noitu.moves, 1);
+
+  await command._test.updateNoituScore(Users, "score-user", 3, {
+    mode: "solo", botWin: true
+  });
+  assert.equal(Users.records.get("score-user").noitu.points, 15);
+  assert.equal(Users.records.get("score-user").noitu.modes.solo, 3);
+  assert.equal(Users.records.get("score-user").noitu.botWins, 1);
+  assert.equal(Users.records.get("score-user").noitu.months[month].all, 15);
 
   const gc = await command._test.leaderboard(Users, "gc");
   const q = await command._test.leaderboard(Users, "q");

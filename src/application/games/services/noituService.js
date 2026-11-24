@@ -278,6 +278,23 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return ranked;
   }
 
+  function addScoreToProfile(data, points = 1, options = {}) {
+    const result = invoke("add_score", {
+      data: data && typeof data === "object" ? data : {},
+      points,
+      mode: String(options.mode || ""),
+      month: String(options.month || ""),
+      move: Boolean(options.move),
+      botWin: Boolean(options.botWin)
+    });
+    if (!result || result.changed !== true ||
+        !result.data || typeof result.data !== "object" ||
+        !result.profile || typeof result.profile !== "object") {
+      throw new Error("Rust Noitu score update returned an invalid result");
+    }
+    return result;
+  }
+
   function resetLeaderboardProfile(data, mode = "all") {
     const result = invoke("reset_profile", {
       data: data && typeof data === "object" ? data : {},
@@ -293,7 +310,7 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return nativeCore.getNoituServiceDiagnostics();
   }
 
-  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, resetLeaderboardProfile, sessions, getNativeDiagnostics };
+  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, addScoreToProfile, resetLeaderboardProfile, sessions, getNativeDiagnostics };
 } else {
 "use strict";
 
