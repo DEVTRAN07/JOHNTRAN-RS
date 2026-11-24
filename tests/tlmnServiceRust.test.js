@@ -763,7 +763,7 @@ test("Tiến Lên adapter skips unchanged room writebacks but syncs legacy objec
   };
 
   const threadId = "tlmn-rust-writeback-cache-" + Date.now();
-  const code = "W" + String(Date.now()).slice(-4);
+  const code = String(Date.now()).slice(-5);
   try {
     const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
       code,

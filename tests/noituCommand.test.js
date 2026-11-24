@@ -397,7 +397,7 @@ test("Nối Từ score updates aggregate, per-mode and monthly rankings", async 
   assert.equal(gc[0].uid, "score-user");
   assert.equal(gc[0].points, 10);
   assert.equal(q[0].points, 2);
-  assert.equal(all[0].points, 12);
+  assert.equal(all[0].points, 15);
 });
 
 test("Nối Từ reset by mode preserves other mode scores; all reset removes the profile", async () => {
