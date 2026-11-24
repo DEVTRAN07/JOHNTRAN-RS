@@ -127,6 +127,48 @@ test("Rust room operations update compatibility indexes without rescanning every
   }
 });
 
+test("Rust room get reads the compatibility index before native refresh", t => {
+  const diagnostics = room.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ room addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const nativeCore = require("../native");
+  const original = nativeCore.tryNoituRoomOperation;
+  let getCalls = 0;
+  nativeCore.tryNoituRoomOperation = function (operation, payload) {
+    if (operation === "get") getCalls++;
+    return original.call(this, operation, payload);
+  };
+
+  const threadId = "room-get-cache-" + Date.now();
+  const code = "R" + String(Date.now()).slice(-3);
+  try {
+    const created = room.create(threadId, "owner", "Owner", { code, now: 10 });
+    assert.equal(created.ok, true);
+    const indexed = room.rooms.get(code);
+    assert.ok(indexed);
+
+    assert.equal(room.get(threadId), indexed);
+    assert.equal(room.get(threadId), indexed);
+    assert.equal(getCalls, 0, "repeated get calls should use the incrementally maintained index");
+
+    const refreshed = room.get(threadId, { refresh: true });
+    assert.ok(refreshed);
+    assert.equal(getCalls, 1, "explicit refresh should query Rust exactly once");
+    assert.equal(room.groupRooms.get(threadId), code);
+    assert.equal(room.rooms.get(code).threadId, threadId);
+
+    const afterRefresh = room.get(threadId);
+    assert.equal(afterRefresh, room.rooms.get(code));
+    assert.equal(getCalls, 1, "the refreshed index should serve subsequent reads");
+  } finally {
+    nativeCore.tryNoituRoomOperation = original;
+    room.finish(threadId);
+  }
+});
+
 test("Rust room manager generates unique four-character codes when omitted", t => {
   const diagnostics = room.getNativeDiagnostics?.();
   if (!diagnostics?.active) {

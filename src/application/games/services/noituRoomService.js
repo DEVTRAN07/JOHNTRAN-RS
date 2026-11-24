@@ -140,8 +140,15 @@ if (nativeCore.getNoituRoomDiagnostics().active) {
     return publicRoom(room);
   }
 
-  function get(threadId) {
-    return hydrateRoom(execute("get", { threadId: String(threadId) }));
+  function get(threadId, options = {}) {
+    const key = String(threadId || "");
+    if (!key) return null;
+    if (options?.refresh !== true) {
+      const code = groupRooms.get(key);
+      const cached = code ? rooms.get(code) : null;
+      if (cached) return cached;
+    }
+    return hydrateRoom(execute("get", { threadId: key }));
   }
 
   function create(threadId, uid, name = "Người chơi", options = {}) {

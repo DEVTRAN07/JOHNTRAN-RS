@@ -436,3 +436,10 @@ Regression test đo operation `get` trong chuỗi update profile, reply pending,
 `ghepchuRustAdapter.get(threadId)` nay trả về đúng object đã được đồng bộ trong Map-compatible cache; chỉ gọi Rust khi cache miss hoặc truyền `{ refresh: true }`. Vì toàn bộ state transition production đi qua adapter và `applySession` cập nhật cache sau response Rust, các lần đọc liên tiếp không cần thêm N-API/JSON deserialize. Các thuộc tính tương thích mà plugin cũ gắn trực tiếp lên session (ví dụ `replyPending`) cũng không bị ghi đè chỉ vì một lệnh get.
 
 Regression test xác nhận repeated get dùng cùng object, giữ local compatibility flags và hot lifecycle vẫn không gọi operation Rust `get`.
+
+
+## Cập nhật 24-11-2026 — Nối Từ phòng đọc compatibility index trước N-API
+
+Sau khi bỏ full `list` sau mỗi mutation, `NoituRoomService.get(threadId)` nay dùng `groupRooms -> rooms` index đã được cập nhật từ response Rust. Cache miss vẫn query Rust và cập nhật lại index; callers cần xác minh state bằng Rust có thể gọi `get(threadId, { refresh: true })`. `create/join/start/play/pass/leave/finish/stop/list` tiếp tục cập nhật hoặc refresh index ở đúng operation.
+
+Regression test đếm N-API `get`: hai lần đọc sau create không phát sinh call; một lần explicit refresh tạo đúng một call, các lần đọc sau lại dùng cache. Cùng với `46d9eef`, đường đọc/ghi của Nối Từ phòng không còn quét list hoặc đọc Rust lặp lại khi index đã đồng bộ.
