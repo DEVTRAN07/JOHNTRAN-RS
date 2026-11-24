@@ -57,8 +57,18 @@ function disableNativeScheduler(error) {
 function executeTask(taskId) {
   const entry = jobs.get(taskId);
   if (!entry) {
-    const lane = queues.get("");
-    if (lane) lane.active = false;
+    // A stale/missing callback mirror must not leave a Rust-active lane stuck.
+    // Find the affected lane, disable native scheduling and resume from the
+    // JavaScript callback queue rather than dropping the remaining operations.
+    for (const [threadId, lane] of queues) {
+      if (!lane.pending.includes(taskId)) continue;
+      removePending(lane, taskId);
+      lane.active = false;
+      disableNativeScheduler(new Error("Rust thread queue selected a missing task callback"));
+      drainFallback(threadId);
+      return;
+    }
+    disableNativeScheduler(new Error("Rust thread queue selected an unknown task id"));
     return;
   }
 
