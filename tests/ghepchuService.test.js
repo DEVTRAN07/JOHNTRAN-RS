@@ -390,14 +390,14 @@ test("an obsolete Ghép Chữ timer cannot replace the timer of a new round", as
     const first = await game.start(threadId, "gc-player", "Old Player", "", options);
     assert.equal(first.ok, true);
     command._test.scheduleGhepChuExpiry(api, event, threadId);
-    const oldTimer = command._test.ghepChuTimers.get(threadId);
+    const oldTimer = command._test.getGameTimerHandle("noitu:ghepchu:" + threadId);
     const oldWake = scheduled.at(-1);
 
     game.finish(threadId);
     const second = await game.start(threadId, "gc-player-2", "New Player", "", options);
     assert.equal(second.ok, true);
     command._test.scheduleGhepChuExpiry(api, { ...event, data: { uidFrom: "gc-player-2" } }, threadId);
-    const newTimer = command._test.ghepChuTimers.get(threadId);
+    const newTimer = command._test.getGameTimerHandle("noitu:ghepchu:" + threadId);
     const newWake = scheduled.at(-1);
     const newSession = game.get(threadId);
 
@@ -405,8 +405,10 @@ test("an obsolete Ghép Chữ timer cannot replace the timer of a new round", as
     oldWake.callback();
 
     assert.equal(game.get(threadId), newSession, "the new Ghép Chữ round must remain active");
-    assert.equal(command._test.ghepChuTimers.get(threadId), newTimer,
-      "the stale callback must not replace the new timer handle");
+    assert.equal(oldTimer.cleared, true,
+      "replacing the deadline must invalidate the old Rust scheduler generation");
+    assert.equal(command._test.getGameTimerHandle("noitu:ghepchu:" + threadId), newTimer,
+      "the Rust-backed scheduler registry must expose the current handle");
     assert.equal(newTimer.cleared, false, "the active round's virtual timer must remain scheduled");
     assert.equal(newWake.cleared, false, "the active round's physical wakeup must remain scheduled");
   } finally {
