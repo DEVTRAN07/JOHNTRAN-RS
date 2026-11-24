@@ -340,3 +340,10 @@ Rust unit test và Node parity test khóa stage ordering, timestamp, stale-token
 Operation `solo_expiry_decision` chuyển chính sách hết giờ vào `NoituServiceStore`: Rust kiểm tra token/session, thời gian còn lại và cờ processing rồi trả `retry` với thời điểm chờ kế tiếp hoặc `expire`. Khi đã hết giờ nhưng handler còn xử lý, Rust giữ lượt sống và trả retry 250 ms; khi đã hết giờ và không còn xử lý, Rust mới cho phép kết thúc. Token cũ hoặc session không còn active bị từ chối.
 
 Plugin JS không còn tự so sánh `remainingMs`/`processing` để quyết định timeout; nó chỉ đặt lại timer theo `retryAfterMs` hoặc gọi callback gửi kết quả hết giờ. Rust và Node tests bao phủ còn thời gian, processing ở deadline, expire hợp lệ và stale token. Deadline planning và expiry decision của Solo Bot đều đã chuyển khỏi plugin.
+
+
+## Cập nhật 24-11-2026 — gộp khởi tạo lượt Solo và stage planning thành một Rust call
+
+Thêm operation `solo_start_turn`: Rust tăng generation/token, ghi startedAt/endsAt và trả luôn `sleepy/afraid/expiry` stage deadlines trong cùng transition. Adapter `beginSoloTurnWithSchedule` áp dụng session mirror nhưng không gọi N-API lần thứ hai để tính stage. Plugin Solo dùng kết quả trả về trực tiếp. API cũ `beginSoloTurn/getSoloTurnDeadlines` vẫn được giữ cho caller tương thích.
+
+Ở callback expiry, plugin chỉ kiểm tra identity của session/prompt trong JS rồi gọi `solo_expiry_decision`, vốn tự xác minh token trong Rust. Không còn gọi `checkSoloTurn` rồi lại gọi một N-API expiry check thứ hai cho cùng callback. Nhờ vậy mỗi lần expiry chỉ cần một lần state validation qua N-API.

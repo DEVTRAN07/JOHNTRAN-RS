@@ -139,11 +139,11 @@ async function addSoloPromptReaction(api, event, session, icon) {
 function scheduleSoloTurn(api, event, session) {
   clearSoloTurnTimers(session.threadId);
   const key = String(session.threadId);
-  const turn = game.beginSoloTurn(key, Date.now(), SOLO_TURN_MS);
+  const turn = game.beginSoloTurnWithSchedule(key, Date.now(), SOLO_TURN_MS);
   if (!turn?.ok) return;
   const token = Number(turn.token);
-  const stagePlan = game.getSoloTurnDeadlines(key, token, Date.now());
-  if (stagePlan?.ok !== true || stagePlan.current !== true || !Array.isArray(stagePlan.stages)) {
+  const stagePlan = turn;
+  if (stagePlan.current !== true || !Array.isArray(stagePlan.stages)) {
     soloTurnTimers.delete(key);
     return;
   }
@@ -151,11 +151,12 @@ function scheduleSoloTurn(api, event, session) {
   const timers = [];
   soloTurnTimers.set(key, timers);
 
-  const isCurrentTurn = () => {
-    if (game.get(key) !== session || session.status !== "active" ||
-        session.lastBotResponse !== promptResponse) return false;
-    return game.checkSoloTurn(key, token, Date.now()).current === true;
-  };
+  const isCurrentTurnLocally = () => game.get(key) === session &&
+    session.status === "active" &&
+    session.lastBotResponse === promptResponse;
+
+  const isCurrentTurn = () => isCurrentTurnLocally() &&
+    game.checkSoloTurn(key, token, Date.now()).current === true;
 
   const scheduleRetry = (stage, delay, callback) => {
     const timerKey = "noitu:solo:" + key + ":" + stage;
@@ -167,7 +168,7 @@ function scheduleSoloTurn(api, event, session) {
   };
 
   const checkExpiry = async () => {
-    if (!isCurrentTurn()) return;
+    if (!isCurrentTurnLocally()) return;
     const decision = game.getSoloExpiryDecision(key, token, Date.now());
     if (decision?.current !== true) return;
     if (decision.action === "retry") {

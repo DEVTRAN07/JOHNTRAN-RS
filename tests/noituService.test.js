@@ -92,11 +92,13 @@ test("Rust Nối Từ service owns Solo turn deadlines, stale timer tokens, proc
     processing: false
   });
 
-  const first = game.beginSoloTurn(threadId, 1_000, 60_000);
+  const first = game.beginSoloTurnWithSchedule(threadId, 1_000, 60_000);
   assert.equal(first.ok, true);
   assert.equal(first.token, 1);
   assert.equal(first.endsAt, 61_000);
   assert.equal(game.checkSoloTurn(threadId, 1, 60_999).remainingMs, 1);
+  assert.deepEqual(first.stages.map(stage => stage.stage), ["sleepy", "afraid", "expiry"]);
+  assert.deepEqual(first.stages.map(stage => stage.deadlineAt), [31_000, 51_000, 61_000]);
 
   const stages = game.getSoloTurnDeadlines(threadId, 1, 1_000);
   assert.equal(stages.ok, true);

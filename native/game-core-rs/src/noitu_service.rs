@@ -16,6 +16,19 @@ fn number_field(value: &Value, key: &str, fallback: i64) -> i64 {
         .unwrap_or(fallback)
 }
 
+fn solo_turn_stages(now: i64, ends_at: i64) -> Vec<Value> {
+    let remaining_ms = ends_at.saturating_sub(now);
+    let mut stages = Vec::with_capacity(3);
+    if remaining_ms > 30_000 {
+        stages.push(json!({ "stage": "sleepy", "deadlineAt": now.saturating_add(30_000) }));
+    }
+    if remaining_ms > 10_000 {
+        stages.push(json!({ "stage": "afraid", "deadlineAt": now.saturating_add(50_000) }));
+    }
+    stages.push(json!({ "stage": "expiry", "deadlineAt": ends_at }));
+    stages
+}
+
 fn failure(code: &str, session: Option<&Value>) -> Value {
     match session {
         Some(session) => json!({ "ok": false, "code": code, "session": session }),
@@ -152,6 +165,37 @@ impl NoituServiceStore {
                 self.save(updated.clone());
                 Ok(json!({ "result": result, "session": updated, "removed": false }))
             }
+            "solo_start_turn" => {
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(failure("NO_GAME", None));
+                };
+                if session.get("status").and_then(Value::as_str) != Some("active")
+                    || session.get("mode").and_then(Value::as_str) != Some("solo_bot")
+                {
+                    return Ok(failure("NOT_SOLO_GAME", Some(&session)));
+                }
+
+                let token = number_field(&session, "soloTurnToken", 0).saturating_add(1);
+                let started_at = number_field(&payload, "now", 0);
+                let duration_ms = number_field(&payload, "durationMs", 60_000).max(0);
+                let ends_at = started_at.saturating_add(duration_ms);
+                session["soloTurnToken"] = json!(token);
+                session["soloTurnStartedAt"] = json!(started_at);
+                session["soloTurnEndsAt"] = json!(ends_at);
+                session["processing"] = json!(false);
+                let stages = solo_turn_stages(started_at, ends_at);
+                self.save(session.clone());
+
+                Ok(json!({
+                    "ok": true,
+                    "current": true,
+                    "token": token,
+                    "startedAt": started_at,
+                    "endsAt": ends_at,
+                    "stages": stages,
+                    "session": session
+                }))
+            }
             "solo_begin_turn" => {
                 let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
                     return Ok(failure("NO_GAME", None));
@@ -200,18 +244,7 @@ impl NoituServiceStore {
                     return Ok(failure("TURN_NOT_STARTED", Some(session)));
                 };
                 let now = number_field(&payload, "now", 0);
-                let remaining_ms = ends_at.saturating_sub(now);
-                let mut stages = Vec::with_capacity(3);
-
-                // Keep the existing Solo Bot cadence; Rust owns the policy and
-                // returns only deadlines associated with the current turn token.
-                if remaining_ms > 30_000 {
-                    stages.push(json!({ "stage": "sleepy", "deadlineAt": now.saturating_add(30_000) }));
-                }
-                if remaining_ms > 10_000 {
-                    stages.push(json!({ "stage": "afraid", "deadlineAt": now.saturating_add(50_000) }));
-                }
-                stages.push(json!({ "stage": "expiry", "deadlineAt": ends_at }));
+                let stages = solo_turn_stages(now, ends_at);
 
                 Ok(json!({
                     "ok": true,
@@ -449,6 +482,33 @@ mod tests {
         assert_eq!(left["session"]["turnUid"], "p2");
     }
 
+
+    #[test]
+    fn solo_start_turn_returns_token_and_deadlines_in_one_operation() {
+        let mut store = NoituServiceStore::default();
+        let started = start(&mut store, "solo-combined-start");
+        let mut session = started["session"].clone();
+        session["mode"] = json!("solo_bot");
+        session["soloTurnToken"] = json!(0);
+        execute(&mut store, "replace", json!({
+            "threadId": "solo-combined-start", "session": session
+        }));
+
+        let result = execute(&mut store, "solo_start_turn", json!({
+            "threadId": "solo-combined-start", "now": 2_000, "durationMs": 60_000
+        }));
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["token"], 1);
+        assert_eq!(result["startedAt"], 2_000);
+        assert_eq!(result["endsAt"], 62_000);
+        assert_eq!(result["stages"].as_array().unwrap().len(), 3);
+        assert_eq!(result["stages"][0]["deadlineAt"], 32_000);
+        assert_eq!(result["stages"][1]["deadlineAt"], 52_000);
+        assert_eq!(result["stages"][2]["deadlineAt"], 62_000);
+        assert_eq!(execute(&mut store, "get", json!({
+            "threadId": "solo-combined-start"
+        }))["soloTurnToken"], 1);
+    }
 
     #[test]
     fn solo_turn_deadline_generation_rejects_stale_callbacks_and_tracks_processing() {
