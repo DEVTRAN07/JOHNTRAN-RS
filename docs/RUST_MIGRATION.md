@@ -259,3 +259,8 @@ Thêm `permission_evaluate_command_gate`: Rust xử lý role + các chính sách
 Với `box_only` khi trạng thái trưởng/phó nhóm chưa được xác minh, Rust trả mã riêng `needs-group-admin-lookup`; Node vẫn gọi đường Zalo `getGroupInfo` và chỉ tiếp tục khi xác minh thành công. Không biến trạng thái thiếu thông tin thành quyền admin. Có Rust unit tests, Node parity tests đối chiếu toàn bộ kết quả fallback/Rust và một microbenchmark so sánh hai N-API calls với một combined call.
 
 Đây là tối ưu chi phí xử lý cục bộ trên command hot path, **không làm giảm thời gian round-trip tới máy chủ Zalo**. Mục tiêu dưới 1 giây phải đo cả receive-to-first-send-start và thời gian send API thực tế; không thể khẳng định chỉ từ benchmark nội bộ.
+
+
+## Cập nhật 24-11-2026 — tách độ trễ bot khỏi độ trễ Zalo trong /stats
+
+Bổ sung ba phép đo vào card `/stats`: (1) từ lúc bot nhận WebSocket tới lúc bắt đầu gọi send API, (2) từ lúc nhận tới khi send API hoàn tất, (3) tuổi tin nhắn Zalo khi WebSocket giao tới bot. Card vẫn hiển thị event-loop P95/P99, các stage listener và API Zalo. Nhờ đó có thể phân biệt xử lý cục bộ chậm, event loop bị chặn, WebSocket giao tin trễ và API gửi trả lời chậm. Số liệu được lấy từ metrics sẵn có, không thêm network call lên đường nhận lệnh.

@@ -94,3 +94,34 @@ test("stats normalize Zalo avatar objects for bot, friends and groups", async ()
   assert.equal(result.groups.list[0].avatar, "https://cdn.example/group.jpg");
   stats.invalidate();
 });
+
+test("stats text separates local send-start latency from Zalo delivery and send completion", () => {
+  const { _test } = require("../plugins/commands/stats");
+  const summary = {
+    p50Ms: 120,
+    p95Ms: 380,
+    avgMs: 190,
+    count: 40
+  };
+  const output = _test.buildText(
+    { day: "2026-11-24", commands: 1, errors: 0, musicSearch: 0, musicDownload: 0, aiRequests: 0, ttsRequests: 0 },
+    {},
+    [],
+    null,
+    [],
+    [],
+    summary,
+    { ...summary, p95Ms: 75 },
+    { ...summary, p95Ms: 900 },
+    [],
+    [],
+    { p95Ms: 5, p99Ms: 8 }
+  );
+
+  assert.match(output, /NHẬN TIN → BẮT ĐẦU GỬI/);
+  assert.match(output, /NHẬN TIN → GỬI XONG/);
+  assert.match(output, /ĐỘ TRỄ TIN ZALO TRƯỚC KHI TỚI BOT/);
+  assert.match(output, /75 ms/);
+  assert.match(output, /900 ms/);
+  assert.match(output, /380 ms/);
+});

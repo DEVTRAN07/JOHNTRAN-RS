@@ -11,7 +11,7 @@ module.exports.config = {
   author: BRAND, description: "Thống kê hoạt động bot và cache dạng Canvas",
   category: "Hệ thống", usage: "stats", cooldowns: 5, dependencies: { canvas: "" }
 };
-function buildText(daily, caches, top, latency, slow, handlers, firstResponse = null, listenerStages = [], apiCalls = [], eventLoop = null) {
+function buildText(daily, caches, top, latency, slow, handlers, firstResponse = null, firstResponseStart = null, messageDeliveryAge = null, listenerStages = [], apiCalls = [], eventLoop = null) {
   const topLines = top.length ? top.map((v, i) => (i + 1) + ". " + v[0] + ": " + v[1] + " lần") : ["Chưa có dữ liệu"];
   const cacheLines = Object.entries(caches).map(([n, v]) => n + ": " + v.size + "/" + v.max + " (hit " + v.hitRate + ")");
   const slowLines = slow.length ? slow.map(v => v.command + ": P95 " + v.p95Ms + " ms · TB " + v.avgMs + " ms") : ["Chưa đủ dữ liệu"];
@@ -19,6 +19,12 @@ function buildText(daily, caches, top, latency, slow, handlers, firstResponse = 
   const firstResponseLine = firstResponse
     ? "P50: " + firstResponse.p50Ms + " ms · P95: " + firstResponse.p95Ms + " ms · TB: " + firstResponse.avgMs + " ms (" + firstResponse.count + " mẫu)"
     : "Chưa có mẫu phản hồi đầu tiên";
+  const firstResponseStartLine = firstResponseStart
+    ? "P50: " + firstResponseStart.p50Ms + " ms · P95: " + firstResponseStart.p95Ms + " ms · TB: " + firstResponseStart.avgMs + " ms"
+    : "Chưa có mẫu bắt đầu gửi";
+  const messageDeliveryAgeLine = messageDeliveryAge
+    ? "P50: " + messageDeliveryAge.p50Ms + " ms · P95: " + messageDeliveryAge.p95Ms + " ms · TB: " + messageDeliveryAge.avgMs + " ms"
+    : "Chưa có mẫu độ trễ nhận tin";
   const listenerLines = listenerStages.length
     ? listenerStages.map(v => v.command + ": P95 " + v.p95Ms + " ms · TB " + v.avgMs + " ms")
     : ["Chưa đủ dữ liệu"];
@@ -32,7 +38,9 @@ function buildText(daily, caches, top, latency, slow, handlers, firstResponse = 
     "AI: " + daily.aiRequests + "  •  TTS: " + daily.ttsRequests, "",
     "🏆 TOP LỆNH", ...topLines, "", "⚡ ĐỘ TRỄ LỆNH",
     latency ? "P50: " + latency.p50Ms + " ms  •  P95: " + latency.p95Ms + " ms  •  Gần nhất: " + latency.lastMs + " ms" : "Chưa có dữ liệu",
-    "🚀 NHẬN TIN → PHẢN HỒI ĐẦU TIÊN", firstResponseLine,
+    "⚡ NHẬN TIN → BẮT ĐẦU GỬI", firstResponseStartLine,
+    "🚀 NHẬN TIN → GỬI XONG", firstResponseLine,
+    "📨 ĐỘ TRỄ TIN ZALO TRƯỚC KHI TỚI BOT", messageDeliveryAgeLine,
     "🧭 CÁC CHẶNG LISTENER", ...listenerLines,
     "📡 THỜI GIAN API ZALO", ...apiLines,
     "🧠 EVENT LOOP", eventLoop
@@ -54,14 +62,16 @@ module.exports.run = async function ({ api, event, reply }) {
   const slow = metrics.getCommandLatencyStats?.(5) || [];
   const handlers = metrics.getCommandExecutionLatencyStats?.(5) || [];
   const firstResponse = metrics.getFirstResponseLatencyStats?.() || null;
+  const firstResponseStart = metrics.getFirstResponseStartLatencyStats?.() || null;
+  const messageDeliveryAge = metrics.getMessageDeliveryAgeStats?.() || null;
   const listenerStages = metrics.getListenerStageLatencyStats?.(5) || [];
   const apiCalls = metrics.getZaloApiLatencyStats?.(5) || [];
   const eventLoop = getEventLoopMetrics();
-  const fallback = buildText(daily, caches, top, latency, slow, handlers, firstResponse, listenerStages, apiCalls, eventLoop);
+  const fallback = buildText(daily, caches, top, latency, slow, handlers, firstResponse, firstResponseStart, messageDeliveryAge, listenerStages, apiCalls, eventLoop);
   let imagePath;
   try {
     imagePath = await renderCanvas("stats", {
-      daily, latency: latency || {}, firstResponse, listenerStages, apiCalls, eventLoop, topCommands: top, slowCommands: slow, slowHandlers: handlers,
+      daily, latency: latency || {}, firstResponse, firstResponseStart, messageDeliveryAge, listenerStages, apiCalls, eventLoop, topCommands: top, slowCommands: slow, slowHandlers: handlers,
       caches: Object.entries(caches).map(([name, v]) => ({ name, size: v.size, max: v.max, hitRate: v.hitRate })),
       uptime: Math.floor(process.uptime() / 60) + " phút"
     }, { timeout: 30000, poolSize: 2 });
