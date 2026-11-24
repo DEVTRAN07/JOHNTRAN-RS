@@ -222,3 +222,10 @@ Rust unit tests và Node regression mới khóa ba hành vi: hủy pending giả
 
 Đã thêm Rust unit test cho FIFO payload, clear và dọn payload; Node N-API regression kiểm tra round-trip payload nguyên vẹn. Phần còn ở Node là Worker event loop, message dispatch, acknowledgement, timeout và I/O lifecycle; chưa xóa Node Worker.
 
+ 
+## Cập nhật 24-11-2026 — Rust tự áp dụng mutation JSON
+
+`NativeJsonStoreWriter.applyMutation(envelope)` được bổ sung. Rust nhận trực tiếp operation, sequence, table, key và record; tự kiểm tra giao thức, bỏ qua mutation cũ/trùng revision, áp dụng set/delete và cập nhật revision trên cùng một state dùng để flush. Worker không còn phải parse và điều phối protocol khi Rust writer hỗ trợ API này. Nếu payload nằm ngoài mô hình serde JSON hoặc addon cũ không có API mới, Worker xuất snapshot Rust hiện tại rồi tiếp tục bằng compatibility path để không mất dữ liệu.
+
+Đã thêm N-API regression cho set/delete, stale sequence, operation sai, table rỗng và sequence không nguyên. Worker event loop, timer flush, acknowledgement và shutdown vẫn còn ở Node; chưa loại bỏ Node Worker.
+

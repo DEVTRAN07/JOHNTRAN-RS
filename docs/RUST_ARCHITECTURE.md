@@ -183,3 +183,8 @@ A queued or delayed-retry job can be cancelled through the Promise returned by `
 
 The Rust `NativeJsonWriterQueue` now stores each mutation payload with its monotonic ticket. The storage Worker no longer maintains a duplicate JavaScript `Map<ticket, message>`; Rust owns FIFO payload storage and the drain lease, while the Worker only pops the next envelope and applies it to the Rust JSON writer. If the payload-owning API is unavailable or fails, remaining Rust envelopes are recovered in FIFO order into the existing compatibility Promise chain. This keeps the Worker adapter during migration but moves queue payload ownership and cleanup into Rust.
 
+ 
+### Rust JSON mutation application
+
+The storage Worker passes mutation envelopes to `NativeJsonStoreWriter.applyMutation()`. Rust validates the operation, sequence, table and key, ignores stale sequence numbers, and applies the set/delete to the same state that Rust later serializes and flushes. The Worker keeps the compatibility branch for older addons or values outside the serde JSON model; on native conversion failure it exports the complete Rust snapshot before taking over in JavaScript.
+

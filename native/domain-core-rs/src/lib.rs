@@ -172,6 +172,58 @@ impl NativeJsonStoreWriter {
         Ok(true)
     }
 
+    // Apply the storage Worker protocol in Rust so validation, sequencing and
+    // state mutation are one operation on the authoritative writer.
+    #[napi(js_name = "applyMutation")]
+    pub fn apply_mutation(&mut self, message: Value) -> napi::Result<bool> {
+        let sequence = message.get("sequence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0);
+
+        // Match the Worker fast path: already-applied or stale mutations are
+        // ignored before validating their operation payload.
+        if sequence <= self.revision {
+            return Ok(false);
+        }
+
+        const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+        if !sequence.is_finite()
+            || sequence.fract() != 0.0
+            || sequence > MAX_SAFE_INTEGER
+        {
+            return Err(napi::Error::from_reason(
+                "JSON writer sequence must be a non-negative safe integer",
+            ));
+        }
+
+        let operation = message.get("op").and_then(Value::as_str).unwrap_or("");
+        let table = message.get("table").and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| napi::Error::from_reason(
+                "JSON writer received an invalid mutation table",
+            ))?.to_string();
+        let key = message.get("key").and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| napi::Error::from_reason(
+                "JSON writer received an invalid mutation key",
+            ))?.to_string();
+
+        match operation {
+            "set" => {
+                let record = message.get("record").cloned()
+                    .ok_or_else(|| napi::Error::from_reason(
+                        "JSON writer set mutation is missing its record",
+                    ))?;
+                self.apply_set_sequenced(table, key, record, sequence)
+            }
+            "delete" => self.apply_delete_sequenced(table, key, sequence),
+            _ => Err(napi::Error::from_reason(format!(
+                "JSON writer received an unsupported operation: {operation}",
+            ))),
+        }
+    }
+
     #[napi(js_name = "revision")]
     pub fn revision(&self) -> f64 {
         self.revision

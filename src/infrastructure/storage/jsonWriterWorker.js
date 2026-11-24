@@ -290,6 +290,25 @@ async function flushUntil(targetRevision) {
 }
 
 function applyMutation(message) {
+  if (nativeWriter && typeof nativeWriter.applyMutation === "function") {
+    try {
+      const applied = nativeWriter.applyMutation(message);
+      revision = currentRevision();
+      if (applied === true) scheduleFlush();
+      return;
+    } catch {
+      // Keep JS compatibility for values/protocol variants that serde_json
+      // cannot represent; export the exact Rust snapshot before taking over.
+      const nativeRevision = currentRevision();
+      const nativePersistedRevision = currentPersistedRevision();
+      data = JSON.parse(nativeWriter.exportSnapshot());
+      revision = nativeRevision;
+      persistedRevision = nativePersistedRevision;
+      nativeWriter = null;
+      send({ type: "writer-mode", rustWriter: false });
+    }
+  }
+
   const sequence = Math.max(0, Number(message.sequence) || 0);
   if (sequence <= currentRevision()) return;
   const table = String(message.table || "");

@@ -46,6 +46,64 @@ test("Rust JSON writer owns load, mutation, count, serialization and atomic flus
   }
 });
 
+test("Rust JSON writer applies mutation envelopes and validates their protocol in Rust", t => {
+  const diagnostics = native.getStorageSchemaDiagnostics?.();
+  if (!diagnostics?.active || typeof native.NativeJsonStoreWriter !== "function") {
+    t.skip("Rust JSON writer manager is not built or has been explicitly disabled");
+    return;
+  }
+  const { directory, file } = tempStore();
+  try {
+    const writer = new native.NativeJsonStoreWriter(file, ["Users", "Threads"]);
+    assert.equal(writer.applyMutation({
+      op: "set",
+      table: "Users",
+      key: "one",
+      sequence: 1,
+      record: { balance: 10 }
+    }), true);
+    assert.equal(writer.revision(), 1);
+    assert.equal(writer.applyMutation({
+      op: "set",
+      table: "Users",
+      key: "stale",
+      sequence: 1,
+      record: { balance: 99 }
+    }), false);
+    assert.equal(writer.applyMutation({
+      op: "delete",
+      table: "Users",
+      key: "one",
+      sequence: 2
+    }), true);
+    assert.equal(writer.revision(), 2);
+    assert.throws(() => writer.applyMutation({
+      op: "rename",
+      table: "Users",
+      key: "one",
+      sequence: 3
+    }), /unsupported operation/);
+    assert.throws(() => writer.applyMutation({
+      op: "set",
+      table: "",
+      key: "one",
+      sequence: 3,
+      record: {}
+    }), /invalid mutation table/);
+    assert.throws(() => writer.applyMutation({
+      op: "set",
+      table: "Users",
+      key: "bad-sequence",
+      sequence: 2.5,
+      record: {}
+    }), /safe integer/);
+    assert.equal(writer.exportSnapshot().includes('"one"'), false);
+    assert.equal(writer.exportSnapshot().includes('"stale"'), false);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("Rust JSON writer applies sequenced mutations and advances persisted revision only after flush", t => {
   const diagnostics = native.getStorageSchemaDiagnostics?.();
   if (!diagnostics?.active || typeof native.NativeJsonStoreWriter !== "function") {
