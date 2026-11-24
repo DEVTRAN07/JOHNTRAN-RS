@@ -57,6 +57,18 @@ test("explicit user records never leak nested avatars from a different UID", () 
   assert.equal(avatarUrl.__test.pickAvatarByUidFallback(response, "requested-user"), "");
 });
 
+test("avatar lookup follows safe response envelopes when an SDK accessor throws", () => {
+  const response = { data: { avatarUrl: "https://cdn.example/accessor-safe.jpg" } };
+  Object.defineProperty(response, "avatarUrl", {
+    enumerable: true,
+    get() { throw new Error("SDK avatar accessor unavailable"); }
+  });
+  assert.equal(
+    avatarUrl.pickAvatarByUid(response, "requested-user"),
+    "https://cdn.example/accessor-safe.jpg"
+  );
+});
+
 test("avatar lookup falls back safely for circular or non-JSON SDK objects", () => {
   const circular = { data: {} };
   circular.data.self = circular;
