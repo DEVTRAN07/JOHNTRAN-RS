@@ -333,3 +333,10 @@ Rust unit tests và Node N-API/adapter tests bao phủ atomic rejection, duplica
 `src/application/games/services/noituService.js` expose cùng contract cho native và fallback. `plugins/commands/noitu.js` không còn tự quyết định ngưỡng 30/10 giây hoặc tính mốc 30/50/60 giây; plugin chỉ ánh xạ stage do Rust trả về sang reaction/timeout callback Zalo rồi gửi batch lên timer registry. Việc xác thực lượt hiện tại và retry khi đang xử lý vẫn chạy qua state machine Rust.
 
 Rust unit test và Node parity test khóa stage ordering, timestamp, stale-token rejection và luồng callback tương thích. Đây là phần chuyển logic gameplay của Solo Bot khỏi plugin JS, không chỉ đổi scheduler.
+
+
+## Cập nhật 24-11-2026 — Rust quyết định retry hay kết thúc lượt Solo
+
+Operation `solo_expiry_decision` chuyển chính sách hết giờ vào `NoituServiceStore`: Rust kiểm tra token/session, thời gian còn lại và cờ processing rồi trả `retry` với thời điểm chờ kế tiếp hoặc `expire`. Khi đã hết giờ nhưng handler còn xử lý, Rust giữ lượt sống và trả retry 250 ms; khi đã hết giờ và không còn xử lý, Rust mới cho phép kết thúc. Token cũ hoặc session không còn active bị từ chối.
+
+Plugin JS không còn tự so sánh `remainingMs`/`processing` để quyết định timeout; nó chỉ đặt lại timer theo `retryAfterMs` hoặc gọi callback gửi kết quả hết giờ. Rust và Node tests bao phủ còn thời gian, processing ở deadline, expire hợp lệ và stale token. Deadline planning và expiry decision của Solo Bot đều đã chuyển khỏi plugin.

@@ -168,13 +168,15 @@ function scheduleSoloTurn(api, event, session) {
 
   const checkExpiry = async () => {
     if (!isCurrentTurn()) return;
-    const state = game.checkSoloTurn(key, token, Date.now());
-    if (!state.current) return;
-    if (state.remainingMs > 0 || state.processing) {
-      scheduleRetry("expiry", Math.max(100, state.remainingMs > 0 ? state.remainingMs : 250), checkExpiry);
+    const decision = game.getSoloExpiryDecision(key, token, Date.now());
+    if (decision?.current !== true) return;
+    if (decision.action === "retry") {
+      scheduleRetry("expiry", Number(decision.retryAfterMs) || 250, checkExpiry);
       return;
     }
-    await finishSoloTimeout(api, event, session);
+    if (decision.action === "expire") {
+      await finishSoloTimeout(api, event, session);
+    }
   };
 
   const stageCallbacks = {

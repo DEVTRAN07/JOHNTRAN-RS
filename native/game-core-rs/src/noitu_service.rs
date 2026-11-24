@@ -222,6 +222,50 @@ impl NoituServiceStore {
                     "stages": stages
                 }))
             }
+            "solo_expiry_decision" => {
+                let Some(session) = self.sessions.get(&thread_id) else {
+                    return Ok(failure("NO_GAME", None));
+                };
+                if session.get("status").and_then(Value::as_str) != Some("active")
+                    || session.get("mode").and_then(Value::as_str) != Some("solo_bot")
+                {
+                    return Ok(failure("NOT_SOLO_GAME", Some(session)));
+                }
+
+                let expected_token = number_field(&payload, "token", -1);
+                let actual_token = number_field(session, "soloTurnToken", 0);
+                if expected_token < 0 || expected_token != actual_token {
+                    return Ok(failure("STALE_TURN", Some(session)));
+                }
+                let Some(ends_at) = session.get("soloTurnEndsAt").and_then(Value::as_i64) else {
+                    return Ok(failure("TURN_NOT_STARTED", Some(session)));
+                };
+
+                let now = number_field(&payload, "now", 0);
+                let remaining_ms = ends_at.saturating_sub(now).max(0);
+                let processing = session.get("processing").and_then(Value::as_bool).unwrap_or(false);
+                let retry_after_ms = if remaining_ms > 0 {
+                    Some(remaining_ms.max(100))
+                } else if processing {
+                    Some(250)
+                } else {
+                    None
+                };
+
+                if let Some(retry_after_ms) = retry_after_ms {
+                    Ok(json!({
+                        "ok": true, "current": true, "action": "retry",
+                        "retryAfterMs": retry_after_ms, "remainingMs": remaining_ms,
+                        "processing": processing, "token": actual_token
+                    }))
+                } else {
+                    Ok(json!({
+                        "ok": true, "current": true, "action": "expire",
+                        "retryAfterMs": 0, "remainingMs": 0,
+                        "processing": false, "token": actual_token
+                    }))
+                }
+            }
             "solo_check_turn" => {
                 let expected_token = number_field(&payload, "token", -1);
                 let now = number_field(&payload, "now", 0);
@@ -500,6 +544,51 @@ mod tests {
             "threadId": "missing", "token": 1, "now": 1_000
         }));
         assert_eq!(missing["code"], "NO_GAME");
+    }
+
+    #[test]
+    fn solo_expiry_decision_keeps_processing_turn_alive_and_rejects_stale_tokens() {
+        let mut store = NoituServiceStore::default();
+        let started = start(&mut store, "solo-expiry-decision");
+        let mut session = started["session"].clone();
+        session["mode"] = json!("solo_bot");
+        session["soloTurnToken"] = json!(0);
+        execute(&mut store, "replace", json!({
+            "threadId": "solo-expiry-decision", "session": session
+        }));
+        execute(&mut store, "solo_begin_turn", json!({
+            "threadId": "solo-expiry-decision", "now": 1_000, "durationMs": 60_000
+        }));
+
+        let active = execute(&mut store, "solo_expiry_decision", json!({
+            "threadId": "solo-expiry-decision", "token": 1, "now": 1_000
+        }));
+        assert_eq!(active["action"], "retry");
+        assert_eq!(active["retryAfterMs"], 60_000);
+        assert_eq!(active["remainingMs"], 60_000);
+
+        execute(&mut store, "solo_set_processing", json!({
+            "threadId": "solo-expiry-decision", "processing": true
+        }));
+        let processing = execute(&mut store, "solo_expiry_decision", json!({
+            "threadId": "solo-expiry-decision", "token": 1, "now": 61_000
+        }));
+        assert_eq!(processing["action"], "retry");
+        assert_eq!(processing["retryAfterMs"], 250);
+        assert_eq!(processing["processing"], true);
+
+        execute(&mut store, "solo_set_processing", json!({
+            "threadId": "solo-expiry-decision", "processing": false
+        }));
+        let expired = execute(&mut store, "solo_expiry_decision", json!({
+            "threadId": "solo-expiry-decision", "token": 1, "now": 61_000
+        }));
+        assert_eq!(expired["action"], "expire");
+
+        let stale = execute(&mut store, "solo_expiry_decision", json!({
+            "threadId": "solo-expiry-decision", "token": 0, "now": 61_000
+        }));
+        assert_eq!(stale["code"], "STALE_TURN");
     }
 
     #[test]

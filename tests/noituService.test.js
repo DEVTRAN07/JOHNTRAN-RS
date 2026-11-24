@@ -114,7 +114,12 @@ test("Rust Nối Từ service owns Solo turn deadlines, stale timer tokens, proc
   assert.equal(game.get(threadId).soloWrongAttempts, 2);
   assert.equal(game.checkSoloTurn(threadId, 1, 61_000).processing, true);
   assert.equal(game.checkSoloTurn(threadId, 1, 60_000).remainingMs, 1_000, "Rust deadline remains authoritative after it is created");
+  const processingDecision = game.getSoloExpiryDecision(threadId, 1, 61_000);
+  assert.equal(processingDecision.action, "retry");
+  assert.equal(processingDecision.retryAfterMs, 250);
   assert.equal(game.setSoloProcessing(threadId, false), true);
+  const expiredDecision = game.getSoloExpiryDecision(threadId, 1, 61_000);
+  assert.equal(expiredDecision.action, "expire");
 
   const second = game.beginSoloTurn(threadId, 2_000, 60_000);
   assert.equal(second.token, 2);
