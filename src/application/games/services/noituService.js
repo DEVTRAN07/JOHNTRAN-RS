@@ -191,6 +191,14 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return response;
   }
 
+  function getSoloTurnDeadlines(threadId, token, now = Date.now()) {
+    return invoke("solo_turn_deadlines", {
+      threadId: String(threadId),
+      token: Number(token),
+      now: Number.isFinite(Number(now)) ? Number(now) : Date.now()
+    });
+  }
+
   function checkSoloTurn(threadId, token, now = Date.now()) {
     const key = String(threadId);
     const session = get(key);
@@ -247,7 +255,7 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return nativeCore.getNoituServiceDiagnostics();
   }
 
-  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions, getNativeDiagnostics };
+  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, getSoloTurnDeadlines, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions, getNativeDiagnostics };
 } else {
 "use strict";
 
@@ -335,6 +343,32 @@ function beginSoloTurn(threadId, now = Date.now(), durationMs = 60_000) {
     session
   };
 }
+function getSoloTurnDeadlines(threadId, token, now = Date.now()) {
+  const session = get(threadId);
+  if (!session || session.status !== "active" || session.mode !== "solo_bot") {
+    return { ok: false, current: false, code: session ? "NOT_SOLO_GAME" : "NO_GAME" };
+  }
+  const expectedToken = Number(token);
+  if (!Number.isSafeInteger(expectedToken) || expectedToken < 0 ||
+      Number(session.soloTurnToken) !== expectedToken) {
+    return { ok: false, current: false, code: "STALE_TURN" };
+  }
+  if (session.soloTurnStartedAt == null || session.soloTurnEndsAt == null) {
+    return { ok: false, current: false, code: "TURN_NOT_STARTED" };
+  }
+  const startedAt = Number(session.soloTurnStartedAt);
+  const endsAt = Number(session.soloTurnEndsAt);
+  const currentTime = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  if (!Number.isSafeInteger(startedAt) || !Number.isSafeInteger(endsAt) || endsAt < startedAt) {
+    return { ok: false, current: false, code: "TURN_NOT_STARTED" };
+  }
+  const remainingMs = endsAt - currentTime;
+  const stages = [];
+  if (remainingMs > 30_000) stages.push({ stage: "sleepy", deadlineAt: currentTime + 30_000 });
+  if (remainingMs > 10_000) stages.push({ stage: "afraid", deadlineAt: currentTime + 50_000 });
+  stages.push({ stage: "expiry", deadlineAt: endsAt });
+  return { ok: true, current: true, token: expectedToken, startedAt, endsAt, stages };
+}
 function checkSoloTurn(threadId, token, now = Date.now()) {
   const session = get(threadId);
   const current = Boolean(session && session.status === "active" && session.mode === "solo_bot" &&
@@ -372,6 +406,6 @@ function registerSoloMistake(threadId, maxWrong = 3) {
     session
   };
 }
-module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions };
+module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, getSoloTurnDeadlines, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions };
 
 }

@@ -180,6 +180,48 @@ impl NoituServiceStore {
                     "session": session
                 }))
             }
+            "solo_turn_deadlines" => {
+                let Some(session) = self.sessions.get(&thread_id) else {
+                    return Ok(failure("NO_GAME", None));
+                };
+                if session.get("status").and_then(Value::as_str) != Some("active")
+                    || session.get("mode").and_then(Value::as_str) != Some("solo_bot")
+                {
+                    return Ok(failure("NOT_SOLO_GAME", Some(session)));
+                }
+
+                let expected_token = number_field(&payload, "token", -1);
+                let actual_token = number_field(session, "soloTurnToken", 0);
+                if expected_token < 0 || expected_token != actual_token {
+                    return Ok(failure("STALE_TURN", Some(session)));
+                }
+
+                let Some(ends_at) = session.get("soloTurnEndsAt").and_then(Value::as_i64) else {
+                    return Ok(failure("TURN_NOT_STARTED", Some(session)));
+                };
+                let now = number_field(&payload, "now", 0);
+                let remaining_ms = ends_at.saturating_sub(now);
+                let mut stages = Vec::with_capacity(3);
+
+                // Keep the existing Solo Bot cadence; Rust owns the policy and
+                // returns only deadlines associated with the current turn token.
+                if remaining_ms > 30_000 {
+                    stages.push(json!({ "stage": "sleepy", "deadlineAt": now.saturating_add(30_000) }));
+                }
+                if remaining_ms > 10_000 {
+                    stages.push(json!({ "stage": "afraid", "deadlineAt": now.saturating_add(50_000) }));
+                }
+                stages.push(json!({ "stage": "expiry", "deadlineAt": ends_at }));
+
+                Ok(json!({
+                    "ok": true,
+                    "current": true,
+                    "token": actual_token,
+                    "startedAt": session.get("soloTurnStartedAt").cloned().unwrap_or(Value::Null),
+                    "endsAt": ends_at,
+                    "stages": stages
+                }))
+            }
             "solo_check_turn" => {
                 let expected_token = number_field(&payload, "token", -1);
                 let now = number_field(&payload, "now", 0);
@@ -412,6 +454,52 @@ mod tests {
         assert_eq!(expired["current"], true);
         assert_eq!(expired["expired"], true);
         assert_eq!(expired["remainingMs"], 0);
+    }
+
+    #[test]
+    fn solo_turn_stage_deadlines_are_rust_owned_and_reject_stale_tokens() {
+        let mut store = NoituServiceStore::default();
+        let started = start(&mut store, "solo-stage-plan");
+        let mut session = started["session"].clone();
+        session["mode"] = json!("solo_bot");
+        session["soloTurnToken"] = json!(0);
+        execute(&mut store, "replace", json!({
+            "threadId": "solo-stage-plan", "session": session
+        }));
+
+        let before_turn = execute(&mut store, "solo_turn_deadlines", json!({
+            "threadId": "solo-stage-plan", "token": 0, "now": 500
+        }));
+        assert_eq!(before_turn["code"], "TURN_NOT_STARTED");
+
+        let turn = execute(&mut store, "solo_begin_turn", json!({
+            "threadId": "solo-stage-plan", "now": 1_000, "durationMs": 60_000
+        }));
+        assert_eq!(turn["token"], 1);
+
+        let plan = execute(&mut store, "solo_turn_deadlines", json!({
+            "threadId": "solo-stage-plan", "token": 1, "now": 1_000
+        }));
+        assert_eq!(plan["ok"], true);
+        assert_eq!(plan["current"], true);
+        assert_eq!(plan["stages"].as_array().unwrap().len(), 3);
+        assert_eq!(plan["stages"][0]["stage"], "sleepy");
+        assert_eq!(plan["stages"][0]["deadlineAt"], 31_000);
+        assert_eq!(plan["stages"][1]["stage"], "afraid");
+        assert_eq!(plan["stages"][1]["deadlineAt"], 51_000);
+        assert_eq!(plan["stages"][2]["stage"], "expiry");
+        assert_eq!(plan["stages"][2]["deadlineAt"], 61_000);
+
+        let stale = execute(&mut store, "solo_turn_deadlines", json!({
+            "threadId": "solo-stage-plan", "token": 0, "now": 1_000
+        }));
+        assert_eq!(stale["ok"], false);
+        assert_eq!(stale["code"], "STALE_TURN");
+
+        let missing = execute(&mut store, "solo_turn_deadlines", json!({
+            "threadId": "missing", "token": 1, "now": 1_000
+        }));
+        assert_eq!(missing["code"], "NO_GAME");
     }
 
     #[test]

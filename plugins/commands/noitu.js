@@ -142,7 +142,11 @@ function scheduleSoloTurn(api, event, session) {
   const turn = game.beginSoloTurn(key, Date.now(), SOLO_TURN_MS);
   if (!turn?.ok) return;
   const token = Number(turn.token);
-  const deadline = Number(turn.endsAt);
+  const stagePlan = game.getSoloTurnDeadlines(key, token, Date.now());
+  if (stagePlan?.ok !== true || stagePlan.current !== true || !Array.isArray(stagePlan.stages)) {
+    soloTurnTimers.delete(key);
+    return;
+  }
   const promptResponse = session.lastBotResponse;
   const timers = [];
   soloTurnTimers.set(key, timers);
@@ -153,14 +157,6 @@ function scheduleSoloTurn(api, event, session) {
     return game.checkSoloTurn(key, token, Date.now()).current === true;
   };
 
-  const pendingTimers = [];
-  const schedule = (stage, delay, callback) => {
-    pendingTimers.push({
-      key: "noitu:solo:" + key + ":" + stage,
-      deadlineAt: Date.now() + Math.max(0, Number(delay) || 0),
-      callback
-    });
-  };
   const scheduleRetry = (stage, delay, callback) => {
     const timerKey = "noitu:solo:" + key + ":" + stage;
     if (!gameTimerScheduler.schedule(timerKey,
@@ -169,17 +165,6 @@ function scheduleSoloTurn(api, event, session) {
     if (handle) timers.push(handle);
     return true;
   };
-
-  if (deadline - Date.now() > 30000) {
-    schedule("sleepy", 30000, async () => {
-      if (isCurrentTurn()) await addSoloPromptReaction(api, event, session, Reactions.SLEEPY);
-    });
-  }
-  if (deadline - Date.now() > 10000) {
-    schedule("afraid", 50000, async () => {
-      if (isCurrentTurn()) await addSoloPromptReaction(api, event, session, Reactions.AFRAID);
-    });
-  }
 
   const checkExpiry = async () => {
     if (!isCurrentTurn()) return;
@@ -191,8 +176,28 @@ function scheduleSoloTurn(api, event, session) {
     }
     await finishSoloTimeout(api, event, session);
   };
-  schedule("expiry", Math.max(0, deadline - Date.now()), checkExpiry);
-  if (!gameTimerScheduler.scheduleMany(pendingTimers)) {
+
+  const stageCallbacks = {
+    sleepy: async () => {
+      if (isCurrentTurn()) await addSoloPromptReaction(api, event, session, Reactions.SLEEPY);
+    },
+    afraid: async () => {
+      if (isCurrentTurn()) await addSoloPromptReaction(api, event, session, Reactions.AFRAID);
+    },
+    expiry: checkExpiry
+  };
+  const pendingTimers = stagePlan.stages.map(stage => ({
+    key: "noitu:solo:" + key + ":" + String(stage?.stage || ""),
+    deadlineAt: Number(stage?.deadlineAt),
+    callback: stageCallbacks[stage?.stage]
+  })).filter(timer =>
+    Number.isSafeInteger(timer.deadlineAt) && timer.deadlineAt >= 0 &&
+    typeof timer.callback === "function"
+  );
+
+  // Never leave a live Solo turn without an expiry timer if Rust data is malformed.
+  if (!pendingTimers.some(timer => timer.key.endsWith(":expiry")) ||
+      !gameTimerScheduler.scheduleMany(pendingTimers)) {
     soloTurnTimers.delete(key);
     return;
   }

@@ -324,3 +324,12 @@ Adapter per-thread queue nay gọi Rust `finish(taskId)`, áp dụng kết quả
 Adapter `gameTimerScheduler.js` thêm `scheduleMany/cancelMany` cho scheduler toàn cục lẫn namespace. `plugins/commands/noitu.js` nay đăng ký ba mốc sleepy/afraid/expiry của lượt Solo trong một batch và hủy cả ba bằng một batch; expiry retry vẫn schedule riêng vì chỉ biết deadline mới sau khi callback kiểm tra state Rust.
 
 Rust unit tests và Node N-API/adapter tests bao phủ atomic rejection, duplicate-key cancellation, generation ordering, một shared wakeup và callback đúng namespace. Đây là tối ưu batch và giảm ranh giới Node↔Rust, không xóa Node callback runtime; persistence/ranking và soak test vẫn là phần còn lại của Giai đoạn 1.
+
+
+## Cập nhật 24-11-2026 — Rust quyết định deadline các giai đoạn của Nối Từ Solo
+
+`NoituServiceStore` bổ sung operation `solo_turn_deadlines`. Rust xác minh session còn active, đúng mode Solo và đúng `soloTurnToken`, sau đó trả về danh sách stage `sleepy/afraid/expiry` cùng timestamp. Token cũ, session thiếu hoặc lượt chưa được khởi tạo bị từ chối; callback của lượt trước không thể tạo lại deadline cho lượt mới.
+
+`src/application/games/services/noituService.js` expose cùng contract cho native và fallback. `plugins/commands/noitu.js` không còn tự quyết định ngưỡng 30/10 giây hoặc tính mốc 30/50/60 giây; plugin chỉ ánh xạ stage do Rust trả về sang reaction/timeout callback Zalo rồi gửi batch lên timer registry. Việc xác thực lượt hiện tại và retry khi đang xử lý vẫn chạy qua state machine Rust.
+
+Rust unit test và Node parity test khóa stage ordering, timestamp, stale-token rejection và luồng callback tương thích. Đây là phần chuyển logic gameplay của Solo Bot khỏi plugin JS, không chỉ đổi scheduler.
