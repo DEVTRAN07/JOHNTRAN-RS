@@ -2790,6 +2790,70 @@ mod tests {
     }
 
     #[test]
+    fn restoring_finished_room_rehydrates_previous_winner_for_the_next_round() {
+        let thread = "tlmn-restore-previous-winner";
+        let mut original = TlmnServiceStore::default();
+        create(&mut original, thread, "12389");
+        original.execute("join", json!({
+            "threadId":thread,
+            "code":"12389",
+            "player":{"uid":"p2","name":"Player 2"}
+        })).unwrap();
+
+        let mut room = original.execute("get", json!({"threadId":thread})).unwrap();
+        room["bet"] = json!(1_000);
+        room["status"] = json!("playing");
+        room["activeUids"] = json!(["p2"]);
+        room["finishOrder"] = json!(["p1"]);
+        room["hands"] = json!({
+            "p1": [],
+            "p2": [{"rank":3,"suit":"b","id":"3b"}]
+        });
+        original.execute("replace", json!({"threadId":thread,"room":room})).unwrap();
+
+        let finished = original.execute("finish", json!({
+            "threadId":thread,"now":9_999
+        })).unwrap();
+        assert_eq!(finished["settlement"]["winnerUid"], "p1");
+
+        let saved = original.execute("serialize", json!({"threadId":thread})).unwrap();
+        let mut restarted = TlmnServiceStore::default();
+        let restored = restarted.execute("restore", json!({
+            "threadId":thread,"room":saved,"now":10_000
+        })).unwrap();
+        assert_eq!(restored["settlement"]["winnerUid"], "p1");
+
+        let next = restarted.execute("create", json!({
+            "threadId":thread,
+            "id":"12390",
+            "gameToken":"next-round",
+            "owner":{"uid":"p1","name":"Player 1"},
+            "now":10_100
+        })).unwrap();
+        assert_eq!(next["state"]["previousWinnerUid"], "p1");
+        restarted.execute("join", json!({
+            "threadId":thread,
+            "code":"12390",
+            "player":{"uid":"p2","name":"Player 2"}
+        })).unwrap();
+
+        let player_ids = vec!["p1".to_string(), "p2".to_string()];
+        let deal = super::super::tlmn_deal_cards_inner(&player_ids, &vec![0.37; 52]).unwrap();
+        let started = restarted.execute("start", json!({
+            "threadId":thread,
+            "uid":"p1",
+            "hands":deal["hands"],
+            "remainingDeck":deal["remainingDeck"],
+            "firstPlayerId":"p2",
+            "now":10_200
+        })).unwrap();
+        assert_eq!(started["ok"], true);
+        assert_eq!(started["finished"], false);
+        assert_eq!(started["state"]["previousWinnerUid"], "p1");
+        assert_eq!(started["state"]["turnUid"], "p1");
+    }
+
+    #[test]
     fn turn_timeout_ticket_rejects_early_and_replaced_callbacks() {
         let mut store = TlmnServiceStore::default();
         prepare_playing_room(&mut store, "tlmn-turn-deadline", "12375");
