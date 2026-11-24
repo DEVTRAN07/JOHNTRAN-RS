@@ -492,7 +492,7 @@ function benchmarkAvatarLookup() {
   }
 }
 
-async function benchmarkRecoveryResourcePolicy() {
+function benchmarkRecoveryResourcePolicy() {
   const fixture = {
     cpuPercent: 95, cpuWarnPercent: 85,
     rssRatio: 0.95, rssWarnRatio: 0.8, rssCriticalRatio: 0.92,
