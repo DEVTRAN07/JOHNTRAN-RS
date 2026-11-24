@@ -529,7 +529,7 @@ async function benchmarkRecoveryResourcePolicy() {
   }
 }
 
-function benchmarkTopchatCommandFilter() {
+async function benchmarkTopchatCommandFilter() {
   const counter = require("../plugins/events/topchatCounter");
   const { ThreadType } = require("zalo-client");
   const threadId = "hotpath-command-filter-benchmark";
