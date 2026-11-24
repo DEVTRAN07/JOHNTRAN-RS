@@ -46,11 +46,12 @@ function drainFallback(threadId) {
   executeTask(taskId);
 }
 
-function disableNativeScheduler(error) {
+function disableNativeScheduler(error, deferThreadId = null) {
   nativeLastError = String(error?.stack || error?.message || error || "Rust thread queue failed");
   nativeScheduler = null;
   for (const [threadId, lane] of queues) {
-    if (!lane.active) drainFallback(threadId);
+    // Let the current completion path restart its own lane exactly once.
+    if (threadId !== deferThreadId && !lane.active) drainFallback(threadId);
   }
 }
 
@@ -95,8 +96,7 @@ function executeTask(taskId) {
           if (lane.pending.length === 0) queues.delete(entry.threadId);
           return;
         } catch (error) {
-          lane.active = false;
-          disableNativeScheduler(error);
+          disableNativeScheduler(error, entry.threadId);
         }
       }
 
