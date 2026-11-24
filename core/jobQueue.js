@@ -250,14 +250,18 @@ function deferRetry(lane, job, error) {
   if (lane.controlPlane) controlPending++;
   else globalPending++;
 
+  let nativeDeferred = false;
   if (nativeQueueScheduler) {
     const scheduled = callNativeScheduler("deferRetry", String(job.id));
     if (scheduled) {
       startNativeJobs(scheduled.started);
-      return true;
+      nativeDeferred = true;
     }
   }
 
+  // Rust owns the retrying/pending state, but Node owns the wall-clock timer.
+  // Never return before registering this timer or the Promise can remain
+  // pending forever with no event-loop handle to wake the retry.
   job.retryTimer = setTimeout(() => {
     job.retryTimer = null;
     if (!lane.retrying.has(job.id)) return;
@@ -273,7 +277,7 @@ function deferRetry(lane, job, error) {
     }
     drainAll();
   }, waitMs);
-  return false;
+  return nativeDeferred;
 }
 
 function runJob(lane, job) {
