@@ -9,7 +9,7 @@ const intentionalRecalls = new Map(); // Bounded mirror for safe N-API fallback.
 let nativeCache = null;
 let nativeCacheLastError = null;
 const NativeLruCacheManager = nativeCore.NativeLruCacheManager;
-if (process.env.JT_RUST_INTENTIONAL_RECALL !== "0" &&
+if (process.env.JT_RUST_INTENTIONAL_RECALL === "1" &&
     typeof NativeLruCacheManager === "function") {
   try {
     nativeCache = new NativeLruCacheManager(INTENTIONAL_RECALL_MAX, INTENTIONAL_RECALL_TTL_MS);
@@ -118,7 +118,13 @@ function isIntentionalRecall(event, now = Date.now()) {
     try {
       const matched = nativeCache.getInclusive(key, now);
       const mirror = intentionalRecalls.get(key);
-      if (mirror && mirror.expiresAt <= now) intentionalRecalls.delete(key);
+      if (mirror && mirror.expiresAt <= now) {
+        intentionalRecalls.delete(key);
+      } else if (matched && mirror) {
+        // Keep the bounded mirror's eviction order aligned with Rust LRU hits.
+        intentionalRecalls.delete(key);
+        intentionalRecalls.set(key, mirror);
+      }
       nativeCacheLastError = null;
       return matched;
     } catch (error) {
@@ -157,7 +163,7 @@ function getNativeDiagnostics() {
   return {
     loaded: typeof NativeLruCacheManager === "function",
     active: Boolean(nativeCache),
-    enabled: process.env.JT_RUST_INTENTIONAL_RECALL !== "0",
+    enabled: process.env.JT_RUST_INTENTIONAL_RECALL === "1",
     lastError: nativeCacheLastError
   };
 }

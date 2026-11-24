@@ -361,12 +361,12 @@ function benchmarkIntentionalRecallCache() {
   const now = 2000000;
   const ttl = 600000;
   const jsSweep = new Map();
-  const jsTargeted = new Map();
+  const jsTargetedMap = new Map();
   for (let index = 0; index < maxEntries; index++) {
     const key = "recall-group-" + (index % 50) + "\\u0000message-" + index;
     const record = { expiresAt: now + ttl, source: "benchmark" };
     jsSweep.set(key, record);
-    jsTargeted.set(key, record);
+    jsTargetedMap.set(key, record);
   }
   const target = "recall-group-49\\u0000message-9999";
   const jsFullSweep = measure("anti-recall (legacy JS full prune)", iterations, () => {
@@ -377,7 +377,7 @@ function benchmarkIntentionalRecallCache() {
     if (!hit || hit.expiresAt <= now) throw new Error("JS full-sweep lookup failed");
   });
   const jsDirect = measure("anti-recall (JS targeted Map lookup)", iterations, () => {
-    const hit = jsTargeted.get(target);
+    const hit = jsTargetedMap.get(target);
     if (!hit || hit.expiresAt <= now) throw new Error("JS targeted lookup failed");
   });
   if (typeof Native !== "function") {
@@ -387,7 +387,7 @@ function benchmarkIntentionalRecallCache() {
   for (let index = 0; index < maxEntries; index++) {
     rust.set("recall-group-" + (index % 50) + "\\u0000message-" + index, ttl, now);
   }
-  if (!jsTargeted.has(target) || !rust.getInclusive(target, now)) {
+  if (!jsTargetedMap.has(target) || !rust.getInclusive(target, now)) {
     throw new Error("Rust Anti-Recall cache lookup differs from JS");
   }
   rust.getInclusive(target, now);
@@ -399,7 +399,7 @@ function benchmarkIntentionalRecallCache() {
     maxEntries,
     iterations,
     jsFullSweep,
-    jsTargeted,
+    jsTargetedLookup: jsDirect,
     rust: rustLookup,
     rustSpeedupVsFullSweep: Number((jsFullSweep.avgUs / Math.max(rustLookup.avgUs, 0.001)).toFixed(2)),
     rustSpeedupVsTargetedJs: Number((jsDirect.avgUs / Math.max(rustLookup.avgUs, 0.001)).toFixed(2)),

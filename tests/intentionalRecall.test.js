@@ -2,6 +2,12 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const previousNativeSetting = process.env.JT_RUST_INTENTIONAL_RECALL;
+process.env.JT_RUST_INTENTIONAL_RECALL = "1";
+const intentionalRecall = require("../core/runtime/intentionalRecall");
+if (previousNativeSetting === undefined) delete process.env.JT_RUST_INTENTIONAL_RECALL;
+else process.env.JT_RUST_INTENTIONAL_RECALL = previousNativeSetting;
+
 const {
   INTENTIONAL_RECALL_TTL_MS,
   rememberIntentionalRecall,
@@ -10,7 +16,7 @@ const {
   recallIntentionally,
   getNativeDiagnostics,
   _test
-} = require("../core/runtime/intentionalRecall");
+} = intentionalRecall;
 
 test.afterEach(() => _test.clear());
 
