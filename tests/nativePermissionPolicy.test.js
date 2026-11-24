@@ -184,7 +184,7 @@ test("Rust user command gate matches JS role fallback and returns reusable role 
     global.config = config;
     global.users = users;
     process.env.JT_RUST_PERMISSION_POLICY = "0";
-    const fallback = cases.map(input => permissions.evaluateCommandGateForUserFallback({
+    const fallback = cases.map(input => permissions.__test.evaluateCommandGateForUserFallback({
       ...input, config, users
     }));
     delete process.env.JT_RUST_PERMISSION_POLICY;
