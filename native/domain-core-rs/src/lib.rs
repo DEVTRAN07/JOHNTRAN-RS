@@ -4061,6 +4061,7 @@ fn avatar_pick_by_uid_inner(response: &Value, target: &str) -> String {
     queue.push_back(response);
     let mut inspected = 0usize;
     let mut saw_uid_scoped_record = false;
+    let mut unscoped_avatar = String::new();
 
     while let Some(current) = queue.pop_front() {
         if current.is_null() || (!current.is_object() && !current.is_array()) {
@@ -4069,6 +4070,12 @@ fn avatar_pick_by_uid_inner(response: &Value, target: &str) -> String {
         inspected += 1;
         if inspected > 160 {
             break;
+        }
+        if unscoped_avatar.is_empty() {
+            let candidate = avatar_pick_url(current, 0);
+            if !candidate.is_empty() {
+                unscoped_avatar = candidate;
+            }
         }
 
         if let Some(items) = current.as_array() {
@@ -4141,6 +4148,8 @@ fn avatar_pick_by_uid_inner(response: &Value, target: &str) -> String {
 
     if saw_uid_scoped_record {
         String::new()
+    } else if !unscoped_avatar.is_empty() {
+        unscoped_avatar
     } else {
         avatar_pick_url(response, 0)
     }
@@ -4192,6 +4201,17 @@ mod avatar_url_tests {
         assert_eq!(
             avatar_pick_by_uid_inner(&response, "one-user"),
             "https://cdn.example/single.jpg"
+        );
+    }
+
+    #[test]
+    fn avatar_uid_lookup_allows_single_user_avatar_only_response_inside_data_envelope() {
+        let response = json!({
+            "data": { "avatarUrl": "https://cdn.example/enveloped-single.jpg" }
+        });
+        assert_eq!(
+            avatar_pick_by_uid_inner(&response, "one-user"),
+            "https://cdn.example/enveloped-single.jpg"
         );
     }
 
