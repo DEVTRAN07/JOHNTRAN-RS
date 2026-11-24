@@ -4045,6 +4045,40 @@ fn avatar_pick_url(value: &Value, depth: usize) -> String {
     String::new()
 }
 
+fn avatar_pick_unscoped(value: &Value, depth: usize) -> String {
+    if depth > 5 {
+        return String::new();
+    }
+    let direct = avatar_pick_url(value, 0);
+    if !direct.is_empty() {
+        return direct;
+    }
+    match value {
+        Value::Object(object) => {
+            for key in ["data", "result", "payload", "response"] {
+                if let Some(nested) = object.get(key) {
+                    if nested.is_object() || nested.is_array() {
+                        let found = avatar_pick_unscoped(nested, depth + 1);
+                        if !found.is_empty() {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                let found = avatar_pick_unscoped(item, depth + 1);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+        }
+        _ => {}
+    }
+    String::new()
+}
+
 fn avatar_pick_by_uid_inner(response: &Value, target: &str) -> String {
     let target = target.trim();
     if target.is_empty() || response.is_null() {
@@ -4061,7 +4095,6 @@ fn avatar_pick_by_uid_inner(response: &Value, target: &str) -> String {
     queue.push_back(response);
     let mut inspected = 0usize;
     let mut saw_uid_scoped_record = false;
-    let mut unscoped_avatar = String::new();
 
     while let Some(current) = queue.pop_front() {
         if current.is_null() || (!current.is_object() && !current.is_array()) {
@@ -4071,13 +4104,6 @@ fn avatar_pick_by_uid_inner(response: &Value, target: &str) -> String {
         if inspected > 160 {
             break;
         }
-        if unscoped_avatar.is_empty() {
-            let candidate = avatar_pick_url(current, 0);
-            if !candidate.is_empty() {
-                unscoped_avatar = candidate;
-            }
-        }
-
         if let Some(items) = current.as_array() {
             let identified: Vec<&Value> = items.iter().filter(|item| {
                 item.is_object() && ["userId", "user_id", "uid"].iter()
@@ -4148,10 +4174,8 @@ fn avatar_pick_by_uid_inner(response: &Value, target: &str) -> String {
 
     if saw_uid_scoped_record {
         String::new()
-    } else if !unscoped_avatar.is_empty() {
-        unscoped_avatar
     } else {
-        avatar_pick_url(response, 0)
+        avatar_pick_unscoped(response, 0)
     }
 }
 
