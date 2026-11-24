@@ -50,6 +50,43 @@ test("Rust game timer scheduler replaces stale generations and cancels deadlines
   assert.equal(scheduler.len(), 0);
 });
 
+test("Rust game timer scheduler atomically batches deadlines and deduplicates cancellation", t => {
+  const Scheduler = native.NativeGameTimerScheduler;
+  if (typeof Scheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const scheduler = new Scheduler();
+  const rows = JSON.parse(scheduler.scheduleBatch(JSON.stringify([
+    { key: "batch:a", deadlineAt: 1300 },
+    { key: "batch:b", deadlineAt: 1100 },
+    { key: "batch:c", deadlineAt: 1200 }
+  ])));
+  assert.deepEqual(rows.map(row => row.key), ["batch:a", "batch:b", "batch:c"]);
+  assert.ok(rows.every(row => Number.isSafeInteger(row.generation) && row.generation > 0));
+  assert.equal(scheduler.len(), 3);
+  assert.equal(scheduler.nextDelay(1000), 100);
+
+  assert.throws(() => scheduler.scheduleBatch(JSON.stringify([
+    { key: "batch:safe", deadlineAt: 1400 },
+    { key: "batch:safe", deadlineAt: 1500 }
+  ])), /duplicate keys/);
+  assert.throws(() => scheduler.scheduleBatch(JSON.stringify([
+    { key: "batch:safe", deadlineAt: 1400 },
+    { key: "", deadlineAt: 1500 }
+  ])), /key cannot be empty/);
+  assert.equal(scheduler.len(), 3, "invalid batch must not partially write Rust state");
+  assert.equal(scheduler.isPending("batch:safe"), false);
+
+  assert.equal(scheduler.cancelBatch(JSON.stringify([
+    "batch:a", "missing", "batch:b", "batch:a"
+  ])), 2);
+  assert.equal(scheduler.len(), 1);
+  assert.equal(scheduler.isPending("batch:c"), true);
+  assert.equal(scheduler.clear(), 1);
+});
+
 test("Rust game timer scheduler compacts repeated replacements and supports clear", t => {
   const Scheduler = native.NativeGameTimerScheduler;
   if (typeof Scheduler !== "function") {

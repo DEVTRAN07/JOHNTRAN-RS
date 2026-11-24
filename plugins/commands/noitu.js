@@ -65,9 +65,9 @@ function getSentMessageRefs(response) {
 
 function clearSoloTurnTimers(threadId) {
   const key = String(threadId || "");
-  for (const stage of ["sleepy", "afraid", "expiry"]) {
-    gameTimerScheduler.cancel("noitu:solo:" + key + ":" + stage);
-  }
+  gameTimerScheduler.cancelMany(
+    ["sleepy", "afraid", "expiry"].map(stage => "noitu:solo:" + key + ":" + stage)
+  );
   soloTurnTimers.delete(key);
 }
 
@@ -153,15 +153,21 @@ function scheduleSoloTurn(api, event, session) {
     return game.checkSoloTurn(key, token, Date.now()).current === true;
   };
 
+  const pendingTimers = [];
   const schedule = (stage, delay, callback) => {
-    const timerKey = "noitu:solo:" + key + ":" + stage;
-    if (!gameTimerScheduler.schedule(
-      timerKey,
-      Date.now() + Math.max(0, Number(delay) || 0),
+    pendingTimers.push({
+      key: "noitu:solo:" + key + ":" + stage,
+      deadlineAt: Date.now() + Math.max(0, Number(delay) || 0),
       callback
-    )) return;
+    });
+  };
+  const scheduleRetry = (stage, delay, callback) => {
+    const timerKey = "noitu:solo:" + key + ":" + stage;
+    if (!gameTimerScheduler.schedule(timerKey,
+      Date.now() + Math.max(0, Number(delay) || 0), callback)) return false;
     const handle = gameTimerScheduler.timers.get(timerKey);
     if (handle) timers.push(handle);
+    return true;
   };
 
   if (deadline - Date.now() > 30000) {
@@ -180,12 +186,20 @@ function scheduleSoloTurn(api, event, session) {
     const state = game.checkSoloTurn(key, token, Date.now());
     if (!state.current) return;
     if (state.remainingMs > 0 || state.processing) {
-      schedule("expiry", Math.max(100, state.remainingMs > 0 ? state.remainingMs : 250), checkExpiry);
+      scheduleRetry("expiry", Math.max(100, state.remainingMs > 0 ? state.remainingMs : 250), checkExpiry);
       return;
     }
     await finishSoloTimeout(api, event, session);
   };
   schedule("expiry", Math.max(0, deadline - Date.now()), checkExpiry);
+  if (!gameTimerScheduler.scheduleMany(pendingTimers)) {
+    soloTurnTimers.delete(key);
+    return;
+  }
+  for (const timer of pendingTimers) {
+    const handle = gameTimerScheduler.timers.get(timer.key);
+    if (handle) timers.push(handle);
+  }
 }
 
 function isCurrentSoloSession(session) {

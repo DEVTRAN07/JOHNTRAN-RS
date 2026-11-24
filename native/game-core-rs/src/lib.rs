@@ -5,7 +5,7 @@ use napi_derive::napi;
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 mod noitu_room;
@@ -86,29 +86,61 @@ impl GameTimerState {
             .collect();
     }
 
-    fn schedule(&mut self, key: String, deadline: u64) -> napi::Result<f64> {
-        if key.trim().is_empty() {
-            return Err(napi::Error::from_reason("game timer key cannot be empty"));
+    fn schedule_many(&mut self, items: Vec<(String, u64)>) -> napi::Result<Vec<(String, u64)>> {
+        let mut seen = HashSet::with_capacity(items.len());
+        for (key, _) in &items {
+            if key.trim().is_empty() {
+                return Err(napi::Error::from_reason("game timer key cannot be empty"));
+            }
+            if !seen.insert(key.as_str()) {
+                return Err(napi::Error::from_reason("game timer batch contains duplicate keys"));
+            }
         }
-        if self.next_generation > MAX_TIMER_SAFE_INTEGER {
-            return Err(napi::Error::from_reason(
-                "game timer generation exhausted the JavaScript safe integer range",
-            ));
+
+        if items.is_empty() { return Ok(Vec::new()); }
+        let count = u64::try_from(items.len())
+            .map_err(|_| napi::Error::from_reason("game timer batch is too large"))?;
+        let last_generation = self.next_generation
+            .checked_add(count.saturating_sub(1))
+            .filter(|value| *value <= MAX_TIMER_SAFE_INTEGER)
+            .ok_or_else(|| napi::Error::from_reason(
+                "game timer generation exhausted the JavaScript safe integer range"
+            ))?;
+
+        let mut scheduled = Vec::with_capacity(items.len());
+        for (key, deadline) in items {
+            let generation = self.next_generation;
+            self.next_generation += 1;
+            self.timers.insert(key.clone(), GameTimerEntry {
+                deadline_at_ms: deadline, generation
+            });
+            self.deadlines.push(Reverse((deadline, generation, key.clone())));
+            scheduled.push((key, generation));
         }
-        let generation = self.next_generation;
-        self.next_generation += 1;
-        self.timers.insert(key.clone(), GameTimerEntry {
-            deadline_at_ms: deadline, generation
-        });
-        self.deadlines.push(Reverse((deadline, generation, key)));
+        debug_assert!(scheduled.last().map(|item| item.1).unwrap_or(last_generation) <= last_generation);
         self.compact_if_needed();
-        Ok(generation as f64)
+        Ok(scheduled)
+    }
+
+    fn schedule(&mut self, key: String, deadline: u64) -> napi::Result<f64> {
+        let mut scheduled = self.schedule_many(vec![(key, deadline)])?;
+        Ok(scheduled.pop().map(|item| item.1 as f64).unwrap_or(0.0))
+    }
+
+    fn cancel_many(&mut self, keys: &[String]) -> u32 {
+        let mut seen = HashSet::with_capacity(keys.len());
+        let mut removed = 0usize;
+        for key in keys {
+            if seen.insert(key.as_str()) && self.timers.remove(key).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 { self.compact_if_needed(); }
+        removed.min(u32::MAX as usize) as u32
     }
 
     fn cancel(&mut self, key: &str) -> bool {
-        let removed = self.timers.remove(key).is_some();
-        if removed { self.compact_if_needed(); }
-        removed
+        self.cancel_many(&[key.to_string()]) > 0
     }
 
     fn next_delay(&mut self, now: u64) -> f64 {
@@ -243,6 +275,32 @@ impl NativeGameTimerScheduler {
         Ok(generation)
     }
 
+    #[napi(js_name = "scheduleBatch")]
+    pub fn schedule_batch(&mut self, items_json: String) -> napi::Result<String> {
+        let items: Vec<Value> = serde_json::from_str(&items_json)
+            .map_err(|error| napi::Error::from_reason(format!("invalid game timer batch: {error}")))?;
+        let mut parsed = Vec::with_capacity(items.len());
+        for item in items {
+            let key = item.get("key").and_then(Value::as_str)
+                .ok_or_else(|| napi::Error::from_reason("game timer batch item requires a string key"))?
+                .to_string();
+            let deadline_value = item.get("deadlineAt").and_then(Value::as_f64)
+                .ok_or_else(|| napi::Error::from_reason("game timer batch item requires a numeric deadlineAt"))?;
+            let deadline = Self::validate_clock(deadline_value, "game timer deadline")?;
+            parsed.push((key, deadline));
+        }
+
+        let scheduled = self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .schedule_many(parsed)?;
+        if !scheduled.is_empty() { self.shared.changed.notify_all(); }
+        let result: Vec<Value> = scheduled.into_iter()
+            .map(|(key, generation)| json!({ "key": key, "generation": generation }))
+            .collect();
+        serde_json::to_string(&result)
+            .map_err(|error| napi::Error::from_reason(format!("serialize scheduled game timers: {error}")))
+    }
+
     #[napi]
     pub fn cancel(&mut self, key: String) -> bool {
         let removed = self.shared.state.lock()
@@ -250,6 +308,17 @@ impl NativeGameTimerScheduler {
             .cancel(&key);
         if removed { self.shared.changed.notify_one(); }
         removed
+    }
+
+    #[napi(js_name = "cancelBatch")]
+    pub fn cancel_batch(&mut self, keys_json: String) -> napi::Result<u32> {
+        let keys: Vec<String> = serde_json::from_str(&keys_json)
+            .map_err(|error| napi::Error::from_reason(format!("invalid game timer cancellation batch: {error}")))?;
+        let removed = self.shared.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cancel_many(&keys);
+        if removed > 0 { self.shared.changed.notify_all(); }
+        Ok(removed)
     }
 
     #[napi(js_name = "nextDelay")]
@@ -399,6 +468,34 @@ mod game_timer_scheduler_tests {
         assert_eq!(scheduler.next_delay(1_500.0).unwrap(), -1.0);
         assert_eq!(scheduler.take_due(5_000.0).unwrap(), "[]");
         assert_eq!(scheduler.len(), 0);
+    }
+
+    #[test]
+    fn batch_schedule_is_atomic_and_batch_cancel_is_deduplicated() {
+        let mut scheduler = NativeGameTimerScheduler::new();
+        let raw = r#"[{"key":"a","deadlineAt":1200},{"key":"b","deadlineAt":1100},{"key":"c","deadlineAt":1300}]"#;
+        let scheduled: Value = serde_json::from_str(&scheduler.schedule_batch(raw.to_string()).unwrap()).unwrap();
+        assert_eq!(scheduled.as_array().unwrap().len(), 3);
+        assert_eq!(scheduled[0]["key"], "a");
+        assert_eq!(scheduled[1]["key"], "b");
+        assert!(scheduled[0]["generation"].as_u64().unwrap() < scheduled[2]["generation"].as_u64().unwrap());
+        assert_eq!(scheduler.len(), 3);
+        assert_eq!(scheduler.next_delay(1000.0).unwrap(), 100.0);
+
+        let duplicate = r#"[{"key":"safe","deadlineAt":1400},{"key":"safe","deadlineAt":1500}]"#;
+        assert!(scheduler.schedule_batch(duplicate.to_string()).is_err());
+        let invalid = r#"[{"key":"safe","deadlineAt":1400},{"key":"","deadlineAt":1500}]"#;
+        assert!(scheduler.schedule_batch(invalid.to_string()).is_err());
+        assert_eq!(scheduler.len(), 3, "invalid batches must not partially mutate Rust state");
+        assert!(!scheduler.is_pending("safe".to_string()));
+
+        let removed = scheduler.cancel_batch(&[
+            "a".to_string(), "missing".to_string(), "b".to_string(), "a".to_string()
+        ]);
+        assert_eq!(removed, 2);
+        assert_eq!(scheduler.len(), 1);
+        assert!(scheduler.is_pending("c".to_string()));
+        assert_eq!(scheduler.clear(), 1);
     }
 
     #[test]

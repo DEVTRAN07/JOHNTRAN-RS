@@ -191,6 +191,47 @@ test("Rust timer registry stays enabled when a due callback schedules another ti
   }
 });
 
+test("shared game timer adapter batches multiple deadlines and cancellations", t => {
+  if (typeof native.NativeGameTimerScheduler !== "function") {
+    t.skip("Rust game timer scheduler addon is not built");
+    return;
+  }
+
+  const clock = fakeClock();
+  const calls = [];
+  const isolatedNative = Object.create(native);
+  const scheduler = createSharedGameTimerScheduler("batch-test", isolatedNative, {
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout
+  });
+  try {
+    assert.equal(scheduler.scheduleMany([
+      { key: "sleepy", deadlineAt: 11_000, callback: () => calls.push("sleepy") },
+      { key: "afraid", deadlineAt: 12_000, callback: () => calls.push("afraid") },
+      { key: "expiry", deadlineAt: 13_000, callback: () => calls.push("expiry") }
+    ]), true);
+    assert.equal(scheduler.stats().active, 3);
+    assert.equal(scheduler.stats().armed, 1);
+    assert.equal(clock.tasks.filter(timer => !timer.cleared).length, 1);
+    assert.deepEqual([...scheduler.timers.keys()].sort(), ["afraid", "expiry", "sleepy"]);
+
+    assert.equal(scheduler.cancelMany(["sleepy", "expiry", "sleepy", "missing"]), 2);
+    assert.equal(scheduler.stats().active, 1);
+    assert.deepEqual([...scheduler.timers.keys()], ["afraid"]);
+    assert.equal(scheduler.stats().armed, 1);
+
+    clock.setNow(12_000);
+    clock.tasks.filter(timer => !timer.cleared).at(-1).callback();
+    assert.deepEqual(calls, ["afraid"]);
+    assert.equal(scheduler.stats().active, 0);
+    assert.equal(scheduler.timers.size, 0);
+  } finally {
+    scheduler.clear();
+    shutdownSharedGameTimerScheduler(isolatedNative);
+  }
+});
+
 test("Caro timer adapter retains the Node fallback when the Rust scheduler is unavailable", () => {
   const clock = fakeClock();
   const calls = [];

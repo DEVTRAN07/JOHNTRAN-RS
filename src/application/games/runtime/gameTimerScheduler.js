@@ -213,41 +213,87 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
     };
   }
 
-  function schedule(key, deadlineAt, callback) {
-    const normalizedKey = String(key ?? "");
-    const deadline = Number(deadlineAt);
-    if (!normalizedKey.trim() || !Number.isSafeInteger(deadline) ||
-        deadline < 0 || typeof callback !== "function") return false;
+  function scheduleMany(items) {
+    if (!Array.isArray(items)) return false;
+    if (items.length === 0) return true;
+    const normalized = [];
+    const seen = new Set();
+    for (const item of items) {
+      const key = String(item?.key ?? "");
+      const deadlineAt = Number(item?.deadlineAt);
+      if (!key.trim() || !Number.isSafeInteger(deadlineAt) || deadlineAt < 0 ||
+          typeof item?.callback !== "function" || seen.has(key)) return false;
+      seen.add(key);
+      normalized.push({ key, deadlineAt, callback: item.callback });
+    }
 
-    cancel(normalizedKey);
-    let generation = 0;
+    let generations = null;
     if (nativeScheduler) {
       try {
-        generation = Number(nativeScheduler.schedule(normalizedKey, deadline)) || 0;
-      } catch {
+        if (typeof nativeScheduler.scheduleBatch === "function") {
+          const rows = JSON.parse(String(nativeScheduler.scheduleBatch(JSON.stringify(
+            normalized.map(item => ({ key: item.key, deadlineAt: item.deadlineAt }))
+          ))));
+          if (!Array.isArray(rows) || rows.length !== normalized.length) {
+            throw new Error("Rust game timer returned an invalid schedule batch");
+          }
+          generations = rows.map((row, index) => {
+            const generation = Number(row?.generation);
+            if (row?.key !== normalized[index].key ||
+                !Number.isSafeInteger(generation) || generation <= 0) {
+              throw new Error("Rust game timer returned an invalid batch generation");
+            }
+            return generation;
+          });
+        } else {
+          generations = normalized.map(item => Number(nativeScheduler.schedule(item.key, item.deadlineAt)));
+          if (generations.some(value => !Number.isSafeInteger(value) || value <= 0)) {
+            throw new Error("Rust game timer returned an invalid generation");
+          }
+        }
+      } catch (error) {
+        reportError(error);
         disableNativeScheduler();
+        generations = null;
       }
     }
-    if (!Number.isSafeInteger(generation) || generation <= 0) {
-      generation = fallbackGeneration++;
+    if (!generations) generations = normalized.map(() => fallbackGeneration++);
+
+    const added = [];
+    for (let index = 0; index < normalized.length; index++) {
+      const item = normalized[index];
+      const previous = entries.get(item.key);
+      if (previous) markHandleCleared(previous);
+      const entry = {
+        key: item.key,
+        deadlineAt: item.deadlineAt,
+        generation: generations[index],
+        callback: item.callback,
+        handle: null
+      };
+      entry.handle = createCompatibilityHandle(entry);
+      entries.set(item.key, entry);
+      handles.set(item.key, entry.handle);
+      added.push(entry);
     }
 
-    const entry = {
-      key: normalizedKey,
-      deadlineAt: deadline,
-      generation,
-      callback,
-      handle: null
-    };
-    entry.handle = createCompatibilityHandle(entry);
-    entries.set(normalizedKey, entry);
-    handles.set(normalizedKey, entry.handle);
-
     if (!armNext()) {
-      entries.delete(normalizedKey);
-      markHandleCleared(entry);
+      for (const entry of added) {
+        if (entries.get(entry.key) === entry) {
+          entries.delete(entry.key);
+          markHandleCleared(entry);
+        }
+      }
       if (nativeScheduler) {
-        try { nativeScheduler.cancel(normalizedKey); } catch { disableNativeScheduler(); }
+        try {
+          if (typeof nativeScheduler.cancelBatch === "function") {
+            nativeScheduler.cancelBatch(JSON.stringify(added.map(entry => entry.key)));
+          } else {
+            for (const entry of added) nativeScheduler.cancel(entry.key);
+          }
+        } catch {
+          disableNativeScheduler();
+        }
       }
       armNext();
       return false;
@@ -255,26 +301,51 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
     return true;
   }
 
-  function cancel(key) {
-    const normalizedKey = String(key ?? "");
-    let nativeRemoved = false;
+  function schedule(key, deadlineAt, callback) {
+    return scheduleMany([{ key, deadlineAt, callback }]);
+  }
+
+  function cancelMany(keys) {
+    if (!Array.isArray(keys)) return 0;
+    const normalized = [...new Set(keys.map(key => String(key ?? "")))];
+    if (normalized.length === 0) return 0;
+    let nativeRemoved = 0;
     if (nativeScheduler) {
       try {
-        nativeRemoved = nativeScheduler.cancel(normalizedKey);
-      } catch {
+        if (typeof nativeScheduler.cancelBatch === "function") {
+          nativeRemoved = Number(nativeScheduler.cancelBatch(JSON.stringify(normalized)));
+          if (!Number.isSafeInteger(nativeRemoved) || nativeRemoved < 0) {
+            throw new Error("Rust game timer returned an invalid cancellation count");
+          }
+        } else {
+          for (const key of normalized) {
+            if (nativeScheduler.cancel(key)) nativeRemoved++;
+          }
+        }
+      } catch (error) {
+        reportError(error);
         disableNativeScheduler();
+        nativeRemoved = 0;
       }
     }
 
-    const entry = entries.get(normalizedKey);
-    if (entry) {
-      entries.delete(normalizedKey);
+    let removed = 0;
+    for (const key of normalized) {
+      const entry = entries.get(key);
+      if (!entry) {
+        handles.delete(key);
+        continue;
+      }
+      entries.delete(key);
       markHandleCleared(entry);
-      armNext();
-      return true;
+      removed++;
     }
-    handles.delete(normalizedKey);
-    return nativeRemoved;
+    if (removed > 0 || nativeRemoved > 0) armNext();
+    return Math.max(removed, nativeRemoved);
+  }
+
+  function cancel(key) {
+    return cancelMany([key]) > 0;
   }
 
   function clear() {
@@ -321,7 +392,9 @@ function createGameTimerScheduler(nativeCore = {}, options = {}) {
 
   return {
     schedule,
+    scheduleMany,
     cancel,
+    cancelMany,
     clear,
     shutdown,
     stats,
@@ -358,45 +431,61 @@ function createSharedGameTimerScheduler(namespace, nativeCore = {}, options = {}
     return prefix + ":" + String(key ?? "");
   }
 
-  function schedule(key, deadlineAt, callback) {
-    const localKey = String(key ?? "");
-    const deadline = Number(deadlineAt);
-    if (!localKey.trim() || !Number.isSafeInteger(deadline) ||
-        deadline < 0 || typeof callback !== "function") return false;
-    cancel(localKey);
-
-    const globalKey = namespacedKey(localKey);
-    const accepted = shared.schedule(globalKey, deadline, metadata => {
-      timers.delete(localKey);
-      return callback({ ...metadata, key: localKey });
-    });
-    if (accepted) {
-      const handle = shared.timers.get(globalKey);
-      if (handle) timers.set(localKey, handle);
+  function scheduleMany(items) {
+    if (!Array.isArray(items)) return false;
+    if (items.length === 0) return true;
+    const normalized = [];
+    const seen = new Set();
+    for (const item of items) {
+      const localKey = String(item?.key ?? "");
+      const deadlineAt = Number(item?.deadlineAt);
+      if (!localKey.trim() || !Number.isSafeInteger(deadlineAt) || deadlineAt < 0 ||
+          typeof item?.callback !== "function" || seen.has(localKey)) return false;
+      seen.add(localKey);
+      normalized.push({ localKey, globalKey: namespacedKey(localKey), deadlineAt, callback: item.callback });
     }
-    return accepted;
+    const accepted = shared.scheduleMany(normalized.map(item => ({
+      key: item.globalKey,
+      deadlineAt: item.deadlineAt,
+      callback: metadata => {
+        timers.delete(item.localKey);
+        return item.callback({ ...metadata, key: item.localKey });
+      }
+    })));
+    if (!accepted) return false;
+    for (const item of normalized) {
+      const handle = shared.timers.get(item.globalKey);
+      if (handle) timers.set(item.localKey, handle);
+    }
+    return true;
+  }
+
+  function schedule(key, deadlineAt, callback) {
+    return scheduleMany([{ key, deadlineAt, callback }]);
+  }
+
+  function cancelMany(keys) {
+    if (!Array.isArray(keys)) return 0;
+    const localKeys = [...new Set(keys.map(key => String(key ?? "")))];
+    if (localKeys.length === 0) return 0;
+    const removed = shared.cancelMany(localKeys.map(namespacedKey));
+    for (const key of localKeys) timers.delete(key);
+    return removed;
   }
 
   function cancel(key) {
-    const localKey = String(key ?? "");
-    const removed = shared.cancel(namespacedKey(localKey));
-    timers.delete(localKey);
-    return removed;
+    return cancelMany([key]) > 0;
   }
 
   function clear() {
-    const keys = [...timers.keys()];
-    let removed = 0;
-    for (const key of keys) {
-      if (shared.cancel(namespacedKey(key))) removed++;
-    }
-    timers.clear();
-    return removed;
+    return cancelMany([...timers.keys()]);
   }
 
   return {
     schedule,
+    scheduleMany,
     cancel,
+    cancelMany,
     clear,
     // Clearing one service namespace must not stop the shared Rust worker.
     shutdown: clear,

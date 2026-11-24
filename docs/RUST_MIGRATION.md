@@ -60,7 +60,7 @@ Các state machine/service cốt lõi hiện đã có triển khai Rust và đ�
 - Sâm/Tiến Lên: parser, luật, chia bài, chọn lượt, play/pass/leave/finish và timeout/token; Node vẫn giữ timer scheduler cùng các side-effect gửi bài/ảnh.
 - Ghép Chữ: session, profile, replyPending, submit/skip, expiry ticket và puzzle helpers; cache từ điển đã dùng Rust LRU, nhưng HTTP transport vẫn là JS.
 
-Phần còn lại của Giai đoạn 1 là xây game runtime chung bằng Rust async (scheduler, cancellation, timeout và cleanup), chuyển persistence/ranking cần thiết vào Rust, kiểm tra event ordering/soak test, rồi xóa từng state Map/Set và adapter JS tương ứng sau khi parity đạt. Trong thời gian chuyển tiếp, Node vẫn phát timer và gọi callback/side-effect Zalo; Rust phải tiếp tục xác thực generation/token/deadline để timer cũ không tác động nhầm session mới.
+Phần còn lại của Giai đoạn 1 là hoàn tất game runtime chung bằng Rust async, chuyển persistence/ranking cần thiết vào Rust, kiểm tra event ordering/soak test, rồi xóa từng state Map/Set và adapter JS tương ứng sau khi parity đạt. Registry timer hiện hỗ trợ batch schedule/cancel nguyên tử trong một lần N-API: Rust xác thực toàn batch trước khi mutation, cấp generation theo thứ tự, compact heap một lần và đánh thức worker một lần. Shared JS adapter cung cấp `scheduleMany/cancelMany`; Solo Nối Từ đăng ký/hủy ba mốc sleepy/afraid/expiry theo batch thay vì nhiều lần gọi scheduler. Node vẫn giữ callback và side-effect Zalo; Rust tiếp tục xác thực generation/token/deadline để timer cũ không tác động nhầm session mới.
 
 **Hoàn tất khi:** Rust runtime tự sở hữu vòng đời state/timer của các game đã port; command/event không cần sửa state JavaScript để hoàn tất ván; persistence/ranking có parity và CI/soak test chứng minh không mất dữ liệu hoặc callback.
 
@@ -315,3 +315,12 @@ Rust unit tests bao phủ hủy giữa FIFO, không hủy tác vụ active/unkno
 Adapter per-thread queue nay gọi Rust `finish(taskId)`, áp dụng kết quả chuyển lane và khởi động callback kế tiếp trước khi resolve/reject Promise hiện tại. Khi Promise của callback cuối cùng đã settle, lane Rust và mirror JS đã được đóng/dọn; caller không còn quan sát thấy Promise hoàn tất trong khi queue vẫn giữ trạng thái active cũ. Với callback lỗi, quy tắc vẫn giữ nguyên: Rust advance FIFO trước rồi mới reject Promise; lỗi nghiệp vụ không làm dừng lane.
 
 Đây vẫn là adapter chuyển tiếp: callback thực tế là closure JavaScript và được thực thi ở Node. Phần đã chuyển sang Rust là admission, active/pending state, cancel, finish acknowledgement và xác định callback ID kế tiếp.
+
+
+## Cập nhật 24-11-2026 — batch game timer operations trong Rust
+
+`NativeGameTimerScheduler` nay cung cấp `scheduleBatch` và `cancelBatch`. Rust parse và xác thực toàn bộ danh sách trước khi sửa state: key rỗng, key trùng, timestamp không hợp lệ hoặc generation cạn đều làm cả batch bị từ chối mà không áp dụng một phần. Schedule batch cấp generation theo thứ tự đầu vào, ghi heap và compact một lần; cancel batch loại key trùng và compact một lần. N-API giữ một lock cho cả batch và chỉ notify worker một lần.
+
+Adapter `gameTimerScheduler.js` thêm `scheduleMany/cancelMany` cho scheduler toàn cục lẫn namespace. `plugins/commands/noitu.js` nay đăng ký ba mốc sleepy/afraid/expiry của lượt Solo trong một batch và hủy cả ba bằng một batch; expiry retry vẫn schedule riêng vì chỉ biết deadline mới sau khi callback kiểm tra state Rust.
+
+Rust unit tests và Node N-API/adapter tests bao phủ atomic rejection, duplicate-key cancellation, generation ordering, một shared wakeup và callback đúng namespace. Đây là tối ưu batch và giảm ranh giới Node↔Rust, không xóa Node callback runtime; persistence/ranking và soak test vẫn là phần còn lại của Giai đoạn 1.
