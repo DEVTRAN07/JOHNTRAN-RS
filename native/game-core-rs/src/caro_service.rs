@@ -355,6 +355,23 @@ impl CaroServiceStore {
             "resign" => Ok(self.resign(payload)),
             "leave" => Ok(self.leave(payload)),
             "stop" => Ok(self.stop(payload)),
+            "import" => {
+                let thread_id = string_field(&payload, "threadId", "");
+                if thread_id.trim().is_empty() {
+                    return Err("caro session key cannot be empty".to_string());
+                }
+                let Some(mut session) = payload.get("session").filter(|value| value.is_object()).cloned() else {
+                    return Err("caro session import requires an object".to_string());
+                };
+                session["threadId"] = json!(thread_id);
+                self.save(session.clone());
+                Ok(session)
+            }
+            "clear" => {
+                let removed = self.sessions.len().min(u32::MAX as usize) as u32;
+                self.sessions.clear();
+                Ok(json!(removed))
+            }
             "get" => {
                 let thread_id = string_field(&payload, "threadId", "");
                 Ok(self.sessions.get(&thread_id).cloned().unwrap_or(Value::Null))
@@ -538,6 +555,29 @@ mod tests {
             "symbol": host_symbol, "now": 10
         }));
         assert_eq!(created["ok"], true);
+    }
+
+    #[test]
+    fn rust_sessions_support_map_compatible_import_clear_and_delete_operations() {
+        let mut store = CaroServiceStore::default();
+        let first = execute(&mut store, "import", json!({
+            "threadId": "session-map-a",
+            "session": {"status":"waiting","players":[]}
+        }));
+        assert_eq!(first["threadId"], "session-map-a");
+        assert_eq!(execute(&mut store, "get", json!({"threadId":"session-map-a"}))["status"], "waiting");
+        assert_eq!(execute(&mut store, "list", json!([])).as_array().unwrap().len(), 1);
+
+        assert_eq!(execute(&mut store, "finish", json!({"threadId":"session-map-a"})), true);
+        assert!(execute(&mut store, "get", json!({"threadId":"session-map-a"})).is_null());
+
+        execute(&mut store, "import", json!({
+            "threadId": "session-map-b",
+            "session": {"status":"active","players":[]}
+        }));
+        assert_eq!(execute(&mut store, "clear", json!([])), 1);
+        assert!(execute(&mut store, "get", json!({"threadId":"session-map-b"})).is_null());
+        assert_eq!(execute(&mut store, "list", json!([])).as_array().unwrap().len(), 0);
     }
 
     #[test]

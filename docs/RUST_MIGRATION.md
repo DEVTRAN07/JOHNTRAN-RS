@@ -389,3 +389,10 @@ Thêm operation `add_score` trong `noitu_ranking.rs`. Rust tạo profile mới, 
 Native `noituRoomService.execute()` trước đây gọi operation `list` sau mọi lệnh `create/join/start/play/pass/leave/get/finish/stop`, khiến mỗi nước đi lại serialize danh sách toàn bộ phòng Rust sang JS dù caller chỉ tác động một group. Nay chỉ giữ một lần `list` khi service khởi tạo; các thao tác thường trích snapshot `room` trong response để cập nhật đúng khóa `rooms` và `groupRooms`, hoặc xóa đúng group khi phòng kết thúc/rời trống. Đường `list` tường minh vẫn hỗ trợ full refresh.
 
 Giữ nguyên API `rooms/groupRooms`, object hydration Map/Set và response của service. Regression test đếm số lần gọi `list`: create/join/start/play/finish không phát sinh lần quét bổ sung, đồng thời indexes vẫn phản ánh đúng trạng thái waiting/active/finished. Đây là giảm một Rust N-API call và full-state serialization cho mỗi thao tác phòng Nối Từ.
+
+
+## Cập nhật 24-11-2026 — Caro bỏ JS session Map trong nhánh native
+
+Nhánh native của `caroService.js` không còn giữ `sessions: Map`, không còn `cacheSession/syncSessionResult` và không quét `list` lúc khởi động. `CaroServiceStore` là nguồn session duy nhất; `get/has/set/delete/clear/values/keys/entries/forEach/size` được giữ qua một Map-compatible facade gọi trực tiếp các operation Rust `get/import/finish/clear/list`. Nhánh fallback khi addon tắt vẫn dùng Map JS như trước.
+
+Thêm Rust regression cho import/get/list/delete/clear và Node regression xác nhận native branch không phải Map nhưng API cũ `sessions.get/has` vẫn đọc đúng trạng thái, các thao tác start/join/move/finish không gọi `list` toàn bộ. Điều này xóa một bản copy session và bỏ lần full session serialization lúc bot khởi tạo.

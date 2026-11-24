@@ -7,7 +7,6 @@ const { createSharedGameTimerScheduler } = require("../runtime/gameTimerSchedule
 if (nativeCore.getCaroServiceDiagnostics().active) {
   const MOVE_TIMEOUT_MS = 60 * 1000;
   const LOBBY_TIMEOUT_MS = 5 * 60 * 1000;
-  const sessions = new Map();
   const timerScheduler = createSharedGameTimerScheduler("caro", nativeCore);
   const timers = timerScheduler.timers;
 
@@ -15,56 +14,66 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
     return timerScheduler.cancel(String(threadId));
   }
 
-  function cacheSession(session, fallbackThreadId = "") {
-    const key = String(session?.threadId ?? fallbackThreadId ?? "");
-    if (!key) return null;
-    if (session && typeof session === "object") {
-      sessions.set(key, session);
-      return session;
-    }
-    sessions.delete(key);
-    return null;
-  }
-
-  function syncSessionResult(operation, payload, value) {
-    if (value?.session && typeof value.session === "object") {
-      cacheSession(value.session);
-      return;
-    }
-    if (value && typeof value === "object" && value.threadId != null) {
-      cacheSession(value);
-      return;
-    }
-    if (operation === "finish" || (operation === "stop" && value == null)) {
-      cacheSession(null, payload.threadId);
-    }
-  }
-
-  function run(operation, payload = {}, refresh = true) {
+  function run(operation, payload = {}) {
     const result = nativeCore.tryCaroServiceOperation(operation, payload);
     if (!result.used) {
       throw new Error("Rust Caro service không khả dụng: " +
         (nativeCore.getCaroServiceDiagnostics().lastError || "addon chưa được build"));
     }
-    if (refresh) syncSessionResult(operation, payload, result.value);
     return result.value;
   }
 
-  function refreshSessions() {
-    const result = nativeCore.tryCaroServiceOperation("list", {});
-    if (!result.used || !Array.isArray(result.value)) return;
-    sessions.clear();
-    for (const session of result.value) {
-      if (session && session.threadId != null) sessions.set(String(session.threadId), session);
-    }
+  function listSessions() {
+    const value = run("list", {});
+    return Array.isArray(value) ? value : [];
   }
 
   function get(threadId) {
-    const key = String(threadId);
-    const session = run("get", { threadId: key }, false);
-    cacheSession(session, key);
-    return session;
+    return run("get", { threadId: String(threadId) });
   }
+
+  // Compatibility facade: the Rust store owns session state; no JS Map mirror remains.
+  const sessions = Object.freeze({
+    get(threadId) {
+      const value = get(threadId);
+      return value == null ? undefined : value;
+    },
+    has(threadId) {
+      return get(threadId) != null;
+    },
+    set(threadId, session) {
+      run("import", {
+        threadId: String(threadId),
+        session: session && typeof session === "object" ? session : {}
+      });
+      return this;
+    },
+    delete(threadId) {
+      return Boolean(run("finish", { threadId: String(threadId) }));
+    },
+    clear() {
+      run("clear", {});
+    },
+    values() {
+      return listSessions().values();
+    },
+    keys() {
+      return listSessions().map(session => String(session.threadId)).values();
+    },
+    entries() {
+      return listSessions().map(session => [String(session.threadId), session]).values();
+    },
+    forEach(callback, thisArg) {
+      if (typeof callback !== "function") throw new TypeError("callback must be a function");
+      for (const [key, value] of this.entries()) callback.call(thisArg, value, key, this);
+    },
+    get size() {
+      return listSessions().length;
+    },
+    [Symbol.iterator]() {
+      return this.entries();
+    }
+  });
 
   function isBusy(threadId) {
     const session = get(threadId);
@@ -168,7 +177,7 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
         expectedDeadlineAt: ticket.deadlineAt,
         expectedTimeoutToken: ticket.timeoutToken,
         now: Date.now()
-      }, false);
+      });
       if (!timeoutSnapshot?.session) return;
       return onTimeout?.({
         session: timeoutSnapshot.session,
@@ -201,7 +210,6 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
     });
   }
 
-  refreshSessions();
   module.exports = {
     MOVE_TIMEOUT_MS,
     LOBBY_TIMEOUT_MS,
