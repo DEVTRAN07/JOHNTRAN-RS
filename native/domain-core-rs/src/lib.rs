@@ -4550,6 +4550,11 @@ impl NativeJobQueueScheduler {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).finish_job(&job_id)
     }
 
+    #[napi(js_name = "cancelPending")]
+    pub fn cancel_pending(&self, job_id: String) -> String {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).cancel_pending(&job_id)
+    }
+
     #[napi(js_name = "deferRetry")]
     pub fn defer_retry(&self, job_id: String) -> String {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).defer_retry(&job_id)

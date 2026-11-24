@@ -207,3 +207,10 @@ Không chuyển sang module tiếp theo nếu module hiện tại làm hỏng ch
 Sơ đồ kiến trúc đích, luồng nhận event, thuật toán queue/retry và ranh giới tương thích tạm thời được mô tả tại [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md).
 
 Cổng tiếp theo của cụm queue: chuyển callback lifecycle/acknowledgement và cancellation token vào Rust, rồi port các cache/message state mà không thay đổi API Zalo hoặc hợp đồng command/event.
+
+ 
+## Cập nhật 24-11-2026 — hủy job đang chờ
+
+`NativeJobQueueState::cancel_pending` được bổ sung để hủy job đang nằm trong hàng đợi hoặc đang chờ retry, giải phóng đúng pending counter và cho phép scheduler chạy job kế tiếp. Promise do `enqueue()` trả về có thêm phương thức tương thích `.cancel(reason)`; Promise từ enqueue trùng khóa vẫn dùng chung promise và cùng quyền hủy. Hủy job đang chạy trả về `false` vì handler hiện tại chưa nhận cancellation token hợp tác; không giả vờ dừng một HTTP request hoặc tiến trình media đang thực thi. Hủy retry sẽ đồng thời xóa deadline Rust hoặc Node fallback timer, xóa in-flight key và reject bằng `AbortError`.
+
+Rust unit tests và Node regression mới khóa ba hành vi: hủy pending giải phóng capacity, không báo hủy nhầm job đang chạy và hủy retry không chạy lần thứ hai.

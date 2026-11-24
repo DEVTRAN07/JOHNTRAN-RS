@@ -172,3 +172,9 @@ flowchart TD
 ## 7. Cách đo hiệu năng
 
 Đo riêng từng chặng: gateway decode, ingress queue wait, dispatch, handler CPU, storage, provider HTTP, Zalo send acknowledgement, media process và end-to-end. Báo cáo P50/P95/P99, queue depth, retry count, active lanes, RSS và CPU. Mục tiêu latency phải được xác nhận bằng phép đo thực tế; đổi sang Rust không tự động loại bỏ độ trễ từ Zalo, ISP, HTTP provider hoặc Supabase.
+
+ 
+### Job cancellation and terminal lifecycle
+
+A queued or delayed-retry job can be cancelled through the Promise returned by `enqueue()` using `.cancel(reason)`. Rust removes the corresponding pending/retrying record, releases pending capacity and drains the next eligible job. A running callback is deliberately **not** reported as cancelled because existing handlers do not yet accept a cooperative cancellation token; its I/O must finish normally. The promise rejects with `AbortError`, the in-flight deduplication key is released, and a delayed retry ticket is removed from the Rust deadline heap. Cancellation of running HTTP/media work will be added only after handlers accept a shared Rust-owned cancellation contract.
+

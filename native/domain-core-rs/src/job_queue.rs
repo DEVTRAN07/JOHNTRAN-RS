@@ -247,6 +247,55 @@ impl NativeJobQueueState {
         job_queue_mutation_json(None, "", started)
     }
 
+    pub(super) fn cancel_pending(&mut self, job_id: &str) -> String {
+        let Some(lane_name) = self.lane_for_job.get(job_id).cloned() else {
+            let reason = if self.running_lane_for_job.contains_key(job_id) {
+                "job-running"
+            } else {
+                "job-not-pending"
+            };
+            return job_queue_mutation_json(Some(false), reason, Vec::new());
+        };
+
+        let Some(control_plane) = self.lanes.get(&lane_name).map(|lane| lane.control_plane) else {
+            return job_queue_mutation_json(Some(false), "job-lane-missing", Vec::new());
+        };
+
+        let removed = if let Some(lane) = self.lanes.get_mut(&lane_name) {
+            if let Some(index) = lane.pending.iter().position(|entry| entry.id == job_id) {
+                lane.pending.remove(index);
+                true
+            } else if let Some(index) = lane.retrying.iter().position(|entry| entry.id == job_id) {
+                lane.retrying.remove(index);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !removed {
+            let reason = if self.running_lane_for_job.contains_key(job_id) {
+                "job-running"
+            } else {
+                "job-not-pending"
+            };
+            return job_queue_mutation_json(Some(false), reason, Vec::new());
+        }
+
+        if control_plane {
+            self.control_pending = self.control_pending.saturating_sub(1);
+        } else {
+            self.global_pending = self.global_pending.saturating_sub(1);
+        }
+        self.lane_for_job.remove(job_id);
+        self.entries_by_id.remove(job_id);
+
+        let started = self.drain_all();
+        job_queue_mutation_json(Some(true), "cancelled", started)
+    }
+
     pub(super) fn stats_json(&self) -> String {
         let mut lanes = Map::new();
         for name in &self.lane_order {
@@ -392,6 +441,50 @@ mod native_job_queue_scheduler_tests {
         assert_eq!(stats["global"]["pending"], json!(1));
         assert_eq!(stats["global"]["controlActive"], json!(1));
         assert_eq!(stats["global"]["controlPending"], json!(0));
+    }
+
+    #[test]
+    fn cancellation_removes_pending_job_and_releases_admission_capacity() {
+        let mut state = NativeJobQueueState::new(1.0, 1.0, 1.0);
+        state.register_lane("media".to_string(), 1.0, 2.0, 3.0, false);
+
+        assert_eq!(started_ids(&state.enqueue("media", "running".into(), 0.0)), vec!["running"]);
+        assert!(started_ids(&state.enqueue("media", "cancel-me".into(), 0.0)).is_empty());
+
+        let cancelled: Value = serde_json::from_str(&state.cancel_pending("cancel-me")).unwrap();
+        assert_eq!(cancelled["accepted"], json!(true));
+        assert_eq!(cancelled["reason"], json!("cancelled"));
+
+        let stats: Value = serde_json::from_str(&state.stats_json()).unwrap();
+        assert_eq!(stats["global"]["active"], json!(1));
+        assert_eq!(stats["global"]["pending"], json!(0));
+
+        let blocked = serde_json::from_str::<Value>(&state.enqueue("media", "next".into(), 0.0)).unwrap();
+        assert_eq!(blocked["accepted"], json!(true));
+        assert_eq!(blocked["reason"], json!(""));
+    }
+
+    #[test]
+    fn cancellation_removes_delayed_retry_but_never_cancels_running_work() {
+        let mut state = manager(1.0);
+        assert_eq!(started_ids(&state.enqueue("media", "running".into(), 0.0)), vec!["running"]);
+        assert!(started_ids(&state.enqueue("media", "retry".into(), 0.0)).is_empty());
+
+        let running: Value = serde_json::from_str(&state.cancel_pending("running")).unwrap();
+        assert_eq!(running["accepted"], json!(false));
+        assert_eq!(running["reason"], json!("job-running"));
+
+        state.finish_job("running");
+        assert_eq!(started_ids(&state.enqueue("media", "retry".into(), 0.0)), vec!["retry"]);
+        state.defer_retry("retry");
+
+        let cancelled: Value = serde_json::from_str(&state.cancel_pending("retry")).unwrap();
+        assert_eq!(cancelled["accepted"], json!(true));
+
+        let stats: Value = serde_json::from_str(&state.stats_json()).unwrap();
+        assert_eq!(stats["global"]["active"], json!(0));
+        assert_eq!(stats["global"]["pending"], json!(0));
+        assert_eq!(stats["lanes"]["media"]["retrying"], json!(0));
     }
 
     #[test]

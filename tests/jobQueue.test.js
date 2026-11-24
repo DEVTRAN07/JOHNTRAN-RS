@@ -420,3 +420,79 @@ test("Rust retry scheduler wakes multiple delayed jobs through one deadline queu
   assert.deepEqual(attempts, [2, 2, 2]);
   assert.equal(getNativeDiagnostics().retryTimerPending, 0);
 });
+
+test("queued jobs can be cancelled without occupying capacity or starting", async () => {
+  let release;
+  let signalStarted;
+  const started = new Promise(resolve => { signalStarted = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  let cancelledRuns = 0;
+
+  const active = enqueue("test-cancel-queued", async () => {
+    signalStarted();
+    await gate;
+    return "active";
+  }, { concurrency: 1, maxPending: 2, maxInFlight: 3 });
+  await started;
+
+  const cancelled = enqueue("test-cancel-queued", async () => {
+    cancelledRuns++;
+    return "should-not-run";
+  });
+  const next = enqueue("test-cancel-queued", async () => "next");
+
+  assert.equal(typeof cancelled.cancel, "function");
+  assert.equal(cancelled.cancel("not required"), true);
+  await assert.rejects(cancelled, error => error.name === "AbortError");
+  assert.equal(stats()["test-cancel-queued"].cancelled, 1);
+  assert.equal(stats()["test-cancel-queued"].pending, 1);
+  assert.equal(cancelledRuns, 0);
+
+  release();
+  assert.deepEqual(await Promise.all([active, next]), ["active", "next"]);
+  assert.equal(stats()["test-cancel-queued"].pending, 0);
+});
+
+test("running jobs are not falsely reported as cancelled", async () => {
+  let release;
+  let signalStarted;
+  const started = new Promise(resolve => { signalStarted = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const task = enqueue("test-cancel-running", async () => {
+    signalStarted();
+    await gate;
+    return "finished";
+  }, { concurrency: 1 });
+
+  await started;
+  assert.equal(task.cancel("too late"), false);
+  release();
+  assert.equal(await task, "finished");
+  assert.equal(stats()["test-cancel-running"].cancelled, 0);
+});
+
+test("retrying jobs can be cancelled and their Rust deadline is discarded", async () => {
+  let attempts = 0;
+  const task = enqueue("test-cancel-retrying", async () => {
+    attempts++;
+    if (attempts === 1) throw new Error("temporary cancellation test");
+    return "unexpected retry";
+  }, {
+    retries: 1,
+    retryDelayMs: 250,
+    retryOn: error => /temporary cancellation test/.test(error.message)
+  });
+
+  const deadline = Date.now() + 1_000;
+  while (stats()["test-cancel-retrying"]?.retrying !== 1 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+  assert.equal(stats()["test-cancel-retrying"]?.retrying, 1);
+  assert.equal(task.cancel("cancel delayed retry"), true);
+  await assert.rejects(task, error => error.name === "AbortError");
+  await new Promise(resolve => setTimeout(resolve, 300));
+
+  assert.equal(attempts, 1);
+  assert.equal(stats()["test-cancel-retrying"].retrying, 0);
+  assert.equal(stats()["test-cancel-retrying"].pending, 0);
+});

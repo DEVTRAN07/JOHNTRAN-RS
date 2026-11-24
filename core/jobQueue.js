@@ -253,6 +253,7 @@ function getLane(name, options = {}) {
       completed: 0,
       failed: 0,
       rejected: 0,
+      cancelled: 0,
       retried: 0,
       waitCount: 0,
       waitTotalMs: 0,
@@ -321,6 +322,58 @@ function finishJob(lane, job, error, value) {
     }
   }
   drainAll();
+}
+
+function makeAbortError(reason) {
+  const message = reason instanceof Error
+    ? reason.message
+    : String(reason || "Tác vụ đã được hủy.");
+  const error = new Error(message);
+  error.name = "AbortError";
+  return error;
+}
+
+function cancelQueuedJob(lane, job, reason) {
+  const pendingIndex = lane.pending.findIndex(item => item.id === job.id);
+  const isRetrying = lane.retrying.has(job.id);
+  if (pendingIndex < 0 && !isRetrying) return false;
+
+  let nativeResult = null;
+  if (nativeQueueScheduler) {
+    nativeResult = callNativeScheduler("cancelPending", String(job.id));
+    if (nativeResult && nativeResult.accepted !== true) return false;
+  }
+
+  if (pendingIndex >= 0) {
+    lane.pending.splice(pendingIndex, 1);
+  } else {
+    lane.retrying.delete(job.id);
+  }
+  if (lane.controlPlane) controlPending = Math.max(0, controlPending - 1);
+  else globalPending = Math.max(0, globalPending - 1);
+
+  if (job.retryTimer) {
+    clearTimeout(job.retryTimer);
+    job.retryTimer = null;
+  }
+  job.retryDeadlineAtMs = null;
+  const retryKey = String(job.id);
+  if (retryTimerJobs.delete(retryKey) && nativeRetryTimerScheduler) {
+    try {
+      nativeRetryTimerScheduler.cancel(retryKey);
+      rescheduleNativeRetryWakeup();
+    } catch (error) {
+      disableNativeRetryTimer(error);
+    }
+  }
+
+  lane.cancelled++;
+  clearInFlight(lane, job);
+  job.reject(makeAbortError(reason));
+
+  if (nativeResult) startNativeJobs(nativeResult.started);
+  else drainAll();
+  return true;
 }
 
 function canRetry(job, error) {
@@ -479,6 +532,12 @@ function enqueue(laneName, run, options = {}) {
     retryDeadlineAtMs: null
   };
 
+  Object.defineProperty(promise, "cancel", {
+    configurable: false,
+    enumerable: false,
+    value: reason => cancelQueuedJob(lane, job, reason)
+  });
+
   if (key) lane.inFlight.set(key, promise);
   if (lane.controlPlane) controlPending++;
   else globalPending++;
@@ -511,6 +570,7 @@ function stats() {
       completed: lane.completed,
       failed: lane.failed,
       rejected: lane.rejected,
+      cancelled: lane.cancelled,
       retried: lane.retried,
       waitCount: lane.waitCount,
       runCount: lane.runCount,
