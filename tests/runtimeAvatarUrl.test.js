@@ -17,7 +17,7 @@ test("UID-scoped avatar lookup matches nested Zalo user records", () => {
   };
 
   assert.equal(avatarUrl.pickAvatarByUid(response, uid), avatar);
-  assert.equal(avatarUrl.pickAvatarByUidFallback(response, uid), avatar);
+  assert.equal(avatarUrl.__test.pickAvatarByUidFallback(response, uid), avatar);
 });
 
 test("UID-scoped avatar lookup refuses avatars belonging to a different user", () => {
@@ -33,7 +33,7 @@ test("UID-scoped avatar lookup refuses avatars belonging to a different user", (
   };
 
   assert.equal(avatarUrl.pickAvatarByUid(response, wanted), "");
-  assert.equal(avatarUrl.pickAvatarByUidFallback(response, wanted), "");
+  assert.equal(avatarUrl.__test.pickAvatarByUidFallback(response, wanted), "");
 });
 
 test("dedicated single-user avatar endpoint can return an unscoped avatar", () => {
@@ -42,7 +42,7 @@ test("dedicated single-user avatar endpoint can return an unscoped avatar", () =
   };
   const expected = "https://cdn.example/single-user-avatar.jpg";
   assert.equal(avatarUrl.pickAvatarByUid(response, "requested-user"), expected);
-  assert.equal(avatarUrl.pickAvatarByUidFallback(response, "requested-user"), expected);
+  assert.equal(avatarUrl.__test.pickAvatarByUidFallback(response, "requested-user"), expected);
 });
 
 test("explicit user records never leak nested avatars from a different UID", () => {
@@ -54,7 +54,7 @@ test("explicit user records never leak nested avatars from a different UID", () 
     avatarUrl: "https://cdn.example/unscoped.jpg"
   };
   assert.equal(avatarUrl.pickAvatarByUid(response, "requested-user"), "");
-  assert.equal(avatarUrl.pickAvatarByUidFallback(response, "requested-user"), "");
+  assert.equal(avatarUrl.__test.pickAvatarByUidFallback(response, "requested-user"), "");
 });
 
 test("avatar lookup falls back safely for circular or non-JSON SDK objects", () => {
