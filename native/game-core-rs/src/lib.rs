@@ -12,6 +12,7 @@ mod noitu_room;
 use noitu_room::NoituRoomStore;
 mod noitu_service;
 use noitu_service::NoituServiceStore;
+mod noitu_ranking;
 mod noitu_quick_service;
 use noitu_quick_service::NoituQuickServiceStore;
 mod noitu_ai;

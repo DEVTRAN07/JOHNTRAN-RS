@@ -45,6 +45,15 @@ impl NoituServiceStore {
     pub fn execute(&mut self, operation: &str, payload: Value) -> Result<Value, String> {
         let thread_id = text_field(&payload, "threadId", "");
         match operation {
+            "leaderboard" => {
+                let mode = text_field(&payload, "mode", "all");
+                let month = payload.get("month").and_then(Value::as_str);
+                Ok(crate::noitu_ranking::leaderboard(
+                    payload.get("rows").unwrap_or(&Value::Null),
+                    &mode,
+                    month
+                ))
+            }
             "start" => {
                 if let Some(current) = self.sessions.get(&thread_id) {
                     if current.get("status").and_then(Value::as_str) == Some("active") {

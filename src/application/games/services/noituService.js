@@ -266,11 +266,23 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return response;
   }
 
+  function rankLeaderboard(rows, mode = "all", month = null) {
+    const ranked = invoke("leaderboard", {
+      rows: Array.isArray(rows) ? rows : [],
+      mode: String(mode || "all"),
+      ...(month ? { month: String(month) } : {})
+    });
+    if (!Array.isArray(ranked)) {
+      throw new Error("Rust Noitu leaderboard returned an invalid result");
+    }
+    return ranked;
+  }
+
   function getNativeDiagnostics() {
     return nativeCore.getNoituServiceDiagnostics();
   }
 
-  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions, getNativeDiagnostics };
+  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, sessions, getNativeDiagnostics };
 } else {
 "use strict";
 

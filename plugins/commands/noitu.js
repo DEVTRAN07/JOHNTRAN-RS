@@ -1121,7 +1121,14 @@ async function handleActiveGameText(context) {
 
 async function leaderboard(Users, mode = "all", month = null) {
   if (!Users?.getAll) return [];
-  const rows = Users.getAll().map(row => {
+  const sourceRows = Users.getAll();
+  try {
+    const ranked = game.rankLeaderboard?.(sourceRows, mode, month);
+    if (Array.isArray(ranked)) return ranked;
+  } catch (error) {
+    console.warn("[NOITU_RANKING_RUST_FALLBACK]", error?.message || error);
+  }
+  const rows = sourceRows.map(row => {
     const profile = row?.data?.noitu || {};
     const points = month
       ? Number(profile.months?.[month]?.[mode] ?? (mode === "all" ? profile.months?.[month]?.all : 0)) || 0
