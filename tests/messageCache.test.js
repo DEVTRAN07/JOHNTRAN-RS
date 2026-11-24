@@ -67,6 +67,54 @@ test("Rust message-cache IPC sends a bounded batch in one pipe write", async () 
   assert.equal(queue.stats().sent, 3);
 });
 
+test("Rust message-cache mutation manager coalesces latest values and restores failed batches in FIFO", t => {
+  const native = require("../native");
+  const Queue = native.NativeMessageCacheMutationQueue;
+  if (typeof Queue !== "function") {
+    t.skip("Rust message-cache mutation manager addon is not built");
+    return;
+  }
+
+  const queue = new Queue();
+  assert.equal(queue.enqueue("upsert", "a", { value: 1 }), true);
+  assert.equal(queue.enqueue("upsert", "b", { value: 2 }), true);
+  assert.equal(queue.enqueue("upsert", "a", { value: 3 }), true);
+  assert.equal(queue.len(), 2);
+  assert.equal(queue.contains("a"), true);
+
+  const first = JSON.parse(queue.takeBatch(1));
+  assert.deepEqual(first, [{ key: "a", op: "upsert", value: { value: 3 } }]);
+  assert.equal(queue.len(), 1);
+
+  // Put a failed item back before the remaining FIFO queue. A fresh value
+  // already waiting under the same key must not be overwritten by the retry.
+  queue.enqueue("upsert", "b", { value: 4 });
+  assert.equal(queue.enqueueFrontIfAbsent("upsert", "retry", { value: 5 }), true);
+  assert.equal(queue.enqueueFrontIfAbsent("upsert", "b", { value: 99 }), false);
+  const remaining = JSON.parse(queue.takeBatch(10));
+  assert.deepEqual(remaining, [
+    { key: "retry", op: "upsert", value: { value: 5 } },
+    { key: "b", op: "upsert", value: { value: 4 } }
+  ]);
+  assert.equal(queue.len(), 0);
+  assert.equal(queue.clear(), 0);
+});
+
+test("message-cache mutation queue keeps JavaScript fallback available when Rust is disabled", async () => {
+  const { createNativeCacheMutationQueue } = require("../utils/messageCache");
+  const writes = [];
+  const writer = {
+    stats() { return { available: true }; },
+    mutateBatch(batch) { writes.push(batch); return true; }
+  };
+  const queue = createNativeCacheMutationQueue(writer, { batchSize: 8, native: false });
+  queue.enqueue("upsert", "one", { value: 1 });
+  queue.enqueue("upsert", "one", { value: 2 });
+  assert.equal(queue.stats().backend, "javascript");
+  assert.equal(await queue.flush(), true);
+  assert.deepEqual(writes, [[{ key: "one", op: "upsert", value: { value: 2 } }]]);
+});
+
 test("message cache stores deletable group message identifiers and falls back to receive time", () => {
   const cliMsgId = `message-cache-test-${Date.now()}`;
   const event = {

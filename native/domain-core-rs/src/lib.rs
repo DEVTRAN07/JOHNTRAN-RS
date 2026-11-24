@@ -9,8 +9,10 @@ use std::sync::{Mutex, OnceLock};
 mod job_queue;
 mod media_resource_limits;
 mod retry_timer;
+mod message_cache_queue;
 mod thread_queue;
 use job_queue::{job_queue_mutation_json, NativeJobQueueState};
+pub use message_cache_queue::NativeMessageCacheMutationQueue;
 
 
 #[napi(object)]

@@ -4,6 +4,7 @@ const readline = require("node:readline");
 const { spawn } = require("node:child_process");
 const { Worker } = require("node:worker_threads");
 const logger = require("./logger");
+const nativeCore = require("../native");
 
 const messageCachePath = path.join(__dirname, "..", "data", "message_cache.json");
 
@@ -86,15 +87,19 @@ function createNativeCacheWriter(binaryPath, filePath) {
         if (message) logger.log("[message-cache-rs] " + message.slice(0, 500), "warn");
     });
 
-    function send(payload) {
+    function sendRaw(line) {
         if (!active || child.stdin.destroyed || !child.stdin.writable) return false;
         try {
-            child.stdin.write(JSON.stringify(payload) + "\n");
+            child.stdin.write(String(line) + "\n");
             return true;
         } catch {
             active = false;
             return false;
         }
+    }
+
+    function send(payload) {
+        return sendRaw(JSON.stringify(payload));
     }
 
     return {
@@ -114,6 +119,14 @@ function createNativeCacheWriter(binaryPath, filePath) {
                     ? { op: "delete", key: String(item.key) }
                     : { op: "upsert", key: String(item.key), value: item.value })
             });
+        },
+        mutateBatchSerialized(serializedMutations) {
+            if (typeof serializedMutations !== "string" ||
+                !serializedMutations.startsWith("[") ||
+                !serializedMutations.endsWith("]")) return false;
+            // The Rust coalescer already produced valid JSON. Embed the array
+            // directly to avoid parsing/stringifying it again on the listener.
+            return sendRaw('{"op":"batch","mutations":' + serializedMutations + "}");
         },
         flush(timeoutMs = 30000) {
             if (!active) return Promise.resolve({ ok: false, error: "Rust cache worker unavailable" });
@@ -310,6 +323,18 @@ const cachePersistenceWriter = {
     mutateBatch(batch) {
         return getCurrentCacheWriter()?.mutateBatch(batch) ?? false;
     },
+    mutateBatchSerialized(serialized) {
+        const writer = getCurrentCacheWriter();
+        if (typeof writer?.mutateBatchSerialized === "function") {
+            return writer.mutateBatchSerialized(serialized);
+        }
+        try {
+            const batch = JSON.parse(serialized);
+            return writer?.mutateBatch(batch) ?? false;
+        } catch {
+            return false;
+        }
+    },
     replaceSnapshot(snapshot) {
         return getNodeCacheWriter(true)?.replaceSnapshot(snapshot) ?? false;
     },
@@ -328,11 +353,66 @@ const cachePersistenceWriter = {
 // setImmediate; the JS Map remains the authoritative read path.
 function createNativeCacheMutationQueue(writer, options = {}) {
     const batchSize = Math.max(1, Math.floor(Number(options.batchSize) || 64));
-    const pending = new Map();
+    const NativeQueue = nativeCore.NativeMessageCacheMutationQueue;
+    let rustQueue = null;
+    if (options.native !== false &&
+        process.env.JT_RUST_MESSAGE_CACHE_QUEUE !== "0" &&
+        typeof NativeQueue === "function") {
+        try { rustQueue = new NativeQueue(); } catch { rustQueue = null; }
+    }
+
+    // The JavaScript Map remains a compatibility fallback only. When the
+    // addon is active, Rust owns coalescing, ordering and pending payloads.
+    const fallbackPending = rustQueue ? null : new Map();
     const waiters = [];
     let scheduled = false;
     let sent = 0;
     let failed = 0;
+
+    function pendingSize() {
+        return rustQueue ? rustQueue.len() : fallbackPending.size;
+    }
+
+    function hasPending(key) {
+        return rustQueue ? rustQueue.contains(String(key)) : fallbackPending.has(String(key));
+    }
+
+    function enqueueMutation(operation, key, value, front = false) {
+        const normalizedKey = String(key);
+        if (rustQueue) {
+            return front
+                ? rustQueue.enqueueFrontIfAbsent(operation, normalizedKey, value)
+                : rustQueue.enqueue(operation, normalizedKey, value);
+        }
+
+        const mutation = operation === "delete"
+            ? { op: "delete" }
+            : { op: "upsert", value };
+        if (front) {
+            if (fallbackPending.has(normalizedKey)) return false;
+            const restored = new Map([[normalizedKey, mutation]]);
+            for (const [pendingKey, pendingValue] of fallbackPending) restored.set(pendingKey, pendingValue);
+            fallbackPending.clear();
+            for (const [pendingKey, pendingValue] of restored) fallbackPending.set(pendingKey, pendingValue);
+        } else {
+            fallbackPending.set(normalizedKey, mutation);
+        }
+        return true;
+    }
+
+    function takeBatch() {
+        if (rustQueue) {
+            const serialized = rustQueue.takeBatch(batchSize);
+            return { serialized, batch: JSON.parse(serialized) };
+        }
+        const batch = [];
+        for (const [key, mutation] of fallbackPending) {
+            if (batch.length >= batchSize) break;
+            fallbackPending.delete(key);
+            batch.push({ key, ...mutation });
+        }
+        return { serialized: null, batch };
+    }
 
     function available() {
         try { return writer?.stats?.().available === true; }
@@ -349,22 +429,39 @@ function createNativeCacheMutationQueue(writer, options = {}) {
     function drainBatch() {
         scheduled = false;
         if (!available()) {
-            pending.clear();
+            rustQueue?.clear();
+            fallbackPending?.clear();
             settleWaiters(false);
             return;
         }
 
-        const batch = [];
-        for (const [key, mutation] of pending) {
-            if (batch.length >= batchSize) break;
-            pending.delete(key);
-            batch.push({ key, ...mutation });
+        let taken;
+        try {
+            taken = takeBatch();
+        } catch {
+            failed++;
+            rustQueue?.clear();
+            fallbackPending?.clear();
+            settleWaiters(false);
+            return;
+        }
+        const { serialized, batch } = taken;
+        if (!batch.length) {
+            settleWaiters(true);
+            return;
         }
 
         let acceptedCount = 0;
-        if (batch.length && typeof writer.mutateBatch === "function") {
+        if (batch.length && serialized !== null &&
+            typeof writer.mutateBatchSerialized === "function") {
             let accepted = false;
-            try { accepted = writer.mutateBatch(batch) !== false; } catch { accepted = false; }
+            try { accepted = writer.mutateBatchSerialized(serialized) !== false; }
+            catch { accepted = false; }
+            if (accepted) acceptedCount = batch.length;
+        } else if (batch.length && typeof writer.mutateBatch === "function") {
+            let accepted = false;
+            try { accepted = writer.mutateBatch(batch) !== false; }
+            catch { accepted = false; }
             if (accepted) acceptedCount = batch.length;
         } else {
             for (const mutation of batch) {
@@ -384,20 +481,19 @@ function createNativeCacheMutationQueue(writer, options = {}) {
         sent += acceptedCount;
         if (acceptedCount < batch.length) {
             failed++;
-            // Requeue unaccepted mutations without overwriting newer values
-            // already enqueued for the same key while this batch was sent.
+            // Restore old, unaccepted items to the front, but never replace a
+            // newer mutation already queued for the same key.
             for (let index = batch.length - 1; index >= acceptedCount; index--) {
                 const mutation = batch[index];
-                if (!pending.has(mutation.key)) {
-                    pending.set(mutation.key, { op: mutation.op, ...(mutation.op === "upsert" ? { value: mutation.value } : {}) });
-                }
+                enqueueMutation(mutation.op, mutation.key, mutation.value, true);
             }
         }
 
-        if (pending.size) {
+        if (pendingSize()) {
             if (available()) scheduleDrain();
             else {
-                pending.clear();
+                rustQueue?.clear();
+                fallbackPending?.clear();
                 settleWaiters(false);
             }
         } else {
@@ -406,23 +502,24 @@ function createNativeCacheMutationQueue(writer, options = {}) {
     }
 
     function scheduleDrain() {
-        if (scheduled || !pending.size) return;
+        if (scheduled || !pendingSize()) return;
         scheduled = true;
         setImmediate(drainBatch);
     }
 
-    function enqueue(op, key, value) {
+    function enqueue(operation, key, value) {
         if (!available()) return false;
-        const normalizedKey = String(key);
-        pending.set(normalizedKey, op === "delete"
-            ? { op: "delete" }
-            : { op: "upsert", value });
-        scheduleDrain();
-        return true;
+        try {
+            enqueueMutation(operation, key, value);
+            scheduleDrain();
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     function flush() {
-        if (!pending.size) return Promise.resolve(available());
+        if (!pendingSize()) return Promise.resolve(available());
         return new Promise(resolve => {
             waiters.push(resolve);
             scheduleDrain();
@@ -430,14 +527,18 @@ function createNativeCacheMutationQueue(writer, options = {}) {
     }
 
     function stats() {
-        return { pending: pending.size, sent, failed, batchSize, scheduled };
+        return {
+            pending: pendingSize(),
+            sent,
+            failed,
+            batchSize,
+            scheduled,
+            backend: rustQueue ? "rust" : "javascript"
+        };
     }
 
     return { enqueue, flush, stats };
 }
-
-const nativeCacheMutations = createNativeCacheMutationQueue(cachePersistenceWriter);
-
 function mirrorCacheMutations(cache) {
     return new Proxy(cache, {
         set(target, key, value) {

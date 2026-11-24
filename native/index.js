@@ -1549,6 +1549,9 @@ const nativeApi = {
   NativeLruCacheManager: typeof domainCoreNative.mod?.NativeLruCacheManager === "function"
     ? domainCoreNative.mod.NativeLruCacheManager
     : null,
+  NativeMessageCacheMutationQueue: typeof domainCoreNative.mod?.NativeMessageCacheMutationQueue === "function"
+    ? domainCoreNative.mod.NativeMessageCacheMutationQueue
+    : null,
   NativeJobQueueScheduler: typeof domainCoreNative.mod?.NativeJobQueueScheduler === "function"
     ? domainCoreNative.mod.NativeJobQueueScheduler
     : null,

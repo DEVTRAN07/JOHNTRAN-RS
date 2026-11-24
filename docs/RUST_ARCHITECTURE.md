@@ -188,3 +188,8 @@ The Rust `NativeJsonWriterQueue` now stores each mutation payload with its monot
 
 The storage Worker passes mutation envelopes to `NativeJsonStoreWriter.applyMutation()`. Rust validates the operation, sequence, table and key, ignores stale sequence numbers, and applies the set/delete to the same state that Rust later serializes and flushes. The Worker keeps the compatibility branch for older addons or values outside the serde JSON model; on native conversion failure it exports the complete Rust snapshot before taking over in JavaScript.
 
+ 
+### Message-cache mutation coalescing
+
+When the native addon is available, `NativeMessageCacheMutationQueue` owns pending message-cache mutations, coalesces repeated message IDs to the newest payload, and preserves first-seen FIFO position. Bounded batches are serialized in Rust and may be written directly as one NDJSON frame by the Rust sidecar adapter. Failed items can be restored to the front without overwriting newer queued values. The JS `Map` is retained only as a compatibility fallback; the live message-cache object remains the JS read mirror until the full storage API is ported.
+

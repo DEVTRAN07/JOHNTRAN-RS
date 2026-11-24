@@ -229,3 +229,10 @@ Rust unit tests và Node regression mới khóa ba hành vi: hủy pending giả
 
 Đã thêm N-API regression cho set/delete, stale sequence, operation sai, table rỗng và sequence không nguyên. Worker event loop, timer flush, acknowledgement và shutdown vẫn còn ở Node; chưa loại bỏ Node Worker.
 
+ 
+## Cập nhật 24-11-2026 — chuyển bộ gộp mutation message-cache sang Rust
+
+Thêm `NativeMessageCacheMutationQueue` trong `native/domain-core-rs/src/message_cache_queue.rs`. Rust giữ pending payload, coalesce theo message ID, thay payload thành bản mới nhất mà không đổi vị trí FIFO, tạo batch có giới hạn và khôi phục mutation thất bại lên đầu hàng đợi mà không ghi đè bản mới hơn. Khi đi cùng sidecar Rust, batch JSON do Rust tạo được ghép trực tiếp thành một NDJSON frame, tránh parse rồi stringify lại ở adapter. JavaScript `Map` chỉ còn là fallback khi addon tắt/không được build; object cache đọc nóng vẫn là mirror JS ở giai đoạn chuyển tiếp.
+
+Đã thêm Rust unit tests và N-API regression cho coalescing, latest-value-wins, FIFO, batch size, restore/skip-newer và clear. Đây chưa phải chuyển toàn bộ message-cache storage sang Rust: cache lookup/mirror, child-process lifecycle và flush acknowledgement vẫn còn ở JS.
+
