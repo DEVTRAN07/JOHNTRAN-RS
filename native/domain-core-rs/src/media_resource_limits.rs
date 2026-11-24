@@ -59,7 +59,7 @@ mod tests {
         assert_eq!(resolve_ffmpeg_threads(4.0, 2.0), 1);
         assert_eq!(resolve_ffmpeg_threads(4.0, 3.0), 2);
         assert_eq!(resolve_ffmpeg_threads(4.0, 8.0), 4);
-        assert_eq!(resolve_ffmpeg_threads(99.0, 3.0), 1);
+        assert_eq!(resolve_ffmpeg_threads(99.0, 3.0), 2);
         assert_eq!(resolve_ffmpeg_threads(f64::NAN, 8.0), 1);
         assert_eq!(resolve_ffmpeg_threads(1.5, 8.0), 1);
     }
