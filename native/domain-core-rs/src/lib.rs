@@ -2514,6 +2514,33 @@ impl NativeLruCacheState {
         true
     }
 
+    // Anti-Recall treats expiresAt equal to now as expired. Preserve has/get's
+    // existing boundary for other consumers and expose an inclusive lookup.
+    fn get_inclusive(&mut self, key: &str, now_ms: f64) -> bool {
+        let expired = self.entries.get(key)
+            .map(|entry| entry.expires_at <= now_ms)
+            .unwrap_or(false);
+        if expired {
+            self.entries.remove(key);
+            self.compact_order_if_needed();
+            self.misses = self.misses.saturating_add(1);
+            return false;
+        }
+        if !self.entries.contains_key(key) {
+            self.misses = self.misses.saturating_add(1);
+            return false;
+        }
+
+        self.hits = self.hits.saturating_add(1);
+        let version = self.next_version();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.version = version;
+        }
+        self.order.push_back((key.to_string(), version));
+        self.compact_order_if_needed();
+        true
+    }
+
     fn set(&mut self, key: String, ttl_ms: f64, now_ms: f64) -> Vec<String> {
         let version = self.next_version();
         self.entries.insert(key.clone(), NativeLruCacheEntry {
@@ -2609,6 +2636,12 @@ impl NativeLruCacheManager {
         state.get(&key, now_ms)
     }
 
+    #[napi(js_name = "getInclusive")]
+    pub fn get_inclusive(&self, key: String, now_ms: f64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.get_inclusive(&key, now_ms)
+    }
+
     #[napi]
     pub fn set(&self, key: String, ttl_ms: f64, now_ms: f64) -> Vec<String> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2663,6 +2696,16 @@ mod native_lru_cache_tests {
         assert!(cache.has("edge", 110.0), "has/get use expiresAt < now");
         assert_eq!(cache.prune_expired(110.0), vec!["edge"]);
         assert!(!cache.has("edge", 110.0));
+    }
+
+    #[test]
+    fn inclusive_lookup_expires_entries_at_the_exact_ttl_boundary() {
+        let mut cache = NativeLruCacheState::new(2.0, 10.0);
+        cache.set("edge".to_string(), 10.0, 100.0);
+        assert!(cache.get_inclusive("edge", 109.999));
+        cache.set("edge".to_string(), 10.0, 200.0);
+        assert!(!cache.get_inclusive("edge", 210.0));
+        assert_eq!(cache.entries.len(), 0);
     }
 
     #[test]

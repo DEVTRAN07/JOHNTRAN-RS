@@ -83,13 +83,16 @@ test("avatar lookup falls back safely for circular or non-JSON SDK objects", () 
 });
 
 test("Rust avatar parser matches the JavaScript reference for varied payloads", t => {
-  const diagnostics = avatarUrl.getNativeDiagnostics?.();
-  if (!diagnostics?.active) {
-    t.skip("Rust avatar parser addon is not built or has been explicitly disabled");
-    return;
-  }
+  const previous = process.env.JT_RUST_AVATAR_URLS;
+  process.env.JT_RUST_AVATAR_URLS = "1";
+  try {
+    const diagnostics = avatarUrl.getNativeDiagnostics?.();
+    if (!diagnostics?.active) {
+      t.skip("Rust avatar parser addon is not built");
+      return;
+    }
 
-  const fixtures = [
+    const fixtures = [
     {
       uid: "member-00001",
       response: {
@@ -139,11 +142,15 @@ test("Rust avatar parser matches the JavaScript reference for varied payloads", 
     { uid: " ", response: { avatar: "https://cdn.example/no-uid.jpg" } }
   ];
 
-  for (const fixture of fixtures) {
-    assert.equal(
-      avatarUrl.pickAvatarByUid(fixture.response, fixture.uid),
-      avatarUrl.__test.pickAvatarByUidFallback(fixture.response, fixture.uid),
-      "native and JavaScript avatar lookup must agree for " + fixture.uid
-    );
+    for (const fixture of fixtures) {
+      assert.equal(
+        avatarUrl.pickAvatarByUid(fixture.response, fixture.uid),
+        avatarUrl.__test.pickAvatarByUidFallback(fixture.response, fixture.uid),
+        "native and JavaScript avatar lookup must agree for " + fixture.uid
+      );
+    }
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_AVATAR_URLS;
+    else process.env.JT_RUST_AVATAR_URLS = previous;
   }
 });

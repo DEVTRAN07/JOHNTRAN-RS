@@ -354,6 +354,59 @@ function benchmarkMenuLookup() {
   };
 }
 
+function benchmarkIntentionalRecallCache() {
+  const Native = nativeCore.NativeLruCacheManager;
+  const maxEntries = 10000;
+  const iterations = 5000;
+  const now = 2000000;
+  const ttl = 600000;
+  const jsSweep = new Map();
+  const jsTargeted = new Map();
+  for (let index = 0; index < maxEntries; index++) {
+    const key = "recall-group-" + (index % 50) + "\\u0000message-" + index;
+    const record = { expiresAt: now + ttl, source: "benchmark" };
+    jsSweep.set(key, record);
+    jsTargeted.set(key, record);
+  }
+  const target = "recall-group-49\\u0000message-9999";
+  const jsFullSweep = measure("anti-recall (legacy JS full prune)", iterations, () => {
+    for (const [key, value] of jsSweep) {
+      if (value.expiresAt <= now) jsSweep.delete(key);
+    }
+    const hit = jsSweep.get(target);
+    if (!hit || hit.expiresAt <= now) throw new Error("JS full-sweep lookup failed");
+  });
+  const jsDirect = measure("anti-recall (JS targeted Map lookup)", iterations, () => {
+    const hit = jsTargeted.get(target);
+    if (!hit || hit.expiresAt <= now) throw new Error("JS targeted lookup failed");
+  });
+  if (typeof Native !== "function") {
+    return { available: false, reason: "Rust LRU manager is not built", jsFullSweep, jsDirect };
+  }
+  const rust = new Native(maxEntries, ttl);
+  for (let index = 0; index < maxEntries; index++) {
+    rust.set("recall-group-" + (index % 50) + "\\u0000message-" + index, ttl, now);
+  }
+  if (!jsTargeted.has(target) || !rust.getInclusive(target, now)) {
+    throw new Error("Rust Anti-Recall cache lookup differs from JS");
+  }
+  rust.getInclusive(target, now);
+  const rustLookup = measure("anti-recall (Rust persistent LRU lookup)", iterations, () => {
+    if (!rust.getInclusive(target, now)) throw new Error("Rust Anti-Recall lookup failed");
+  });
+  return {
+    available: true,
+    maxEntries,
+    iterations,
+    jsFullSweep,
+    jsTargeted,
+    rust: rustLookup,
+    rustSpeedupVsFullSweep: Number((jsFullSweep.avgUs / Math.max(rustLookup.avgUs, 0.001)).toFixed(2)),
+    rustSpeedupVsTargetedJs: Number((jsDirect.avgUs / Math.max(rustLookup.avgUs, 0.001)).toFixed(2)),
+    note: "Synthetic cache lookup only; compares prior full Map sweep, targeted Map lookup and Rust N-API."
+  };
+}
+
 function benchmarkAvatarLookup() {
   const uid = "avatar-benchmark-user-099";
   const response = {
@@ -367,29 +420,36 @@ function benchmarkAvatarLookup() {
     }
   };
   const expected = avatarUrl.__test.pickAvatarByUidFallback(response, uid);
-  const actual = avatarUrl.pickAvatarByUid(response, uid);
-  if (actual !== expected) {
-    throw new Error("Rust avatar lookup differs from the JavaScript reference");
+  const previous = process.env.JT_RUST_AVATAR_URLS;
+  process.env.JT_RUST_AVATAR_URLS = "1";
+  try {
+    const actual = avatarUrl.pickAvatarByUid(response, uid);
+    if (actual !== expected) {
+      throw new Error("Rust avatar lookup differs from the JavaScript reference");
+    }
+    const javascript = measure("avatar-lookup (JS reference)", 3000, () => {
+      avatarUrl.__test.pickAvatarByUidFallback(response, uid);
+    });
+    const diagnostics = avatarUrl.getNativeDiagnostics?.() || {};
+    if (diagnostics.active !== true) {
+      return { available: false, nativeActive: false, javascript };
+    }
+    const rust = measure("avatar-lookup (Rust + JSON boundary)", 3000, () => {
+      avatarUrl.pickAvatarByUid(response, uid);
+    });
+    return {
+      available: true,
+      nativeActive: true,
+      javascript,
+      rust,
+      rustSpeedupVsJavascript: Number((javascript.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
+      productionDefault: "JavaScript; set JT_RUST_AVATAR_URLS=1 to opt into Rust",
+      note: "Includes JS JSON serialization and N-API costs; profile network calls are excluded."
+    };
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_AVATAR_URLS;
+    else process.env.JT_RUST_AVATAR_URLS = previous;
   }
-
-  const javascript = measure("avatar-lookup (JS reference)", 3000, () => {
-    avatarUrl.__test.pickAvatarByUidFallback(response, uid);
-  });
-  const diagnostics = avatarUrl.getNativeDiagnostics?.() || {};
-  if (diagnostics.active !== true) {
-    return { available: false, nativeActive: false, javascript };
-  }
-  const rust = measure("avatar-lookup (Rust + JSON boundary)", 3000, () => {
-    avatarUrl.pickAvatarByUid(response, uid);
-  });
-  return {
-    available: true,
-    nativeActive: true,
-    javascript,
-    rust,
-    rustSpeedupVsJavascript: Number((javascript.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
-    note: "Includes JS JSON serialization and N-API costs; profile network calls are excluded."
-  };
 }
 
 async function benchmarkTopchatCommandFilter() {
@@ -493,6 +553,7 @@ async function main() {
     eventRegistry: benchmarkEventRegistry(),
     menu: benchmarkMenuLookup(),
     avatarLookup: benchmarkAvatarLookup(),
+    intentionalRecallCache: benchmarkIntentionalRecallCache(),
     adminGroups: benchmarkAdminGroupRead(),
     topchatCommandFilter: await benchmarkTopchatCommandFilter()
   };

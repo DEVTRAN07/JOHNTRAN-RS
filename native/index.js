@@ -175,7 +175,7 @@ function getEventRegistryDiagnostics() {
 let avatarParserLastError = null;
 
 function tryAvatarOperation(operation, args = []) {
-  if (process.env.JT_RUST_AVATAR_URLS === "0" || !domainCoreNative.ok) {
+  if (process.env.JT_RUST_AVATAR_URLS !== "1" || !domainCoreNative.ok) {
     return { used: false, value: null };
   }
   const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
@@ -198,7 +198,7 @@ function getAvatarParserDiagnostics() {
   const operation = domainCoreNative.ok
     ? domainCoreNative.mod.avatar_pick_by_uid || domainCoreNative.mod.avatarPickByUid
     : null;
-  const enabled = process.env.JT_RUST_AVATAR_URLS !== "0";
+  const enabled = process.env.JT_RUST_AVATAR_URLS === "1";
   return {
     loaded: domainCoreNative.ok,
     enabled,
