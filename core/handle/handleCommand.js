@@ -27,6 +27,7 @@ const { evaluateCommandGate, checkGroupPermissions } = require("../runtime/middl
 const { consumeCooldown } = require("../runtime/middleware/cooldown");
 const { dispatchCommand } = require("../runtime/dispatcher");
 const { canRunCommandInGroup } = require("../runtime/groupBotState");
+const { TRIT } = require("../runtime/trit");
 
 // These built-in plugins were checked and none consume the legacy userData
 // preload. Unknown/custom plugins keep the old preload contract by default.
