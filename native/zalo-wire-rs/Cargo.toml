@@ -1,0 +1,17 @@
+[package]
+name="zalo-wire-rs"
+version="0.1.0"
+edition="2021"
+publish=false
+[lib]
+name="zalo_wire_rs"
+crate-type=["cdylib"]
+[dependencies]
+napi={workspace=true}
+napi-derive={workspace=true}
+aes="0.8"
+aes-gcm="0.10"
+base64="0.22"
+flate2="1"
+[build-dependencies]
+napi-build="2"

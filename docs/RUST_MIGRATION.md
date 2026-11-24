@@ -290,3 +290,12 @@ Thêm `permission_evaluate_user_command_gate`: một N-API call nhận UID cùng
 Giữ nguyên thứ tự bảo vệ: sensitive admin-group allow-list vẫn được kiểm tra trước; role denial vẫn ưu tiên hơn group switches; private-message không áp chính sách nhóm; box-only khi trạng thái trưởng/phó chưa rõ vẫn bắt buộc live lookup Zalo. JS fallback độc lập được giữ cho môi trường không có addon và test parity bao phủ UID chuỗi/số, admin/support, role và box-only. Benchmark bổ sung so sánh ba N-API calls cũ với một combined call.
 
 Tối ưu này giảm số lần qua ranh giới Node↔Rust trên mỗi lệnh; nó không làm giảm độ trễ mạng Zalo hay thời gian bên trong plugin command.
+
+
+## Cập nhật 24-11-2026 — chuyển giải mã WebSocket Zalo sang Rust
+
+Thêm crate N-API độc lập native/zalo-wire-rs. Với frame AES-GCM (encrypt type 2/3), Rust giải mã theo bố cục 16-byte IV, 16-byte AAD và ciphertext/tag; type 2 giải nén zlib/gzip/raw-deflate có giới hạn 64 MiB. Công việc chạy bằng AsyncTask ngoài luồng sự kiện Node. JSONBig.parse và việc tạo model/emit event vẫn ở SDK JS để bảo toàn ID số lớn và hợp đồng hiện có.
+
+SDK truyền decoder theo option của client. Nếu addon không build được, bị tắt bằng JT_RUST_ZALO_WIRE=0, hoặc Rust decoder trả lỗi, SDK quay về WebCrypto/zlib hiện có. CI có fixture AES-GCM tạo từ Node, so sánh Rust/JS cho payload nén và không nén, kiểm tra tag xác thực sai và giới hạn giải nén. Các phase ws-decode-rust, ws-aes-gcm, ws-inflate, ws-json-big-parse được ghi vào metrics SDK.
+
+Đây là bước chuyển mật mã/giải nén WebSocket, chưa phải toàn bộ WebSocket client: Node vẫn sở hữu socket, reconnect, JSONBig và dispatch. Hiệu quả dưới 1 giây vẫn cần đo trên Termux và mạng Zalo thật.

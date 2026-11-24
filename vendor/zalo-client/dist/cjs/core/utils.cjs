@@ -5,6 +5,7 @@ var fs = require('node:fs');
 var path = require('node:path');
 var node_zlib = require('node:zlib');
 var node_util = require('node:util');
+var performance = require('node:perf_hooks').performance;
 var inflateAsync = node_util.promisify(node_zlib.unzip);
 var JSONBig = require('json-bigint');
 var errors = require('./errors.cjs');
@@ -49,46 +50,61 @@ async function inflateEventPayload(data) {
     return new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
 }
 
-async function decodeEventData(parsed, cipherKey) {
-    if (typeof parsed.data !== "string")
-        throw new errors.ZaloApiError(`Invalid data, expected string but got ${typeof parsed.data}`);
-    if (typeof parsed.encrypt !== "number")
-        throw new errors.ZaloApiError(`Invalid encrypt type, expected number but got ${typeof parsed.encrypt}`);
-    if (parsed.encrypt < 0 || parsed.encrypt > 3)
-        throw new errors.ZaloApiError(`Invalid encrypt type, expected 0-3 but got ${parsed.encrypt}`);
+function recordDecodeTiming(callback, phase, startedAt) {
+    if (typeof callback !== "function") return;
+    try { callback(phase, Math.max(0, performance.now() - startedAt)); } catch (_a) {}
+}
+async function decodeEventData(parsed, cipherKey, nativeDecoder = null, onTiming = null) {
+    if (typeof parsed.data !== "string") throw new errors.ZaloApiError("Invalid data, expected string but got " + typeof parsed.data);
+    if (typeof parsed.encrypt !== "number") throw new errors.ZaloApiError("Invalid encrypt type, expected number but got " + typeof parsed.encrypt);
+    if (parsed.encrypt < 0 || parsed.encrypt > 3) throw new errors.ZaloApiError("Invalid encrypt type, expected 0-3 but got " + parsed.encrypt);
     const rawData = parsed.data;
     const encryptType = parsed.encrypt;
-    if (encryptType === 0)
-        return JSON.parse(rawData);
-    const decodedBuffer = decodeBase64ToBuffer(encryptType === 1 ? rawData : decodeURIComponent(rawData));
+    if (encryptType === 0) {
+        const startedAt = performance.now();
+        try { return JSON.parse(rawData); }
+        finally { recordDecodeTiming(onTiming, "ws-json-parse", startedAt); }
+    }
+    const encodedData = encryptType === 1 ? rawData : decodeURIComponent(rawData);
+    if (encryptType !== 1 && cipherKey && typeof nativeDecoder === "function") {
+        const startedAt = performance.now();
+        let decodedText = null;
+        try { decodedText = await nativeDecoder(encodedData, cipherKey, encryptType === 2); }
+        catch (_a) { /* retain existing WebCrypto/zlib fallback */ }
+        finally { recordDecodeTiming(onTiming, "ws-decode-rust", startedAt); }
+        if (typeof decodedText === "string") {
+            const jsonStartedAt = performance.now();
+            try { return JSONBig.parse(decodedText); }
+            finally { recordDecodeTiming(onTiming, "ws-json-big-parse", jsonStartedAt); }
+        }
+    }
+    const decodedBuffer = decodeBase64ToBuffer(encodedData);
     let decryptedBuffer = decodedBuffer;
     if (encryptType !== 1) {
         if (cipherKey && decodedBuffer.length >= 48) {
-            const algorithm = {
-                name: "AES-GCM",
-                iv: decodedBuffer.subarray(0, 16),
-                tagLength: 128,
-                additionalData: decodedBuffer.subarray(16, 32),
-            };
+            const algorithm = { name: "AES-GCM", iv: decodedBuffer.subarray(0, 16), tagLength: 128,
+                additionalData: decodedBuffer.subarray(16, 32) };
             const dataSource = decodedBuffer.subarray(32);
-            const cryptoKey = await crypto.subtle.importKey("raw", decodeBase64ToBuffer(cipherKey), algorithm, false, [
-                "decrypt",
-            ]);
-            decryptedBuffer = await crypto.subtle.decrypt(algorithm, cryptoKey, dataSource);
-        }
-        else {
-            throw new errors.ZaloApiError("Invalid data length or missing cipher key");
-        }
+            const cryptoStartedAt = performance.now();
+            try {
+                const cryptoKey = await crypto.subtle.importKey("raw", decodeBase64ToBuffer(cipherKey), algorithm, false, ["decrypt"]);
+                decryptedBuffer = await crypto.subtle.decrypt(algorithm, cryptoKey, dataSource);
+            } finally { recordDecodeTiming(onTiming, "ws-aes-gcm", cryptoStartedAt); }
+        } else throw new errors.ZaloApiError("Invalid data length or missing cipher key");
     }
-    const decompressedBuffer = encryptType === 3
-        ? new Uint8Array(decryptedBuffer)
-        : await inflateEventPayload(decryptedBuffer);
+    let decompressedBuffer;
+    if (encryptType === 3) decompressedBuffer = new Uint8Array(decryptedBuffer);
+    else {
+        const inflateStartedAt = performance.now();
+        try { decompressedBuffer = await inflateEventPayload(decryptedBuffer); }
+        finally { recordDecodeTiming(onTiming, "ws-inflate", inflateStartedAt); }
+    }
     const decodedData = decodeUnit8Array(decompressedBuffer);
-    if (!decodedData)
-        return;
-    return JSONBig.parse(decodedData);
-}
-/**
+    if (!decodedData) return;
+    const jsonStartedAt = performance.now();
+    try { return JSONBig.parse(decodedData); }
+    finally { recordDecodeTiming(onTiming, "ws-json-big-parse", jsonStartedAt); }
+}/**
  * MD5 of a (possibly large) file, computed by streaming the source in 2MB
  * chunks so memory usage stays constant regardless of file size.
  */

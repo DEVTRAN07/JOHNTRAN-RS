@@ -11,6 +11,7 @@ const CRATES = [
   { name: "command-core-rs", addon: "command_core_rs.node" },
   { name: "game-core-rs", addon: "game_core_rs.node" },
   { name: "domain-core-rs", addon: "domain_core_rs.node" },
+  { name: "zalo-wire-rs", addon: "zalo_wire_rs.node" },
 ];
 
 function run(cmd, args, opts = {}) {

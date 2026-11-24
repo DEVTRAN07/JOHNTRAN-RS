@@ -22,6 +22,7 @@ const textStyleNative = tryLoad("text-style-rs", "text_style_rs.node");
 const commandParserNative = tryLoad("command-core-rs", "command_core_rs.node");
 const gameCoreNative = tryLoad("game-core-rs", "game_core_rs.node");
 const domainCoreNative = tryLoad("domain-core-rs", "domain_core_rs.node");
+const zaloWireNative = tryLoad("zalo-wire-rs", "zalo_wire_rs.node");
 let noituEngineLastError = null;
 let noituSessionLastError = null;
 let noituAiLastError = null;
@@ -1472,6 +1473,17 @@ async function jsEncode(input, output) {
   });
 }
 
+function getZaloWireDiagnostics() {
+  const decoder = zaloWireNative.ok ? zaloWireNative.mod.decodeZaloEventPayload : null;
+  const enabled = process.env.JT_RUST_ZALO_WIRE !== "0";
+  return {
+    loaded: zaloWireNative.ok,
+    enabled,
+    active: enabled && typeof decoder === "function",
+    loadError: zaloWireNative.ok ? null : String(zaloWireNative.err?.message || zaloWireNative.err)
+  };
+}
+
 const nativeApi = {
   encodeWebp: wrap({ name: "encode_webp", native: stickerNative, fallback: jsEncodeWebp }),
   encodeGif: wrap({ name: "encode_gif", native: stickerNative, fallback: jsEncodeGif }),
@@ -1480,6 +1492,8 @@ const nativeApi = {
   probe: wrap({ name: "probe", native: ffmpegNative, fallback: (o) => jsProbe(o) }),
   decodeFrame: wrap({ name: "decode_frame", native: ffmpegNative, fallback: (o) => jsDecodeFrame(o.input, o.timeSeconds) }),
   encode: wrap({ name: "encode", native: ffmpegNative, fallback: (o) => jsEncode(o.input, o.output) }),
+  decodeZaloEventPayload: zaloWireNative.ok && typeof zaloWireNative.mod.decodeZaloEventPayload === 'function' ? zaloWireNative.mod.decodeZaloEventPayload : null,
+  getZaloWireDiagnostics,
   randomColorStyles,
   getTextStyleDiagnostics,
   composeStaticCircleSticker,
@@ -1610,6 +1624,7 @@ const nativeApi = {
     commandParser: commandParserNative.ok,
     gameCore: gameCoreNative.ok,
     domainCore: domainCoreNative.ok,
+    zaloWire: zaloWireNative.ok,
   },
   loadErrors: {
     sticker: stickerNative.ok ? null : String(stickerNative.err && stickerNative.err.message),
@@ -1619,6 +1634,7 @@ const nativeApi = {
     commandParser: commandParserNative.ok ? null : String(commandParserNative.err && commandParserNative.err.message),
     gameCore: gameCoreNative.ok ? null : String(gameCoreNative.err && gameCoreNative.err.message),
     domainCore: domainCoreNative.ok ? null : String(domainCoreNative.err && domainCoreNative.err.message),
+    zaloWire: zaloWireNative.ok ? null : String(zaloWireNative.err && zaloWireNative.err.message),
   },
 };
 

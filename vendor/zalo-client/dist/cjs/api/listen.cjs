@@ -188,7 +188,7 @@ class Listener extends EventEmitter {
                     }, this.ctx.settings.features.socket.ping_interval);
                 }
                 if (version == 1 && ([501, 551].includes(cmd)) && subCmd == 0) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const { msgs } = parsedData;
                     for (const msg of msgs) {
                         if (typeof msg.content == "object" && utils.hasOwn(msg.content, "deleteMsg")) {
@@ -207,7 +207,7 @@ class Listener extends EventEmitter {
                     }
                 }
                 if (version == 1 && cmd == 521 && subCmd == 0) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const { groupMsgs } = parsedData;
                     for (const msg of groupMsgs) {
                         if (typeof msg.content == "object" && utils.hasOwn(msg.content, "deleteMsg")) {
@@ -226,7 +226,7 @@ class Listener extends EventEmitter {
                     }
                 }
                 if (version == 1 && cmd == 601 && subCmd == 0) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const { controls } = parsedData;
                     for (const control of controls) {
                         if (control.content.act_type == "file_done") {
@@ -278,7 +278,7 @@ class Listener extends EventEmitter {
                     }
                 }
                 if (cmd == 612) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const { reacts, reactGroups } = parsedData;
                     for (const react of reacts) {
                         react.content = JSON.parse(react.content);
@@ -296,26 +296,26 @@ class Listener extends EventEmitter {
                     }
                 }
                 if (cmd == 610 || cmd == 611) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const isGroup = cmd == 611;
                     const reacts = parsedData[isGroup ? "reactGroups" : "reacts"];
                     const reactionObjects = reacts.map((react) => new Reaction.Reaction(this.ctx.uid, react, isGroup));
                     this.emit("old_reactions", reactionObjects, isGroup);
                 }
                 if (cmd == 510 && subCmd == 1) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const msgs = parsedData.msgs;
                     const responseMsgs = msgs.map((msg) => new Message.UserMessage(this.ctx.uid, msg));
                     this.emit("old_messages", responseMsgs, Enum.ThreadType.User);
                 }
                 if (cmd == 511 && subCmd == 1) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const groupMsgs = parsedData.groupMsgs;
                     const responseMsgs = groupMsgs.map((msg) => new Message.GroupMessage(this.ctx.uid, msg));
                     this.emit("old_messages", responseMsgs, Enum.ThreadType.Group);
                 }
                 if (cmd == 602 && subCmd == 0) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const { actions } = parsedData;
                     for (const action of actions) {
                         if (action.act_type == "typing") {
@@ -334,7 +334,7 @@ class Listener extends EventEmitter {
                     }
                 }
                 if (cmd == 502 && subCmd == 0) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const { delivereds: deliveredMsgs, seens: seenMsgs } = parsedData;
                     if (Array.isArray(deliveredMsgs) && deliveredMsgs.length > 0) {
                         const deliveredObjects = deliveredMsgs.map((delivered) => new DeliveredMessage.UserDeliveredMessage(delivered));
@@ -346,7 +346,7 @@ class Listener extends EventEmitter {
                     }
                 }
                 if (cmd == 522 && subCmd == 0) {
-                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey)).data;
+                    const parsedData = (await utils.decodeEventData(parsed, this.cipherKey, this.ctx.options.decodeEventPayload, this.ctx.options.onRequestTiming)).data;
                     const { delivereds: deliveredMsgs, groupSeens: groupSeenMsgs } = parsedData;
                     if (Array.isArray(deliveredMsgs) && deliveredMsgs.length > 0) {
                         let deliveredObjects = deliveredMsgs.map((delivered) => new DeliveredMessage.GroupDeliveredMessage(this.ctx.uid, delivered));

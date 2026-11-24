@@ -124,8 +124,11 @@ function resolveZaloRetryPolicy(env = process.env, configured = global.config?.z
 function createZaloClient() {
   const clientOptions = global.config?.zalo_client_config || {};
   const retry = resolveZaloRetryPolicy();
+  const native = require("../native");
+  const decodeEventPayload = process.env.JT_RUST_ZALO_WIRE === "0" ? null : native.decodeZaloEventPayload;
   return new ZaloClient({
     ...clientOptions,
+    decodeEventPayload,
     retry,
     onRequestTiming: (phase, elapsedMs) => {
       try {
