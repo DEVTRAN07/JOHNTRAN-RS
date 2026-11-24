@@ -50,16 +50,79 @@ if (nativeCore.getNoituRoomDiagnostics().active) {
     };
   }
 
+  function removeCompatibilityRoom(threadId, code = "") {
+    const key = String(threadId || "");
+    const indexedCode = String(code || groupRooms.get(key) || "");
+    if (indexedCode) rooms.delete(indexedCode);
+    if (key && (!code || groupRooms.get(key) === indexedCode)) {
+      groupRooms.delete(key);
+    }
+  }
+
+  function indexCompatibilityRoom(rawRoom) {
+    const room = hydrateRoom(rawRoom);
+    if (!room?.threadId || !room?.code || room.status === "finished") {
+      if (rawRoom?.threadId != null) {
+        removeCompatibilityRoom(rawRoom.threadId, rawRoom.code);
+      }
+      return null;
+    }
+
+    const threadId = String(room.threadId);
+    const code = String(room.code);
+    const previousCode = groupRooms.get(threadId);
+    if (previousCode && previousCode !== code) rooms.delete(previousCode);
+    rooms.set(code, room);
+    groupRooms.set(threadId, code);
+    return room;
+  }
+
   function refreshCompatibilityMaps() {
     const result = nativeCore.tryNoituRoomOperation("list", {});
     if (!result.used || !Array.isArray(result.value)) return;
     rooms.clear();
     groupRooms.clear();
-    for (const raw of result.value) {
-      const room = hydrateRoom(raw);
-      if (!room) continue;
-      rooms.set(String(room.code), room);
-      groupRooms.set(String(room.threadId), String(room.code));
+    for (const raw of result.value) indexCompatibilityRoom(raw);
+  }
+
+  function syncCompatibilityMaps(operation, payload, value) {
+    if (operation === "list") {
+      if (!Array.isArray(value)) return;
+      rooms.clear();
+      groupRooms.clear();
+      for (const raw of value) indexCompatibilityRoom(raw);
+      return;
+    }
+
+    const nestedRoom = value && typeof value === "object" &&
+      value.room && typeof value.room === "object"
+      ? value.room
+      : null;
+    const directRoom = value && typeof value === "object" &&
+      value.threadId != null && value.code != null
+      ? value
+      : null;
+    const room = nestedRoom || directRoom;
+    const threadId = String(
+      room?.threadId ?? payload?.threadId ?? value?.threadId ?? ""
+    );
+
+    if (room) {
+      if (room.status === "finished" || value?.gameOver === true ||
+          value?.removed === true || value?.empty === true) {
+        removeCompatibilityRoom(threadId, room.code);
+      } else {
+        indexCompatibilityRoom(room);
+      }
+      return;
+    }
+
+    if ((operation === "get" && value == null) ||
+        operation === "finish" ||
+        (operation === "stop" && value?.ok === true) ||
+        (operation === "leave" && (value?.gameOver === true ||
+          value?.empty === true || value?.room === null))) {
+      removeCompatibilityRoom(threadId);
     }
   }
 
@@ -69,7 +132,7 @@ if (nativeCore.getNoituRoomDiagnostics().active) {
       throw new Error("Rust Nối Từ room manager không khả dụng: " +
         (nativeCore.getNoituRoomDiagnostics().lastError || "addon chưa được build"));
     }
-    refreshCompatibilityMaps();
+    syncCompatibilityMaps(operation, payload, result.value);
     return result.value;
   }
 

@@ -84,6 +84,49 @@ test("room owner can cancel and waiting-room owner can leave safely", () => {
 });
 
 
+test("Rust room operations update compatibility indexes without rescanning every room", t => {
+  const diagnostics = room.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ room addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const nativeCore = require("../native");
+  const original = nativeCore.tryNoituRoomOperation;
+  let listCalls = 0;
+  nativeCore.tryNoituRoomOperation = function (operation, payload) {
+    if (operation === "list") listCalls++;
+    return original.call(this, operation, payload);
+  };
+
+  const threadId = "room-index-sync-" + Date.now();
+  const code = "IDX" + String(Date.now()).slice(-5);
+  try {
+    const created = room.create(threadId, "owner", "Owner", { code, now: 10 });
+    assert.equal(created.ok, true);
+    assert.equal(room.rooms.has(code), true);
+    assert.equal(room.groupRooms.get(threadId), code);
+
+    assert.equal(room.join(threadId, code, "player-2", "Player 2").ok, true);
+    assert.equal(room.rooms.get(code).players.size, 2);
+
+    assert.equal(room.start(threadId, "owner", { random: () => 0, now: 20 }).ok, true);
+    assert.equal(room.rooms.get(code).status, "active");
+
+    assert.equal(room.play(threadId, "owner", "sinh viên", 21).ok, true);
+    assert.equal(room.rooms.get(code).status, "active");
+    assert.equal(listCalls, 0, "play must not trigger a full room-list serialization");
+
+    assert.equal(room.finish(threadId).status, "finished");
+    assert.equal(room.rooms.has(code), false);
+    assert.equal(room.groupRooms.has(threadId), false);
+    assert.equal(listCalls, 0, "finish must update only the affected group index");
+  } finally {
+    nativeCore.tryNoituRoomOperation = original;
+    room.finish(threadId);
+  }
+});
+
 test("Rust room manager generates unique four-character codes when omitted", t => {
   const diagnostics = room.getNativeDiagnostics?.();
   if (!diagnostics?.active) {
