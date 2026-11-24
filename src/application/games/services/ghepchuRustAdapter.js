@@ -116,8 +116,7 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
 
   async function submit(threadId, playerId, answer, options = {}) {
     const key = String(threadId || "");
-    const current = get(key);
-    if (!current) return { ok: false, code: "NO_GAME" };
+    const current = sessions.get(key) || null;
     const now = Number(options.now) || Date.now();
     const begun = invoke("begin_submit", {
       threadId: key,
@@ -125,6 +124,10 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
       answer: String(answer || ""),
       now
     });
+    if (begun?.code === "NO_GAME" && !begun.session) {
+      sessions.delete(key);
+      return { ok: false, code: "NO_GAME" };
+    }
     const session = begun?.session ? applySession(begun.session, current) : current;
     if (begun?.code !== "PREPARE_NEXT") {
       return {
@@ -164,14 +167,17 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
 
   async function skip(threadId, playerId, options = {}) {
     const key = String(threadId || "");
-    const current = get(key);
-    if (!current) return { ok: false, code: "NO_GAME" };
+    const current = sessions.get(key) || null;
     const now = Number(options.now) || Date.now();
     const begun = invoke("begin_skip", {
       threadId: key,
       playerId: String(playerId || ""),
       now
     });
+    if (begun?.code === "NO_GAME" && !begun.session) {
+      sessions.delete(key);
+      return { ok: false, code: "NO_GAME" };
+    }
     const session = begun?.session ? applySession(begun.session, current) : current;
     if (begun?.code !== "PREPARE_NEXT") {
       return { ...begun, session };
@@ -206,10 +212,13 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
 
   function finish(threadId, now = Date.now()) {
     const key = String(threadId || "");
-    const session = get(key);
-    if (!session) return null;
+    const current = sessions.get(key) || null;
     const result = invoke("finish", { threadId: key, now: Number(now) || Date.now() });
-    return result ? applySession(result, session) : null;
+    if (!result) {
+      sessions.delete(key);
+      return null;
+    }
+    return applySession(result, current);
   }
 
   function scheduleExpiry(threadId, now = Date.now()) {
@@ -241,7 +250,7 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
 
   function updatePlayerProfile(threadId, playerName, avatarUrl = "") {
     const key = String(threadId || "");
-    const current = get(key);
+    const current = sessions.get(key) || get(key);
     if (!current || !["starting", "active"].includes(current.status)) return null;
     const result = invoke("update_player_profile", {
       threadId: key,
@@ -254,7 +263,7 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
 
   function setReplyPending(threadId, pending) {
     const key = String(threadId || "");
-    const current = get(key);
+    const current = sessions.get(key) || get(key);
     if (!current || current.status !== "active") return false;
     const result = invoke("set_reply_pending", {
       threadId: key,
@@ -268,16 +277,17 @@ function createGhepchuRustAdapter(helpers, nativeCore) {
 
   function stop(threadId, playerId, now = Date.now()) {
     const key = String(threadId || "");
-    const current = get(key);
-    if (!current) return { ok: false, code: "NO_GAME" };
+    const current = sessions.get(key) || null;
     const result = invoke("stop", {
       threadId: key,
       playerId: String(playerId || ""),
       now: Number(now) || Date.now()
     });
-    return result?.session
-      ? { ...result, session: applySession(result.session, current) }
-      : result;
+    if (result?.session) {
+      return { ...result, session: applySession(result.session, current) };
+    }
+    if (result?.code === "NO_GAME" && !result.session) sessions.delete(key);
+    return result;
   }
 
   function remove(threadId) {

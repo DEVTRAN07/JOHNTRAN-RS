@@ -532,3 +532,64 @@ test("Ghép Chữ Rust expiry tickets reject early and stale callbacks", async t
   assert.equal(expired.finishedAt, 91_000);
   game.remove(threadId);
 });
+
+
+test("Ghép Chữ hot lifecycle actions do not pre-read the Rust session", async t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Ghép Chữ service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const nativeCore = require("../native");
+  const original = nativeCore.tryGhepchuServiceOperation;
+  let getCalls = 0;
+  nativeCore.tryGhepchuServiceOperation = function (operation, payload) {
+    if (operation === "get") getCalls++;
+    return original.call(this, operation, payload);
+  };
+
+  const threadId = "ghepchu-no-pre-read-" + Date.now();
+  const stopThreadId = threadId + "-stop";
+  try {
+    const started = await game.start(threadId, "cache-player", "Cache Player", "", {
+      now: 1_000, random: () => 0, getJson: mockDictionary
+    });
+    assert.equal(started.ok, true);
+    const sameSession = started.session;
+
+    assert.equal(game.updatePlayerProfile(threadId, "Updated Player", "https://example.com/a.png"), sameSession);
+    assert.equal(game.setReplyPending(threadId, true), true);
+    assert.equal(game.setReplyPending(threadId, false), true);
+
+    const submitted = await game.submit(threadId, "cache-player", sameSession.puzzle.answer, {
+      now: 2_000, random: () => 0, getJson: mockDictionary
+    });
+    assert.equal(submitted.ok, true);
+    assert.equal(submitted.session, sameSession);
+
+    const skipped = await game.skip(threadId, "cache-player", {
+      now: 3_000, random: () => 0, getJson: mockDictionary
+    });
+    assert.equal(skipped.ok, true);
+    assert.equal(skipped.session, sameSession);
+
+    const finished = game.finish(threadId, 4_000);
+    assert.equal(finished, sameSession);
+    assert.equal(finished.status, "finished");
+
+    const second = await game.start(stopThreadId, "stop-player", "Stop Player", "", {
+      now: 1_000, random: () => 0, getJson: mockDictionary
+    });
+    assert.equal(second.ok, true);
+    const stopped = game.stop(stopThreadId, "stop-player", 2_000);
+    assert.equal(stopped.ok, true);
+    assert.equal(stopped.session, second.session);
+
+    assert.equal(getCalls, 0, "cached lifecycle mutations must not issue Rust get before writing");
+  } finally {
+    nativeCore.tryGhepchuServiceOperation = original;
+    game.remove(threadId);
+    game.remove(stopThreadId);
+  }
+});

@@ -422,3 +422,10 @@ Node regression kiểm tra default-on và hai opt-out. Integration regression hi
 `domain-core-rs` bổ sung `configValidateJson/configRedactJson`: Rust kiểm tra các rule config hiện hành theo đúng thứ tự thông báo lỗi và che key/secret/token/password/cookie/IMEI/credential, query-string secret và Bearer token. Redaction giữ tương thích với hành vi cũ đối với mảng (chỉ mask string trực tiếp trong mảng; object bên trong mảng được giữ nguyên).
 
 `core/config/index.js` dùng Rust cho cây dữ liệu JSON-safe; giá trị đặc biệt, object có prototype riêng, circular reference hoặc khi `JT_RUST_CONFIG_CORE=0` vẫn dùng JS fallback. YAML file I/O, loadDotEnv, mergeDefaults, thứ tự ENV override, deepFreeze và việc đổi admin/support IDs sang string vẫn ở Node để giữ nguyên startup contract. Rust không nhận hay log giá trị secret qua diagnostics.
+
+
+## Cập nhật 24-11-2026 — bỏ get trước các mutation Ghép Chữ
+
+Rust `GhepchuServiceStore` tự kiểm tra session, player, status và sessionToken trong `begin_submit/begin_skip/finish/stop`. Adapter nay dùng snapshot đã cache làm target giữ object identity; response mới từ Rust là nguồn quyết định. `submit/skip/finish/stop` không còn gọi `get` trước mutation. `updatePlayerProfile/setReplyPending` dùng cache trước và chỉ đọc Rust khi cache chưa có.
+
+Regression test đo operation `get` trong chuỗi update profile, reply pending, submit, skip, finish và stop: với session vừa tạo/cached, số lần pre-read bằng 0. Rust vẫn xác minh token/trạng thái; JS chỉ giữ Map-compatible object để các trường phụ do command layer gắn vào không bị mất.
