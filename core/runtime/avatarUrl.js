@@ -101,12 +101,14 @@ function pickAvatarByUidFallback(response, uid) {
   const visited = new Set();
   let inspected = 0;
   let sawUidScopedRecord = false;
+  let unscopedAvatar = "";
 
   while (queue.length && inspected < 160) {
     const current = queue.shift();
     if (!current || typeof current !== "object" || visited.has(current)) continue;
     visited.add(current);
     inspected++;
+    if (!unscopedAvatar) unscopedAvatar = pickAvatar(current);
 
     if (Array.isArray(current)) {
       const identified = current.filter(item =>
@@ -156,7 +158,7 @@ function pickAvatarByUidFallback(response, uid) {
 
   // Single-user avatar endpoints can return only { avatarUrl: "..." }.
   // Accept unkeyed data only when no UID-scoped records were present.
-  return sawUidScopedRecord ? "" : pickAvatar(response);
+  return sawUidScopedRecord ? "" : (unscopedAvatar || pickAvatar(response));
 }
 
 
