@@ -2002,6 +2002,73 @@ pub fn permission_evaluate_command_gate(
     )
 }
 
+/// Single N-API crossing for identity role resolution and command admission.
+/// Returns [decision, is_bot_admin, is_support], with role flags encoded as 0/1.
+fn permission_evaluate_user_command_gate_inner(
+    uid: &str,
+    configured_admins: &[String],
+    runtime_admins: &[String],
+    runtime_support: &[String],
+    configured_support: &[String],
+    requires_admin: bool,
+    requires_admin_or_support: bool,
+    is_private_message: bool,
+    admin_only: bool,
+    support_only: bool,
+    box_only: bool,
+    group_admin_state: i32,
+) -> Vec<i32> {
+    let is_bot_admin = requester_is_bot_admin_inner(uid, configured_admins, runtime_admins);
+    let is_support = requester_is_support_user_inner(uid, runtime_support, configured_support);
+    let decision = permission_evaluate_command_gate_inner(
+        requires_admin,
+        requires_admin_or_support,
+        is_bot_admin,
+        is_support,
+        is_private_message,
+        admin_only,
+        support_only,
+        box_only,
+        group_admin_state,
+    );
+    vec![decision, if is_bot_admin { 1 } else { 0 }, if is_support { 1 } else { 0 }]
+}
+
+#[napi]
+pub fn permission_evaluate_user_command_gate(
+    uid: String,
+    configured_admins: Vec<String>,
+    runtime_admins: Vec<String>,
+    runtime_support: Vec<String>,
+    configured_support: Vec<String>,
+    requires_admin: bool,
+    requires_admin_or_support: bool,
+    is_private_message: bool,
+    admin_only: bool,
+    support_only: bool,
+    box_only: bool,
+    group_admin_state: i32,
+) -> Vec<i32> {
+    let group_admin_state = match group_admin_state {
+        -1 | 0 | 1 => group_admin_state,
+        _ => -1,
+    };
+    permission_evaluate_user_command_gate_inner(
+        &uid,
+        &configured_admins,
+        &runtime_admins,
+        &runtime_support,
+        &configured_support,
+        requires_admin,
+        requires_admin_or_support,
+        is_private_message,
+        admin_only,
+        support_only,
+        box_only,
+        group_admin_state,
+    )
+}
+
 #[cfg(test)]
 mod permission_policy_tests {
     use super::*;
@@ -2037,6 +2104,50 @@ mod permission_policy_tests {
         assert_eq!(gate(false, false, false, false, false, false, false, true, 0), 5);
         assert_eq!(gate(false, false, false, false, false, false, false, true, 1), 0);
         assert_eq!(gate(false, false, true, false, false, true, true, true, 0), 0);
+    }
+
+    #[test]
+    fn user_command_gate_resolves_admin_and_support_with_the_gate() {
+        let configured_admins = vec![" owner ".to_string()];
+        let runtime_admins = vec!["admin".to_string()];
+        let runtime_support = vec!["helper".to_string()];
+        let configured_support = vec!["support".to_string()];
+
+        assert_eq!(
+            permission_evaluate_user_command_gate_inner(
+                "owner", &configured_admins, &runtime_admins, &runtime_support,
+                &configured_support, true, false, false, true, false, false, -1
+            ),
+            vec![0, 1, 0]
+        );
+        assert_eq!(
+            permission_evaluate_user_command_gate_inner(
+                "helper", &configured_admins, &runtime_admins, &runtime_support,
+                &configured_support, false, true, false, false, true, false, -1
+            ),
+            vec![0, 0, 1]
+        );
+        assert_eq!(
+            permission_evaluate_user_command_gate_inner(
+                "ordinary", &configured_admins, &runtime_admins, &runtime_support,
+                &configured_support, true, false, false, false, false, false, -1
+            ),
+            vec![1, 0, 0]
+        );
+        assert_eq!(
+            permission_evaluate_user_command_gate_inner(
+                "helper", &configured_admins, &runtime_admins, &runtime_support,
+                &configured_support, false, false, false, false, false, true, -1
+            ),
+            vec![4, 0, 1]
+        );
+        assert_eq!(
+            permission_evaluate_user_command_gate_inner(
+                "admin", &configured_admins, &runtime_admins, &runtime_support,
+                &configured_support, false, false, false, false, false, true, -1
+            ),
+            vec![0, 1, 0]
+        );
     }
 
     #[test]

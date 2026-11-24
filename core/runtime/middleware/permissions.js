@@ -161,6 +161,78 @@ function evaluateCommandGateFallback({
   return COMMAND_GATE_RESULTS[0];
 }
 
+function normalizePermissionUidList(values) {
+  return Array.isArray(values) ? values.map(value => String(value)) : [];
+}
+
+function evaluateCommandGateForUserFallback({
+  uid,
+  role = 0,
+  isGroup = false,
+  threadInfo = {},
+  groupAdminState = TRIT.UNKNOWN,
+  config = global.config || {},
+  users = global.users || {}
+} = {}) {
+  const target = uid === undefined || uid === null ? "" : String(uid).trim();
+  const includes = values => Boolean(target && Array.isArray(values) &&
+    values.some(value => String(value).trim() === target));
+  const isBotAdmin = includes(config?.admin_bot) || includes(users?.admin);
+  const isSupport = includes(users?.support) || includes(config?.support_bot);
+  const gate = evaluateCommandGateFallback({
+    role, isBotAdmin, isSupport, isGroup, threadInfo, groupAdminState
+  });
+  return { ...gate, isBotAdmin, isSupport };
+}
+
+/**
+ * Resolve identity role and authorization policy in one Rust/N-API crossing.
+ * The JavaScript fallback preserves the same config/runtime lists and trim rules.
+ */
+function evaluateCommandGateForUser({
+  uid,
+  role = 0,
+  isGroup = false,
+  threadInfo = {},
+  groupAdminState = TRIT.UNKNOWN
+} = {}) {
+  const effectiveAdminState = isGroup === true
+    ? (Number.isInteger(groupAdminState) && [-1, 0, 1].includes(groupAdminState) ? groupAdminState : TRIT.UNKNOWN)
+    : (groupAdminState === TRIT.TRUE ? TRIT.TRUE : TRIT.FALSE);
+  const config = global.config || {};
+  const users = global.users || {};
+  const args = [
+    uid === undefined || uid === null ? "" : String(uid),
+    normalizePermissionUidList(config?.admin_bot),
+    normalizePermissionUidList(users?.admin),
+    normalizePermissionUidList(users?.support),
+    normalizePermissionUidList(config?.support_bot),
+    role === 2,
+    role === 1,
+    isGroup === false,
+    Boolean(threadInfo?.admin_only),
+    Boolean(threadInfo?.support_only),
+    Boolean(threadInfo?.box_only),
+    effectiveAdminState
+  ];
+  const result = nativeCore.tryPermissionPolicyOperation("permission_evaluate_user_command_gate", args);
+  if (result.used && Array.isArray(result.value) && result.value.length >= 3 &&
+      Number.isInteger(result.value[0]) &&
+      Object.prototype.hasOwnProperty.call(COMMAND_GATE_RESULTS, result.value[0]) &&
+      (result.value[1] === 0 || result.value[1] === 1) &&
+      (result.value[2] === 0 || result.value[2] === 1)) {
+    return {
+      ...COMMAND_GATE_RESULTS[result.value[0]],
+      isBotAdmin: result.value[1] === 1,
+      isSupport: result.value[2] === 1
+    };
+  }
+  return evaluateCommandGateForUserFallback({
+    uid, role, isGroup, threadInfo, groupAdminState: effectiveAdminState,
+    config, users
+  });
+}
+
 function evaluateCommandGate({
   role = 0,
   isBotAdmin = false,
@@ -267,9 +339,10 @@ function resolveGroupAdminState(groupInfo, UIDUsage) {
 module.exports = {
   checkCommandRole,
   evaluateCommandGate,
+  evaluateCommandGateForUser,
   checkGroupPermissions,
   evaluateGroupPermissions,
   resolveGroupAdminState,
   getNativeDiagnostics: nativeCore.getPermissionPolicyDiagnostics,
-  __test: { checkCommandRoleFallback, evaluateGroupPermissionsFallback, resolveGroupAdminStateFallback, evaluateCommandGateFallback }
+  __test: { checkCommandRoleFallback, evaluateGroupPermissionsFallback, resolveGroupAdminStateFallback, evaluateCommandGateFallback, evaluateCommandGateForUserFallback }
 };

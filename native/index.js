@@ -590,7 +590,8 @@ function getPermissionPolicyDiagnostics() {
     "permission_check_command_role",
     "permission_evaluate_group",
     "permission_resolve_group_admin_state",
-    "permission_evaluate_command_gate"
+    "permission_evaluate_command_gate",
+    "permission_evaluate_user_command_gate"
   ];
   const complete = required.every(operation => {
     const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());

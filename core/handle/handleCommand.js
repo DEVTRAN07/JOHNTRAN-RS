@@ -15,15 +15,13 @@ const { readAdminGroups } = require("../runtime/adminGroups");
 const { ThreadType, Reactions } = require("zalo-client");
 const { getFolderReaction } = require("../runtime/folderReaction");
 const {
-  isBotAdmin: isBotAdminUser,
-  isSupportUser,
   getRequesterGreeting,
   getRequesterPrompt
 } = require("../runtime/requesterGreeting");
 
 const { resolve: resolveCommand } = require("../runtime/commandRegistry");
 const { commandLimiter } = require("../runtime/rateLimiter");
-const { evaluateCommandGate, checkGroupPermissions } = require("../runtime/middleware/permissions");
+const { evaluateCommandGateForUser, checkGroupPermissions } = require("../runtime/middleware/permissions");
 const { consumeCooldown } = require("../runtime/middleware/cooldown");
 const { dispatchCommand } = require("../runtime/dispatcher");
 const { canRunCommandInGroup } = require("../runtime/groupBotState");
@@ -168,9 +166,6 @@ async function runCommandPipeline(messageText, event = null, api = null, threadI
 
   stageStartedAt = performance.now();
   const role = command.config.role || 0;
-  const isBotAdmin = isBotAdminUser(UIDUsage);
-  const isSupport = isSupportUser(UIDUsage);
-
   // Bảo mật: lệnh nhạy (role 2 = admin bot) chỉ cho phép chạy trong nhóm
   // đã đăng ký làm admin group qua Panel. Ngăn trường hợp uidFrom bị giả mạo
   // (spoof) thành ID admin từ nhóm lẻ / tin riêng (đã chặn riêng ở trên).
@@ -190,10 +185,9 @@ async function runCommandPipeline(messageText, event = null, api = null, threadI
   // One Rust N-API crossing covers role + synchronous group authorization.
   // Unknown box_only admin status deliberately stays on the existing live
   // Zalo verification path; the fast gate never grants permission by default.
-  const admission = evaluateCommandGate({
+  const admission = evaluateCommandGateForUser({
+    uid: UIDUsage,
     role,
-    isBotAdmin,
-    isSupport,
     isGroup: type == ThreadType.Group,
     threadInfo,
     groupAdminState: confirmedGroupAdmin ? TRIT.TRUE : TRIT.UNKNOWN
@@ -212,8 +206,8 @@ async function runCommandPipeline(messageText, event = null, api = null, threadI
       isGroup: type == ThreadType.Group,
       UIDUsage,
       threadInfo,
-      isBotAdmin,
-      isSupport,
+      isBotAdmin: admission.isBotAdmin,
+      isSupport: admission.isSupport,
       isGroupAdmin: confirmedGroupAdmin,
       logger
     });

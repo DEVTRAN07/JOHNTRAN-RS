@@ -118,3 +118,32 @@ test("box-only lookup failure preserves the existing deny behavior", async () =>
   assert.equal(result.denied, "❌ Nhóm đã bật chế độ chỉ trưởng nhóm hoặc phó nhóm được dùng lệnh.");
 });
 
+
+
+test("user role and command gate resolve synchronously in one permission result", () => {
+  const { evaluateCommandGateForUser } = require("../core/runtime/middleware/permissions");
+  const previousConfig = global.config;
+  const previousUsers = global.users;
+  global.config = { admin_bot: ["fast-owner"], support_bot: [] };
+  global.users = { admin: [], support: [] };
+  try {
+    const owner = evaluateCommandGateForUser({
+      uid: "fast-owner", role: 2, isGroup: true,
+      threadInfo: { admin_only: true }
+    });
+    assert.equal(typeof owner?.then, "undefined");
+    assert.equal(owner.kind, "allow");
+    assert.equal(owner.isBotAdmin, true);
+    assert.equal(owner.isSupport, false);
+
+    const ordinary = evaluateCommandGateForUser({
+      uid: "fast-member", role: 2, isGroup: true, threadInfo: {}
+    });
+    assert.equal(ordinary.kind, "role-denied");
+  } finally {
+    if (previousConfig === undefined) delete global.config;
+    else global.config = previousConfig;
+    if (previousUsers === undefined) delete global.users;
+    else global.users = previousUsers;
+  }
+});

@@ -69,7 +69,8 @@ test("Rust permission-policy addon exports all pure authorization operations", t
     "permissionCheckCommandRole",
     "permissionEvaluateGroup",
     "permissionResolveGroupAdminState",
-    "permissionEvaluateCommandGate"
+    "permissionEvaluateCommandGate",
+    "permissionEvaluateUserCommandGate"
   ]) {
     assert.ok(diagnostics.exports.includes(name), "missing N-API export: " + name);
   }
@@ -144,6 +145,63 @@ test("Rust combined command gate matches JS fallback and keeps box-only lookup e
   } finally {
     if (previous === undefined) delete process.env.JT_RUST_PERMISSION_POLICY;
     else process.env.JT_RUST_PERMISSION_POLICY = previous;
+  }
+});
+
+test("Rust user command gate exports the single-crossing authorization operation", t => {
+  const diagnostics = permissions.getNativeDiagnostics();
+  if (!diagnostics.loaded) {
+    t.skip("native domain-core addon is not built in this environment");
+    return;
+  }
+  assert.equal(diagnostics.active, true, diagnostics.lastError || diagnostics.loadError || "Permission-policy Rust functions are inactive");
+  assert.ok(diagnostics.exports.includes("permissionEvaluateUserCommandGate"));
+});
+
+test("Rust user command gate matches JS role fallback and returns reusable role flags", t => {
+  if (!permissions.getNativeDiagnostics().loaded) {
+    t.skip("native domain-core addon is not built in this environment");
+    return;
+  }
+  const previousConfig = global.config;
+  const previousUsers = global.users;
+  const previousNative = process.env.JT_RUST_PERMISSION_POLICY;
+  const config = { admin_bot: [" owner ", 123], support_bot: ["configured-support"] };
+  const users = { admin: ["runtime-admin"], support: ["runtime-support"] };
+  const cases = [
+    { uid: "owner", role: 2, isGroup: true, threadInfo: {} },
+    { uid: "123", role: 2, isGroup: true, threadInfo: { admin_only: true } },
+    { uid: "runtime-admin", role: 2, isGroup: true, threadInfo: {} },
+    { uid: "runtime-support", role: 1, isGroup: true, threadInfo: { support_only: true } },
+    { uid: "configured-support", role: 1, isGroup: true, threadInfo: {} },
+    { uid: "helper", role: 1, isGroup: true, threadInfo: {} },
+    { uid: "runtime-support", role: 0, isGroup: true, threadInfo: { box_only: true } },
+    { uid: "runtime-admin", role: 0, isGroup: true, threadInfo: { box_only: true } },
+    { uid: "ordinary", role: 0, isGroup: false, threadInfo: { admin_only: true, support_only: true, box_only: true } },
+    { uid: "ordinary", role: 2, isGroup: true, threadInfo: {} }
+  ];
+  try {
+    global.config = config;
+    global.users = users;
+    process.env.JT_RUST_PERMISSION_POLICY = "0";
+    const fallback = cases.map(input => permissions.evaluateCommandGateForUserFallback({
+      ...input, config, users
+    }));
+    delete process.env.JT_RUST_PERMISSION_POLICY;
+    const rust = cases.map(input => permissions.evaluateCommandGateForUser(input));
+    assert.deepEqual(rust, fallback);
+    assert.equal(rust[0].isBotAdmin, true);
+    assert.equal(rust[4].isSupport, true);
+    assert.equal(rust[6].kind, "needs-group-admin-lookup");
+    assert.equal(rust[7].kind, "allow");
+    assert.equal(rust[9].kind, "role-denied");
+  } finally {
+    if (previousConfig === undefined) delete global.config;
+    else global.config = previousConfig;
+    if (previousUsers === undefined) delete global.users;
+    else global.users = previousUsers;
+    if (previousNative === undefined) delete process.env.JT_RUST_PERMISSION_POLICY;
+    else process.env.JT_RUST_PERMISSION_POLICY = previousNative;
   }
 });
 

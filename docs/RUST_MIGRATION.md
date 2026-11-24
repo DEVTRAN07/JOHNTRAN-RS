@@ -281,3 +281,12 @@ Panel rebuild regression now verifies the combined Rust group admission in the l
 Card `/stats` và bản text fallback nay hiển thị P95 receive-to-send-start, receive-to-send-complete theo từng command, cùng P95 các pha nội bộ của SDK Zalo. Kết hợp với API method P95 và message age khi nhận, dữ liệu cho phép khoanh vùng lệnh đang chờ xử lý nội bộ, đang đợi SDK/network, hay WebSocket đã giao tin trễ. Việc đọc các bộ đếm này chỉ xảy ra khi gọi `/stats`, không thêm I/O hay request lên đường command thông thường.
 
 Đây là bước quan sát trước khi thay thế Zalo SDK; không tuyên bố nó tự làm giảm network latency. Những thao tác auth/session, request serialization/signature và WebSocket cần được port theo giao thức có kiểm thử đối chiếu, không được thay bằng transport phỏng đoán.
+
+
+## Cập nhật 24-11-2026 — gộp nhận diện admin/support và command gate vào Rust
+
+Thêm `permission_evaluate_user_command_gate`: một N-API call nhận UID cùng các danh sách admin/support, Rust tính cờ admin/support rồi xét role, admin-only, support-only và box-only. Trước đây pipeline gọi riêng hai phép tra requester (admin, support), sau đó gọi gate; nay command hot path chỉ cần một lần qua N-API. Rust trả về quyết định cùng hai cờ role để tái sử dụng nếu cần xác minh box-only.
+
+Giữ nguyên thứ tự bảo vệ: sensitive admin-group allow-list vẫn được kiểm tra trước; role denial vẫn ưu tiên hơn group switches; private-message không áp chính sách nhóm; box-only khi trạng thái trưởng/phó chưa rõ vẫn bắt buộc live lookup Zalo. JS fallback độc lập được giữ cho môi trường không có addon và test parity bao phủ UID chuỗi/số, admin/support, role và box-only. Benchmark bổ sung so sánh ba N-API calls cũ với một combined call.
+
+Tối ưu này giảm số lần qua ranh giới Node↔Rust trên mỗi lệnh; nó không làm giảm độ trễ mạng Zalo hay thời gian bên trong plugin command.

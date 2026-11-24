@@ -671,6 +671,62 @@ function benchmarkAdminGroupRead() {
   }
 }
 
+function benchmarkUserCommandGate() {
+  const iterations = 100000;
+  const trials = 3;
+  const uid = "ordinary-user";
+  const configuredAdmins = ["owner"];
+  const runtimeAdmins = ["admin"];
+  const runtimeSupport = ["helper"];
+  const configuredSupport = ["support"];
+  const oldAdminArgs = [uid, configuredAdmins, runtimeAdmins];
+  const oldSupportArgs = [uid, runtimeSupport, configuredSupport];
+  const oldGateArgs = [false, false, false, false, false, false, false, false, -1];
+  const combinedArgs = [
+    uid, configuredAdmins, runtimeAdmins, runtimeSupport, configuredSupport,
+    false, false, false, false, false, false, -1
+  ];
+
+  function run(operation) {
+    const samples = [];
+    for (let trial = 0; trial < trials + 1; trial++) {
+      const started = performance.now();
+      for (let index = 0; index < iterations; index++) operation();
+      const elapsed = performance.now() - started;
+      if (trial > 0) samples.push(elapsed);
+    }
+    samples.sort((a, b) => a - b);
+    return samples[Math.floor(samples.length / 2)];
+  }
+
+  if (!nativeCore.getPermissionPolicyDiagnostics?.().loaded ||
+      !nativeCore.getRequesterGreetingDiagnostics?.().loaded) {
+    return { available: false, reason: "Rust permission/requester addons are not built" };
+  }
+  const oldThreeCallsMs = run(() => {
+    nativeCore.tryRequesterOperation("requester_is_bot_admin", oldAdminArgs);
+    nativeCore.tryRequesterOperation("requester_is_support_user", oldSupportArgs);
+    nativeCore.tryPermissionPolicyOperation("permission_evaluate_command_gate", oldGateArgs);
+  });
+  const combinedOneCallMs = run(() => {
+    nativeCore.tryPermissionPolicyOperation("permission_evaluate_user_command_gate", combinedArgs);
+  });
+  return {
+    available: true,
+    iterations,
+    oldThreeCalls: {
+      medianTotalMs: Number(oldThreeCallsMs.toFixed(2)),
+      avgUs: Number((oldThreeCallsMs * 1000 / iterations).toFixed(3))
+    },
+    combinedRustGate: {
+      medianTotalMs: Number(combinedOneCallMs.toFixed(2)),
+      avgUs: Number((combinedOneCallMs * 1000 / iterations).toFixed(3))
+    },
+    speedup: Number((oldThreeCallsMs / Math.max(combinedOneCallMs, 0.001)).toFixed(2)),
+    note: "Synthetic identity+authorization microbenchmark: three old N-API calls versus one combined call; excludes command work and network."
+  };
+}
+
 function benchmarkCombinedCommandGate() {
   const iterations = 100000;
   const trials = 3;
@@ -773,6 +829,7 @@ async function main() {
     rateLimiter: benchmarkRateLimiter(),
     cooldownManager: benchmarkCooldownManager(),
     combinedCommandGate: benchmarkCombinedCommandGate(),
+    userCommandGate: benchmarkUserCommandGate(),
     groupMessageAdmission: benchmarkGroupMessageAdmission(),
     eventRegistry: benchmarkEventRegistry(),
     menu: benchmarkMenuLookup(),
