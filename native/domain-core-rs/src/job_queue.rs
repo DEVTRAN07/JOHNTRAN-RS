@@ -474,8 +474,7 @@ mod native_job_queue_scheduler_tests {
         assert_eq!(running["accepted"], json!(false));
         assert_eq!(running["reason"], json!("job-running"));
 
-        state.finish_job("running");
-        assert_eq!(started_ids(&state.enqueue("media", "retry".into(), 0.0)), vec!["retry"]);
+        assert_eq!(started_ids(&state.finish_job("running")), vec!["retry"]);
         state.defer_retry("retry");
 
         let cancelled: Value = serde_json::from_str(&state.cancel_pending("retry")).unwrap();
