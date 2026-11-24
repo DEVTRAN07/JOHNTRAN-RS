@@ -271,3 +271,6 @@ Bổ sung ba phép đo vào card `/stats`: (1) từ lúc bot nhận WebSocket t�
 Thêm `group_message_admission` trong Rust domain core. Listener nhận kết quả `[botEnabled, allowControl]` từ một lần N-API thay vì gọi riêng trạng thái bot, kiểm tra `/bot on/status`, rồi command pipeline gọi thêm group check lần nữa. Listener truyền cờ `groupGatePassed` chỉ sau khi đã kiểm tra gate; `handleCommand` vẫn giữ kiểm tra cũ cho mọi caller không đến từ listener. Khi bot OFF, chỉ `/bot on` và `/bot status` được phép đi tiếp; các lệnh/tin khác vẫn bị chặn trước handler.
 
 Đã thêm Rust test cho nhóm ON/OFF, prefix, chữ hoa/thường, Unicode whitespace, `/bot off` và lệnh không hợp lệ; Node parity test so với fallback và benchmark ba N-API calls cũ với một Rust call mới.
+
+
+Panel rebuild regression now verifies the combined Rust group admission in the listener and confirms direct/legacy handleCommand calls retain the original canRunCommandInGroup guard.

@@ -359,10 +359,13 @@ test("group-level bot switch is persisted in the selected bot process and OFF is
   assert.match(bridge, /botEnabled: thread\.data\?\.bot_enabled === true/);
   assert.match(bridge, /data\.bot_enabled = body\.botEnabled/);
   assert.match(bridge, /Threads\.setBotEnabled\(gid, body\.botEnabled\)/);
-  assert.match(listener, /groupBotEnabled/);
-  assert.match(listener, /isAllowedBotControlMessage/);
+  assert.match(listener, /groupAdmission\.botEnabled/);
+  assert.match(listener, /groupAdmission\.allowControl/);
+  assert.match(listener, /resolveGroupMessageAdmission/);
+  assert.match(listener, /groupGatePassed: true/);
   assert.match(fs.readFileSync(path.join(root, "core/handle/handleEvent.js"), "utf8"), /isGroupBotEnabled/);
   assert.match(handler, /canRunCommandInGroup/);
+  assert.match(handler, /options\.groupGatePassed !== true/);
 });
 
 test("bot menu folder uses /bot and keeps /mybot as a backward-compatible route", () => {
