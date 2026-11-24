@@ -178,3 +178,8 @@ flowchart TD
 
 A queued or delayed-retry job can be cancelled through the Promise returned by `enqueue()` using `.cancel(reason)`. Rust removes the corresponding pending/retrying record, releases pending capacity and drains the next eligible job. A running callback is deliberately **not** reported as cancelled because existing handlers do not yet accept a cooperative cancellation token; its I/O must finish normally. The promise rejects with `AbortError`, the in-flight deduplication key is released, and a delayed retry ticket is removed from the Rust deadline heap. Cancellation of running HTTP/media work will be added only after handlers accept a shared Rust-owned cancellation contract.
 
+ 
+### JSON writer mutation queue ownership
+
+The Rust `NativeJsonWriterQueue` now stores each mutation payload with its monotonic ticket. The storage Worker no longer maintains a duplicate JavaScript `Map<ticket, message>`; Rust owns FIFO payload storage and the drain lease, while the Worker only pops the next envelope and applies it to the Rust JSON writer. If the payload-owning API is unavailable or fails, remaining Rust envelopes are recovered in FIFO order into the existing compatibility Promise chain. This keeps the Worker adapter during migration but moves queue payload ownership and cleanup into Rust.
+

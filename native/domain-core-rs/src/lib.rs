@@ -248,6 +248,7 @@ impl NativeJsonStoreWriter {
 pub struct NativeJsonWriterQueue {
     next_ticket: u64,
     queue: VecDeque<u64>,
+    payloads: HashMap<u64, Value>,
     draining: bool,
 }
 
@@ -258,12 +259,12 @@ impl NativeJsonWriterQueue {
         Self {
             next_ticket: 1,
             queue: VecDeque::new(),
+            payloads: HashMap::new(),
             draining: false,
         }
     }
 
-    #[napi]
-    pub fn push(&mut self) -> napi::Result<f64> {
+    fn next_ticket(&mut self) -> napi::Result<u64> {
         const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
         if self.next_ticket > MAX_SAFE_INTEGER {
             return Err(napi::Error::from_reason(
@@ -272,13 +273,46 @@ impl NativeJsonWriterQueue {
         }
         let ticket = self.next_ticket;
         self.next_ticket += 1;
+        Ok(ticket)
+    }
+
+    #[napi]
+    pub fn push(&mut self) -> napi::Result<f64> {
+        let ticket = self.next_ticket()?;
+        self.queue.push_back(ticket);
+        Ok(ticket as f64)
+    }
+
+    // Store the mutation payload in Rust with its ticket. The Worker no
+    // longer needs a second JavaScript Map keyed by queue ticket.
+    #[napi(js_name = "pushMutation")]
+    pub fn push_mutation(&mut self, payload: Value) -> napi::Result<f64> {
+        let ticket = self.next_ticket()?;
+        self.payloads.insert(ticket, payload);
         self.queue.push_back(ticket);
         Ok(ticket as f64)
     }
 
     #[napi]
     pub fn pop(&mut self) -> f64 {
-        self.queue.pop_front().map(|ticket| ticket as f64).unwrap_or(0.0)
+        self.queue.pop_front().map(|ticket| {
+            self.payloads.remove(&ticket);
+            ticket as f64
+        }).unwrap_or(0.0)
+    }
+
+    #[napi(js_name = "popMutation")]
+    pub fn pop_mutation(&mut self) -> napi::Result<String> {
+        let Some(ticket) = self.queue.pop_front() else {
+            return Ok(String::new());
+        };
+        let payload = self.payloads.remove(&ticket).unwrap_or(Value::Null);
+        serde_json::to_string(&json!({
+            "ticket": ticket,
+            "message": payload
+        })).map_err(|error| napi::Error::from_reason(format!(
+            "serialize queued JSON writer mutation: {error}"
+        )))
     }
 
     #[napi(js_name = "beginDrain")]
@@ -315,6 +349,7 @@ impl NativeJsonWriterQueue {
     pub fn clear(&mut self) -> u32 {
         let removed = self.queue.len().min(u32::MAX as usize) as u32;
         self.queue.clear();
+        self.payloads.clear();
         self.draining = false;
         removed
     }
@@ -344,6 +379,50 @@ mod json_writer_queue_tests {
         assert_eq!(queue.pop(), 0.0);
         assert!(queue.is_empty());
         assert_eq!(queue.push().unwrap(), 4.0);
+    }
+
+    #[test]
+    fn queue_owns_mutation_payloads_and_preserves_fifo_when_draining() {
+        let mut queue = NativeJsonWriterQueue::new();
+        let first = json!({
+            "op": "set",
+            "table": "Users",
+            "key": "u1",
+            "sequence": 1,
+            "record": { "data": { "balance": 10 } }
+        });
+        let second = json!({
+            "op": "delete",
+            "table": "Threads",
+            "key": "g1",
+            "sequence": 2
+        });
+
+        assert_eq!(queue.push_mutation(first).unwrap(), 1.0);
+        assert_eq!(queue.push_mutation(second).unwrap(), 2.0);
+        assert_eq!(queue.payloads.len(), 2);
+        assert!(queue.begin_drain());
+
+        let first: Value = serde_json::from_str(&queue.pop_mutation().unwrap()).unwrap();
+        let second: Value = serde_json::from_str(&queue.pop_mutation().unwrap()).unwrap();
+        assert_eq!(first["ticket"], 1);
+        assert_eq!(first["message"]["key"], "u1");
+        assert_eq!(first["message"]["record"]["data"]["balance"], 10);
+        assert_eq!(second["ticket"], 2);
+        assert_eq!(second["message"]["op"], "delete");
+        assert_eq!(queue.payloads.len(), 0);
+        assert_eq!(queue.pop_mutation().unwrap(), "");
+        assert!(!queue.finish_drain());
+    }
+
+    #[test]
+    fn clear_drops_queued_payloads_as_well_as_tickets() {
+        let mut queue = NativeJsonWriterQueue::new();
+        queue.push_mutation(json!({ "op": "set", "key": "one" })).unwrap();
+        queue.push_mutation(json!({ "op": "delete", "key": "two" })).unwrap();
+        assert_eq!(queue.clear(), 2);
+        assert!(queue.payloads.is_empty());
+        assert_eq!(queue.pop_mutation().unwrap(), "");
     }
 
     #[test]

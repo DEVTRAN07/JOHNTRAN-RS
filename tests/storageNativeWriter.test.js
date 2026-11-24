@@ -112,6 +112,36 @@ test("Rust JSON writer FIFO queue preserves monotonic tickets and queue order", 
   assert.equal(queue.beginDrain(), false);
 });
 
+test("Rust JSON writer queue stores mutation payloads in Rust and drains FIFO", t => {
+  const Queue = native.NativeJsonWriterQueue;
+  if (typeof Queue !== "function" ||
+      typeof Queue.prototype?.pushMutation !== "function" ||
+      typeof Queue.prototype?.popMutation !== "function") {
+    t.skip("Rust payload-owning JSON writer queue addon is not built");
+    return;
+  }
+
+  const queue = new Queue();
+  const first = {
+    op: "set", table: "Users", key: "u1", sequence: 1,
+    record: { data: { balance: 10 } }
+  };
+  const second = { op: "delete", table: "Threads", key: "g1", sequence: 2 };
+
+  assert.equal(queue.pushMutation(first), 1);
+  assert.equal(queue.pushMutation(second), 2);
+  assert.equal(queue.len(), 2);
+  assert.equal(queue.beginDrain(), true);
+  const one = JSON.parse(queue.popMutation());
+  const two = JSON.parse(queue.popMutation());
+  assert.equal(one.ticket, 1);
+  assert.deepEqual(one.message, first);
+  assert.equal(two.ticket, 2);
+  assert.deepEqual(two.message, second);
+  assert.equal(queue.popMutation(), "");
+  assert.equal(queue.finishDrain(), false);
+});
+
 test("Rust JSON writer coordinator owns mutation sequences and durable acknowledgements", t => {
   const Coordinator = native.NativeJsonWriterCoordinator;
   if (typeof Coordinator !== "function") {

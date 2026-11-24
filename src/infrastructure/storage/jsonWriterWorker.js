@@ -20,13 +20,17 @@ let initialized = false;
 let startupQueue = [];
 let messageChain = Promise.resolve();
 let nativeMessageQueue = null;
-let queuedMessages = new Map();
 let revision = 0;
 
-if (process.env.JT_RUST_STORAGE_QUEUE !== "0" &&
-    typeof nativeCore.NativeJsonWriterQueue === "function") {
+const NativeJsonWriterQueue = nativeCore.NativeJsonWriterQueue;
+const nativePayloadQueueAvailable =
+  typeof NativeJsonWriterQueue === "function" &&
+  typeof NativeJsonWriterQueue.prototype?.pushMutation === "function" &&
+  typeof NativeJsonWriterQueue.prototype?.popMutation === "function";
+
+if (process.env.JT_RUST_STORAGE_QUEUE !== "0" && nativePayloadQueueAvailable) {
   try {
-    nativeMessageQueue = new nativeCore.NativeJsonWriterQueue();
+    nativeMessageQueue = new NativeJsonWriterQueue();
   } catch {
     nativeMessageQueue = null;
   }
@@ -372,18 +376,21 @@ function disableNativeMessageQueue() {
   const queue = nativeMessageQueue;
   nativeMessageQueue = null;
 
-  // Recover queued payloads in FIFO order before switching to the compatibility chain.
+  // Recover complete FIFO payloads from Rust before switching to the
+  // compatibility Promise chain. No JS ticket->payload mirror is needed.
   try {
     while (true) {
-      const ticket = queue.pop();
-      if (!ticket) break;
-      const message = queuedMessages.get(ticket);
-      queuedMessages.delete(ticket);
-      if (message) enqueueFallback(message);
+      const raw = queue.popMutation();
+      if (!raw) break;
+      const entry = JSON.parse(raw);
+      if (entry?.message && typeof entry.message === "object") {
+        enqueueFallback(entry.message);
+      } else {
+        send({ type: "worker-error", error: "Rust JSON writer queue returned an invalid payload" });
+      }
     }
-  } catch {
-    for (const message of queuedMessages.values()) enqueueFallback(message);
-    queuedMessages.clear();
+  } catch (error) {
+    send({ type: "worker-error", error: "Could not recover Rust JSON writer queue: " + (error?.message || error) });
   }
 
   send({ type: "queue-mode", rustQueue: false });
@@ -405,21 +412,28 @@ function drainNativeMessageQueue() {
 
   void (async () => {
     while (nativeMessageQueue) {
-      let ticket;
+      let raw;
       try {
-        ticket = nativeMessageQueue.pop();
+        raw = nativeMessageQueue.popMutation();
       } catch {
         disableNativeMessageQueue();
         return;
       }
-      if (!ticket) break;
+      if (!raw) break;
 
-      const message = queuedMessages.get(ticket);
-      queuedMessages.delete(ticket);
-      if (!message) {
+      let entry;
+      try {
+        entry = JSON.parse(raw);
+      } catch (error) {
+        send({ type: "worker-error", error: "Could not decode Rust JSON writer queue payload: " + (error?.message || error) });
+        disableNativeMessageQueue();
+        return;
+      }
+      const message = entry?.message;
+      if (!message || typeof message !== "object") {
         send({
           type: "worker-error",
-          error: "Rust JSON writer queue lost payload for ticket " + ticket
+          error: "Rust JSON writer queue returned an empty payload for ticket " + String(entry?.ticket ?? "unknown")
         });
         continue;
       }
@@ -454,11 +468,10 @@ function enqueue(message) {
   }
 
   try {
-    const ticket = nativeMessageQueue.push();
+    const ticket = nativeMessageQueue.pushMutation(message);
     if (!Number.isSafeInteger(ticket) || ticket <= 0) {
       throw new Error("Rust JSON writer queue returned an invalid ticket");
     }
-    queuedMessages.set(ticket, message);
     void drainNativeMessageQueue();
   } catch {
     disableNativeMessageQueue();

@@ -214,3 +214,11 @@ Cổng tiếp theo của cụm queue: chuyển callback lifecycle/acknowledgemen
 `NativeJobQueueState::cancel_pending` được bổ sung để hủy job đang nằm trong hàng đợi hoặc đang chờ retry, giải phóng đúng pending counter và cho phép scheduler chạy job kế tiếp. Promise do `enqueue()` trả về có thêm phương thức tương thích `.cancel(reason)`; Promise từ enqueue trùng khóa vẫn dùng chung promise và cùng quyền hủy. Hủy job đang chạy trả về `false` vì handler hiện tại chưa nhận cancellation token hợp tác; không giả vờ dừng một HTTP request hoặc tiến trình media đang thực thi. Hủy retry sẽ đồng thời xóa deadline Rust hoặc Node fallback timer, xóa in-flight key và reject bằng `AbortError`.
 
 Rust unit tests và Node regression mới khóa ba hành vi: hủy pending giải phóng capacity, không báo hủy nhầm job đang chạy và hủy retry không chạy lần thứ hai.
+
+ 
+## Cập nhật 24-11-2026 — chuyển payload JSON writer queue sang Rust
+
+`NativeJsonWriterQueue` đã được mở rộng để lưu payload mutation trực tiếp cùng ticket trong Rust (`pushMutation/popMutation`). Worker không còn giữ `queuedMessages: Map<ticket, message>`; giờ Rust sở hữu ticket, FIFO, payload và drain lease. Worker chỉ lấy envelope kế tiếp và áp dụng vào `NativeJsonStoreWriter`. Khi addon cũ/không hỗ trợ API mới hoặc bridge lỗi, các payload còn lại được khôi phục theo FIFO vào compatibility Promise chain; không thay đổi thứ tự ghi và durable flush barrier.
+
+Đã thêm Rust unit test cho FIFO payload, clear và dọn payload; Node N-API regression kiểm tra round-trip payload nguyên vẹn. Phần còn ở Node là Worker event loop, message dispatch, acknowledgement, timeout và I/O lifecycle; chưa xóa Node Worker.
+
