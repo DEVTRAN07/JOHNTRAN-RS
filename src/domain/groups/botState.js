@@ -94,6 +94,10 @@ function isAllowedControlMessage(content, prefix) {
  */
 function resolveMessageAdmission(threadOrData, content, prefix) {
   const botEnabled = isEnabledFallback(threadOrData);
+  // Enabled groups do not need the /bot on|status exception. Avoid parsing
+  // every ordinary message or crossing N-API on the common active-group path.
+  if (botEnabled) return { botEnabled: true, allowControl: false };
+
   const safeContent = typeof content === "string" ? content : "";
   const safePrefix = typeof prefix === "string" ? prefix : "";
   const result = callGroupStateNative("group_message_admission", [

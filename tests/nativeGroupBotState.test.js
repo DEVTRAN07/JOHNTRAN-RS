@@ -104,6 +104,17 @@ test("group-state Rust addon exposes all policy operations", t => {
   }
 });
 
+test("enabled groups bypass control parsing and do not need a native admission call", () => {
+  assert.deepEqual(
+    groupPolicy.resolveMessageAdmission({ data: { bot_enabled: true } }, "ordinary message", "/"),
+    { botEnabled: true, allowControl: false }
+  );
+  assert.deepEqual(
+    groupPolicy.resolveMessageAdmission({ data: { bot_enabled: true } }, "/bot on", "/"),
+    { botEnabled: true, allowControl: false }
+  );
+});
+
 test("combined message admission keeps group ON/OFF and control decisions together", () => {
   assert.deepEqual(
     groupPolicy.resolveMessageAdmission({ data: { bot_enabled: true } }, "/menu", "/"),
