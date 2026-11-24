@@ -243,3 +243,10 @@ Thêm `NativeMessageCacheStore` trong `native/domain-core-rs/src/message_cache_s
 
 Snapshot Rust chỉ được materialize sang JS trong failover/backup/shutdown; đọc từng key bình thường không serialize toàn bộ file. Sidecar writer và Node Worker fallback vẫn giữ nguyên để bảo vệ persistence. Đã thêm unit tests Rust và N-API tests cho load, lookup, thứ tự cập nhật, capacity eviction, startup trim, timestamp giây/millisecond/microsecond và delete.
 
+
+
+## Cập nhật 24-11-2026 — Rust sở hữu revision và flush bền vững của message-cache
+
+Sidecar `rust/message-cache` nay tự quản lý revision hiện tại, revision đã lưu và cờ dirty. ACK của `flush` chỉ được trả về sau khi Rust tuần tự hóa snapshot, ghi file tạm, `sync_all`, rename nguyên tử và (trên Unix) đồng bộ thư mục cha. ACK kèm `revision`, `persistedRevision`, `fileSynced`, `directorySynced`, `dirty` và `durable`; lỗi ghi không xóa trạng thái dirty nên có thể thử lại. Flush khi không có thay đổi chỉ trả ACK, không serialize/ghi lại toàn bộ cache.
+
+Đã bổ sung Rust tests cho revision/ACK, đọc lại snapshot sau flush, bỏ qua lần ghi không thay đổi và giữ dirty khi atomic rename thất bại; tích hợp Node kiểm tra giao thức sidecar thực tế. Lớp Node vẫn chịu trách nhiệm spawn child process, timeout, ghép promise với ACK và giữ Node Worker fallback. Vì vậy persistence engine và xác nhận revision đã chuyển sang Rust, nhưng process supervision/flush waiter chưa chuyển; đây vẫn là kiến trúc chuyển tiếp, chưa phải bot thuần Rust.

@@ -373,11 +373,26 @@ test("Rust message-cache sidecar persists updates outside the Node process", asy
 
     const result = await writer.flush();
     assert.equal(result.ok, true, result.error);
+    assert.equal(result.fileSynced, true, "flush ACK must follow a synced temp file");
+    assert.equal(result.directorySynced, process.platform !== "win32",
+      "Unix flush ACK must include a parent-directory sync");
+    assert.equal(result.durable, true, "flush ACK must confirm the exact snapshot is durable");
+    assert.equal(result.dirty, false);
+    assert.equal(result.persistedRevision, result.revision);
+    assert.ok(result.revision >= 3, "each accepted mutation must advance the Rust revision");
+
     const saved = JSON.parse(fs.readFileSync(file, "utf8"));
     assert.equal(saved.existing.msgId, "new-message");
     assert.equal(saved.inserted.msgId, "inserted-message");
     assert.equal(Object.hasOwn(saved, "removed"), false);
     assert.equal(result.entries, 2);
+
+    const clean = await writer.flush();
+    assert.equal(clean.ok, true);
+    assert.equal(clean.wrote, false, "a clean flush must not rewrite the JSON snapshot");
+    assert.equal(clean.bytes, 0);
+    assert.equal(clean.revision, result.revision);
+    assert.equal(clean.persistedRevision, result.persistedRevision);
   } finally {
     await writer.close();
     fs.rmSync(dir, { recursive: true, force: true });
