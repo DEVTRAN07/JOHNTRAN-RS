@@ -354,3 +354,10 @@ Thêm operation `solo_start_turn`: Rust tăng generation/token, ghi startedAt/en
 Adapter `samRustAdapter.js` không còn giữ Map `previousWinners` hoặc tự cập nhật winner sau từng thao tác. Tất cả đường kết thúc ván (đánh hết bài, báo Sâm/thắng trắng, timeout, rời bàn/forfeit và finish tường minh) tiếp tục ghi winner vào `SamServiceStore`; thao tác tạo phòng mới lấy previous winner trực tiếp từ Rust. `options.previousWinnerUid` vẫn được chấp nhận như override tường minh từ caller, không còn là nguồn mirror nội bộ.
 
 Rust restore cũng khôi phục previous winner từ phòng đã kết thúc (ưu tiên `winnerUid`, fallback `settlement.winnerUid`). Vì vậy sau process restart, khi snapshot phòng finished được nạp lại, round kế tiếp vẫn chọn người thắng trước làm người đi đầu mà không cần Map của Node. Bổ sung Rust regression test mô phỏng store cũ → serialize → store Rust mới → restore → create/start round kế tiếp; kiểm tra first-player thực tế.
+
+
+## Cập nhật 24-11-2026 — bỏ Map timer trùng trong command Nối Từ
+
+Xóa `soloTurnTimers`, `quickNoituTimers` và `ghepChuTimers` khỏi `plugins/commands/noitu.js`. Các Map này chỉ lưu virtual handle mà `gameTimerScheduler.timers` đã quản lý; chúng không còn là nguồn chống stale callback. Adapter timer tự so khớp generation khi deadline được lấy khỏi Rust, và service Rust tiếp tục kiểm tra session/deadline/token trước khi hết hạn. Plugin chỉ giữ callback side-effect Zalo và yêu cầu scheduler schedule/cancel.
+
+Diagnostics `solo/quick/ghepchu` nay đếm trực tiếp key trong scheduler registry thay vì shadow Map. Regression test Nối Từ Tốc Độ lấy handle từ scheduler và xác nhận handle cũ đã được cleared, handle mới còn hiệu lực sau khi callback cũ được gọi thử.

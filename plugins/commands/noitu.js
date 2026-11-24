@@ -19,9 +19,6 @@ const { Reactions } = require("zalo-client");
 const nativeCore = require("../../native");
 const { createSharedGameTimerScheduler } = require("../../src/application/games/runtime/gameTimerScheduler");
 const gameTimerScheduler = createSharedGameTimerScheduler("command-noitu", nativeCore);
-const ghepChuTimers = new Map();
-const quickNoituTimers = new Map();
-const soloTurnTimers = new Map();
 const SOLO_TURN_MS = 60 * 1000;
 const SOLO_MAX_WRONG = 3;
 
@@ -68,7 +65,6 @@ function clearSoloTurnTimers(threadId) {
   gameTimerScheduler.cancelMany(
     ["sleepy", "afraid", "expiry"].map(stage => "noitu:solo:" + key + ":" + stage)
   );
-  soloTurnTimers.delete(key);
 }
 
 async function recallSoloLastPrompt(api, session) {
@@ -143,13 +139,8 @@ function scheduleSoloTurn(api, event, session) {
   if (!turn?.ok) return;
   const token = Number(turn.token);
   const stagePlan = turn;
-  if (stagePlan.current !== true || !Array.isArray(stagePlan.stages)) {
-    soloTurnTimers.delete(key);
-    return;
-  }
+  if (stagePlan.current !== true || !Array.isArray(stagePlan.stages)) return;
   const promptResponse = session.lastBotResponse;
-  const timers = [];
-  soloTurnTimers.set(key, timers);
 
   const isCurrentTurnLocally = () => game.get(key) === session &&
     session.status === "active" &&
@@ -162,8 +153,6 @@ function scheduleSoloTurn(api, event, session) {
     const timerKey = "noitu:solo:" + key + ":" + stage;
     if (!gameTimerScheduler.schedule(timerKey,
       Date.now() + Math.max(0, Number(delay) || 0), callback)) return false;
-    const handle = gameTimerScheduler.timers.get(timerKey);
-    if (handle) timers.push(handle);
     return true;
   };
 
@@ -199,15 +188,8 @@ function scheduleSoloTurn(api, event, session) {
   );
 
   // Never leave a live Solo turn without an expiry timer if Rust data is malformed.
-  if (!pendingTimers.some(timer => timer.key.endsWith(":expiry")) ||
-      !gameTimerScheduler.scheduleMany(pendingTimers)) {
-    soloTurnTimers.delete(key);
-    return;
-  }
-  for (const timer of pendingTimers) {
-    const handle = gameTimerScheduler.timers.get(timer.key);
-    if (handle) timers.push(handle);
-  }
+  if (!pendingTimers.some(timer => timer.key.endsWith(":expiry"))) return;
+  gameTimerScheduler.scheduleMany(pendingTimers);
 }
 
 function isCurrentSoloSession(session) {
@@ -287,7 +269,6 @@ async function registerSoloMistake(api, event, session, reason) {
 function clearQuickNoituTimer(threadId) {
   const key = String(threadId || "");
   gameTimerScheduler.cancel("noitu:quick:" + key);
-  quickNoituTimers.delete(key);
 }
 
 async function finishQuickNoitu(api, event, session, caption = "⌛ Hết 60 giây!") {
@@ -310,11 +291,8 @@ function scheduleQuickNoituExpiry(api, event, threadId) {
   const ticket = quickNoitu.scheduleExpiry(key, Date.now());
   if (!ticket || !Number.isFinite(Number(ticket.deadlineAt))) return;
   const timerKey = "noitu:quick:" + key;
-  let timer = null;
   const wakeAt = Math.max(Number(ticket.deadlineAt), Date.now() + 20);
-  const scheduled = gameTimerScheduler.schedule(timerKey, wakeAt, async () => {
-    if (quickNoituTimers.get(key) !== timer) return;
-    quickNoituTimers.delete(key);
+  gameTimerScheduler.schedule(timerKey, wakeAt, async () => {
     const current = quickNoitu.get(key);
     if (current !== session || current.status !== "active") return;
     const ended = quickNoitu.expire(key, ticket.deadlineAt, ticket.token, Date.now());
@@ -326,10 +304,6 @@ function scheduleQuickNoituExpiry(api, event, threadId) {
     }
     await finishQuickNoitu(api, event, ended);
   });
-  if (scheduled) {
-    timer = gameTimerScheduler.timers.get(timerKey) || null;
-    if (timer) quickNoituTimers.set(key, timer);
-  }
 }
 
 async function startNoituRoom({ api, event }) {
@@ -845,7 +819,6 @@ async function sendGhepChuCard(api, event, session, caption = "") {
 function clearGhepChuTimer(threadId) {
   const key = String(threadId || "");
   gameTimerScheduler.cancel("noitu:ghepchu:" + key);
-  ghepChuTimers.delete(key);
 }
 
 function scheduleGhepChuExpiry(api, event, threadId, minDelayMs = 20) {
@@ -856,11 +829,8 @@ function scheduleGhepChuExpiry(api, event, threadId, minDelayMs = 20) {
   const ticket = ghepChu.scheduleExpiry(key, Date.now());
   if (!ticket || !Number.isFinite(Number(ticket.deadlineAt))) return;
   const timerKey = "noitu:ghepchu:" + key;
-  let timer = null;
   const wakeAt = Math.max(Number(ticket.deadlineAt), Date.now() + Math.max(0, Number(minDelayMs) || 0));
-  const scheduled = gameTimerScheduler.schedule(timerKey, wakeAt, async () => {
-    if (ghepChuTimers.get(key) !== timer) return;
-    ghepChuTimers.delete(key);
+  gameTimerScheduler.schedule(timerKey, wakeAt, async () => {
     const current = ghepChu.get(key);
     if (current !== session || current.status !== "active") return;
     // Rust also checks these flags, so a callback cannot close a round while
@@ -878,10 +848,6 @@ function scheduleGhepChuExpiry(api, event, threadId, minDelayMs = 20) {
     }
     await sendGhepChuCard(api, event, expired, "⌛ Hết giờ! Đây là kết quả ván Ghép Chữ của bạn.");
   });
-  if (scheduled) {
-    timer = gameTimerScheduler.timers.get(timerKey) || null;
-    if (timer) ghepChuTimers.set(key, timer);
-  }
 }
 
 async function finishGhepChu(api, event, session, caption) {
@@ -1430,4 +1396,21 @@ module.exports.run = async function ({ args = [], api, event, Users, Threads }) 
 };
 module.exports.handleEvent = handleActiveGameText;
 module.exports.hasActiveGameForThread = hasActiveGameForThread;
-module.exports._test = { hasActiveGameForThread, help, leaderboard, resetNoituScores, sendGuide, ghepChuCardData, startGhepChu, startQuickNoitu, handleQuickNoituText, startNoituRoom, startNoituRoomGame, handleNoituRoomText, handleGhepChuText, handleNoiTuText, handleSoloBotText, handleActiveGameText, getPlainMessage, updateNoituScore, createSoloBotSession, startSoloBotGame, playSoloBotTurn, clearSoloTurnTimers, clearQuickNoituTimer, clearGhepChuTimer, scheduleQuickNoituExpiry, scheduleGhepChuExpiry, quickNoituTimers, ghepChuTimers, isCurrentSoloSession, recallSoloLastPrompt, getSentMessageRefs, playerMentionPayload, addSoloPromptReaction, scheduleSoloTurn, finishSoloTimeout, finishSoloLoss, isNoituEnabled, setNoituEnabled, stopNoituGames, checkNoituWord, currentMonthKey, SOLO_TURN_MS, getGameTimerDiagnostics: () => ({ ...gameTimerScheduler.stats(), solo: soloTurnTimers.size, quick: quickNoituTimers.size, ghepchu: ghepChuTimers.size }) };
+function countGameTimers(prefix) {
+  let count = 0;
+  for (const key of gameTimerScheduler.timers.keys()) {
+    if (String(key).startsWith(prefix)) count += 1;
+  }
+  return count;
+}
+
+function getGameTimerDiagnostics() {
+  return {
+    ...gameTimerScheduler.stats(),
+    solo: countGameTimers("noitu:solo:"),
+    quick: countGameTimers("noitu:quick:"),
+    ghepchu: countGameTimers("noitu:ghepchu:")
+  };
+}
+
+module.exports._test = { hasActiveGameForThread, help, leaderboard, resetNoituScores, sendGuide, ghepChuCardData, startGhepChu, startQuickNoitu, handleQuickNoituText, startNoituRoom, startNoituRoomGame, handleNoituRoomText, handleGhepChuText, handleNoiTuText, handleSoloBotText, handleActiveGameText, getPlainMessage, updateNoituScore, createSoloBotSession, startSoloBotGame, playSoloBotTurn, clearSoloTurnTimers, clearQuickNoituTimer, clearGhepChuTimer, scheduleQuickNoituExpiry, scheduleGhepChuExpiry, getGameTimerHandle: key => gameTimerScheduler.timers.get(String(key)) || null, isCurrentSoloSession, recallSoloLastPrompt, getSentMessageRefs, playerMentionPayload, addSoloPromptReaction, scheduleSoloTurn, finishSoloTimeout, finishSoloLoss, isNoituEnabled, setNoituEnabled, stopNoituGames, checkNoituWord, currentMonthKey, SOLO_TURN_MS, getGameTimerDiagnostics };

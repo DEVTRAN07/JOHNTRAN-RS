@@ -89,13 +89,13 @@ test("an obsolete quick-game timer cannot replace the new game's timer", async (
   try {
     quick.start(threadId, "p1", "Old Player");
     command._test.scheduleQuickNoituExpiry(api, event, threadId);
-    const oldTimer = command._test.quickNoituTimers.get(threadId);
+    const oldTimer = command._test.getGameTimerHandle("noitu:quick:" + threadId);
     const oldWake = scheduled.at(-1);
 
     quick.finish(threadId);
     quick.start(threadId, "p2", "New Player");
     command._test.scheduleQuickNoituExpiry(api, { ...event, data: { uidFrom: "p2" } }, threadId);
-    const newTimer = command._test.quickNoituTimers.get(threadId);
+    const newTimer = command._test.getGameTimerHandle("noitu:quick:" + threadId);
     const newWake = scheduled.at(-1);
     const newSession = quick.get(threadId);
 
@@ -103,8 +103,10 @@ test("an obsolete quick-game timer cannot replace the new game's timer", async (
     oldWake.callback();
 
     assert.equal(quick.get(threadId), newSession, "the new quick game must remain active");
-    assert.equal(command._test.quickNoituTimers.get(threadId), newTimer,
-      "the stale callback must not replace the new timer handle");
+    assert.equal(oldTimer.cleared, true,
+      "replacing the timer must invalidate the previous scheduler generation");
+    assert.equal(command._test.getGameTimerHandle("noitu:quick:" + threadId), newTimer,
+      "the scheduler registry must expose the current timer handle");
     assert.equal(newTimer.cleared, false, "the active game's virtual timer must remain scheduled");
     assert.equal(newWake.cleared, false, "the active game's physical wakeup must remain scheduled");
   } finally {
