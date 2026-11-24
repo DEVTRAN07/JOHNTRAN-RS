@@ -200,12 +200,18 @@ impl NativeJobQueueState {
     }
 
     pub(super) fn defer_retry(&mut self, job_id: &str) -> String {
-        let Some(lane_name) = self.running_lane_for_job.remove(job_id) else {
+        let Some(lane_name) = self.running_lane_for_job.get(job_id).cloned() else {
             return job_queue_mutation_json(None, "job-not-running", Vec::new());
         };
         let Some(job) = self.entries_by_id.get(job_id).cloned() else {
+            // Validate the job before mutating the running counters/maps. A
+            // damaged mirror must not silently release a slot and strand work.
             return job_queue_mutation_json(None, "job-entry-missing", Vec::new());
         };
+        let Some(control_plane) = self.lanes.get(&lane_name).map(|lane| lane.control_plane) else {
+            return job_queue_mutation_json(None, "job-lane-missing", Vec::new());
+        };
+        self.running_lane_for_job.remove(job_id);
         let control_plane = if let Some(lane) = self.lanes.get_mut(&lane_name) {
             lane.active = lane.active.saturating_sub(1);
             lane.control_plane
@@ -400,5 +406,20 @@ mod native_job_queue_scheduler_tests {
         assert!(stats["lanes"]["media"].is_object());
 
         assert_eq!(started_ids(&state.enqueue("media", "after-clear".into(), 0.0)), vec!["after-clear"]);
+    }
+
+    #[test]
+    fn missing_job_entry_does_not_release_running_capacity_during_retry() {
+        let mut state = manager(1.0);
+        assert_eq!(started_ids(&state.enqueue("media", "orphaned".into(), 0.0)), vec!["orphaned"]);
+        state.entries_by_id.remove("orphaned");
+
+        let result: Value = serde_json::from_str(&state.defer_retry("orphaned")).unwrap();
+        assert_eq!(result["reason"], json!("job-entry-missing"));
+        assert!(state.running_lane_for_job.contains_key("orphaned"));
+
+        let stats: Value = serde_json::from_str(&state.stats_json()).unwrap();
+        assert_eq!(stats["global"]["active"], json!(1));
+        assert_eq!(stats["global"]["pending"], json!(0));
     }
 }
