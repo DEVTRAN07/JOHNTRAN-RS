@@ -209,6 +209,41 @@ function getAvatarParserDiagnostics() {
 }
 
 
+let errorJournalLastError = null;
+
+function tryErrorJournalRedact(input) {
+  if (!domainCoreNative.ok) return { used: false, value: null };
+  const redact = domainCoreNative.mod.error_journal_redact ||
+    domainCoreNative.mod.errorJournalRedact;
+  if (typeof redact !== "function") {
+    errorJournalLastError = "Rust error-journal redactor export is missing";
+    return { used: false, value: null };
+  }
+  try {
+    const value = redact(String(input ?? ""));
+    errorJournalLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    errorJournalLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getErrorJournalDiagnostics() {
+  const redact = domainCoreNative.ok
+    ? domainCoreNative.mod.error_journal_redact ||
+      domainCoreNative.mod.errorJournalRedact
+    : null;
+  return {
+    loaded: domainCoreNative.ok,
+    enabled: process.env.JT_RUST_ERROR_JOURNAL === "1",
+    active: process.env.JT_RUST_ERROR_JOURNAL === "1" && typeof redact === "function",
+    lastError: errorJournalLastError,
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
+
+
 let menuGroupLastError = null;
 
 function tryMenuGroupOperation(operation, args = []) {
@@ -1456,6 +1491,8 @@ const nativeApi = {
   getMenuGroupDiagnostics,
   tryAvatarOperation,
   getAvatarParserDiagnostics,
+  tryErrorJournalRedact,
+  getErrorJournalDiagnostics,
   tryStorageSchemaOperation,
   getStorageSchemaDiagnostics,
   NativeJsonStoreWriter: typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function"

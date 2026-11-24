@@ -7,6 +7,7 @@ const { performance } = require("node:perf_hooks");
 
 const folderMenu = require("../core/runtime/folderMenu");
 const avatarUrl = require("../core/runtime/avatarUrl");
+const errorJournal = require("../core/runtime/errorJournal");
 const { createAdminGroupsStore } = require("../core/runtime/adminGroups");
 const { SlidingWindowLimiter, getNativeDiagnostics } = require("../core/runtime/rateLimiter");
 const cooldown = require("../core/runtime/middleware/cooldown");
@@ -407,6 +408,44 @@ function benchmarkIntentionalRecallCache() {
   };
 }
 
+function benchmarkErrorJournalRedaction() {
+  const input = [
+    "request failed",
+    "Bearer abc.def.ghi",
+    "https://api.example/path?token=very-secret",
+    "SUPABASE_SERVICE_KEY=service-secret",
+    "Cookie=session-secret",
+    "AIza0123456789ABCDEFGHIJKLMN0123456789"
+  ].join(" ");
+  const iterations = 5000;
+  const expected = errorJournal.__test.redactFallback(input);
+  const javascript = measure("error-journal-redact (JS reference)", iterations, () => {
+    errorJournal.__test.redactFallback(input);
+  });
+  const previous = process.env.JT_RUST_ERROR_JOURNAL;
+  process.env.JT_RUST_ERROR_JOURNAL = "1";
+  try {
+    const actual = errorJournal.redact(input);
+    if (actual !== expected) throw new Error("Rust error-journal redaction differs from JS fallback");
+    const diagnostics = errorJournal.getRedactionDiagnostics();
+    if (!diagnostics.active) return { available: false, javascript };
+    const rust = measure("error-journal-redact (Rust + N-API)", iterations, () => {
+      errorJournal.redact(input);
+    });
+    return {
+      available: true,
+      javascript,
+      rust,
+      rustSpeedupVsJavascript: Number((javascript.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
+      productionDefault: "JavaScript; set JT_RUST_ERROR_JOURNAL=1 to opt into Rust",
+      note: "Compares secret redaction only; filesystem and JSONL persistence remain in JavaScript."
+    };
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_ERROR_JOURNAL;
+    else process.env.JT_RUST_ERROR_JOURNAL = previous;
+  }
+}
+
 function benchmarkAvatarLookup() {
   const uid = "avatar-benchmark-user-099";
   const response = {
@@ -553,6 +592,7 @@ async function main() {
     eventRegistry: benchmarkEventRegistry(),
     menu: benchmarkMenuLookup(),
     avatarLookup: benchmarkAvatarLookup(),
+    errorJournalRedaction: benchmarkErrorJournalRedaction(),
     intentionalRecallCache: benchmarkIntentionalRecallCache(),
     adminGroups: benchmarkAdminGroupRead(),
     topchatCommandFilter: await benchmarkTopchatCommandFilter()

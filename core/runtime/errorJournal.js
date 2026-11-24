@@ -3,6 +3,7 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const nativeCore = require("../../native");
 
 const ROOT = path.join(__dirname, "..", "..");
 const MAX_RECENT = 200;
@@ -14,19 +15,34 @@ const DEDUPE_WINDOW_MS = 60 * 1000;
 const MAX_MESSAGE_LENGTH = 1200;
 
 const SECRET_PATTERNS = [
-  /([?&](?:st|e|sig|sign|token|key|apiKey|api_key|secret|password|client_secret|access_token|imei)=)[^&\s"'\x60]*/gi,
-  /((?:SUPABASE_SERVICE_KEY|JT_BRIDGE_TOKEN|JT_PANEL__TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN|REFRESH_TOKEN)\s*[:=]\s*)[^\s,;]+/gi,
-  /((?:cookie|set-cookie|authorization)\s*[:=]\s*)[^,\r\n]+/gi,
-  /(Bearer\s+)[A-Za-z0-9._-]+/gi,
-  /\b(AIza[0-9A-Za-z_-]{20,})/g
+  /([?&](?:st|e|sig|sign|token|key|apiKey|api_key|secret|password|client_secret|access_token|imei)=)[^&\\s"'\\x60]*/gi,
+  /((?:SUPABASE_SERVICE_KEY|JT_BRIDGE_TOKEN|JT_PANEL__TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN|REFRESH_TOKEN)\\s*[:=]\\s*)[^\\s,;]+/gi,
+  /((?:cookie|set-cookie|authorization)\\s*[:=]\\s*)[^,\\r\\n]+/gi,
+  /(Bearer\\s+)[A-Za-z0-9._-]+/gi
 ];
 
-function redact(value) {
+const GOOGLE_API_KEY_PATTERN = /\\bAIza[0-9A-Za-z_-]{20,}/g;
+
+function redactFallback(value) {
   let output = String(value ?? "");
   for (const pattern of SECRET_PATTERNS) {
     output = output.replace(pattern, (_match, prefix) => (prefix || "") + "***");
   }
-  return output;
+  // The previous callback accidentally retained the entire captured API key.
+  return output.replace(GOOGLE_API_KEY_PATTERN, "***");
+}
+
+function redact(value) {
+  if (process.env.JT_RUST_ERROR_JOURNAL === "1") {
+    const input = String(value ?? "");
+    const native = nativeCore.tryErrorJournalRedact(input);
+    if (native.used && typeof native.value === "string") return native.value;
+  }
+  return redactFallback(value);
+}
+
+function getRedactionDiagnostics() {
+  return nativeCore.getErrorJournalDiagnostics();
 }
 
 function safeLabel(value, fallback = "unknown", max = 80) {
@@ -434,7 +450,9 @@ module.exports = {
   readJournalFile,
   readJournalFiles,
   redact,
+  getRedactionDiagnostics,
   normalizeContext,
+  __test: { redactFallback },
   MAX_RECENT,
   MAX_FILE_BYTES
 };

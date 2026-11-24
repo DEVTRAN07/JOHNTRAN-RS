@@ -5,7 +5,16 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { after, test } = require("node:test");
-const { createErrorJournal, readJournalFile, readJournalFiles, normalizeContext } = require("../core/runtime/errorJournal");
+const previousNativeSetting = process.env.JT_RUST_ERROR_JOURNAL;
+process.env.JT_RUST_ERROR_JOURNAL = "1";
+const errorJournal = require("../core/runtime/errorJournal");
+if (previousNativeSetting === undefined) delete process.env.JT_RUST_ERROR_JOURNAL;
+else process.env.JT_RUST_ERROR_JOURNAL = previousNativeSetting;
+
+const {
+  createErrorJournal, readJournalFile, readJournalFiles, normalizeContext,
+  redact, getRedactionDiagnostics, __test
+} = errorJournal;
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "johntran-error-journal-"));
 const files = [];
@@ -38,6 +47,47 @@ test("error journal stores structured bot, command, group and source context", a
   assert.equal(snapshot.events[0].command, "stk");
   assert.equal(snapshot.events[0].groupId, "group-123");
   assert.equal(fs.existsSync(journal.filePath), true);
+});
+
+test("error journal redactor masks query, config, header, bearer and Google API secrets", () => {
+  const fixtures = [
+    ["request?token=very-secret", "request?token=***"],
+    ["SUPABASE_SERVICE_KEY=service-secret", "SUPABASE_SERVICE_KEY=***"],
+    ["Cookie=session-secret", "Cookie=***"],
+    ["Bearer abc.def.ghi", "Bearer ***"],
+    ["AIza0123456789ABCDEFGHIJKLMN0123456789", "***"],
+    ["ordinary message", "ordinary message"]
+  ];
+  for (const [input, expected] of fixtures) {
+    assert.equal(__test.redactFallback(input), expected, "JS fallback: " + input);
+  }
+});
+
+test("Rust error redactor matches the JS fallback when explicitly enabled", t => {
+  const diagnostics = getRedactionDiagnostics();
+  if (!diagnostics.loaded) {
+    t.skip("Rust domain-core addon is not built");
+    return;
+  }
+  const fixtures = [
+    "request?token=very-secret",
+    "SUPABASE_SERVICE_KEY=service-secret",
+    "Cookie=session-secret",
+    "Bearer abc.def.ghi",
+    "AIza0123456789ABCDEFGHIJKLMN0123456789",
+    "normal log message"
+  ];
+  const previous = process.env.JT_RUST_ERROR_JOURNAL;
+  process.env.JT_RUST_ERROR_JOURNAL = "1";
+  try {
+    assert.equal(getRedactionDiagnostics().active, true);
+    for (const input of fixtures) {
+      assert.equal(redact(input), __test.redactFallback(input), input);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_ERROR_JOURNAL;
+    else process.env.JT_RUST_ERROR_JOURNAL = previous;
+  }
 });
 
 test("error journal redacts credentials before retaining or persisting a message", async () => {

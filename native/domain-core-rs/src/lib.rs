@@ -1,9 +1,10 @@
 use napi_derive::napi;
+use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 #[napi(object)]
 pub struct GroupStateSnapshot {
@@ -4300,5 +4301,72 @@ mod avatar_url_tests {
     fn avatar_uid_lookup_rejects_invalid_urls_and_blank_uids() {
         assert_eq!(avatar_pick_by_uid_inner(&json!({"avatar":"file:///tmp/avatar.png"}), "uid"), "");
         assert_eq!(avatar_pick_by_uid_inner(&json!({"avatar":"https://cdn.example/a.jpg"}), " "), "");
+    }
+}
+
+
+// Error Journal secret redaction. Compile patterns once and reuse them across
+// log records; filesystem I/O and JSONL rotation remain in the JS adapter.
+fn error_journal_redaction_patterns() -> &'static [Regex] {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        vec![
+            Regex::new(r#"(?i)([?&](?:st|e|sig|sign|token|key|apikey|api_key|secret|password|client_secret|access_token|imei)=)[^&\s"'\x60]*"#).expect("valid query-secret regex"),
+            Regex::new(r#"(?i)((?:SUPABASE_SERVICE_KEY|JT_BRIDGE_TOKEN|JT_PANEL__TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN|REFRESH_TOKEN)\s*[:=]\s*)[^\s,;]+"#).expect("valid config-secret regex"),
+            Regex::new(r#"(?i)((?:cookie|set-cookie|authorization)\s*[:=]\s*)[^,\r\n]+"#).expect("valid header-secret regex"),
+            Regex::new(r#"(?i)(Bearer\s+)[A-Za-z0-9._-]+"#).expect("valid bearer-secret regex"),
+            Regex::new(r#"\bAIza[0-9A-Za-z_-]{20,}"#).expect("valid Google API key regex"),
+        ]
+    })
+}
+
+fn error_journal_redact_inner(input: &str) -> String {
+    let mut output = input.to_string();
+    for (index, pattern) in error_journal_redaction_patterns().iter().enumerate() {
+        if index == 4 {
+            output = pattern.replace_all(&output, "***").into_owned();
+        } else {
+            output = pattern.replace_all(&output, |captures: &Captures<'_>| {
+                let prefix = captures.get(1).map_or("", |value| value.as_str());
+                format!("{prefix}***")
+            }).into_owned();
+        }
+    }
+    output
+}
+
+#[napi]
+pub fn error_journal_redact(input: String) -> String {
+    error_journal_redact_inner(&input)
+}
+
+#[cfg(test)]
+mod error_journal_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_query_config_cookie_and_bearer_secrets() {
+        let input = "url?token=url-secret API_KEY=config-secret Cookie=session-secret Bearer abc.def.ghi";
+        let output = error_journal_redact_inner(input);
+        assert!(output.contains("?token=***"));
+        assert!(output.contains("API_KEY=***"));
+        assert!(output.contains("Cookie=***"));
+        assert!(output.contains("Bearer ***"));
+        assert!(!output.contains("url-secret"));
+        assert!(!output.contains("config-secret"));
+        assert!(!output.contains("session-secret"));
+        assert!(!output.contains("abc.def.ghi"));
+    }
+
+    #[test]
+    fn redacts_google_api_keys_without_leaving_the_secret_prefix() {
+        let input = "google key AIza0123456789ABCDEFGHIJKLMN0123456789";
+        let output = error_journal_redact_inner(input);
+        assert_eq!(output, "google key ***");
+    }
+
+    #[test]
+    fn leaves_non_secret_text_unchanged() {
+        assert_eq!(error_journal_redact_inner("normal log message"), "normal log message");
     }
 }
