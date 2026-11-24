@@ -250,3 +250,12 @@ Snapshot Rust chỉ được materialize sang JS trong failover/backup/shutdown;
 Sidecar `rust/message-cache` nay tự quản lý revision hiện tại, revision đã lưu và cờ dirty. ACK của `flush` chỉ được trả về sau khi Rust tuần tự hóa snapshot, ghi file tạm, `sync_all`, rename nguyên tử và (trên Unix) đồng bộ thư mục cha. ACK kèm `revision`, `persistedRevision`, `fileSynced`, `directorySynced`, `dirty` và `durable`; lỗi ghi không xóa trạng thái dirty nên có thể thử lại. Flush khi không có thay đổi chỉ trả ACK, không serialize/ghi lại toàn bộ cache.
 
 Đã bổ sung Rust tests cho revision/ACK, đọc lại snapshot sau flush, bỏ qua lần ghi không thay đổi và giữ dirty khi atomic rename thất bại; tích hợp Node kiểm tra giao thức sidecar thực tế. Lớp Node vẫn chịu trách nhiệm spawn child process, timeout, ghép promise với ACK và giữ Node Worker fallback. Vì vậy persistence engine và xác nhận revision đã chuyển sang Rust, nhưng process supervision/flush waiter chưa chuyển; đây vẫn là kiến trúc chuyển tiếp, chưa phải bot thuần Rust.
+
+
+## Cập nhật 24-11-2026 — gộp command authorization fast path vào Rust
+
+Thêm `permission_evaluate_command_gate`: Rust xử lý role + các chính sách nhóm đồng bộ trong **một lần gọi N-API**, thay vì hai lần gọi tách biệt (`permission_check_command_role` và `permission_evaluate_group`). Command pipeline dùng gate kết hợp và vẫn giữ nguyên thứ tự ưu tiên: role trước, sau đó admin-only, support-only và box-only. Tin riêng không bị áp chính sách nhóm.
+
+Với `box_only` khi trạng thái trưởng/phó nhóm chưa được xác minh, Rust trả mã riêng `needs-group-admin-lookup`; Node vẫn gọi đường Zalo `getGroupInfo` và chỉ tiếp tục khi xác minh thành công. Không biến trạng thái thiếu thông tin thành quyền admin. Có Rust unit tests, Node parity tests đối chiếu toàn bộ kết quả fallback/Rust và một microbenchmark so sánh hai N-API calls với một combined call.
+
+Đây là tối ưu chi phí xử lý cục bộ trên command hot path, **không làm giảm thời gian round-trip tới máy chủ Zalo**. Mục tiêu dưới 1 giây phải đo cả receive-to-first-send-start và thời gian send API thực tế; không thể khẳng định chỉ từ benchmark nội bộ.

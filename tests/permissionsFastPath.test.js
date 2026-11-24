@@ -3,6 +3,24 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { checkGroupPermissions } = require("../core/runtime/middleware/permissions");
 
+test("combined command gate is synchronous and leaves unresolved box-only checks explicit", () => {
+  const { evaluateCommandGate } = require("../core/runtime/middleware/permissions");
+  const fast = evaluateCommandGate({
+    role: 0,
+    isGroup: true,
+    threadInfo: { admin_only: false, support_only: false, box_only: false }
+  });
+  assert.equal(typeof fast?.then, "undefined");
+  assert.equal(fast.kind, "allow");
+
+  const deferred = evaluateCommandGate({
+    role: 0,
+    isGroup: true,
+    threadInfo: { box_only: true }
+  });
+  assert.equal(deferred.kind, "needs-group-admin-lookup");
+});
+
 test("ordinary groups use synchronous permission fast path without calling Zalo API", () => {
   let apiCalls = 0;
   const result = checkGroupPermissions({

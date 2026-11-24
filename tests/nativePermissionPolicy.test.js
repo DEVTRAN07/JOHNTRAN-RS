@@ -68,7 +68,8 @@ test("Rust permission-policy addon exports all pure authorization operations", t
   for (const name of [
     "permissionCheckCommandRole",
     "permissionEvaluateGroup",
-    "permissionResolveGroupAdminState"
+    "permissionResolveGroupAdminState",
+    "permissionEvaluateCommandGate"
   ]) {
     assert.ok(diagnostics.exports.includes(name), "missing N-API export: " + name);
   }
@@ -86,6 +87,59 @@ test("Rust role and group policy preserve JavaScript decisions and tri-state adm
     delete process.env.JT_RUST_PERMISSION_POLICY;
     const rust = runFixtures();
     assert.deepEqual(rust, fallback);
+  } finally {
+    if (previous === undefined) delete process.env.JT_RUST_PERMISSION_POLICY;
+    else process.env.JT_RUST_PERMISSION_POLICY = previous;
+  }
+});
+
+function runCommandGateFixtures() {
+  const cases = [
+    { role: 0, isGroup: true, threadInfo: {}, groupAdminState: TRIT.UNKNOWN },
+    { role: 2, isGroup: true, threadInfo: { admin_only: true } },
+    { role: 1, isGroup: true, threadInfo: { support_only: true } },
+    { role: 1, isSupport: true, isGroup: true, threadInfo: { support_only: true } },
+    { role: 2, isBotAdmin: true, isGroup: true, threadInfo: { admin_only: true } },
+    { role: 0, isGroup: false, threadInfo: { admin_only: true, support_only: true, box_only: true } },
+    { role: 0, isGroup: true, threadInfo: { admin_only: true } },
+    { role: 0, isGroup: true, threadInfo: { support_only: true } },
+    { role: 0, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.UNKNOWN },
+    { role: 0, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.FALSE },
+    { role: 0, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.TRUE },
+    { role: 0, isBotAdmin: true, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.FALSE },
+    { role: "2", isGroup: true, threadInfo: {} },
+    { role: 0, isGroup: undefined, threadInfo: { box_only: true }, groupAdminState: TRIT.UNKNOWN }
+  ];
+  return cases.map(input => permissions.evaluateCommandGate(input));
+}
+
+test("Rust combined command gate exports and preserves the authorization policy", t => {
+  const diagnostics = permissions.getNativeDiagnostics();
+  if (!diagnostics.loaded) {
+    t.skip("native domain-core addon is not built in this environment");
+    return;
+  }
+  assert.equal(diagnostics.active, true, diagnostics.lastError || diagnostics.loadError || "Permission-policy Rust functions are inactive");
+  assert.ok(diagnostics.exports.includes("permissionEvaluateCommandGate"));
+});
+
+test("Rust combined command gate matches JS fallback and keeps box-only lookup explicit", t => {
+  if (!permissions.getNativeDiagnostics().loaded) {
+    t.skip("native domain-core addon is not built in this environment");
+    return;
+  }
+  const previous = process.env.JT_RUST_PERMISSION_POLICY;
+  try {
+    process.env.JT_RUST_PERMISSION_POLICY = "0";
+    const fallback = runCommandGateFixtures();
+    delete process.env.JT_RUST_PERMISSION_POLICY;
+    const rust = runCommandGateFixtures();
+    assert.deepEqual(rust, fallback);
+    assert.equal(rust[8].kind, "needs-group-admin-lookup");
+    assert.equal(rust[9].kind, "group-denied");
+    assert.equal(rust[10].kind, "allow");
+    assert.equal(rust[1].kind, "role-denied");
+    assert.equal(rust[13].kind, "group-denied");
   } finally {
     if (previous === undefined) delete process.env.JT_RUST_PERMISSION_POLICY;
     else process.env.JT_RUST_PERMISSION_POLICY = previous;

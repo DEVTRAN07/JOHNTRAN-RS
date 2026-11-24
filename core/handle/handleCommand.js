@@ -23,7 +23,7 @@ const {
 
 const { resolve: resolveCommand } = require("../runtime/commandRegistry");
 const { commandLimiter } = require("../runtime/rateLimiter");
-const { checkCommandRole, checkGroupPermissions } = require("../runtime/middleware/permissions");
+const { evaluateCommandGate, checkGroupPermissions } = require("../runtime/middleware/permissions");
 const { consumeCooldown } = require("../runtime/middleware/cooldown");
 const { dispatchCommand } = require("../runtime/dispatcher");
 const { canRunCommandInGroup } = require("../runtime/groupBotState");
@@ -182,35 +182,46 @@ async function runCommandPipeline(messageText, event = null, api = null, threadI
     }
   }
 
-  const roleCheck = checkCommandRole({ role, isBotAdmin, isSupport });
-  if (roleCheck.denied) {
-    trackPipelineStage("authorization", stageStartedAt);
-    return wrappedApi.sendMessage({ msg: roleCheck.denied }, threadId, type);
-  }
-  trackPipelineStage("authorization", stageStartedAt);
+  const confirmedGroupAdmin = event?.data?.isGroupAdmin === true ||
+    event?.data?.isAdmin === true || event?.data?.isGroupAdmin === 1;
 
-  stageStartedAt = performance.now();
-  const groupCheckResult = checkGroupPermissions({
-    api: wrappedApi,
-    threadId,
-    isGroup: type == ThreadType.Group,
-    UIDUsage,
-    threadInfo,
+  // One Rust N-API crossing covers role + synchronous group authorization.
+  // Unknown box_only admin status deliberately stays on the existing live
+  // Zalo verification path; the fast gate never grants permission by default.
+  const admission = evaluateCommandGate({
+    role,
     isBotAdmin,
     isSupport,
-    // Guard consumes the same positive Zalo event markers. Passing the
-    // confirmed flag avoids an extra network permission lookup for group admins.
-    isGroupAdmin: event?.data?.isGroupAdmin === true ||
-      event?.data?.isAdmin === true || event?.data?.isGroupAdmin === 1,
-    logger
+    isGroup: type == ThreadType.Group,
+    threadInfo,
+    groupAdminState: confirmedGroupAdmin ? TRIT.TRUE : TRIT.UNKNOWN
   });
-  // Avoid an async/microtask boundary unless live group-admin verification is needed.
-  const groupCheck = groupCheckResult && typeof groupCheckResult.then === "function"
-    ? await groupCheckResult
-    : groupCheckResult;
-  trackPipelineStage("group-permission", stageStartedAt);
-  if (groupCheck.denied) {
-    return wrappedApi.sendMessage({ msg: groupCheck.denied }, threadId, type);
+  trackPipelineStage("authorization-group-policy", stageStartedAt);
+
+  if (admission.kind === "role-denied" || admission.kind === "group-denied") {
+    return wrappedApi.sendMessage({ msg: admission.denied }, threadId, type);
+  }
+
+  if (admission.kind === "needs-group-admin-lookup") {
+    stageStartedAt = performance.now();
+    const groupCheckResult = checkGroupPermissions({
+      api: wrappedApi,
+      threadId,
+      isGroup: type == ThreadType.Group,
+      UIDUsage,
+      threadInfo,
+      isBotAdmin,
+      isSupport,
+      isGroupAdmin: confirmedGroupAdmin,
+      logger
+    });
+    const groupCheck = groupCheckResult && typeof groupCheckResult.then === "function"
+      ? await groupCheckResult
+      : groupCheckResult;
+    trackPipelineStage("group-permission-live-lookup", stageStartedAt);
+    if (groupCheck.denied) {
+      return wrappedApi.sendMessage({ msg: groupCheck.denied }, threadId, type);
+    }
   }
 
   stageStartedAt = performance.now();

@@ -1911,6 +1911,72 @@ pub fn permission_resolve_group_admin_state(input_json: String) -> napi::Result<
     Ok(permission_resolve_group_admin_state_from_value(&input))
 }
 
+/// Combined synchronous gate for the command hot path.
+/// Returns: 0=allow, 1=role denied, 2=admin-only, 3=support-only,
+/// 4=needs live group-admin lookup, 5=box-only denied.
+fn permission_evaluate_command_gate_inner(
+    requires_admin: bool,
+    requires_admin_or_support: bool,
+    is_bot_admin: bool,
+    is_support: bool,
+    is_private_message: bool,
+    admin_only: bool,
+    support_only: bool,
+    box_only: bool,
+    group_admin_state: i32,
+) -> i32 {
+    if permission_check_command_role_inner(
+        requires_admin,
+        requires_admin_or_support,
+        is_bot_admin,
+        is_support,
+    ) {
+        return 1;
+    }
+    if is_private_message {
+        return 0;
+    }
+    if admin_only && !is_bot_admin {
+        return 2;
+    }
+    if support_only && !is_support && !is_bot_admin {
+        return 3;
+    }
+    if box_only && !is_bot_admin && group_admin_state != 1 {
+        return if group_admin_state < 0 { 4 } else { 5 };
+    }
+    0
+}
+
+#[napi]
+pub fn permission_evaluate_command_gate(
+    requires_admin: bool,
+    requires_admin_or_support: bool,
+    is_bot_admin: bool,
+    is_support: bool,
+    is_private_message: bool,
+    admin_only: bool,
+    support_only: bool,
+    box_only: bool,
+    group_admin_state: i32,
+) -> i32 {
+    let group_admin_state = match group_admin_state {
+        -1 | 0 | 1 => group_admin_state,
+        _ => -1,
+    };
+    permission_evaluate_command_gate_inner(
+        requires_admin,
+        requires_admin_or_support,
+        is_bot_admin,
+        is_support,
+        is_private_message,
+        admin_only,
+        support_only,
+        box_only,
+        group_admin_state,
+    )
+}
+
 #[cfg(test)]
 mod permission_policy_tests {
     use super::*;
@@ -1932,6 +1998,20 @@ mod permission_policy_tests {
         assert_eq!(permission_evaluate_group_inner(false, false, false, true, false, false, false), 3);
         assert_eq!(permission_evaluate_group_inner(false, true, true, true, true, true, false), 0);
         assert_eq!(permission_evaluate_group_inner(false, false, false, true, false, false, true), 0);
+    }
+
+    #[test]
+    fn combined_command_gate_preserves_role_priority_and_live_admin_lookup() {
+        let gate = permission_evaluate_command_gate_inner;
+        assert_eq!(gate(true, false, false, false, false, true, false, false, -1), 1);
+        assert_eq!(gate(false, true, false, false, false, true, false, false, -1), 1);
+        assert_eq!(gate(false, false, false, false, true, true, true, true, -1), 0);
+        assert_eq!(gate(false, false, false, false, false, true, false, false, -1), 2);
+        assert_eq!(gate(false, false, false, false, false, false, true, false, -1), 3);
+        assert_eq!(gate(false, false, false, false, false, false, false, true, -1), 4);
+        assert_eq!(gate(false, false, false, false, false, false, false, true, 0), 5);
+        assert_eq!(gate(false, false, false, false, false, false, false, true, 1), 0);
+        assert_eq!(gate(false, false, true, false, false, true, true, true, 0), 0);
     }
 
     #[test]

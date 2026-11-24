@@ -671,6 +671,51 @@ function benchmarkAdminGroupRead() {
   }
 }
 
+function benchmarkCombinedCommandGate() {
+  const iterations = 100000;
+  const trials = 3;
+  const oldRoleArgs = [false, false, false, false];
+  const oldGroupArgs = [false, false, false, false, false, false, false];
+  const combinedArgs = [false, false, false, false, false, false, false, false, -1];
+
+  function run(operation) {
+    const samples = [];
+    for (let trial = 0; trial < trials + 1; trial++) {
+      const started = performance.now();
+      for (let index = 0; index < iterations; index++) operation();
+      const elapsed = performance.now() - started;
+      if (trial > 0) samples.push(elapsed);
+    }
+    samples.sort((a, b) => a - b);
+    return samples[Math.floor(samples.length / 2)];
+  }
+
+  if (!nativeCore.getPermissionPolicyDiagnostics?.().loaded) {
+    return { available: false, reason: "Rust permission-policy addon is not built" };
+  }
+  const oldTwoCallsMs = run(() => {
+    nativeCore.tryPermissionPolicyOperation("permission_check_command_role", oldRoleArgs);
+    nativeCore.tryPermissionPolicyOperation("permission_evaluate_group", oldGroupArgs);
+  });
+  const combinedOneCallMs = run(() => {
+    nativeCore.tryPermissionPolicyOperation("permission_evaluate_command_gate", combinedArgs);
+  });
+  return {
+    available: true,
+    iterations,
+    oldTwoCalls: {
+      medianTotalMs: Number(oldTwoCallsMs.toFixed(2)),
+      avgUs: Number((oldTwoCallsMs * 1000 / iterations).toFixed(3))
+    },
+    combinedRustGate: {
+      medianTotalMs: Number(combinedOneCallMs.toFixed(2)),
+      avgUs: Number((combinedOneCallMs * 1000 / iterations).toFixed(3))
+    },
+    speedup: Number((oldTwoCallsMs / Math.max(combinedOneCallMs, 0.001)).toFixed(2)),
+    note: "Synthetic synchronous authorization-only benchmark; excludes command logic and Zalo network/API latency."
+  };
+}
+
 async function main() {
   const report = {
     benchmark: "JOHNTRAN-JS hot-path microbenchmark",
@@ -678,6 +723,7 @@ async function main() {
     note: "Synthetic in-process measurements only; Zalo network/API latency is not included.",
     rateLimiter: benchmarkRateLimiter(),
     cooldownManager: benchmarkCooldownManager(),
+    combinedCommandGate: benchmarkCombinedCommandGate(),
     eventRegistry: benchmarkEventRegistry(),
     menu: benchmarkMenuLookup(),
     avatarLookup: benchmarkAvatarLookup(),

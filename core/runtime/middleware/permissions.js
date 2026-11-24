@@ -129,6 +129,74 @@ function checkCommandRole({ role = 0, isBotAdmin = false, isSupport = false } = 
   return checkCommandRoleFallback({ role, isBotAdmin, isSupport });
 }
 
+const COMMAND_GATE_RESULTS = Object.freeze({
+  0: { kind: "allow", denied: null },
+  1: { kind: "role-denied", denied: ROLE_DENIED_MESSAGE },
+  2: { kind: "group-denied", denied: GROUP_DENIED_MESSAGES[1] },
+  3: { kind: "group-denied", denied: GROUP_DENIED_MESSAGES[2] },
+  4: { kind: "needs-group-admin-lookup", denied: null },
+  5: { kind: "group-denied", denied: GROUP_DENIED_MESSAGES[3] }
+});
+
+function evaluateCommandGateFallback({
+  role = 0,
+  isBotAdmin = false,
+  isSupport = false,
+  isGroup = false,
+  threadInfo = {},
+  groupAdminState = TRIT.UNKNOWN
+} = {}) {
+  const roleCheck = checkCommandRoleFallback({ role, isBotAdmin, isSupport });
+  if (roleCheck.denied) return COMMAND_GATE_RESULTS[1];
+
+  if (isGroup === false) return COMMAND_GATE_RESULTS[0];
+  if (threadInfo?.admin_only && !isBotAdmin) return COMMAND_GATE_RESULTS[2];
+  if (threadInfo?.support_only && !isSupport && !isBotAdmin) return COMMAND_GATE_RESULTS[3];
+  if (threadInfo?.box_only && !isBotAdmin) {
+    // A non-group/unknown caller follows the legacy synchronous denial path;
+    // only an explicit group event can request the live Zalo lookup.
+    if (isGroup === true && groupAdminState === TRIT.UNKNOWN) return COMMAND_GATE_RESULTS[4];
+    if (!isTrue(groupAdminState)) return COMMAND_GATE_RESULTS[5];
+  }
+  return COMMAND_GATE_RESULTS[0];
+}
+
+function evaluateCommandGate({
+  role = 0,
+  isBotAdmin = false,
+  isSupport = false,
+  isGroup = false,
+  threadInfo = {},
+  groupAdminState = TRIT.UNKNOWN
+} = {}) {
+  const effectiveAdminState = isGroup === true
+    ? (Number.isInteger(groupAdminState) && [-1, 0, 1].includes(groupAdminState) ? groupAdminState : TRIT.UNKNOWN)
+    : (groupAdminState === TRIT.TRUE ? TRIT.TRUE : TRIT.FALSE);
+  const payload = [
+    role === 2,
+    role === 1,
+    Boolean(isBotAdmin),
+    Boolean(isSupport),
+    isGroup === false,
+    Boolean(threadInfo?.admin_only),
+    Boolean(threadInfo?.support_only),
+    Boolean(threadInfo?.box_only),
+    effectiveAdminState
+  ];
+  const result = nativeCore.tryPermissionPolicyOperation(
+    "permission_evaluate_command_gate",
+    payload
+  );
+  if (result.used && Number.isInteger(result.value) &&
+      Object.prototype.hasOwnProperty.call(COMMAND_GATE_RESULTS, result.value)) {
+    return COMMAND_GATE_RESULTS[result.value];
+  }
+  return evaluateCommandGateFallback({
+    role, isBotAdmin, isSupport, isGroup, threadInfo,
+    groupAdminState: effectiveAdminState
+  });
+}
+
 function evaluateGroupPermissions({
   isGroup,
   threadInfo,
@@ -198,9 +266,10 @@ function resolveGroupAdminState(groupInfo, UIDUsage) {
 
 module.exports = {
   checkCommandRole,
+  evaluateCommandGate,
   checkGroupPermissions,
   evaluateGroupPermissions,
   resolveGroupAdminState,
   getNativeDiagnostics: nativeCore.getPermissionPolicyDiagnostics,
-  __test: { checkCommandRoleFallback, evaluateGroupPermissionsFallback, resolveGroupAdminStateFallback }
+  __test: { checkCommandRoleFallback, evaluateGroupPermissionsFallback, resolveGroupAdminStateFallback, evaluateCommandGateFallback }
 };
