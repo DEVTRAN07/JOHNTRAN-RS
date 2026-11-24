@@ -102,9 +102,130 @@ pub(crate) fn leaderboard(rows: &Value, mode: &str, month: Option<&str>) -> Valu
     Value::Array(ranked.into_iter().take(10).map(|row| row.0).collect())
 }
 
+
+pub(crate) fn reset_profile(data: &Value, mode: &str) -> Value {
+    let Some(data_object) = data.as_object() else {
+        return json!({ "changed": false, "data": data });
+    };
+    let Some(profile_object) = data_object.get("noitu").and_then(Value::as_object) else {
+        return json!({ "changed": false, "data": data });
+    };
+
+    let mut updated_data = data_object.clone();
+    if mode == "all" {
+        updated_data.remove("noitu");
+        return json!({
+            "changed": true,
+            "data": Value::Object(updated_data)
+        });
+    }
+
+    let mut profile = profile_object.clone();
+    let mut modes = profile.get("modes")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let removed = number_or_zero(modes.get(mode)).max(0.0);
+    modes.insert(mode.to_string(), json!(0));
+    let points = number_or_zero(profile.get("points"));
+    profile.insert("points".to_string(), json!((points - removed).max(0.0)));
+    profile.insert("modes".to_string(), Value::Object(modes));
+
+    let mut months = profile.get("months")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for row_value in months.values_mut() {
+        let Some(row_source) = row_value.as_object() else {
+            *row_value = json!({ mode: 0 });
+            continue;
+        };
+        let mut row = row_source.clone();
+        let month_removed = number_or_zero(row.get(mode)).max(0.0);
+        let month_total = number_or_zero(row.get("all"));
+        row.insert(mode.to_string(), json!(0));
+        row.insert("all".to_string(), json!((month_total - month_removed).max(0.0)));
+        *row_value = Value::Object(row);
+    }
+    profile.insert("months".to_string(), Value::Object(months));
+
+    if mode == "solo" {
+        profile.insert("botWins".to_string(), json!(0));
+    }
+
+    updated_data.insert("noitu".to_string(), Value::Object(profile));
+    json!({
+        "changed": true,
+        "data": Value::Object(updated_data)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn reset_profile_mode_removes_only_selected_points_from_totals_and_months() {
+        let data = json!({
+            "name":"Player",
+            "noitu":{
+                "points":16,
+                "moves":3,
+                "botWins":2,
+                "modes":{"gc":10,"q":2,"room":4},
+                "months":{
+                    "2026-11":{"gc":10,"q":2,"room":4,"all":16},
+                    "2026-10":{"gc":3,"q":1,"all":4}
+                }
+            }
+        });
+
+        let result = reset_profile(&data, "gc");
+        assert_eq!(result["changed"], true);
+        assert_eq!(result["data"]["name"], "Player");
+        assert_eq!(result["data"]["noitu"]["points"], 3.0);
+        assert_eq!(result["data"]["noitu"]["modes"]["gc"], 0);
+        assert_eq!(result["data"]["noitu"]["modes"]["q"], 2);
+        assert_eq!(result["data"]["noitu"]["modes"]["room"], 4);
+        assert_eq!(result["data"]["noitu"]["months"]["2026-11"]["all"], 6.0);
+        assert_eq!(result["data"]["noitu"]["months"]["2026-11"]["gc"], 0);
+        assert_eq!(result["data"]["noitu"]["months"]["2026-10"]["all"], 1.0);
+        assert_eq!(result["data"]["noitu"]["botWins"], 2);
+    }
+
+    #[test]
+    fn reset_profile_solo_also_resets_bot_wins_and_all_removes_only_noitu() {
+        let data = json!({
+            "name":"Player",
+            "otherSetting":true,
+            "noitu":{
+                "points":8,
+                "botWins":3,
+                "modes":{"solo":8,"gc":4},
+                "months":{"2026-11":{"solo":8,"gc":4,"all":12}}
+            }
+        });
+
+        let solo = reset_profile(&data, "solo");
+        assert_eq!(solo["data"]["noitu"]["points"], 0.0);
+        assert_eq!(solo["data"]["noitu"]["botWins"], 0);
+        assert_eq!(solo["data"]["noitu"]["modes"]["gc"], 4);
+        assert_eq!(solo["data"]["noitu"]["months"]["2026-11"]["all"], 4.0);
+
+        let all = reset_profile(&data, "all");
+        assert_eq!(all["changed"], true);
+        assert_eq!(all["data"]["name"], "Player");
+        assert_eq!(all["data"]["otherSetting"], true);
+        assert!(all["data"].get("noitu").is_none());
+    }
+
+    #[test]
+    fn reset_profile_ignores_missing_or_non_object_noitu_profiles() {
+        assert_eq!(reset_profile(&json!({"name":"No score"}), "gc")["changed"], false);
+        assert_eq!(reset_profile(&json!({"noitu":"legacy-invalid"}), "all")["changed"], false);
+    }
 
     #[test]
     fn leaderboard_sorts_points_then_moves_and_keeps_stable_ties() {

@@ -45,6 +45,11 @@ impl NoituServiceStore {
     pub fn execute(&mut self, operation: &str, payload: Value) -> Result<Value, String> {
         let thread_id = text_field(&payload, "threadId", "");
         match operation {
+            "reset_profile" => {
+                let data = payload.get("data").unwrap_or(&Value::Null);
+                let mode = text_field(&payload, "mode", "all");
+                Ok(crate::noitu_ranking::reset_profile(data, &mode))
+            }
             "leaderboard" => {
                 let mode = text_field(&payload, "mode", "all");
                 let month = payload.get("month").and_then(Value::as_str);

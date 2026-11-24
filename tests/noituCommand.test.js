@@ -399,6 +399,7 @@ test("Nối Từ reset by mode preserves other mode scores; all reset removes th
 
   const affected = await command._test.resetNoituScores(Users, "gc");
   assert.equal(affected, 2);
+  assert.equal(typeof require("../src/application/games/services/noituService").resetLeaderboardProfile, "function");
   assert.equal(Users.records.get("u1").noitu.points, 6);
   assert.equal(Users.records.get("u1").noitu.modes.gc, 0);
   assert.equal(Users.records.get("u1").noitu.modes.q, 2);

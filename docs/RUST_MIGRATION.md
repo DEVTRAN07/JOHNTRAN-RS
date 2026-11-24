@@ -368,3 +368,10 @@ Diagnostics `solo/quick/ghepchu` nay đếm trực tiếp key trong scheduler re
 Thêm `native/game-core-rs/src/noitu_ranking.rs` và operation `leaderboard` trong `NoituServiceStore`. Rust nhận snapshot các User rows sau khi JavaScript đọc DB, tự chọn điểm tổng/per-mode/per-month, chuẩn hóa số âm/NaN, fallback tên hiển thị, lọc UID và điểm dương, sắp xếp theo điểm rồi số lượt, giữ thứ tự DB ổn định khi hòa và giới hạn top 10. Adapter `noituService.rankLeaderboard` nối command tới Rust; đường JS hiện tại vẫn được giữ làm fallback nếu addon tắt hoặc operation lỗi.
 
 Không thay schema User, không tạo kho ranking phụ và không di chuyển I/O DB sang một nơi khác. Phần đang chuyển là phép tính/xếp hạng trên snapshot; User store hiện hữu vẫn là nguồn dữ liệu bền vững. Rust unit tests bao phủ mode/month, tie-break, dữ liệu số dạng string, profile thiếu, điểm âm/NaN và giới hạn 10 kết quả.
+
+
+## Cập nhật 24-11-2026 — Rust tính toán reset điểm Nối Từ
+
+Mở rộng `noitu_ranking.rs` bằng pure transformation `reset_profile(data, mode)`. Rust tạo hồ sơ mới cho mode reset: trừ đúng điểm mode khỏi tổng và từng tháng, đặt mode về 0, giữ nguyên các mode khác; reset `solo` cũng reset `botWins`; reset `all` chỉ bỏ khóa `noitu`, không ảnh hưởng các trường User khác. Profile thiếu/không hợp lệ trả `changed=false`.
+
+Command tiếp tục gọi `Users.getAll/getData/setData` và giữ nguyên schema JSON/Supabase hiện tại. Chỉ phép tính biến đổi profile chuyển sang Rust thông qua `NoituServiceStore.reset_profile`; nếu addon không có hoặc lỗi, logic JS cũ chạy làm fallback. Rust tests kiểm tra reset theo mode/tháng, solo botWins, all reset và profile thiếu.

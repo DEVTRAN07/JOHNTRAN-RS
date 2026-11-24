@@ -278,11 +278,22 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return ranked;
   }
 
+  function resetLeaderboardProfile(data, mode = "all") {
+    const result = invoke("reset_profile", {
+      data: data && typeof data === "object" ? data : {},
+      mode: String(mode || "all")
+    });
+    if (!result || typeof result !== "object" || typeof result.changed !== "boolean") {
+      throw new Error("Rust Noitu reset returned an invalid result");
+    }
+    return result;
+  }
+
   function getNativeDiagnostics() {
     return nativeCore.getNoituServiceDiagnostics();
   }
 
-  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, sessions, getNativeDiagnostics };
+  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, resetLeaderboardProfile, sessions, getNativeDiagnostics };
 } else {
 "use strict";
 

@@ -1158,27 +1158,42 @@ async function resetNoituScores(Users, mode = "all") {
     const profile = data.noitu && typeof data.noitu === "object" ? { ...data.noitu } : null;
     if (!profile) continue;
 
-    if (mode === "all") {
-      delete data.noitu;
-    } else {
-      const modes = { ...(profile.modes || {}) };
-      const removed = Math.max(0, Number(modes[mode]) || 0);
-      modes[mode] = 0;
-      profile.points = Math.max(0, (Number(profile.points) || 0) - removed);
-      profile.modes = modes;
-      const months = { ...(profile.months || {}) };
-      for (const [month, original] of Object.entries(months)) {
-        const row = { ...(original || {}) };
-        const monthRemoved = Math.max(0, Number(row[mode]) || 0);
-        row[mode] = 0;
-        row.all = Math.max(0, (Number(row.all) || 0) - monthRemoved);
-        months[month] = row;
+    let nextData = null;
+    try {
+      const reset = game.resetLeaderboardProfile?.(data, mode);
+      if (reset?.changed === true && reset.data && typeof reset.data === "object") {
+        nextData = reset.data;
+      } else if (reset?.changed === false) {
+        continue;
       }
-      profile.months = months;
-      if (mode === "solo") profile.botWins = 0;
-      data.noitu = profile;
+    } catch (error) {
+      console.warn("[NOITU_RESET_RUST_FALLBACK]", error?.message || error);
     }
-    await Users.setData(uid, data);
+
+    if (!nextData) {
+      if (mode === "all") {
+        delete data.noitu;
+      } else {
+        const modes = { ...(profile.modes || {}) };
+        const removed = Math.max(0, Number(modes[mode]) || 0);
+        modes[mode] = 0;
+        profile.points = Math.max(0, (Number(profile.points) || 0) - removed);
+        profile.modes = modes;
+        const months = { ...(profile.months || {}) };
+        for (const [month, original] of Object.entries(months)) {
+          const row = { ...(original || {}) };
+          const monthRemoved = Math.max(0, Number(row[mode]) || 0);
+          row[mode] = 0;
+          row.all = Math.max(0, (Number(row.all) || 0) - monthRemoved);
+          months[month] = row;
+        }
+        profile.months = months;
+        if (mode === "solo") profile.botWins = 0;
+        data.noitu = profile;
+      }
+      nextData = data;
+    }
+    await Users.setData(uid, nextData);
     changed++;
   }
   return changed;
