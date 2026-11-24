@@ -489,9 +489,9 @@ mod game_timer_scheduler_tests {
         assert_eq!(scheduler.len(), 3, "invalid batches must not partially mutate Rust state");
         assert!(!scheduler.is_pending("safe".to_string()));
 
-        let removed = scheduler.cancel_batch(&[
-            "a".to_string(), "missing".to_string(), "b".to_string(), "a".to_string()
-        ]);
+        let removed = scheduler.cancel_batch(
+            r#"["a","missing","b","a"]"#.to_string()
+        ).unwrap();
         assert_eq!(removed, 2);
         assert_eq!(scheduler.len(), 1);
         assert!(scheduler.is_pending("c".to_string()));
