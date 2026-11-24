@@ -175,7 +175,7 @@ mod tests {
         queue.enqueue("upsert".into(), "later".into(), Some(json!({"v": 4}))).unwrap();
         queue.enqueue("upsert".into(), "same".into(), Some(json!({"v": 1}))).unwrap();
         queue.enqueue("upsert".into(), "same".into(), Some(json!({"v": 9}))).unwrap();
-        assert!(queue.contains("same"));
+        assert!(queue.contains("same".to_string()));
 
         assert_eq!(
             queue.enqueue_front_if_absent(
