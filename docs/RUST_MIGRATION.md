@@ -410,3 +410,8 @@ Không thay đổi public API, object identity, Map/Set tương thích hoặc st
 `src/app/startBot.js` gọi `enableRustGameTimerRuntime()` trước khi nạp command/event. Khi không có biến override, `JT_RUST_GAME_TIMER_RUNTIME` được đặt thành `1`, vì vậy shared game deadline registry dispatch bằng thread Rust + N-API ThreadsafeFunction thay vì giữ một Node timeout làm wakeup. Có thể rollback vận hành bằng `JT_RUST_GAME_TIMER_RUNTIME=0`; `JT_RUST_GAME_TIMERS=0` tắt toàn bộ native timer scheduler. Nếu native addon không load, adapter vẫn rơi về Node timer để không treo game.
 
 Node regression kiểm tra default-on và hai opt-out. Integration regression hiện có vẫn kiểm tra Rust worker dispatch, dừng/restart worker, không giữ Node event loop và shared namespace callbacks. Chưa coi đây là soak test production; cần theo dõi timer drift và shutdown trên Termux/ARM64.
+
+
+## Cập nhật 24-11-2026 — chuyển điểm Nối Từ Classic event sang cùng Rust score operation
+
+`plugins/events/noitu.js` nay gọi `game.addScoreToProfile` với `mode=classic`, `move=true` và month key tính ở UTC+7, giống contract score của command. Rust tính total/mode/month/moves; event chỉ còn đọc User record và ghi lại bằng `Users.setData`. Khi native addon không có hoặc call lỗi, logic JS cũ vẫn là fallback. Nhờ vậy cả hai luồng command và event không còn hai bản score arithmetic riêng.

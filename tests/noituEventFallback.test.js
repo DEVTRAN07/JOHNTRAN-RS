@@ -41,6 +41,10 @@ test("Nối Từ fallback event is not blocked by an ended Caro session", async 
     assert.equal(stored.noitu.modes.classic, 1);
     assert.equal(stored.noitu.months[month].classic, 1);
     assert.equal(stored.noitu.months[month].all, 1);
+    const nativeNoitu = require("../src/application/games/services/noituService");
+    if (nativeNoitu.getNativeDiagnostics?.().active) {
+      assert.equal(typeof nativeNoitu.addScoreToProfile, "function");
+    }
   } finally {
     noitu.stop(threadId);
     caro.finish(threadId);

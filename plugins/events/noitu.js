@@ -25,20 +25,37 @@ async function addPoint(Users, uid) {
     const data = record?.data && typeof record.data === "object"
       ? { ...record.data }
       : (record && typeof record === "object" ? { ...record } : {});
-    const profile = data.noitu && typeof data.noitu === "object" ? { ...data.noitu } : {};
     const monthKey = new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 7);
+    let nextData = null;
 
-    profile.points = Math.max(0, Number(profile.points) || 0) + 1;
-    profile.moves = Math.max(0, Number(profile.moves) || 0) + 1;
-    profile.modes = { ...(profile.modes || {}) };
-    profile.modes.classic = Math.max(0, Number(profile.modes.classic) || 0) + 1;
-    profile.months = { ...(profile.months || {}) };
-    profile.months[monthKey] = { ...(profile.months[monthKey] || {}) };
-    profile.months[monthKey].classic = Math.max(0, Number(profile.months[monthKey].classic) || 0) + 1;
-    profile.months[monthKey].all = Math.max(0, Number(profile.months[monthKey].all) || 0) + 1;
+    try {
+      const result = game.addScoreToProfile?.(data, 1, {
+        mode: "classic",
+        month: monthKey,
+        move: true
+      });
+      if (result?.changed === true && result.data && typeof result.data === "object") {
+        nextData = result.data;
+      }
+    } catch (error) {
+      console.warn("[NOITU_EVENT_SCORE_RUST_FALLBACK]", error?.message || error);
+    }
 
-    data.noitu = profile;
-    await Users.setData(String(uid), data);
+    if (!nextData) {
+      const profile = data.noitu && typeof data.noitu === "object" ? { ...data.noitu } : {};
+      profile.points = Math.max(0, Number(profile.points) || 0) + 1;
+      profile.moves = Math.max(0, Number(profile.moves) || 0) + 1;
+      profile.modes = { ...(profile.modes || {}) };
+      profile.modes.classic = Math.max(0, Number(profile.modes.classic) || 0) + 1;
+      profile.months = { ...(profile.months || {}) };
+      profile.months[monthKey] = { ...(profile.months[monthKey] || {}) };
+      profile.months[monthKey].classic = Math.max(0, Number(profile.months[monthKey].classic) || 0) + 1;
+      profile.months[monthKey].all = Math.max(0, Number(profile.months[monthKey].all) || 0) + 1;
+      data.noitu = profile;
+      nextData = data;
+    }
+
+    await Users.setData(String(uid), nextData);
     return true;
   } catch (error) {
     console.warn("[NOITU_EVENT_SCORE]", error?.message || error);
