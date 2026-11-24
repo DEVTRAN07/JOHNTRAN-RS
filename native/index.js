@@ -663,6 +663,7 @@ function getGroupStateDiagnostics() {
     "group_is_enabled",
     "group_is_allowed_control",
     "group_is_allowed_control_message",
+    "group_message_admission",
     "group_can_run_command",
     "group_enabled_flags",
     "group_state_snapshot",

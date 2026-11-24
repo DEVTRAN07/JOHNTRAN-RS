@@ -10,8 +10,7 @@ const metrics = require("./metrics");
 const { createCipherReadyGate, requestOldMessagesThen } = require("./topchat/historyBootstrap");
 const { createReconnectFailureTracker } = require("./topchat/reconnectState");
 const {
-  isEnabled: isGroupBotEnabled,
-  isAllowedControlMessage: isAllowedBotControlMessage
+  resolveMessageAdmission: resolveGroupMessageAdmission
 } = require("./runtime/groupBotState");
 
 const Threads = require("./controller/controllerThreads");
@@ -439,8 +438,11 @@ function startListening(api) {
     const allowSelfCommand = global.config.allow_self_command === true;
     const canRunCommand = !event.isSelf || allowSelfCommand;
     const isGroupThread = event?.type === ThreadType.Group;
-    const groupBotEnabled = !isGroupThread || isGroupBotEnabled(threadInfo);
-    const isBotControlCommand = isAllowedBotControlMessage(content, prefix);
+    const groupAdmission = isGroupThread
+      ? resolveGroupMessageAdmission(threadInfo, content, prefix)
+      : { botEnabled: true, allowControl: false };
+    const groupBotEnabled = groupAdmission.botEnabled;
+    const isBotControlCommand = groupAdmission.allowControl;
 
     // Every group starts OFF. Only /bot on and /bot status pass until enabled.
     if (isGroupThread && !groupBotEnabled && !(canRunCommand && isBotControlCommand)) {
@@ -482,7 +484,9 @@ function startListening(api) {
       // Start command parsing immediately. Passive event handlers run on the
       // next event-loop turn so they cannot delay the command hot path.
       const commandPromise = startPrimaryBeforeSideEffect(
-        () => handleCommand(content, event, api, threadInfo, prefix, threadData),
+        () => handleCommand(content, event, api, threadInfo, prefix, threadData, {
+          groupGatePassed: true
+        }),
         () => cacheIncomingMessage(event)
       );
       Promise.resolve(commandPromise).catch((err) => {

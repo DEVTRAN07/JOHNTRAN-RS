@@ -51,7 +51,7 @@ function trackPipelineStage(stage, startedAt) {
   }
 }
 
-async function runCommandPipeline(messageText, event = null, api = null, threadInfo = null, prefix = null, threadData = null, parsedCommand = null) {
+async function runCommandPipeline(messageText, event = null, api = null, threadInfo = null, prefix = null, threadData = null, parsedCommand = null, options = {}) {
   const config = global.config;
 
   if (!messageText || typeof messageText !== "string") return;
@@ -79,7 +79,8 @@ async function runCommandPipeline(messageText, event = null, api = null, threadI
 
   stageStartedAt = performance.now();
   // Groups stay silent by default; only /bot on and /bot status pass while OFF.
-  if (type === ThreadType.Group && !canRunCommandInGroup(threadInfo, commandName, args)) return;
+  if (type === ThreadType.Group && options.groupGatePassed !== true &&
+      !canRunCommandInGroup(threadInfo, commandName, args)) return;
   // A bare category shortcut opens its folder unless the command explicitly
   // owns the bare invocation (e.g. /anti renders the live Anti-Protection card).
   if (!command || (menuGroupShortcut && folderMenuRuntime.shouldOpenMenuShortcut(command, args))) {
@@ -278,7 +279,7 @@ async function runCommandPipeline(messageText, event = null, api = null, threadI
   });
 }
 
-async function handleCommand(messageText, event = null, api = null, threadInfo = null, prefix = null, threadData = null) {
+async function handleCommand(messageText, event = null, api = null, threadInfo = null, prefix = null, threadData = null, options = {}) {
   const startedAt = performance.now();
   const parsedCommand = parseCommand(messageText, prefix);
   const isCommandMessage = parsedCommand.matched === true;
@@ -287,7 +288,7 @@ async function handleCommand(messageText, event = null, api = null, threadInfo =
     : "";
 
   try {
-    return await runCommandPipeline(messageText, event, api, threadInfo, prefix, threadData, parsedCommand);
+    return await runCommandPipeline(messageText, event, api, threadInfo, prefix, threadData, parsedCommand, options);
   } catch (error) {
     // Failures before command.run() are still command failures and must appear
     // in metrics. Keep them flowing to the listener's existing error handler.

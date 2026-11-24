@@ -264,3 +264,10 @@ Với `box_only` khi trạng thái trưởng/phó nhóm chưa được xác minh
 ## Cập nhật 24-11-2026 — tách độ trễ bot khỏi độ trễ Zalo trong /stats
 
 Bổ sung ba phép đo vào card `/stats`: (1) từ lúc bot nhận WebSocket tới lúc bắt đầu gọi send API, (2) từ lúc nhận tới khi send API hoàn tất, (3) tuổi tin nhắn Zalo khi WebSocket giao tới bot. Card vẫn hiển thị event-loop P95/P99, các stage listener và API Zalo. Nhờ đó có thể phân biệt xử lý cục bộ chậm, event loop bị chặn, WebSocket giao tin trễ và API gửi trả lời chậm. Số liệu được lấy từ metrics sẵn có, không thêm network call lên đường nhận lệnh.
+
+
+## Cập nhật 24-11-2026 — gộp group message admission vào một Rust call
+
+Thêm `group_message_admission` trong Rust domain core. Listener nhận kết quả `[botEnabled, allowControl]` từ một lần N-API thay vì gọi riêng trạng thái bot, kiểm tra `/bot on/status`, rồi command pipeline gọi thêm group check lần nữa. Listener truyền cờ `groupGatePassed` chỉ sau khi đã kiểm tra gate; `handleCommand` vẫn giữ kiểm tra cũ cho mọi caller không đến từ listener. Khi bot OFF, chỉ `/bot on` và `/bot status` được phép đi tiếp; các lệnh/tin khác vẫn bị chặn trước handler.
+
+Đã thêm Rust test cho nhóm ON/OFF, prefix, chữ hoa/thường, Unicode whitespace, `/bot off` và lệnh không hợp lệ; Node parity test so với fallback và benchmark ba N-API calls cũ với một Rust call mới.

@@ -88,6 +88,29 @@ function isAllowedControlMessage(content, prefix) {
     : isAllowedControlMessageFallback(content, prefix);
 }
 
+/**
+ * Returns the committed bot-enabled state and the /bot on|status exception
+ * in one native operation for the WebSocket listener.
+ */
+function resolveMessageAdmission(threadOrData, content, prefix) {
+  const botEnabled = isEnabledFallback(threadOrData);
+  const safeContent = typeof content === "string" ? content : "";
+  const safePrefix = typeof prefix === "string" ? prefix : "";
+  const result = callGroupStateNative("group_message_admission", [
+    botEnabled,
+    safeContent,
+    safePrefix
+  ]);
+  if (result.used && Array.isArray(result.value) && result.value.length === 2 &&
+      typeof result.value[0] === "boolean" && typeof result.value[1] === "boolean") {
+    return { botEnabled: result.value[0], allowControl: result.value[1] };
+  }
+  return {
+    botEnabled,
+    allowControl: isAllowedControlMessageFallback(content, prefix)
+  };
+}
+
 function canRunCommandInGroup(threadInfo, commandName, args = []) {
   const enabled = isEnabledFallback(threadInfo);
   const result = callGroupStateNative("group_can_run_command", [
@@ -138,6 +161,7 @@ module.exports = {
   isEnabled,
   isAllowedControl,
   isAllowedControlMessage,
+  resolveMessageAdmission,
   canRunCommandInGroup,
   attachGroupBotState,
   getGroupBotStateSnapshot,

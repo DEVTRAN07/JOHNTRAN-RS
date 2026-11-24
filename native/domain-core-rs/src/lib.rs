@@ -861,6 +861,10 @@ fn is_allowed_control_message_inner(content: &str, prefix: &str) -> bool {
     is_allowed_control_inner(command, first_arg)
 }
 
+fn group_message_admission_inner(bot_enabled: bool, content: &str, prefix: &str) -> Vec<bool> {
+    vec![bot_enabled, is_allowed_control_message_inner(content, prefix)]
+}
+
 #[napi]
 pub fn group_is_enabled(bot_enabled: bool) -> bool {
     bot_enabled
@@ -874,6 +878,17 @@ pub fn group_is_allowed_control(command_name: String, first_arg: String) -> bool
 #[napi]
 pub fn group_is_allowed_control_message(content: String, prefix: String) -> bool {
     is_allowed_control_message_inner(&content, &prefix)
+}
+
+/// Combined listener admission: one N-API crossing replaces separate
+/// bot-enabled and /bot-control checks for every group message.
+#[napi]
+pub fn group_message_admission(
+    bot_enabled: bool,
+    content: String,
+    prefix: String,
+) -> Vec<bool> {
+    group_message_admission_inner(bot_enabled, &content, &prefix)
 }
 
 #[napi]
@@ -1318,6 +1333,16 @@ mod tests {
         assert!(!is_allowed_control_message_inner("/menu on", "/"));
         assert!(!is_allowed_control_message_inner("/bot\u{0085}on", "/"));
         assert!(!is_allowed_control_message_inner("/bot on", ""));
+    }
+
+    #[test]
+    fn combined_group_message_admission_preserves_off_group_control_rules() {
+        assert_eq!(group_message_admission_inner(true, "/hello", "/"), vec![true, false]);
+        assert_eq!(group_message_admission_inner(false, "/bot on", "/"), vec![false, true]);
+        assert_eq!(group_message_admission_inner(false, "/bot status extra", "/"), vec![false, true]);
+        assert_eq!(group_message_admission_inner(false, "/bot off", "/"), vec![false, false]);
+        assert_eq!(group_message_admission_inner(false, "/menu on", "/"), vec![false, false]);
+        assert_eq!(group_message_admission_inner(false, "/bot on", ""), vec![false, false]);
     }
 
     #[test]

@@ -49,6 +49,15 @@ function runFixtures() {
       groupPolicy.isAllowedControlMessage("/bot on", ""),
       groupPolicy.isAllowedControlMessage("/bot on", null)
     ],
+    messageAdmission: [
+      groupPolicy.resolveMessageAdmission({ data: { bot_enabled: true } }, "/bot on", "/"),
+      groupPolicy.resolveMessageAdmission({ data: { bot_enabled: false } }, "/bot on", "/"),
+      groupPolicy.resolveMessageAdmission({ data: { bot_enabled: false } }, "/bot status extra", "/"),
+      groupPolicy.resolveMessageAdmission({ data: { bot_enabled: false } }, "/bot off", "/"),
+      groupPolicy.resolveMessageAdmission({ data: { bot_enabled: false } }, "/menu on", "/"),
+      groupPolicy.resolveMessageAdmission({ data: { bot_enabled: false } }, "/bot on", ""),
+      groupPolicy.resolveMessageAdmission({ data: { bot_enabled: "true" } }, "!BOT\uFEFFSTATUS", "!")
+    ],
     gate: [
       groupPolicy.canRunCommandInGroup({ data: { bot_enabled: false } }, "bot", ["on"]),
       groupPolicy.canRunCommandInGroup({ bot_enabled: false }, "BOT", ["status"]),
@@ -85,6 +94,7 @@ test("group-state Rust addon exposes all policy operations", t => {
     "groupIsEnabled",
     "groupIsAllowedControl",
     "groupIsAllowedControlMessage",
+    "groupMessageAdmission",
     "groupCanRunCommand",
     "groupEnabledFlags",
     "groupStateSnapshot",
@@ -92,6 +102,21 @@ test("group-state Rust addon exposes all policy operations", t => {
   ]) {
     assert.ok(diagnostics.exports.includes(name) || diagnostics.exports.includes(name.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase())));
   }
+});
+
+test("combined message admission keeps group ON/OFF and control decisions together", () => {
+  assert.deepEqual(
+    groupPolicy.resolveMessageAdmission({ data: { bot_enabled: true } }, "/menu", "/"),
+    { botEnabled: true, allowControl: false }
+  );
+  assert.deepEqual(
+    groupPolicy.resolveMessageAdmission({ data: { bot_enabled: false } }, "/bot status", "/"),
+    { botEnabled: false, allowControl: true }
+  );
+  assert.deepEqual(
+    groupPolicy.resolveMessageAdmission({ data: { bot_enabled: false } }, "/bot off", "/"),
+    { botEnabled: false, allowControl: false }
+  );
 });
 
 test("group-state Rust implementation preserves the JavaScript policy and snapshots", t => {
