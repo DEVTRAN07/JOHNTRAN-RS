@@ -15,6 +15,7 @@ if (!fs.existsSync(messageCachePath)) {
 
 let messageCacheMem = null;
 let messageCacheRaw = null;
+let messageCacheStore = null;
 let nodeCacheWriter = null;
 let messageCacheEntryCount = 0;
 let messageCacheFullScanCount = 0;
@@ -297,8 +298,9 @@ function getNodeCacheWriter(syncSnapshot = false) {
         nodeCacheWriter = createNodeCacheWriter(messageCachePath);
         // If Rust failed after accepting live mutations, seed the fallback from
         // the authoritative in-memory mirror before sending any later deltas.
-        if (nodeCacheWriter && syncSnapshot && messageCacheRaw) {
-            nodeCacheWriter.replaceSnapshot(messageCacheRaw);
+        if (nodeCacheWriter && syncSnapshot) {
+            const snapshot = getMessageCacheSnapshotObject();
+            if (snapshot) nodeCacheWriter.replaceSnapshot(snapshot);
         }
     }
     return nodeCacheWriter;
@@ -350,7 +352,7 @@ const cachePersistenceWriter = {
 // Message-cache persistence is auxiliary. Never stringify every incoming Zalo
 // event and write it to the Rust child's stdin inside the WebSocket callback.
 // Keep only the latest mutation per key and send a small bounded batch from
-// setImmediate; the JS Map remains the authoritative read path.
+// setImmediate; the Rust manager owns pending mutations and the read store when available.
 function createNativeCacheMutationQueue(writer, options = {}) {
     const batchSize = Math.max(1, Math.floor(Number(options.batchSize) || 64));
     const NativeQueue = nativeCore.NativeMessageCacheMutationQueue;
@@ -557,6 +559,17 @@ function mirrorCacheMutations(cache) {
 
 function enforceMessageCacheLimit(cache, maxEntries = MAX_MESSAGE_CACHE_ENTRIES) {
     if (!cache || typeof cache !== 'object') return 0;
+    if (cache === messageCacheMem && messageCacheStore) {
+        try {
+            const removed = messageCacheStore.enforceLimit(Number(maxEntries));
+            for (const key of removed) nativeCacheMutations.enqueue("delete", key);
+            messageCacheEntryCount = messageCacheStore.size();
+            return removed.length;
+        } catch (error) {
+            disableNativeMessageCacheStore(error);
+            cache = messageCacheMem;
+        }
+    }
     const keys = Object.keys(cache);
     messageCacheFullScanCount++;
     if (keys.length <= maxEntries) {
@@ -567,6 +580,125 @@ function enforceMessageCacheLimit(cache, maxEntries = MAX_MESSAGE_CACHE_ENTRIES)
     for (const key of keys.slice(0, removeCount)) delete cache[key];
     if (cache === messageCacheMem) messageCacheEntryCount = keys.length - removeCount;
     return removeCount;
+}
+
+function getMessageCacheSnapshotObject() {
+    if (messageCacheStore) {
+        try { return JSON.parse(messageCacheStore.exportSnapshot()); }
+        catch (error) {
+            logger.log("Không thể xuất snapshot message-cache từ Rust: " + (error?.message || error), "warn");
+            return null;
+        }
+    }
+    return messageCacheRaw || {};
+}
+
+function disableNativeMessageCacheStore(error) {
+    if (!messageCacheStore) return;
+    let snapshot = {};
+    try {
+        snapshot = JSON.parse(messageCacheStore.exportSnapshot());
+    } catch {
+        snapshot = loadMessageCacheFromDisk();
+    }
+    messageCacheStore = null;
+    messageCacheRaw = snapshot;
+    messageCacheEntryCount = Object.keys(snapshot).length;
+    messageCacheMem = mirrorCacheMutations(messageCacheRaw);
+    logger.log("Rust message-cache read store không khả dụng; chuyển sang JS mirror: " +
+        String(error?.message || error), "warn");
+}
+
+function createRustMessageCacheProxy(store) {
+    const target = {};
+    return new Proxy(target, {
+        get(currentTarget, key, receiver) {
+            if (typeof key !== "string") return Reflect.get(currentTarget, key, receiver);
+            if (messageCacheStore !== store) return Reflect.get(messageCacheMem, key);
+            try {
+                if (!store.has(key)) return Reflect.get(currentTarget, key, receiver);
+                return store.get(key);
+            } catch (error) {
+                disableNativeMessageCacheStore(error);
+                return Reflect.get(messageCacheMem, key);
+            }
+        },
+        set(currentTarget, key, value) {
+            if (typeof key !== "string") return Reflect.set(currentTarget, key, value);
+            if (messageCacheStore !== store) {
+                messageCacheMem[key] = value;
+                return true;
+            }
+            try {
+                const evicted = store.set(key, value);
+                messageCacheEntryCount = store.size();
+                nativeCacheMutations.enqueue("upsert", key, value);
+                for (const removedKey of evicted) {
+                    nativeCacheMutations.enqueue("delete", removedKey);
+                }
+                return true;
+            } catch (error) {
+                disableNativeMessageCacheStore(error);
+                messageCacheMem[key] = value;
+                messageCacheEntryCount = Object.keys(messageCacheRaw || {}).length;
+                return true;
+            }
+        },
+        deleteProperty(currentTarget, key) {
+            if (typeof key !== "string") return Reflect.deleteProperty(currentTarget, key);
+            if (messageCacheStore !== store) {
+                delete messageCacheMem[key];
+                return true;
+            }
+            try {
+                if (store.delete(key)) {
+                    messageCacheEntryCount = store.size();
+                    nativeCacheMutations.enqueue("delete", key);
+                }
+                return true;
+            } catch (error) {
+                disableNativeMessageCacheStore(error);
+                delete messageCacheMem[key];
+                messageCacheEntryCount = Object.keys(messageCacheRaw || {}).length;
+                return true;
+            }
+        },
+        has(currentTarget, key) {
+            if (typeof key !== "string") return Reflect.has(currentTarget, key);
+            if (messageCacheStore !== store) return key in messageCacheMem;
+            try { return store.has(key) || Reflect.has(currentTarget, key); }
+            catch (error) {
+                disableNativeMessageCacheStore(error);
+                return key in messageCacheMem;
+            }
+        },
+        ownKeys(currentTarget) {
+            if (messageCacheStore !== store) return Reflect.ownKeys(messageCacheMem);
+            try { return [...store.keys(), ...Reflect.ownKeys(currentTarget)]; }
+            catch (error) {
+                disableNativeMessageCacheStore(error);
+                return Reflect.ownKeys(messageCacheMem);
+            }
+        },
+        getOwnPropertyDescriptor(currentTarget, key) {
+            if (typeof key !== "string") return Reflect.getOwnPropertyDescriptor(currentTarget, key);
+            if (messageCacheStore !== store) {
+                return Object.getOwnPropertyDescriptor(messageCacheMem, key);
+            }
+            try {
+                if (!store.has(key)) return Reflect.getOwnPropertyDescriptor(currentTarget, key);
+                return {
+                    configurable: true,
+                    enumerable: true,
+                    writable: true,
+                    value: store.get(key)
+                };
+            } catch (error) {
+                disableNativeMessageCacheStore(error);
+                return Object.getOwnPropertyDescriptor(messageCacheMem, key);
+            }
+        }
+    });
 }
 
 function loadMessageCacheFromDisk() {
@@ -582,12 +714,35 @@ function loadMessageCacheFromDisk() {
 
 function readMessageJson() {
     if (messageCacheMem === null) {
-        messageCacheRaw = loadMessageCacheFromDisk();
-        messageCacheMem = mirrorCacheMutations(messageCacheRaw);
-        // Old deployments may already have persisted an oversized cache.
-        // Enforce the cap immediately on startup/first read, not only when a
-        // new message arrives, then persist the trimmed auxiliary cache.
-        if (enforceMessageCacheLimit(messageCacheMem) > 0) scheduleCacheFlush();
+        const NativeStore = nativeCore.NativeMessageCacheStore;
+        if (process.env.JT_RUST_MESSAGE_CACHE_STORE !== "0" &&
+            typeof NativeStore === "function") {
+            try {
+                messageCacheStore = new NativeStore(messageCachePath, MAX_MESSAGE_CACHE_ENTRIES);
+                messageCacheEntryCount = messageCacheStore.size();
+                messageCacheMem = createRustMessageCacheProxy(messageCacheStore);
+                const stats = JSON.parse(messageCacheStore.stats());
+                const startupEvictedKeys = messageCacheStore.startupEvictedKeys();
+                for (const key of startupEvictedKeys) {
+                    nativeCacheMutations.enqueue("delete", key);
+                }
+                if (Number(stats.startupEvicted) > 0) scheduleCacheFlush();
+            } catch (error) {
+                messageCacheStore = null;
+                messageCacheMem = null;
+                logger.log("Rust message-cache store không nạp được; dùng JS fallback: " +
+                    String(error?.message || error), "warn");
+            }
+        }
+
+        if (!messageCacheMem) {
+            messageCacheRaw = loadMessageCacheFromDisk();
+            messageCacheEntryCount = Object.keys(messageCacheRaw).length;
+            messageCacheMem = mirrorCacheMutations(messageCacheRaw);
+            // Keep the compatibility path's startup capacity guard.
+            if (enforceMessageCacheLimit(messageCacheMem) > 0) scheduleCacheFlush();
+        }
+
         // Start the fallback worker before the WebSocket listener becomes live.
         if (!nativeCacheWriter?.stats?.().available) getNodeCacheWriter();
     }
@@ -598,7 +753,8 @@ function writeMessageJson(data) {
     try {
         const dir = path.dirname(messageCachePath);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(messageCachePath, JSON.stringify(data, null, 2), "utf-8");
+        const serialized = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+        fs.writeFileSync(messageCachePath, serialized, "utf-8");
     } catch (error) {
         logger.log("Lỗi ghi file message.json: " + error.message, "error");
     }
@@ -615,7 +771,7 @@ function writeMessageJsonAsync(data) {
 
     // Structured-clone the plain mirror once; JSON serialization and atomic
     // disk I/O both run in messageCacheWriterWorker.js.
-    const snapshot = data === messageCacheMem ? messageCacheRaw : data;
+    const snapshot = data === messageCacheMem ? getMessageCacheSnapshotObject() : data;
     if (!writer.replaceSnapshot(snapshot)) {
         asyncFlushFailures++;
         return Promise.resolve(false);
@@ -644,7 +800,10 @@ function flushMessageCache() {
             const writer = getCurrentCacheWriter();
             if (!writer?.stats?.().available) throw new Error("message-cache persistence worker unavailable");
             if (writer === nodeCacheWriter && nativeCacheWriter) {
-                if (!writer.replaceSnapshot(messageCacheRaw)) throw new Error("could not seed Node cache worker after Rust failure");
+                const snapshot = getMessageCacheSnapshotObject();
+                if (!snapshot || !writer.replaceSnapshot(snapshot)) {
+                    throw new Error("could not seed Node cache worker after Rust failure");
+                }
             }
         }
         const writer = getCurrentCacheWriter();
@@ -677,30 +836,50 @@ process.on("exit", () => {
         clearTimeout(cacheFlushTimer);
         cacheFlushTimer = null;
     }
-    // Stop the sidecar before writing the authoritative current JS snapshot.
-    // This prevents an in-flight older Rust snapshot from winning a shutdown race.
+    // Stop the sidecar before writing the authoritative in-memory snapshot.
+    // Rust owns this state when the native read store is active.
     void cachePersistenceWriter.terminate();
-    if (messageCacheRaw) writeMessageJson(messageCacheRaw);
+    if (messageCacheStore) {
+        try { writeMessageJson(messageCacheStore.exportSnapshot()); }
+        catch (error) {
+            logger.log("Không thể snapshot message-cache Rust khi tắt bot: " + (error?.message || error), "error");
+        }
+    } else if (messageCacheRaw) {
+        writeMessageJson(messageCacheRaw);
+    }
 });
 
 function cleanOldMessages() {
     const messageCache = readMessageJson();
     const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
 
-    Object.keys(messageCache).forEach((key) => {
-        const timestamp = Number(messageCache[key]?.timestamp);
-        const timestampMs = timestamp > 0
-            ? timestamp < 1e12
-                ? timestamp * 1000
-                : timestamp > 1e14
-                    ? timestamp / 1000
-                    : timestamp
-            : timestamp;
-        if (Number.isFinite(timestampMs) && timestampMs < oneDayAgo) {
-            delete messageCache[key];
+    if (messageCacheStore) {
+        try {
+            const removed = messageCacheStore.pruneOlderThan(oneDayAgo);
+            for (const key of removed) nativeCacheMutations.enqueue("delete", key);
+            messageCacheEntryCount = messageCacheStore.size();
+        } catch (error) {
+            disableNativeMessageCacheStore(error);
         }
-    });
-    enforceMessageCacheLimit(messageCache);
+    }
+
+    if (!messageCacheStore) {
+        Object.keys(messageCache).forEach((key) => {
+            const timestamp = Number(messageCache[key]?.timestamp);
+            const timestampMs = timestamp > 0
+                ? timestamp < 1e12
+                    ? timestamp * 1000
+                    : timestamp > 1e14
+                        ? timestamp / 1000
+                        : timestamp
+                : timestamp;
+            if (Number.isFinite(timestampMs) && timestampMs < oneDayAgo) {
+                delete messageCache[key];
+            }
+        });
+    }
+
+    enforceMessageCacheLimit(messageCacheMem);
     flushMessageCache();
 }
 
@@ -717,6 +896,15 @@ function getMessageCacheStats() {
         asyncFlushFailures,
         asyncFlushLastMs,
         nativePendingMutations: nativeCacheMutations.stats(),
+        nativeReadStore: messageCacheStore ? {
+            active: true,
+            ...JSON.parse(messageCacheStore.stats())
+        } : {
+            active: false,
+            reason: process.env.JT_RUST_MESSAGE_CACHE_STORE === "0"
+                ? "disabled by JT_RUST_MESSAGE_CACHE_STORE"
+                : "Rust message-cache store addon unavailable"
+        },
         nativePersistence: nativeCacheWriter?.stats() || {
             available: false,
             reason: "Rust message-cache binary not built for this environment"
@@ -753,15 +941,21 @@ function updateMessageCache(data) {
         // Refresh insertion order while maintaining O(1) size accounting.
         // Do not enumerate up to 50k keys for every incoming Zalo message.
         const cacheKey = String(clientId);
-        const existed = Object.prototype.hasOwnProperty.call(messageCache, cacheKey);
-        delete messageCache[cacheKey];
-        messageCache[cacheKey] = filtered;
-        if (!existed) messageCacheEntryCount++;
+        if (messageCacheStore) {
+            // Rust set() refreshes the key to the newest insertion position
+            // and performs bounded oldest-entry eviction atomically.
+            messageCache[cacheKey] = filtered;
+            if (messageCacheStore) messageCacheEntryCount = messageCacheStore.size();
+        } else {
+            const existed = Object.prototype.hasOwnProperty.call(messageCache, cacheKey);
+            delete messageCache[cacheKey];
+            messageCache[cacheKey] = filtered;
+            if (!existed) messageCacheEntryCount++;
 
-        // A full scan happens only after the estimated cap is crossed, then
-        // the scan refreshes the exact count for future O(1) updates.
-        if (messageCacheEntryCount > MAX_MESSAGE_CACHE_ENTRIES) {
-            enforceMessageCacheLimit(messageCache);
+            // The compatibility path scans only when its estimated cap is crossed.
+            if (messageCacheEntryCount > MAX_MESSAGE_CACHE_ENTRIES) {
+                enforceMessageCacheLimit(messageCache);
+            }
         }
         scheduleCacheFlush();
     } catch (e) {

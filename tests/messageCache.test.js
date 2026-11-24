@@ -67,6 +67,107 @@ test("Rust message-cache IPC sends a bounded batch in one pipe write", async () 
   assert.equal(queue.stats().sent, 3);
 });
 
+test("Rust message-cache store reads keys from Rust and refreshes insertion order", t => {
+  const native = require("../native");
+  const Store = native.NativeMessageCacheStore;
+  if (typeof Store !== "function") {
+    if (process.env.CI === "true") {
+      assert.fail("CI must build and export NativeMessageCacheStore");
+    }
+    t.skip("Rust message-cache store addon is not built");
+    return;
+  }
+
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "jt-message-cache-store-"));
+  const file = path.join(directory, "cache.json");
+  fs.writeFileSync(file, JSON.stringify({
+    first: { timestamp: 1, body: "A" },
+    second: { timestamp: 2, body: "B" }
+  }));
+  try {
+    const store = new Store(file, 2);
+    assert.equal(store.size(), 2);
+    assert.equal(store.has("first"), true);
+    assert.deepEqual(store.get("second"), { timestamp: 2, body: "B" });
+    assert.deepEqual(store.keys(), ["first", "second"]);
+
+    const evicted = store.set("first", { timestamp: 3, body: "A2" });
+    assert.deepEqual(evicted, []);
+    assert.deepEqual(store.keys(), ["second", "first"]);
+    assert.deepEqual(store.get("first"), { timestamp: 3, body: "A2" });
+
+    assert.deepEqual(store.set("third", { timestamp: 4, body: "C" }), ["second"]);
+    assert.deepEqual(store.keys(), ["first", "third"]);
+    assert.equal(store.delete("first"), true);
+    assert.equal(store.delete("first"), false);
+    assert.equal(store.size(), 1);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Rust message-cache store prunes second, millisecond and microsecond timestamps", t => {
+  const native = require("../native");
+  const Store = native.NativeMessageCacheStore;
+  if (typeof Store !== "function") {
+    t.skip("Rust message-cache store addon is not built");
+    return;
+  }
+
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "jt-message-cache-prune-"));
+  const file = path.join(directory, "cache.json");
+  fs.writeFileSync(file, JSON.stringify({
+    seconds: { timestamp: 10 },
+    milliseconds: { timestamp: 20_000_000_000_000 },
+    microseconds: { timestamp: 30_000_000_000_000_000 },
+    recent: { timestamp: 90_000_000_000_000 }
+  }));
+  try {
+    const store = new Store(file, 10);
+    assert.deepEqual(store.pruneOlderThan(50_000_000_000_000), [
+      "seconds", "milliseconds", "microseconds"
+    ]);
+    assert.deepEqual(store.keys(), ["recent"]);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Rust message-cache store enforces startup capacity without corrupting the source file", t => {
+  const native = require("../native");
+  const Store = native.NativeMessageCacheStore;
+  if (typeof Store !== "function") {
+    t.skip("Rust message-cache store addon is not built");
+    return;
+  }
+
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "jt-message-cache-cap-"));
+  const file = path.join(directory, "cache.json");
+  const initial = { one: {}, two: {}, three: {} };
+  fs.writeFileSync(file, JSON.stringify(initial));
+  try {
+    const store = new Store(file, 2);
+    assert.deepEqual(store.keys(), ["two", "three"]);
+    assert.deepEqual(store.startupEvictedKeys(), ["one"]);
+    const stats = JSON.parse(store.stats());
+    assert.equal(stats.startupEvicted, 1);
+    assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).one !== undefined, true,
+      "constructor must not write a partially trimmed snapshot over the original file");
+    assert.deepEqual(JSON.parse(store.exportSnapshot()), { two: {}, three: {} });
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("Rust message-cache mutation manager coalesces latest values and restores failed batches in FIFO", t => {
   const native = require("../native");
   const Queue = native.NativeMessageCacheMutationQueue;
@@ -188,6 +289,25 @@ test("message cache hot updates do not scan all retained keys on every message",
     const after = cacheModule.getMessageCacheStats();
     assert.equal(after.fullScans, before, "ordinary inserts under the cap must be O(1) and skip Object.keys()");
     assert.ok(after.entries >= 100);
+    if (require("../native").NativeMessageCacheStore &&
+        process.env.JT_RUST_MESSAGE_CACHE_STORE !== "0") {
+      assert.equal(after.nativeReadStore.active, true,
+        "native-enabled runs should read and mutate the Rust-owned message-cache store");
+      const liveCache = cacheModule.getMessageCache();
+      const liveKeys = new Set(Object.keys(liveCache));
+      assert.ok(ids.every(id => liveKeys.has(id)),
+        "the Rust-backed Proxy must retain Object.keys compatibility");
+      assert.ok(ids.every(id => Object.hasOwn(liveCache, id)),
+        "the Rust-backed Proxy must retain Object.hasOwn compatibility");
+      assert.equal(liveCache["message-cache-definitely-missing"], undefined,
+        "a missing key must keep ordinary JavaScript undefined semantics");
+      const firstId = ids[0];
+      assert.deepEqual(
+        Object.getOwnPropertyDescriptor(liveCache, firstId)?.value,
+        liveCache[firstId],
+        "property descriptors should expose the current Rust-owned value"
+      );
+    }
   } finally {
     const cache = getMessageCache();
     for (const id of ids) delete cache[id];

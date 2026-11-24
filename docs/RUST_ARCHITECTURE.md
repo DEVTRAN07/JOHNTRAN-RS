@@ -193,3 +193,8 @@ The storage Worker passes mutation envelopes to `NativeJsonStoreWriter.applyMuta
 
 When the native addon is available, `NativeMessageCacheMutationQueue` owns pending message-cache mutations, coalesces repeated message IDs to the newest payload, and preserves first-seen FIFO position. Bounded batches are serialized in Rust and may be written directly as one NDJSON frame by the Rust sidecar adapter. Failed items can be restored to the front without overwriting newer queued values. The JS `Map` is retained only as a compatibility fallback; the live message-cache object remains the JS read mirror until the full storage API is ported.
 
+ 
+### Message-cache read store
+
+`NativeMessageCacheStore` loads the message-cache file into Rust and owns key lookup, insertion order, set/delete, startup capacity enforcement and old-message pruning. The existing JavaScript API is preserved through a Proxy that routes `cache[id]`, `in`, `Object.keys()`, `Object.hasOwn()`, assignment and delete to the Rust manager. The JS object mirror remains only as a fallback when the native addon is unavailable or rejects a non-JSON value. Snapshot export is reserved for writer failover and shutdown, not for ordinary reads.
+

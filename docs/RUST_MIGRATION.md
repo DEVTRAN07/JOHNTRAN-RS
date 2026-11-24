@@ -236,3 +236,10 @@ Thêm `NativeMessageCacheMutationQueue` trong `native/domain-core-rs/src/message
 
 Đã thêm Rust unit tests và N-API regression cho coalescing, latest-value-wins, FIFO, batch size, restore/skip-newer và clear. Đây chưa phải chuyển toàn bộ message-cache storage sang Rust: cache lookup/mirror, child-process lifecycle và flush acknowledgement vẫn còn ở JS.
 
+ 
+## Cập nhật 24-11-2026 — chuyển message-cache read path sang Rust
+
+Thêm `NativeMessageCacheStore` trong `native/domain-core-rs/src/message_cache_store.rs`. Rust tự đọc file cache lúc khởi tạo, giữ các entry trong ordered map, cung cấp get/has/keys/set/delete, refresh insertion order, eviction giới hạn 50.000 phần tử và prune tin quá hạn. JavaScript vẫn nhận cùng hình dạng API object qua Proxy; các thao tác `cache[id]`, `Object.keys`, `Object.hasOwn`, `in`, set và delete được chuyển tới Rust. Chỉ khi addon không có hoặc không thể nhận một giá trị ngoài JSON thì mới xuất snapshot và chuyển về JS mirror.
+
+Snapshot Rust chỉ được materialize sang JS trong failover/backup/shutdown; đọc từng key bình thường không serialize toàn bộ file. Sidecar writer và Node Worker fallback vẫn giữ nguyên để bảo vệ persistence. Đã thêm unit tests Rust và N-API tests cho load, lookup, thứ tự cập nhật, capacity eviction, startup trim, timestamp giây/millisecond/microsecond và delete.
+

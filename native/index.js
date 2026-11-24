@@ -1552,6 +1552,9 @@ const nativeApi = {
   NativeMessageCacheMutationQueue: typeof domainCoreNative.mod?.NativeMessageCacheMutationQueue === "function"
     ? domainCoreNative.mod.NativeMessageCacheMutationQueue
     : null,
+  NativeMessageCacheStore: typeof domainCoreNative.mod?.NativeMessageCacheStore === "function"
+    ? domainCoreNative.mod.NativeMessageCacheStore
+    : null,
   NativeJobQueueScheduler: typeof domainCoreNative.mod?.NativeJobQueueScheduler === "function"
     ? domainCoreNative.mod.NativeJobQueueScheduler
     : null,
