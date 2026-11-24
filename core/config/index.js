@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const YAML = require("yaml");
+const nativeCore = require("../../native");
 
 const CONFIG_PATH = path.join(__dirname, "..", "..", "config.yml");
 const ENV_PATH = path.join(__dirname, "..", "..", ".env");
@@ -38,7 +39,27 @@ function deepFreeze(object) {
   return Object.freeze(object);
 }
 
-function redactValue(key, value) {
+function isJsonSafeConfigValue(value, seen = new WeakSet()) {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "object" || seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!isJsonSafeConfigValue(item, seen)) { seen.delete(value); return false; }
+    }
+    seen.delete(value);
+    return true;
+  }
+  if (!isPlainObject(value)) { seen.delete(value); return false; }
+  for (const item of Object.values(value)) {
+    if (!isJsonSafeConfigValue(item, seen)) { seen.delete(value); return false; }
+  }
+  seen.delete(value);
+  return true;
+}
+
+function redactValueFallback(key, value) {
   const lowerKey = String(key).toLowerCase();
   if (SECRET_KEYS.some((word) => lowerKey.includes(word))) return REDACTED;
   if (typeof value === "string") {
@@ -47,17 +68,31 @@ function redactValue(key, value) {
       .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1" + REDACTED);
   }
   if (Array.isArray(value)) return value.map((item) => (typeof item === "string" ? REDACTED : item));
-  if (isPlainObject(value)) return redact(value);
+  if (isPlainObject(value)) return redactFallback(value);
   return value;
+}
+
+function redactFallback(object) {
+  if (!isPlainObject(object)) return object;
+  const output = {};
+  for (const [key, value] of Object.entries(object)) output[key] = redactValueFallback(key, value);
+  return output;
 }
 
 function redact(object) {
   if (!isPlainObject(object)) return object;
-  const output = {};
-  for (const [key, value] of Object.entries(object)) {
-    output[key] = redactValue(key, value);
+  if (isJsonSafeConfigValue(object)) {
+    try {
+      const result = nativeCore.tryConfigCoreOperation("config_redact_json", [JSON.stringify(object)]);
+      if (result?.used && typeof result.value === "string") {
+        const redacted = JSON.parse(result.value);
+        if (isPlainObject(redacted)) return redacted;
+      }
+    } catch {
+      // Keep compatibility for values outside JSON's data model.
+    }
   }
-  return output;
+  return redactFallback(object);
 }
 
 function setNestedValue(target, pathSegments, value) {
@@ -255,7 +290,7 @@ function mergeDefaults(config) {
   return config;
 }
 
-function validate(config) {
+function validateFallback(config) {
   const errors = [];
   if (typeof config.prefix !== "string" || !config.prefix) errors.push("prefix phải là chuỗi không rỗng");
   if (!Array.isArray(config.admin_bot)) errors.push("admin_bot phải là mảng");
@@ -272,6 +307,21 @@ function validate(config) {
     errors.push("panel.allowed_origins phải là mảng origin");
   }
   return errors;
+}
+
+function validate(config) {
+  if (isJsonSafeConfigValue(config)) {
+    try {
+      const result = nativeCore.tryConfigCoreOperation("config_validate_json", [JSON.stringify(config)]);
+      if (result?.used && typeof result.value === "string") {
+        const errors = JSON.parse(result.value);
+        if (Array.isArray(errors) && errors.every(item => typeof item === "string")) return errors;
+      }
+    } catch {
+      // Use the existing JS policy as fallback.
+    }
+  }
+  return validateFallback(config);
 }
 
 function load() {

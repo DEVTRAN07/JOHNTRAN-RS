@@ -415,3 +415,10 @@ Node regression kiểm tra default-on và hai opt-out. Integration regression hi
 ## Cập nhật 24-11-2026 — chuyển điểm Nối Từ Classic event sang cùng Rust score operation
 
 `plugins/events/noitu.js` nay gọi `game.addScoreToProfile` với `mode=classic`, `move=true` và month key tính ở UTC+7, giống contract score của command. Rust tính total/mode/month/moves; event chỉ còn đọc User record và ghi lại bằng `Users.setData`. Khi native addon không có hoặc call lỗi, logic JS cũ vẫn là fallback. Nhờ vậy cả hai luồng command và event không còn hai bản score arithmetic riêng.
+
+
+## Cập nhật 24-11-2026 — Rust config-core cho validation và redaction
+
+`domain-core-rs` bổ sung `configValidateJson/configRedactJson`: Rust kiểm tra các rule config hiện hành theo đúng thứ tự thông báo lỗi và che key/secret/token/password/cookie/IMEI/credential, query-string secret và Bearer token. Redaction giữ tương thích với hành vi cũ đối với mảng (chỉ mask string trực tiếp trong mảng; object bên trong mảng được giữ nguyên).
+
+`core/config/index.js` dùng Rust cho cây dữ liệu JSON-safe; giá trị đặc biệt, object có prototype riêng, circular reference hoặc khi `JT_RUST_CONFIG_CORE=0` vẫn dùng JS fallback. YAML file I/O, loadDotEnv, mergeDefaults, thứ tự ENV override, deepFreeze và việc đổi admin/support IDs sang string vẫn ở Node để giữ nguyên startup contract. Rust không nhận hay log giá trị secret qua diagnostics.

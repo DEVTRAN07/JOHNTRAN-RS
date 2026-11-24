@@ -318,6 +318,7 @@ function getMenuGroupDiagnostics() {
 
 
 let storageSchemaLastError = null;
+let configCoreLastError = null;
 
 function tryGroupStateOperation(operation, args = []) {
   if (process.env.JT_RUST_GROUP_STATE === "0" || !domainCoreNative.ok) {
@@ -687,6 +688,44 @@ function getGroupStateDiagnostics() {
   };
 }
 
+
+function tryConfigCoreOperation(operation, args = []) {
+  if (process.env.JT_RUST_CONFIG_CORE === "0" || !domainCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+  const fn = domainCoreNative.mod[operation] || domainCoreNative.mod[camelName];
+  if (typeof fn !== "function") {
+    configCoreLastError = "Rust config-core export is missing: " + operation;
+    return { used: false, value: null };
+  }
+  try {
+    const value = fn(...args);
+    configCoreLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    configCoreLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getConfigCoreDiagnostics() {
+  const required = ["config_validate_json", "config_redact_json"];
+  const complete = required.every(operation => {
+    const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+    return typeof domainCoreNative.mod?.[operation] === "function" ||
+      typeof domainCoreNative.mod?.[camelName] === "function";
+  });
+  const enabled = process.env.JT_RUST_CONFIG_CORE !== "0";
+  return {
+    loaded: domainCoreNative.ok,
+    enabled,
+    active: enabled && domainCoreNative.ok && complete,
+    exports: domainCoreNative.ok ? Object.keys(domainCoreNative.mod || {}) : [],
+    lastError: configCoreLastError,
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
 
 function tryStorageSchemaOperation(operation, args = []) {
   if (process.env.JT_RUST_STORAGE_SCHEMA === "0" || !domainCoreNative.ok) {
@@ -1546,6 +1585,8 @@ const nativeApi = {
   getErrorJournalDiagnostics,
   tryRecoveryResourceAlerts,
   getRecoveryPolicyDiagnostics,
+  tryConfigCoreOperation,
+  getConfigCoreDiagnostics,
   tryStorageSchemaOperation,
   getStorageSchemaDiagnostics,
   NativeJsonStoreWriter: typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function"

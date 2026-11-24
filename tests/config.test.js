@@ -48,3 +48,37 @@ assert.deepStrictEqual(validate({ prefix: "/", admin_bot: [], panel: { enabled: 
 
 console.log("✓ config tests passed");
 
+
+const nativeCore = require("../native");
+const configDiagnostics = nativeCore.getConfigCoreDiagnostics?.();
+if (configDiagnostics?.active) {
+  const parityInput = {
+    prefix: "/",
+    admin_bot: ["123"],
+    privacy: { allow_all_hosts: false },
+    music: { max_results: 4 },
+    panel: { enabled: true, port: 3000, allowed_origins: [] },
+    media: { access_token: "private", urls: ["https://host.test/?token=abc&ok=1"] }
+  };
+  assert.deepStrictEqual(validate(parityInput), []);
+  const masked = redact(parityInput);
+  assert.strictEqual(masked.media.access_token, REDACTED);
+  assert.strictEqual(masked.media.urls[0], REDACTED);
+  assert.strictEqual(JSON.parse(safeView(parityInput)).media.access_token, REDACTED);
+
+  const invalid = {
+    prefix: "",
+    admin_bot: "not-an-array",
+    privacy: {},
+    music: { max_results: 0 },
+    panel: { enabled: true, port: "3000", allowed_origins: null }
+  };
+  assert.deepStrictEqual(validate(invalid), [
+    "prefix phải là chuỗi không rỗng",
+    "admin_bot phải là mảng",
+    "privacy.allow_all_hosts phải là boolean",
+    "music.max_results phải là số >= 1",
+    "panel.port phải là số khi panel.enabled = true",
+    "panel.allowed_origins phải là mảng origin"
+  ]);
+}
