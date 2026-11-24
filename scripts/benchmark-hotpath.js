@@ -529,7 +529,55 @@ function benchmarkRecoveryResourcePolicy() {
   }
 }
 
-async function benchmarkTopchatCommandFilter() {
+async function benchmarkJobQueueScheduler() {
+  const Native = nativeCore.NativeJobQueueScheduler;
+  if (typeof Native !== "function") return { available: false };
+  const rounds = 200;
+  const jobsPerRound = 48;
+  const javascript = measure("job-queue-scheduler (JS priority queue)", rounds, () => {
+    let active = null;
+    const pending = [];
+    const insert = job => {
+      const index = pending.findIndex(item => item.priority < job.priority);
+      if (index < 0) pending.push(job);
+      else pending.splice(index, 0, job);
+    };
+    for (let index = 0; index < jobsPerRound; index++) {
+      const job = { id: String(index), priority: index % 7 };
+      if (!active) active = job;
+      else insert(job);
+    }
+    while (active) active = pending.shift() || null;
+  });
+  const rust = measure("job-queue-scheduler (Rust persistent manager + N-API)", rounds, () => {
+    const scheduler = new Native(1, jobsPerRound + 1, 16);
+    if (!scheduler.registerLane("benchmark", 1, jobsPerRound, jobsPerRound + 1, false)) {
+      throw new Error("Rust job queue benchmark lane registration failed");
+    }
+    const active = [];
+    for (let index = 0; index < jobsPerRound; index++) {
+      const result = JSON.parse(scheduler.enqueue("benchmark", String(index), index % 7));
+      if (result.accepted !== true) throw new Error("Rust job queue benchmark enqueue rejected");
+      active.push(...result.started);
+    }
+    while (active.length) {
+      const job = active.shift();
+      const result = JSON.parse(scheduler.finishJob(job.id));
+      active.push(...result.started);
+    }
+  });
+  return {
+    available: true,
+    rounds,
+    jobsPerRound,
+    javascript,
+    rust,
+    rustSpeedupVsJavascript: Number((javascript.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
+    productionDefault: "JavaScript; set JT_RUST_JOB_QUEUE=1 to opt into the Rust scheduler"
+  };
+}
+
+function benchmarkTopchatCommandFilter() {
   const counter = require("../plugins/events/topchatCounter");
   const { ThreadType } = require("zalo-client");
   const threadId = "hotpath-command-filter-benchmark";
@@ -632,6 +680,7 @@ async function main() {
     avatarLookup: benchmarkAvatarLookup(),
     errorJournalRedaction: benchmarkErrorJournalRedaction(),
     recoveryResourcePolicy: benchmarkRecoveryResourcePolicy(),
+    jobQueueScheduler: benchmarkJobQueueScheduler(),
     intentionalRecallCache: benchmarkIntentionalRecallCache(),
     adminGroups: benchmarkAdminGroupRead(),
     topchatCommandFilter: await benchmarkTopchatCommandFilter()

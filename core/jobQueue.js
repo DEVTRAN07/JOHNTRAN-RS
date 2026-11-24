@@ -7,6 +7,7 @@ const {
   resolveHeavyMediaConcurrency,
   resolveGlobalJobConcurrency
 } = require("./mediaResourceLimits");
+const nativeCore = require("../native");
 const AVAILABLE_CPUS = getAvailableCpuCount();
 const DEFAULT_HEAVY_MEDIA_CONCURRENCY = resolveHeavyMediaConcurrency(AVAILABLE_CPUS);
 // Legacy .env values may have been copied from older defaults (e.g. 4).
@@ -58,6 +59,73 @@ let globalPending = 0;
 let controlPending = 0;
 let sequence = 0;
 
+const NativeJobQueueScheduler = nativeCore.NativeJobQueueScheduler;
+const nativeQueueRequested = process.env.JT_RUST_JOB_QUEUE === "1";
+let nativeQueueScheduler = null;
+let nativeQueueLastError = null;
+if (nativeQueueRequested && typeof NativeJobQueueScheduler === "function") {
+  try {
+    nativeQueueScheduler = new NativeJobQueueScheduler(GLOBAL_CONCURRENCY, GLOBAL_MAX_PENDING, CONTROL_MAX_PENDING);
+  } catch (error) {
+    nativeQueueLastError = String(error?.stack || error?.message || error);
+  }
+}
+
+function disableNativeQueueScheduler(error) {
+  nativeQueueLastError = String(error?.stack || error?.message || error || "Rust job queue scheduler failed");
+  nativeQueueScheduler = null;
+}
+
+function getNativeDiagnostics() {
+  return {
+    loaded: typeof NativeJobQueueScheduler === "function",
+    enabled: nativeQueueRequested,
+    active: nativeQueueScheduler !== null,
+    lastError: nativeQueueLastError
+  };
+}
+
+function callNativeScheduler(method, ...args) {
+  if (!nativeQueueScheduler) return null;
+  try {
+    const result = JSON.parse(nativeQueueScheduler[method](...args));
+    if (!result || !Array.isArray(result.started)) throw new Error("Rust scheduler returned an invalid result");
+    return result;
+  } catch (error) {
+    disableNativeQueueScheduler(error);
+    return null;
+  }
+}
+
+function startNativeJobs(entries) {
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const lane = lanes.get(String(entry?.lane || ""));
+    const id = String(entry?.id ?? "");
+    if (!lane || !id) {
+      disableNativeQueueScheduler(new Error("Rust scheduler returned an unknown lane/job"));
+      return;
+    }
+    const index = lane.pending.findIndex(job => String(job.id) === id);
+    if (index < 0) {
+      disableNativeQueueScheduler(new Error("Rust scheduler selected a job missing from the JS mirror"));
+      return;
+    }
+    const job = lane.pending.splice(index, 1)[0];
+    if (lane.controlPlane) controlPending = Math.max(0, controlPending - 1);
+    else globalPending = Math.max(0, globalPending - 1);
+    lane.active++;
+    if (lane.controlPlane) controlActive++;
+    else globalActive++;
+    job.startedAt = Date.now();
+    const waitMs = Math.max(0, job.startedAt - job.queuedAt);
+    lane.waitCount++;
+    lane.waitTotalMs += waitMs;
+    lane.waitMaxMs = Math.max(lane.waitMaxMs, waitMs);
+    lane.running.set(job.id, job);
+    runJob(lane, job);
+  }
+}
+
 function positiveEnv(name, fallback) {
   const number = Number(process.env[name]);
   return Number.isSafeInteger(number) && number > 0 ? number : fallback;
@@ -102,6 +170,16 @@ function getLane(name, options = {}) {
       runMaxMs: 0
     };
     lanes.set(name, lane);
+    if (nativeQueueScheduler) {
+      try {
+        const registered = nativeQueueScheduler.registerLane(
+          name, lane.concurrency, lane.maxPending, lane.maxInFlight, lane.controlPlane
+        );
+        if (registered !== true) disableNativeQueueScheduler(new Error("Rust scheduler could not register lane: " + name));
+      } catch (error) {
+        disableNativeQueueScheduler(error);
+      }
+    }
   }
   return lane;
 }
@@ -143,6 +221,13 @@ function finishJob(lane, job, error, value) {
     job.resolve(value);
   }
   clearInFlight(lane, job);
+  if (nativeQueueScheduler) {
+    const scheduled = callNativeScheduler("finishJob", String(job.id));
+    if (scheduled) {
+      startNativeJobs(scheduled.started);
+      return;
+    }
+  }
   drainAll();
 }
 
@@ -165,16 +250,30 @@ function deferRetry(lane, job, error) {
   if (lane.controlPlane) controlPending++;
   else globalPending++;
 
+  if (nativeQueueScheduler) {
+    const scheduled = callNativeScheduler("deferRetry", String(job.id));
+    if (scheduled) {
+      startNativeJobs(scheduled.started);
+      return true;
+    }
+  }
+
   job.retryTimer = setTimeout(() => {
     job.retryTimer = null;
     if (!lane.retrying.has(job.id)) return;
-    // The job remains pending when it moves from delayed retry to the
-    // runnable queue. globalPending is decremented only when drain() starts it.
     lane.retrying.delete(job.id);
     job.queuedAt = Date.now();
     insertByPriority(lane, job);
+    if (nativeQueueScheduler) {
+      const scheduled = callNativeScheduler("resumeRetry", String(job.id));
+      if (scheduled) {
+        startNativeJobs(scheduled.started);
+        return;
+      }
+    }
     drainAll();
   }, waitMs);
+  return false;
 }
 
 function runJob(lane, job) {
@@ -184,8 +283,8 @@ function runJob(lane, job) {
       value => finishJob(lane, job, null, value),
       error => {
         if (canRetry(job, error)) {
-          deferRetry(lane, job, error);
-          drainAll();
+          const nativeHandled = deferRetry(lane, job, error);
+          if (!nativeHandled) drainAll();
         } else {
           finishJob(lane, job, error);
         }
@@ -215,6 +314,13 @@ function drain(lane) {
 }
 
 function drainAll() {
+  if (nativeQueueScheduler) {
+    const scheduled = callNativeScheduler("drain");
+    if (scheduled) {
+      startNativeJobs(scheduled.started);
+      return;
+    }
+  }
   const entries = [...lanes.entries()];
   if (!entries.length) return;
   const offset = sequence++ % entries.length;
@@ -278,6 +384,15 @@ function enqueue(laneName, run, options = {}) {
   if (lane.controlPlane) controlPending++;
   else globalPending++;
   insertByPriority(lane, job);
+  if (nativeQueueScheduler) {
+    const scheduled = callNativeScheduler("enqueue", name, String(job.id), job.priority);
+    if (scheduled && scheduled.accepted !== true) {
+      disableNativeQueueScheduler(new Error("Rust queue admission mismatch: " + scheduled.reason));
+    } else if (scheduled) {
+      startNativeJobs(scheduled.started);
+      return promise;
+    }
+  }
   drainAll();
   return promise;
 }
@@ -344,6 +459,7 @@ function stats() {
 module.exports = {
   enqueue,
   stats,
+  getNativeDiagnostics,
   DEFAULT_LANES,
   GLOBAL_CONCURRENCY,
   DEFAULT_GLOBAL_CONCURRENCY,

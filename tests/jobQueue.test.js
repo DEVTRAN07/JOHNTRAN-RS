@@ -1,6 +1,21 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { enqueue, stats } = require("../core/jobQueue");
+const previousNativeQueueSetting = process.env.JT_RUST_JOB_QUEUE;
+process.env.JT_RUST_JOB_QUEUE = "1";
+const jobQueue = require("../core/jobQueue");
+if (previousNativeQueueSetting === undefined) delete process.env.JT_RUST_JOB_QUEUE;
+else process.env.JT_RUST_JOB_QUEUE = previousNativeQueueSetting;
+const { enqueue, stats, getNativeDiagnostics } = jobQueue;
+
+test("Rust persistent job scheduler is active when the native addon is available", t => {
+  const diagnostics = getNativeDiagnostics();
+  if (!diagnostics.loaded) {
+    t.skip("Rust domain-core addon is not built");
+    return;
+  }
+  assert.equal(diagnostics.enabled, true);
+  assert.equal(diagnostics.active, true);
+});
 
 test("job queue deduplicates identical in-flight work", async () => {
   let calls = 0;
