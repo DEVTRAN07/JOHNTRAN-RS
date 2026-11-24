@@ -84,6 +84,11 @@ if (nativeQueueScheduler && typeof NativeJobRetryScheduler === "function") {
   }
 }
 
+function disableNativeQueueScheduler(error) {
+  nativeQueueLastError = String(error?.stack || error?.message || error || "Rust job queue scheduler failed");
+  nativeQueueScheduler = null;
+}
+
 function disableNativeRetryTimer(error) {
   if (!nativeRetryTimerScheduler) return;
   nativeRetryTimerLastError = String(error?.stack || error?.message || error || "Rust retry timer failed");
