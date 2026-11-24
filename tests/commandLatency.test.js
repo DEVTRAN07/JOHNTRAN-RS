@@ -81,8 +81,7 @@ test("known commands expose bounded per-stage pipeline timings", async () => {
       "pipeline:resolve",
       "pipeline:group-gate",
       "pipeline:rate-limit",
-      "pipeline:authorization",
-      "pipeline:group-permission",
+      "pipeline:authorization-group-policy",
       "pipeline:cooldown",
       "pipeline:user-data"
     ]) {

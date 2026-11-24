@@ -139,7 +139,8 @@ test("Rust combined command gate matches JS fallback and keeps box-only lookup e
     assert.equal(rust[9].kind, "group-denied");
     assert.equal(rust[10].kind, "allow");
     assert.equal(rust[1].kind, "role-denied");
-    assert.equal(rust[13].kind, "group-denied");
+    assert.equal(rust[13].kind, "allow",
+      "an omitted isGroup argument keeps the legacy private-message default");
   } finally {
     if (previous === undefined) delete process.env.JT_RUST_PERMISSION_POLICY;
     else process.env.JT_RUST_PERMISSION_POLICY = previous;

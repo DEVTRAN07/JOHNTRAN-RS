@@ -254,7 +254,7 @@ Sidecar `rust/message-cache` nay tự quản lý revision hiện tại, revision
 
 ## Cập nhật 24-11-2026 — gộp command authorization fast path vào Rust
 
-Thêm `permission_evaluate_command_gate`: Rust xử lý role + các chính sách nhóm đồng bộ trong **một lần gọi N-API**, thay vì hai lần gọi tách biệt (`permission_check_command_role` và `permission_evaluate_group`). Command pipeline dùng gate kết hợp và vẫn giữ nguyên thứ tự ưu tiên: role trước, sau đó admin-only, support-only và box-only. Tin riêng không bị áp chính sách nhóm.
+Thêm `permission_evaluate_command_gate`: Rust xử lý role + các chính sách nhóm đồng bộ trong **một lần gọi N-API**, thay vì hai lần gọi tách biệt (`permission_check_command_role` và `permission_evaluate_group`). Command pipeline dùng gate kết hợp và ghi một stage `authorization-group-policy` duy nhất trong metrics (thay cho hai stage riêng authorization/group-permission); vẫn giữ nguyên thứ tự ưu tiên: role trước, sau đó admin-only, support-only và box-only. Tin riêng không bị áp chính sách nhóm.
 
 Với `box_only` khi trạng thái trưởng/phó nhóm chưa được xác minh, Rust trả mã riêng `needs-group-admin-lookup`; Node vẫn gọi đường Zalo `getGroupInfo` và chỉ tiếp tục khi xác minh thành công. Không biến trạng thái thiếu thông tin thành quyền admin. Có Rust unit tests, Node parity tests đối chiếu toàn bộ kết quả fallback/Rust và một microbenchmark so sánh hai N-API calls với một combined call.
 
