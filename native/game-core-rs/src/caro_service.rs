@@ -372,6 +372,19 @@ impl CaroServiceStore {
                 self.sessions.clear();
                 Ok(json!(removed))
             }
+            "is_busy" | "is_playing" => {
+                let thread_id = string_field(&payload, "threadId", "");
+                let Some(session) = self.sessions.get(&thread_id) else {
+                    return Ok(json!(false));
+                };
+                let status = session_status(session);
+                let result = if operation == "is_busy" {
+                    status != "ended"
+                } else {
+                    status == "active"
+                };
+                Ok(json!(result))
+            }
             "get" => {
                 let thread_id = string_field(&payload, "threadId", "");
                 Ok(self.sessions.get(&thread_id).cloned().unwrap_or(Value::Null))
@@ -555,6 +568,31 @@ mod tests {
             "symbol": host_symbol, "now": 10
         }));
         assert_eq!(created["ok"], true);
+    }
+
+    #[test]
+    fn busy_and_playing_predicates_return_booleans_for_each_lifecycle_state() {
+        let mut store = CaroServiceStore::default();
+        assert_eq!(execute(&mut store, "is_busy", json!({"threadId":"missing"})), false);
+        assert_eq!(execute(&mut store, "is_playing", json!({"threadId":"missing"})), false);
+
+        let waiting = execute(&mut store, "start_pvp", json!({
+            "threadId":"predicate-room","uid":"host","name":"Host","symbol":"X","now":10
+        }));
+        assert_eq!(waiting["ok"], true);
+        assert_eq!(execute(&mut store, "is_busy", json!({"threadId":"predicate-room"})), true);
+        assert_eq!(execute(&mut store, "is_playing", json!({"threadId":"predicate-room"})), false);
+
+        let joined = execute(&mut store, "join", json!({
+            "threadId":"predicate-room","uid":"guest","name":"Guest","now":20
+        }));
+        assert_eq!(joined["ok"], true);
+        assert_eq!(execute(&mut store, "is_busy", json!({"threadId":"predicate-room"})), true);
+        assert_eq!(execute(&mut store, "is_playing", json!({"threadId":"predicate-room"})), true);
+
+        execute(&mut store, "stop", json!({"threadId":"predicate-room","now":30}));
+        assert_eq!(execute(&mut store, "is_busy", json!({"threadId":"predicate-room"})), false);
+        assert_eq!(execute(&mut store, "is_playing", json!({"threadId":"predicate-room"})), false);
     }
 
     #[test]

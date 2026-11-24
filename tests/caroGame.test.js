@@ -315,6 +315,43 @@ test("Caro lifecycle distinguishes occupied and active groups", () => {
 });
 
 
+test("Caro busy and playing guards use compact Rust boolean operations", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Caro service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const nativeCore = require("../native");
+  const original = nativeCore.tryCaroServiceOperation;
+  const operations = [];
+  nativeCore.tryCaroServiceOperation = function (operation, payload) {
+    if (operation === "is_busy" || operation === "is_playing" || operation === "get") {
+      operations.push(operation);
+    }
+    return original.call(this, operation, payload);
+  };
+
+  const threadId = "caro-boolean-guards-" + Date.now();
+  try {
+    assert.equal(game.startPvp(threadId, { uid: "host", name: "Host" }).ok, true);
+    operations.length = 0;
+
+    assert.equal(game.isBusy(threadId), true);
+    assert.equal(game.isPlaying(threadId), false);
+    assert.deepEqual(operations, ["is_busy", "is_playing"]);
+    assert.equal(operations.includes("get"), false);
+
+    game.join(threadId, "guest", "Guest");
+    operations.length = 0;
+    assert.equal(game.isPlaying(threadId), true);
+    assert.deepEqual(operations, ["is_playing"]);
+  } finally {
+    nativeCore.tryCaroServiceOperation = original;
+    game.finish(threadId);
+  }
+});
+
 test("Caro schedules human-turn and lobby deadlines from Rust tickets", () => {
   const originalSetTimeout = global.setTimeout;
   const originalClearTimeout = global.clearTimeout;

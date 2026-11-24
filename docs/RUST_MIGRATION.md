@@ -443,3 +443,10 @@ Regression test xác nhận repeated get dùng cùng object, giữ local compati
 Sau khi bỏ full `list` sau mỗi mutation, `NoituRoomService.get(threadId)` nay dùng `groupRooms -> rooms` index đã được cập nhật từ response Rust. Cache miss vẫn query Rust và cập nhật lại index; callers cần xác minh state bằng Rust có thể gọi `get(threadId, { refresh: true })`. `create/join/start/play/pass/leave/finish/stop/list` tiếp tục cập nhật hoặc refresh index ở đúng operation.
 
 Regression test đếm N-API `get`: hai lần đọc sau create không phát sinh call; một lần explicit refresh tạo đúng một call, các lần đọc sau lại dùng cache. Cùng với `46d9eef`, đường đọc/ghi của Nối Từ phòng không còn quét list hoặc đọc Rust lặp lại khi index đã đồng bộ.
+
+
+## Cập nhật 24-11-2026 — Caro trả boolean guard trực tiếp từ Rust
+
+`CaroServiceStore` bổ sung hai operation `is_busy` và `is_playing`. Native facade không còn gọi `get` và chuyển toàn bộ session JSON sang JS chỉ để kiểm tra trạng thái; Rust đọc status trong store và trả boolean trực tiếp. Logic giữ nguyên: waiting/active đều busy, chỉ active là playing, missing/ended trả false.
+
+Rust unit test khóa các trạng thái missing, waiting, active và ended. Node regression test đếm operation N-API và xác nhận guard chỉ gọi `is_busy/is_playing`, không gọi `get`. Đây là giảm serialization trên đường kiểm tra trước khi xử lý lệnh Caro.

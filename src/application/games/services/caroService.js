@@ -76,12 +76,11 @@ if (nativeCore.getCaroServiceDiagnostics().active) {
   });
 
   function isBusy(threadId) {
-    const session = get(threadId);
-    return Boolean(session && session.status !== "ended");
+    return run("is_busy", { threadId: String(threadId) }) === true;
   }
 
   function isPlaying(threadId) {
-    return get(threadId)?.status === "active";
+    return run("is_playing", { threadId: String(threadId) }) === true;
   }
 
   function startSolo(threadId, options = {}) {
