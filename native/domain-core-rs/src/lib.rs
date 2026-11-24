@@ -4346,7 +4346,7 @@ mod error_journal_redaction_tests {
 
     #[test]
     fn redacts_query_config_cookie_and_bearer_secrets() {
-        let input = "url?token=url-secret API_KEY=config-secret Cookie=session-secret Bearer abc.def.ghi";
+        let input = "url?token=url-secret API_KEY=config-secret Cookie=session-secret, Bearer abc.def.ghi";
         let output = error_journal_redact_inner(input);
         assert!(output.contains("?token=***"));
         assert!(output.contains("API_KEY=***"));
