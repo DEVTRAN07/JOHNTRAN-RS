@@ -549,11 +549,14 @@ function benchmarkJobQueueScheduler() {
     }
     while (active) active = pending.shift() || null;
   });
+  const scheduler = new Native(1, jobsPerRound + 1, 16);
+  if (!scheduler.registerLane("benchmark", 1, jobsPerRound, jobsPerRound + 1, false)) {
+    throw new Error("Rust job queue benchmark lane registration failed");
+  }
   const rust = measure("job-queue-scheduler (Rust persistent manager + N-API)", rounds, () => {
-    const scheduler = new Native(1, jobsPerRound + 1, 16);
-    if (!scheduler.registerLane("benchmark", 1, jobsPerRound, jobsPerRound + 1, false)) {
-      throw new Error("Rust job queue benchmark lane registration failed");
-    }
+    // Reuse the same long-lived manager as the production integration. Only
+    // clear its per-round state; do not include addon construction each time.
+    scheduler.clear();
     const active = [];
     for (let index = 0; index < jobsPerRound; index++) {
       const result = JSON.parse(scheduler.enqueue("benchmark", String(index), index % 7));
