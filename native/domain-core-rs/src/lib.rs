@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 mod job_queue;
 mod media_resource_limits;
+mod retry_timer;
 mod thread_queue;
 use job_queue::{job_queue_mutation_json, NativeJobQueueState};
 
@@ -4638,3 +4639,74 @@ impl NativeThreadQueueScheduler {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 }
+
+#[napi]
+pub struct NativeJobRetryScheduler {
+    state: Mutex<retry_timer::RetryTimerState>,
+}
+
+#[napi]
+impl NativeJobRetryScheduler {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self { state: Mutex::new(retry_timer::RetryTimerState::new()) }
+    }
+
+    fn validate_clock(value: f64, label: &str) -> napi::Result<u64> {
+        const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+        if !value.is_finite()
+            || value < 0.0
+            || value.fract() != 0.0
+            || value > MAX_SAFE_INTEGER
+        {
+            return Err(napi::Error::from_reason(format!(
+                "{label} must be a non-negative safe integer timestamp"
+            )));
+        }
+        Ok(value as u64)
+    }
+
+    #[napi]
+    pub fn schedule(&self, key: String, deadline_at_ms: f64) -> napi::Result<f64> {
+        let deadline = Self::validate_clock(deadline_at_ms, "retry deadline")?;
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+            .schedule(key, deadline)
+    }
+
+    #[napi]
+    pub fn cancel(&self, key: String) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).cancel(&key)
+    }
+
+    #[napi(js_name = "nextDelay")]
+    pub fn next_delay(&self, now_ms: f64) -> napi::Result<f64> {
+        let now = Self::validate_clock(now_ms, "retry scheduler clock")?;
+        Ok(self.state.lock().unwrap_or_else(|p| p.into_inner()).next_delay(now))
+    }
+
+    #[napi(js_name = "takeDue")]
+    pub fn take_due(&self, now_ms: f64) -> napi::Result<String> {
+        let now = Self::validate_clock(now_ms, "retry scheduler clock")?;
+        let due = self.state.lock().unwrap_or_else(|p| p.into_inner()).take_due(now);
+        serde_json::to_string(&Value::Array(due))
+            .map_err(|error| napi::Error::from_reason(format!(
+                "serialize due retry timers: {error}"
+            )))
+    }
+
+    #[napi]
+    pub fn len(&self) -> u32 {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    #[napi(js_name = "queuedCount")]
+    pub fn queued_count(&self) -> u32 {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).queued_count()
+    }
+
+    #[napi]
+    pub fn clear(&self) -> u32 {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clear()
+    }
+}
+

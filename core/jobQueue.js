@@ -60,9 +60,15 @@ let controlPending = 0;
 let sequence = 0;
 
 const NativeJobQueueScheduler = nativeCore.NativeJobQueueScheduler;
+const NativeJobRetryScheduler = nativeCore.NativeJobRetryScheduler;
 const nativeQueueRequested = process.env.JT_RUST_JOB_QUEUE === "1";
 let nativeQueueScheduler = null;
 let nativeQueueLastError = null;
+let nativeRetryTimerScheduler = null;
+let nativeRetryTimerLastError = null;
+let retryWakeTimer = null;
+const retryTimerJobs = new Map();
+
 if (nativeQueueRequested && typeof NativeJobQueueScheduler === "function") {
   try {
     nativeQueueScheduler = new NativeJobQueueScheduler(GLOBAL_CONCURRENCY, GLOBAL_MAX_PENDING, CONTROL_MAX_PENDING);
@@ -70,10 +76,32 @@ if (nativeQueueRequested && typeof NativeJobQueueScheduler === "function") {
     nativeQueueLastError = String(error?.stack || error?.message || error);
   }
 }
+if (nativeQueueScheduler && typeof NativeJobRetryScheduler === "function") {
+  try {
+    nativeRetryTimerScheduler = new NativeJobRetryScheduler();
+  } catch (error) {
+    nativeRetryTimerLastError = String(error?.stack || error?.message || error);
+  }
+}
 
-function disableNativeQueueScheduler(error) {
-  nativeQueueLastError = String(error?.stack || error?.message || error || "Rust job queue scheduler failed");
-  nativeQueueScheduler = null;
+function disableNativeRetryTimer(error) {
+  if (!nativeRetryTimerScheduler) return;
+  nativeRetryTimerLastError = String(error?.stack || error?.message || error || "Rust retry timer failed");
+  if (retryWakeTimer) clearTimeout(retryWakeTimer);
+  retryWakeTimer = null;
+  nativeRetryTimerScheduler = null;
+
+  // Transfer already admitted retries to ordinary timers on bridge failure.
+  const pending = [...retryTimerJobs.values()];
+  retryTimerJobs.clear();
+  for (const entry of pending) {
+    const remaining = Math.max(0, Number(entry.job.retryDeadlineAtMs || Date.now()) - Date.now());
+    entry.job.retryTimer = setTimeout(() => {
+      entry.job.retryTimer = null;
+      entry.job.retryDeadlineAtMs = null;
+      resumeRetryJob(entry.lane, entry.job);
+    }, remaining);
+  }
 }
 
 function getNativeDiagnostics() {
@@ -81,7 +109,11 @@ function getNativeDiagnostics() {
     loaded: typeof NativeJobQueueScheduler === "function",
     enabled: nativeQueueRequested,
     active: nativeQueueScheduler !== null,
-    lastError: nativeQueueLastError
+    lastError: nativeQueueLastError,
+    retryTimerLoaded: typeof NativeJobRetryScheduler === "function",
+    retryTimerActive: nativeRetryTimerScheduler !== null,
+    retryTimerPending: nativeRetryTimerScheduler ? nativeRetryTimerScheduler.len() : retryTimerJobs.size,
+    retryTimerLastError: nativeRetryTimerLastError
   };
 }
 
@@ -96,6 +128,61 @@ function callNativeScheduler(method, ...args) {
     return null;
   }
 }
+
+function resumeRetryJob(lane, job) {
+  if (!lane.retrying.has(job.id)) return;
+  lane.retrying.delete(job.id);
+  job.retryDeadlineAtMs = null;
+  job.queuedAt = Date.now();
+  insertByPriority(lane, job);
+
+  if (nativeQueueScheduler) {
+    const scheduled = callNativeScheduler("resumeRetry", String(job.id));
+    if (scheduled) {
+      startNativeJobs(scheduled.started);
+      return;
+    }
+  }
+  drainAll();
+}
+
+function rescheduleNativeRetryWakeup() {
+  if (!nativeRetryTimerScheduler) return;
+  if (retryWakeTimer) clearTimeout(retryWakeTimer);
+  retryWakeTimer = null;
+
+  try {
+    const delay = nativeRetryTimerScheduler.nextDelay(Date.now());
+    if (!Number.isFinite(delay) || delay < 0) return;
+    // Transitional bridge only: Node keeps one event-loop handle alive;
+    // Rust decides the deadline, generation, order and whether work is due.
+    retryWakeTimer = setTimeout(() => {
+      retryWakeTimer = null;
+      if (!nativeRetryTimerScheduler) return;
+
+      let due;
+      try {
+        due = JSON.parse(nativeRetryTimerScheduler.takeDue(Date.now()));
+        if (!Array.isArray(due)) throw new Error("Rust retry timer returned an invalid due list");
+      } catch (error) {
+        disableNativeRetryTimer(error);
+        return;
+      }
+
+      for (const item of due) {
+        const id = String(item?.key ?? "");
+        const entry = retryTimerJobs.get(id);
+        if (!entry) continue;
+        retryTimerJobs.delete(id);
+        resumeRetryJob(entry.lane, entry.job);
+      }
+      rescheduleNativeRetryWakeup();
+    }, Math.max(1, Math.ceil(delay)));
+  } catch (error) {
+    disableNativeRetryTimer(error);
+  }
+}
+
 
 function startNativeJobs(entries) {
   for (const entry of Array.isArray(entries) ? entries : []) {
@@ -259,23 +346,25 @@ function deferRetry(lane, job, error) {
     }
   }
 
-  // Rust owns the retrying/pending state, but Node owns the wall-clock timer.
-  // Never return before registering this timer or the Promise can remain
-  // pending forever with no event-loop handle to wake the retry.
+  // Rust owns retry deadlines and stale-ticket validation. Node retains only
+  // one wake handle so pending Promises keep the event loop alive during the
+  // compatibility period.
+  if (nativeDeferred && nativeRetryTimerScheduler) {
+    const deadlineAt = Date.now() + waitMs;
+    try {
+      nativeRetryTimerScheduler.schedule(String(job.id), deadlineAt);
+      job.retryDeadlineAtMs = deadlineAt;
+      retryTimerJobs.set(String(job.id), { lane, job });
+      rescheduleNativeRetryWakeup();
+      return nativeDeferred;
+    } catch (error) {
+      disableNativeRetryTimer(error);
+    }
+  }
+
   job.retryTimer = setTimeout(() => {
     job.retryTimer = null;
-    if (!lane.retrying.has(job.id)) return;
-    lane.retrying.delete(job.id);
-    job.queuedAt = Date.now();
-    insertByPriority(lane, job);
-    if (nativeQueueScheduler) {
-      const scheduled = callNativeScheduler("resumeRetry", String(job.id));
-      if (scheduled) {
-        startNativeJobs(scheduled.started);
-        return;
-      }
-    }
-    drainAll();
+    resumeRetryJob(lane, job);
   }, waitMs);
   return nativeDeferred;
 }
@@ -381,7 +470,8 @@ function enqueue(laneName, run, options = {}) {
     retryOn: typeof options.retryOn === "function" ? options.retryOn : null,
     queuedAt: Date.now(),
     startedAt: null,
-    retryTimer: null
+    retryTimer: null,
+    retryDeadlineAtMs: null
   };
 
   if (key) lane.inFlight.set(key, promise);

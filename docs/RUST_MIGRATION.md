@@ -197,3 +197,13 @@ Không chuyển sang module tiếp theo nếu module hiện tại làm hỏng ch
 8. Cutover sang binary Rust và gỡ Node.js/N-API chỉ sau khi đạt toàn bộ điều kiện.
 
 **Không có bước tạo bot mới, không tạo nhánh Git và không bỏ chức năng đang có. Đích duy nhất là thay dần phần thực thi của JOHNTRAN hiện tại cho đến khi bot chạy thuần Rust.**
+
+## Cập nhật 24-11-2026 — bộ hẹn giờ retry tập trung bằng Rust
+
+Đã thêm `NativeJobRetryScheduler` trong `native/domain-core-rs/src/retry_timer.rs`. Rust sở hữu deadline, generation token, heap theo thứ tự deadline, vô hiệu hóa ticket cũ sau reschedule/cancel và compact heap để metadata không tăng không giới hạn. `core/jobQueue.js` không còn tạo một Node timeout cho từng retry khi Rust queue đang hoạt động; thay vào đó mọi retry được đăng ký vào một lịch Rust và chỉ còn một Node wakeup handle để giữ event loop sống, lấy danh sách job đến hạn rồi tiếp tục Promise/callback hiện tại. Khi addon hoặc bridge lỗi, deadline còn lại được chuyển sang Node timeout để không làm Promise treo.
+
+Đây là bước chuyển tiếp có chủ đích: **quyết định deadline retry và tính hợp lệ của ticket đã nằm ở Rust; Node chỉ còn cầu đánh thức event loop và gọi callback JavaScript**. Chưa loại bỏ Node runtime và chưa đánh dấu job queue thuần Rust. Rust unit tests kiểm tra deadline ordering, early wake, cancel/reschedule, heap compaction và clear; Node regression kiểm tra retry thực tế nhiều job.
+
+Sơ đồ kiến trúc đích, luồng nhận event, thuật toán queue/retry và ranh giới tương thích tạm thời được mô tả tại [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md).
+
+Cổng tiếp theo của cụm queue: chuyển callback lifecycle/acknowledgement và cancellation token vào Rust, rồi port các cache/message state mà không thay đổi API Zalo hoặc hợp đồng command/event.

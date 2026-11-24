@@ -380,3 +380,43 @@ test("CPU-heavy built-in lanes cannot have their safe concurrency caps overridde
     );
   }
 });
+
+test("Rust retry deadline scheduler is active with the native job queue", t => {
+  const diagnostics = getNativeDiagnostics();
+  if (!diagnostics.loaded || !diagnostics.retryTimerLoaded) {
+    t.skip("Rust domain-core retry timer addon is not built");
+    return;
+  }
+  assert.equal(diagnostics.enabled, true);
+  assert.equal(diagnostics.active, true);
+  assert.equal(diagnostics.retryTimerActive, true);
+  assert.equal(diagnostics.retryTimerPending, 0);
+});
+
+test("Rust retry scheduler wakes multiple delayed jobs through one deadline queue", async t => {
+  const diagnostics = getNativeDiagnostics();
+  if (!diagnostics.retryTimerActive) {
+    t.skip("Rust retry timer scheduler is not active");
+    return;
+  }
+
+  const attempts = [0, 0, 0];
+  const jobs = attempts.map((_, index) => enqueue("test-rust-retry-batch-" + index, async () => {
+    attempts[index]++;
+    if (attempts[index] === 1) throw new Error("temporary batch retry");
+    return index;
+  }, {
+    retries: 1,
+    retryDelayMs: 70 + index * 10,
+    retryOn: error => /temporary batch retry/.test(error.message)
+  }));
+
+  const retryDeadline = Date.now() + 1_000;
+  while (getNativeDiagnostics().retryTimerPending !== 3 && Date.now() < retryDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+  assert.equal(getNativeDiagnostics().retryTimerPending, 3);
+  assert.deepEqual(await Promise.all(jobs), [0, 1, 2]);
+  assert.deepEqual(attempts, [2, 2, 2]);
+  assert.equal(getNativeDiagnostics().retryTimerPending, 0);
+});
