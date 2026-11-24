@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 mod job_queue;
 mod media_resource_limits;
+mod thread_queue;
 use job_queue::{job_queue_mutation_json, NativeJobQueueState};
 
 
@@ -4599,4 +4600,41 @@ pub fn resolve_global_job_concurrency_napi(cpu_count: f64) -> u32 {
 #[napi(js_name = "resolveWorkerPoolSize")]
 pub fn resolve_worker_pool_size_napi(requested: f64, cpu_count: f64) -> u32 {
     media_resource_limits::resolve_worker_pool_size(requested, cpu_count)
+}
+
+
+#[napi]
+pub struct NativeThreadQueueScheduler {
+    state: Mutex<thread_queue::ThreadQueueState>,
+}
+
+#[napi]
+impl NativeThreadQueueScheduler {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self { state: Mutex::new(thread_queue::ThreadQueueState::new()) }
+    }
+
+    #[napi]
+    pub fn enqueue(&self, thread_id: String, task_id: String) -> String {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+            .enqueue(thread_id, task_id)
+    }
+
+    #[napi]
+    pub fn finish(&self, task_id: String) -> String {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+            .finish(&task_id)
+    }
+
+    #[napi]
+    pub fn stats(&self) -> String {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+            .stats()
+    }
+
+    #[napi]
+    pub fn clear(&self) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
 }

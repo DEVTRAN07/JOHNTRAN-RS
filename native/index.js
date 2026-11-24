@@ -1552,6 +1552,9 @@ const nativeApi = {
   NativeJobQueueScheduler: typeof domainCoreNative.mod?.NativeJobQueueScheduler === "function"
     ? domainCoreNative.mod.NativeJobQueueScheduler
     : null,
+  NativeThreadQueueScheduler: typeof domainCoreNative.mod?.NativeThreadQueueScheduler === "function"
+    ? domainCoreNative.mod.NativeThreadQueueScheduler
+    : null,
   getAvailableCpuCount: typeof domainCoreNative.mod?.getAvailableCpuCount === "function"
     ? domainCoreNative.mod.getAvailableCpuCount
     : null,
