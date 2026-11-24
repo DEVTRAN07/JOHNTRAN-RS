@@ -4370,3 +4370,145 @@ mod error_journal_redaction_tests {
         assert_eq!(error_journal_redact_inner("normal log message"), "normal log message");
     }
 }
+
+
+// Resource alert policy extracted from the Recovery runtime. Host sampling,
+// cgroup reads, queue inspection and database inspection stay in JavaScript.
+fn recovery_policy_number(input: &Value, key: &str) -> f64 {
+    input.get(key).and_then(Value::as_f64)
+        .filter(|value| value.is_finite()).unwrap_or(0.0)
+}
+
+fn recovery_policy_strings(input: &Value, key: &str) -> Vec<String> {
+    input.get(key).and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn recovery_resource_alerts_inner(input: &Value) -> Value {
+    let cpu_percent = recovery_policy_number(input, "cpuPercent");
+    let cpu_warn = recovery_policy_number(input, "cpuWarnPercent");
+    let rss_ratio = recovery_policy_number(input, "rssRatio");
+    let rss_warn = recovery_policy_number(input, "rssWarnRatio");
+    let rss_critical = recovery_policy_number(input, "rssCriticalRatio");
+    let loop_p95 = recovery_policy_number(input, "eventLoopP95Ms");
+    let loop_warn = recovery_policy_number(input, "loopWarnMs");
+    let loop_critical = recovery_policy_number(input, "loopCriticalMs");
+    let pending = recovery_policy_number(input, "pending");
+    let max_pending = recovery_policy_number(input, "maxPending");
+    let queue_warn_ratio = recovery_policy_number(input, "queueWarnRatio");
+    let worker_pending = recovery_policy_number(input, "workerPending");
+    let worker_backlogs = recovery_policy_strings(input, "workerBacklogs");
+    let worker_circuits = recovery_policy_strings(input, "workerCircuits");
+
+    let mut alerts = Vec::<Value>::new();
+    if cpu_percent >= cpu_warn {
+        alerts.push(json!({
+            "severity": "warning",
+            "code": "cpu-high",
+            "message": "CPU tiến trình đang sử dụng cao; theo dõi thời gian kéo dài trước khi can thiệp."
+        }));
+    }
+    if rss_ratio >= rss_critical {
+        alerts.push(json!({
+            "severity": "critical",
+            "code": "memory-critical",
+            "message": "RAM tiến trình gần chạm giới hạn bộ nhớ container."
+        }));
+    } else if rss_ratio >= rss_warn {
+        alerts.push(json!({
+            "severity": "warning",
+            "code": "memory-high",
+            "message": "RAM tiến trình đang sử dụng cao so với giới hạn container."
+        }));
+    }
+    if loop_p95 >= loop_critical {
+        alerts.push(json!({
+            "severity": "critical",
+            "code": "event-loop-critical",
+            "message": "Event loop bị nghẽn nghiêm trọng."
+        }));
+    } else if loop_p95 >= loop_warn {
+        alerts.push(json!({
+            "severity": "warning",
+            "code": "event-loop-slow",
+            "message": "Event loop đang có độ trễ cao."
+        }));
+    }
+    if max_pending > 0.0 && pending >= max_pending * queue_warn_ratio {
+        alerts.push(json!({
+            "severity": "warning",
+            "code": "job-queue-backlog",
+            "message": "Hàng đợi tác vụ gần chạm giới hạn; hệ thống đang áp dụng backpressure."
+        }));
+    }
+    if !worker_backlogs.is_empty() {
+        alerts.push(json!({
+            "severity": "warning",
+            "code": "worker-queue-backlog",
+            "message": "Một hoặc nhiều worker queue gần chạm giới hạn.",
+            "pools": worker_backlogs
+        }));
+    }
+    if !worker_circuits.is_empty() {
+        alerts.push(json!({
+            "severity": "warning",
+            "code": "worker-circuit-open",
+            "message": "Một số worker pool đang tạm nghỉ để tránh vòng lặp crash.",
+            "pools": worker_circuits
+        }));
+    }
+    if worker_pending > 0.0 {
+        alerts.push(json!({
+            "severity": "info",
+            "code": "worker-queue-pending",
+            "message": "Có tác vụ đang chờ worker.",
+            "pending": worker_pending
+        }));
+    }
+    Value::Array(alerts)
+}
+
+#[napi]
+pub fn recovery_resource_alerts(input_json: String) -> napi::Result<String> {
+    let input: Value = serde_json::from_str(&input_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid recovery policy input: {error}")))?;
+    Ok(recovery_resource_alerts_inner(&input).to_string())
+}
+
+#[cfg(test)]
+mod recovery_resource_policy_tests {
+    use super::*;
+
+    #[test]
+    fn builds_cpu_memory_event_loop_and_queue_alerts_in_legacy_order() {
+        let input = json!({
+            "cpuPercent": 95.0, "cpuWarnPercent": 85.0,
+            "rssRatio": 0.95, "rssWarnRatio": 0.8, "rssCriticalRatio": 0.92,
+            "eventLoopP95Ms": 1200.0, "loopWarnMs": 250.0, "loopCriticalMs": 1000.0,
+            "pending": 90.0, "maxPending": 100.0, "queueWarnRatio": 0.75,
+            "workerBacklogs": ["image"], "workerCircuits": ["video"], "workerPending": 3.0
+        });
+        let alerts = recovery_resource_alerts_inner(&input);
+        let items = alerts.as_array().unwrap();
+        let codes: Vec<&str> = items.iter().filter_map(|item| item["code"].as_str()).collect();
+        assert_eq!(codes, vec![
+            "cpu-high", "memory-critical", "event-loop-critical", "job-queue-backlog",
+            "worker-queue-backlog", "worker-circuit-open", "worker-queue-pending"
+        ]);
+        assert_eq!(items[4]["pools"], json!(["image"]));
+        assert_eq!(items[6]["pending"], json!(3.0));
+    }
+
+    #[test]
+    fn does_not_emit_alerts_below_thresholds() {
+        let input = json!({
+            "cpuPercent": 10.0, "cpuWarnPercent": 85.0,
+            "rssRatio": 0.2, "rssWarnRatio": 0.8, "rssCriticalRatio": 0.92,
+            "eventLoopP95Ms": 1.0, "loopWarnMs": 250.0, "loopCriticalMs": 1000.0,
+            "pending": 0.0, "maxPending": 100.0, "queueWarnRatio": 0.75,
+            "workerBacklogs": [], "workerCircuits": [], "workerPending": 0.0
+        });
+        assert_eq!(recovery_resource_alerts_inner(&input), json!([]));
+    }
+}

@@ -209,6 +209,40 @@ function getAvatarParserDiagnostics() {
 }
 
 
+let recoveryPolicyLastError = null;
+
+function tryRecoveryResourceAlerts(input) {
+  if (!domainCoreNative.ok) return { used: false, value: null };
+  const policy = domainCoreNative.mod.recovery_resource_alerts ||
+    domainCoreNative.mod.recoveryResourceAlerts;
+  if (typeof policy !== "function") {
+    recoveryPolicyLastError = "Rust recovery resource-policy export is missing";
+    return { used: false, value: null };
+  }
+  try {
+    const value = policy(String(input ?? ""));
+    recoveryPolicyLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    recoveryPolicyLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getRecoveryPolicyDiagnostics() {
+  const policy = domainCoreNative.ok
+    ? domainCoreNative.mod.recovery_resource_alerts ||
+      domainCoreNative.mod.recoveryResourceAlerts
+    : null;
+  return {
+    loaded: domainCoreNative.ok,
+    enabled: process.env.JT_RUST_RECOVERY_POLICY === "1",
+    active: process.env.JT_RUST_RECOVERY_POLICY === "1" && typeof policy === "function",
+    lastError: recoveryPolicyLastError,
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
+
 let errorJournalLastError = null;
 
 function tryErrorJournalRedact(input) {
@@ -1493,6 +1527,8 @@ const nativeApi = {
   getAvatarParserDiagnostics,
   tryErrorJournalRedact,
   getErrorJournalDiagnostics,
+  tryRecoveryResourceAlerts,
+  getRecoveryPolicyDiagnostics,
   tryStorageSchemaOperation,
   getStorageSchemaDiagnostics,
   NativeJsonStoreWriter: typeof domainCoreNative.mod?.NativeJsonStoreWriter === "function"
