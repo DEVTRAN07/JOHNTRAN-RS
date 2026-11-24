@@ -4985,6 +4985,12 @@ impl NativeThreadQueueScheduler {
     }
 
     #[napi]
+    pub fn cancel(&self, task_id: String) -> String {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+            .cancel(&task_id)
+    }
+
+    #[napi]
     pub fn stats(&self) -> String {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
             .stats()

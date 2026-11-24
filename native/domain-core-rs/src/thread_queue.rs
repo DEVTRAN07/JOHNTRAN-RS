@@ -88,6 +88,57 @@ impl ThreadQueueState {
         }
     }
 
+    pub(super) fn cancel(&mut self, task_id: &str) -> String {
+        let Some(thread_id) = self.task_threads.get(task_id).cloned() else {
+            return json!({
+                "ok": false,
+                "canceled": false,
+                "reason": "unknown-task"
+            }).to_string();
+        };
+
+        let empty_lane = {
+            let Some(lane) = self.lanes.get_mut(&thread_id) else {
+                return json!({
+                    "ok": false,
+                    "canceled": false,
+                    "reason": "thread-lane-missing"
+                }).to_string();
+            };
+
+            if lane.active.as_deref() == Some(task_id) {
+                return json!({
+                    "ok": true,
+                    "canceled": false,
+                    "reason": "task-running",
+                    "threadId": thread_id
+                }).to_string();
+            }
+
+            let Some(index) = lane.pending.iter().position(|pending| pending == task_id) else {
+                return json!({
+                    "ok": false,
+                    "canceled": false,
+                    "reason": "task-not-pending"
+                }).to_string();
+            };
+
+            let _ = lane.pending.remove(index);
+            lane.active.is_none() && lane.pending.is_empty()
+        };
+
+        self.task_threads.remove(task_id);
+        if empty_lane {
+            self.lanes.remove(&thread_id);
+        }
+
+        json!({
+            "ok": true,
+            "canceled": true,
+            "threadId": thread_id
+        }).to_string()
+    }
+
     pub(super) fn stats(&self) -> String {
         let active = self.lanes.values().filter(|lane| lane.active.is_some()).count();
         let pending: usize = self.lanes.values().map(|lane| lane.pending.len()).sum();
@@ -168,6 +219,49 @@ mod tests {
         let unknown = parse(&state.finish("missing"));
         assert_eq!(unknown["reason"], "unknown-task");
         assert_eq!(parse(&state.finish("first"))["started"], "second");
+    }
+
+    #[test]
+    fn cancel_removes_only_the_requested_pending_task_and_preserves_fifo() {
+        let mut state = ThreadQueueState::new();
+        state.enqueue("group".into(), "active".into());
+        state.enqueue("group".into(), "cancel-me".into());
+        state.enqueue("group".into(), "next".into());
+
+        let canceled = parse(&state.cancel("cancel-me"));
+        assert_eq!(canceled["ok"], true);
+        assert_eq!(canceled["canceled"], true);
+        assert_eq!(parse(&state.stats())["totalTasks"], 2);
+        assert_eq!(parse(&state.finish("active"))["started"], "next");
+        assert_eq!(parse(&state.finish("next"))["ok"], true);
+        assert_eq!(parse(&state.stats())["threads"], 0);
+    }
+
+    #[test]
+    fn active_and_unknown_tasks_are_never_reported_as_canceled() {
+        let mut state = ThreadQueueState::new();
+        state.enqueue("group".into(), "active".into());
+
+        let active = parse(&state.cancel("active"));
+        assert_eq!(active["ok"], true);
+        assert_eq!(active["canceled"], false);
+        assert_eq!(active["reason"], "task-running");
+
+        let unknown = parse(&state.cancel("missing"));
+        assert_eq!(unknown["ok"], false);
+        assert_eq!(unknown["canceled"], false);
+        assert_eq!(unknown["reason"], "unknown-task");
+        assert_eq!(parse(&state.stats())["totalTasks"], 1);
+    }
+
+    #[test]
+    fn canceled_task_id_can_be_reused_after_removal() {
+        let mut state = ThreadQueueState::new();
+        state.enqueue("group".into(), "active".into());
+        state.enqueue("group".into(), "reusable".into());
+        assert_eq!(parse(&state.cancel("reusable"))["canceled"], true);
+        assert_eq!(parse(&state.enqueue("group".into(), "reusable".into()))["accepted"], true);
+        assert_eq!(parse(&state.finish("active"))["started"], "reusable");
     }
 
     #[test]

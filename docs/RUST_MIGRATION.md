@@ -299,3 +299,12 @@ Thêm crate N-API độc lập native/zalo-wire-rs. Với frame AES-GCM (encrypt
 SDK truyền decoder theo option của client. Nếu addon không build được, bị tắt bằng JT_RUST_ZALO_WIRE=0, hoặc Rust decoder trả lỗi, SDK quay về WebCrypto/zlib hiện có. CI có fixture AES-GCM tạo từ Node, so sánh Rust/JS cho payload nén và không nén, kiểm tra tag xác thực sai và giới hạn giải nén. Các phase ws-decode-rust, ws-aes-gcm, ws-inflate, ws-json-big-parse được ghi vào metrics SDK.
 
 Đây là bước chuyển mật mã/giải nén WebSocket, chưa phải toàn bộ WebSocket client: Node vẫn sở hữu socket, reconnect, JSONBig và dispatch. Hiệu quả dưới 1 giây vẫn cần đo trên Termux và mạng Zalo thật.
+
+
+## Cập nhật 24-11-2026 — Rust sở hữu hủy tác vụ đang chờ trong per-thread FIFO
+
+`NativeThreadQueueScheduler.cancel(taskId)` được bổ sung. Rust xác định trạng thái active/pending và chỉ xóa tác vụ còn nằm trong hàng chờ; tác vụ đã chạy trả về `task-running` và không bị báo hủy giả. Task ID được giải phóng sau khi hủy để có thể tái sử dụng, các tác vụ còn lại vẫn giữ FIFO.
+
+Adapter `src/application/events/threadQueue.js` hỗ trợ thêm `promise.cancel(reason)` và tùy chọn `{ signal: AbortSignal }`. Khi một tác vụ còn pending bị hủy, Promise bị reject với `AbortError`, callback bị loại khỏi mirror JS và lane tiếp tục chạy bình thường. Signal đã abort trước khi enqueue không tạo lane. Callback đang chạy vẫn do Node thực thi và không thể bị dừng cưỡng bức; đây là ranh giới tương thích được giữ rõ ràng để không làm hỏng I/O hiện hữu.
+
+Rust unit tests bao phủ hủy giữa FIFO, không hủy tác vụ active/unknown và tái sử dụng task ID. Node regression bao phủ cancel trực tiếp, AbortSignal, pre-aborted signal và đảm bảo callback đang chạy hoàn tất bình thường. Bước kế tiếp của queue là đưa callback acknowledgement/lifecycle và cancellation token hợp tác vào hợp đồng handler Rust trước khi gỡ callback Map/Promise adapter.

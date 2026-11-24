@@ -80,9 +80,91 @@ test("per-thread scheduler drains a burst without overlapping callbacks", async 
 
   const diagnostics = getNativeDiagnostics();
   if (diagnostics.active) {
+    assert.equal(diagnostics.cancelSupported, true);
     assert.equal(diagnostics.queuedThreads, 0);
     assert.equal(diagnostics.queuedTasks, 0);
   }
+});
+
+test("queued task cancellation preserves the active task and remaining FIFO order", async () => {
+  let releaseFirst;
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+  const order = [];
+  const threadId = "thread-queue-cancel";
+
+  const first = runThreadQueue(threadId, async () => {
+    order.push("first-start");
+    await gate;
+    order.push("first-end");
+  });
+  const canceled = runThreadQueue(threadId, async () => {
+    order.push("must-not-run");
+  });
+  const last = runThreadQueue(threadId, async () => {
+    order.push("last");
+    return "done";
+  });
+
+  assert.equal(canceled.cancel("caller canceled pending work"), true);
+  await assert.rejects(canceled, {
+    name: "AbortError",
+    message: "caller canceled pending work"
+  });
+  assert.equal(canceled.cancel("duplicate cancel"), false);
+
+  releaseFirst();
+  await Promise.all([first, last]);
+  assert.deepEqual(order, ["first-start", "first-end", "last"]);
+  assert.equal(queues.has(threadId), false);
+});
+
+test("AbortSignal cancels queued work while preserving the active callback", async () => {
+  const controller = new AbortController();
+  let releaseFirst;
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+  const threadId = "thread-queue-abort-signal";
+
+  const first = runThreadQueue(threadId, async () => {
+    await gate;
+  });
+  let skipped = false;
+  const queued = runThreadQueue(threadId, async () => {
+    skipped = true;
+  }, { signal: controller.signal });
+
+  controller.abort("no longer needed");
+  await assert.rejects(queued, { name: "AbortError", message: "no longer needed" });
+  releaseFirst();
+  await first;
+  assert.equal(skipped, false);
+  assert.equal(queues.has(threadId), false);
+});
+
+test("already-aborted signal rejects before allocating a thread lane", async () => {
+  const controller = new AbortController();
+  controller.abort("expired before enqueue");
+  await assert.rejects(
+    runThreadQueue("thread-queue-pre-aborted", async () => {}, { signal: controller.signal }),
+    { name: "AbortError", message: "expired before enqueue" }
+  );
+  assert.equal(queues.has("thread-queue-pre-aborted"), false);
+});
+
+test("cancel returns false for a task whose callback is already running", async () => {
+  let release;
+  let markStarted;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const active = runThreadQueue("thread-queue-running-cancel", async () => {
+    markStarted();
+    await gate;
+    return "completed";
+  });
+
+  await started;
+  assert.equal(active.cancel("cannot interrupt active callback"), false);
+  release();
+  assert.equal(await active, "completed");
 });
 
 test("invalid queue calls reject without creating a lane", async () => {
