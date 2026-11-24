@@ -789,3 +789,44 @@ test("Tiến Lên adapter skips unchanged room writebacks but syncs legacy objec
     game.removeRoom(threadId);
   }
 });
+
+
+test("Tiến Lên busy guard reuses synchronized room status without a second native call", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const nativeCore = require("../native");
+  const original = nativeCore.tryTlmnServiceOperation;
+  const operations = [];
+  nativeCore.tryTlmnServiceOperation = function (operation, payload) {
+    if (operation === "get" || operation === "replace" || operation === "is_busy") {
+      operations.push(operation);
+    }
+    return original.call(this, operation, payload);
+  };
+
+  const threadId = "tlmn-busy-cache-" + Date.now();
+  try {
+    const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+      bet: 1_000,
+      now: 1_000
+    });
+    assert.equal(created.ok, true);
+
+    operations.length = 0;
+    assert.equal(game.isBusy(threadId), true);
+    assert.deepEqual(operations, [], "a clean cached room needs no native is_busy/get/replace");
+
+    const room = game.get(threadId);
+    room.status = "finished"; // Legacy integrations can still mutate the shared room object.
+    operations.length = 0;
+    assert.equal(game.isBusy(threadId), false);
+    assert.deepEqual(operations, ["replace"], "legacy mutation is synchronized once; is_busy is not called");
+  } finally {
+    nativeCore.tryTlmnServiceOperation = original;
+    game.removeRoom(threadId);
+  }
+});

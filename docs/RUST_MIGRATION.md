@@ -450,3 +450,10 @@ Regression test đếm N-API `get`: hai lần đọc sau create không phát sin
 `CaroServiceStore` bổ sung hai operation `is_busy` và `is_playing`. Native facade không còn gọi `get` và chuyển toàn bộ session JSON sang JS chỉ để kiểm tra trạng thái; Rust đọc status trong store và trả boolean trực tiếp. Logic giữ nguyên: waiting/active đều busy, chỉ active là playing, missing/ended trả false.
 
 Rust unit test khóa các trạng thái missing, waiting, active và ended. Node regression test đếm operation N-API và xác nhận guard chỉ gọi `is_busy/is_playing`, không gọi `get`. Đây là giảm serialization trên đường kiểm tra trước khi xử lý lệnh Caro.
+
+
+## Cập nhật 24-11-2026 — Tiến Lên bỏ N-API round-trip thứ hai trong busy guard
+
+`tlmnRustAdapter.isBusy()` vẫn gọi `syncRoom()` trước để bảo đảm mutation trực tiếp từ các caller legacy được ghi về Rust. Sau khi sync, kết quả `room.status !== "finished"` chính là cùng rule `room_busy` trong Rust; không cần thêm một operation `is_busy` chỉ để đọc lại boolean. Khi room không đổi, fingerprint làm `syncRoom` no-op và toàn bộ guard chỉ dùng cache. Khi room bị caller sửa trực tiếp, adapter gửi đúng một `replace` rồi đánh giá snapshot vừa đồng bộ.
+
+Regression test đếm operation: cache sạch có 0 lần `get/replace/is_busy`; mutation legacy có đúng một `replace`, không gọi `is_busy`.

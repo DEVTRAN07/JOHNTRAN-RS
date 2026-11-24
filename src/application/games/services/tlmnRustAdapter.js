@@ -397,8 +397,8 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     const key = String(threadId || "");
     const room = get(key);
     if (!room) return false;
-    syncRoom(room);
-    return Boolean(invoke("is_busy", { threadId: key }));
+    const synchronized = syncRoom(room);
+    return Boolean(synchronized && synchronized.status !== "finished");
   }
 
   function clearTimer(threadId) {
