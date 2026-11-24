@@ -7,6 +7,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
   const timerScheduler = createSharedGameTimerScheduler("tlmn", nativeCore);
   const timers = timerScheduler.timers;
   const legacyRemoveRoom = legacy.removeRoom;
+  const syncedRoomFingerprints = new WeakMap();
 
   function diagnostics() {
     return nativeCore.getTlmnServiceDiagnostics?.() || { active: false };
@@ -42,6 +43,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     if (old && String(old.id) !== code) roomsByCode.delete(String(old.id));
     roomsByGroup.set(key, room);
     if (code) roomsByCode.set(code, room);
+    syncedRoomFingerprints.set(room, stableJson(toWireRoom(room)));
     return room;
   }
 
@@ -124,7 +126,11 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     if (!room || typeof room !== "object") return null;
     const key = String(room.threadId || "");
     if (!key) return null;
-    invoke("replace", { threadId: key, room: toWireRoom(room) });
+    const wireRoom = toWireRoom(room);
+    const fingerprint = stableJson(wireRoom);
+    if (syncedRoomFingerprints.get(room) === fingerprint) return room;
+    invoke("replace", { threadId: key, room: wireRoom });
+    syncedRoomFingerprints.set(room, stableJson(toWireRoom(room)));
     return room;
   }
 

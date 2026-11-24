@@ -745,3 +745,47 @@ test("Tiến Lên turn and lobby deadlines are issued and validated by Rust", t 
   }
 });
 
+
+
+test("Tiến Lên adapter skips unchanged room writebacks but syncs legacy object mutations", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Tiến Lên service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const nativeCore = require("../native");
+  const original = nativeCore.tryTlmnServiceOperation;
+  let replacements = 0;
+  nativeCore.tryTlmnServiceOperation = function (operation, payload) {
+    if (operation === "replace") replacements++;
+    return original.call(this, operation, payload);
+  };
+
+  const threadId = "tlmn-rust-writeback-cache-" + Date.now();
+  const code = "W" + String(Date.now()).slice(-4);
+  try {
+    const created = game.create(threadId, { uid: "p1", name: "Player 1" }, {
+      code,
+      gameToken: "tlmn-writeback-" + threadId,
+      bet: 5_000,
+      mode: "nhatnhi",
+      now: 1_000
+    });
+    assert.equal(created.ok, true);
+    const room = created.state;
+
+    game.snapshot(room);
+    game.snapshot(room);
+    assert.equal(replacements, 0, "unchanged rooms must not be serialized back to Rust");
+
+    room.players[0].name = "Updated Player";
+    game.snapshot(room);
+    assert.equal(replacements, 1, "a legacy direct mutation must be synchronized once");
+    game.snapshot(room);
+    assert.equal(replacements, 1, "the synchronized snapshot must become clean");
+  } finally {
+    nativeCore.tryTlmnServiceOperation = original;
+    game.removeRoom(threadId);
+  }
+});

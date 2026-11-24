@@ -364,3 +364,40 @@ test("Sâm Rust service parses move text and preserves parser errors", t => {
   assert.equal(room.turnUid, "p2");
   game.removeRoom(threadId);
 });
+
+
+test("Sâm adapter skips unchanged room writebacks but syncs legacy object mutations", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Sâm service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const nativeCore = require("../native");
+  const original = nativeCore.trySamServiceOperation;
+  let replacements = 0;
+  nativeCore.trySamServiceOperation = function (operation, payload) {
+    if (operation === "replace") replacements++;
+    return original.call(this, operation, payload);
+  };
+
+  const threadId = "sam-rust-writeback-cache-" + Date.now();
+  try {
+    const created = game.create(threadId, { uid: "p1", name: "Player 1" });
+    assert.equal(created.ok, true);
+    const room = created.state;
+
+    game.snapshot(room);
+    game.snapshot(room);
+    assert.equal(replacements, 0, "unchanged rooms must not be serialized back to Rust");
+
+    room.players[0].name = "Updated Player";
+    game.snapshot(room);
+    assert.equal(replacements, 1, "a legacy direct mutation must be synchronized once");
+    game.snapshot(room);
+    assert.equal(replacements, 1, "the synchronized snapshot must become clean");
+  } finally {
+    nativeCore.trySamServiceOperation = original;
+    game.removeRoom(threadId);
+  }
+});

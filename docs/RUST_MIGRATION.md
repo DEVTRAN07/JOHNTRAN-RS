@@ -396,3 +396,10 @@ Giữ nguyên API `rooms/groupRooms`, object hydration Map/Set và response củ
 Nhánh native của `caroService.js` không còn giữ `sessions: Map`, không còn `cacheSession/syncSessionResult` và không quét `list` lúc khởi động. `CaroServiceStore` là nguồn session duy nhất; `get/has/set/delete/clear/values/keys/entries/forEach/size` được giữ qua một Map-compatible facade gọi trực tiếp các operation Rust `get/import/finish/clear/list`. Nhánh fallback khi addon tắt vẫn dùng Map JS như trước.
 
 Thêm Rust regression cho import/get/list/delete/clear và Node regression xác nhận native branch không phải Map nhưng API cũ `sessions.get/has` vẫn đọc đúng trạng thái, các thao tác start/join/move/finish không gọi `list` toàn bộ. Điều này xóa một bản copy session và bỏ lần full session serialization lúc bot khởi tạo.
+
+
+## Cập nhật 24-11-2026 — bỏ N-API replace lặp lại cho snapshot Sâm/Tiến Lên
+
+Adapter Sâm và Tiến Lên fingerprint wire snapshot cuối cùng đã được Rust xác nhận bằng `WeakMap` theo object room. `snapshot()/syncRoom()` chỉ gọi `replace` khi dữ liệu room thực sự thay đổi; các lời gọi lặp không còn JSON serialize, lock và ghi cùng một trạng thái vào Rust. Khi caller cũ thay đổi trực tiếp player, Set `passed`, metadata hoặc nested state, fingerprint sẽ khác và adapter vẫn gửi bản cập nhật cho Rust một lần.
+
+Không thay đổi public API, object identity, Map/Set tương thích hoặc state machine Rust. Regression tests đếm `replace`: hai snapshot liên tiếp không đổi bằng 0 lần ghi; sửa trực tiếp player rồi snapshot cần đúng 1 lần ghi, snapshot tiếp theo lại thành no-op.

@@ -23,6 +23,7 @@ const MOVE_TIMEOUT_MS = 60 * 1000;
 const LOBBY_TIMEOUT_MS = 5 * 60 * 1000;
 const roomsByThread = new Map();
 const roomsByCode = new Map();
+const syncedRoomFingerprints = new WeakMap();
 const timerScheduler = createSharedGameTimerScheduler("sam", nativeCore);
 const timers = timerScheduler.timers;
 
@@ -60,6 +61,7 @@ function cacheRoom(room) {
   if (existing && String(existing.id) !== code) roomsByCode.delete(String(existing.id));
   roomsByThread.set(key, room);
   if (code) roomsByCode.set(code, room);
+  syncedRoomFingerprints.set(room, JSON.stringify(toWireRoom(room)));
   return room;
 }
 
@@ -132,7 +134,10 @@ function syncRoom(room) {
   if (!room || typeof room !== "object") return null;
   const key = String(room.threadId || "");
   if (!key) return null;
-  const result = invoke("replace", { threadId: key, room: toWireRoom(room) });
+  const wireRoom = toWireRoom(room);
+  const fingerprint = JSON.stringify(wireRoom);
+  if (syncedRoomFingerprints.get(room) === fingerprint) return room;
+  const result = invoke("replace", { threadId: key, room: wireRoom });
   return applyRoom(result?.room || room, room);
 }
 
