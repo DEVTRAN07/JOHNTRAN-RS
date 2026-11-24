@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 mod job_queue;
+mod media_resource_limits;
 use job_queue::{job_queue_mutation_json, NativeJobQueueState};
 
 
@@ -4573,3 +4574,29 @@ impl NativeJobQueueScheduler {
 }
 
  
+
+
+#[napi(js_name = "getAvailableCpuCount")]
+pub fn get_available_cpu_count_napi() -> u32 {
+    media_resource_limits::get_available_cpu_count()
+}
+
+#[napi(js_name = "resolveFfmpegThreads")]
+pub fn resolve_ffmpeg_threads_napi(requested: f64, cpu_count: f64) -> u32 {
+    media_resource_limits::resolve_ffmpeg_threads(requested, cpu_count)
+}
+
+#[napi(js_name = "resolveHeavyMediaConcurrency")]
+pub fn resolve_heavy_media_concurrency_napi(cpu_count: f64) -> u32 {
+    media_resource_limits::resolve_heavy_media_concurrency(cpu_count)
+}
+
+#[napi(js_name = "resolveGlobalJobConcurrency")]
+pub fn resolve_global_job_concurrency_napi(cpu_count: f64) -> u32 {
+    media_resource_limits::resolve_global_job_concurrency(cpu_count)
+}
+
+#[napi(js_name = "resolveWorkerPoolSize")]
+pub fn resolve_worker_pool_size_napi(requested: f64, cpu_count: f64) -> u32 {
+    media_resource_limits::resolve_worker_pool_size(requested, cpu_count)
+}

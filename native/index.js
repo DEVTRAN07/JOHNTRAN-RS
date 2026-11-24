@@ -1552,6 +1552,21 @@ const nativeApi = {
   NativeJobQueueScheduler: typeof domainCoreNative.mod?.NativeJobQueueScheduler === "function"
     ? domainCoreNative.mod.NativeJobQueueScheduler
     : null,
+  getAvailableCpuCount: typeof domainCoreNative.mod?.getAvailableCpuCount === "function"
+    ? domainCoreNative.mod.getAvailableCpuCount
+    : null,
+  resolveFfmpegThreads: typeof domainCoreNative.mod?.resolveFfmpegThreads === "function"
+    ? domainCoreNative.mod.resolveFfmpegThreads
+    : null,
+  resolveHeavyMediaConcurrency: typeof domainCoreNative.mod?.resolveHeavyMediaConcurrency === "function"
+    ? domainCoreNative.mod.resolveHeavyMediaConcurrency
+    : null,
+  resolveGlobalJobConcurrency: typeof domainCoreNative.mod?.resolveGlobalJobConcurrency === "function"
+    ? domainCoreNative.mod.resolveGlobalJobConcurrency
+    : null,
+  resolveWorkerPoolSize: typeof domainCoreNative.mod?.resolveWorkerPoolSize === "function"
+    ? domainCoreNative.mod.resolveWorkerPoolSize
+    : null,
   tryRequesterOperation,
   getRequesterGreetingDiagnostics,
   tryAntiProtectionOperation,

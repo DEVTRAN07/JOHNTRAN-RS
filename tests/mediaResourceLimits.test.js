@@ -52,3 +52,24 @@ test("heavy media concurrency leaves CPU capacity for the Zalo listener", () => 
   assert.equal(resolveHeavyMediaConcurrency(4), 2);
   assert.ok(getAvailableCpuCount() >= 1);
 });
+
+
+test("Rust resource policy addon is exposed through the existing native bridge", t => {
+  const native = require("../native");
+  if (typeof native.getAvailableCpuCount !== "function" ||
+      typeof native.resolveFfmpegThreads !== "function" ||
+      typeof native.resolveHeavyMediaConcurrency !== "function" ||
+      typeof native.resolveGlobalJobConcurrency !== "function" ||
+      typeof native.resolveWorkerPoolSize !== "function") {
+    t.skip("Rust domain addon is not built in this environment");
+    return;
+  }
+
+  assert.ok(native.getAvailableCpuCount() >= 1);
+  assert.equal(native.resolveFfmpegThreads(4, 2), 1);
+  assert.equal(native.resolveFfmpegThreads(4, 8), 4);
+  assert.equal(native.resolveHeavyMediaConcurrency(2), 1);
+  assert.equal(native.resolveHeavyMediaConcurrency(4), 2);
+  assert.equal(native.resolveGlobalJobConcurrency(5), 4);
+  assert.equal(native.resolveWorkerPoolSize(8, 8), 4);
+});
