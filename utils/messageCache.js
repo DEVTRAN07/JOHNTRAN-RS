@@ -373,10 +373,6 @@ function createNativeCacheMutationQueue(writer, options = {}) {
         return rustQueue ? rustQueue.len() : fallbackPending.size;
     }
 
-    function hasPending(key) {
-        return rustQueue ? rustQueue.contains(String(key)) : fallbackPending.has(String(key));
-    }
-
     function enqueueMutation(operation, key, value, front = false) {
         const normalizedKey = String(key);
         if (rustQueue) {
@@ -539,6 +535,9 @@ function createNativeCacheMutationQueue(writer, options = {}) {
 
     return { enqueue, flush, stats };
 }
+
+const nativeCacheMutations = createNativeCacheMutationQueue(cachePersistenceWriter);
+
 function mirrorCacheMutations(cache) {
     return new Proxy(cache, {
         set(target, key, value) {
