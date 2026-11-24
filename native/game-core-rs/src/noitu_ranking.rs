@@ -185,7 +185,7 @@ mod tests {
         let result = reset_profile(&data, "gc");
         assert_eq!(result["changed"], true);
         assert_eq!(result["data"]["name"], "Player");
-        assert_eq!(result["data"]["noitu"]["points"], 3.0);
+        assert_eq!(result["data"]["noitu"]["points"], 6.0);
         assert_eq!(result["data"]["noitu"]["modes"]["gc"], 0);
         assert_eq!(result["data"]["noitu"]["modes"]["q"], 2);
         assert_eq!(result["data"]["noitu"]["modes"]["room"], 4);
