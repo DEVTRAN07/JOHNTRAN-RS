@@ -347,3 +347,10 @@ Plugin JS không còn tự so sánh `remainingMs`/`processing` để quyết đ�
 Thêm operation `solo_start_turn`: Rust tăng generation/token, ghi startedAt/endsAt và trả luôn `sleepy/afraid/expiry` stage deadlines trong cùng transition. Adapter `beginSoloTurnWithSchedule` áp dụng session mirror nhưng không gọi N-API lần thứ hai để tính stage. Plugin Solo dùng kết quả trả về trực tiếp. API cũ `beginSoloTurn/getSoloTurnDeadlines` vẫn được giữ cho caller tương thích.
 
 Ở callback expiry, plugin chỉ kiểm tra identity của session/prompt trong JS rồi gọi `solo_expiry_decision`, vốn tự xác minh token trong Rust. Không còn gọi `checkSoloTurn` rồi lại gọi một N-API expiry check thứ hai cho cùng callback. Nhờ vậy mỗi lần expiry chỉ cần một lần state validation qua N-API.
+
+
+## Cập nhật 24-11-2026 — Sâm previous-winner state chuyển hoàn toàn về Rust
+
+Adapter `samRustAdapter.js` không còn giữ Map `previousWinners` hoặc tự cập nhật winner sau từng thao tác. Tất cả đường kết thúc ván (đánh hết bài, báo Sâm/thắng trắng, timeout, rời bàn/forfeit và finish tường minh) tiếp tục ghi winner vào `SamServiceStore`; thao tác tạo phòng mới lấy previous winner trực tiếp từ Rust. `options.previousWinnerUid` vẫn được chấp nhận như override tường minh từ caller, không còn là nguồn mirror nội bộ.
+
+Rust restore cũng khôi phục previous winner từ phòng đã kết thúc (ưu tiên `winnerUid`, fallback `settlement.winnerUid`). Vì vậy sau process restart, khi snapshot phòng finished được nạp lại, round kế tiếp vẫn chọn người thắng trước làm người đi đầu mà không cần Map của Node. Bổ sung Rust regression test mô phỏng store cũ → serialize → store Rust mới → restore → create/start round kế tiếp; kiểm tra first-player thực tế.

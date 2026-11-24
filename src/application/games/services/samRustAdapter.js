@@ -25,7 +25,6 @@ const roomsByThread = new Map();
 const roomsByCode = new Map();
 const timerScheduler = createSharedGameTimerScheduler("sam", nativeCore);
 const timers = timerScheduler.timers;
-const previousWinners = new Map();
 
 function diagnostics() {
   return nativeCore.getSamServiceDiagnostics?.() || { active: false };
@@ -149,7 +148,8 @@ function create(threadId, owner, options = {}) {
   if (!key || !uid) return { ok: false, code: "INVALID_INPUT" };
   const id = options.id == null ? "" : String(options.id).trim();
   const gameToken = String(options.gameToken || "");
-  const previousWinnerUid = String(options.previousWinnerUid || previousWinners.get(key) || "");
+  // Rust owns the previous-winner history; keep only an explicit caller override here.
+  const previousWinnerUid = String(options.previousWinnerUid || "");
   const now = Number(options.now) || Date.now();
   const result = invoke("create", {
     threadId: key,
@@ -162,7 +162,6 @@ function create(threadId, owner, options = {}) {
   });
   if (result?.ok && result.state) {
     const state = applyRoom(result.state);
-    if (state?.winnerUid) previousWinners.set(key, String(state.winnerUid));
     return { ...result, state };
   }
   return result;
@@ -235,7 +234,6 @@ function start(threadId, uid, random) {
       now: Date.now()
     });
     const applied = applyOperationResult(legacyResult, current);
-    if (applied?.state?.winnerUid) previousWinners.set(key, String(applied.state.winnerUid));
     return applied;
   }
 
@@ -257,7 +255,6 @@ function start(threadId, uid, random) {
 
   const result = invoke("deal_and_start", payload);
   const applied = applyOperationResult(result, current);
-  if (applied?.state?.winnerUid) previousWinners.set(key, String(applied.state.winnerUid));
   return applied;
 }
 
@@ -279,7 +276,6 @@ function play(threadId, uid, input) {
   }
   const result = invoke("play", payload);
   const applied = applyOperationResult(result, current);
-  if (applied?.state?.winnerUid) previousWinners.set(key, String(applied.state.winnerUid));
   return applied;
 }
 
@@ -317,7 +313,6 @@ function timeoutTurn(threadId, uid, expected = null) {
   }
   const result = invoke("timeout_turn", payload);
   const applied = applyOperationResult(result, current);
-  if (applied?.state?.winnerUid) previousWinners.set(key, String(applied.state.winnerUid));
   return applied;
 }
 
@@ -332,7 +327,6 @@ function leave(threadId, uid) {
     now: Date.now()
   }), current);
   if (result?.cancelled || result?.state?.status === "finished") clearTimer(key);
-  if (result?.state?.winnerUid) previousWinners.set(key, String(result.state.winnerUid));
   return result;
 }
 
@@ -362,7 +356,6 @@ function finish(room, winnerUid, reason = "normal") {
     now: Date.now()
   }), target);
   clearTimer(target.threadId);
-  if (result?.state?.winnerUid) previousWinners.set(String(target.threadId), String(result.state.winnerUid));
   return result?.state?.results || result?.results || [];
 }
 
@@ -390,7 +383,6 @@ function restore(saved) {
   const result = invoke("restore", { threadId: key, room: toWireRoom(saved) });
   if (!result) return null;
   const room = applyRoom(result);
-  if (room?.winnerUid) previousWinners.set(key, String(room.winnerUid));
   return room;
 }
 

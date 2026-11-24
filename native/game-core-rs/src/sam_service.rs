@@ -1225,6 +1225,19 @@ impl SamServiceStore {
                 if !room.get("gameToken").is_some_and(Value::is_string) {
                     room["gameToken"] = json!(if text(&room, "lockTransactionId").is_empty() { code.clone() } else { text(&room, "lockTransactionId") });
                 }
+                if status == "finished" {
+                    let winner = {
+                        let direct = text(&room, "winnerUid");
+                        if direct.is_empty() {
+                            text(room.get("settlement").unwrap_or(&Value::Null), "winnerUid")
+                        } else {
+                            direct
+                        }
+                    };
+                    if !winner.is_empty() {
+                        self.previous_winners.insert(key.clone(), winner);
+                    }
+                }
                 self.threads_by_code.insert(code, key.clone());
                 self.rooms_by_thread.insert(key, room.clone());
                 Ok(room)
@@ -1588,6 +1601,64 @@ mod tests {
         assert_eq!(restored["reservePerPlayer"], 25000);
         assert_eq!(restored["lockPending"]["p1"]["transactionId"], "x");
         assert_eq!(store.execute("get_by_code", json!({"code":"12345"})).unwrap()["threadId"], "g1");
+    }
+
+    #[test]
+    fn restoring_finished_room_rehydrates_previous_winner_for_the_next_round() {
+        let mut original = SamServiceStore::default();
+        start_room(&mut original, "sam-restore-winner", "12350");
+        let mut room = original.execute("get", json!({
+            "threadId":"sam-restore-winner"
+        })).unwrap();
+        room["hands"] = json!({
+            "p1": [],
+            "p2": [card(15.0, "b"), card(3.0, "b")]
+        });
+        room["playedByUid"] = json!({ "p2": 1 });
+        room["stake"] = json!(10);
+        original.execute("replace", json!({
+            "threadId":"sam-restore-winner", "room":room
+        })).unwrap();
+        let finished = original.execute("finish", json!({
+            "threadId":"sam-restore-winner",
+            "winnerUid":"p1",
+            "reason":"normal",
+            "now":9_000
+        })).unwrap();
+        assert_eq!(finished["room"]["status"], "finished");
+
+        // Simulate a process restart: new Rust store receives only the persisted room.
+        let saved = original.execute("serialize", json!({
+            "threadId":"sam-restore-winner"
+        })).unwrap();
+        let mut restarted = SamServiceStore::default();
+        let restored = restarted.execute("restore", json!({
+            "threadId":"sam-restore-winner", "room":saved
+        })).unwrap();
+        assert_eq!(restored["winnerUid"], "p1");
+
+        let next = restarted.execute("create", json!({
+            "threadId":"sam-restore-winner",
+            "id":"12351",
+            "gameToken":"next-round",
+            "owner":{"uid":"p1","name":"Player 1"},
+            "now":10_000
+        })).unwrap();
+        assert_eq!(next["state"]["previousWinnerUid"], "p1");
+
+        restarted.execute("join", json!({
+            "threadId":"sam-restore-winner",
+            "code":"12351",
+            "player":{"uid":"p2","name":"Player 2"}
+        })).unwrap();
+        let started = restarted.execute("start", json!({
+            "threadId":"sam-restore-winner",
+            "uid":"p1",
+            "hands":hands(),
+            "firstPlayerId":"p2",
+            "now":11_000
+        })).unwrap();
+        assert_eq!(started["state"]["firstPlayerUid"], "p1");
     }
 
     #[test]
