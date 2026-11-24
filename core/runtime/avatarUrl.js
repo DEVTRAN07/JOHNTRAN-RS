@@ -3,6 +3,8 @@
 const nativeCore = require("../../native");
 
 // Lightweight, UID-aware avatar extraction shared across commands and Canvas.
+const AVATAR_ENVELOPE_FIELDS = ["data", "result", "payload", "response"];
+
 const AVATAR_FIELDS = [
   "url", "href", "avatar", "avatarUrl", "avatar_url", "avatarURL", "avatarUri", "avatar_uri",
   "photoUrl", "photo_url", "profilePicture", "profile_picture",
@@ -45,6 +47,25 @@ function pickAvatar(value, depth = 0) {
 
 // Event payloads may include media URLs; only inspect fields explicitly
 // associated with a person's profile, never generic url/href/src properties.
+function pickAvatarFromEnvelope(value, depth = 0) {
+  if (!value || typeof value !== "object" || depth > 5) return "";
+  try {
+    const direct = pickAvatar(value);
+    if (direct) return direct;
+  } catch {
+    // SDK avatar accessors are optional; continue through safe envelope keys.
+  }
+  for (const field of AVATAR_ENVELOPE_FIELDS) {
+    let nested;
+    try { nested = value[field]; } catch { continue; }
+    if (nested && typeof nested === "object") {
+      const result = pickAvatarFromEnvelope(nested, depth + 1);
+      if (result) return result;
+    }
+  }
+  return "";
+}
+
 function pickExplicitAvatar(value, depth = 0) {
   if (!value || depth > 4 || typeof value !== "object") return "";
   if (Array.isArray(value)) {
@@ -101,25 +122,28 @@ function pickAvatarByUidFallback(response, uid) {
   const visited = new Set();
   let inspected = 0;
   let sawUidScopedRecord = false;
-  let unscopedAvatar = "";
 
   while (queue.length && inspected < 160) {
     const current = queue.shift();
     if (!current || typeof current !== "object" || visited.has(current)) continue;
     visited.add(current);
     inspected++;
-    if (!unscopedAvatar) unscopedAvatar = pickAvatar(current);
 
     if (Array.isArray(current)) {
-      const identified = current.filter(item =>
-        item && typeof item === "object" &&
-        (item.userId != null || item.user_id != null || item.uid != null)
-      );
+      const identified = current.filter(item => {
+        if (!item || typeof item !== "object") return false;
+        try {
+          return item.userId != null || item.user_id != null || item.uid != null;
+        } catch {
+          return false;
+        }
+      });
       if (identified.length) {
         sawUidScopedRecord = true;
-        const match = identified.find(item => uidMatches(
-          item.userId ?? item.user_id ?? item.uid, target
-        ));
+        const match = identified.find(item => {
+          try { return uidMatches(item.userId ?? item.user_id ?? item.uid, target); }
+          catch { return false; }
+        });
         if (match) return pickAvatar(match);
       } else {
         for (const item of current) {
@@ -129,7 +153,8 @@ function pickAvatarByUidFallback(response, uid) {
       continue;
     }
 
-    const recordId = current.userId ?? current.user_id ?? current.uid;
+    let recordId = null;
+    try { recordId = current.userId ?? current.user_id ?? current.uid; } catch {}
     if (recordId != null && String(recordId)) {
       sawUidScopedRecord = true;
       if (uidMatches(recordId, target)) return pickAvatar(current);
@@ -137,7 +162,8 @@ function pickAvatarByUidFallback(response, uid) {
       continue;
     }
 
-    const entries = Object.entries(current);
+    let entries = [];
+    try { entries = Object.entries(current); } catch {}
     const uidEntries = entries.filter(([key, value]) =>
       value && typeof value === "object" && isUidRecordKey(key)
     );
@@ -151,14 +177,23 @@ function pickAvatarByUidFallback(response, uid) {
       }
     }
 
-    for (const value of Object.values(current)) {
+    // Explicit response envelopes can still be followed when a sibling SDK
+    // accessor throws and prevents Object.values() from completing.
+    for (const field of AVATAR_ENVELOPE_FIELDS) {
+      let value;
+      try { value = current[field]; } catch { continue; }
+      if (value && typeof value === "object") queue.push(value);
+    }
+    let values = [];
+    try { values = Object.values(current); } catch {}
+    for (const value of values) {
       if (value && typeof value === "object") queue.push(value);
     }
   }
 
   // Single-user avatar endpoints can return only { avatarUrl: "..." }.
   // Accept unkeyed data only when no UID-scoped records were present.
-  return sawUidScopedRecord ? "" : (unscopedAvatar || pickAvatar(response));
+  return sawUidScopedRecord ? "" : pickAvatarFromEnvelope(response);
 }
 
 
