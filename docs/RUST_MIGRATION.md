@@ -308,3 +308,10 @@ SDK truyền decoder theo option của client. Nếu addon không build được
 Adapter `src/application/events/threadQueue.js` hỗ trợ thêm `promise.cancel(reason)` và tùy chọn `{ signal: AbortSignal }`. Khi một tác vụ còn pending bị hủy, Promise bị reject với `AbortError`, callback bị loại khỏi mirror JS và lane tiếp tục chạy bình thường. Signal đã abort trước khi enqueue không tạo lane. Callback đang chạy vẫn do Node thực thi và không thể bị dừng cưỡng bức; đây là ranh giới tương thích được giữ rõ ràng để không làm hỏng I/O hiện hữu.
 
 Rust unit tests bao phủ hủy giữa FIFO, không hủy tác vụ active/unknown và tái sử dụng task ID. Node regression bao phủ cancel trực tiếp, AbortSignal, pre-aborted signal và đảm bảo callback đang chạy hoàn tất bình thường. Bước kế tiếp của queue là đưa callback acknowledgement/lifecycle và cancellation token hợp tác vào hợp đồng handler Rust trước khi gỡ callback Map/Promise adapter.
+
+
+## Cập nhật 24-11-2026 — xác nhận FIFO trước khi settle Promise
+
+Adapter per-thread queue nay gọi Rust `finish(taskId)`, áp dụng kết quả chuyển lane và khởi động callback kế tiếp trước khi resolve/reject Promise hiện tại. Khi Promise của callback cuối cùng đã settle, lane Rust và mirror JS đã được đóng/dọn; caller không còn quan sát thấy Promise hoàn tất trong khi queue vẫn giữ trạng thái active cũ. Với callback lỗi, quy tắc vẫn giữ nguyên: Rust advance FIFO trước rồi mới reject Promise; lỗi nghiệp vụ không làm dừng lane.
+
+Đây vẫn là adapter chuyển tiếp: callback thực tế là closure JavaScript và được thực thi ở Node. Phần đã chuyển sang Rust là admission, active/pending state, cancel, finish acknowledgement và xác định callback ID kế tiếp.

@@ -137,6 +137,7 @@ test("AbortSignal cancels queued work while preserving the active callback", asy
   releaseFirst();
   await first;
   assert.equal(skipped, false);
+  // Resolving the active task must also acknowledge Rust's finish/cleanup.
   assert.equal(queues.has(threadId), false);
 });
 

@@ -75,6 +75,46 @@ function disableNativeScheduler(error, deferThreadId = null) {
   }
 }
 
+function completeTask(taskId, entry, succeeded, value) {
+  entry.status = "settled";
+  removeAbortListener(entry);
+  jobs.delete(taskId);
+
+  const lane = queues.get(entry.threadId);
+  if (lane) removePending(lane, taskId);
+
+  let nativeAdvanced = false;
+  if (nativeScheduler) {
+    try {
+      const result = parseSchedulerResult(nativeScheduler.finish(taskId), "finish");
+      if (result.ok !== true) {
+        throw new Error("Rust thread queue could not finish task: " + String(result.reason || "unknown"));
+      }
+
+      if (result.started) {
+        if (lane) lane.active = true;
+        executeTask(String(result.started));
+      } else if (lane) {
+        lane.active = false;
+        if (lane.pending.length === 0) queues.delete(entry.threadId);
+      }
+      nativeAdvanced = true;
+    } catch (error) {
+      disableNativeScheduler(error, entry.threadId);
+    }
+  }
+
+  if (!nativeAdvanced && lane) {
+    lane.active = false;
+    drainFallback(entry.threadId);
+  }
+
+  // Resolve only after Rust has advanced/closed the lane. Callers observing
+  // Promise settlement can rely on the queue state already being consistent.
+  if (succeeded) entry.resolve(value);
+  else entry.reject(value);
+}
+
 function executeTask(taskId) {
   const entry = jobs.get(taskId);
   if (!entry) {
@@ -96,36 +136,10 @@ function executeTask(taskId) {
   entry.status = "running";
   Promise.resolve()
     .then(() => entry.operation())
-    .then(entry.resolve, entry.reject)
-    .finally(() => {
-      entry.status = "settled";
-      removeAbortListener(entry);
-      jobs.delete(taskId);
-      const lane = queues.get(entry.threadId);
-      if (!lane) return;
-      removePending(lane, taskId);
-
-      if (nativeScheduler) {
-        try {
-          const result = parseSchedulerResult(nativeScheduler.finish(taskId), "finish");
-          if (result.ok !== true) {
-            throw new Error("Rust thread queue could not finish task: " + String(result.reason || "unknown"));
-          }
-          if (result.started) {
-            executeTask(String(result.started));
-            return;
-          }
-          lane.active = false;
-          if (lane.pending.length === 0) queues.delete(entry.threadId);
-          return;
-        } catch (error) {
-          disableNativeScheduler(error, entry.threadId);
-        }
-      }
-
-      lane.active = false;
-      drainFallback(entry.threadId);
-    });
+    .then(
+      value => completeTask(taskId, entry, true, value),
+      error => completeTask(taskId, entry, false, error)
+    );
 }
 
 function cancelTask(taskId, reason) {
