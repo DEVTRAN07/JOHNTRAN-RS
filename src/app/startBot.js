@@ -19,6 +19,7 @@ const schedule = require("node-schedule");
 const { cleanOldMessages, getMessageCache } = require("../../utils/index");
 const updateReport = require("../../core/runtime/updateReport");
 const { installGlobalSendMessageGuard } = require("../../core/message");
+const { enableRustGameTimerRuntime } = require("../application/games/runtime/gameTimerScheduler");
 
 const loginMod = login;
 
@@ -214,6 +215,13 @@ try {
   logger.log(`Đã nạp trạng thái bot của ${groupSettings.length} nhóm (${enabledGroups} đang bật)`, "info");
 } catch (error) {
   logger.log(`Không thể nạp trước trạng thái nhóm: ${error.message || error}`, "warn");
+}
+
+// Enable the Rust background deadline worker before any game service is loaded.
+// Operators can opt out with JT_RUST_GAME_TIMER_RUNTIME=0, or disable native
+// timer scheduling completely with JT_RUST_GAME_TIMERS=0.
+if (enableRustGameTimerRuntime()) {
+  logger.log("Rust background game timer runtime đã được bật.", "info");
 }
 
 await loaderCommand();

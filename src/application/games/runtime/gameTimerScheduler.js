@@ -504,8 +504,18 @@ function shutdownSharedGameTimerScheduler(nativeCore) {
   return true;
 }
 
+function enableRustGameTimerRuntime(environment = process.env) {
+  if (!environment || environment.JT_RUST_GAME_TIMERS === "0") return false;
+  const configured = environment.JT_RUST_GAME_TIMER_RUNTIME;
+  if (configured == null || configured === "") {
+    environment.JT_RUST_GAME_TIMER_RUNTIME = "1";
+  }
+  return environment.JT_RUST_GAME_TIMER_RUNTIME === "1";
+}
+
 module.exports = {
   createGameTimerScheduler,
   createSharedGameTimerScheduler,
-  shutdownSharedGameTimerScheduler
+  shutdownSharedGameTimerScheduler,
+  enableRustGameTimerRuntime
 };

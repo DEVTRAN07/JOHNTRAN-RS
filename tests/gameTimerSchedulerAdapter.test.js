@@ -6,7 +6,8 @@ const native = require("../native");
 const {
   createGameTimerScheduler,
   createSharedGameTimerScheduler,
-  shutdownSharedGameTimerScheduler
+  shutdownSharedGameTimerScheduler,
+  enableRustGameTimerRuntime
 } = require("../src/application/games/runtime/gameTimerScheduler");
 
 function fakeClock() {
@@ -31,6 +32,26 @@ function fakeClock() {
     }
   };
 }
+
+test("application bootstrap enables Rust game timer worker by default but honors opt-outs", () => {
+  const defaultEnvironment = {};
+  assert.equal(enableRustGameTimerRuntime(defaultEnvironment), true);
+  assert.equal(defaultEnvironment.JT_RUST_GAME_TIMER_RUNTIME, "1");
+
+  const explicitNode = { JT_RUST_GAME_TIMER_RUNTIME: "0" };
+  assert.equal(enableRustGameTimerRuntime(explicitNode), false);
+  assert.equal(explicitNode.JT_RUST_GAME_TIMER_RUNTIME, "0");
+
+  const nativeDisabled = { JT_RUST_GAME_TIMERS: "0" };
+  assert.equal(enableRustGameTimerRuntime(nativeDisabled), false);
+  assert.equal(nativeDisabled.JT_RUST_GAME_TIMER_RUNTIME, undefined);
+
+  const explicitlyEnabled = {
+    JT_RUST_GAME_TIMERS: "1",
+    JT_RUST_GAME_TIMER_RUNTIME: "1"
+  };
+  assert.equal(enableRustGameTimerRuntime(explicitlyEnabled), true);
+});
 
 test("Caro timer adapter dispatches only Rust-confirmed due callbacks", t => {
   if (typeof native.NativeGameTimerScheduler !== "function") {
