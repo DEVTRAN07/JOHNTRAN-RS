@@ -19,6 +19,160 @@ function clamp(value, minimum, maximum) {
 }
 
 function buildResourceAlertsFallback(input = {}) {
+  const alerts = [];
+  if (input.cpuPercent >= input.cpuWarnPercent) {
+    alerts.push({ severity: "warning", code: "cpu-high", message: "CPU tiến trình đang sử dụng cao; theo dõi thời gian kéo dài trước khi can thiệp." });
+  }
+  if (input.rssRatio >= input.rssCriticalRatio) {
+    alerts.push({ severity: "critical", code: "memory-critical", message: "RAM tiến trình gần chạm giới hạn bộ nhớ container." });
+  } else if (input.rssRatio >= input.rssWarnRatio) {
+    alerts.push({ severity: "warning", code: "memory-high", message: "RAM tiến trình đang sử dụng cao so với giới hạn container." });
+  }
+  if (input.eventLoopP95Ms >= input.loopCriticalMs) {
+    alerts.push({ severity: "critical", code: "event-loop-critical", message: "Event loop bị nghẽn nghiêm trọng." });
+  } else if (input.eventLoopP95Ms >= input.loopWarnMs) {
+    alerts.push({ severity: "warning", code: "event-loop-slow", message: "Event loop đang có độ trễ cao." });
+  }
+  if (input.maxPending > 0 && input.pending >= input.maxPending * input.queueWarnRatio) {
+    alerts.push({ severity: "warning", code: "job-queue-backlog", message: "Hàng đợi tác vụ gần chạm giới hạn; hệ thống đang áp dụng backpressure." });
+  }
+  if ((input.workerBacklogs || []).length) {
+    alerts.push({ severity: "warning", code: "worker-queue-backlog", message: "Một hoặc nhiều worker queue gần chạm giới hạn.", pools: input.workerBacklogs });
+  }
+  if ((input.workerCircuits || []).length) {
+    alerts.push({ severity: "warning", code: "worker-circuit-open", message: "Một số worker pool đang tạm nghỉ để tránh vòng lặp crash.", pools: input.workerCircuits });
+  }
+  if (input.workerPending > 0) {
+    alerts.push({ severity: "info", code: "worker-queue-pending", message: "Có tác vụ đang chờ worker.", pending: input.workerPending });
+  }
+  return alerts;
+}
+
+function buildResourceAlerts(input = {}) {
+  if (process.env.JT_RUST_RECOVERY_POLICY === "1") {
+    try {
+      const native = nativeCore.tryRecoveryResourceAlerts(JSON.stringify(input));
+      if (native.used && typeof native.value === "string") {
+        const alerts = JSON.parse(native.value);
+        if (Array.isArray(alerts)) return alerts;
+      }
+    } catch {
+      // Resource decisions must retain the safe JavaScript fallback.
+    }
+  }
+  return buildResourceAlertsFallback(input);
+}
+
+function getNativeDiagnostics() {
+  return nativeCore.getRecoveryPolicyDiagnostics();
+}
+
+function safeRequire(path, fallback) {
+  try { return require(path); } catch { return fallback; }
+}
+
+function readCgroupMemory() {
+  const candidates = [
+    ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"],
+    ["/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"]
+  ];
+  for (const [limitPath, usedPath] of candidates) {
+    try {
+      const rawLimit = fs.readFileSync(limitPath, "utf8").trim();
+      const rawUsed = fs.readFileSync(usedPath, "utf8").trim();
+      if (rawLimit === "max") continue;
+      const limit = Number(rawLimit);
+      const used = Number(rawUsed);
+      if (Number.isFinite(limit) && limit > 0 && limit < 1e15 && Number.isFinite(used) && used >= 0) {
+        return { limitBytes: limit, usedBytes: used, source: "cgroup" };
+      }
+    } catch {
+      // Try the next cgroup layout or fall back to host memory.
+    }
+  }
+  const total = os.totalmem();
+  return { limitBytes: total, usedBytes: total - os.freemem(), source: "host" };
+}
+
+const eventLoop = monitorEventLoopDelay({ resolution: LOOP_RESOLUTION_MS });
+try { eventLoop.enable(); } catch {}
+
+let previousCpu = process.cpuUsage();
+let previousCpuAt = process.hrtime.bigint();
+let memorySnapshot = readCgroupMemory();
+let memoryCheckedAt = Date.now();
+const componentStates = new Map();
+
+function reportComponent(name, state = {}) {
+  const key = String(name || "").trim().slice(0, 64);
+  if (!key) return null;
+  const record = {
+    name: key,
+    status: ["healthy", "connecting", "recovering", "degraded", "critical", "unknown"].includes(state.status)
+      ? state.status : "unknown",
+    updatedAt: Date.now(),
+    ...state
+  };
+  delete record.name;
+  componentStates.set(key, record);
+  while (componentStates.size > 32) {
+    const oldest = componentStates.keys().next().value;
+    if (!oldest) break;
+    componentStates.delete(oldest);
+  }
+  return { name: key, ...record };
+}
+
+function getComponentStates(now = Date.now()) {
+  const output = [];
+  for (const [name, state] of componentStates) {
+    if (now - state.updatedAt > COMPONENT_TTL_MS) {
+      componentStates.delete(name);
+      continue;
+    }
+    output.push({ name, ...state });
+  }
+  return output;
+}
+
+function sampleCpu() {
+  const now = process.hrtime.bigint();
+  const elapsedMicros = Number(now - previousCpuAt) / 1000;
+  const usage = process.cpuUsage(previousCpu);
+  previousCpu = process.cpuUsage();
+  previousCpuAt = now;
+  const usedMicros = Math.max(0, Number(usage.user) + Number(usage.system));
+  const cores = Math.max(1, os.cpus().length);
+  const percent = elapsedMicros > 0
+    ? clamp((usedMicros / elapsedMicros / cores) * 100, 0, 100)
+    : 0;
+  return Number(percent.toFixed(1));
+}
+
+function collectRecoverySnapshot(options = {}) {
+  const now = typeof options.now === "function" ? options.now() : Date.now();
+  if (now - memoryCheckedAt >= 30000) {
+    memorySnapshot = readCgroupMemory();
+    memoryCheckedAt = now;
+  }
+
+  const memory = process.memoryUsage();
+  const cpuPercent = sampleCpu();
+  const rssRatio = memorySnapshot.limitBytes > 0 ? memory.rss / memorySnapshot.limitBytes : 0;
+  const eventLoopP95Ms = Number.isFinite(eventLoop.percentile(95))
+    ? Number((eventLoop.percentile(95) / 1e6).toFixed(1)) : 0;
+  const eventLoopMaxMs = Number.isFinite(eventLoop.max)
+    ? Number((eventLoop.max / 1e6).toFixed(1)) : 0;
+  eventLoop.reset();
+
+  const jobs = safeRequire("../jobQueue", { stats: () => ({ global: { active: 0, pending: 0, maxPending: 0 } }) }).stats();
+  const workers = safeRequire("../workerPool", { stats: () => ({}) }).stats();
+  const databaseModule = safeRequire("./adapters/database", null);
+  const database = options.databaseStatus ||
+    databaseModule?.db?.getStatus?.() ||
+    databaseModule?.getStatus?.() ||
+    null;
+
   const components = getComponentStates(now);
   const pending = Number(jobs?.global?.pending) || 0;
   const maxPending = Number(jobs?.global?.maxPending) || 0;
