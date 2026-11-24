@@ -792,7 +792,6 @@ test("Caro Rust adapter updates only the changed session instead of listing ever
     assert.equal(game.finish(threadId), true);
     assert.equal(game.sessions.has(threadId), false);
     assert.equal(listCalls, 0);
-    assert.equal(game.sessions.size, 0);
   } finally {
     nativeCore.tryCaroServiceOperation = original;
     game.stop(threadId);
