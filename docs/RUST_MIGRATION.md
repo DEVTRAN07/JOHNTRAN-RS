@@ -274,3 +274,10 @@ Thêm `group_message_admission` trong Rust domain core. Listener nhận kết qu
 
 
 Panel rebuild regression now verifies the combined Rust group admission in the listener and confirms direct/legacy handleCommand calls retain the original canRunCommandInGroup guard.
+
+
+## Cập nhật 24-11-2026 — đo độ trễ theo từng command và từng pha SDK Zalo
+
+Card `/stats` và bản text fallback nay hiển thị P95 receive-to-send-start, receive-to-send-complete theo từng command, cùng P95 các pha nội bộ của SDK Zalo. Kết hợp với API method P95 và message age khi nhận, dữ liệu cho phép khoanh vùng lệnh đang chờ xử lý nội bộ, đang đợi SDK/network, hay WebSocket đã giao tin trễ. Việc đọc các bộ đếm này chỉ xảy ra khi gọi `/stats`, không thêm I/O hay request lên đường command thông thường.
+
+Đây là bước quan sát trước khi thay thế Zalo SDK; không tuyên bố nó tự làm giảm network latency. Những thao tác auth/session, request serialization/signature và WebSocket cần được port theo giao thức có kiểm thử đối chiếu, không được thay bằng transport phỏng đoán.

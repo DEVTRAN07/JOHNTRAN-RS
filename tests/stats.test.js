@@ -125,3 +125,33 @@ test("stats text separates local send-start latency from Zalo delivery and send 
   assert.match(output, /900 ms/);
   assert.match(output, /380 ms/);
 });
+
+
+test("stats text identifies slow first-send commands and Zalo SDK phases", () => {
+  const { _test } = require("../plugins/commands/stats");
+  const summary = { p50Ms: 120, p95Ms: 380, avgMs: 190, count: 40 };
+  const output = _test.buildText(
+    { day: "2026-11-24", commands: 2, errors: 0, musicSearch: 0, musicDownload: 0, aiRequests: 0, ttsRequests: 0 },
+    {},
+    [],
+    null,
+    [],
+    [],
+    summary,
+    summary,
+    summary,
+    [],
+    [],
+    { p95Ms: 5, p99Ms: 8 },
+    [{ command: "scl", p95Ms: 1250, avgMs: 800 }],
+    [{ command: "menu", p95Ms: 650, avgMs: 300 }],
+    [{ command: "fetch", p95Ms: 720, avgMs: 400 }]
+  );
+
+  assert.match(output, /LỆNH → BẮT ĐẦU GỬI/);
+  assert.match(output, /LỆNH → ZALO GỬI XONG/);
+  assert.match(output, /CÁC GIAI ĐOẠN SDK ZALO/);
+  assert.match(output, /scl: P95 1250 ms/);
+  assert.match(output, /menu: P95 650 ms/);
+  assert.match(output, /fetch: P95 720 ms/);
+});

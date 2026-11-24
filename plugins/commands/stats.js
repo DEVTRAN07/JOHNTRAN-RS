@@ -11,7 +11,7 @@ module.exports.config = {
   author: BRAND, description: "Thống kê hoạt động bot và cache dạng Canvas",
   category: "Hệ thống", usage: "stats", cooldowns: 5, dependencies: { canvas: "" }
 };
-function buildText(daily, caches, top, latency, slow, handlers, firstResponse = null, firstResponseStart = null, messageDeliveryAge = null, listenerStages = [], apiCalls = [], eventLoop = null) {
+function buildText(daily, caches, top, latency, slow, handlers, firstResponse = null, firstResponseStart = null, messageDeliveryAge = null, listenerStages = [], apiCalls = [], eventLoop = null, firstResponseStartByCommand = [], firstResponseByCommand = [], sdkPhases = []) {
   const topLines = top.length ? top.map((v, i) => (i + 1) + ". " + v[0] + ": " + v[1] + " lần") : ["Chưa có dữ liệu"];
   const cacheLines = Object.entries(caches).map(([n, v]) => n + ": " + v.size + "/" + v.max + " (hit " + v.hitRate + ")");
   const slowLines = slow.length ? slow.map(v => v.command + ": P95 " + v.p95Ms + " ms · TB " + v.avgMs + " ms") : ["Chưa đủ dữ liệu"];
@@ -31,6 +31,15 @@ function buildText(daily, caches, top, latency, slow, handlers, firstResponse = 
   const apiLines = apiCalls.length
     ? apiCalls.map(v => v.command + ": P95 " + v.p95Ms + " ms · TB " + v.avgMs + " ms")
     : ["Chưa đủ dữ liệu"];
+  const firstResponseStartCommandLines = firstResponseStartByCommand.length
+    ? firstResponseStartByCommand.map(v => v.command + ": P95 " + v.p95Ms + " ms · TB " + v.avgMs + " ms")
+    : ["Chưa đủ mẫu"];
+  const firstResponseCommandLines = firstResponseByCommand.length
+    ? firstResponseByCommand.map(v => v.command + ": P95 " + v.p95Ms + " ms · TB " + v.avgMs + " ms")
+    : ["Chưa đủ mẫu"];
+  const sdkPhaseLines = sdkPhases.length
+    ? sdkPhases.map(v => v.command + ": P95 " + v.p95Ms + " ms · TB " + v.avgMs + " ms")
+    : ["Chưa đủ mẫu"];
   return [
     "📊 THỐNG KÊ HOẠT ĐỘNG", "Ngày: " + daily.day, "",
     "Lệnh: " + daily.commands + "  •  Lỗi: " + daily.errors,
@@ -43,6 +52,9 @@ function buildText(daily, caches, top, latency, slow, handlers, firstResponse = 
     "📨 ĐỘ TRỄ TIN ZALO TRƯỚC KHI TỚI BOT", messageDeliveryAgeLine,
     "🧭 CÁC CHẶNG LISTENER", ...listenerLines,
     "📡 THỜI GIAN API ZALO", ...apiLines,
+    "🚦 LỆNH → BẮT ĐẦU GỬI (P95)", ...firstResponseStartCommandLines,
+    "📨 LỆNH → ZALO GỬI XONG (P95)", ...firstResponseCommandLines,
+    "🔬 CÁC GIAI ĐOẠN SDK ZALO (P95)", ...sdkPhaseLines,
     "🧠 EVENT LOOP", eventLoop
       ? "P95: " + eventLoop.p95Ms + " ms · P99: " + eventLoop.p99Ms + " ms"
       : "Chưa có mẫu event-loop", "",
@@ -64,14 +76,23 @@ module.exports.run = async function ({ api, event, reply }) {
   const firstResponse = metrics.getFirstResponseLatencyStats?.() || null;
   const firstResponseStart = metrics.getFirstResponseStartLatencyStats?.() || null;
   const messageDeliveryAge = metrics.getMessageDeliveryAgeStats?.() || null;
+  const firstResponseStartByCommand = metrics.getFirstResponseStartLatencyByCommandStats?.(5) || [];
+  const firstResponseByCommand = metrics.getFirstResponseLatencyByCommandStats?.(5) || [];
+  const sdkPhases = metrics.getZaloSdkPhaseLatencyStats?.(6) || [];
   const listenerStages = metrics.getListenerStageLatencyStats?.(5) || [];
   const apiCalls = metrics.getZaloApiLatencyStats?.(5) || [];
   const eventLoop = getEventLoopMetrics();
-  const fallback = buildText(daily, caches, top, latency, slow, handlers, firstResponse, firstResponseStart, messageDeliveryAge, listenerStages, apiCalls, eventLoop);
+  const fallback = buildText(
+    daily, caches, top, latency, slow, handlers, firstResponse, firstResponseStart,
+    messageDeliveryAge, listenerStages, apiCalls, eventLoop,
+    firstResponseStartByCommand, firstResponseByCommand, sdkPhases
+  );
   let imagePath;
   try {
     imagePath = await renderCanvas("stats", {
-      daily, latency: latency || {}, firstResponse, firstResponseStart, messageDeliveryAge, listenerStages, apiCalls, eventLoop, topCommands: top, slowCommands: slow, slowHandlers: handlers,
+      daily, latency: latency || {}, firstResponse, firstResponseStart, messageDeliveryAge,
+      firstResponseStartByCommand, firstResponseByCommand, sdkPhases,
+      listenerStages, apiCalls, eventLoop, topCommands: top, slowCommands: slow, slowHandlers: handlers,
       caches: Object.entries(caches).map(([name, v]) => ({ name, size: v.size, max: v.max, hitRate: v.hitRate })),
       uptime: Math.floor(process.uptime() / 60) + " phút"
     }, { timeout: 30000, poolSize: 2 });

@@ -113,14 +113,22 @@ function renderStatsCard(data = {}) {
   const eventLoop = data.eventLoop || null;
   const firstResponseStart = data.firstResponseStart || null;
   const messageDeliveryAge = data.messageDeliveryAge || null;
+  const startByCommand = (data.firstResponseStartByCommand || []).slice(0, 3);
+  const doneByCommand = (data.firstResponseByCommand || []).slice(0, 3);
+  const sdkPhases = (data.sdkPhases || []).slice(0, 3);
   const listenerRows = [
     { left: "Receive → send start", right: firstResponseStart ? "P95 " + milliseconds(firstResponseStart.p95Ms) : "Chưa đủ mẫu" },
     { left: "Receive → response done", right: firstResponse ? "P95 " + milliseconds(firstResponse.p95Ms) : "Chưa đủ mẫu" },
     { left: "Zalo message age on arrival", right: messageDeliveryAge ? "P95 " + milliseconds(messageDeliveryAge.p95Ms) : "Chưa đủ mẫu" },
     { left: "Event loop", right: eventLoop ? "P95 " + milliseconds(eventLoop.p95Ms) + " · P99 " + milliseconds(eventLoop.p99Ms) : "Chưa đủ mẫu" },
-    ...(data.listenerStages || []).slice(0, 3).map(v => ({ left: v.command, right: "P95 " + milliseconds(v.p95Ms) }))
+    ...(data.listenerStages || []).slice(0, 2).map(v => ({ left: "Stage " + v.command, right: "P95 " + milliseconds(v.p95Ms) })),
+    ...startByCommand.map(v => ({ left: "Start /" + v.command, right: "P95 " + milliseconds(v.p95Ms) }))
   ];
-  const apiRows = (data.apiCalls || []).slice(0, 4).map(v => ({ left: v.command, right: "P95 " + milliseconds(v.p95Ms) }));
+  const apiRows = [
+    ...(data.apiCalls || []).slice(0, 3).map(v => ({ left: "API " + v.command, right: "P95 " + milliseconds(v.p95Ms) })),
+    ...sdkPhases.map(v => ({ left: "SDK " + v.command, right: "P95 " + milliseconds(v.p95Ms) })),
+    ...doneByCommand.map(v => ({ left: "Done /" + v.command, right: "P95 " + milliseconds(v.p95Ms) }))
+  ];
   const caches = (data.caches || []).slice(0, 10);
   const topH = sectionHeight(top.length), slowH = sectionHeight(Math.max(slow.length, handlers.length), 26);
   const diagnosticsH = sectionHeight(Math.max(listenerRows.length, apiRows.length), 26);
