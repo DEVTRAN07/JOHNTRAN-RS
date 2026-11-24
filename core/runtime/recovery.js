@@ -275,6 +275,7 @@ module.exports = {
   reportComponent,
   getComponentStates,
   readCgroupMemory,
+  buildResourceAlerts,
   getNativeDiagnostics,
   __test: { buildResourceAlertsFallback },
   LOOP_WARN_MS,
