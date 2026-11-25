@@ -18,6 +18,26 @@ test("group undo payload without type is still guarded as a group event", () => 
 });
 
 
+test("self-undo handler selection is represented as a Rust dispatch plan request", () => {
+  const events = new Map([["undo-event", { config: { event_type: ["undo"] }, run() {} }]]);
+  const anti = { config: { event_type: ["undo"] }, handleEvent() {} };
+  const custom = { config: { event_type: ["undo"] }, handleEvent() {} };
+  const commands = new Map([["anti", anti], ["custom", custom]]);
+  const sources = handleEvent._test.getDispatchSources(
+    "undo", { isSelf: true }, false, events, commands
+  );
+  assert.equal(sources.onlyAnti, true);
+  assert.equal(sources.events, events, "JS must not allocate a filtered event Map");
+  assert.equal(sources.commands, commands, "JS must not allocate a filtered command Map");
+
+  const normal = handleEvent._test.getDispatchSources(
+    "message", { isSelf: false }, false, events, commands
+  );
+  assert.equal(normal.onlyAnti, false);
+  assert.equal(normal.events, events);
+  assert.equal(normal.commands, commands);
+});
+
 test("handleEvent reuses the listener group snapshot for group state and event plugin context", async () => {
   const previousClient = global.client;
   const Threads = require("../core/runtime/services/threadService");

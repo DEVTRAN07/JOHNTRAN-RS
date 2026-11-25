@@ -17,17 +17,11 @@ function isGroupEventPayload(eventType, eventData) {
 }
 
 function getDispatchSources(eventType, eventData, isSelf, events, commands) {
-  const isSelfUndo = eventType === "undo" &&
-    (isSelf === true || eventData?.isSelf === true);
-  if (!isSelfUndo) return { events, commands };
-
-  // Bot self-undo is a test-only path: dispatch it exclusively to Anti.
-  const antiCommand = commands?.get?.("anti");
   return {
-    events: new Map(),
-    commands: typeof antiCommand?.handleEvent === "function"
-      ? new Map([["anti", antiCommand]])
-      : new Map()
+    events,
+    commands,
+    onlyAnti: eventType === "undo" &&
+      (isSelf === true || eventData?.isSelf === true)
   };
 }
 
@@ -82,11 +76,6 @@ async function handleEvent(eventType, eventData, api, isSelf = false, dispatchOp
     }
   }
 
-  const selfUndo = eventType === "undo" &&
-    (isSelf === true || eventData?.isSelf === true);
-  if (selfUndo && global.config?.allow_self_anti !== true) {
-    return { eventModules: 0, commandModules: 0 };
-  }
   const sources = getDispatchSources(
     eventType, eventData, isSelf, global.client?.events, global.client?.commands
   );
@@ -94,7 +83,11 @@ async function handleEvent(eventType, eventData, api, isSelf = false, dispatchOp
     events: sources.events,
     commands: sources.commands,
     eventType,
-    dispatchOptions,
+    dispatchOptions: {
+      ...dispatchOptions,
+      onlyAnti: sources.onlyAnti,
+      allowOnlyAnti: global.config?.allow_self_anti === true
+    },
     async onEventModule(eventModule, name) {
       const startedAt = performance.now();
       try {

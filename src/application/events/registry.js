@@ -144,14 +144,19 @@ function dispatchEvent({
 } = {}) {
   const registry = getEventRegistry(events, commands);
   const isCommandMessage = dispatchOptions.isCommandMessage === true;
-  const plan = registry.nativeManager.planDispatch(
-    String(eventType || ""),
-    isCommandMessage,
-    dispatchOptions.skipTopchatCounter === true,
-    dispatchOptions.skipGameConsumers === true,
-    dispatchOptions.skipAnti === true,
-    dispatchOptions.skipGuard === true
-  );
+  const plan = dispatchOptions.onlyAnti === true
+    ? registry.nativeManager.planDispatchOnlyAnti(
+        String(eventType || ""),
+        dispatchOptions.allowOnlyAnti === true
+      )
+    : registry.nativeManager.planDispatch(
+        String(eventType || ""),
+        isCommandMessage,
+        dispatchOptions.skipTopchatCounter === true,
+        dispatchOptions.skipGameConsumers === true,
+        dispatchOptions.skipAnti === true,
+        dispatchOptions.skipGuard === true
+      );
   if (!Array.isArray(plan?.events) || !Array.isArray(plan?.commands)) {
     throw new TypeError("Rust event registry returned an invalid dispatch plan");
   }

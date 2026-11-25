@@ -226,3 +226,40 @@ test("persistent Rust event registry compiles once and survives cache reuse unti
     [0, 1, 2]
   );
 });
+
+test("Rust self-undo dispatch plan sends bot-authored undo only to Anti when allowed", t => {
+  const diagnostics = nativeCore.getEventRegistryDiagnostics();
+  if (!diagnostics.active || !diagnostics.persistentManagerActive) {
+    t.skip("Rust persistent event registry is not active");
+    return;
+  }
+
+  const events = new Map([
+    ["undo-event", { config: { event_type: ["undo"] }, run() {} }]
+  ]);
+  const commands = new Map([
+    ["anti", { config: { event_type: ["undo"] }, handleEvent() {} }],
+    ["custom", { config: { event_type: ["undo"] }, handleEvent() {} }],
+    ["anti-message-only", { config: { event_type: ["message"] }, handleEvent() {} }]
+  ]);
+  const called = [];
+  const denied = dispatchEvent({
+    events, commands, eventType: "undo",
+    dispatchOptions: { onlyAnti: true, allowOnlyAnti: false },
+    onEventModule: async (_module, name) => called.push("event:" + name),
+    onCommandModule: async (_module, name) => called.push("command:" + name)
+  });
+  assert.deepEqual(denied, { eventModules: 0, commandModules: 0 });
+
+  const allowed = dispatchEvent({
+    events, commands, eventType: "undo",
+    dispatchOptions: { onlyAnti: true, allowOnlyAnti: true },
+    onEventModule: async (_module, name) => called.push("event:" + name),
+    onCommandModule: async (_module, name) => called.push("command:" + name)
+  });
+  assert.deepEqual(allowed, { eventModules: 0, commandModules: 1 });
+  return new Promise(resolve => setImmediate(resolve)).then(() => {
+    assert.deepEqual(called, ["command:anti"]);
+  });
+});
+

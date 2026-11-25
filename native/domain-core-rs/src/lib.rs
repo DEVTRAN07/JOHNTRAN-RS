@@ -4140,6 +4140,38 @@ impl NativeEventRegistryManager {
         NativeEventDispatchPlan { events, commands }
     }
 
+    /// Only route a bot-authored undo event to Anti. The allow flag is
+    /// passed from configuration; Rust owns the final handler selection.
+    #[napi(js_name = "planDispatchOnlyAnti")]
+    pub fn plan_dispatch_only_anti(
+        &self,
+        event_type: String,
+        allow_only_anti: bool,
+    ) -> NativeEventDispatchPlan {
+        if !allow_only_anti {
+            return NativeEventDispatchPlan {
+                events: Vec::new(),
+                commands: Vec::new(),
+            };
+        }
+
+        let commands = self.command_handlers.iter()
+            .filter(|entry| entry.key == "anti")
+            .filter(|entry| {
+                entry.event_types.as_ref().map_or(true, |types| {
+                    types.iter().any(|candidate| candidate == &event_type)
+                })
+            })
+            .filter(|entry| !entry.ignore_command_messages)
+            .map(|entry| entry.owner)
+            .collect();
+
+        NativeEventDispatchPlan {
+            events: Vec::new(),
+            commands,
+        }
+    }
+
     #[napi(js_name = "eventCount")]
     pub fn event_count(&self) -> u32 {
         self.event_handlers.values()
@@ -4207,6 +4239,21 @@ mod native_event_registry_manager_tests {
         );
         assert_eq!(plan.events, vec![0, 1, 2, 3, 3]);
         assert_eq!(plan.commands, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn self_undo_plan_only_selects_anti_when_configuration_allows_it() {
+        let manager = NativeEventRegistryManager::new(fixture()).unwrap();
+        let denied = manager.plan_dispatch_only_anti("undo".into(), false);
+        assert!(denied.events.is_empty());
+        assert!(denied.commands.is_empty());
+
+        let allowed = manager.plan_dispatch_only_anti("undo".into(), true);
+        assert!(allowed.events.is_empty());
+        assert_eq!(allowed.commands, vec![0]);
+
+        let wrong_type = manager.plan_dispatch_only_anti("message".into(), true);
+        assert_eq!(wrong_type.commands, vec![0]);
     }
 
     #[test]
