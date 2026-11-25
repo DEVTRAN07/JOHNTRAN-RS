@@ -637,13 +637,13 @@ test("an old asynchronous Solo AI turn cannot reward or mutate a replacement gam
   const oldSession = command._test.createSoloBotSession(threadId, "old-player", "Old Player", () => 0).session;
   let releaseReply;
   const pendingReply = new Promise(resolve => { releaseReply = resolve; });
-  const originalChooseReply = noituBotAI.chooseReply;
+  const originalChooseReplyWithMeaning = noituBotAI.chooseReplyWithMeaning;
   const originalFindDynamicReply = noituBotAI.findDynamicReply;
   const originalMeaning = noituBotAI.getPhraseMeaning;
   const sent = [];
   const scores = {};
 
-  noituBotAI.chooseReply = () => null;
+  noituBotAI.chooseReplyWithMeaning = () => ({ reply: null, meaning: null });
   noituBotAI.findDynamicReply = () => pendingReply;
   noituBotAI.getPhraseMeaning = async () => ({ definition: "nghĩa thử" });
   const Users = {
@@ -669,7 +669,7 @@ test("an old asynchronous Solo AI turn cannot reward or mutate a replacement gam
     assert.equal(scores["old-player"], undefined, "stale AI result must not award five points");
     assert.equal(sent.length, 0, "stale AI result must not send an old prompt or result");
   } finally {
-    noituBotAI.chooseReply = originalChooseReply;
+    noituBotAI.chooseReplyWithMeaning = originalChooseReplyWithMeaning;
     noituBotAI.findDynamicReply = originalFindDynamicReply;
     noituBotAI.getPhraseMeaning = originalMeaning;
     gameService.sessions.clear();

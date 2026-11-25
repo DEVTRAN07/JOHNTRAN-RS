@@ -93,6 +93,32 @@ test("Rust Nối Từ AI owns opening, curated dictionary and offline reply sele
   assert.equal(exhausted, null);
 });
 
+
+test("Rust Nối Từ AI returns an offline reply and its curated meaning together", t => {
+  const diagnostics = ai.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ AI addon is not built or has been explicitly disabled");
+    return;
+  }
+  const phrase = engine.parsePhrase("bầu trời");
+  const selected = ai.chooseReplyWithMeaning({
+    currentPhrase: phrase,
+    used: new Set([phrase.normalized])
+  }, () => 0);
+
+  assert.equal(selected.reply.display, "trời xanh");
+  assert.equal(selected.reply.normalized, "troi xanh");
+  assert.match(selected.meaning.definition, /Bầu trời có màu xanh/);
+  assert.equal(selected.meaning.source, "curated");
+
+  const exhausted = ai.chooseReplyWithMeaning({
+    currentPhrase: engine.parsePhrase("học sinh"),
+    used: new Set(["hoc sinh", "sinh vien", "sinh nhat", "sinh hoc"])
+  }, () => 0);
+  assert.deepEqual(exhausted, { reply: null, meaning: null });
+});
+
+
 test("Rust Nối Từ AI filters dictionary suggestions before choosing a dynamic reply", async t => {
   const diagnostics = ai.getNativeDiagnostics?.();
   if (!diagnostics?.active) {

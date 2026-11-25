@@ -182,14 +182,27 @@ function chooseOpeningPhrase(random) {
   return OPENING_PHRASES[pickIndex(OPENING_PHRASES.length, random || Math.random)];
 }
 
-function chooseReply(session, random) {
-  const native = callNative("choose_reply", {
+function isParsedPhrase(value) {
+  return Boolean(value && typeof value === "object" &&
+    typeof value.display === "string" &&
+    typeof value.normalized === "string" &&
+    typeof value.first === "string" &&
+    typeof value.last === "string" &&
+    Array.isArray(value.syllables));
+}
+
+function replyPayload(session, random) {
+  return {
     required: String(session?.currentPhrase?.last || ""),
     used: session?.used instanceof Set ? Array.from(session.used) :
       Array.isArray(session?.used) ? session.used : [],
     ...randomPayload(random)
-  });
-  if (native.used) return native.value ? engine.parsePhrase(native.value.display) : null;
+  };
+}
+
+function chooseReply(session, random) {
+  const native = callNative("choose_reply", replyPayload(session, random));
+  if (native.used) return isParsedPhrase(native.value) ? native.value : null;
   const required = session?.currentPhrase?.last;
   if (!required) return null;
   const used = session.used || new Set();
@@ -199,6 +212,24 @@ function chooseReply(session, random) {
     .filter(phrase => phrase.first === required && !used.has(phrase.normalized) && getCuratedMeaning(phrase.display));
   const index = pickIndex(candidates.length, random);
   return index < 0 ? null : candidates[index];
+}
+
+function chooseReplyWithMeaning(session, random) {
+  const native = callNative("choose_reply_with_meaning", replyPayload(session, random));
+  if (native.used) {
+    const selected = native.value;
+    if (!selected || !isParsedPhrase(selected.reply) ||
+        !selected.meaning || typeof selected.meaning.definition !== "string") {
+      return { reply: null, meaning: null };
+    }
+    return { reply: selected.reply, meaning: selected.meaning };
+  }
+
+  const reply = chooseReply(session, random);
+  return {
+    reply,
+    meaning: reply ? getCuratedMeaning(reply.display) : null
+  };
 }
 
 async function findDynamicReply(session, options = {}) {
@@ -222,7 +253,7 @@ async function findDynamicReply(session, options = {}) {
       suggestions: Array.isArray(suggestions) ? suggestions.map(String) : [],
       ...randomPayload(options.random)
     });
-    if (native.used) return native.value ? engine.parsePhrase(native.value.display) : null;
+    if (native.used) return isParsedPhrase(native.value) ? native.value : null;
 
     const candidates = [...new Set((Array.isArray(suggestions) ? suggestions : [])
       .map(engine.parsePhrase)
@@ -245,6 +276,7 @@ module.exports = {
   REPLY_BANK,
   chooseOpeningPhrase,
   chooseReply,
+  chooseReplyWithMeaning,
   findDynamicReply,
   getCuratedMeaning,
   getPhraseMeaning,

@@ -626,7 +626,6 @@ async function startSoloBotGame({ api, event }) {
   const session = result.session;
   session.threadType = event.type;
   session.soloWrongAttempts = 0;
-  session.currentMeaning = noituBotAI.getCuratedMeaning(session.currentPhrase.display)?.definition || "";
   const openingMeaning = await noituBotAI.getPhraseMeaning(session.currentPhrase.display, { timeoutMs: 700 })
     .catch(() => noituBotAI.getCuratedMeaning(session.currentPhrase.display));
   if (game.get(threadId) !== session || session.status !== "active") return;
@@ -649,8 +648,9 @@ async function startSoloBotGame({ api, event }) {
 async function playSoloBotTurn({ api, event, session, Users }) {
   if (!isCurrentSoloSession(session)) return true;
   clearSoloTurnTimers(session.threadId);
-  let reply = noituBotAI.chooseReply(session);
-  let meaning = reply ? noituBotAI.getCuratedMeaning(reply.display) : null;
+  const selected = noituBotAI.chooseReplyWithMeaning(session);
+  let reply = selected.reply;
+  let meaning = selected.meaning;
 
   if (!reply) {
     reply = await noituBotAI.findDynamicReply(session, { timeoutMs: 700 });

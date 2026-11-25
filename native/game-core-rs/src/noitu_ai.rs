@@ -264,6 +264,26 @@ pub(crate) fn execute(operation: &str, payload: Value) -> Result<Value, String> 
                 "source": "curated"
             }))
         }
+        "choose_reply_with_meaning" => {
+            let reply = choose_reply(&payload)?;
+            if reply.is_null() {
+                return Ok(Value::Null);
+            }
+            let normalized = reply.get("normalized").and_then(Value::as_str).unwrap_or("");
+            let Some(definition) = curated_definition(normalized) else {
+                return Ok(Value::Null);
+            };
+            let answer = reply.get("display").cloned().unwrap_or(Value::Null);
+            Ok(json!({
+                "reply": reply,
+                "meaning": {
+                    "answer": answer,
+                    "definition": definition,
+                    "dictionarySource": "Kho ngữ nghĩa JOHNTRAN",
+                    "source": "curated"
+                }
+            }))
+        }
         "choose_reply" => choose_reply(&payload),
         "filter_dynamic_suggestions" => filter_dynamic_suggestions(&payload),
         _ => Err(format!("unknown Rust Nối Từ AI operation: {operation}")),
@@ -305,6 +325,30 @@ mod tests {
             "required":"sinh",
             "used":["sinh vien","sinh nhat","sinh hoc"],
             "randomValue":0.0
+        })).unwrap();
+        assert!(none.is_null());
+    }
+
+    #[test]
+    fn chooses_offline_reply_and_curated_meaning_together() {
+        let selected = execute("choose_reply_with_meaning", json!({
+            "required": "troi",
+            "used": ["bau troi"],
+            "randomValue": 0.0
+        })).unwrap();
+
+        assert_eq!(selected["reply"]["display"], "trời xanh");
+        assert_eq!(selected["reply"]["normalized"], "troi xanh");
+        assert_eq!(selected["reply"]["first"], "troi");
+        assert_eq!(selected["meaning"]["answer"], "trời xanh");
+        assert_eq!(selected["meaning"]["definition"], curated_definition("troi xanh").unwrap());
+        assert_eq!(selected["meaning"]["dictionarySource"], "Kho ngữ nghĩa JOHNTRAN");
+        assert_eq!(selected["meaning"]["source"], "curated");
+
+        let none = execute("choose_reply_with_meaning", json!({
+            "required": "sinh",
+            "used": ["sinh vien", "sinh nhat", "sinh hoc"],
+            "randomValue": 0.0
         })).unwrap();
         assert!(none.is_null());
     }
