@@ -7,12 +7,11 @@
 //! src/bin/*.rs để router vẫn spawn được như cũ.
 
 pub mod admin;
-pub mod anti;
 pub mod autocmds;
+pub mod autodown_event;
 pub mod eventcmds;
 pub mod fun;
 pub mod media;
-// TẠM ĐĂNG KÝ ĐỂ VERIFY — coordinator gỡ/khớp sau khi đăng ký chính thức.
 pub mod metrics;
 pub mod music;
 pub mod syscmds;

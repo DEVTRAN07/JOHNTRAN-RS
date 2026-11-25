@@ -153,13 +153,8 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                         }
                         ListenerEvent::Message(_) | ListenerEvent::GroupMessage(_) => {
                             // Payload thô để rút mentions/quote (1 lần, tại đây).
-                            // TÍCH HỢP (worker router): handle_command hiện chỉ
-                            // nhận (thread_id, is_group, uid_from, text).
-                            // Khi router đổi chữ ký thành
-                            //   handle_command(&self, thread_id, is_group, uid_from, text, &event_fields)
-                            // thì bỏ tiền tố `_` ở dưới và truyền &event_fields
-                            // vào; router dựng CmdCtx bằng
-                            // jt_commands::CmdCtx::new(..., event_fields.clone()).
+                            // Router nhận qua handle_command rồi dựng CmdCtx
+                            // bằng jt_commands::CmdCtx::new(..., event_fields).
                             let raw_value: Option<&serde_json::Value> = match &event {
                                 ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => {
                                     Some(v)
@@ -214,19 +209,19 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                 // Rút mentions / quote / quoted_uid 1 lần từ
                                 // event thô (parseQuote + extractMentions của
                                 // JS: jt_commands::parse_event_fields).
-                                // Chưa có nơi tiêu thụ: router sẽ nhận qua
-                                // handle_command (xem TÍCH HỢP ở trên).
-                                let _event_fields: EventFields = match raw_value {
+                                let event_fields: EventFields = match raw_value {
                                     Some(v) => jt_commands::parse_event_fields(v, &text),
                                     None => EventFields::default(),
                                 };
                                 // 1) Lệnh có prefix.
                                 let prefix = cfg.prefix.clone();
                                 let reply = if text_trim.starts_with(&prefix) {
-                                    router.handle_command(&thread_id, is_group, &uid_from, &text_trim).await
+                                    router.handle_command(&thread_id, is_group, &uid_from, &text_trim, &event_fields).await
                                 } else {
-                                    // 2) Điều hướng trần: số / next / prev / out cho nhạc đang chờ.
-                                    router.handle_nav(&thread_id, &text_trim).await
+                                    // 2) Tin nhắn thường: điều hướng nhạc (số / next / prev /
+                                    // out) rồi nước đi game (Caro/Nối Từ/Sâm/Tiến Lên) khi
+                                    // đang có ván active — xem Router::handle_plain_message.
+                                    router.handle_plain_message(&thread_id, is_group, &uid_from, &text_trim, &event_fields).await
                                 };
                                 // NOTE (voice): Reply hiện chỉ có Text /
                                 // Attachment / None. Khi router worker thêm

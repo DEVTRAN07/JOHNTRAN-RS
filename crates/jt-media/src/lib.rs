@@ -14,3 +14,4 @@ pub mod cache;
 pub mod http_client;
 pub mod image_proc;
 pub mod media;
+pub mod sticker_composite;

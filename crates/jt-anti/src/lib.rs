@@ -39,11 +39,21 @@
 //!   `antivoice`, `antiword`.
 //! - `antisex` và `antinude` chung key `anti_nude` y hệt bản JS.
 
+pub mod ai_check;
 pub mod features;
 pub mod handle;
 pub mod hub;
+pub mod qr_scan;
+pub mod state;
 pub mod toggle;
+pub mod url_scan;
 
+pub use ai_check::{
+    api_key_from_env, clamp_threshold, has_ai_key, is_explicit_adult_image,
+    moderate_image_bytes, moderate_image_url, moderation_request_body, parse_moderation_result,
+    AiCheckConfig, AiCheckError, AiVerdict, AI_CHECK_MODEL, AI_CHECK_THRESHOLD_MAX,
+    AI_CHECK_THRESHOLD_MIN, AI_CHECK_TIMEOUT_MS, OPENAI_MODERATION_URL,
+};
 pub use features::{feature, AntiFeature, FEATURES, ALL_KEYS};
 pub use handle::{
     apply_ai_verdict, apply_qr_verdict, apply_url_scan, plan_anti_event, AntiAction,
@@ -58,4 +68,17 @@ pub use handle::{
     URL_SCAN_UNSAFE_TTL_MS, WARNING_MAP_MAX,
 };
 pub use hub::{build_menu_text, bot_role_notice, hub_key, HubInput, HubOutcome, MenuItem, MENU_ITEMS};
+pub use qr_scan::{
+    decode_qr_from_bytes, decode_qr_from_image_url, download_image_bytes, image_contains_qr,
+    DownloadedImage, QrScanConfig, QrScanError, QR_DOWNLOAD_TIMEOUT_MS,
+};
+pub use state::{
+    anti_state_key, clear_join, clear_warning, from_json, from_json_str, record_join,
+    record_warning, to_json, to_json_string, AntiStateStore, JoinOutcome,
+    ANTI_JOIN_HISTORY_MAX, ANTI_STATE_KEY_PREFIX,
+};
 pub use toggle::{plan_toggle, BotRole, ToggleInput, ToggleNotice, ToggleOutcome};
+pub use url_scan::{
+    scan_one_url, scan_result_is_unsafe, scan_urls_first_unsafe, UrlScanError, UrlScanFailure,
+    UrlScanOutcome, UrlScanner,
+};

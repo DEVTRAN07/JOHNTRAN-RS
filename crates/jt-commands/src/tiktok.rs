@@ -534,6 +534,7 @@ async fn run_inner(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::{atomic::AtomicUsize, Arc};
 
     fn client() -> reqwest::Client {
         reqwest::Client::new()
@@ -824,7 +825,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_tiktok_dung_cache_lan_hai() {
-        use std::sync::{atomic::Ordering, Arc, AtomicUsize};
+        use std::sync::atomic::Ordering;
         let hits = Arc::new(AtomicUsize::new(0));
         let addr = serve_tiktok_routes(hits.clone());
         let cache_dir = std::env::temp_dir()

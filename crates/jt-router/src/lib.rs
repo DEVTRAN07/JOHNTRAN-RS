@@ -9,13 +9,13 @@
 //   update, reloadconfig — map AdminStep sang Reply + hiệu ứng.
 // - Lệnh anti (jt-anti): hub `anti` + 22 toggle ghi cờ vào ThreadData.
 // - Lệnh binary (spawn binary cùng thư mục như bridge làm): tiktok,
-//   infofb, getavt, getvd, getvoice, girl, hon, vdgirl, autodown,
-//   autosend, adc, getlink, card. Mỗi binary in JSON ra stdout, router
-//   parse JSON và trả text / file đính kèm.
+//   infofb, getavt, getvd, getvoice, girl, hon, vdgirl, adc, getlink.
+//   Mỗi binary in JSON ra stdout, router parse JSON và trả text / file
+//   đính kèm.
+// - Lệnh in-process (jt-commands): spam, spamsticker, stk, delmsg,
+//   autokick, autodown, autosend — chạy qua AutoStep/EventStep, job
+//   spam/sticker chạy nền 1 job/nhóm (port core/serialJob.js).
 // - Lệnh tự có trong router: menu, id, upt, stats, help.
-// - Chưa port xong trong bản Rust: autokick, cmd, delmsg, events, spam,
-//   spamsticker, stk — trả lời rõ là chưa hỗ trợ thay vì báo
-//   "lệnh không tồn tại" sai sự thật.
 // - Chống spam như JS: tối đa 12 lệnh / 10 giây / user.
 // - Thoát process (restart exit 2, update exit 3): router KHÔNG exit ngay
 //   trong handle_command vì listen.rs gửi Reply sau đó — router hẹn
@@ -63,6 +63,35 @@ pub struct Router {
     update_requested: Mutex<bool>,
     /// Config sau /reloadconfig (ưu tiên hơn `config` khi có).
     config_override: RwLock<Option<Config>>,
+    /// Job spam tin nhắn đang chạy, 1 job/nhóm (JS: `running` trong
+    /// spam.js, port core/serialJob.js). Bọc Arc để task nền tự dọn
+    /// job khỏi map khi kết thúc.
+    spam_jobs: Arc<Mutex<HashMap<String, Arc<SpamJobState>>>>,
+    /// Job spam sticker đang chạy, 1 job/nhóm (JS: `running` trong
+    /// spamsticker.js).
+    sticker_jobs: Arc<Mutex<HashMap<String, Arc<SpamJobState>>>>,
+    /// Kho sticker hiệu ứng đã nạp (TTL 30 phút như JS stickerStore.js).
+    sticker_pool: Mutex<Option<StickerPoolCache>>,
+    /// URL GIF autosend (assets/autosend.json) — nạp lười 1 lần.
+    autosend_gifs: Mutex<Option<Vec<String>>>,
+}
+
+/// Trạng thái 1 job spam/spamsticker đang chạy (port `job` trong
+/// spam.js/spamsticker.js + core/serialJob.js): đếm số tin đã gửi,
+/// text "X/Y" để báo dừng, cờ dừng (off chỉ đặt cờ + xóa khỏi map,
+/// task nền tự thoát lặng như JS `stopSerialJob`).
+struct SpamJobState {
+    count: Mutex<i64>,
+    times_text: String,
+    cancelled: AtomicBool,
+}
+
+/// Kho sticker hiệu ứng đã nạp — router giữ để /spamsticker list/test
+/// không phải tải lại, hết hạn 30 phút thì nạp lại (JS stickerStore.js).
+struct StickerPoolCache {
+    stickers: Vec<jt_commands::autocmds::StickerRef>,
+    fetched_at: Instant,
+    log: Vec<String>,
 }
 
 const SPAM_WINDOW: Duration = Duration::from_secs(10);
@@ -230,6 +259,10 @@ impl Router {
             config_path: Mutex::new("config.yml".to_string()),
             update_requested: Mutex::new(false),
             config_override: RwLock::new(None),
+            spam_jobs: Arc::new(Mutex::new(HashMap::new())),
+            sticker_jobs: Arc::new(Mutex::new(HashMap::new())),
+            sticker_pool: Mutex::new(None),
+            autosend_gifs: Mutex::new(None),
         }
     }
 
@@ -274,42 +307,17 @@ impl Router {
         hist.len() <= SPAM_MAX
     }
 
-    pub fn menu_text(&self, cfg: &Config) -> String {
-        format!(
-            "🤖 {name} — Menu lệnh\nPrefix: {prefix}\n\n\
-            🎵 /scl <tên bài> — tìm nhạc SoundCloud\n\
-            🎵 /lyric <nghệ sĩ> <bài> — lời bài hát\n\
-            📱 /tiktok <link> — tải video TikTok\n\
-            🗣️ /noi <text> — đọc giọng nói\n\
-            👤 /infofb <tên/link fb> — info Facebook\n\
-            🖼️ /getavt <link avatar> — lấy avatar\n\
-            🎬 /getvd <link video> — lấy video\n\
-            🎙️ /getvoice <link video> — tách voice\n\
-            👧 /girl — ảnh gái ngẫu nhiên\n\
-            😂 /hon — gif ngẫu nhiên\n\
-            📹 /vdgirl <link> — video gái\n\
-            ⬇️ /autodown <link> — tải media\n\
-            🎁 /autosend — gif ngẫu nhiên\n\
-            📋 /adc get <link> | /adc upload <code>\n\
-            🔗 /getlink <text> — trích link\n\
-            🪪 /card <avatar> <tên> <fl> <tim> <vid> <flw> <verified> <user> <bio>\n\
-            🆔 /id — lấy id nhóm / user\n\
-            ⏱️ /upt — thời gian chạy\n\
-            📊 /stats — thống kê bot\n\
-            ❓ /menu — menu này\n\n\
-            Gõ số hoặc next / prev / out để chọn bài nhạc đang chờ.",
-            name = cfg.name_bot,
-            prefix = cfg.prefix,
-        )
-    }
-
     /// Xử lý tin nhắn đã có prefix. Trả Reply để main gửi đi.
+    /// `event_fields` là mentions/quote đã rút sẵn ở listen.rs — router
+    /// dựng CmdCtx từ đó để các lệnh id/card/admin/spam/delmsg/autokick
+    /// có mentions/quoted/quoted_uid thật (không parse lại từ text).
     pub async fn handle_command(
         &self,
         thread_id: &str,
         is_group: bool,
         uid_from: &str,
         text: &str,
+        event_fields: &jt_commands::EventFields,
     ) -> Reply {
         // Config đang có hiệu lực (bản /reloadconfig nếu có).
         let cfg = self.effective_config().await;
@@ -372,19 +380,55 @@ impl Router {
                 .await;
         }
 
+        // CmdCtx cho các lệnh in-process (jt-commands): bot đã login
+        // (None khi chưa login — lệnh cần API Zalo trả text lỗi rõ ràng,
+        // không panic). Dựng 1 lần, mọi arm dùng chung.
+        let bot = self.bot.lock().await.clone();
+        let ctx = jt_commands::CmdCtx::new(
+            thread_id,
+            is_group,
+            uid_from,
+            args.clone(),
+            &cfg,
+            &self.thread_store,
+            bot.as_deref(),
+            self.started_at,
+            event_fields.clone(),
+        );
+
         match cmd.as_str() {
-            "menu" | "help" => Reply::Text(self.menu_text(&cfg)),
-            "id" => Reply::Text(format!(
-                "🆔 Thread: {thread_id}\n👤 Bạn: {uid_from}\n👥 Nhóm: {}",
-                if is_group { "có" } else { "không (chat riêng)" }
-            )),
+            "menu" | "help" => {
+                // Menu mới: lưới 10 thẻ danh mục kính mờ Aurora
+                // (core/canvas/menu.js) — nhóm + tổng 64 lệnh lấy từ
+                // menu thật của JS (ảnh mẫu của user 2026-11-25).
+                let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                let groups = menu_groups();
+                cmd_reply_to_reply(
+                    jt_commands::syscmds::run_menu(&ctx, Some(&groups), 64, &name, &avatar)
+                        .await,
+                )
+            }
+            "id" => {
+                let (sender_name, _) = self.requester_profile(uid_from).await;
+                let sender_name = sender_name.unwrap_or_default();
+                match jt_commands::syscmds::run_id(&ctx, &ctx.mentions, &sender_name).await {
+                    jt_commands::syscmds::IdOutcome::Text(t) => Reply::Text(t),
+                    // JS gửi contact card qua api.sendCard — jt-zalo chưa
+                    // có wrapper sendCard nên gửi phần text của thẻ
+                    // (đúng nội dung JS, chỉ thiếu cái thẻ bấm được).
+                    jt_commands::syscmds::IdOutcome::SendContactCard { message, .. } => {
+                        Reply::Text(message)
+                    }
+                }
+            }
             "upt" => {
                 let secs = self.started_at.elapsed().as_secs();
                 let h = secs / 3600;
                 let m = (secs % 3600) / 60;
                 let s = secs % 60;
                 Reply::Text(format!(
-                    "⏱️ Bot đã chạy {h}h {m}m {s}s\n🤖 {} v1.2.0 (Rust)",
+                    "⏱️ Bot đã chạy {h}h {m}m {s}s\n🤖 {} 4.0.0",
                     cfg.name_bot
                 ))
             }
@@ -498,12 +542,17 @@ impl Router {
             }
             "noi" => {
                 // In-process qua jt-commands::music (không spawn binary nữa).
-                // quoted_text: router chưa có nội dung tin được reply từ
-                // parse_message_event nên truyền None (phase sau bổ sung).
+                // quoted_text: nội dung tin được reply (nếu có) — /noi đọc
+                // cả text đó như JS (run_noi dùng khi args rỗng).
+                let quoted_text = ctx
+                    .quoted
+                    .as_ref()
+                    .map(|q| q.text.as_str())
+                    .filter(|s| !s.is_empty());
                 match jt_commands::music::run_noi(
                     &self.http,
                     &args,
-                    None,
+                    quoted_text,
                     cfg.ai.tts_enabled,
                     &cfg.prefix,
                 )
@@ -539,19 +588,10 @@ impl Router {
                     Err(e) => Reply::Text(format!("❌ {cmd} lỗi: {e}")),
                 }
             }
-            "girl" | "hon" | "autosend" => {
+            "girl" | "hon" => {
                 match run_binary(&cmd, &[]).await {
                     Ok(v) => reply_from_json(&cmd, &v),
                     Err(e) => Reply::Text(format!("❌ {cmd} lỗi: {e}")),
-                }
-            }
-            "autodown" => {
-                if args.is_empty() {
-                    return Reply::Text("Dùng: /autodown <link>".to_string());
-                }
-                match run_binary("autodown", &vec![args_str.clone()]).await {
-                    Ok(v) => reply_from_json("autodown", &v),
-                    Err(e) => Reply::Text(format!("❌ autodown lỗi: {e}")),
                 }
             }
             "adc" => {
@@ -576,16 +616,20 @@ impl Router {
                 }
             }
             "card" => {
-                if args.len() < 9 {
-                    return Reply::Text(
-                        "Dùng: /card <avatar> <tên> <followers> <hearts> <videos> <following> <verified> <username> <bio>"
-                            .to_string(),
-                    );
-                }
-                match run_binary("card", &args).await {
-                    Ok(v) => reply_from_json("card", &v),
-                    Err(e) => Reply::Text(format!("❌ card lỗi: {e}")),
-                }
+                // Thẻ hồ sơ Kenne400k (plugins/commands/card.js):
+                // chọn uid theo thứ tự mention → arg số → reply → mình,
+                // rồi lấy hồ sơ qua get_user_info + vẽ profile_card.
+                // LƯU Ý: jt-canvas chưa có renderer "profile_card" nên
+                // run_card hiện trả text lỗi render — cần worker Canvas
+                // bổ sung renderer (đúng spec card_spec trong syscmds).
+                cmd_reply_to_reply(
+                    jt_commands::syscmds::run_card(
+                        &ctx,
+                        &ctx.mentions,
+                        ctx.quoted_uid.as_deref(),
+                    )
+                    .await,
+                )
             }
             // /admin quản lý danh sách admin/support (plugins/commands/admin.js).
             // Không args → thẻ hướng dẫn (RenderAdminHelpCard), đúng JS.
@@ -593,8 +637,11 @@ impl Router {
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
-                // mention_uids: router chưa có mentions từ parse_message_event
-                // nên truyền rỗng — parse_admin_targets dùng args[1..] thay thế.
+                // mention_uids: UID được tag trong tin nhắn (listen rút
+                // sẵn qua EventFields) — parse_admin_targets dùng tag
+                // trước, args[1..] làm dự phòng như JS.
+                let mention_uids: Vec<String> =
+                    ctx.mentions.iter().map(|m| m.uid.clone()).collect();
                 let data = self
                     .thread_store
                     .get_data(thread_id)
@@ -602,7 +649,7 @@ impl Router {
                     .unwrap_or_default();
                 let step = jt_commands::admin::admin_cmd_step(
                     &args,
-                    &[],
+                    &mention_uids,
                     &cfg.admin_bot,
                     &cfg.support_bot,
                     thread_id,
@@ -732,10 +779,104 @@ impl Router {
                 self.handle_anti_hub(thread_id, is_group, uid_from, &args, &cfg)
                     .await
             }
-            // Đã biết lệnh nhưng chưa port xong sang Rust — nói rõ, không báo sai.
-            "autokick" | "delmsg" | "spam" | "spamsticker" | "stk" => Reply::Text(format!(
-                "ℹ️ Lệnh /{cmd} đã biết nhưng chưa port xong sang Rust, đang làm tiếp. Dùng /menu để xem lệnh đã chạy được."
-            )),
+            // /spam — role 2 (plugins/commands/spam.js).
+            "spam" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let mention_uids: Vec<String> =
+                    ctx.mentions.iter().map(|m| m.uid.clone()).collect();
+                let is_running =
+                    self.spam_jobs.lock().await.contains_key(thread_id);
+                let step = jt_commands::autocmds::spam_plan(
+                    &args,
+                    &mention_uids,
+                    &cfg.prefix,
+                    std::path::Path::new("assets/spam"),
+                    is_running,
+                );
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // /spamsticker — role 2 (plugins/commands/spamsticker.js).
+            "spamsticker" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let is_running =
+                    self.sticker_jobs.lock().await.contains_key(thread_id);
+                let pool_info = {
+                    let guard = self.sticker_pool.lock().await;
+                    guard.as_ref().map(|c| {
+                        jt_commands::autocmds::StickerPoolInfo {
+                            total: c.stickers.len(),
+                            fresh: c.fetched_at.elapsed()
+                                < Duration::from_secs(30 * 60),
+                            log: c.log.clone(),
+                        }
+                    })
+                };
+                let step = jt_commands::autocmds::spamsticker_plan(
+                    &args,
+                    &cfg.prefix,
+                    is_running,
+                    pool_info.as_ref(),
+                );
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // /stk — role 0 (plugins/commands/stk.js → core/stk/command.js).
+            "stk" => {
+                let step = jt_commands::autocmds::stk_plan(&args, &cfg.prefix);
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // /delmsg — role 0 (plugins/commands/delmsg.js).
+            "delmsg" => {
+                let step = jt_commands::eventcmds::delmsg_plan(&ctx);
+                self.apply_event_step(thread_id, is_group, step).await
+            }
+            // /autokick — role 1 (plugins/commands/autokick.js).
+            "autokick" => {
+                if !Self::is_support(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let step = jt_commands::eventcmds::autokick_plan(&ctx);
+                self.apply_event_step(thread_id, is_group, step).await
+            }
+            // /autodown — role 0 (plugins/commands/autodown.js, chỉ phần lệnh).
+            "autodown" => {
+                let group_enabled = self.raw_autodown_enabled(thread_id).await;
+                let step = jt_commands::autocmds::autodown_plan(
+                    &args,
+                    &cfg.prefix,
+                    is_group,
+                    group_enabled,
+                    &jt_commands::autocmds::AutodownConfig::default(),
+                    &jt_commands::autocmds::AutodownStats::default(),
+                );
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // /autosend — role 1 (plugins/commands/autosend.js, chỉ phần lệnh).
+            "autosend" => {
+                if !Self::is_support(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let state = self.raw_autosend_state(thread_id).await;
+                let gifs = self.autosend_gif_urls().await;
+                let step = jt_commands::autocmds::autosend_plan(
+                    &args,
+                    is_group,
+                    &state,
+                    &gifs,
+                    jt_commands::autocmds::vn_now_unix_secs(),
+                );
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // 4 lệnh game — role 0, cooldown 0 theo JS. Adapter mỏng ở
+            // jt_commands::fun tự định tuyến lệnh/tin nhắn thường bên trong
+            // (nước đi bằng tin nhắn thường đi qua handle_plain_message).
+            "caro" => cmd_reply_to_reply(jt_commands::fun::caro(&ctx).await),
+            "noitu" => cmd_reply_to_reply(jt_commands::fun::noitu(&ctx).await),
+            "sam" => cmd_reply_to_reply(jt_commands::fun::sam(&ctx).await),
+            "tlmn" => cmd_reply_to_reply(jt_commands::fun::tlmn(&ctx).await),
             "" => Reply::None,
             _ => Reply::Text("⚠️ Lệnh không tồn tại! Gõ /menu để xem danh sách.".to_string()),
         }
@@ -789,6 +930,115 @@ impl Router {
         }
     }
 
+    /// Tin nhắn thường (không prefix) cho game: số ô Caro, cụm Nối Từ,
+    /// mã lá bài Sâm/Tiến Lên... — gọi SAU handle_nav (nhạc đang chờ
+    /// ưu tiên số/next/prev/out) và CHỈ khi đang có ván game active
+    /// trong nhóm (xem active_game_for_message). Không phải nước đi
+    /// thì trả Reply::None — tin chat thường không bị trả lời bậy.
+    /// Không áp dụng chống spam lệnh / lệnh tắt trong nhóm ở đường này
+    /// (như handleEvent game của JS); bật/tắt game theo nhóm là cờ
+    /// riêng trong ThreadData (chưa có field — adapter trả câu báo).
+    pub async fn handle_plain_message(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        text: &str,
+        event_fields: &jt_commands::EventFields,
+    ) -> Reply {
+        // 1) Điều hướng nhạc không prefix — giữ nguyên hành vi cũ.
+        let nav = self.handle_nav(thread_id, text).await;
+        if !matches!(nav, Reply::None) {
+            return nav;
+        }
+        // 2) Nước đi game bằng tin nhắn thường.
+        let Some(game) = Self::active_game_for_message(thread_id, uid_from, text) else {
+            return Reply::None;
+        };
+        let cfg = self.effective_config().await;
+        let bot = self.bot.lock().await.clone();
+        let args: Vec<String> = text.split_whitespace().map(|s| s.to_string()).collect();
+        let ctx = jt_commands::CmdCtx::new(
+            thread_id,
+            is_group,
+            uid_from,
+            args,
+            &cfg,
+            &self.thread_store,
+            bot.as_deref(),
+            self.started_at,
+            event_fields.clone(),
+        );
+        match game {
+            "caro" => cmd_reply_to_reply(jt_commands::fun::caro(&ctx).await),
+            "noitu" => cmd_reply_to_reply(jt_commands::fun::noitu(&ctx).await),
+            "sam" => cmd_reply_to_reply(jt_commands::fun::sam(&ctx).await),
+            _ => cmd_reply_to_reply(jt_commands::fun::tlmn(&ctx).await),
+        }
+    }
+
+    /// Tin nhắn thường có phải nước đi của 1 ván game đang active không.
+    /// Trả tên game ("caro"/"noitu"/"sam"/"tlmn"), None nếu không.
+    /// Thứ tự cố định caro → noitu → sam → tlmn (1 tin chỉ đi 1 game;
+    /// vd "pass"/"bo" vừa khớp Sâm vừa khớp Tiến Lên thì Sâm thắng
+    /// khi người gửi đang ở cả 2 bàn — JS cấm mở 2 game cùng lúc nên
+    /// thực tế không xảy ra khi cờ other_game_busy được nối).
+    /// - noitu/sam/tlmn: `is_*_message` đã kiểm tra ván active + người
+    ///   chơi + hình dạng tin (nghiêm ngặt), dùng thẳng.
+    /// - caro: `is_caro_message` chỉ kiểm tra hình dạng (số ô / "join
+    ///   caro" / stop...) mà không kiểm tra ván, nên cần thêm "đang
+    ///   có ván/phòng Caro (Waiting/Active) trong nhóm" — không thì
+    ///   số "5" lẻ trong chat thường cũng bị nhận là nước Caro
+    ///   (handle_command của Caro trả help khi không có ván).
+    /// Chỉ khóa std Mutex để kiểm tra (không await khi đang giữ khóa);
+    /// khóa theo thứ tự handler → games như adapter trong fun.rs.
+    /// Mutex poisoned → None (fail-closed: tin thường bị bỏ qua).
+    fn active_game_for_message(
+        thread_id: &str,
+        uid_from: &str,
+        text: &str,
+    ) -> Option<&'static str> {
+        // Caro.
+        {
+            let mut handler = jt_games::caro_cmd::caro_handler().lock().ok()?;
+            if handler.is_caro_message(thread_id, uid_from, text, jt_games::now_ms()) {
+                let g = jt_games::games().lock().ok()?;
+                if g.caro
+                    .get(thread_id)
+                    .is_some_and(|s| matches!(s.status, jt_games::caro::Status::Waiting | jt_games::caro::Status::Active))
+                {
+                    return Some("caro");
+                }
+            }
+        }
+        // Nối Từ.
+        {
+            let handler = jt_games::noitu_cmd::noitu_handler().lock().ok()?;
+            let g = jt_games::games().lock().ok()?;
+            if handler.is_noitu_message(&g, thread_id, uid_from) {
+                return Some("noitu");
+            }
+        }
+        // Sâm.
+        {
+            let handler = jt_games::sam_cmd::sam_handler().lock().ok()?;
+            let g = jt_games::games().lock().ok()?;
+            if handler.is_sam_message(&g, thread_id, uid_from, text) {
+                return Some("sam");
+            }
+        }
+        // Tiến Lên (game_enabled=true: cờ tlmn_enabled chưa có trong
+        // ThreadData, giống adapter trong fun.rs).
+        {
+            let handler = jt_games::tlmn_cmd::tlmn_handler().lock().ok()?;
+            let g = jt_games::games().lock().ok()?;
+            if handler.is_tlmn_message(&g, thread_id, uid_from, text, true) {
+                return Some("tlmn");
+            }
+        }
+        None
+    }
+
     async fn handle_music(&self, thread_id: &str, args: &[String]) -> Reply {
         // Nếu đã có pending và args là số/next/prev/out thì xử lý như nav.
         if !args.is_empty() {
@@ -838,6 +1088,904 @@ impl Router {
             }
             Err(e) => Reply::Text(format!("❌ scl lỗi: {e}")),
         }
+    }
+
+    /// Tên + avatar của người gửi (cho /menu, /id) qua get_user_info.
+    /// Không có bot hoặc tra cứu lỗi → (None, "") để caller tự fallback
+    /// (menu dùng UID, /id dùng "Người dùng" như JS khi thiếu tên).
+    async fn requester_profile(&self, uid: &str) -> (Option<String>, String) {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return (None, String::new());
+        };
+        let Ok(raw) = bot.get_user_info(&[uid]).await else {
+            return (None, String::new());
+        };
+        match jt_commands::syscmds::pick_user_profile(&raw, uid) {
+            Some(u) => (
+                if u.name.is_empty() {
+                    None
+                } else {
+                    Some(u.name)
+                },
+                u.avatar_url,
+            ),
+            None => (None, String::new()),
+        }
+    }
+
+    /// Đọc record thread dạng JSON thô (để đọc/ghi các key mà ThreadData
+    /// chưa có field: `auto_kick`, `autodown`, `auto_send`,
+    /// `auto_send_hour`). Thiếu record hoặc parse lỗi → object rỗng.
+    /// LƯU Ý: `ThreadStore::set_data` serialize lại ThreadData nên sẽ
+    /// LÀM MẤT các key thô này nếu gọi sau — muốn bền thì phải thêm field
+    /// vào ThreadData (jt-store, việc sau); hiện tại các lệnh ghi cờ thô
+    /// xong không gọi set_data đè lên cùng thread trong cùng lượt.
+    async fn raw_thread_json(&self, thread_id: &str) -> serde_json::Value {
+        match self.thread_store.store.get(thread_id).await {
+            Ok(Some(s)) => serde_json::from_str(&s)
+                .unwrap_or(serde_json::Value::Object(Default::default())),
+            _ => serde_json::Value::Object(Default::default()),
+        }
+    }
+
+    /// Ghi 1 key vào record thread (merge vào JSON cũ, giữ nguyên các
+    /// key khác) — mẫu của AutoStep::SetThreadFlag / auto_kick.
+    async fn set_raw_thread_key(
+        &self,
+        thread_id: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut v = self.raw_thread_json(thread_id).await;
+        let Some(obj) = v.as_object_mut() else {
+            return Err("dữ liệu nhóm không phải object".to_string());
+        };
+        obj.insert(key.to_string(), value);
+        let text = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        self.thread_store
+            .store
+            .set(thread_id, &text)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Cờ bật autodown của nhóm — JS lưu `{enabled: bool}` hoặc `true`.
+    async fn raw_autodown_enabled(&self, thread_id: &str) -> bool {
+        let v = self.raw_thread_json(thread_id).await;
+        match v.get("autodown") {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(o) => o
+                .get("enabled")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Trạng thái autosend của nhóm (key `auto_send` / `auto_send_hour`).
+    async fn raw_autosend_state(
+        &self,
+        thread_id: &str,
+    ) -> jt_commands::autocmds::AutosendState {
+        let v = self.raw_thread_json(thread_id).await;
+        jt_commands::autocmds::AutosendState {
+            enabled: v
+                .get("auto_send")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            last_hour_key: v
+                .get("auto_send_hour")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+        }
+    }
+
+    /// URL GIF autosend (assets/autosend.json, 64 gif imgur) — nạp lười
+    /// 1 lần rồi cache trong RAM. File thiếu/hỏng → danh sách rỗng
+    /// (autosend_plan tự chọn gif ngẫu nhiên, rỗng thì không kèm GIF).
+    async fn autosend_gif_urls(&self) -> Vec<String> {
+        {
+            let guard = self.autosend_gifs.lock().await;
+            if let Some(g) = guard.as_ref() {
+                return g.clone();
+            }
+        }
+        let urls: Vec<String> = std::fs::read_to_string("assets/autosend.json")
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        *self.autosend_gifs.lock().await = Some(urls.clone());
+        urls
+    }
+
+    /// Thực thi một AutoStep (spam/spamsticker/stk/autodown/autosend):
+    /// trả Reply để listen.rs gửi; job nền thì đăng ký + spawn task rồi
+    /// trả text bắt đầu ngay (không chặn đường trả lời). Vòng lặp thay
+    /// cho đệ quy async (tránh E0733 như apply_admin_step trước đây).
+    async fn apply_auto_step(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        step: jt_commands::autocmds::AutoStep,
+        cfg: &Config,
+    ) -> Reply {
+        use jt_commands::autocmds::{AutoStep, StickerPoolAction};
+        let mut step = step;
+        loop {
+            match step {
+                AutoStep::Reply(text) => return Reply::Text(text),
+                AutoStep::ReplyWithAttachment { text, file } => {
+                    return Reply::Attachment { text, file }
+                }
+                AutoStep::StopSpamJob => return self.stop_spam_job(thread_id).await,
+                AutoStep::StopStickerJob => {
+                    return self.stop_sticker_job(thread_id).await
+                }
+                AutoStep::StartSpamJob {
+                    targets,
+                    custom_message,
+                    sentence_pool,
+                    times,
+                    times_text,
+                    delay_ms,
+                    start_text,
+                } => {
+                    return self
+                        .start_spam_job(
+                            thread_id,
+                            is_group,
+                            targets,
+                            custom_message,
+                            sentence_pool,
+                            times,
+                            times_text,
+                            delay_ms,
+                            start_text,
+                        )
+                        .await;
+                }
+                AutoStep::StartStickerJob {
+                    pool,
+                    times,
+                    times_text,
+                    start_text,
+                } => {
+                    return self
+                        .start_sticker_job(
+                            thread_id, is_group, pool, times, times_text, start_text,
+                        )
+                        .await;
+                }
+                AutoStep::NeedStickerPool { action } => {
+                    match self.ensure_sticker_pool().await {
+                        Ok(pool) => {
+                            step = match action {
+                                StickerPoolAction::Test => {
+                                    return Reply::Text(
+                                        jt_commands::autocmds::spamsticker_test_text(
+                                            &pool,
+                                        ),
+                                    );
+                                }
+                                StickerPoolAction::Reload => {
+                                    return Reply::Text(
+                                        jt_commands::autocmds::spamsticker_reload_text(
+                                            pool.len(),
+                                        ),
+                                    );
+                                }
+                                StickerPoolAction::Start { times_arg } => {
+                                    jt_commands::autocmds::spamsticker_start_with_pool(
+                                        &pool, times_arg, &cfg.prefix,
+                                    )
+                                }
+                            };
+                            continue;
+                        }
+                        Err(text) => return Reply::Text(text),
+                    }
+                }
+                AutoStep::SetThreadFlag { key, value } => {
+                    return match self.set_raw_thread_key(thread_id, key, value).await {
+                        Ok(()) => Reply::None,
+                        Err(e) => {
+                            Reply::Text(format!("❌ Không lưu được thiết lập: {e}"))
+                        }
+                    };
+                }
+                AutoStep::SetThreadFlagThenReply { key, value, text } => {
+                    return match self.set_raw_thread_key(thread_id, key, value).await {
+                        Ok(()) => Reply::Text(text),
+                        Err(e) => {
+                            Reply::Text(format!("❌ Không lưu được thiết lập: {e}"))
+                        }
+                    };
+                }
+                AutoStep::SetAutosendThenReply {
+                    enabled,
+                    hour_key,
+                    text,
+                    immediate,
+                } => {
+                    if let Err(e) = self
+                        .set_raw_thread_key(
+                            thread_id,
+                            "auto_send",
+                            serde_json::json!(enabled),
+                        )
+                        .await
+                    {
+                        return Reply::Text(format!(
+                            "❌ Không lưu được thiết lập autosend: {e}"
+                        ));
+                    }
+                    let hour_value = hour_key
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null);
+                    if let Err(e) = self
+                        .set_raw_thread_key(thread_id, "auto_send_hour", hour_value)
+                        .await
+                    {
+                        return Reply::Text(format!(
+                            "❌ Không lưu được thiết lập autosend: {e}"
+                        ));
+                    }
+                    if let Some(send) = immediate {
+                        self.send_autosend_welcome(thread_id, is_group, send)
+                            .await;
+                    }
+                    return Reply::Text(text);
+                }
+                AutoStep::SendStkMenu { text, menu_url } => {
+                    return self.send_stk_menu(text, &menu_url, &cfg.prefix).await;
+                }
+                AutoStep::ProcessStk { decoration_id } => {
+                    // Service ghép khung Discord (core/stkDiscordService.js,
+                    // 1135 dòng, dùng canvas + sendCustomStickerUrl) chưa
+                    // được port — không bịa ảnh, báo rõ để user biết.
+                    return Reply::Text(format!(
+                        "❌ Chưa hỗ trợ tạo khung Discord #{decoration_id} trên bản Rust — service ghép ảnh chưa được port. Dùng /stk để xem menu 200 khung."
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Dừng job spam đang chạy của nhóm (JS: /spam off).
+    async fn stop_spam_job(&self, thread_id: &str) -> Reply {
+        let job = self.spam_jobs.lock().await.remove(thread_id);
+        match job {
+            None => Reply::Text(jt_commands::autocmds::spam_no_job_text()),
+            Some(state) => {
+                state.cancelled.store(true, Ordering::SeqCst);
+                let count = *state.count.lock().await;
+                Reply::Text(jt_commands::autocmds::spam_stop_text(
+                    count,
+                    &state.times_text,
+                ))
+            }
+        }
+    }
+
+    /// Dừng job spam sticker đang chạy của nhóm (JS: /spamsticker off).
+    async fn stop_sticker_job(&self, thread_id: &str) -> Reply {
+        let job = self.sticker_jobs.lock().await.remove(thread_id);
+        match job {
+            None => Reply::Text(jt_commands::autocmds::sticker_no_job_text()),
+            Some(state) => {
+                state.cancelled.store(true, Ordering::SeqCst);
+                let count = *state.count.lock().await;
+                Reply::Text(jt_commands::autocmds::sticker_stop_text(
+                    count,
+                    &state.times_text,
+                ))
+            }
+        }
+    }
+
+    /// Đăng ký + chạy job spam tin nhắn (JS: startSerialJob trong spam.js):
+    /// mỗi `delay_ms` gửi 1 tin (câu tự gõ hoặc ngẫu nhiên trong kho),
+    /// kèm mention tag mục tiêu; đủ `times` (0 = vô hạn) thì gửi text
+    /// hoàn thành; lỗi gửi thì gửi text lỗi rồi dừng; off chỉ đặt cờ
+    /// dừng — task tự thoát lặng, không gửi thêm text hoàn thành.
+    async fn start_spam_job(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        targets: Vec<String>,
+        custom_message: Option<String>,
+        sentence_pool: Vec<String>,
+        times: i64,
+        times_text: String,
+        delay_ms: u64,
+        start_text: String,
+    ) -> Reply {
+        let state = Arc::new(SpamJobState {
+            count: Mutex::new(0),
+            times_text: times_text.clone(),
+            cancelled: AtomicBool::new(false),
+        });
+        {
+            let mut jobs = self.spam_jobs.lock().await;
+            if jobs.contains_key(thread_id) {
+                return Reply::Text(
+                    "⚠️ Spam đang chạy. Gõ /spam off để dừng.".to_string(),
+                );
+            }
+            jobs.insert(thread_id.to_string(), state.clone());
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            self.spam_jobs.lock().await.remove(thread_id);
+            return Reply::Text("⚠️ Lệnh spam cần bot đã đăng nhập Zalo.".to_string());
+        };
+        let thread_id_owned = thread_id.to_string();
+        let jobs_map = self.spam_jobs.clone();
+        let state_task = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                if state_task.cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let count = *state_task.count.lock().await;
+                if times != 0 && count >= times {
+                    let _ = bot
+                        .send_message(
+                            &thread_id_owned,
+                            &jt_commands::autocmds::spam_complete_text(count),
+                            is_group,
+                        )
+                        .await;
+                    break;
+                }
+                if state_task.cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let message = match &custom_message {
+                    Some(m) => m.clone(),
+                    None => sentence_pool
+                        .choose(&mut rand::thread_rng())
+                        .cloned()
+                        .unwrap_or_else(|| "Hello".to_string()),
+                };
+                let (text, mentions) =
+                    jt_commands::autocmds::build_spam_text(&targets, &message);
+                let send_mentions: Vec<SendMention> = mentions
+                    .iter()
+                    .map(|m| SendMention {
+                        uid: m.uid.clone(),
+                        pos: m.pos as i64,
+                        len: m.len as i64,
+                    })
+                    .collect();
+                let res = if send_mentions.is_empty() {
+                    bot.send_message(&thread_id_owned, &text, is_group)
+                        .await
+                        .map(|_| ())
+                } else {
+                    bot.send_message_with_mentions(
+                        &thread_id_owned,
+                        &text,
+                        &send_mentions,
+                        is_group,
+                    )
+                    .await
+                    .map(|_| ())
+                };
+                match res {
+                    Ok(_) => {
+                        *state_task.count.lock().await += 1;
+                    }
+                    Err(e) => {
+                        println!("[spam] lỗi gửi: {e}");
+                        let _ = bot
+                            .send_message(
+                                &thread_id_owned,
+                                &jt_commands::autocmds::spam_error_text(),
+                                is_group,
+                            )
+                            .await;
+                        break;
+                    }
+                }
+            }
+            // Dọn job khỏi map khi kết thúc (chỉ xóa khi vẫn là job này —
+            // off đã xóa trước đó thì thôi).
+            let mut jobs = jobs_map.lock().await;
+            if let Some(cur) = jobs.get(&thread_id_owned) {
+                if Arc::ptr_eq(cur, &state_task) {
+                    jobs.remove(&thread_id_owned);
+                }
+            }
+        });
+        Reply::Text(start_text)
+    }
+
+    /// Đăng ký + chạy job spam sticker (JS: startSerialJob trong
+    /// spamsticker.js): mỗi 1200ms gửi 1 sticker hiệu ứng ngẫu nhiên
+    /// trong kho; đủ `times` (0 = vô hạn) thì gửi text hoàn thành; lỗi
+    /// gửi thì gửi text lỗi rồi dừng.
+    async fn start_sticker_job(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        pool: Vec<jt_commands::autocmds::StickerRef>,
+        times: i64,
+        times_text: String,
+        start_text: String,
+    ) -> Reply {
+        let state = Arc::new(SpamJobState {
+            count: Mutex::new(0),
+            times_text: times_text.clone(),
+            cancelled: AtomicBool::new(false),
+        });
+        {
+            let mut jobs = self.sticker_jobs.lock().await;
+            if jobs.contains_key(thread_id) {
+                return Reply::Text(
+                    "⚠️ Spam sticker đang chạy trong nhóm này. Gõ /spamsticker off để dừng."
+                        .to_string(),
+                );
+            }
+            jobs.insert(thread_id.to_string(), state.clone());
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            self.sticker_jobs.lock().await.remove(thread_id);
+            return Reply::Text(
+                "⚠️ Lệnh spamsticker cần bot đã đăng nhập Zalo.".to_string(),
+            );
+        };
+        let thread_id_owned = thread_id.to_string();
+        let jobs_map = self.sticker_jobs.clone();
+        let state_task = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(
+                    jt_commands::autocmds::SPAMSTICKER_SEND_DELAY_MS,
+                ))
+                .await;
+                if state_task.cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let count = *state_task.count.lock().await;
+                if times != 0 && count >= times {
+                    let _ = bot
+                        .send_message(
+                            &thread_id_owned,
+                            &jt_commands::autocmds::sticker_complete_text(count),
+                            is_group,
+                        )
+                        .await;
+                    break;
+                }
+                if state_task.cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Some(sticker) =
+                    pool.choose(&mut rand::thread_rng()).cloned()
+                else {
+                    break;
+                };
+                let id = sticker.id.parse::<i64>().unwrap_or(0);
+                let cate_id = sticker.cate_id.parse::<i64>().unwrap_or(0);
+                match bot
+                    .send_sticker(id, cate_id, sticker.type_, &thread_id_owned, is_group)
+                    .await
+                {
+                    Ok(_) => {
+                        *state_task.count.lock().await += 1;
+                    }
+                    Err(e) => {
+                        println!("[spamsticker] lỗi gửi: {e}");
+                        let _ = bot
+                            .send_message(
+                                &thread_id_owned,
+                                &jt_commands::autocmds::sticker_error_text(
+                                    count, &times_text, &e,
+                                ),
+                                is_group,
+                            )
+                            .await;
+                        break;
+                    }
+                }
+            }
+            let mut jobs = jobs_map.lock().await;
+            if let Some(cur) = jobs.get(&thread_id_owned) {
+                if Arc::ptr_eq(cur, &state_task) {
+                    jobs.remove(&thread_id_owned);
+                }
+            }
+        });
+        Reply::Text(start_text)
+    }
+
+    /// Nạp (hoặc dùng lại) kho sticker hiệu ứng — port `build` trong
+    /// core/stickerStore.js: lấy danh sách bộ từ stickers.zaloapp.com,
+    /// xáo trộn, quét tối đa 24 bộ qua get_sticker_category_detail,
+    /// chỉ giữ sticker hiệu ứng (is_effect_sticker) mà API gửi được
+    /// (id/cateId phải là số). Kho còn hạn 30 phút thì dùng lại, không
+    /// tải lại. Lỗi nạp kho → text lỗi đúng JS.
+    async fn ensure_sticker_pool(
+        &self,
+    ) -> Result<Vec<jt_commands::autocmds::StickerRef>, String> {
+        {
+            let guard = self.sticker_pool.lock().await;
+            if let Some(c) = guard.as_ref() {
+                if !c.stickers.is_empty()
+                    && c.fetched_at.elapsed() < Duration::from_secs(30 * 60)
+                {
+                    return Ok(c.stickers.clone());
+                }
+            }
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Err(
+                "⚠️ Lệnh spamsticker cần bot đã đăng nhập Zalo để nạp kho sticker."
+                    .to_string(),
+            );
+        };
+        let cate_ids =
+            match jt_commands::autocmds::fetch_sticker_catalog(&self.http).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(jt_commands::autocmds::spamsticker_build_error_text(&e))
+                }
+            };
+        let mut ids = cate_ids.clone();
+        ids.shuffle(&mut rand::thread_rng());
+        let mut picked: Vec<jt_commands::autocmds::StickerRef> = Vec::new();
+        let mut log: Vec<String> = Vec::new();
+        for cate_id in ids
+            .iter()
+            .take(jt_commands::autocmds::STICKER_MAX_CATES)
+        {
+            let Ok(cate_num) = cate_id.parse::<i64>() else {
+                log.push(format!("{cate_id}: LỖI cateId không phải số"));
+                continue;
+            };
+            match bot.get_sticker_category_detail(cate_num).await {
+                Ok(resp) => {
+                    let entries = jt_zalo::client::extract_sticker_entries(&resp);
+                    let mut effects = 0usize;
+                    for st in &entries {
+                        let Some(parsed) = jt_zalo::client::parse_sticker_entry(
+                            st, cate_id,
+                        ) else {
+                            continue;
+                        };
+                        // effectId vắng mặt → fallback theo type (như JS);
+                        // parse_sticker_entry đã mặc định effectId=0 nên
+                        // phải đọc lại field thô để phân biệt.
+                        let eff = st.get("effectId").and_then(|v| v.as_i64());
+                        if !jt_commands::autocmds::is_effect_sticker(
+                            eff,
+                            parsed.sticker_type,
+                        ) {
+                            continue;
+                        }
+                        if parsed.id.parse::<i64>().is_err()
+                            || parsed.cate_id.parse::<i64>().is_err()
+                        {
+                            continue;
+                        }
+                        effects += 1;
+                        picked.push(jt_commands::autocmds::StickerRef {
+                            id: parsed.id,
+                            cate_id: parsed.cate_id,
+                            type_: parsed.sticker_type,
+                            effect_id: parsed.effect_id,
+                        });
+                    }
+                    log.push(if effects > 0 {
+                        format!("{cate_id}: {} sticker, {effects} hiệu ứng", entries.len())
+                    } else {
+                        format!("{cate_id}: {} sticker", entries.len())
+                    });
+                }
+                Err(e) => {
+                    let short: String = e.chars().take(60).collect();
+                    log.push(format!("{cate_id}: LỖI {short}"));
+                }
+            }
+        }
+        if log.len() > 5 {
+            log.truncate(5);
+        }
+        let mut guard = self.sticker_pool.lock().await;
+        *guard = Some(StickerPoolCache {
+            stickers: picked.clone(),
+            fetched_at: Instant::now(),
+            log,
+        });
+        Ok(picked)
+    }
+
+    /// Tải ảnh menu khung Discord (GitHub raw) về file tạm rồi gửi kèm
+    /// text — port `sendMenu` trong core/stk/command.js. Lỗi tải →
+    /// text lỗi đúng JS (kèm hướng dẫn).
+    async fn send_stk_menu(&self, text: String, menu_url: &str, prefix: &str) -> Reply {
+        let err_text = |e: &str| {
+            Reply::Text(jt_commands::autocmds::stk_menu_error_text(prefix, e))
+        };
+        let resp = match self
+            .http
+            .get(menu_url)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return err_text(&e.to_string()),
+        };
+        match resp.bytes().await {
+            Ok(bytes) if !bytes.is_empty() => {
+                let path = std::env::temp_dir().join(format!(
+                    "jt-stk-menu-{}.jpg",
+                    _now_ms()
+                ));
+                match std::fs::write(&path, &bytes) {
+                    Ok(()) => {
+                        schedule_cleanup(path.clone());
+                        Reply::Attachment { text, file: path }
+                    }
+                    Err(e) => err_text(&e.to_string()),
+                }
+            }
+            Ok(_) => err_text("ảnh menu rỗng"),
+            Err(e) => err_text(&e.to_string()),
+        }
+    }
+
+    /// Gửi tin chào mừng khi bật autosend lần đầu (JS: autosend on gửi
+    /// ngay 1 tin để user THẤY nó chạy). Gửi sau 1s để tin "đã bật"
+    /// (Reply trả về trước) tới trước; kèm GIF ngẫu nhiên nếu tải được,
+    /// tải lỗi thì chỉ gửi text — đúng JS. Chạy nền, không chặn lệnh.
+    async fn send_autosend_welcome(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        send: jt_commands::autocmds::AutosendSend,
+    ) {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return;
+        };
+        let http = self.http.clone();
+        let thread_id = thread_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let _ = bot.send_message(&thread_id, &send.text, is_group).await;
+            if let Some(url) = send.gif_url {
+                if let Ok(resp) = http
+                    .get(&url)
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() {
+                            let path = std::env::temp_dir().join(format!(
+                                "jt-autosend-{}.gif",
+                                SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis())
+                                    .unwrap_or(0)
+                            ));
+                            if std::fs::write(&path, &bytes).is_ok() {
+                                let p = path.to_string_lossy().to_string();
+                                let _ = bot
+                                    .send_attachment(&thread_id, &p, is_group)
+                                    .await;
+                                schedule_cleanup(path);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Thực thi một EventStep (delmsg/autokick): trả Reply để listen.rs
+    /// gửi. `delmsg` tra tin gần đây qua worker jt-cache rồi xóa từng
+    /// tin (tin của bot → undo, tin người khác → delete); `autokick`
+    /// đọc/ghi config `auto_kick` ở record thread dạng JSON thô.
+    async fn apply_event_step(
+        &self,
+        _thread_id: &str,
+        _is_group: bool,
+        step: jt_commands::eventcmds::EventStep,
+    ) -> Reply {
+        use jt_commands::eventcmds::EventStep;
+        match step {
+            EventStep::Reply(text) => Reply::Text(text),
+            EventStep::CheckDelmsgGroupAdmin {
+                thread_id: tid,
+                target_uid,
+                count,
+                caller_uid,
+            } => {
+                let info = match self.bot.lock().await.clone() {
+                    Some(bot) => bot.get_group_info(vec![tid.clone()]).await.ok(),
+                    None => None,
+                };
+                match jt_commands::eventcmds::delmsg_on_group_admin(
+                    info.as_ref(),
+                    &tid,
+                    &target_uid,
+                    count,
+                    &caller_uid,
+                ) {
+                    EventStep::DeleteRecentMessages {
+                        thread_id: t2,
+                        target_uid: u2,
+                        count: c2,
+                    } => self.delete_recent_messages(&t2, &u2, c2).await,
+                    EventStep::Reply(text) => Reply::Text(text),
+                    _ => Reply::Text(
+                        jt_commands::eventcmds::delmsg_group_info_error_text(),
+                    ),
+                }
+            }
+            EventStep::DeleteRecentMessages {
+                thread_id: tid,
+                target_uid,
+                count,
+            } => self.delete_recent_messages(&tid, &target_uid, count).await,
+            EventStep::LoadAutoKickConfig {
+                thread_id: tid,
+                action,
+            } => {
+                let raw = self.raw_thread_json(&tid).await;
+                let config =
+                    jt_commands::eventcmds::AutoKickConfig::from_thread_json(&raw);
+                match jt_commands::eventcmds::autokick_on_config(config, action, &tid)
+                {
+                    EventStep::SetAutoKickConfigThenReply {
+                        thread_id: t2,
+                        config: cfg2,
+                        text,
+                    } => match self
+                        .set_raw_thread_key(&t2, "auto_kick", cfg2.to_value())
+                        .await
+                    {
+                        Ok(()) => Reply::Text(text),
+                        Err(e) => Reply::Text(format!(
+                            "❌ Không lưu được thiết lập autokick: {e}"
+                        )),
+                    },
+                    EventStep::Reply(text) => Reply::Text(text),
+                    _ => Reply::Text("❌ Lỗi xử lý autokick.".to_string()),
+                }
+            }
+            EventStep::SetAutoKickConfigThenReply {
+                thread_id: tid,
+                config,
+                text,
+            } => match self
+                .set_raw_thread_key(&tid, "auto_kick", config.to_value())
+                .await
+            {
+                Ok(()) => Reply::Text(text),
+                Err(e) => Reply::Text(format!(
+                    "❌ Không lưu được thiết lập autokick: {e}"
+                )),
+            },
+            EventStep::WarnAutoKickUser {
+                display_name,
+                word,
+                warnings,
+                ..
+            } => Reply::Text(jt_commands::eventcmds::autokick_warn_text(
+                &display_name,
+                &word,
+                warnings,
+            )),
+            EventStep::KickAutoKickUser {
+                thread_id: tid,
+                uid,
+                display_name,
+                word,
+            } => match self.bot.lock().await.clone() {
+                None => Reply::Text(jt_commands::eventcmds::autokick_kick_failed_text(
+                    &display_name,
+                    "bot chưa đăng nhập",
+                )),
+                Some(bot) => {
+                    match bot.remove_user_from_group(vec![uid], &tid).await {
+                        Ok(resp) if resp.error_members.is_empty() => {
+                            Reply::Text(jt_commands::eventcmds::autokick_kick_text(
+                                &display_name,
+                                &word,
+                            ))
+                        }
+                        Ok(resp) => Reply::Text(
+                            jt_commands::eventcmds::autokick_kick_failed_text(
+                                &display_name,
+                                &format!("kick lỗi: {}", resp.error_members.join(",")),
+                            ),
+                        ),
+                        Err(e) => Reply::Text(
+                            jt_commands::eventcmds::autokick_kick_failed_text(
+                                &display_name, &e,
+                            ),
+                        ),
+                    }
+                }
+            },
+        }
+    }
+
+    /// Xóa N tin gần nhất của 1 người trong nhóm (bước cuối của /delmsg):
+    /// tra worker jt-cache (op `query`, cửa sổ 24h), lọc đúng tin qua
+    /// `get_recent_messages`, xóa từng tin — tin của chính bot thì
+    /// `undo_message`, tin người khác thì `delete_message` (upstream
+    /// chặn sai trường hợp nên router chọn đúng API trước khi gọi).
+    /// Cache rỗng → text "cache trống" đúng JS (chưa có tin nào được
+    /// ghi vào cache — listen chưa nối upsert vào jt-cache, việc sau).
+    async fn delete_recent_messages(
+        &self,
+        thread_id: &str,
+        target_uid: &str,
+        count: i64,
+    ) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text("⚠️ Lệnh delmsg cần bot đã đăng nhập Zalo.".to_string());
+        };
+        let bot_uid = bot.uid.clone();
+        let now_ms = _now_ms() as i64;
+        let entries = match query_message_cache(
+            thread_id,
+            target_uid,
+            now_ms - 24 * 3600 * 1000,
+            count,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Reply::Text(format!("❌ Không tra được cache tin nhắn: {e}"))
+            }
+        };
+        let messages = jt_commands::eventcmds::get_recent_messages(
+            &entries,
+            thread_id,
+            target_uid,
+            count.max(0) as usize,
+            now_ms,
+        );
+        if messages.is_empty() {
+            println!(
+                "[delmsg] cache miss: {}",
+                jt_commands::eventcmds::get_cache_miss_summary(
+                    &entries, thread_id, target_uid, now_ms
+                )
+            );
+            return Reply::Text(jt_commands::eventcmds::delmsg_cache_empty_text());
+        }
+        let total = messages.len();
+        let mut deleted = 0usize;
+        let mut failed = 0usize;
+        for m in &messages {
+            let res = if m.uid_from == bot_uid {
+                bot.undo_message(thread_id, &m.cli_msg_id, &m.msg_id, true)
+                    .await
+                    .map(|_| ())
+            } else {
+                bot.delete_message(thread_id, &m.cli_msg_id, &m.msg_id, &m.uid_from, true)
+                    .await
+                    .map(|_| ())
+            };
+            match res {
+                Ok(()) => deleted += 1,
+                Err(e) => {
+                    failed += 1;
+                    println!("[delmsg] xóa tin {} lỗi: {e}", m.msg_id);
+                }
+            }
+        }
+        Reply::Text(jt_commands::eventcmds::delmsg_result_text(
+            deleted, total, failed,
+        ))
     }
 
     /// Lấy bot đã login + group info của nhóm (None nếu chưa login hoặc
@@ -1545,6 +2693,116 @@ fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply 
     }
 }
 
+/// Chuyển CmdReply của jt-commands sang Reply của router (dùng cho
+/// /menu, /card — các lệnh trả CmdReply trực tiếp).
+fn cmd_reply_to_reply(r: jt_commands::CmdReply) -> Reply {
+    match r {
+        jt_commands::CmdReply::Text(t) => Reply::Text(t),
+        jt_commands::CmdReply::Attachment { text, file } => {
+            Reply::Attachment { text, file }
+        }
+        // Voice (AAC) chưa có đường gửi riêng (cần ZaloBot::send_voice
+        // + upload — jt-zalo đã có send_voice/upload_voice_url nhưng
+        // Reply chưa có biến thể Voice); tạm gửi như file đính kèm,
+        // giống /noi hiện tại.
+        jt_commands::CmdReply::Voice { text, file } => {
+            Reply::Attachment { text, file }
+        }
+        jt_commands::CmdReply::None => Reply::None,
+    }
+}
+
+/// 10 nhóm menu + số lệnh — đúng menu thật của JS (ảnh mẫu của user,
+/// tổng 64 lệnh; nhóm Test 0 lệnh nên không đưa vào). Thứ tự xếp theo
+/// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
+/// LƯU Ý: logic fallback trong JS đếm được 63 lệnh / ADMIN 8 (lệnh
+/// `menu` không thuộc nhóm nào); menu thật trên Zalo hiển thị 64 /
+/// ADMIN 9 — giữ theo menu thật, không tự đổi.
+fn menu_groups() -> Vec<jt_commands::syscmds::MenuGroup> {
+    const COUNTS: &[(&str, &str, &str, u32)] = &[
+        ("Info", "info", "Thông tin tài khoản & hướng dẫn", 2),
+        ("Utility", "public", "Tiện ích dùng chung cho mọi người", 6),
+        ("Music", "music", "Tìm kiếm và nghe nhạc", 2),
+        ("Game", "game", "Trò chơi giải trí", 4),
+        ("Tools", "tools", "Tự động hóa tác vụ", 4),
+        ("Anti", "anti", "Bảo vệ nhóm và chống spam", 24),
+        ("Group", "manager", "Quản lý thành viên và tin nhắn", 3),
+        ("Admin", "admin", "Lệnh dành cho quản trị viên", 9),
+        ("Bot", "bot", "Theo dõi và điều khiển hoạt động bot", 6),
+        ("Special", "hidden", "Các lệnh đặc biệt, không hiển thị công khai", 4),
+    ];
+    let mut groups: Vec<jt_commands::syscmds::MenuGroup> = COUNTS
+        .iter()
+        .map(|(name, slug, desc, count)| jt_commands::syscmds::MenuGroup {
+            name: name.to_string(),
+            usage: format!("{count} lệnh"),
+            category: desc.to_string(),
+            slug: slug.to_string(),
+        })
+        .collect();
+    jt_commands::syscmds::sort_menu_groups(&mut groups);
+    groups
+}
+
+/// Tra tin nhắn gần đây qua worker jt-cache (binary `jt-message-cache`,
+/// file snapshot `data/message_cache.json` — cùng đường dẫn JS dùng ở
+/// utils/messageCache.js). Spawn 1 lần/query: worker nạp snapshot lúc
+/// khởi động, đọc 1 dòng request rồi trả 1 dòng response; đóng stdin
+/// thì worker thoát. Trả danh sách entry (Value thô) để
+/// `get_recent_messages` lọc tiếp.
+async fn query_message_cache(
+    thread_id: &str,
+    uid_from: &str,
+    since_ms: i64,
+    limit: i64,
+) -> Result<Vec<serde_json::Value>, String> {
+    use tokio::io::AsyncWriteExt;
+    let path = binary_path("jt-message-cache");
+    let req = serde_json::json!({
+        "id": 1,
+        "op": "query",
+        "thread_id": thread_id,
+        "uid_from": uid_from,
+        "since_ms": since_ms,
+        "limit": limit,
+    });
+    let mut child = tokio::process::Command::new(&path)
+        .arg("data/message_cache.json")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("không chạy được jt-message-cache: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin
+            .write_all(format!("{req}\n").as_bytes())
+            .await;
+        // stdin đóng khi drop → worker đọc EOF rồi thoát.
+    }
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .map_err(|_| "jt-message-cache timeout sau 10s".to_string())?
+        .map_err(|e| format!("đọc jt-message-cache lỗi: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .ok_or("jt-message-cache không trả gì")?;
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("jt-message-cache trả JSON lỗi: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("cache query thất bại")
+            .to_string());
+    }
+    Ok(v.get("messages")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
 /// Ghi 1 cờ sự kiện vào ThreadData (cờ nào theo EventField).
 fn set_event_flag(
     data: &mut ThreadData,
@@ -1836,6 +3094,72 @@ mod tests {
             Some(104)
         );
         assert_eq!(zalo_error_code("lỗi mạng"), None);
+    }
+
+    #[test]
+    fn menu_groups_du_64_lenh_dung_thu_tu() {
+        let groups = menu_groups();
+        assert_eq!(groups.len(), 10);
+        let total: u32 = groups
+            .iter()
+            .map(|g| {
+                g.usage
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(0)
+            })
+            .sum();
+        assert_eq!(total, 64);
+        let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
+        assert_eq!(
+            slugs,
+            vec![
+                "info", "public", "music", "game", "tools", "anti", "manager", "admin",
+                "bot", "hidden"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_thread_key_merge_giu_nguyen_field_cu() {
+        // Ghi cờ ThreadData trước, rồi ghi key thô (auto_kick) — cả hai
+        // phải còn trong record JSON (mẫu merge của SetThreadFlag).
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-raw-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(jt_store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(jt_config::Config::default(), store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("t1", &data)
+            .await
+            .expect("ghi ThreadData");
+        router
+            .set_raw_thread_key("t1", "auto_kick", serde_json::json!({"enabled": true, "words": ["x"], "violations": {}}))
+            .await
+            .expect("ghi key thô");
+        let raw = router.raw_thread_json("t1").await;
+        assert_eq!(raw.get("bot_enabled").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            raw.get("auto_kick")
+                .and_then(|v| v.get("enabled"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        // ThreadData đọc lại vẫn thấy bot_enabled.
+        let back = router
+            .thread_store
+            .get_data("t1")
+            .await
+            .expect("đọc ThreadData");
+        assert_eq!(back.bot_enabled, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

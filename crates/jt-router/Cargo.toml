@@ -16,3 +16,4 @@ jt-commands = { path = "../jt-commands" }
 jt-canvas = { path = "../jt-canvas" }
 jt-zalo = { path = "../jt-zalo" }
 jt-anti = { path = "../jt-anti" }
+jt-games = { path = "../jt-games" }

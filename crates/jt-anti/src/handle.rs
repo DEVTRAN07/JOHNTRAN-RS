@@ -204,6 +204,34 @@ impl AntiFlags {
         }
     }
 
+    /// Đặt cờ theo key (`"anti_link"`...). Key lạ → không làm gì.
+    pub fn set(&mut self, key: &str, value: bool) {
+        match key {
+            "anti_nude" => self.anti_nude = value,
+            "anti_undo" => self.anti_undo = value,
+            "anti_danger_link" => self.anti_danger_link = value,
+            "anti_sticker_spam" => self.anti_sticker_spam = value,
+            "anti_link" => self.anti_link = value,
+            "anti_spam" => self.anti_spam = value,
+            "anti_card" => self.anti_card = value,
+            "anti_doodle" => self.anti_doodle = value,
+            "anti_file" => self.anti_file = value,
+            "anti_gif" => self.anti_gif = value,
+            "anti_join" => self.anti_join = value,
+            "anti_location" => self.anti_location = value,
+            "anti_other" => self.anti_other = value,
+            "anti_photo" => self.anti_photo = value,
+            "anti_qr" => self.anti_qr = value,
+            "anti_reaction" => self.anti_reaction = value,
+            "anti_sticker" => self.anti_sticker = value,
+            "anti_taghide" => self.anti_taghide = value,
+            "anti_video" => self.anti_video = value,
+            "anti_voice" => self.anti_voice = value,
+            "anti_word" => self.anti_word = value,
+            _ => {}
+        }
+    }
+
     /// Các key liên quan tới loại sự kiện — port `getRelevantAntiProtectionKeys`.
     pub fn relevant_keys(event_type: AntiEventType) -> &'static [&'static str] {
         match event_type {
@@ -373,14 +401,22 @@ impl AntiRates {
         target: Option<MsgRef>,
     ) -> Option<Vec<MsgRef>> {
         let key = Self::rate_key(thread_id, user_id);
-        let history = self.sticker.entry(key.clone()).or_default();
-        history.retain(|hit| now_ms.saturating_sub(hit.at_ms) <= ANTI_STICKER_SPAM_WINDOW_MS);
-        if let Some(target) = target {
-            history.push_back(RateHit { at_ms: now_ms, target });
-        }
+        let (count, targets) = {
+            let history = self.sticker.entry(key.clone()).or_default();
+            history.retain(|hit| now_ms.saturating_sub(hit.at_ms) <= ANTI_STICKER_SPAM_WINDOW_MS);
+            if let Some(target) = target {
+                history.push_back(RateHit { at_ms: now_ms, target });
+            }
+            let count = history.len();
+            let targets = if count > ANTI_STICKER_SPAM_LIMIT {
+                history.iter().map(|hit| hit.target.clone()).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (count, targets)
+        };
         Self::prune_map(&mut self.sticker, 10_000);
-        if history.len() > ANTI_STICKER_SPAM_LIMIT {
-            let targets: Vec<MsgRef> = history.iter().map(|hit| hit.target.clone()).collect();
+        if count > ANTI_STICKER_SPAM_LIMIT {
             self.sticker.remove(&key);
             Some(targets)
         } else {
@@ -2735,10 +2771,6 @@ mod tests {
         json!({"threadId": "G1", "isSelf": false, "data": {"uidFrom": "U1", "dName": "An", "msgType": "chat.text", "content": {"title": title}, "cliMsgId": "c1", "msgId": "m1"}})
     }
 
-    fn ev_text_uid(uid: &str, title: &str) -> Value {
-        json!({"threadId": "G1", "isSelf": false, "data": {"uidFrom": uid, "dName": "An", "msgType": "chat.text", "content": {"title": title}, "cliMsgId": "c1", "msgId": "m1"}})
-    }
-
     fn ev_photo() -> Value {
         json!({"threadId": "G1", "isSelf": false, "data": {"uidFrom": "U1", "dName": "An", "msgType": "chat.photo", "content": {"title": "", "href": "https://example.com/a.jpg", "thumb": "https://example.com/t.jpg"}, "cliMsgId": "c1", "msgId": "m1"}})
     }
@@ -2760,7 +2792,7 @@ mod tests {
     }
 
     fn cached_text() -> Value {
-        json!({"threadId": "G1", "uidFrom": "U1", "dName": "An", "msgType": "chat.text", "content": {"title": "hello world"}, "timestamp": 1700000000000})
+        json!({"threadId": "G1", "uidFrom": "U1", "dName": "An", "msgType": "chat.text", "content": {"title": "hello world"}, "timestamp": 1700000000000i64})
     }
 
     fn actions_of(outcome: &AntiOutcome) -> Option<&Vec<AntiAction>> {
@@ -2899,6 +2931,9 @@ mod tests {
     fn bot_authored_chi_xoa_khong_canh_cao() {
         let mut h = Harness::new();
         h.flags.anti_link = true;
+        // allow_self_anti=true: tin bot tu gui cung bi kiem tra (JS
+        // shouldSkipSelfEvent chi bo qua khi allowSelfAnti=false).
+        h.allow_self_anti = true;
         let event = json!({"threadId": "G1", "isSelf": true, "data": {"uidFrom": "BOT1", "dName": "Bot", "msgType": "chat.text", "content": {"title": "xem https://example.com"}, "cliMsgId": "c1", "msgId": "m1"}});
         let out = h.plan(AntiEventType::Message, &event);
         let actions = actions_of(&out).expect("bot tu gui link van bi xoa");
@@ -2927,8 +2962,8 @@ mod tests {
         }
         assert_eq!(
             h.state.warnings.get("anti_link_warnings"),
-            None,
-            "kick xong phai xoa canh cao"
+            Some(&[("U1".to_string(), 3u8)].into_iter().collect()),
+            "counter giu 3 cho toi khi router kick xong moi xoa (nhu JS)"
         );
     }
 
@@ -2987,12 +3022,16 @@ mod tests {
                 "canh cao lan {expected}"
             );
         }
-        // Lần thứ 5 (vào lại lần 4): kick.
+        // Lần thứ 5 (vào lại lần 4): kick + action xoa lich su (router xoa
+        // sau khi kick thanh cong, nhu JS — state trong plan giu nguyen).
         h.now_ms += 60_000;
         let out = h.plan(AntiEventType::GroupJoin, &ev_join("U9"));
         let actions = actions_of(&out).expect("vao lai lan 4 phai kick");
         assert!(has_kick(actions));
-        assert!(h.state.join_history.get("U9").is_none(), "kick xong xoa lich su join");
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            AntiAction::ClearJoinRecord { user_id } if user_id == "U9"
+        )));
     }
 
     #[test]
@@ -3067,7 +3106,7 @@ mod tests {
     fn anti_undo_khoi_phuc_anh() {
         let mut h = Harness::new();
         h.flags.anti_undo = true;
-        let cached = json!({"threadId": "G1", "uidFrom": "U1", "dName": "An", "msgType": "chat.photo", "content": {"title": "anh", "href": "https://example.com/a.jpg"}, "timestamp": 1700000000000});
+        let cached = json!({"threadId": "G1", "uidFrom": "U1", "dName": "An", "msgType": "chat.photo", "content": {"title": "anh", "href": "https://example.com/a.jpg"}, "timestamp": 1700000000000i64});
         let out = h.plan_cached(AntiEventType::Undo, &ev_undo(), Some(&cached));
         let actions = actions_of(&out).expect("phai khoi phuc anh");
         assert!(actions.iter().any(|a| matches!(
@@ -3088,7 +3127,7 @@ mod tests {
     fn anti_undo_sai_nhom_bo_qua() {
         let mut h = Harness::new();
         h.flags.anti_undo = true;
-        let cached = json!({"threadId": "G2", "uidFrom": "U1", "dName": "An", "msgType": "chat.text", "content": {"title": "hi"}, "timestamp": 1700000000000});
+        let cached = json!({"threadId": "G2", "uidFrom": "U1", "dName": "An", "msgType": "chat.text", "content": {"title": "hi"}, "timestamp": 1700000000000i64});
         let out = h.plan_cached(AntiEventType::Undo, &ev_undo(), Some(&cached));
         assert!(is_ignore(&out));
     }
@@ -3432,18 +3471,19 @@ mod tests {
             should_kick: false,
             persist_error: None,
         };
-        let text = render_violation_notice(&data);
+        let delete = DeleteReport { attempted: 1, deleted: 1, first_error: None };
+        let kick = KickReport::default();
+        let text = render_violation_notice(&data, &delete, &kick).0;
         assert!(text.contains("An"));
-        assert!(text.contains("CẢNH CÁO"));
-        assert!(text.contains("2/3"));
+        assert!(text.contains("Cảnh cáo lần 2/3"));
         assert!(text.contains("không được gửi link"));
         let kicked = ViolationNoticeData {
             warned_count: None,
             should_kick: true,
             ..data
         };
-        let text2 = render_violation_notice(&kicked);
-        assert!(text2.contains("KICK"));
+        let text2 = render_violation_notice(&kicked, &delete, &kick).0;
+        assert!(text2.contains("kick thành viên"));
     }
 
     #[test]
@@ -3458,7 +3498,9 @@ mod tests {
             persist_error: None,
             cleanup_error: None,
         };
-        let text = render_nude_notice(&data);
+        let delete = DeleteReport { attempted: 1, deleted: 1, first_error: None };
+        let kick = KickReport::default();
+        let text = render_nude_notice(&data, &delete, &kick).0;
         assert!(text.contains("95%"));
         assert!(text.contains("1/3"));
     }
@@ -3466,18 +3508,20 @@ mod tests {
     #[test]
     fn format_vn_timestamp_biet_truoc() {
         // 2023-11-14T22:13:20Z = 2023-11-15 05:13:20 giờ VN.
+        // JS: toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" })
+        // cho dạng "15/11/2023, 05:13:20".
         assert_eq!(
             format_vn_timestamp(1_700_000_000_000),
-            "05:13:20 15/11/2023"
+            "15/11/2023, 05:13:20"
         );
-        assert_eq!(format_vn_timestamp(0), "07:00:00 01/01/1970");
+        assert_eq!(format_vn_timestamp(0), "01/01/1970, 07:00:00");
     }
 
     #[test]
     fn format_undo_message_biet_truoc() {
         let text = format_undo_message("An", 1_700_000_000_000, 1_700_000_060_000, "hello");
         assert!(text.contains("👤 An"));
-        assert!(text.contains("05:13:20 15/11/2023"));
+        assert!(text.contains("15/11/2023, 05:13:20"));
         assert!(text.contains("hello"));
     }
 

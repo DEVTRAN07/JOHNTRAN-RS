@@ -446,13 +446,16 @@ impl SamHandler {
                         ) {
                             Err(_) => SamOutput::text("⚠️ Không thể vào bàn Sâm."),
                             Ok((room, already)) => {
+                                let notice = if already {
+                                    "✅ Bạn đã có trong bàn.".to_string()
+                                } else {
+                                    format!(
+                                        "✅ {} đã tham gia.",
+                                        clean_name(&input.name, &input.uid)
+                                    )
+                                };
                                 let mut out = SamOutput::text(crate::sam::room_caption(
-                                    &room,
-                                    if already {
-                                        "✅ Bạn đã có trong bàn."
-                                    } else {
-                                        &format!("✅ {} đã tham gia.", clean_name(&input.name, &input.uid))
-                                    },
+                                    &room, &notice,
                                 ));
                                 // Gửi lại bài riêng cho người vừa vào (nếu đã có bài).
                                 if room.hand_count(&input.uid) > 0 {
@@ -519,14 +522,14 @@ impl SamHandler {
                 )),
                 Err("FULL") => SamOutput::text(format!("⚠️ Bàn Sâm {code} đã đầy.")),
                 Err(_) => SamOutput::text("⚠️ Không thể tham gia bàn Sâm."),
-                Ok((room, already)) => SamOutput::text(crate::sam::room_caption(
-                    &room,
-                    if already {
-                        "✅ Bạn đã ở trong bàn."
+                Ok((room, already)) => {
+                    let notice = if already {
+                        "✅ Bạn đã ở trong bàn.".to_string()
                     } else {
-                        &format!("✅ {} đã vào bàn.", clean_name(&input.name, &input.uid))
-                    },
-                )),
+                        format!("✅ {} đã vào bàn.", clean_name(&input.name, &input.uid))
+                    };
+                    SamOutput::text(crate::sam::room_caption(&room, &notice))
+                }
             };
         }
 
@@ -597,7 +600,7 @@ impl SamHandler {
                     } else if outcome.finished {
                         self.finish_output(wallet, &outcome.room, "")
                     } else {
-                        let mut out = self.caption_with_turn(
+                        let out = self.caption_with_turn(
                             &outcome.room,
                             "👋 Người chơi đã rời bàn.",
                         );

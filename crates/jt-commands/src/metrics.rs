@@ -86,6 +86,7 @@ pub struct LatencyAggregate {
     pub count: u64,
 }
 
+#[derive(Debug)]
 struct MetricsInner {
     command_counts: HashMap<String, u64>,
     total_messages: u64,

@@ -40,10 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use jt_canvas::theme::{
-    BACKGROUNDS, SELECTION_FILE_NAME, ThemeBackground, iso_from_unix, read_selection,
-    resolve_stored_selection, theme_dir, write_selection,
-};
+use jt_canvas::theme::{BACKGROUNDS, ThemeBackground, read_selection, theme_dir, write_selection};
 
 use crate::{CmdCtx, CmdReply};
 
@@ -457,6 +454,9 @@ fn fallback_text(notice: &str, current: &ThemeCurrent, _err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Chỉ dùng trong test (import ở top-level sẽ bị warning unused khi
+    // build không kèm test).
+    use jt_canvas::theme::{SELECTION_FILE_NAME, iso_from_unix, resolve_stored_selection};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);

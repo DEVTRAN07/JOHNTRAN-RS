@@ -16,5 +16,4 @@ jt-store = { path = "../jt-store" }
 jt-zalo = { path = "../jt-zalo" }
 jt-media = { path = "../jt-media" }
 jt-canvas = { path = "../jt-canvas" }
-jt-anti = { path = "../jt-anti" }
 jt-games = { path = "../jt-games" }

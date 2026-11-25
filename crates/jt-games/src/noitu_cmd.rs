@@ -1245,7 +1245,7 @@ impl NoituHandler {
                         );
                     }
                     if room.owner_id == uid {
-                        games.noitu_rooms.stop(&thread_id, &uid);
+                        let _ = games.noitu_rooms.stop(&thread_id, &uid);
                     } else {
                         games.noitu_rooms.finish(&thread_id);
                     }

@@ -8,6 +8,9 @@
 #   runtime: debian:bookworm-slim + ffmpeg + yt-dlp (cho /scl, autodown)
 # Các binary lệnh (lyric, tiktok, ...) được copy cùng thư mục /app với
 # john-tran để router spawn được bằng tên (xem crates/jt-router/src/lib.rs).
+# Binary john-tran-supervisor cũng được copy vào ảnh, nhưng CMD vẫn là
+# ./john-tran — supervisor chỉ có ý nghĩa ở deploy có git (VPS/máy local),
+# runtime image không có git nên trên Render chưa bật supervisor.
 
 FROM rust:1-bookworm AS builder
 WORKDIR /app
@@ -20,7 +23,7 @@ COPY assets ./assets
 RUN cargo build --release
 # Gom các binary cần chạy vào /app/dist (cùng thư mục với john-tran).
 RUN mkdir -p /app/dist && \
-    for b in john-tran bridge jt-message-cache adc autodown autosend canvas-render card getavt getlink getvd getvoice girl hon http-client image-proc infofb lyric media menu noi tiktok upt vdgirl; do \
+    for b in john-tran john-tran-supervisor bridge jt-message-cache adc autodown autosend canvas-render card getavt getlink getvd getvoice girl hon http-client image-proc infofb lyric media menu noi tiktok upt vdgirl; do \
       if [ -f "target/release/$b" ]; then cp "target/release/$b" /app/dist/; else echo "missing binary: $b"; fi; \
     done && \
     test -f /app/dist/john-tran

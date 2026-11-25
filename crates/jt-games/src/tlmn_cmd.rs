@@ -164,7 +164,7 @@ pub fn mem_tlmn_wallet() -> &'static Mutex<MemTlmnWallet> {
 /// Parse số tiền — port JS `parseAmount`.
 ///
 /// Chấp nhận `10k`, `1.5m`, `2tr`, `50000`; k = 1.000, m/tr = 1.000.000;
-//! làm tròn xuống. Trả `None` khi sai định dạng hoặc <= 0.
+/// làm tròn xuống. Trả `None` khi sai định dạng hoặc <= 0.
 pub fn parse_amount(raw: &str) -> Option<i64> {
     let s: String = raw
         .to_lowercase()
@@ -648,17 +648,17 @@ impl TlmnHandler {
                             &input.name,
                         ) {
                             Err(_) => TlmnOutput::text("⚠️ Không thể vào bàn đang chờ."),
-                            Ok((room, already)) => TlmnOutput::text(table_caption(
-                                &room,
-                                if already {
-                                    "✅ Bạn đã có tên trong bàn."
+                            Ok((room, already)) => {
+                                let notice = if already {
+                                    "✅ Bạn đã có tên trong bàn.".to_string()
                                 } else {
-                                    &format!(
+                                    format!(
                                         "✅ {} đã tham gia bàn.",
                                         clean_name(&input.name, &input.uid)
                                     )
-                                },
-                            )),
+                                };
+                                TlmnOutput::text(table_caption(&room, &notice))
+                            }
                         };
                     }
                     crate::tlmn::RoomStatus::Playing => {
@@ -728,14 +728,14 @@ impl TlmnHandler {
                 )),
                 Err("FULL") => TlmnOutput::text(format!("⚠️ Bàn Tiến Lên {code} đã đầy.")),
                 Err(_) => TlmnOutput::text("⚠️ Không thể tham gia bàn Tiến Lên."),
-                Ok((room, already)) => TlmnOutput::text(table_caption(
-                    &room,
-                    if already {
-                        "✅ Bạn đã ở trong bàn."
+                Ok((room, already)) => {
+                    let notice = if already {
+                        "✅ Bạn đã ở trong bàn.".to_string()
                     } else {
-                        &format!("✅ {} đã vào bàn.", clean_name(&input.name, &input.uid))
-                    },
-                )),
+                        format!("✅ {} đã vào bàn.", clean_name(&input.name, &input.uid))
+                    };
+                    TlmnOutput::text(table_caption(&room, &notice))
+                }
             };
         }
 
@@ -1491,11 +1491,20 @@ mod tests {
         let hand = room.hands.get(&turn_uid).unwrap().clone();
         assert_eq!(hand.len(), 13);
         let first_code = hand[0].code();
-        let out = h.handle_command(
-            &mut games,
-            &mut wallet,
-            input("t1", &turn_uid, &[&first_code]),
-        );
+        // Nước đi là tin nhắn thường → qua handle_incoming (JS handleIncoming),
+        // không phải handle_command (JS run trả help cho action lạ).
+        let inc = TlmnIncoming {
+            thread_id: "t1".to_string(),
+            uid: turn_uid.clone(),
+            name: format!("Người {turn_uid}"),
+            text: first_code.clone(),
+            is_admin: false,
+            is_group: true,
+            game_enabled: true,
+            now_ms: 1_700_000_000_000,
+        };
+        assert!(h.is_tlmn_message(&games, "t1", &turn_uid, &first_code, true));
+        let out = h.handle_incoming(&mut games, &mut wallet, inc);
         // Nước đầu phải là 3♠ nếu người đi trước giữ nó, ngược lại đánh
         // lá thường là hợp lệ.
         let text = out.joined_text();

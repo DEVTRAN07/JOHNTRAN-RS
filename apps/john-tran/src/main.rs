@@ -8,6 +8,7 @@
 
 mod health;
 mod listen;
+mod update_report;
 
 use health::HealthState;
 use jt_config::Config;
@@ -152,6 +153,12 @@ async fn main() {
         }
     };
     let bot = Arc::new(bot);
+    // Gắn bot đã login vào router để các lệnh cần API Zalo (adduser,
+    // /bot status, anti, spam, delmsg...) hoạt động; đồng thời cho
+    // router biết đường dẫn config.yml (JT_CONFIG) để /reloadconfig
+    // đọc đúng file.
+    router.set_bot(bot.clone()).await;
+    router.set_config_path(config_path).await;
     health_state
         .logged_in
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -160,6 +167,20 @@ async fn main() {
         *msg = "Đã đăng nhập, đang lắng nghe tin nhắn".to_string();
     }
     println!("[zalo] Đã đăng nhập thành công, uid={}", bot.uid);
+
+    // Báo cáo kết quả /update từ lần chạy trước (nếu supervisor đã
+    // ghi data/update-result.json): gửi về đúng nhóm rồi xóa file.
+    // Best-effort — gửi lỗi thì chỉ log, không làm hỏng boot.
+    // Gọi TRƯỚC listen::serve để báo cáo gửi ngay khi bot lên.
+    let repo_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if let Some(report) = update_report::read_pending_update_report(&repo_dir, &cfg.name_bot) {
+        if let Err(e) = bot
+            .send_message(&report.thread_id, &report.text, report.thread_type == 1)
+            .await
+        {
+            println!("[update] Không gửi được báo cáo cập nhật: {e}");
+        }
+    }
 
     // Vòng listen chính (tách sang listen.rs): tự reconnect như JS cũ
     // (delay 5s -> 60s, tối đa 3 lần fail liên tiếp thì thoát code 2

@@ -249,6 +249,8 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         "vip" | "vip-card" | "vip_card" => render_vip_card(spec),
         // Thẻ card generic (index.js renderCardToFile).
         "card" => render_card(spec),
+        // Thẻ hồ sơ thành viên /card (profileCard.js).
+        "profile_card" => crate::profile_card::render_profile_card(spec),
         // Nhạc (music.js).
         "music-grid" | "music_grid" | "search_grid" | "search" => render_search_grid(spec),
         "music-nowplaying" | "music_nowplaying" | "now_playing" | "nowplaying" => {
@@ -3573,9 +3575,9 @@ fn draw_playing_card(
     } else {
         (Rgba::from_hex("#d7ded6", 1.0), gx(1.35))
     };
-    fill_round_rect(pm, x, y, w, h, gx(9).max(4.0), &face);
-    stroke_round_rect(pm, x, y, w, h, gx(9).max(4.0), &stroke_color, stroke_w);
-    stroke_round_rect(pm, x + gx(3.0), y + gx(3.0), w - gx(6.0), h - gx(6.0), gx(7.0).max(3.0), &Rgba(30, 55, 43, 0.08), gx(1.0));
+    fill_round_rect(pm, x, y, w, h, gx(9.0).max(4.0), face);
+    stroke_round_rect(pm, x, y, w, h, gx(9.0).max(4.0), stroke_color, stroke_w);
+    stroke_round_rect(pm, x + gx(3.0), y + gx(3.0), w - gx(6.0), h - gx(6.0), gx(7.0).max(3.0), Rgba(30, 55, 43, 0.08), gx(1.0));
     let (suit_ch, suit_color) = card_suit(card);
     let rank = card_rank_text(get_i64(card, "rank", 0));
     let rank_size = gx(if small { 27.0 } else { 33.0 });
@@ -3585,7 +3587,7 @@ fn draw_playing_card(
     let pip_size = gx(if small { 43.0 } else { 55.0 });
     draw_text_centered(pm, fonts, suit_ch, x + w / 2.0, y + h * 0.68, pip_size, true, &suit_color);
     if selected {
-        stroke_round_rect(pm, x + gx(3.0), y + gx(3.0), w - gx(6.0), h - gx(6.0), gx(7.0).max(3.0), &Rgba::from_hex("#12b982", 1.0), gx(2.0));
+        stroke_round_rect(pm, x + gx(3.0), y + gx(3.0), w - gx(6.0), h - gx(6.0), gx(7.0).max(3.0), Rgba::from_hex("#12b982", 1.0), gx(2.0));
     }
     if let Some(idx) = index {
         if idx > 0 {
@@ -3605,8 +3607,8 @@ fn draw_playing_card(
             } else {
                 Rgba::from_hex("#6ed9b4", 1.0)
             };
-            fill_round_rect(pm, bx, by, badge_w, badge_h, gx(6.0), &badge_fill);
-            stroke_round_rect(pm, bx, by, badge_w, badge_h, gx(6.0), &badge_stroke, gx(1.0));
+            fill_round_rect(pm, bx, by, badge_w, badge_h, gx(6.0), badge_fill);
+            stroke_round_rect(pm, bx, by, badge_w, badge_h, gx(6.0), badge_stroke, gx(1.0));
             draw_text_centered(pm, fonts, &idx.to_string(), bx + badge_w / 2.0, by + badge_h * 0.73, gx(13.0), true, &Rgba::from_hex("#fffdf4", 1.0));
         }
     }
@@ -3661,8 +3663,8 @@ fn draw_game_seat(
         Rgba(8, 22, 39, 0.94)
     };
     let panel_stroke = if is_turn { accent } else { cp.card_border };
-    fill_round_rect(pm, x, y, w, h, gx(14.0), &panel_fill);
-    stroke_round_rect(pm, x, y, w, h, gx(14.0), &panel_stroke, gx(1.5));
+    fill_round_rect(pm, x, y, w, h, gx(14.0), panel_fill);
+    stroke_round_rect(pm, x, y, w, h, gx(14.0), panel_stroke, gx(1.5));
     let acx = x + gx(40.0);
     let acy = y + h / 2.0;
     let ar = gx(25.0);
@@ -3712,8 +3714,8 @@ fn draw_game_seat(
         } else {
             let pill_x = x + w - gx(94.0);
             let pill_y = y + gx(22.0);
-            fill_round_rect(pm, pill_x, pill_y, gx(76.0), gx(34.0), gx(10.0), &Rgba::from_hex("#0d4d78", 1.0));
-            stroke_round_rect(pm, pill_x, pill_y, gx(76.0), gx(34.0), gx(10.0), &accent, gx(1.5));
+            fill_round_rect(pm, pill_x, pill_y, gx(76.0), gx(34.0), gx(10.0), Rgba::from_hex("#0d4d78", 1.0));
+            stroke_round_rect(pm, pill_x, pill_y, gx(76.0), gx(34.0), gx(10.0), accent, gx(1.5));
             draw_text_centered(pm, fonts, "LƯỢT", pill_x + gx(38.0), pill_y + gx(24.0), gx(11.0), true, &pal.ink);
         }
     } else if place > 0 {
@@ -3814,7 +3816,7 @@ fn render_card_table(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPal
     } else {
         (
             "SÂM LỐC".to_string(),
-            format!("BÀN #{room_id} • CƯỢC {} XU • {n_players}/4 NGƯỜI", fmt_vi(bet)),
+            format!("BÀN #{room_id} • CƯỢC {} XU • {n_players}/4 NGƯỜI", fmt_vi(bet.max(0) as u64)),
         )
     };
     draw_text(pm, fonts, "JOHNTRAN / GAME TABLE", gx(58.0), gx(52.0), gx(12.0), true, &pal.accent);
@@ -3875,8 +3877,8 @@ fn render_card_table(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPal
     // Pill "BÀI TRÊN BÀN".
     let pill_x = tcx - gx(75.0);
     let pill_y = table_y + gx(13.0);
-    fill_round_rect(pm, pill_x, pill_y, gx(150.0), gx(28.0), gx(10.0), &Rgba(5, 15, 29, 0.78));
-    stroke_round_rect(pm, pill_x, pill_y, gx(150.0), gx(28.0), gx(10.0), &cp.info_border, gx(1.0));
+    fill_round_rect(pm, pill_x, pill_y, gx(150.0), gx(28.0), gx(10.0), Rgba(5, 15, 29, 0.78));
+    stroke_round_rect(pm, pill_x, pill_y, gx(150.0), gx(28.0), gx(10.0), cp.info_border, gx(1.0));
     draw_text_centered(pm, fonts, "BÀI TRÊN BÀN", tcx, table_y + gx(33.0), gx(12.0), true, &cp.accent2);
 
     // Bài vừa đánh / thông báo trống.
@@ -3955,8 +3957,8 @@ fn render_card_table(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPal
             };
             let sx = WIDTH as f32 - gx(286.0);
             let sy = gx(82.0);
-            fill_round_rect(pm, sx, sy, gx(236.0), gx(38.0), gx(12.0), &color);
-            stroke_round_rect(pm, sx, sy, gx(236.0), gx(38.0), gx(12.0), &pal.accent, gx(1.5));
+            fill_round_rect(pm, sx, sy, gx(236.0), gx(38.0), gx(12.0), color);
+            stroke_round_rect(pm, sx, sy, gx(236.0), gx(38.0), gx(12.0), pal.accent, gx(1.5));
             draw_text_centered(pm, fonts, &text, WIDTH as f32 - gx(168.0), gx(107.0), gx(12.0), true, &pal.ink);
         }
     }
@@ -3965,8 +3967,8 @@ fn render_card_table(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPal
     if waiting {
         let px = WIDTH as f32 - gx(172.0);
         let py = gx(28.0);
-        fill_round_rect(pm, px, py, gx(112.0), gx(40.0), gx(12.0), &Rgba::from_hex("#104a75", 1.0));
-        stroke_round_rect(pm, px, py, gx(112.0), gx(40.0), gx(12.0), &pal.accent, gx(1.5));
+        fill_round_rect(pm, px, py, gx(112.0), gx(40.0), gx(12.0), Rgba::from_hex("#104a75", 1.0));
+        stroke_round_rect(pm, px, py, gx(112.0), gx(40.0), gx(12.0), pal.accent, gx(1.5));
         draw_text_centered(pm, fonts, "● PHÒNG CHỜ", WIDTH as f32 - gx(116.0), gx(54.0), gx(10.0), true, &pal.ink);
     } else if !turn_uid.is_empty() {
         let turn_name = players
@@ -3980,8 +3982,8 @@ fn render_card_table(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPal
         }
         let px = WIDTH as f32 / 2.0 - gx(235.0);
         let py = gx(684.0);
-        fill_round_rect(pm, px, py, gx(470.0), gx(38.0), gx(12.0), &cp.info_fill);
-        stroke_round_rect(pm, px, py, gx(470.0), gx(38.0), gx(12.0), &cp.info_border, gx(1.5));
+        fill_round_rect(pm, px, py, gx(470.0), gx(38.0), gx(12.0), cp.info_fill);
+        stroke_round_rect(pm, px, py, gx(470.0), gx(38.0), gx(12.0), cp.info_border, gx(1.5));
         crate::theme::draw_text_max(pm, fonts, fam(true), &turn_text, WIDTH as f32 / 2.0, gx(709.0), gx(13.0), pal.ink, "center", Some(gx(450.0)));
     }
 
@@ -4050,8 +4052,8 @@ fn render_card_hand(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPale
 
     // Panel bài.
     let panel_stroke = if is_admin { pal.accent } else { cp.card_border };
-    fill_round_rect(pm, gx(36.0), gx(177.0), WIDTH as f32 - gx(72.0), gx(309.0), gx(21.0), &cp.card1);
-    stroke_round_rect(pm, gx(36.0), gx(177.0), WIDTH as f32 - gx(72.0), gx(309.0), gx(21.0), &panel_stroke, gx(1.5));
+    fill_round_rect(pm, gx(36.0), gx(177.0), WIDTH as f32 - gx(72.0), gx(309.0), gx(21.0), cp.card1);
+    stroke_round_rect(pm, gx(36.0), gx(177.0), WIDTH as f32 - gx(72.0), gx(309.0), gx(21.0), panel_stroke, gx(1.5));
     if hand.is_empty() {
         draw_text_centered(pm, fonts, "BẠN ĐÃ HẾT BÀI!", WIDTH as f32 / 2.0, gx(337.0), gx(30.0), true, &pal.green);
     } else {
@@ -4071,8 +4073,8 @@ fn render_card_hand(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPale
     }
 
     // Panel hướng dẫn.
-    fill_round_rect(pm, gx(42.0), gx(511.0), WIDTH as f32 - gx(84.0), gx(178.0), gx(18.0), &cp.card1);
-    stroke_round_rect(pm, gx(42.0), gx(511.0), WIDTH as f32 - gx(84.0), gx(178.0), gx(18.0), &cp.card_border, gx(1.5));
+    fill_round_rect(pm, gx(42.0), gx(511.0), WIDTH as f32 - gx(84.0), gx(178.0), gx(18.0), cp.card1);
+    stroke_round_rect(pm, gx(42.0), gx(511.0), WIDTH as f32 - gx(84.0), gx(178.0), gx(18.0), cp.card_border, gx(1.5));
     let active_text = if is_turn { "● ĐẾN LƯỢT BẠN" } else { "🔒 BÀI RIÊNG CỦA BẠN" };
     let active_color = if is_turn { pal.green } else { cp.accent2 };
     draw_text(pm, fonts, active_text, gx(70.0), gx(548.0), gx(17.0), true, &active_color);
@@ -4102,7 +4104,7 @@ fn render_card_hand(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPale
             format!("CƯỢC {}$ • {}", fmt_comma(bet), if mode == "ranking" { "NHẤT NHÌ BA BÉT" } else { "ĐẾM LÁ" })
         }
     } else {
-        format!("CƯỢC {} XU • SÂM LỐC", fmt_vi(bet))
+        format!("CƯỢC {} XU • SÂM LỐC", fmt_vi(bet.max(0) as u64))
     };
     let footer_color = if is_admin { cp.accent2 } else { pal.mute };
     draw_text_centered(pm, fonts, &footer, WIDTH as f32 / 2.0, gx(744.0), gx(10.0), false, &footer_color);
@@ -4180,8 +4182,8 @@ fn draw_caro_player(
     let chip_x = x + gx(14.0);
     let chip_y = y + gx(13.0);
     let chip = gx(48.0);
-    fill_round_rect(pm, chip_x, chip_y, chip, chip, gx(10.0), &Rgba(color.0, color.1, color.2, 0.16));
-    stroke_round_rect(pm, chip_x, chip_y, chip, chip, gx(10.0), &color, 1.0f32.max(gx(1.0)));
+    fill_round_rect(pm, chip_x, chip_y, chip, chip, gx(10.0), Rgba(color.0, color.1, color.2, 0.16));
+    stroke_round_rect(pm, chip_x, chip_y, chip, chip, gx(10.0), color, 1.0f32.max(gx(1.0)));
     draw_text_centered(pm, fonts, &symbol.to_string(), chip_x + chip / 2.0, chip_y + gx(33.0), gx(26.0), true, &color);
     let text_x = chip_x + chip + gx(15.0);
     let kind = player.and_then(|p| get_str(p, "kind")).unwrap_or("");
@@ -4220,18 +4222,19 @@ fn render_caro(spec: &Value) -> Pixmap {
     let players = session.get("players").cloned().unwrap_or(Value::Null);
     let player_x = players.get("X").cloned().unwrap_or(Value::Null);
     let player_o = players.get("O").cloned().unwrap_or(Value::Null);
-    let px = |v: &Value| if v.is_null() { None } else { Some(v) };
+    let px = if player_x.is_null() { None } else { Some(&player_x) };
+    let po = if player_o.is_null() { None } else { Some(&player_o) };
 
     // Header — JS caro.js renderCaro.
-    draw_text(pm, &fonts, "JOHNTRAN / GAME CENTER", gx(58.0), gx(53.0), gx(12.0), true, &pal.accent);
-    draw_text_centered(pm, &fonts, "CỜ CARO", WIDTH as f32 / 2.0, gx(112.0), gx(38.0), true, &pal.ink);
+    draw_text(&mut pm, &fonts, "JOHNTRAN / GAME CENTER", gx(58.0), gx(53.0), gx(12.0), true, &pal.accent);
+    draw_text_centered(&mut pm, &fonts, "CỜ CARO", WIDTH as f32 / 2.0, gx(112.0), gx(38.0), true, &pal.ink);
     let mode_label = if mode == "solo" {
         "ĐẤU VỚI BOT AI • CỜ CARO 16×16"
     } else {
         "ĐẤU 2 NGƯỜI • CỜ CARO 16×16"
     };
-    draw_text_centered(pm, &fonts, mode_label, WIDTH as f32 / 2.0, gx(148.0), gx(14.0), false, &pal.ink2);
-    draw_text_centered(pm, &fonts, "16 × 16 / 256 Ô / 5 QUÂN LIÊN TIẾP ĐỂ THẮNG", WIDTH as f32 / 2.0, gx(176.0), gx(10.0), false, &pal.mute);
+    draw_text_centered(&mut pm, &fonts, mode_label, WIDTH as f32 / 2.0, gx(148.0), gx(14.0), false, &pal.ink2);
+    draw_text_centered(&mut pm, &fonts, "16 × 16 / 256 Ô / 5 QUÂN LIÊN TIẾP ĐỂ THẮNG", WIDTH as f32 / 2.0, gx(176.0), gx(10.0), false, &pal.mute);
 
     // 2 panel người chơi.
     let side_margin = gx(58.0);
@@ -4239,13 +4242,13 @@ fn render_caro(spec: &Value) -> Pixmap {
     let panel_y = gx(204.0);
     let panel_h = gx(76.0);
     let panel_w = (WIDTH as f32 - side_margin * 2.0 - gap) / 2.0;
-    draw_caro_player(&mut pm, &fonts, &pal, px(&player_x), 'X', side_margin, panel_y, panel_w, panel_h, status == "active" && turn_symbol == "X");
-    draw_caro_player(&mut pm, &fonts, &pal, px(&player_o), 'O', side_margin + panel_w + gap, panel_y, panel_w, panel_h, status == "active" && turn_symbol == "O");
+    draw_caro_player(&mut pm, &fonts, &pal, px, 'X', side_margin, panel_y, panel_w, panel_h, status == "active" && turn_symbol == "X");
+    draw_caro_player(&mut pm, &fonts, &pal, po, 'O', side_margin + panel_w + gap, panel_y, panel_w, panel_h, status == "active" && turn_symbol == "O");
 
     // Thanh trạng thái lượt.
     let status_bar_y = gx(294.0);
     let status_bar_h = gx(34.0);
-    fill_round_rect(&mut pm, side_margin, status_bar_y, WIDTH as f32 - side_margin * 2.0, status_bar_h, gx(10.0), &Rgba(255, 255, 255, 0.035));
+    fill_round_rect(&mut pm, side_margin, status_bar_y, WIDTH as f32 - side_margin * 2.0, status_bar_h, gx(10.0), Rgba(255, 255, 255, 0.035));
     let (turn_status, turn_color) = match status {
         "waiting" => ("ĐANG CHỜ NGƯỜI CHƠI THAM GIA...".to_string(), pal.ink2),
         "ended" => {
@@ -4289,8 +4292,8 @@ fn render_caro(spec: &Value) -> Pixmap {
                 Some('O') => (Rgba(pal.gold.0, pal.gold.1, pal.gold.2, 0.15), pal.gold, 1.5f32),
                 _ => (Rgba(255, 255, 255, 0.035), Rgba(85, 214, 232, 0.24), 1.0f32),
             };
-            fill_round_rect(&mut pm, x, y, cell_size, cell_size, gx(6.0), &fill);
-            stroke_round_rect(&mut pm, x, y, cell_size, cell_size, gx(6.0), &stroke, stroke_w);
+            fill_round_rect(&mut pm, x, y, cell_size, cell_size, gx(6.0), fill);
+            stroke_round_rect(&mut pm, x, y, cell_size, cell_size, gx(6.0), stroke, stroke_w);
             match value {
                 Some(sym) => {
                     let c = if sym == 'X' { pal.accent } else { pal.gold };
@@ -4310,8 +4313,8 @@ fn render_caro(spec: &Value) -> Pixmap {
     let legend_gap = gx(12.0);
     for (i, (sym, color)) in [('X', pal.accent), ('O', pal.gold)].iter().enumerate() {
         let item_x = legend_x + i as f32 * gx(125.0);
-        fill_round_rect(&mut pm, item_x, footer_y - gx(24.0), legend_cell, legend_cell, gx(7.0), &Rgba(color.0, color.1, color.2, 0.16));
-        stroke_round_rect(&mut pm, item_x, footer_y - gx(24.0), legend_cell, legend_cell, gx(7.0), color, 1.0f32);
+        fill_round_rect(&mut pm, item_x, footer_y - gx(24.0), legend_cell, legend_cell, gx(7.0), Rgba(color.0, color.1, color.2, 0.16));
+        stroke_round_rect(&mut pm, item_x, footer_y - gx(24.0), legend_cell, legend_cell, gx(7.0), *color, 1.0f32);
         draw_text_centered(&mut pm, &fonts, &sym.to_string(), item_x + legend_cell / 2.0, footer_y - gx(2.0), gx(17.0), true, color);
         draw_text(&mut pm, &fonts, &format!("{sym} / QUÂN {sym}"), item_x + legend_cell + legend_gap, footer_y - gx(1.0), gx(11.0), true, &pal.ink2);
     }
@@ -4532,8 +4535,8 @@ fn draw_noitu_trophy(pm: &mut Pixmap, ox: f32, oy: f32, sc: f32) {
     let gold_dark = Rgba::from_hex("#b98731", 1.0);
     // Đế + thân đế.
     let (bx, by) = p(26.0, 214.0);
-    fill_round_rect(pm, bx, by, g1280(100.0 * sc), g1280(14.0 * sc), g1280(4.0 * sc), &gold);
-    stroke_round_rect(pm, bx, by, g1280(100.0 * sc), g1280(14.0 * sc), g1280(4.0 * sc), &gold_dark, w2);
+    fill_round_rect(pm, bx, by, g1280(100.0 * sc), g1280(14.0 * sc), g1280(4.0 * sc), gold);
+    stroke_round_rect(pm, bx, by, g1280(100.0 * sc), g1280(14.0 * sc), g1280(4.0 * sc), gold_dark, w2);
     let (bx2, by2) = p(41.0, 197.0);
     let mut pb = PathBuilder::new();
     pb.move_to(bx2, by2);
@@ -4546,8 +4549,8 @@ fn draw_noitu_trophy(pm: &mut Pixmap, ox: f32, oy: f32, sc: f32) {
         stroke_path(pm, &path, gold_dark, w2);
     }
     let (sx, sy) = p(63.0, 177.0);
-    fill_round_rect(pm, sx, sy, g1280(26.0 * sc), g1280(24.0 * sc), g1280(4.0 * sc), &gold);
-    stroke_round_rect(pm, sx, sy, g1280(26.0 * sc), g1280(24.0 * sc), g1280(4.0 * sc), &gold_dark, w2);
+    fill_round_rect(pm, sx, sy, g1280(26.0 * sc), g1280(24.0 * sc), g1280(4.0 * sc), gold);
+    stroke_round_rect(pm, sx, sy, g1280(26.0 * sc), g1280(24.0 * sc), g1280(4.0 * sc), gold_dark, w2);
     // Quai (arc 2 bên).
     let (hx, hy) = p(36.0, 102.0);
     if let Some(a) = arc_path(hx, hy, g1280(23.0 * sc), std::f32::consts::PI * 0.62, std::f32::consts::PI * 1.42) {
@@ -4633,13 +4636,13 @@ fn render_noitu_guide(_spec: &Value) -> Pixmap {
         pb.move_to(offset, 0.0);
         pb.line_to(offset + h, h);
         if let Some(path) = pb.finish() {
-            stroke_path(pm, &path, grid_color, 1.0);
+            stroke_path(&mut pm, &path, grid_color, 1.0);
         }
         offset += step;
     }
     // Khung đôi.
-    stroke_round_rect(&mut pm, 16.0, 16.0, w - 32.0, h - 32.0, g1280(20.0), &Rgba::from_hex("#287eff", 1.0), g1280(5.0));
-    stroke_round_rect(&mut pm, 29.0, 29.0, w - 58.0, h - 58.0, g1280(13.0), &Rgba::from_hex("#8bd9ff", 1.0), g1280(2.0));
+    stroke_round_rect(&mut pm, 16.0, 16.0, w - 32.0, h - 32.0, g1280(20.0), Rgba::from_hex("#287eff", 1.0), g1280(5.0));
+    stroke_round_rect(&mut pm, 29.0, 29.0, w - 58.0, h - 58.0, g1280(13.0), Rgba::from_hex("#8bd9ff", 1.0), g1280(2.0));
     // Góc L 4 góc.
     let bracket_color = Rgba::from_hex("#62caff", 1.0);
     let bw = g1280(4.0);
@@ -4727,8 +4730,8 @@ fn draw_ghepchu_chibi(pm: &mut Pixmap, fonts: &Fonts, ox: f32, oy: f32) {
     }
     // Áo khoác.
     let (cx0, cy0) = p(-52.0, 58.0);
-    fill_round_rect(pm, cx0, cy0, g1280(104.0), g1280(118.0), g1280(26.0), &Rgba::from_hex("#2a6aa8", 1.0));
-    stroke_round_rect(pm, cx0, cy0, g1280(104.0), g1280(118.0), g1280(26.0), &Rgba::from_hex("#9dd0ef", 1.0), g1280(2.5));
+    fill_round_rect(pm, cx0, cy0, g1280(104.0), g1280(118.0), g1280(26.0), Rgba::from_hex("#2a6aa8", 1.0));
+    stroke_round_rect(pm, cx0, cy0, g1280(104.0), g1280(118.0), g1280(26.0), Rgba::from_hex("#9dd0ef", 1.0), g1280(2.5));
     // Cổ áo.
     let collar = [(-34.0, 64.0), (0.0, 84.0), (34.0, 64.0), (0.0, 58.0)]
         .iter()
@@ -4778,8 +4781,10 @@ fn draw_ghepchu_chibi(pm: &mut Pixmap, fonts: &Fonts, ox: f32, oy: f32) {
         stroke_path(pm, &a, Rgba::from_hex("#8a4a33", 1.0), g1280(2.5));
     }
     // Biển gỗ "VUA GHÉP CHỮ" — xoay 0.12 rad, chữ vẽ không xoay (góc nhỏ).
+    // Tâm biển = translate(73,-120) + tâm rect (46,33.5) xoay 0.12
+    //         = (73+41.7, -120+38.8) = (114.7, -81.2) so với gốc mascot.
     let sign_cx = ox + 73.0 + 41.7;
-    let sign_cy = oy - 120.0 - 81.2;
+    let sign_cy = oy - 81.2;
     let (scx, scy) = (g1280(sign_cx), g1280(sign_cy));
     fill_rot_rect(pm, scx, scy, g1280(92.0), g1280(67.0), 0.12, Rgba::from_hex("#8b4a24", 1.0));
     fill_rot_rect(pm, scx, scy, g1280(82.0), g1280(57.0), 0.12, Rgba::from_hex("#e7a55a", 1.0));
@@ -4803,8 +4808,8 @@ fn draw_ghepchu_robot(pm: &mut Pixmap, ox: f32, oy: f32) {
     // Chân.
     for fx in [-52.0, 18.0] {
         let (cx, cy) = p(fx, 148.0);
-        fill_round_rect(pm, cx, cy, g1280(34.0), g1280(20.0), g1280(6.0), &Rgba::from_hex("#7fbef7", 1.0));
-        stroke_round_rect(pm, cx, cy, g1280(34.0), g1280(20.0), g1280(6.0), &Rgba::from_hex("#4a86c8", 1.0), g1280(2.0));
+        fill_round_rect(pm, cx, cy, g1280(34.0), g1280(20.0), g1280(6.0), Rgba::from_hex("#7fbef7", 1.0));
+        stroke_round_rect(pm, cx, cy, g1280(34.0), g1280(20.0), g1280(6.0), Rgba::from_hex("#4a86c8", 1.0), g1280(2.0));
     }
     // Thân.
     let (bx, by) = p(-58.0, 68.0);
@@ -4930,8 +4935,8 @@ fn draw_ghepchu_template(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, overlay:
     for (i, label) in labels.iter().enumerate() {
         let bx = g1280(305.0 + i as f32 * 229.0);
         let by = g1280(132.0);
-        fill_round_rect(pm, bx, by, g1280(211.0), g1280(73.0), g1280(16.0), &Rgba(4, 20, 41, a_box));
-        stroke_round_rect(pm, bx, by, g1280(211.0), g1280(73.0), g1280(16.0), &Rgba::from_hex("#4f95d9", 1.0), g1280(1.6));
+        fill_round_rect(pm, bx, by, g1280(211.0), g1280(73.0), g1280(16.0), Rgba(4, 20, 41, a_box));
+        stroke_round_rect(pm, bx, by, g1280(211.0), g1280(73.0), g1280(16.0), Rgba::from_hex("#4f95d9", 1.0), g1280(1.6));
         draw_text_centered(pm, fonts, label, bx + g1280(105.5), g1280(157.0), g1280(16.0), true, &Rgba::from_hex("#aebed1", 1.0));
     }
     draw_text_centered(pm, fonts, "CÁC MẢNH CHỮ CẦN GHÉP", g1280(640.0), g1280(250.0), g1280(27.0), true, &Rgba::from_hex("#8fc6ff", 1.0));
@@ -4944,8 +4949,8 @@ fn draw_ghepchu_template(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, overlay:
     // Bảng mẹo chơi.
     let bx = g1280(273.0);
     let by = g1280(468.0);
-    fill_round_rect(pm, bx, by, g1280(735.0), g1280(90.0), g1280(19.0), &Rgba(4, 23, 44, a_board));
-    stroke_round_rect(pm, bx, by, g1280(735.0), g1280(90.0), g1280(19.0), &Rgba::from_hex("#5ba4e9", 1.0), g1280(1.2));
+    fill_round_rect(pm, bx, by, g1280(735.0), g1280(90.0), g1280(19.0), Rgba(4, 23, 44, a_board));
+    stroke_round_rect(pm, bx, by, g1280(735.0), g1280(90.0), g1280(19.0), Rgba::from_hex("#5ba4e9", 1.0), g1280(1.2));
     draw_text(pm, fonts, "MẸO CHƠI:", g1280(291.0), g1280(505.0), g1280(25.0), true, &Rgba::from_hex("#ffbf32", 1.0));
     crate::theme::draw_text_max(pm, fonts, fam(false), "Chữ cái VIẾT HOA là chữ cái đầu tiên của từ cần tìm!", g1280(291.0), g1280(533.0), g1280(19.0), Rgba::from_hex("#e7f2ff", 1.0), "left", Some(g1280(695.0)));
     draw_text_centered_shadowed(pm, fonts, "Gõ đáp án vào chat • skip bỏ qua (-5s) • stop để dừng", g1280(640.0), g1280(680.0), g1280(21.0), true, &Rgba::from_hex("#eef5ff", 1.0));
@@ -4953,8 +4958,8 @@ fn draw_ghepchu_template(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, overlay:
     stroke_circle(pm, g1280(120.0), g1280(450.0), g1280(48.0), &Rgba::from_hex("#efbd35", 1.0), g1280(4.0));
     let vx = g1280(498.0);
     let vy = g1280(722.0);
-    fill_round_rect(pm, vx, vy, g1280(286.0), g1280(42.0), g1280(21.0), &Rgba(7, 25, 49, if overlay { 0.98 } else { 0.38 }));
-    stroke_round_rect(pm, vx, vy, g1280(286.0), g1280(42.0), g1280(21.0), &Rgba::from_hex("#60a8ef", 1.0), g1280(1.5));
+    fill_round_rect(pm, vx, vy, g1280(286.0), g1280(42.0), g1280(21.0), Rgba(7, 25, 49, if overlay { 0.98 } else { 0.38 }));
+    stroke_round_rect(pm, vx, vy, g1280(286.0), g1280(42.0), g1280(21.0), Rgba::from_hex("#60a8ef", 1.0), g1280(1.5));
     // 3 mảnh puzzle trang trí.
     for (px, py, color) in [
         (68.0, 66.0, "#55b9ff"),
@@ -4981,8 +4986,7 @@ fn render_ghepchu(spec: &Value) -> Pixmap {
     // Ảnh template (nếu có file local) — JS: template + overlay; không có → fallback.
     let mut has_template = false;
     if let Ok(img) = load_local_image("assets/games/ghepchu-template.jpg") {
-        let rgba = img.to_rgba8();
-        let resized = image::imageops::resize(&rgba, WIDTH, h as u32, image::imageops::FilterType::Lanczos3);
+        let resized = image::imageops::resize(&img, WIDTH, h as u32, image::imageops::FilterType::Lanczos3);
         blend_image(&mut pm, &resized, 0, 0, 0.58);
         has_template = true;
     }
@@ -5008,12 +5012,12 @@ fn render_ghepchu(spec: &Value) -> Pixmap {
     ];
     for (i, (text, color, max_w)) in stat_values.iter().enumerate() {
         let cx = g1280(410.0 + i as f32 * 230.0);
-        fill_rect(&mut pm, cx - g1280(*max_w) / 2.0, g1280(163.0), g1280(*max_w), g1280(40.0), &Rgba(13, 28, 49, 0.48));
+        fill_rect(&mut pm, cx - g1280(*max_w) / 2.0, g1280(163.0), g1280(*max_w), g1280(40.0), Rgba(13, 28, 49, 0.48));
         draw_text_centered_shadowed(&mut pm, &fonts, text, cx, g1280(193.0), g1280(29.0), true, color);
     }
 
     // Vùng mảnh chữ / kết quả.
-    fill_rect(&mut pm, g1280(315.0), g1280(312.0), g1280(650.0), g1280(108.0), &Rgba(16, 32, 58, 0.42));
+    fill_rect(&mut pm, g1280(315.0), g1280(312.0), g1280(650.0), g1280(108.0), Rgba(16, 32, 58, 0.42));
     if status == "active" {
         let chars: Vec<char> = letters.chars().take(14).collect();
         let n = chars.len();
@@ -5076,15 +5080,15 @@ fn render_ghepchu(spec: &Value) -> Pixmap {
     let local_path = avatar_path.filter(|u| !u.starts_with("http"));
     draw_avatar(&mut pm, &fonts, g1280(120.0), g1280(450.0), g1280(84.0), player_name, local_path);
     stroke_circle(&mut pm, g1280(120.0), g1280(450.0), g1280(43.0), &Rgba::from_hex("#f4bd36", 1.0), g1280(4.0));
-    fill_rect(&mut pm, g1280(38.0), g1280(500.0), g1280(164.0), g1280(43.0), &Rgba(16, 35, 61, 0.46));
+    fill_rect(&mut pm, g1280(38.0), g1280(500.0), g1280(164.0), g1280(43.0), Rgba(16, 35, 61, 0.46));
     crate::theme::draw_text_max(&mut pm, &fonts, fam(true), player_name, g1280(120.0), g1280(534.0), g1280(27.0), Rgba::from_hex("#ffffff", 1.0), "center", Some(g1280(170.0)));
     let pill_x = g1280(47.0);
     let pill_y = g1280(548.0);
-    fill_round_rect(&mut pm, pill_x, pill_y, g1280(146.0), g1280(36.0), g1280(18.0), &Rgba::from_hex("#3b9fe9", 1.0));
+    fill_round_rect(&mut pm, pill_x, pill_y, g1280(146.0), g1280(36.0), g1280(18.0), Rgba::from_hex("#3b9fe9", 1.0));
     draw_text_centered(&mut pm, &fonts, "NGƯỜI CHƠI", g1280(120.0), g1280(566.0) + g1280(15.0) * 0.35, g1280(15.0), true, &Rgba::from_hex("#ecf7ff", 1.0));
 
     // Footer phiên bản.
-    fill_rect(&mut pm, g1280(515.0), g1280(729.0), g1280(260.0), g1280(27.0), &Rgba(11, 29, 51, 0.42));
+    fill_rect(&mut pm, g1280(515.0), g1280(729.0), g1280(260.0), g1280(27.0), Rgba(11, 29, 51, 0.42));
     draw_text_centered(&mut pm, &fonts, &format!("▣ {version}"), g1280(568.0), g1280(750.0), g1280(19.0), true, &Rgba::from_hex("#edf6ff", 1.0));
     draw_text_centered(&mut pm, &fonts, "•", g1280(640.0), g1280(749.0), g1280(20.0), true, &Rgba::from_hex("#ffc13f", 1.0));
     crate::theme::draw_text_max(&mut pm, &fonts, fam(true), &format!("◉ {bot_name}"), g1280(710.0), g1280(750.0), g1280(18.0), Rgba::from_hex("#edf6ff", 1.0), "center", Some(g1280(130.0)));

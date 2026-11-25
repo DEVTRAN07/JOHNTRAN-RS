@@ -10,6 +10,7 @@
 // render_png() in-process (xem docs/ARCHITECTURE.md mục Hiệu năng).
 
 pub mod menu_icons;
+pub mod profile_card;
 pub mod render;
 pub mod theme;
 pub mod ui_core;
