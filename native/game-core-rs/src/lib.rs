@@ -9,6 +9,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 mod noitu_engine;
+pub(crate) use noitu_engine::{normalize_phrase_inner, parse_phrase_inner};
 mod noitu_room;
 use noitu_room::NoituRoomStore;
 mod noitu_service;
@@ -27,6 +28,23 @@ use tlmn_service::TlmnServiceStore;
 pub(crate) mod tlmn_parser;
 mod ghepchu_service;
 use ghepchu_service::GhepchuServiceStore;
+
+fn is_js_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'..='\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
 
 const MAX_TIMER_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const TIMER_HEAP_COMPACT_SLACK: usize = 64;
