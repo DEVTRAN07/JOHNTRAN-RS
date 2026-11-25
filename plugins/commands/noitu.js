@@ -1094,7 +1094,11 @@ async function setNoituEnabled(Threads, threadId, enabled) {
 function stopNoituGames(threadId) {
   clearSoloTurnTimers(threadId);
   const classic = game.get(threadId);
-  if (classic) game.stop(threadId);
+  if (classic?.mode === "solo_bot") {
+    game.finishSolo(threadId, "stop");
+  } else if (classic) {
+    game.stop(threadId);
+  }
 
   const quick = quickNoitu.get(threadId);
   if (quick) quickNoitu.stop(threadId, quick.playerId);

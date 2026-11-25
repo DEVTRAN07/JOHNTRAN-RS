@@ -807,3 +807,18 @@ test("Solo three-strike and timeout completion use Rust finish state transitions
   assert.equal(command._test.isCurrentSoloSession(session), false);
   assert.equal(gameService.get(threadId), null);
 });
+
+
+test("turning Nối Từ off finalizes an active Solo session in Rust", () => {
+  const threadId = "solo-stop-group-toggle-" + Date.now();
+  const created = command._test.createSoloBotSession(threadId, "human", "Human", () => 0);
+  const session = created.session;
+  assert.equal(command._test.isCurrentSoloSession(session), true);
+
+  command._test.stopNoituGames(threadId);
+
+  assert.equal(gameService.get(threadId), null);
+  assert.equal(session.status, "stopped");
+  assert.equal(session.soloFinished, true);
+  assert.equal(session.soloOutcome, "stop");
+});
