@@ -654,7 +654,7 @@ impl NoituServiceStore {
                 };
                 session["status"] = json!("stopped");
                 Ok(session)
-            }}
+            }
             "get" => Ok(self.sessions.get(&thread_id).cloned().unwrap_or(Value::Null)),
             "list" => Ok(Value::Array(self.sessions.values().cloned().collect())),
             "delete" => Ok(json!(self.sessions.remove(&thread_id).is_some())),
