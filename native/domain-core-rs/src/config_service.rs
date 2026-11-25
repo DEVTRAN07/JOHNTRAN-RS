@@ -1,6 +1,6 @@
 use napi_derive::napi;
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 const REDACTED: &str = "***";
@@ -122,9 +122,158 @@ pub fn config_validate_json(input_json: String) -> napi::Result<String> {
         .map_err(|error| napi::Error::from_reason(format!("serialize config validation errors: {error}")))
 }
 
+
+// Keep the database driver's security-sensitive opt-ins in the Rust domain layer.
+// Values are passed as an allow-listed object by the JS environment adapter.
+fn js_env_string(input: &Value, key: &str) -> String {
+    let Some(value) = input.get(key) else { return String::new(); };
+    if !is_js_truthy(Some(value)) {
+        return String::new();
+    }
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Array(items) => items.iter().map(|item| match item {
+            Value::Null => String::new(),
+            Value::String(text) => text.clone(),
+            Value::Bool(value) => value.to_string(),
+            Value::Number(value) => value.to_string(),
+            Value::Array(_) => "[object Array]".to_string(),
+            Value::Object(_) => "[object Object]".to_string(),
+        }).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".to_string(),
+        Value::Null => String::new(),
+    }
+}
+
+fn resolve_database_config_value(input: &Value) -> Result<Value, String> {
+    let requested_driver = js_env_string(input, "JT_DB_DRIVER").trim().to_lowercase();
+    if !requested_driver.is_empty() && requested_driver != "json" && requested_driver != "supabase" {
+        return Err("JT_DB_DRIVER chỉ nhận json hoặc supabase.".to_string());
+    }
+
+    let url = js_env_string(input, "SUPABASE_URL").trim().to_string();
+    let secret_key_present = input.get("SUPABASE_SECRET_KEY")
+        .map(|value| is_js_truthy(Some(value)))
+        .unwrap_or(false);
+    let (service_key_source, key_name) = if secret_key_present {
+        ("SUPABASE_SECRET_KEY", "SUPABASE_SECRET_KEY")
+    } else {
+        ("SUPABASE_SERVICE_KEY", "SUPABASE_SERVICE_KEY")
+    };
+    let service_key = js_env_string(input, service_key_source).trim().to_string();
+    let disabled = js_env_string(input, "SUPABASE_DISABLE").trim().eq_ignore_ascii_case("true");
+
+    let explicitly_json = requested_driver == "json";
+    let explicitly_supabase = requested_driver == "supabase";
+    let remote_database_enabled = js_env_string(input, "JT_ENABLE_REMOTE_DATABASE")
+        .trim().eq_ignore_ascii_case("true");
+
+    if disabled && explicitly_supabase {
+        return Err("Cấu hình xung đột: JT_DB_DRIVER=supabase nhưng SUPABASE_DISABLE=true.".to_string());
+    }
+
+    // A copied/legacy .env file must never silently turn on remote database I/O.
+    if !explicitly_supabase || !remote_database_enabled {
+        return Ok(json!({
+            "driver": "json",
+            "url": "",
+            "serviceKey": "",
+            "forced": explicitly_json || disabled || explicitly_supabase
+        }));
+    }
+
+    if url.is_empty() || service_key.is_empty() {
+        return Err(
+            "Thiếu cấu hình Supabase: cần SUPABASE_URL và SUPABASE_SECRET_KEY (hoặc SUPABASE_SERVICE_KEY cũ). Không dùng anon/publishable key cho bot."
+                .to_string()
+        );
+    }
+
+    Ok(json!({
+        "driver": "supabase",
+        "url": url,
+        "serviceKey": service_key,
+        "keyName": key_name,
+        "forced": true
+    }))
+}
+
+#[napi(js_name = "configResolveDatabaseConfig")]
+pub fn config_resolve_database_config(input_json: String) -> napi::Result<String> {
+    let parsed: Value = serde_json::from_str(&input_json)
+        .map_err(|error| napi::Error::from_reason(format!("invalid database config JSON: {error}")))?;
+    let response = match resolve_database_config_value(&parsed) {
+        Ok(config) => json!({ "ok": true, "config": config }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    };
+    serde_json::to_string(&response)
+        .map_err(|error| napi::Error::from_reason(format!("serialize database config result: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_driver_defaults_to_json_even_when_legacy_credentials_exist() {
+        let input: Value = serde_json::from_str(r#"{
+            "SUPABASE_URL":"https://unit-test.supabase.co",
+            "SUPABASE_SERVICE_KEY":"legacy-secret"
+        }"#).unwrap();
+        let result = resolve_database_config_value(&input).unwrap();
+        assert_eq!(result["driver"], "json");
+        assert_eq!(result["url"], "");
+        assert_eq!(result["serviceKey"], "");
+        assert_eq!(result["forced"], false);
+    }
+
+    #[test]
+    fn database_driver_requires_two_explicit_supabase_opt_ins() {
+        let input: Value = serde_json::from_str(r#"{
+            "JT_DB_DRIVER":"supabase",
+            "SUPABASE_URL":"https://unit-test.supabase.co",
+            "SUPABASE_SERVICE_KEY":"legacy-secret"
+        }"#).unwrap();
+        let result = resolve_database_config_value(&input).unwrap();
+        assert_eq!(result["driver"], "json");
+        assert_eq!(result["forced"], true);
+    }
+
+    #[test]
+    fn database_driver_prefers_secret_key_after_both_opt_ins() {
+        let input: Value = serde_json::from_str(r#"{
+            "JT_DB_DRIVER":" SUPABASE ",
+            "JT_ENABLE_REMOTE_DATABASE":" TRUE ",
+            "SUPABASE_URL":" https://unit-test.supabase.co ",
+            "SUPABASE_SECRET_KEY":" sb_secret_new ",
+            "SUPABASE_SERVICE_KEY":"legacy-secret"
+        }"#).unwrap();
+        let result = resolve_database_config_value(&input).unwrap();
+        assert_eq!(result["driver"], "supabase");
+        assert_eq!(result["url"], "https://unit-test.supabase.co");
+        assert_eq!(result["serviceKey"], "sb_secret_new");
+        assert_eq!(result["keyName"], "SUPABASE_SECRET_KEY");
+        assert_eq!(result["forced"], true);
+    }
+
+    #[test]
+    fn database_driver_rejects_conflicts_unknown_drivers_and_missing_credentials() {
+        let conflict: Value = serde_json::from_str(r#"{
+            "JT_DB_DRIVER":"supabase","SUPABASE_DISABLE":"true"
+        }"#).unwrap();
+        assert!(resolve_database_config_value(&conflict).unwrap_err().contains("xung đột"));
+
+        let unknown: Value = serde_json::from_str(r#"{"JT_DB_DRIVER":"postgres"}"#).unwrap();
+        assert!(resolve_database_config_value(&unknown).unwrap_err().contains("chỉ nhận json hoặc supabase"));
+
+        let missing: Value = serde_json::from_str(r#"{
+            "JT_DB_DRIVER":"supabase","JT_ENABLE_REMOTE_DATABASE":"true",
+            "SUPABASE_URL":"https://unit-test.supabase.co"
+        }"#).unwrap();
+        assert!(resolve_database_config_value(&missing).unwrap_err().contains("SUPABASE_SERVICE_KEY"));
+    }
 
     #[test]
     fn redaction_masks_secret_keys_query_values_bearer_and_array_strings() {

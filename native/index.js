@@ -766,7 +766,7 @@ function tryConfigCoreOperation(operation, args = []) {
 }
 
 function getConfigCoreDiagnostics() {
-  const required = ["config_validate_json", "config_redact_json"];
+  const required = ["config_validate_json", "config_redact_json", "config_resolve_database_config"];
   const complete = required.every(operation => {
     const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
     return typeof domainCoreNative.mod?.[operation] === "function" ||

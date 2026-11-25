@@ -40,6 +40,8 @@ Những phần Rust đã có là nền tảng và bước chuyển tiếp, khôn
 Các phần **chưa chuyển sang Rust** gồm HTTP transport thực của dictionary/service, timer scheduler thực thi, Zalo login/cookie/session, WebSocket handshake/cipher/reconnect, Zalo send/receive API, dispatcher/runtime, nhiều command/event, media pipeline và supervisor/update/panel. Không đánh dấu bất kỳ giai đoạn nào hoàn tất chỉ vì đã có crate hoặc N-API wrapper; phải có parity test, CI và loại bỏ đường JS tương ứng.
 
 
+**Cập nhật 25-11-2026 — chuyển quyết định Database config sang Rust:** `config_service.rs` bổ sung bộ chọn driver JSON/Supabase; mặc định vẫn là JSON, Supabase chỉ được chọn khi có đủ hai opt-in, URL và service key. `utils/db.js` chỉ truyền các biến môi trường allow-list sang Rust rồi khởi tạo adapter; giữ lối tương thích khi tắt `JT_RUST_CONFIG_CORE=0` hoặc chạy addon cũ. Bộ kiểm thử Rust bao phủ cấu hình thiếu key, key mới/legacy, driver lạ và cấu hình xung đột.
+
 **Cập nhật 25-11-2026 — tách lõi Storage schema sang Rust module riêng:** `native/domain-core-rs/src/storage_schema.rs` nay trực tiếp sở hữu chuẩn hóa các bảng JSON, kiểm tra cấu trúc, đếm bản ghi, serialize có format và atomic replace. `lib.rs` chỉ ghép N-API/export và writer manager; `schema.js` giữ việc duy trì object identity tương thích với các caller JavaScript, nhưng khi bật Rust sẽ không âm thầm tính lại bằng JS nếu thao tác native lỗi. Chế độ `JT_RUST_STORAGE_SCHEMA=0` vẫn là opt-out có chủ đích để kiểm thử/rollback; các record cũ và custom `toJSON` vẫn được bảo toàn qua đường compatibility. Đây là một module đầu của Giai đoạn 2, **chưa** đồng nghĩa storage/database runtime đã thuần Rust.
 
 ## 3. Các giai đoạn chuyển đổi

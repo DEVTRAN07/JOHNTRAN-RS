@@ -4,8 +4,7 @@ const logger = require("./logger");
 const { JsonStore } = require("../core/storage");
 const { getJsonPersistenceStatus } = require("../core/storage/diagnostics");
 const { STORE_TABLES } = require("../src/infrastructure/storage/schema");
-
-function resolveDatabaseConfig(env = process.env) {
+cfunction resolveDatabaseConfigFallback(env = process.env) {
   const requestedDriver = String(env.JT_DB_DRIVER || "").trim().toLowerCase();
   if (requestedDriver && !["json", "supabase"].includes(requestedDriver)) {
     throw new Error("JT_DB_DRIVER chỉ nhận json hoặc supabase.");
@@ -49,6 +48,45 @@ function resolveDatabaseConfig(env = process.env) {
   }
 
   return { driver: "json", url: "", serviceKey: "", forced: false };
+}
+
+
+function resolveDatabaseConfig(env = process.env) {
+  const input = {
+    JT_DB_DRIVER: env.JT_DB_DRIVER ?? null,
+    SUPABASE_URL: env.SUPABASE_URL ?? null,
+    SUPABASE_SECRET_KEY: env.SUPABASE_SECRET_KEY ?? null,
+    SUPABASE_SERVICE_KEY: env.SUPABASE_SERVICE_KEY ?? null,
+    SUPABASE_DISABLE: env.SUPABASE_DISABLE ?? null,
+    JT_ENABLE_REMOTE_DATABASE: env.JT_ENABLE_REMOTE_DATABASE ?? null
+  };
+
+  if (process.env.JT_RUST_CONFIG_CORE !== "0") {
+    const result = nativeCore.tryConfigCoreOperation(
+      "config_resolve_database_config",
+      [JSON.stringify(input)]
+    );
+    if (result?.used && typeof result.value === "string") {
+      const decoded = JSON.parse(result.value);
+      if (decoded?.ok !== true || !decoded.config || typeof decoded.config !== "object") {
+        throw new Error(decoded?.error || "Rust database config resolver returned an invalid result");
+      }
+      return decoded.config;
+    }
+
+    const diagnostics = nativeCore.getConfigCoreDiagnostics?.();
+    if (diagnostics?.loaded && diagnostics?.enabled) {
+      throw new Error(
+        "Rust database config resolver is unavailable: " +
+        (diagnostics?.lastError || diagnostics?.loadError || "native operation missing")
+      );
+    }
+  }
+
+  // Explicit JT_RUST_CONFIG_CORE=0 or an older build keeps a safe compatibility path.
+  return resolveDatabaseConfigFallback(env);
+}
+: "", serviceKey: "", forced: false };
 }
 
 const DATABASE_CONFIG = resolveDatabaseConfig();
