@@ -478,12 +478,15 @@ function shutdownSharedGameTimerScheduler(nativeCore) {
 }
 
 function enableRustGameTimerRuntime(environment = process.env) {
-  if (!environment || environment.JT_RUST_GAME_TIMERS === "0") return false;
-  const configured = environment.JT_RUST_GAME_TIMER_RUNTIME;
-  if (configured == null || configured === "") {
+  if (!environment || typeof environment !== "object") return false;
+  // This variable only chooses the background wake backend. Rust owns timer
+  // state regardless, so the old global JS-timer opt-out is forced off.
+  environment.JT_RUST_GAME_TIMERS = "1";
+  if (environment.JT_RUST_GAME_TIMER_RUNTIME == null ||
+      environment.JT_RUST_GAME_TIMER_RUNTIME === "") {
     environment.JT_RUST_GAME_TIMER_RUNTIME = "1";
   }
-  return environment.JT_RUST_GAME_TIMER_RUNTIME === "1";
+  return true;
 }
 
 module.exports = {

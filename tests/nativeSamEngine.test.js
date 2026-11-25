@@ -115,7 +115,7 @@ test("Sâm card rules run through Rust with stable card ordering", t => {
   const result = runFixtures();
   assert.equal(result.deck.length, 52);
   assert.equal(result.sorted[0].rank, 3);
-  assert.equal(result.normalized, "dien thoai!");
+  assert.equal(result.normalize, "dien thoai!");
   assert.equal(result.pair.type, "pair");
   assert.equal(result.fourKind.type, "fourKind");
   assert.deepEqual(result.whiteHands, [

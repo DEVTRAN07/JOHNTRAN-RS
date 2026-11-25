@@ -6,6 +6,7 @@ use crate::{is_js_whitespace, ParsedNoituPhrase};
 
 pub(crate) fn normalize_syllable_inner(value: &str) -> String {
     value
+        .trim_matches(is_js_whitespace)
         .to_lowercase()
         .nfd()
         .filter(|character| !('\u{0300}'..='\u{036F}').contains(character))

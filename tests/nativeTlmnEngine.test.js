@@ -158,7 +158,7 @@ test("Tiến Lên rules run through Rust for cards, combos, plays and white hand
   assert.equal(result.combos.single.type, "single");
   assert.equal(result.combos.pair.type, "pair");
   assert.equal(result.beating.pairRun3CutsTwo, true);
-  assert.equal(result.whiteHandResults.sixPairs.type, "sixPairs");
+  assert.equal(result.whiteHandResults.sixPairs.type, "sixPairRun");
 });
 test("Tiến Lên Rust shuffle/deal are reproducible with the same injected samples", t => {
   const diagnostics = engine.getNativeDiagnostics();
