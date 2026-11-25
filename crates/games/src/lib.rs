@@ -11,11 +11,12 @@
 //! - Canvas: fun.rs gửi text fallback (bàn cờ text / mã lá bài) như bản JS
 //!   vẫn làm khi render canvas lỗi.
 //! - Xu ảo: [`sam::Settlement`] / [`tlmn::Settlement`] chỉ tính sổ
-//!   (transfers + net theo từng uid); việc trừ/cộng ví thật do router/
-//!   phase sau thực hiện, có kiểm tra tổng bằng 0 trước khi ghi.
+//!   (transfers + net theo từng uid); việc trừ/cộng ghi vào ví
+//!   [`tlmn_cmd::MemTlmnWallet`] — đã bền qua restart nhờ file JSON
+//!   `data/tlmn_wallet.json` (ví Users Supabase thật vẫn là phase sau).
 //!
 //! Hết giờ lượt: mỗi session/room giữ `turn_deadline_ms` + token; hàm
-//! `schedule_*` trả ticket, router hẹn giờ rồi gọi `*_timeout_*` để
+//! `schedule_*` trả ticket, fun.rs hẹn giờ nền rồi gọi `*_timeout_*` để
 //! xác thực ticket (ticket cũ / đã đánh nước khác thì bị từ chối).
 //! Không unwrap() trên đường nóng; mọi lỗi trả mã `&'static str`
 //! trùng mã lỗi bản JS (NO_GAME, NOT_TURN, OCCUPIED, ...).
@@ -615,7 +616,7 @@ pub mod caro {
         pub end: Option<EndOutcome>,
     }
 
-    /// Ticket hết giờ lượt: router hẹn giờ rồi gọi `validate_turn_timeout`.
+    /// Ticket hết giờ lượt: fun.rs hẹn giờ nền rồi gọi `validate_turn_timeout`.
     #[derive(Debug, Clone, Copy)]
     pub struct TurnTicket {
         pub deadline_ms: u64,
@@ -1623,7 +1624,7 @@ pub mod noitu {
             Ok(out)
         }
 
-        /// Hết giờ (router gọi khi tới deadline). Trả session đã kết thúc.
+        /// Hết giờ (timer trong fun.rs gọi khi tới deadline). Trả session đã kết thúc.
         pub fn expire(&mut self, thread_id: &str, now: u64) -> Option<QuickSession> {
             let mut session = self.sessions.get(thread_id).cloned()?;
             if session.status != QuickStatus::Active || now < session.deadline_ms {

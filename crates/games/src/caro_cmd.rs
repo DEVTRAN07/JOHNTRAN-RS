@@ -16,7 +16,7 @@
 //!   handler cho mọi tin chat).
 //! - Mỗi lần gọi trả [`CaroOutput`]: `replies` gửi theo thứ tự
 //!   (xem [`CaroReply`]), rồi `effects` router phải thực hiện
-//!   (`ScheduleTurn`/`ScheduleLobby`: hẹn giờ rồi gọi
+//!   (`ScheduleTurn`/`ScheduleLobby`: fun.rs hẹn giờ nền rồi gọi
 //!   [`CaroHandler::handle_turn_timeout`] /
 //!   [`CaroHandler::handle_lobby_timeout`]; `SetGameEnabled`: ghi cờ
 //!   `caro_enabled` vào ThreadData; `FinishGame`: hủy timer của thread
@@ -613,10 +613,10 @@ impl CaroReply {
 /// Việc router phải làm sau khi gửi `replies` (theo thứ tự).
 #[derive(Debug, Clone)]
 pub enum CaroEffect {
-    /// Hẹn 60 giây cho lượt hiện tại; hết giờ router gọi
+    /// Hẹn 60 giây cho lượt hiện tại; hết giờ timer trong fun.rs gọi
     /// [`CaroHandler::handle_turn_timeout`] với ticket này.
     ScheduleTurn(TurnTicket),
-    /// Hẹn 5 phút hủy phòng PvP; hết giờ router gọi
+    /// Hẹn 5 phút hủy phòng PvP; hết giờ timer trong fun.rs gọi
     /// [`CaroHandler::handle_lobby_timeout`] với ticket này.
     ScheduleLobby(LobbyTicket),
     /// Hủy timer phòng chờ đang chạy (khi có người join phòng PvP).
@@ -1371,7 +1371,7 @@ impl CaroHandler {
         None
     }
 
-    /// Hết giờ lượt 60 giây (router gọi khi timer `ScheduleTurn` nổ).
+    /// Hết giờ lượt 60 giây (timer trong fun.rs gọi khi `ScheduleTurn` nổ).
     /// Trả `None` khi ticket đã cũ (ván đã đánh nước khác) — bỏ qua.
     pub fn handle_turn_timeout(
         &mut self,
@@ -1401,7 +1401,7 @@ impl CaroHandler {
         ))
     }
 
-    /// Hết hạn phòng chờ 5 phút (router gọi khi timer `ScheduleLobby` nổ).
+    /// Hết hạn phòng chờ 5 phút (timer trong fun.rs gọi khi `ScheduleLobby` nổ).
     /// Trả `None` khi ticket đã cũ (đã có người join) — bỏ qua.
     pub fn handle_lobby_timeout(
         &mut self,

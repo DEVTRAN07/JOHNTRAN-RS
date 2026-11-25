@@ -9,8 +9,9 @@
 //!
 //! Ví xu ảo (JS `data.tlmn {coins, games, wins, losses, transactions, pendingTransfers}`)
 //! sống ở đây qua trait `TlmnWallet` — Sâm Lốc dùng CHUNG ví này (JS nói rõ
-//! "Xu ảo dùng chung ví với Tiến Lên"). Adapter dùng `MemTlmnWallet` (trong bộ
-//! nhớ, restart mất); router cài trait lên Users store thật thì xu mới bền.
+//! "Xu ảo dùng chung ví với Tiến Lên"). Adapter dùng `MemTlmnWallet` (bền qua
+//! restart nhờ file JSON `data/tlmn_wallet.json`); router cài trait lên Users
+//! store thật thì xu mới vào Supabase.
 //!
 //! Giới hạn honest (ghi như caro — không giấu):
 //! - Không có đếm ngược 10s khi bấm start như JS: engine `TlmnStore::start`
@@ -33,6 +34,7 @@
 //!   trong đợt này — adapter hiện không gửi guide (ghi chú để làm sau).
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -119,7 +121,8 @@ pub fn tlmn_tier(coins: i64) -> (&'static str, &'static str) {
 }
 
 /// Store ví xu ảo — router cài lên Users store thật (Supabase/JSON) để xu bền
-/// qua restart. Adapter dùng `MemTlmnWallet`.
+/// qua restart. Adapter dùng `MemTlmnWallet` (đã bền qua restart nhờ file
+/// JSON — xem `MemTlmnWallet::persisted`).
 pub trait TlmnWallet {
     /// Tải ví của 1 uid (trả ví mặc định 100.000 xu nếu chưa có).
     fn load(&mut self, uid: &str) -> TlmnWalletData;
@@ -131,11 +134,93 @@ pub trait TlmnWallet {
     }
 }
 
-/// Ví trong bộ nhớ — dùng cho adapter (khớp mẫu `MemUserStats` của caro).
-/// Restart bot mất xu (giống state ván); router thay bằng Users store thật.
+/// File mặc định lưu ví xu (cùng thư mục `data/` với `data/store.json` —
+/// xem `JT_DB_FILE` trong `apps/john-tran/src/main.rs`). `.gitignore` đã
+/// chặn `data/*` nên file ví không bao giờ lọt lên GitHub.
+pub const TLMN_WALLET_FILE: &str = "data/tlmn_wallet.json";
+/// Biến môi trường đổi đường dẫn file ví (vd test / chạy nhiều bot).
+pub const TLMN_WALLET_FILE_ENV: &str = "JT_TLMN_WALLET_FILE";
+
+/// Ví trong bộ nhớ + bền qua restart nhờ file JSON.
+///
+/// `TlmnWallet` là trait đồng bộ (handler gọi `load`/`save` trong lúc giữ
+/// std Mutex nên không await được `store::Store` bất đồng bộ) — vì vậy ví
+/// bền ghi thẳng file JSON thay vì qua `Store`: cùng cơ chế file JSON như
+/// `store::json::JsonStore`, chỉ khác là gọi đồng bộ.
+/// - `file = None`: chỉ RAM (mặc định của `Default`, test dùng).
+/// - `file = Some`: nạp map từ file khi dựng (nếu có), ghi lại toàn bộ map
+///   mỗi lần `save` (tạo thư mục cha nếu thiếu). Ghi lỗi → `save` trả
+///   `false` và hoàn lại RAM như cũ (không lệch ví với file).
+/// - File hỏng (không parse được JSON): giữ lại thành
+///   `<file>.corrupt.<unix-secs>` rồi mới bắt đầu map rỗng (không ghi đè
+///   mất dữ liệu như store cũ — xem fix store 8b60232); lần `save` sau
+///   ghi file mới sạch.
 #[derive(Debug, Default)]
 pub struct MemTlmnWallet {
     map: HashMap<String, TlmnWalletData>,
+    file: Option<PathBuf>,
+}
+
+impl MemTlmnWallet {
+    /// Ví chỉ trong RAM (test dùng).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ví bền qua restart: nạp map từ file JSON nếu có, ghi lại mỗi lần save.
+    pub fn with_file(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let map = load_wallet_file(&path);
+        Self {
+            map,
+            file: Some(path),
+        }
+    }
+
+    /// Ví bền với đường dẫn từ `JT_TLMN_WALLET_FILE`
+    /// (mặc định `data/tlmn_wallet.json`).
+    pub fn persisted() -> Self {
+        let path = std::env::var(TLMN_WALLET_FILE_ENV)
+            .unwrap_or_else(|_| TLMN_WALLET_FILE.to_string());
+        Self::with_file(path)
+    }
+
+    /// Ghi toàn bộ map ra file JSON. Trả false khi ghi lỗi.
+    /// `file = None` (chỉ RAM) thì luôn true — không có gì để ghi.
+    fn persist(&self) -> bool {
+        let Some(path) = &self.file else {
+            return true;
+        };
+        let Ok(json) = serde_json::to_string(&self.map) else {
+            return false;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(path, json).is_ok()
+    }
+}
+
+/// Nạp map ví từ file JSON; file thiếu → map rỗng; file hỏng → giữ lại
+/// bản hỏng thành `<file>.corrupt.<unix-secs>` rồi trả map rỗng.
+fn load_wallet_file(path: &Path) -> HashMap<String, TlmnWalletData> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    match serde_json::from_str(&raw) {
+        Ok(map) => map,
+        Err(_) => {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup = path.with_extension(format!("corrupt.{secs}"));
+            let _ = std::fs::rename(path, backup);
+            HashMap::new()
+        }
+    }
 }
 
 impl TlmnWallet for MemTlmnWallet {
@@ -143,7 +228,19 @@ impl TlmnWallet for MemTlmnWallet {
         self.map.get(uid).cloned().unwrap_or_default()
     }
     fn save(&mut self, uid: &str, data: &TlmnWalletData) -> bool {
-        self.map.insert(uid.to_string(), data.clone());
+        let old = self.map.insert(uid.to_string(), data.clone());
+        if self.file.is_some() && !self.persist() {
+            // Ghi đĩa lỗi: hoàn lại RAM để ví không lệch với file.
+            match old {
+                Some(prev) => {
+                    self.map.insert(uid.to_string(), prev);
+                }
+                None => {
+                    self.map.remove(uid);
+                }
+            }
+            return false;
+        }
         true
     }
     fn all(&mut self) -> Vec<(String, TlmnWalletData)> {
@@ -154,11 +251,12 @@ impl TlmnWallet for MemTlmnWallet {
     }
 }
 
-/// Ví xu ảo toàn cục trong bộ nhớ (adapter dùng).
+/// Ví xu ảo toàn cục trong bộ nhớ (adapter dùng) — bền qua restart nhờ
+/// file JSON (`data/tlmn_wallet.json`, xem `MemTlmnWallet::persisted`).
 pub fn mem_tlmn_wallet() -> &'static Mutex<MemTlmnWallet> {
     static WALLET: std::sync::OnceLock<std::sync::Mutex<MemTlmnWallet>> =
         std::sync::OnceLock::new();
-    WALLET.get_or_init(|| Mutex::new(MemTlmnWallet::default()))
+    WALLET.get_or_init(|| Mutex::new(MemTlmnWallet::persisted()))
 }
 
 /// Parse số tiền — port JS `parseAmount`.
@@ -1332,7 +1430,7 @@ impl TlmnHandler {
         TlmnOutput::empty()
     }
 
-    /// Router gọi khi tới deadline lượt (hiệu ứng `ScheduleTurn`).
+    /// Timer trong fun.rs gọi khi tới deadline lượt (hiệu ứng `ScheduleTurn`).
     pub fn handle_turn_timeout(
         &mut self,
         games: &mut Games,
@@ -1411,7 +1509,11 @@ pub fn looks_like_tlmn_play(lower: &str) -> bool {
         let (rank, suit) = if let Some(rest) = token.strip_prefix("10") {
             ("10", rest)
         } else {
-            (&token[..1], &token[1..])
+            // Cắt theo biên ký tự UTF-8: token có thể bắt đầu bằng chữ có
+            // dấu ("đánh", "đôi") — `&token[..1]` panic vì byte 1 không
+            // phải biên ký tự. Lấy độ dài byte của ký tự đầu rồi mới cắt.
+            let first_len = token.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+            (&token[..first_len], &token[first_len..])
         };
         let rank_ok = matches!(rank, "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "j" | "q" | "k" | "a" | "2");
         let suit_ok = matches!(suit, "ch" | "dt" | "b" | "r" | "c" | "t");
@@ -1469,6 +1571,61 @@ mod tests {
         assert!(text.contains("Tân Binh Giàu Có"), "{text}");
         assert_eq!(tlmn_tier(10_000_000).1, "Đại Gia Hoàng Gia");
         assert_eq!(tlmn_tier(50_000).1, "Tân Binh Sòng Bài");
+    }
+
+    #[test]
+    fn wallet_ben_qua_restart_nho_file_json() {
+        // Ghi ví vào file tạm rồi dựng ví mới từ cùng file (mô phỏng
+        // restart bot): số dư + thống kê phải còn nguyên.
+        let dir = std::env::temp_dir().join(format!(
+            "jt-wallet-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("tlmn_wallet.json");
+        let mut w = MemTlmnWallet::with_file(&path);
+        let mut data = w.load("u1");
+        data.coins = 123_456;
+        data.wins = 3;
+        assert!(w.save("u1", &data));
+        assert!(path.is_file(), "save phải tạo file ví: {}", path.display());
+        // Ví mới nạp từ file (restart).
+        let mut w2 = MemTlmnWallet::with_file(&path);
+        let loaded = w2.load("u1");
+        assert_eq!(loaded.coins, 123_456);
+        assert_eq!(loaded.wins, 3);
+        // Ví mặc định (Default) vẫn chỉ RAM: save không tạo file.
+        let mut w3 = MemTlmnWallet::default();
+        let mut d3 = w3.load("u9");
+        d3.coins = 7;
+        assert!(w3.save("u9", &d3));
+        assert_eq!(w3.load("u9").coins, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallet_file_hong_thi_giu_ban_hong_khong_crash() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-wallet-bad-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("tlmn_wallet.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "{khong phai json").unwrap();
+        let mut w = MemTlmnWallet::with_file(&path);
+        assert_eq!(w.load("u1").coins, TLMN_DEFAULT_COINS);
+        // File hỏng được giữ lại thành *.corrupt.* (không ghi đè mất).
+        let kept = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
+        assert!(kept, "file ví hỏng phải được giữ lại thành *.corrupt.*");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1582,6 +1739,17 @@ mod tests {
         assert!(looks_like_tlmn_play("sanh 345"));
         assert!(!looks_like_tlmn_play("xin chào mọi người"));
         assert!(!looks_like_tlmn_play("bo"));
+    }
+
+    #[test]
+    fn looks_like_play_khong_panic_tieng_viet_co_dau() {
+        // Hồi quy panic UTF-8: token bắt đầu bằng chữ có dấu ("đánh",
+        // "đôi") từng cắt `&token[..1]` ngay giữa ký tự 2 byte.
+        assert!(!looks_like_tlmn_play("đánh"));
+        assert!(!looks_like_tlmn_play("đôi"));
+        assert!(!looks_like_tlmn_play("🎴"));
+        assert!(looks_like_tlmn_play("đánh 3b"));
+        assert!(looks_like_tlmn_play("🎴 3b"));
     }
 
     #[test]

@@ -7,13 +7,21 @@
 //! Tên người chơi: CmdCtx hiện chỉ có `uid_from` nên tên hiển thị
 //! tạm dùng uid (router bổ sung dName sau — xem báo cáo).
 //!
-//! CHƯA nối: canvas (gửi text thay cho card ảnh), ví xu thật (settlement
-//! tính sổ vào ví trong bộ nhớ `MemTlmnWallet`, chưa trừ/cộng ví Users thật),
+//! CHƯA nối: canvas (gửi text thay cho card ảnh), ví xu Users thật
+//! (settlement tính sổ vào `MemTlmnWallet` — đã bền qua restart nhờ file
+//! JSON `data/tlmn_wallet.json`, nhưng chưa trừ/cộng ví Users Supabase),
 //! BXH Sâm (JS cũng không có lệnh bxh cho Sâm), cờ bật/tắt game theo nhóm
-//! (cần thêm field vào ThreadData), hẹn giờ hết lượt (games chỉ giữ
-//! deadline; router hẹn giờ rồi gọi `*_timeout_*`), tra nghĩa từ điển
-//! Nối Từ online, Ghép Chữ (`nt gc`), `nt check/words` (handler trả câu
-//! báo chưa port — xem các nhánh của nó).
+//! (cần thêm field vào ThreadData), tra nghĩa từ điển Nối Từ online,
+//! Ghép Chữ (`nt gc`), `nt check/words` (handler trả câu báo chưa port —
+//! xem các nhánh của nó).
+//! ĐÃ nối: hẹn giờ hết lượt — effect Schedule* spawn timer nền trong
+//! fun.rs (xem `spawn_caro_turn_timer`...), timeout tự giải phóng ván;
+//! thông báo timeout gửi kèm lệnh/tin game tiếp theo trong nhóm (xem
+//! `PENDING_NOTICES` — timer không cầm được `&ZaloBot` để gửi ngay).
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::Duration;
 
 use crate::{CmdCtx, CmdReply};
 use games::caro;
@@ -29,6 +37,239 @@ fn is_admin(ctx: &CmdCtx<'_>) -> bool {
 
 fn text(msg: String) -> CmdReply {
     CmdReply::Text(msg)
+}
+
+/// Khóa std Mutex, tự phục hồi khi đã poisoned (lỗi 2): một lần panic
+/// của holder trước (vd dữ liệu ván hỏng trong handler game) không được
+/// làm chết vĩnh viễn mọi lệnh game sau đó — theo mẫu
+/// `router::active_game_for_message` (`.lock().ok()?`).
+fn lock_recover<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Thời gian còn lại tới deadline (0 khi đã quá hạn).
+fn ms_until(deadline_ms: u64) -> Duration {
+    Duration::from_millis(deadline_ms.saturating_sub(now_ms()))
+}
+
+/// Thông báo timeout chờ gửi vào nhóm (lỗi 1).
+///
+/// Timer chạy trên thread nền, không cầm được `&ZaloBot` của CmdCtx để
+/// gửi tin trực tiếp (bot thuộc về router dưới dạng `Arc<ZaloBot>`,
+/// adapter chỉ nhận `&ZaloBot` mượn theo lệnh — không chuyển được vào
+/// task `'static`). Vì vậy timer chỉ áp timeout vào state (giải phóng
+/// ván/bàn, đó mới là lỗi kẹt ván) rồi xếp thông báo vào đây; lệnh/tin
+/// game tiếp theo trong nhóm sẽ gửi kèm thông báo đó lên đầu câu trả
+/// lời. Tối đa 3 thông báo/nhóm, cũ nhất bị bỏ khi đầy. Muốn gửi ngay
+/// khi hết giờ thì router phải là bên giữ timer (nó có `Arc<ZaloBot>`).
+static PENDING_NOTICES: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_PENDING_NOTICES: usize = 3;
+
+fn queue_notice(thread_id: &str, text: String) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let mut pending = lock_recover(&PENDING_NOTICES);
+    let list = pending.entry(thread_id.to_string()).or_default();
+    if list.len() >= MAX_PENDING_NOTICES {
+        list.remove(0);
+    }
+    list.push(text);
+}
+
+fn take_notices(thread_id: &str) -> Vec<String> {
+    lock_recover(&PENDING_NOTICES)
+        .remove(thread_id)
+        .unwrap_or_default()
+}
+
+/// Ghép thông báo timeout đang chờ lên đầu câu trả lời (nếu có).
+fn with_pending_notices(thread_id: &str, msg: String) -> String {
+    let notices = take_notices(thread_id);
+    if notices.is_empty() {
+        return msg;
+    }
+    let mut out = notices.join("\n");
+    if !msg.is_empty() {
+        out.push('\n');
+        out.push_str(&msg);
+    }
+    out
+}
+
+// ── Hẹn giờ game (lỗi 1) ────────────────────────────────────────────
+//
+// Mỗi timer là 1 thread nền (`std::thread`, không cần feature
+// `tokio/time`): ngủ tới deadline rồi gọi handler timeout tương ứng.
+// Handler tự từ chối timer cũ (ván đã kết thúc / đã sang lượt mới /
+// ticket sai) nên timer thừa vô hiệu, không bắn nhầm. Timer không giữ
+// khóa trong lúc ngủ nên không chặn lệnh khác.
+
+/// Hết giờ lượt Caro 60 giây: người tới lượt bị xử thua (timeout).
+fn spawn_caro_turn_timer(thread_id: String, ticket: caro::TurnTicket) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(ticket.deadline_ms));
+        let mut handler = lock_recover(caro_cmd::caro_handler());
+        let mut stats = lock_recover(caro_cmd::mem_user_stats());
+        let mut g = lock_recover(games());
+        let Some(out) =
+            handler.handle_turn_timeout(&mut g.caro, &mut *stats, &thread_id, ticket, now_ms())
+        else {
+            return;
+        };
+        let text = out
+            .replies
+            .iter()
+            .map(|r| r.fallback_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        caro_apply_effects(&mut g.caro, &out.effects, &thread_id);
+        queue_notice(&thread_id, text);
+    });
+}
+
+/// Hết hạn phòng chờ Caro PvP 5 phút: phòng tự hủy.
+fn spawn_caro_lobby_timer(thread_id: String, ticket: caro::LobbyTicket) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(ticket.deadline_ms));
+        let mut handler = lock_recover(caro_cmd::caro_handler());
+        let mut g = lock_recover(games());
+        let Some(out) = handler.handle_lobby_timeout(&mut g.caro, &thread_id, ticket, now_ms())
+        else {
+            return;
+        };
+        let text = out
+            .replies
+            .iter()
+            .map(|r| r.fallback_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        caro_apply_effects(&mut g.caro, &out.effects, &thread_id);
+        queue_notice(&thread_id, text);
+    });
+}
+
+/// Hết giờ lượt solo Nối Từ 60 giây (kiểm tra lười `solo_turn_expired`
+/// trong handler đã chặn timer cũ — chỉ hết giờ đúng lượt người mới thua).
+fn spawn_noitu_solo_timer(thread_id: String, deadline_ms: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(deadline_ms));
+        let mut handler = lock_recover(noitu_cmd::noitu_handler());
+        let mut stats = lock_recover(noitu_cmd::mem_noitu_stats());
+        let mut g = lock_recover(games());
+        let out = handler.handle_solo_timeout(&mut g, &mut *stats, &thread_id, now_ms());
+        noitu_apply_effects(&out.effects, &thread_id);
+        queue_notice(&thread_id, out.joined_text());
+    });
+}
+
+/// Hết 60 giây ván tốc độ Nối Từ.
+fn spawn_noitu_quick_timer(thread_id: String, deadline_ms: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(deadline_ms));
+        let mut handler = lock_recover(noitu_cmd::noitu_handler());
+        let mut g = lock_recover(games());
+        let out = handler.handle_quick_timeout(&mut g, &thread_id, now_ms());
+        noitu_apply_effects(&out.effects, &thread_id);
+        queue_notice(&thread_id, out.joined_text());
+    });
+}
+
+/// Hết giờ lượt Sâm 60 giây: engine tự đánh/bỏ lượt cho người tới lượt.
+/// Engine chỉ kiểm tra `turn_uid` (không kiểm tra deadline) nên timer
+/// tự kiểm tra trước: deadline lượt hiện tại phải đúng deadline đã hẹn
+/// (không thì đây là lượt mới của cùng người chơi sau 1 vòng — bỏ qua).
+fn spawn_sam_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(deadline_ms));
+        {
+            let g = lock_recover(games());
+            let stale = match g.sam.get(&thread_id) {
+                Some(room) => {
+                    room.turn_uid != uid || room.turn_deadline_ms != Some(deadline_ms)
+                }
+                None => true,
+            };
+            if stale {
+                return;
+            }
+        }
+        let mut handler = lock_recover(sam_cmd::sam_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut g = lock_recover(games());
+        let out = handler.handle_turn_timeout(&mut g, &mut *wallet, &thread_id, &uid);
+        for effect in &out.effects {
+            match effect {
+                sam_cmd::SamEffect::RemoveRoom => {
+                    g.sam.remove(&thread_id);
+                }
+                sam_cmd::SamEffect::ScheduleTurn {
+                    deadline_ms: next_deadline,
+                    uid: next_uid,
+                } => {
+                    spawn_sam_turn_timer(
+                        thread_id.clone(),
+                        *next_deadline,
+                        next_uid.clone(),
+                    );
+                }
+                // SendPrivate: bài trên tay không đổi khi hết giờ (chỉ
+                // đổi lượt/bàn), người chơi đã có bài từ lần chia/đánh
+                // trước nên bỏ qua DM nhắc lại — không gửi bài riêng
+                // vào nhóm (lộ bài).
+                sam_cmd::SamEffect::SendPrivate { .. }
+                | sam_cmd::SamEffect::CancelTurn => {}
+            }
+        }
+        queue_notice(&thread_id, out.joined_text());
+    });
+}
+
+/// Hết giờ lượt Tiến Lên 60 giây (cùng cơ chế chống timer cũ như Sâm).
+fn spawn_tlmn_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(deadline_ms));
+        {
+            let g = lock_recover(games());
+            let stale = match g.tlmn.get(&thread_id) {
+                Some(room) => {
+                    room.turn_uid != uid || room.turn_deadline_ms != Some(deadline_ms)
+                }
+                None => true,
+            };
+            if stale {
+                return;
+            }
+        }
+        let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut g = lock_recover(games());
+        let out = handler.handle_turn_timeout(&mut g, &mut *wallet, &thread_id, &uid);
+        for effect in &out.effects {
+            match effect {
+                tlmn_cmd::TlmnEffect::RemoveRoom => {
+                    g.tlmn.remove(&thread_id);
+                }
+                tlmn_cmd::TlmnEffect::ScheduleTurn {
+                    deadline_ms: next_deadline,
+                    uid: next_uid,
+                } => {
+                    spawn_tlmn_turn_timer(
+                        thread_id.clone(),
+                        *next_deadline,
+                        next_uid.clone(),
+                    );
+                }
+                // SendPrivate: như Sâm — bài không đổi khi hết giờ, bỏ
+                // qua DM nhắc lại (không lộ bài vào nhóm).
+                tlmn_cmd::TlmnEffect::SendPrivate { .. }
+                | tlmn_cmd::TlmnEffect::CancelTurn
+                | tlmn_cmd::TlmnEffect::SetGameEnabled(_) => {}
+            }
+        }
+        queue_notice(&thread_id, out.joined_text());
+    });
 }
 
 /// Gửi bài riêng cho 1 người chơi (Zalo DM). Trả false khi không gửi được.
@@ -53,13 +294,16 @@ async fn send_private_hand(ctx: &CmdCtx<'_>, uid: &str, msg: &str) -> bool {
 // CHƯA nối ở đường adapter này:
 // - Cờ `caro_enabled` theo nhóm (ThreadData chưa có field):
 //   `/caro on|off` vẫn trả câu báo như trước, không giả vờ bật/tắt.
-// - Hẹn giờ thật: effect ScheduleTurn/ScheduleLobby chỉ ghi deadline
-//   vào store (như `caro_arm_turn` trước đây); router hẹn giờ rồi gọi
-//   timeout sau.
+// - Hẹn giờ thật: effect ScheduleTurn/ScheduleLobby spawn timer nền
+//   trong fun.rs (`spawn_caro_turn_timer` / `spawn_caro_lobby_timer`)
+//   với ticket trong effect; hết giờ gọi `handle_turn_timeout` /
+//   `handle_lobby_timeout`, timer cũ tự vô hiệu qua ticket.
 // - Tên hiển thị người chơi tạm dùng uid (CmdCtx chưa có dName).
 
 /// Áp dụng effect của `CaroOutput` vào store toàn cục (đường adapter).
-/// - ScheduleTurn/ScheduleLobby: chỉ ghi deadline vào store.
+/// - ScheduleTurn/ScheduleLobby: hẹn giờ thật bằng ticket trong effect
+///   (deadline đã ghi trong store khi handler tạo ticket — không gọi
+///   `schedule_*_timeout` lần nữa, ticket tạo lại sẽ bị mồ côi).
 /// - CancelLobby: không cần làm gì — `join` đã chuyển phòng sang
 ///   Active nên ticket lobby cũ tự vô hiệu (`expire_lobby` chỉ nhận
 ///   phòng Waiting).
@@ -68,11 +312,11 @@ async fn send_private_hand(ctx: &CmdCtx<'_>, uid: &str, msg: &str) -> bool {
 fn caro_apply_effects(store: &mut caro::CaroStore, effects: &[caro_cmd::CaroEffect], thread_id: &str) {
     for effect in effects {
         match effect {
-            caro_cmd::CaroEffect::ScheduleTurn(_) => {
-                store.schedule_turn_timeout(thread_id);
+            caro_cmd::CaroEffect::ScheduleTurn(ticket) => {
+                spawn_caro_turn_timer(thread_id.to_string(), *ticket);
             }
-            caro_cmd::CaroEffect::ScheduleLobby(_) => {
-                store.schedule_lobby_timeout(thread_id);
+            caro_cmd::CaroEffect::ScheduleLobby(ticket) => {
+                spawn_caro_lobby_timer(thread_id.to_string(), *ticket);
             }
             caro_cmd::CaroEffect::CancelLobby => {}
             caro_cmd::CaroEffect::FinishGame => {
@@ -111,21 +355,24 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
     };
     // Thứ tự khóa cố định: handler → stats → games (tránh deadlock;
     // handler không tự khóa lại các mutex này trong lúc xử lý).
-    let mut handler = caro_cmd::caro_handler().lock().expect("caro handler lock");
-    let mut stats = caro_cmd::mem_user_stats().lock().expect("caro stats lock");
-    let mut g = games().lock().expect("games lock");
+    // Khóa tự phục hồi khi poisoned (lỗi 2) — xem `lock_recover`.
+    let mut handler = lock_recover(caro_cmd::caro_handler());
+    let mut stats = lock_recover(caro_cmd::mem_user_stats());
+    let mut g = lock_recover(games());
     let out = handler.handle_command(&mut g.caro, &mut *stats, input);
     caro_apply_effects(&mut g.caro, &out.effects, ctx.thread_id);
-    if out.replies.is_empty() {
-        // JS `return false` — lệnh không làm gì thì không gửi gì.
-        return CmdReply::None;
-    }
     let joined = out
         .replies
         .iter()
         .map(|r| r.fallback_text())
         .collect::<Vec<_>>()
         .join("\n");
+    // Thông báo timeout đang chờ (nếu timer nổ từ lệnh trước) gửi kèm.
+    let joined = with_pending_notices(ctx.thread_id, joined);
+    if joined.is_empty() {
+        // JS `return false` — lệnh không làm gì thì không gửi gì.
+        return CmdReply::None;
+    }
     text(joined)
 }
 
@@ -154,10 +401,10 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
 // CHƯA nối ở đường adapter này:
 // - Cờ `noitu_enabled` theo nhóm (ThreadData chưa có field):
 //   `/nt on|off` vẫn trả câu báo như trước, không giả vờ bật/tắt.
-// - Hẹn giờ thật: effect ScheduleSoloTurn/ScheduleQuickExpiry chỉ ghi
-//   deadline vào store (handler đã gọi `begin_solo_turn` / `QuickStore::start`
-//   nên deadline đã có sẵn trong store); router hẹn giờ rồi gọi
-//   `handle_solo_timeout` / `handle_quick_timeout` sau.
+// - Hẹn giờ thật: effect ScheduleSoloTurn/ScheduleQuickExpiry spawn
+//   timer nền trong fun.rs (`spawn_noitu_solo_timer` /
+//   `spawn_noitu_quick_timer`); deadline đã được handler ghi vào store
+//   (`begin_solo_turn` / `QuickStore::start`).
 // - Tên hiển thị người chơi tạm dùng uid (CmdCtx chưa có dName).
 // - Ghép Chữ (`nt gc`) và tra từ điển (`nt check`/`words`): handler trả câu
 //   báo chưa port (xem các nhánh của nó).
@@ -170,17 +417,22 @@ const NOITU_COMMAND_ACTIONS: &[&str] = &[
 ];
 
 /// Áp dụng effect của `NoituOutput` (đường adapter).
-/// - ScheduleSoloTurn/ScheduleQuickExpiry: deadline đã được handler ghi vào
-///   store (`begin_solo_turn` / `QuickStore::start` + `submit`) nên không cần
-///   làm gì thêm — router hẹn giờ rồi gọi timeout sau.
+/// - ScheduleSoloTurn/ScheduleQuickExpiry: hẹn giờ thật (timer nền gọi
+///   `handle_solo_timeout` / `handle_quick_timeout` khi tới deadline;
+///   deadline đã được handler ghi vào store qua `begin_solo_turn` /
+///   `QuickStore::start`).
 /// - CancelSoloTurn/CancelQuickExpiry: không có timer thật ở đường này.
 /// - SetGameEnabled: không áp dụng được (ThreadData chưa có cờ).
-fn noitu_apply_effects(effects: &[noitu_cmd::NoituEffect]) {
+fn noitu_apply_effects(effects: &[noitu_cmd::NoituEffect], thread_id: &str) {
     for effect in effects {
         match effect {
-            noitu_cmd::NoituEffect::ScheduleSoloTurn { .. }
-            | noitu_cmd::NoituEffect::ScheduleQuickExpiry { .. }
-            | noitu_cmd::NoituEffect::CancelSoloTurn
+            noitu_cmd::NoituEffect::ScheduleSoloTurn { deadline_ms } => {
+                spawn_noitu_solo_timer(thread_id.to_string(), *deadline_ms);
+            }
+            noitu_cmd::NoituEffect::ScheduleQuickExpiry { deadline_ms } => {
+                spawn_noitu_quick_timer(thread_id.to_string(), *deadline_ms);
+            }
+            noitu_cmd::NoituEffect::CancelSoloTurn
             | noitu_cmd::NoituEffect::CancelQuickExpiry => {}
             noitu_cmd::NoituEffect::SetGameEnabled(_) => {
                 // Chưa lưu được cờ noitu_enabled — xem ghi chú ở `noitu`.
@@ -211,9 +463,10 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
     let out = {
         // Thứ tự khóa cố định: handler → stats → games (tránh deadlock;
         // handler không tự khóa lại các mutex này trong lúc xử lý).
-        let mut handler = noitu_cmd::noitu_handler().lock().expect("noitu handler lock");
-        let mut stats = noitu_cmd::mem_noitu_stats().lock().expect("noitu stats lock");
-        let mut g = games().lock().expect("games lock");
+        // Khóa tự phục hồi khi poisoned (lỗi 2) — xem `lock_recover`.
+        let mut handler = lock_recover(noitu_cmd::noitu_handler());
+        let mut stats = lock_recover(noitu_cmd::mem_noitu_stats());
+        let mut g = lock_recover(games());
         let via_incoming =
             !is_command && handler.is_noitu_message(&g, ctx.thread_id, ctx.uid_from);
         if via_incoming {
@@ -247,12 +500,14 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
             )
         }
     };
-    noitu_apply_effects(&out.effects);
-    if out.replies.is_empty() {
+    noitu_apply_effects(&out.effects, ctx.thread_id);
+    // Thông báo timeout đang chờ (nếu timer nổ từ lệnh trước) gửi kèm.
+    let msg = with_pending_notices(ctx.thread_id, out.joined_text());
+    if msg.is_empty() {
         // JS `return false` — lệnh không làm gì thì không gửi gì.
         return CmdReply::None;
     }
-    text(out.joined_text())
+    text(msg)
 }
 
 // ── Sâm Lốc ─────────────────────────────────────────────────
@@ -271,10 +526,12 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
 // qua `is_sam_message` vì args[0] của chúng không phải action lệnh.
 //
 // CHƯA nối ở đường adapter này:
-// - Hẹn giờ thật: effect ScheduleTurn chỉ ghi deadline vào room (engine đã
-//   ghi khi chia/đánh bài); router hẹn giờ rồi gọi `handle_turn_timeout` sau.
-// - Ví xu thật: settlement tính sổ vào ví trong bộ nhớ, chưa trừ/cộng ví
-//   Users thật; BXH Sâm chưa có (JS cũng không có lệnh bxh cho Sâm).
+// - Hẹn giờ thật: effect ScheduleTurn spawn timer nền trong fun.rs
+//   (`spawn_sam_turn_timer`); deadline đã nằm trong room (engine đã
+//   ghi khi chia/đánh bài).
+// - Ví xu Users thật: settlement tính sổ vào ví `MemTlmnWallet` (đã bền
+//   qua restart nhờ file JSON, chưa trừ/cộng ví Users Supabase);
+//   BXH Sâm chưa có (JS cũng không có lệnh bxh cho Sâm).
 // - Tên hiển thị người chơi tạm dùng uid (CmdCtx chưa có dName).
 
 /// Action lệnh mà `SamHandler::handle_command` xử lý (xem các nhánh của nó).
@@ -287,7 +544,9 @@ const SAM_COMMAND_ACTIONS: &[&str] = &[
 /// gửi bài riêng thất bại để adapter báo vào tin nhóm (xem `sam`).
 /// - SendPrivate: gửi qua DM; lỗi thì ghi lại, không làm hỏng lệnh.
 /// - RemoveRoom: xóa bàn khỏi store (ván đã kết thúc/quyết toán).
-/// - ScheduleTurn/CancelTurn: deadline đã nằm trong room; router hẹn giờ sau.
+/// - ScheduleTurn: hẹn giờ thật (timer nền gọi `handle_turn_timeout`
+///   khi tới deadline; deadline đã nằm trong room).
+/// - CancelTurn: không có timer thật ở đường này.
 async fn sam_apply_effects(
     ctx: &CmdCtx<'_>,
     effects: &[sam_cmd::SamEffect],
@@ -301,9 +560,12 @@ async fn sam_apply_effects(
                 }
             }
             sam_cmd::SamEffect::RemoveRoom => {
-                games().lock().expect("games lock").sam.remove(ctx.thread_id);
+                lock_recover(games()).sam.remove(ctx.thread_id);
             }
-            sam_cmd::SamEffect::ScheduleTurn { .. } | sam_cmd::SamEffect::CancelTurn => {}
+            sam_cmd::SamEffect::ScheduleTurn { deadline_ms, uid } => {
+                spawn_sam_turn_timer(ctx.thread_id.to_string(), *deadline_ms, uid.clone());
+            }
+            sam_cmd::SamEffect::CancelTurn => {}
         }
     }
     failed_dm
@@ -319,9 +581,10 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
             .is_some_and(|a| SAM_COMMAND_ACTIONS.contains(&a.as_str()));
     let out = {
         // Thứ tự khóa cố định: handler → wallet → games (tránh deadlock).
-        let mut handler = sam_cmd::sam_handler().lock().expect("sam handler lock");
-        let mut wallet = tlmn_cmd::mem_tlmn_wallet().lock().expect("sam wallet lock");
-        let mut g = games().lock().expect("games lock");
+        // Khóa tự phục hồi khi poisoned (lỗi 2) — xem `lock_recover`.
+        let mut handler = lock_recover(sam_cmd::sam_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut g = lock_recover(games());
         let via_incoming =
             !is_command && handler.is_sam_message(&g, ctx.thread_id, ctx.uid_from, &raw);
         if via_incoming {
@@ -366,6 +629,8 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
             failed_dm.join(", ")
         ));
     }
+    // Thông báo timeout đang chờ (nếu timer nổ từ lệnh trước) gửi kèm.
+    msg = with_pending_notices(ctx.thread_id, msg);
     if msg.is_empty() {
         return CmdReply::None;
     }
@@ -389,10 +654,11 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
 // CHƯA nối ở đường adapter này:
 // - Cờ `tlmn_enabled` theo nhóm (ThreadData chưa có field):
 //   `/tlmn on|off` vẫn trả câu báo như trước, không giả vờ bật/tắt.
-// - Hẹn giờ thật: effect ScheduleTurn chỉ ghi deadline vào room (engine đã
-//   ghi khi chia/đánh bài); router hẹn giờ rồi gọi `handle_turn_timeout` sau.
-// - Ví xu thật: pay/nap/bxh/cược tính sổ vào ví trong bộ nhớ, chưa trừ/cộng
-//   ví Users thật.
+// - Hẹn giờ thật: effect ScheduleTurn spawn timer nền trong fun.rs
+//   (`spawn_tlmn_turn_timer`); deadline đã nằm trong room (engine đã
+//   ghi khi chia/đánh bài).
+// - Ví xu Users thật: pay/nap/bxh/cược tính sổ vào ví `MemTlmnWallet`
+//   (đã bền qua restart nhờ file JSON, chưa trừ/cộng ví Users Supabase).
 // - Tên hiển thị người chơi tạm dùng uid (CmdCtx chưa có dName).
 
 /// Action lệnh mà `TlmnHandler::handle_command` xử lý (xem các nhánh của nó).
@@ -406,7 +672,9 @@ const TLMN_COMMAND_ACTIONS: &[&str] = &[
 /// gửi bài riêng thất bại để adapter báo vào tin nhóm (xem `tlmn`).
 /// - SendPrivate: gửi qua DM; lỗi thì ghi lại, không làm hỏng lệnh.
 /// - RemoveRoom: xóa bàn khỏi store (ván đã kết thúc/quyết toán).
-/// - ScheduleTurn/CancelTurn: deadline đã nằm trong room; router hẹn giờ sau.
+/// - ScheduleTurn: hẹn giờ thật (timer nền gọi `handle_turn_timeout`
+///   khi tới deadline; deadline đã nằm trong room).
+/// - CancelTurn: không có timer thật ở đường này.
 /// - SetGameEnabled: không áp dụng được (ThreadData chưa có cờ).
 async fn tlmn_apply_effects(
     ctx: &CmdCtx<'_>,
@@ -421,9 +689,12 @@ async fn tlmn_apply_effects(
                 }
             }
             tlmn_cmd::TlmnEffect::RemoveRoom => {
-                games().lock().expect("games lock").tlmn.remove(ctx.thread_id);
+                lock_recover(games()).tlmn.remove(ctx.thread_id);
             }
-            tlmn_cmd::TlmnEffect::ScheduleTurn { .. } | tlmn_cmd::TlmnEffect::CancelTurn => {}
+            tlmn_cmd::TlmnEffect::ScheduleTurn { deadline_ms, uid } => {
+                spawn_tlmn_turn_timer(ctx.thread_id.to_string(), *deadline_ms, uid.clone());
+            }
+            tlmn_cmd::TlmnEffect::CancelTurn => {}
             tlmn_cmd::TlmnEffect::SetGameEnabled(_) => {
                 // Chưa lưu được cờ tlmn_enabled — xem ghi chú ở `tlmn`.
             }
@@ -458,9 +729,10 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
         .collect();
     let out = {
         // Thứ tự khóa cố định: handler → wallet → games (tránh deadlock).
-        let mut handler = tlmn_cmd::tlmn_handler().lock().expect("tlmn handler lock");
-        let mut wallet = tlmn_cmd::mem_tlmn_wallet().lock().expect("tlmn wallet lock");
-        let mut g = games().lock().expect("games lock");
+        // Khóa tự phục hồi khi poisoned (lỗi 2) — xem `lock_recover`.
+        let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut g = lock_recover(games());
         let via_incoming = !is_command
             && handler.is_tlmn_message(&g, ctx.thread_id, ctx.uid_from, &raw, true);
         if via_incoming {
@@ -510,6 +782,8 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
             failed_dm.join(", ")
         ));
     }
+    // Thông báo timeout đang chờ (nếu timer nổ từ lệnh trước) gửi kèm.
+    msg = with_pending_notices(ctx.thread_id, msg);
     if msg.is_empty() {
         return CmdReply::None;
     }
@@ -681,5 +955,92 @@ mod tests {
         let ctx = ctx_for_test("t-tlmn-onoff-admin", "u1", vec!["off".to_string()], true);
         let t = reply_text(tlmn(&ctx).await);
         assert!(t.contains("Chưa lưu được trạng thái Tiến Lên"), "{t}");
+    }
+
+    // ── Khóa poisoned + hẹn giờ (lỗi 1, 2) ──
+
+    #[test]
+    fn ms_until_qua_han_tra_0() {
+        assert_eq!(ms_until(1), std::time::Duration::from_millis(0));
+        // Deadline tương lai thì còn lại > 0 (không trừ âm gây panic).
+        assert!(ms_until(now_ms() + 60_000) > std::time::Duration::from_millis(0));
+    }
+
+    #[test]
+    fn lock_recover_phuc_hoi_mutex_poisoned() {
+        let m = Mutex::new(42u32);
+        // Panic trong lúc giữ khóa → mutex poisoned.
+        let _ = std::panic::catch_unwind(|| {
+            let _g = m.lock().unwrap();
+            panic!("cố tình poison");
+        });
+        assert!(m.is_poisoned());
+        // lock_recover phải lấy lại được giá trị thay vì panic tiếp.
+        assert_eq!(*lock_recover(&m), 42);
+        assert_eq!(*lock_recover(&m), 42, "phục hồi xong dùng lại được");
+    }
+
+    #[test]
+    fn pending_notice_gui_kem_lenh_sau_va_gioi_han_3() {
+        let thread = "t-pending-test";
+        assert!(take_notices(thread).is_empty());
+        queue_notice(thread, "⏰ Hết giờ 1".to_string());
+        queue_notice(thread, "⏰ Hết giờ 2".to_string());
+        let msg = with_pending_notices(thread, "hello".to_string());
+        assert_eq!(msg, "⏰ Hết giờ 1\n⏰ Hết giờ 2\nhello", "{msg}");
+        // Đã lấy thì hết (không gửi lặp).
+        assert!(take_notices(thread).is_empty());
+        // Quá 3 thông báo thì cũ nhất bị bỏ.
+        for i in 1..=4 {
+            queue_notice(thread, format!("n{i}"));
+        }
+        assert_eq!(take_notices(thread), vec!["n2", "n3", "n4"]);
+    }
+
+    #[test]
+    fn caro_turn_timer_het_han_khong_co_van_thi_im_lang() {
+        // Ticket quá hạn, không có ván: timer nổ ngay (sleep 0) nhưng
+        // validate từ chối → không xếp thông báo, không panic.
+        let thread = "t-timer-no-game";
+        assert!(take_notices(thread).is_empty());
+        let ticket = games::caro::TurnTicket {
+            deadline_ms: 1,
+            token: 0,
+            generation: 0,
+            moves: 0,
+            symbol: 'X',
+        };
+        spawn_caro_turn_timer(thread.to_string(), ticket);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            take_notices(thread).is_empty(),
+            "timer không có ván không được xếp thông báo"
+        );
+    }
+
+    #[test]
+    fn noitu_solo_timer_het_han_khong_co_van_thi_im_lang() {
+        let thread = "t-timer-noitu-no-game";
+        assert!(take_notices(thread).is_empty());
+        spawn_noitu_solo_timer(thread.to_string(), 1);
+        spawn_noitu_quick_timer(thread.to_string(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            take_notices(thread).is_empty(),
+            "timer Nối Từ không có ván không được xếp thông báo"
+        );
+    }
+
+    #[test]
+    fn sam_tlmn_timer_het_han_khong_co_ban_thi_im_lang() {
+        let thread = "t-timer-sam-tlmn-no-game";
+        assert!(take_notices(thread).is_empty());
+        spawn_sam_turn_timer(thread.to_string(), 1, "u1".to_string());
+        spawn_tlmn_turn_timer(thread.to_string(), 1, "u1".to_string());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            take_notices(thread).is_empty(),
+            "timer Sâm/Tiến Lên không có bàn không được xếp thông báo"
+        );
     }
 }

@@ -14,7 +14,8 @@
 //! - Không có ký quỹ ví thật (`wallet.reserveRoomWallets`): engine không kiểm
 //!   tra xu khi bắt đầu. Xu chỉ được cộng/trừ KHI KẾT THÚC ván, vào ví trong
 //!   bộ nhớ `TlmnWallet` (ví chung với Tiến Lên, như JS) — adapter dùng
-//!   `MemTlmnWallet`; router cài trait lên Users store thật thì xu mới bền.
+//!   `MemTlmnWallet` (bền qua restart nhờ file JSON); router cài trait lên
+//!   Users store thật thì xu mới vào Supabase.
 //!   Hoàn cược khi hủy bàn (`stop`/`leave` ở bàn chờ) không trừ xu vì chưa
 //!   từng trừ — khác JS (JS giữ cược trước rồi hoàn), nhưng kết quả ròng
 //!   bằng nhau khi không có ký quỹ.
@@ -930,7 +931,7 @@ impl SamHandler {
         SamOutput::empty()
     }
 
-    /// Router gọi khi tới deadline lượt (hiệu ứng `ScheduleTurn`).
+    /// Timer trong fun.rs gọi khi tới deadline lượt (hiệu ứng `ScheduleTurn`).
     pub fn handle_turn_timeout(
         &mut self,
         games: &mut Games,
@@ -1001,7 +1002,11 @@ pub fn looks_like_sam_play(lower: &str) -> bool {
         let (rank, suit) = if let Some(rest) = token.strip_prefix("10") {
             ("10", rest)
         } else {
-            (&token[..1], &token[1..])
+            // Cắt theo biên ký tự UTF-8: token có thể bắt đầu bằng chữ có
+            // dấu ("đánh", "đôi") — `&token[..1]` panic vì byte 1 không
+            // phải biên ký tự. Lấy độ dài byte của ký tự đầu rồi mới cắt.
+            let first_len = token.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+            (&token[..first_len], &token[first_len..])
         };
         let rank_ok = matches!(rank, "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "j" | "q" | "k" | "a" | "2");
         let suit_ok = matches!(suit, "ch" | "b" | "r" | "c" | "t");
@@ -1145,6 +1150,17 @@ mod tests {
         assert!(looks_like_sam_play("chon 1,2"));
         assert!(!looks_like_sam_play("xin chào mọi người"));
         assert!(!looks_like_sam_play("bo"));
+    }
+
+    #[test]
+    fn looks_like_play_khong_panic_tieng_viet_co_dau() {
+        // Hồi quy panic UTF-8: token bắt đầu bằng chữ có dấu ("đánh",
+        // "đôi") từng cắt `&token[..1]` ngay giữa ký tự 2 byte.
+        assert!(!looks_like_sam_play("đánh"));
+        assert!(!looks_like_sam_play("đôi"));
+        assert!(!looks_like_sam_play("🎴"));
+        assert!(looks_like_sam_play("đánh 3b"));
+        assert!(looks_like_sam_play("🎴 3b"));
     }
 
     #[test]

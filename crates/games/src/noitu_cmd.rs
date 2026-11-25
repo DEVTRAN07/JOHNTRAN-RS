@@ -35,9 +35,8 @@
 //!   `noitu_enabled` trong `ThreadData` — adapter tạm coi game luôn BẬT
 //!   (khớp mặc định JS `noitu_enabled !== false`); router ghi cờ khi store có.
 //! - Timer lượt solo (60s) / hết giờ quick (60s) là hiệu ứng `ScheduleSoloTurn` /
-//!   `ScheduleQuickExpiry`: router phải hẹn giờ rồi gọi `handle_solo_timeout` /
-//!   `handle_quick_timeout`. Adapter trong fun.rs chưa có timer thật nên chỉ ghi
-//!   deadline vào store (giống caro).
+//!   `ScheduleQuickExpiry`: fun.rs hẹn giờ nền rồi gọi `handle_solo_timeout` /
+//!   `handle_quick_timeout` khi tới deadline.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -1565,7 +1564,7 @@ impl NoituHandler {
         }
     }
 
-    /// Router gọi khi tới deadline lượt solo (hiệu ứng `ScheduleSoloTurn`).
+    /// Timer trong fun.rs gọi khi tới deadline lượt solo (hiệu ứng `ScheduleSoloTurn`).
     pub fn handle_solo_timeout(
         &mut self,
         games: &mut Games,
@@ -1580,7 +1579,7 @@ impl NoituHandler {
         }
     }
 
-    /// Router gọi khi tới deadline ván tốc độ (hiệu ứng `ScheduleQuickExpiry`).
+    /// Timer trong fun.rs gọi khi tới deadline ván tốc độ (hiệu ứng `ScheduleQuickExpiry`).
     pub fn handle_quick_timeout(
         &mut self,
         games: &mut Games,
