@@ -734,15 +734,14 @@ async function handleSoloBotText({ api, event, Users, session }) {
   }
 
   const submittedAt = Date.now();
-  const turnState = game.claimSoloTurn(threadId, session.soloTurnToken, submittedAt);
-  if (turnState.current && turnState.expired) {
-    await finishSoloTimeout(api, event, session);
-    return true;
-  }
-  if (!turnState.claimed) return true;
-
   const phrase = noituEngine.parsePhrase(content);
   if (!phrase) {
+    const turnState = game.checkSoloTurn(threadId, session.soloTurnToken, submittedAt);
+    if (turnState.current && turnState.expired) {
+      await finishSoloTimeout(api, event, session);
+      return true;
+    }
+    if (!turnState.current || turnState.processing) return true;
     if (!session.invalidPhraseNoticeSent) {
       session.invalidPhraseNoticeSent = true;
       await send(api, event, "💬 Hãy trả lời bằng một cụm từ tiếng Việt gồm 2–4 tiếng. Các cụm từ phải có nghĩa.");
@@ -751,13 +750,26 @@ async function handleSoloBotText({ api, event, Users, session }) {
   }
 
   const expected = session.currentPhrase?.last;
-  if (phrase.first !== expected) {
-    return registerSoloMistake(api, event, session,
-      "Cụm từ phải bắt đầu bằng tiếng **" + expected + "**.");
-  }
-  if (session.used?.has(phrase.normalized)) {
+  if (phrase.first !== expected || session.used?.has(phrase.normalized)) {
+    const turnState = game.checkSoloTurn(threadId, session.soloTurnToken, submittedAt);
+    if (turnState.current && turnState.expired) {
+      await finishSoloTimeout(api, event, session);
+      return true;
+    }
+    if (!turnState.current || turnState.processing) return true;
+    if (phrase.first !== expected) {
+      return registerSoloMistake(api, event, session,
+        "Cụm từ phải bắt đầu bằng tiếng **" + expected + "**.");
+    }
     return registerSoloMistake(api, event, session, "Cụm từ này đã được dùng rồi.");
   }
+
+  const turnState = game.claimSoloTurn(threadId, session.soloTurnToken, submittedAt);
+  if (turnState.current && turnState.expired) {
+    await finishSoloTimeout(api, event, session);
+    return true;
+  }
+  if (!turnState.claimed) return true;
 
   try {
     const meaning = await noituBotAI.getPhraseMeaning(phrase.display, { timeoutMs: 700 });
