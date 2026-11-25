@@ -50,6 +50,12 @@ test("Rust getlink command planner preserves media priority and exact reply", t 
   assert.equal(plan.value.kind, "🎬 Video");
   assert.match(plan.value.message, /✅ Link sống/);
 
+  assert.deepEqual(getlinkCommand._test.buildPlan(media, true), plan.value);
+  const idPlan = idCommand._test.commandPlan({
+    mode: "default", args: [], senderId: "uid-1", senderName: "Quang"
+  });
+  assert.equal(idPlan.message, "🆔 THÔNG TIN TÀI KHOẢN\\nTên: Quang\\nID: uid-1");
+
   const missing = native.tryCommandCoreOperation("getlink_command_plan", {
     media: { video: null, image: null, file: null }
   });
