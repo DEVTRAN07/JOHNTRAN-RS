@@ -51,6 +51,32 @@ test("Nối Từ fallback event is not blocked by an ended Caro session", async 
   }
 });
 
+test("idle Nối Từ groups skip the Caro native probe", async () => {
+  const originalGet = noitu.get;
+  const originalIsPlaying = caro.isPlaying;
+  let caroProbeCount = 0;
+
+  noitu.get = () => null;
+  caro.isPlaying = () => {
+    caroProbeCount += 1;
+    return false;
+  };
+
+  try {
+    await eventPlugin.run({
+      api: { async sendMessage() { throw new Error("idle event must not send"); } },
+      event: makeEvent("noitu-idle-gate-" + Date.now()),
+      Users: {},
+      isSelf: false
+    });
+    assert.equal(caroProbeCount, 0,
+      "groups without an in-memory Noitu session must return before the Caro N-API call");
+  } finally {
+    noitu.get = originalGet;
+    caro.isPlaying = originalIsPlaying;
+  }
+});
+
 test("Nối Từ keeps its reply when score persistence fails", async () => {
   const threadId = "noitu-score-fail-" + Date.now();
   const sent = [];

@@ -457,3 +457,10 @@ Rust unit test khóa các trạng thái missing, waiting, active và ended. Node
 `tlmnRustAdapter.isBusy()` vẫn gọi `syncRoom()` trước để bảo đảm mutation trực tiếp từ các caller legacy được ghi về Rust. Sau khi sync, kết quả `room.status !== "finished"` chính là cùng rule `room_busy` trong Rust; không cần thêm một operation `is_busy` chỉ để đọc lại boolean. Khi room không đổi, fingerprint làm `syncRoom` no-op và toàn bộ guard chỉ dùng cache. Khi room bị caller sửa trực tiếp, adapter gửi đúng một `replace` rồi đánh giá snapshot vừa đồng bộ.
 
 Regression test đếm operation: cache sạch có 0 lần `get/replace/is_busy`; mutation legacy có đúng một `replace`, không gọi `is_busy`.
+
+
+## Cập nhật 25-11-2026 — bỏ Caro N-API probe trên event Nối Từ idle
+
+`plugins/events/noitu.js` trước đây gọi `caro.isPlaying(threadId)` trước khi kiểm tra session Nối Từ. Vì handler nhận mọi tin nhắn thường trong nhóm, điều này tạo một Rust/N-API call không cần thiết cho cả nhóm không chơi Nối Từ. Nay kiểm tra `game.get(threadId)` từ session cache trước; chỉ khi có session và đúng người đang tới lượt mới hỏi Caro để giữ nguyên ưu tiên của Caro.
+
+Regression test giả lập nhóm không có session và xác nhận `caro.isPlaying` không bị gọi. Test hiện có vẫn khóa trường hợp Caro đang active thì không chiếm input của Nối Từ. Thay đổi này giảm native call trên đường event idle, không đổi rule phân quyền/lượt hoặc message response.

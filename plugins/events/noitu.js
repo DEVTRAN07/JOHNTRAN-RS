@@ -71,12 +71,15 @@ module.exports.run = async function ({ api, event, Users, isSelf }) {
   const uid = String(event?.data?.uidFrom || "");
   const threadId = String(event?.threadId || "");
   if (!uid || !threadId) return;
-  // One board game per group: Caro owns incoming numeric/quick-control messages while active.
-  const caro = require("../../core/runtime/services/games/caroService");
-  if (caro.isPlaying(threadId)) return;
-
+  // The Noitu adapter has a local session cache. Skip idle groups before
+  // asking the Rust Caro service whether it owns this message.
   const session = game.get(threadId);
   if (!session || session.turnUid !== uid) return;
+
+  // Caro keeps priority whenever an eligible Noitu turn and a Caro game
+  // happen to coexist during a migration/recovery edge case.
+  const caro = require("../../core/runtime/services/games/caroService");
+  if (caro.isPlaying(threadId)) return;
 
   const result = game.play(threadId, uid, content);
   if (!result.ok) {
