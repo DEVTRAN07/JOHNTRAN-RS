@@ -478,3 +478,10 @@ Regression test theo dõi số lần gọi `game.get` và khóa kỳ vọng bằ
 Ngoài việc bỏ Rust session lookup cho văn bản thường, `plugins/commands/caro.js` nay có `shouldQueueIncoming` kiểm tra payload, prefix, self-message, cú pháp ô bàn cờ và các lệnh điều khiển trước khi lấy per-thread FIFO lock. Tin nhắn chat không liên quan không đi vào hàng đợi Caro. Các input có thể là nước đi/chọn mode và `join caro/lose/leave/stop` vẫn đi qua FIFO như trước để giữ thứ tự thao tác trong cùng nhóm.
 
 Regression test khóa cả fast filter lẫn danh sách input vẫn phải vào queue. Đây là giảm queue contention trên nhóm đông chat; không đổi thứ tự xử lý của thao tác game hợp lệ.
+
+
+## Cập nhật 25-11-2026 — loại bỏ bản tính điểm/xếp hạng Nối Từ trùng trong JavaScript
+
+Các service Rust đã sở hữu `add_score`, `leaderboard` và `reset_profile`; tuy nhiên command và Classic event vẫn giữ phép tính JavaScript dự phòng khi N-API lỗi. Các nhánh tính điểm, sắp xếp BXH và reset profile trùng đã được gỡ. Node chỉ đọc User record, gửi snapshot sang Rust rồi ghi lại kết quả Rust trả về. Nếu Rust operation lỗi hoặc trả payload không hợp lệ, thao tác thất bại an toàn và không ghi một profile tự tính bằng JavaScript. Riêng event Classic vẫn gửi thông báo nước đi hợp lệ, đồng thời báo điểm chưa đồng bộ nếu ghi điểm thất bại.
+
+Adapter `noituService.update` cũng đổi sang gửi candidate snapshot sang Rust trước; chỉ sau khi nhận lại session hợp lệ mới cập nhật object mirror hiện tại. Lỗi N-API/response không còn làm cache JavaScript lệch khỏi state Rust. Thêm regression tests cho score/rank/reset Rust failure và lỗi replace. Canvas/card, nội dung phản hồi Zalo, User storage schema và I/O DB không đổi.

@@ -26,36 +26,18 @@ async function addPoint(Users, uid) {
       ? { ...record.data }
       : (record && typeof record === "object" ? { ...record } : {});
     const monthKey = new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().slice(0, 7);
-    let nextData = null;
-
-    try {
-      const result = game.addScoreToProfile?.(data, 1, {
-        mode: "classic",
-        month: monthKey,
-        move: true
-      });
-      if (result?.changed === true && result.data && typeof result.data === "object") {
-        nextData = result.data;
-      }
-    } catch (error) {
-      console.warn("[NOITU_EVENT_SCORE_RUST_FALLBACK]", error?.message || error);
+    const result = game.addScoreToProfile(data, 1, {
+      mode: "classic",
+      month: monthKey,
+      move: true
+    });
+    if (result?.changed !== true ||
+        !result.data || typeof result.data !== "object") {
+      return false;
     }
 
-    if (!nextData) {
-      const profile = data.noitu && typeof data.noitu === "object" ? { ...data.noitu } : {};
-      profile.points = Math.max(0, Number(profile.points) || 0) + 1;
-      profile.moves = Math.max(0, Number(profile.moves) || 0) + 1;
-      profile.modes = { ...(profile.modes || {}) };
-      profile.modes.classic = Math.max(0, Number(profile.modes.classic) || 0) + 1;
-      profile.months = { ...(profile.months || {}) };
-      profile.months[monthKey] = { ...(profile.months[monthKey] || {}) };
-      profile.months[monthKey].classic = Math.max(0, Number(profile.months[monthKey].classic) || 0) + 1;
-      profile.months[monthKey].all = Math.max(0, Number(profile.months[monthKey].all) || 0) + 1;
-      data.noitu = profile;
-      nextData = data;
-    }
-
-    await Users.setData(String(uid), nextData);
+    // Keep the event handler as a Zalo/DB adapter; Rust owns score math.
+    await Users.setData(String(uid), result.data);
     return true;
   } catch (error) {
     console.warn("[NOITU_EVENT_SCORE]", error?.message || error);

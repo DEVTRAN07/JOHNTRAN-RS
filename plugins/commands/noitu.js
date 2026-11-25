@@ -562,47 +562,22 @@ async function updateNoituScore(Users, uid, points = 1, options = {}) {
       ? { ...record.data }
       : (record && typeof record === "object" ? { ...record } : {});
     const month = currentMonthKey();
-    let nextData = null;
-    let updatedProfile = null;
-    try {
-      const result = game.addScoreToProfile?.(data, points, {
-        mode: options.mode || "",
-        month,
-        move: options.move,
-        botWin: options.botWin
-      });
-      if (result?.changed === true) {
-        nextData = result.data;
-        updatedProfile = result.profile;
-      }
-    } catch (error) {
-      console.warn("[NOITU_SCORE_RUST_FALLBACK]", error?.message || error);
+    const result = game.addScoreToProfile(data, points, {
+      mode: options.mode || "",
+      month,
+      move: options.move,
+      botWin: options.botWin
+    });
+    if (result?.changed !== true ||
+        !result.data || typeof result.data !== "object" ||
+        !result.profile || typeof result.profile !== "object") {
+      return false;
     }
 
-    if (!nextData) {
-      const profile = data.noitu && typeof data.noitu === "object" ? { ...data.noitu } : {};
-      const delta = Math.max(0, Number(points) || 0);
-      profile.points = Math.max(0, Number(profile.points) || 0) + delta;
-      if (options.move) profile.moves = Math.max(0, Number(profile.moves) || 0) + 1;
-      if (options.botWin) profile.botWins = Math.max(0, Number(profile.botWins) || 0) + 1;
-      if (options.mode && options.mode !== "all") {
-        profile.modes = { ...(profile.modes || {}) };
-        profile.modes[options.mode] = Math.max(0, Number(profile.modes[options.mode]) || 0) + delta;
-        data.noitu = profile;
-        nextData = data;
-        nextData.noitu.months = { ...(profile.months || {}) };
-        nextData.noitu.months[month] = { ...(nextData.noitu.months[month] || {}) };
-        nextData.noitu.months[month][options.mode] = Math.max(0, Number(nextData.noitu.months[month][options.mode]) || 0) + delta;
-        nextData.noitu.months[month].all = Math.max(0, Number(nextData.noitu.months[month].all) || 0) + delta;
-      } else {
-        data.noitu = profile;
-        nextData = data;
-      }
-      updatedProfile = profile;
-    }
-
-    await store.setData(String(uid), nextData);
-    return updatedProfile;
+    // User storage stays in Node; all score arithmetic and profile projection
+    // are owned by the Rust Noitu service.
+    await store.setData(String(uid), result.data);
+    return result.profile;
   } catch (error) {
     console.error("[NOITU_SCORE]", error?.message || error);
     return false;
@@ -1149,29 +1124,16 @@ async function leaderboard(Users, mode = "all", month = null) {
   if (!Users?.getAll) return [];
   const sourceRows = Users.getAll();
   try {
-    const ranked = game.rankLeaderboard?.(sourceRows, mode, month);
-    if (Array.isArray(ranked)) return ranked;
+    const ranked = game.rankLeaderboard(sourceRows, mode, month);
+    if (!Array.isArray(ranked)) {
+      throw new Error("Rust Nối Từ leaderboard returned an invalid result");
+    }
+    return ranked;
   } catch (error) {
-    console.warn("[NOITU_RANKING_RUST_FALLBACK]", error?.message || error);
+    // Never calculate a second, divergent ranking in JavaScript.
+    console.warn("[NOITU_RANKING_RUST]", error?.message || error);
+    return [];
   }
-  const rows = sourceRows.map(row => {
-    const profile = row?.data?.noitu || {};
-    const points = month
-      ? Number(profile.months?.[month]?.[mode] ?? (mode === "all" ? profile.months?.[month]?.all : 0)) || 0
-      : (mode === "all"
-        ? Number(profile.points) || 0
-        : Number(profile.modes?.[mode]) || 0);
-    return {
-      uid: String(row.userId || ""),
-      name: String(profile.name || row?.data?.name || row.userId || "Người chơi"),
-      points: Math.max(0, points),
-      moves: Math.max(0, Number(profile.moves) || 0),
-      botWins: Math.max(0, Number(profile.botWins) || 0)
-    };
-  });
-  return rows.filter(row => row.uid && row.points > 0)
-    .sort((a, b) => b.points - a.points || b.moves - a.moves)
-    .slice(0, 10);
 }
 
 async function resetNoituScores(Users, mode = "all") {
@@ -1184,43 +1146,18 @@ async function resetNoituScores(Users, mode = "all") {
     const profile = data.noitu && typeof data.noitu === "object" ? { ...data.noitu } : null;
     if (!profile) continue;
 
-    let nextData = null;
     try {
-      const reset = game.resetLeaderboardProfile?.(data, mode);
-      if (reset?.changed === true && reset.data && typeof reset.data === "object") {
-        nextData = reset.data;
-      } else if (reset?.changed === false) {
+      const reset = game.resetLeaderboardProfile(data, mode);
+      if (reset?.changed !== true ||
+          !reset.data || typeof reset.data !== "object") {
         continue;
       }
+      await Users.setData(uid, reset.data);
+      changed++;
     } catch (error) {
-      console.warn("[NOITU_RESET_RUST_FALLBACK]", error?.message || error);
+      // A failed Rust transformation must not be replaced by JS arithmetic.
+      console.warn("[NOITU_RESET_RUST]", error?.message || error);
     }
-
-    if (!nextData) {
-      if (mode === "all") {
-        delete data.noitu;
-      } else {
-        const modes = { ...(profile.modes || {}) };
-        const removed = Math.max(0, Number(modes[mode]) || 0);
-        modes[mode] = 0;
-        profile.points = Math.max(0, (Number(profile.points) || 0) - removed);
-        profile.modes = modes;
-        const months = { ...(profile.months || {}) };
-        for (const [month, original] of Object.entries(months)) {
-          const row = { ...(original || {}) };
-          const monthRemoved = Math.max(0, Number(row[mode]) || 0);
-          row[mode] = 0;
-          row.all = Math.max(0, (Number(row.all) || 0) - monthRemoved);
-          months[month] = row;
-        }
-        profile.months = months;
-        if (mode === "solo") profile.botWins = 0;
-        data.noitu = profile;
-      }
-      nextData = data;
-    }
-    await Users.setData(uid, nextData);
-    changed++;
   }
   return changed;
 }

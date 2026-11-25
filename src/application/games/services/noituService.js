@@ -185,9 +185,21 @@ function update(threadId, patch = {}) {
   const key = String(threadId);
   const session = get(key);
   if (!session) return null;
-  Object.assign(session, patch && typeof patch === "object" ? patch : {});
-  const response = invoke("replace", { threadId: key, session: toWireSession(session) });
-  return applySession(key, response.session);
+
+  // Rust is authoritative: build the candidate snapshot without mutating the
+  // compatibility mirror, then apply the committed Rust state in-place.
+  const nextSession = {
+    ...session,
+    ...(patch && typeof patch === "object" ? patch : {})
+  };
+  const response = invoke("replace", {
+    threadId: key,
+    session: toWireSession(nextSession)
+  });
+  if (!response?.session || typeof response.session !== "object") {
+    throw new Error("Rust Nối Từ replace returned an invalid session");
+  }
+  return applySession(key, response.session, session);
 }
 
 function beginSoloTurnWithSchedule(threadId, now = Date.now(), durationMs = 60_000) {

@@ -98,6 +98,35 @@ test("Nối Từ keeps its reply when score persistence fails", async () => {
   }
 });
 
+test("Nối Từ event does not write a JavaScript score when Rust scoring fails", async () => {
+  const threadId = "noitu-event-rust-score-fail-" + Date.now();
+  const sent = [];
+  let writes = 0;
+  const originalScore = noitu.addScoreToProfile;
+  noitu.sessions.set(threadId, engine.createSession(threadId, "player-1", "Player", () => 0));
+  noitu.addScoreToProfile = () => { throw new Error("simulated Rust score failure"); };
+
+  try {
+    await eventPlugin.run({
+      api: { async sendMessage(payload) { sent.push(payload); } },
+      event: makeEvent(threadId),
+      Users: {
+        async getData() { return { data: {} }; },
+        async setData() { writes += 1; }
+      },
+      isSelf: false
+    });
+
+    assert.equal(noitu.get(threadId).moves, 1);
+    assert.match(sent[0].msg, /nối thành công/);
+    assert.match(sent[0].msg, /chưa đồng bộ được điểm/);
+    assert.equal(writes, 0, "event must not persist a JS-recalculated profile");
+  } finally {
+    noitu.addScoreToProfile = originalScore;
+    noitu.stop(threadId);
+  }
+});
+
 test("active Caro still owns plain-text input over the Nối Từ fallback event", async () => {
   const threadId = "noitu-during-caro-" + Date.now();
   const sent = [];

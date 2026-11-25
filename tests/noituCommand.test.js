@@ -368,6 +368,71 @@ test("Solo timer starts with a sixty-second turn and uses the prompt message", (
   }
 });
 
+test("Nối Từ scoring fails closed when the Rust score operation fails", async () => {
+  const original = gameService.addScoreToProfile;
+  let writes = 0;
+  const initial = { name: "Player", noitu: { points: 8, modes: { classic: 8 } } };
+  const Users = {
+    async getData() { return { data: initial }; },
+    async setData() { writes += 1; }
+  };
+
+  gameService.addScoreToProfile = () => { throw new Error("simulated Rust failure"); };
+  try {
+    const result = await command._test.updateNoituScore(Users, "player-1", 5, { mode: "classic" });
+    assert.equal(result, false);
+    assert.equal(writes, 0, "failed Rust score projection must not write a JS-computed profile");
+    assert.equal(initial.noitu.points, 8);
+  } finally {
+    gameService.addScoreToProfile = original;
+  }
+});
+
+test("Nối Từ ranking fails closed instead of sorting a JavaScript copy", async () => {
+  const original = gameService.rankLeaderboard;
+  gameService.rankLeaderboard = () => { throw new Error("simulated Rust failure"); };
+  try {
+    const rows = await command._test.leaderboard({
+      getAll() {
+        return [{ userId: "player-1", data: { noitu: { points: 999 } } }];
+      }
+    });
+    assert.deepEqual(rows, []);
+  } finally {
+    gameService.rankLeaderboard = original;
+  }
+});
+
+test("Nối Từ reset fails closed instead of applying JavaScript profile mutations", async () => {
+  const original = gameService.resetLeaderboardProfile;
+  const initial = {
+    name: "Player",
+    noitu: {
+      points: 12,
+      modes: { classic: 8, solo: 4 },
+      months: { "2026-11": { classic: 8, solo: 4, all: 12 } }
+    }
+  };
+  let writes = 0;
+  const Users = {
+    getAll() { return [{ userId: "player-1" }]; },
+    async getData() { return { data: initial }; },
+    async setData() { writes += 1; }
+  };
+
+  gameService.resetLeaderboardProfile = () => { throw new Error("simulated Rust failure"); };
+  try {
+    const changed = await command._test.resetNoituScores(Users, "classic");
+    assert.equal(changed, 0);
+    assert.equal(writes, 0, "failed Rust reset must not write a JS-mutated profile");
+    assert.equal(initial.noitu.points, 12);
+    assert.equal(initial.noitu.modes.classic, 8);
+  } finally {
+    gameService.resetLeaderboardProfile = original;
+  }
+});
+
+
 test("Nối Từ score updates aggregate, per-mode and monthly rankings", async () => {
   const Users = makeNoituUsers();
   await command._test.updateNoituScore(Users, "score-user", 10, { mode: "gc", move: true });

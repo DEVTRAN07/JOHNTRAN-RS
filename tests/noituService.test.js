@@ -48,6 +48,38 @@ test("Nối Từ service keeps classic sessions in Rust and preserves the legacy
   assert.equal(game.get(threadId), null);
 });
 
+test("Rust Nối Từ adapter keeps the cached session unchanged when replace fails", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const nativeCore = require("../native");
+  const originalOperation = nativeCore.tryNoituServiceOperation;
+  const threadId = "noitu-replace-failure-" + Date.now();
+  const started = game.start(threadId, "owner", "Owner", { random: () => 0 });
+  const session = started.session;
+
+  nativeCore.tryNoituServiceOperation = (operation, payload) => {
+    if (operation === "replace") return { used: true, value: { ok: true } };
+    return originalOperation(operation, payload);
+  };
+
+  try {
+    assert.throws(
+      () => game.update(threadId, { mode: "solo_bot", soloWrongAttempts: 2 }),
+      /invalid session/
+    );
+    assert.equal(session.mode, undefined);
+    assert.equal(session.soloWrongAttempts, undefined);
+    assert.equal(game.get(threadId), session);
+  } finally {
+    nativeCore.tryNoituServiceOperation = originalOperation;
+    game.stop(threadId);
+  }
+});
+
 test("Nối Từ service compatibility sessions import, clear, and isolate state", t => {
   const diagnostics = game.getNativeDiagnostics?.();
   if (!diagnostics?.active) {
