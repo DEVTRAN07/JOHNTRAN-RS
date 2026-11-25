@@ -36,50 +36,30 @@ test("unknown command returns null", () => {
   assert.equal(registry.resolve(new Map(), "missing"), null);
 });
 
-test("Rust command alias index matches JS insertion and conflict semantics", t => {
+test("Rust command alias index normalizes names, preserves insertion order and detects conflicts", t => {
   const diagnostics = registry.getNativeDiagnostics?.();
   if (!diagnostics?.active) {
-    t.skip("Rust command-registry addon is not built or has been explicitly disabled");
+    t.skip("Rust command-registry addon is not built");
     return;
   }
 
-  function fixtures() {
-    const first = { config: { name: "first", aliases: [" First Conflict ", "safe", "duplicate", ""] } };
-    const second = { config: { name: "second", aliases: [" Second Conflict "] } };
-    const third = { config: { name: "third", aliases: ["second conflict", "first conflict", "third", "shared"] } };
-    const fourth = { config: { name: "fourth", aliases: ["third", "shared"] } };
-    const commands = new Map([
-      ["first", first],
-      ["first-copy", first],
-      ["second", second],
-      ["third", third],
-      ["fourth", fourth]
-    ]);
-    const index = registry.buildIndex(commands);
-    return {
-      aliases: [...index.aliases.entries()].map(([alias, command]) => [alias, command.config.name]),
-      conflicts: registry.getAliasConflicts(commands),
-      resolvedConflict: registry.resolve(commands, "FIRST CONFLICT"),
-      resolvedDirect: registry.resolve(commands, "second") === second
-    };
-  }
-
-  const previous = process.env.JT_RUST_COMMAND_REGISTRY;
-  try {
-    process.env.JT_RUST_COMMAND_REGISTRY = "0";
-    const fallback = fixtures();
-    delete process.env.JT_RUST_COMMAND_REGISTRY;
-    const native = fixtures();
-    assert.deepEqual(native, fallback);
-    assert.deepEqual(native.aliases, [["safe", "first"], ["duplicate", "first"]]);
-    assert.deepEqual(native.conflicts.map(item => item.alias), [
-      "second conflict", "first conflict", "third", "shared"
-    ]);
-    assert.equal(native.resolvedConflict, null);
-    assert.equal(native.resolvedDirect, true);
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_COMMAND_REGISTRY;
-    else process.env.JT_RUST_COMMAND_REGISTRY = previous;
-  }
+  const first = { config: { name: "first", aliases: [" First Conflict ", "safe", "duplicate", ""] } };
+  const second = { config: { name: "second", aliases: [" Second Conflict "] } };
+  const third = { config: { name: "third", aliases: ["second conflict", "first conflict", "third", "shared"] } };
+  const fourth = { config: { name: "fourth", aliases: ["third", "shared"] } };
+  const commands = new Map([
+    ["first", first],
+    ["first-copy", first],
+    ["second", second],
+    ["third", third],
+    ["fourth", fourth]
+  ]);
+  const index = registry.buildIndex(commands);
+  assert.deepEqual([...index.aliases.entries()].map(([alias, command]) => [alias, command.config.name]),
+    [["safe", "first"], ["duplicate", "first"]]);
+  assert.deepEqual(registry.getAliasConflicts(commands).map(item => item.alias), [
+    "second conflict", "first conflict", "third", "shared"
+  ]);
+  assert.equal(registry.resolve(commands, "FIRST CONFLICT"), null);
+  assert.equal(registry.resolve(commands, "second"), second);
 });
-

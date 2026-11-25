@@ -3,35 +3,11 @@
 const nativeCore = require("../../../native");
 const indexes = new WeakMap();
 
-function buildIndexFallback(commands) {
-  const aliases = new Map();
-  const conflicts = new Map();
-
-  for (const [, command] of commands) {
-    const list = command?.config?.aliases;
-    if (!Array.isArray(list)) continue;
-
-    for (const alias of list) {
-      if (typeof alias !== "string") continue;
-      const key = alias.trim().toLowerCase();
-      if (!key) continue;
-      if (conflicts.has(key)) {
-        conflicts.get(key).add(command);
-      } else if (!aliases.has(key)) {
-        aliases.set(key, command);
-      } else {
-        const existing = aliases.get(key);
-        if (existing !== command) {
-          aliases.delete(key);
-          conflicts.set(key, new Set([existing, command]));
-        }
-      }
-    }
-  }
-  return { aliases, conflicts, size: commands.size };
-}
-
 function buildIndex(commands) {
+  if (!(commands instanceof Map)) {
+    throw new TypeError("Rust command registry requires a Map of commands");
+  }
+
   const ownerIndexes = new Map();
   const owners = [];
   for (const [, command] of commands) {
@@ -41,50 +17,60 @@ function buildIndex(commands) {
       ownerIndexes.set(command, owner);
       owners.push({ command, aliases: [] });
     }
-    const list = command?.config?.aliases;
-    if (Array.isArray(list)) {
-      owners[owner].aliases.push(...list.map(alias =>
+    const aliases = command?.config?.aliases;
+    if (Array.isArray(aliases)) {
+      owners[owner].aliases.push(...aliases.map(alias =>
         typeof alias === "string" ? alias : null
       ));
     }
   }
 
-  const payload = owners.map((owner, index) => ({ owner: index, aliases: owner.aliases }));
-  const native = nativeCore.tryCommandRegistryOperation(
+  const payload = owners.map((owner, index) => ({
+    owner: index,
+    aliases: owner.aliases
+  }));
+  const result = nativeCore.tryCommandRegistryOperation(
     "command_registry_build_index",
     [JSON.stringify(payload)]
   );
-  if (native.used && typeof native.value === "string") {
-    try {
-      const parsed = JSON.parse(native.value);
-      if (Array.isArray(parsed?.aliases) && Array.isArray(parsed?.conflicts)) {
-        const aliases = new Map();
-        const conflicts = new Map();
-        for (const item of parsed.aliases) {
-          const owner = Number(item?.owner);
-          if (typeof item?.alias === "string" &&
-              Number.isInteger(owner) && owner >= 0 && owner < owners.length) {
-            aliases.set(item.alias, owners[owner].command);
-          }
-        }
-        for (const item of parsed.conflicts) {
-          const ownerIndexes = Array.isArray(item?.owners) ? item.owners : [];
-          const commandsForAlias = ownerIndexes
-            .map(value => Number(value))
-            .filter(owner => Number.isInteger(owner) && owner >= 0 && owner < owners.length)
-            .map(owner => owners[owner].command);
-          if (typeof item?.alias === "string" && commandsForAlias.length > 1) {
-            conflicts.set(item.alias, new Set(commandsForAlias));
-          }
-        }
-        const index = { aliases, conflicts, size: commands.size };
-        indexes.set(commands, index);
-        return index;
-      }
-    } catch {}
+  if (!result?.used || typeof result.value !== "string") {
+    const status = nativeCore.getCommandRegistryDiagnostics?.() || {};
+    throw new Error(
+      "Rust command registry is required but unavailable: " +
+      (status.lastError || status.loadError || "native addon is not active")
+    );
   }
 
-  const index = buildIndexFallback(commands);
+  let parsed;
+  try { parsed = JSON.parse(result.value); }
+  catch (error) {
+    throw new Error("Rust command registry returned invalid JSON: " + error.message);
+  }
+  if (!Array.isArray(parsed?.aliases) || !Array.isArray(parsed?.conflicts)) {
+    throw new TypeError("Rust command registry returned an invalid index schema");
+  }
+
+  const aliases = new Map();
+  const conflicts = new Map();
+  for (const item of parsed.aliases) {
+    const owner = Number(item?.owner);
+    if (typeof item?.alias === "string" &&
+        Number.isInteger(owner) && owner >= 0 && owner < owners.length) {
+      aliases.set(item.alias, owners[owner].command);
+    }
+  }
+  for (const item of parsed.conflicts) {
+    const ownerIndexes = Array.isArray(item?.owners) ? item.owners : [];
+    const commandsForAlias = ownerIndexes
+      .map(value => Number(value))
+      .filter(owner => Number.isInteger(owner) && owner >= 0 && owner < owners.length)
+      .map(owner => owners[owner].command);
+    if (typeof item?.alias === "string" && commandsForAlias.length > 1) {
+      conflicts.set(item.alias, new Set(commandsForAlias));
+    }
+  }
+
+  const index = { aliases, conflicts, size: commands.size };
   indexes.set(commands, index);
   return index;
 }
@@ -126,6 +112,5 @@ module.exports = {
   invalidate,
   buildIndex,
   getAliasConflicts,
-  getNativeDiagnostics: nativeCore.getCommandRegistryDiagnostics,
-  __test: { buildIndexFallback }
+  getNativeDiagnostics: nativeCore.getCommandRegistryDiagnostics
 };

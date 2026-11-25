@@ -94,7 +94,7 @@ let tlmnEngineLastError = null;
 let groupStateLastError = null;let commandRegistryLastError = null;
 
 function tryCommandRegistryOperation(operation, args = []) {
-  if (process.env.JT_RUST_COMMAND_REGISTRY === "0" || !domainCoreNative.ok) {
+  if (!domainCoreNative.ok) {
     return { used: false, value: null };
   }
   const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
@@ -117,7 +117,7 @@ function getCommandRegistryDiagnostics() {
   const builder = domainCoreNative.ok
     ? domainCoreNative.mod.command_registry_build_index || domainCoreNative.mod.commandRegistryBuildIndex
     : null;
-  const enabled = process.env.JT_RUST_COMMAND_REGISTRY !== "0";
+  const enabled = true;
   return {
     loaded: domainCoreNative.ok,
     enabled,
@@ -131,7 +131,7 @@ function getCommandRegistryDiagnostics() {
 let eventRegistryLastError = null;
 
 function tryEventRegistryOperation(operation, args = []) {
-  if (process.env.JT_RUST_EVENT_REGISTRY === "0" || !domainCoreNative.ok) {
+  if (!domainCoreNative.ok) {
     return { used: false, value: null };
   }
   const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
@@ -157,7 +157,7 @@ function getEventRegistryDiagnostics() {
   const manager = domainCoreNative.ok
     ? domainCoreNative.mod.NativeEventRegistryManager
     : null;
-  const enabled = process.env.JT_RUST_EVENT_REGISTRY !== "0";
+  const enabled = true;
   return {
     loaded: domainCoreNative.ok,
     enabled,
