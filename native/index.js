@@ -531,7 +531,7 @@ function getCooldownManagerDiagnostics() {
   const managerClass = domainCoreNative.ok
     ? domainCoreNative.mod.NativeCooldownManager
     : null;
-  const enabled = process.env.JT_RUST_COOLDOWN_MANAGER === "1";
+  const enabled = true;
   return {
     loaded: domainCoreNative.ok && typeof managerClass === "function",
     enabled,
