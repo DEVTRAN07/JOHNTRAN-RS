@@ -16,6 +16,10 @@ impl JsonStore {
         }
     }
 
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     async fn load_locked(
         &self,
         data: &mut Option<HashMap<String, String>>,

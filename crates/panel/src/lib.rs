@@ -245,7 +245,7 @@ impl PanelState {
     /// Backend store đang dùng, hiển thị ở mục Hệ thống.
     fn store_backend_label(&self) -> String {
         match &self.store.backend {
-            store::StoreBackend::Json(p) => format!("JSON ({p})"),
+            store::StoreBackend::Json(p) => format!("JSON ({})", p.path()),
             store::StoreBackend::Supabase(_) => "Supabase".to_string(),
         }
     }
