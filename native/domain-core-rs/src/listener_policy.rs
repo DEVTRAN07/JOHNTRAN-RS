@@ -5,7 +5,7 @@ const NAV_WORDS: [&str; 9] = [
 ];
 const MENU_NAMES: [&str; 3] = ["menu", "help", "menu2"];
 
-fn command_nav_parts<'a>(content: &'a str, prefix: &str) -> Vec<&'a str> {
+fn command_nav_parts(content: &str, prefix: &str) -> Vec<String> {
     if content.is_empty() {
         return Vec::new();
     }
@@ -18,6 +18,7 @@ fn command_nav_parts<'a>(content: &'a str, prefix: &str) -> Vec<&'a str> {
     };
     body.split(super::is_js_whitespace)
         .filter(|part| !part.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
@@ -29,7 +30,7 @@ fn is_navigation_inner(command_name: &str, content: &str, prefix: &str) -> bool 
     if parts.len() < 2 {
         return false;
     }
-    let action = parts[1];
+    let action = parts[1].as_str();
     NAV_WORDS.contains(&action) ||
         (action.len() >= 1 && action.len() <= 2 && action.bytes().all(|byte| byte.is_ascii_digit()))
 }
@@ -39,7 +40,7 @@ fn is_command_nav_inner(command_name: &str, content: &str, prefix: &str) -> bool
         return false;
     }
     let parts = command_nav_parts(content, prefix);
-    parts.len() >= 2 && NAV_WORDS.contains(&parts[1])
+    parts.get(1).is_some_and(|action| NAV_WORDS.contains(&action.as_str()))
 }
 
 #[napi]

@@ -51,7 +51,7 @@ test("Rust command navigation preserves prefix mismatch and JavaScript whitespac
     return;
   }
   assert.equal(commandNav.isNavigation("menu", "menu next", "/"), true);
-  assert.equal(commandNav.isNavigation("menu", "/menu\\uFEFFnext", "/"), true);
-  assert.equal(commandNav.isNavigation("menu", "/menu\\u00A02", "/"), true);
-  assert.equal(commandNav.isNavigation("menu", "/menu\\u0085next", "/"), false);
+  assert.equal(commandNav.isNavigation("menu", "/menu\uFEFFnext", "/"), true);
+  assert.equal(commandNav.isNavigation("menu", "/menu\u00A02", "/"), true);
+  assert.equal(commandNav.isNavigation("menu", "/menu\u0085next", "/"), false);
 });
