@@ -42,6 +42,9 @@ use tokio::sync::{Mutex, RwLock};
 pub enum Reply {
     Text(String),
     Attachment { text: String, file: PathBuf },
+    /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
+    /// (+ upload_voice_url), không gửi như file đính kèm như trước.
+    Voice { text: String, file: PathBuf },
     None,
 }
 
@@ -2928,13 +2931,10 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
         commands::CmdReply::Attachment { text, file } => {
             Reply::Attachment { text, file }
         }
-        // Voice (AAC) chưa có đường gửi riêng (cần ZaloBot::send_voice
-        // + upload — zalo đã có send_voice/upload_voice_url nhưng
-        // Reply chưa có biến thể Voice); tạm gửi như file đính kèm,
-        // giống /noi hiện tại.
-        commands::CmdReply::Voice { text, file } => {
-            Reply::Attachment { text, file }
-        }
+        // Voice (AAC): giữ nguyên dạng voice để listen.rs gửi qua
+        // ZaloBot::send_voice (upload_voice_url + send_voice đã có
+        // trong zalo) thay vì gửi như file đính kèm.
+        commands::CmdReply::Voice { text, file } => Reply::Voice { text, file },
         commands::CmdReply::None => Reply::None,
     }
 }
@@ -3630,6 +3630,22 @@ mod tests {
         let t = text_of(router.handle_nav("g1", "99").await);
         assert!(t.contains("Chọn số từ 1 đến 12"), "sai khoảng chọn: {t}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CmdReply::Voice map sang Reply::Voice (không còn gửi voice
+    /// note thành file đính kèm).
+    #[test]
+    fn cmd_reply_voice_map_sang_reply_voice() {
+        let r = cmd_reply_to_reply(commands::CmdReply::Voice {
+            text: "x".to_string(),
+            file: PathBuf::from("/tmp/a.aac"),
+        });
+        assert!(matches!(r, Reply::Voice { .. }));
+        let r = cmd_reply_to_reply(commands::CmdReply::Attachment {
+            text: "x".to_string(),
+            file: PathBuf::from("/tmp/a.png"),
+        });
+        assert!(matches!(r, Reply::Attachment { .. }));
     }
 
     /// uid rỗng không bao giờ là admin/support, kể cả khi config.yml
