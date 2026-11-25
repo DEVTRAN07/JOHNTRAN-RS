@@ -2,7 +2,7 @@
 // N-API wrappers and shared card/result data types stay in lib.rs for compatibility.
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
-use crate::{is_js_whitespace, sam_valid_rank, SamCard, SamCombo, SamValidationResult, TlmnAiMove};
+use crate::{is_js_whitespace, sam_cards_to_value, sam_valid_rank, SamCard, SamCombo, SamValidationResult, TlmnAiMove};
 
 pub(crate) fn tlmn_suit_weight(suit: &str) -> Option<i32> {
     match suit {
