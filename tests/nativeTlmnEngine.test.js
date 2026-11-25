@@ -145,39 +145,31 @@ test("Tiến Lên Rust addon exports the migrated rules", t => {
   assert.equal(diagnostics.active, true, diagnostics.lastError || diagnostics.loadError || "Tiến Lên Rust functions are inactive");
 });
 
-test("Tiến Lên Rust rules preserve JS outputs for dealing, combinations, chops and white hands", t => {
-  if (!engine.getNativeDiagnostics().loaded) {
-    t.skip("native game-core addon is not built in this environment");
+test("Tiến Lên rules run through Rust for cards, combos, plays and white hands", t => {
+  const diagnostics = engine.getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust Tiến Lên addon is not built");
     return;
   }
-  const previous = process.env.JT_RUST_TLMN_ENGINE;
-  try {
-    process.env.JT_RUST_TLMN_ENGINE = "0";
-    const fallback = runFixtures();
-    delete process.env.JT_RUST_TLMN_ENGINE;
-    const rust = runFixtures();
-    assert.deepEqual(rust, fallback);
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_TLMN_ENGINE;
-    else process.env.JT_RUST_TLMN_ENGINE = previous;
-  }
+  const result = runFixtures();
+  assert.equal(result.deck.length, 52);
+  assert.equal(result.sorted.length, 5);
+  assert.equal(result.normalized, "dien thoai!");
+  assert.equal(result.combos.single.type, "single");
+  assert.equal(result.combos.pair.type, "pair");
+  assert.equal(result.beating.pairRun3CutsTwo, true);
+  assert.equal(result.whiteHandResults.sixPairs.type, "sixPairs");
 });
-
-test("Tiến Lên Rust shuffle/deal preserve the seeded JS random sequence", t => {
-  if (!engine.getNativeDiagnostics().loaded) {
-    t.skip("native game-core addon is not built in this environment");
+test("Tiến Lên Rust shuffle/deal are reproducible with the same injected samples", t => {
+  const diagnostics = engine.getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust Tiến Lên addon is not built");
     return;
   }
-  const previous = process.env.JT_RUST_TLMN_ENGINE;
-  try {
-    process.env.JT_RUST_TLMN_ENGINE = "0";
-    const fallbackShuffle = engine.shuffleDeck(seededRandom(71));
-    const fallbackDeal = engine.dealCards(["p1", "p2", "p3"], seededRandom(73));
-    delete process.env.JT_RUST_TLMN_ENGINE;
-    assert.deepEqual(engine.shuffleDeck(seededRandom(71)), fallbackShuffle);
-    assert.deepEqual(engine.dealCards(["p1", "p2", "p3"], seededRandom(73)), fallbackDeal);
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_TLMN_ENGINE;
-    else process.env.JT_RUST_TLMN_ENGINE = previous;
-  }
+  const firstShuffle = engine.shuffleDeck(seededRandom(71));
+  const secondShuffle = engine.shuffleDeck(seededRandom(71));
+  const firstDeal = engine.dealCards(["p1", "p2", "p3"], seededRandom(73));
+  const secondDeal = engine.dealCards(["p1", "p2", "p3"], seededRandom(73));
+  assert.deepEqual(firstShuffle, secondShuffle);
+  assert.deepEqual(firstDeal, secondDeal);
 });

@@ -773,7 +773,7 @@ function getStorageSchemaDiagnostics() {
 }
 
 function tryTlmnOperation(operation, args = []) {
-  if (process.env.JT_RUST_TLMN_ENGINE === "0" || !gameCoreNative.ok) {
+  if (!gameCoreNative.ok) {
     return { used: false, value: null };
   }
   const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
@@ -793,7 +793,7 @@ function tryTlmnOperation(operation, args = []) {
 }
 
 function tryTlmnServiceOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_TLMN_SERVICE === "0" || !tlmnServiceManager) {
+  if (!tlmnServiceManager) {
     return { used: false, value: null };
   }
   try {
@@ -807,7 +807,7 @@ function tryTlmnServiceOperation(operation, payload = {}) {
 }
 
 function getTlmnServiceDiagnostics() {
-  const enabled = process.env.JT_RUST_TLMN_SERVICE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -819,7 +819,7 @@ function getTlmnServiceDiagnostics() {
 }
 
 function tryGhepchuServiceOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_GHEPCHU_SERVICE === "0" || !ghepchuServiceManager) {
+  if (!ghepchuServiceManager) {
     return { used: false, value: null };
   }
   try {
@@ -833,7 +833,7 @@ function tryGhepchuServiceOperation(operation, payload = {}) {
 }
 
 function getGhepchuServiceDiagnostics() {
-  const enabled = process.env.JT_RUST_GHEPCHU_SERVICE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -859,7 +859,7 @@ function getTlmnEngineDiagnostics() {
     return typeof gameCoreNative.mod?.[operation] === "function" ||
       typeof gameCoreNative.mod?.[camelName] === "function";
   });
-  const enabled = process.env.JT_RUST_TLMN_ENGINE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -872,7 +872,7 @@ function getTlmnEngineDiagnostics() {
 let samEngineLastError = null;
 
 function trySamOperation(operation, args = []) {
-  if (process.env.JT_RUST_SAM_ENGINE === "0" || !gameCoreNative.ok) {
+  if (!gameCoreNative.ok) {
     return { used: false, value: null };
   }
   const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
@@ -914,7 +914,7 @@ function getSamEngineDiagnostics() {
     return typeof gameCoreNative.mod?.[operation] === "function" ||
       typeof gameCoreNative.mod?.[camelName] === "function";
   });
-  const enabled = process.env.JT_RUST_SAM_ENGINE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -926,7 +926,7 @@ function getSamEngineDiagnostics() {
 
 
 function trySamServiceOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_SAM_SERVICE === "0" || !samServiceManager) {
+  if (!samServiceManager) {
     return { used: false, value: null };
   }
   try {
@@ -940,7 +940,7 @@ function trySamServiceOperation(operation, payload = {}) {
 }
 
 function getSamServiceDiagnostics() {
-  const enabled = process.env.JT_RUST_SAM_SERVICE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -952,7 +952,7 @@ function getSamServiceDiagnostics() {
 }
 
 function trySamCalculateSettlement(room, now = Date.now()) {
-  if (process.env.JT_RUST_SAM_SETTLEMENT === "0" || !gameCoreNative.ok) {
+  if (!gameCoreNative.ok) {
     return { used: false, value: null };
   }
   const fn = gameCoreNative.mod.sam_calculate_settlement || gameCoreNative.mod.samCalculateSettlement;
@@ -990,7 +990,7 @@ function trySamFinishRoom(room, winnerUid, reason = "normal", now = Date.now()) 
 }
 
 function getSamSettlementDiagnostics() {
-  const enabled = process.env.JT_RUST_SAM_SETTLEMENT !== "0";
+  const enabled = true;
   const calculate = gameCoreNative.mod?.sam_calculate_settlement || gameCoreNative.mod?.samCalculateSettlement;
   const finish = gameCoreNative.mod?.sam_finish_room || gameCoreNative.mod?.samFinishRoom;
   return {
@@ -1076,7 +1076,7 @@ function getCommandParserDiagnostics() {
 let gameCoreLastError = null;
 
 function runCaroNative(exportNames, args) {
-  if (process.env.JT_RUST_CARO_ENGINE === "0" || !gameCoreNative.ok) {
+  if (!gameCoreNative.ok) {
     return { used: false, value: null };
   }
   const names = Array.isArray(exportNames) ? exportNames : [exportNames];
@@ -1115,7 +1115,7 @@ function getGameCoreDiagnostics() {
     ["caro_choose_ai_move", "caroChooseAiMove"]
   ];
   const complete = required.every(names => names.some(name => typeof gameCoreNative.mod?.[name] === "function"));
-  const enabled = process.env.JT_RUST_CARO_ENGINE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -1127,7 +1127,7 @@ function getGameCoreDiagnostics() {
 }
 
 function runNoituNative(exportNames, value) {
-  if (process.env.JT_RUST_NOITU_ENGINE === "0" || !gameCoreNative.ok) {
+  if (!gameCoreNative.ok) {
     return { used: false, value: null };
   }
   const names = Array.isArray(exportNames) ? exportNames : [exportNames];
@@ -1159,7 +1159,7 @@ function tryNoituParsePhrase(value) {
 }
 
 function tryNoituAiOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_NOITU_AI === "0" || !gameCoreNative.ok) {
+  if (!gameCoreNative.ok) {
     return { used: false, value: null };
   }
   const run = gameCoreNative.mod.noitu_ai_operation ||
@@ -1179,7 +1179,7 @@ function tryNoituAiOperation(operation, payload = {}) {
 }
 
 function getNoituAiDiagnostics() {
-  const enabled = process.env.JT_RUST_NOITU_AI !== "0";
+  const enabled = true;
   const run = gameCoreNative.ok
     ? gameCoreNative.mod.noitu_ai_operation || gameCoreNative.mod.noituAiOperation
     : null;
@@ -1217,7 +1217,7 @@ function tryNoituSessionOperation(operation, payload = {}) {
 
 
 function tryNoituServiceOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_NOITU_SERVICE === "0" || !noituServiceManager) {
+  if (!noituServiceManager) {
     return { used: false, value: null };
   }
   try {
@@ -1231,7 +1231,7 @@ function tryNoituServiceOperation(operation, payload = {}) {
 }
 
 function getNoituServiceDiagnostics() {
-  const enabled = process.env.JT_RUST_NOITU_SERVICE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -1243,7 +1243,7 @@ function getNoituServiceDiagnostics() {
 }
 
 function tryNoituQuickServiceOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_NOITU_QUICK_SERVICE === "0" || !noituQuickServiceManager) {
+  if (!noituQuickServiceManager) {
     return { used: false, value: null };
   }
   try {
@@ -1257,7 +1257,7 @@ function tryNoituQuickServiceOperation(operation, payload = {}) {
 }
 
 function getNoituQuickServiceDiagnostics() {
-  const enabled = process.env.JT_RUST_NOITU_QUICK_SERVICE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -1269,7 +1269,7 @@ function getNoituQuickServiceDiagnostics() {
 }
 
 function tryNoituRoomOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_NOITU_ROOM === "0" || !noituRoomManager) {
+  if (!noituRoomManager) {
     return { used: false, value: null };
   }
   try {
@@ -1283,7 +1283,7 @@ function tryNoituRoomOperation(operation, payload = {}) {
 }
 
 function getNoituRoomDiagnostics() {
-  const enabled = process.env.JT_RUST_NOITU_ROOM !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -1295,7 +1295,7 @@ function getNoituRoomDiagnostics() {
 }
 
 function tryCaroServiceOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_CARO_SERVICE === "0" || !caroServiceManager) {
+  if (!caroServiceManager) {
     return { used: false, value: null };
   }
   try {
@@ -1309,7 +1309,7 @@ function tryCaroServiceOperation(operation, payload = {}) {
 }
 
 function getCaroServiceDiagnostics() {
-  const enabled = process.env.JT_RUST_CARO_SERVICE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,
@@ -1328,7 +1328,7 @@ function getNoituEngineDiagnostics() {
     ["noitu_session_operation", "noituSessionOperation"]
   ];
   const complete = required.every(names => names.some(name => typeof gameCoreNative.mod?.[name] === "function"));
-  const enabled = process.env.JT_RUST_NOITU_ENGINE !== "0";
+  const enabled = true;
   return {
     loaded: gameCoreNative.ok,
     enabled,

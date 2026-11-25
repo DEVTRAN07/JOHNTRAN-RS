@@ -64,22 +64,37 @@ function parseJsonResult(value, operation, validate) {
   return parsed;
 }
 
+function toNativeCard(card) {
+  const rank = Number(card?.rank);
+  const suit = String(card?.suit || "b");
+  const safeRank = Number.isFinite(rank) ? rank : 0;
+  const id = typeof card?.id === "string" && card.id
+    ? card.id
+    : String(safeRank) + suit;
+  return { rank: safeRank, suit, id };
+}
+
+function toNativeCards(cards) {
+  return (toNativeCards(cards)).map(toNativeCard);
+}
+
 function toNativeCombo(combo) {
   if (!combo || typeof combo !== "object") return null;
-  const comboType = combo.type || combo.comboType || combo.combo_type;
-  const mainRank = combo.mainRank ?? combo.main_rank;
-  const highSuit = combo.highSuit ?? combo.high_suit;
-  const cardCount = combo.cardCount ?? combo.card_count;
+  const comboType = String(combo.type || combo.comboType || combo.combo_type || "");
+  const cards = toNativeCards(combo.cards);
+  const cardCount = Number(combo.cardCount ?? combo.card_count ?? cards.length);
+  const length = Number(combo.length ?? cards.length);
+  const ranks = cards.map(card => card.rank).filter(Number.isFinite);
+  const mainRank = Number(combo.mainRank ?? combo.main_rank ?? Math.max(0, ...ranks));
+  const suits = cards.map(card => SUIT_WEIGHT[card.suit] ?? 0);
+  const highSuit = Number(combo.highSuit ?? combo.high_suit ?? Math.max(0, ...suits));
   return {
-    ...combo,
     comboType,
-    combo_type: comboType,
-    mainRank,
-    main_rank: mainRank,
-    highSuit,
-    high_suit: highSuit,
-    cardCount,
-    card_count: cardCount
+    cards,
+    length: Number.isFinite(length) ? length : cards.length,
+    mainRank: Number.isFinite(mainRank) ? mainRank : 0,
+    highSuit: Number.isFinite(highSuit) ? highSuit : 0,
+    cardCount: Number.isFinite(cardCount) ? cardCount : cards.length
   };
 }
 
@@ -137,7 +152,7 @@ function normalizeText(value) {
 }
 
 function cardCode(card) {
-  return String(requireRust("tlmn_card_code", [card || {}]));
+  return String(requireRust("tlmn_card_code", [toNativeCard(card)]));
 }
 
 function parseCardCode(value) {
@@ -145,11 +160,11 @@ function parseCardCode(value) {
 }
 
 function compareCards(left, right) {
-  return Number(requireRust("tlmn_compare_cards", [left || {}, right || {}]));
+  return Number(requireRust("tlmn_compare_cards", [toNativeCard(left), toNativeCard(right)]));
 }
 
 function sortHand(cards) {
-  const sorted = requireRust("tlmn_sort_hand", [Array.isArray(cards) ? cards : []]);
+  const sorted = requireRust("tlmn_sort_hand", [toNativeCards(cards)]);
   if (!Array.isArray(sorted)) throw new TypeError("Rust Tiến Lên sort_hand không hợp lệ");
   return sorted;
 }
@@ -168,7 +183,7 @@ function parseRankSequence(value) {
 function parsePlayText(hand, input) {
   return parseJsonResult(
     requireRust("tlmn_parse_play_text", [
-      Array.isArray(hand) ? hand : [],
+      toNativeCards(hand),
       String(input || "")
     ]),
     "parse_play_text",
@@ -177,7 +192,7 @@ function parsePlayText(hand, input) {
 }
 
 function analyzeCombo(cards) {
-  return fromNativeCombo(requireRust("tlmn_analyze_combo", [Array.isArray(cards) ? cards : []]));
+  return fromNativeCombo(requireRust("tlmn_analyze_combo", [toNativeCards(cards)]));
 }
 
 function canBeat(candidate, current) {
@@ -189,8 +204,8 @@ function canBeat(candidate, current) {
 
 function validatePlay(hand, inputCards, currentCombo = null, options = {}) {
   const value = requireRust("tlmn_validate_play", [
-    Array.isArray(hand) ? hand : [],
-    Array.isArray(inputCards) ? inputCards : [],
+    toNativeCards(hand),
+    toNativeCards(inputCards),
     toNativeCombo(currentCombo),
     Boolean(options?.mustContainThreeOfSpades)
   ]);
@@ -233,7 +248,7 @@ function tryChooseAiMove(hand, currentCombo = null, passed = false, quick = fals
 function removeCards(hand, playedCards) {
   const cards = requireRust("tlmn_remove_cards", [
     Array.isArray(hand) ? hand : [],
-    Array.isArray(playedCards) ? playedCards : []
+    toNativeCards(playedCards)
   ]);
   if (!Array.isArray(cards)) throw new TypeError("Rust Tiến Lên remove_cards không hợp lệ");
   return cards;
@@ -262,9 +277,9 @@ function whiteHandCompareCards(hand, type) {
 
 function compareWhiteHands(handA, typeA, handB, typeB) {
   return Number(requireRust("tlmn_compare_white_hands", [
-    Array.isArray(handA) ? handA : [],
+    toNativeCards(handA),
     String(typeA || ""),
-    Array.isArray(handB) ? handB : [],
+    toNativeCards(handB),
     String(typeB || "")
   ]));
 }
@@ -276,7 +291,7 @@ function rankLabel(rank) {
 }
 
 function cardLabel(card) {
-  return String(requireRust("tlmn_card_label", [card || {}]));
+  return String(requireRust("tlmn_card_label", [toNativeCard(card)]));
 }
 
 function formatCards(cards) {

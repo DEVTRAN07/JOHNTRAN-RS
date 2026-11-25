@@ -50,20 +50,17 @@ test("Caro Rust addon loads all migrated domain operations", t => {
   assert.ok(diagnostics.exports.includes("caroCheckWinner") || diagnostics.exports.includes("caro_check_winner"));
 });
 
-test("Caro Rust engine preserves results and mutations from the JavaScript fallback", t => {
-  if (!engine.getNativeDiagnostics().loaded) {
-    t.skip("native addon is not built in this environment");
+test("Caro Rust engine handles wins, boundaries and AI decisions", t => {
+  const diagnostics = engine.getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust Caro addon is not built");
     return;
   }
-  const previous = process.env.JT_RUST_CARO_ENGINE;
-  try {
-    process.env.JT_RUST_CARO_ENGINE = "0";
-    const fallback = runParityFixtures();
-    delete process.env.JT_RUST_CARO_ENGINE;
-    const rust = runParityFixtures();
-    assert.deepEqual(rust, fallback);
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_CARO_ENGINE;
-    else process.env.JT_RUST_CARO_ENGINE = previous;
-  }
+  const result = runParityFixtures();
+  assert.equal(result.horizontalWin.won, true);
+  assert.equal(result.diagonalWin.won, true);
+  assert.equal(result.aiWin, 38);
+  assert.equal(result.aiBlock, 49);
+  assert.equal(result.boundaryMove.won, false);
+  assert.deepEqual(result.horizontalBoard.slice(0, 5), ["X", "X", "X", "X", "X"]);
 });

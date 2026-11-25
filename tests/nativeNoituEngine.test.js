@@ -37,30 +37,17 @@ test("Nối Từ Rust addon exports all migrated text operations", t => {
   assert.equal(diagnostics.active, true, diagnostics.lastError || diagnostics.loadError || "Nối Từ Rust functions are inactive");
 });
 
-test("Nối Từ Rust text operations preserve JavaScript normalization and parsing", t => {
-  if (!engine.getNativeDiagnostics().loaded) {
-    t.skip("native game-core addon is not built in this environment");
+test("Nối Từ text operations are provided by Rust", t => {
+  const diagnostics = engine.getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust Nối Từ addon is not built");
     return;
   }
-
-  const previous = process.env.JT_RUST_NOITU_ENGINE;
-  try {
-    process.env.JT_RUST_NOITU_ENGINE = "0";
-    const fallback = {
-      syllables: syllables.map(value => engine.normalizeSyllable(value)),
-      phrases: phrases.map(value => engine.normalizePhrase(value)),
-      parsed: phrases.map(value => engine.parsePhrase(value))
-    };
-
-    delete process.env.JT_RUST_NOITU_ENGINE;
-    const rust = {
-      syllables: syllables.map(value => engine.normalizeSyllable(value)),
-      phrases: phrases.map(value => engine.normalizePhrase(value)),
-      parsed: phrases.map(value => engine.parsePhrase(value))
-    };
-    assert.deepEqual(rust, fallback);
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_NOITU_ENGINE;
-    else process.env.JT_RUST_NOITU_ENGINE = previous;
-  }
+  assert.deepEqual(syllables.map(value => engine.normalizeSyllable(value)), [
+    "dien", "chuc", "a", "vien", "猫", "", ""
+  ]);
+  assert.equal(engine.normalizePhrase(phrases[0]), "vien chuc");
+  assert.equal(engine.parsePhrase("ĐIỆN-thoại").normalized, "dien thoai");
+  assert.equal(engine.parsePhrase("sinh").normalized, undefined);
+  assert.equal(engine.parsePhrase("猫 猫"), null);
 });

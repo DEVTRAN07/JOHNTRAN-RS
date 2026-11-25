@@ -106,20 +106,19 @@ test("Sâm Rust addon exposes the migrated card-rule operations", t => {
   assert.equal(diagnostics.active, true, diagnostics.lastError || diagnostics.loadError || "Sâm Rust functions are inactive");
 });
 
-test("Sâm Rust card rules preserve JavaScript outputs and card ordering", t => {
-  if (!engine.getNativeDiagnostics().loaded) {
-    t.skip("native game-core addon is not built in this environment");
+test("Sâm card rules run through Rust with stable card ordering", t => {
+  const diagnostics = engine.getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust Sâm addon is not built");
     return;
   }
-  const previous = process.env.JT_RUST_SAM_ENGINE;
-  try {
-    process.env.JT_RUST_SAM_ENGINE = "0";
-    const fallback = runFixtures();
-    delete process.env.JT_RUST_SAM_ENGINE;
-    const rust = runFixtures();
-    assert.deepEqual(rust, fallback);
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_SAM_ENGINE;
-    else process.env.JT_RUST_SAM_ENGINE = previous;
-  }
+  const result = runFixtures();
+  assert.equal(result.deck.length, 52);
+  assert.equal(result.sorted[0].rank, 3);
+  assert.equal(result.normalized, "dien thoai!");
+  assert.equal(result.pair.type, "pair");
+  assert.equal(result.fourKind.type, "fourKind");
+  assert.deepEqual(result.whiteHands, [
+    "longStraight", "fourTwos", "sameColor", "threeTriples", "fivePairs"
+  ]);
 });
