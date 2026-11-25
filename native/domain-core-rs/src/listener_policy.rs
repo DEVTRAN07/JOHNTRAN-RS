@@ -65,6 +65,65 @@ pub fn listener_should_replay_old_message(
     should_replay_old_message_inner(raw_timestamp, reconnect_since_ms)
 }
 
+fn can_execute_self_command_inner(is_self_message: bool, allow_self_command: bool) -> bool {
+    !is_self_message || allow_self_command
+}
+
+fn compute_reconnect_delay_inner(
+    attempt: f64,
+    base_ms: f64,
+    max_ms: f64,
+    jitter_ratio: f64,
+    random_value: f64,
+    default_base_ms: f64,
+    default_max_ms: f64,
+) -> f64 {
+    let attempt_value = if attempt.is_nan() || attempt == 0.0 { 1.0 } else { attempt };
+    let step = attempt_value.floor().max(1.0);
+    let base_value = if base_ms.is_nan() || base_ms == 0.0 { default_base_ms } else { base_ms };
+    let base = base_value.max(1.0);
+    let max_value = if max_ms.is_nan() || max_ms == 0.0 { default_max_ms } else { max_ms };
+    let maximum = max_value.max(base);
+    let jitter_value = if jitter_ratio.is_nan() || jitter_ratio == 0.0 { 0.0 } else { jitter_ratio };
+    let jitter = jitter_value.max(0.0).min(0.5);
+    let random = if random_value.is_nan() || random_value == 0.0 { 0.0 } else { random_value }
+        .max(0.0)
+        .min(1.0);
+    let exponent = (step - 1.0).max(0.0).min(16.0);
+    let raw = (base * 2.0_f64.powf(exponent)).min(maximum);
+    let spread = (raw * jitter * random).floor();
+    (raw + spread).min(maximum)
+}
+
+#[napi]
+pub fn listener_can_execute_self_command(
+    is_self_message: bool,
+    allow_self_command: bool,
+) -> bool {
+    can_execute_self_command_inner(is_self_message, allow_self_command)
+}
+
+#[napi]
+pub fn listener_compute_reconnect_delay(
+    attempt: f64,
+    base_ms: f64,
+    max_ms: f64,
+    jitter_ratio: f64,
+    random_value: f64,
+    default_base_ms: f64,
+    default_max_ms: f64,
+) -> f64 {
+    compute_reconnect_delay_inner(
+        attempt,
+        base_ms,
+        max_ms,
+        jitter_ratio,
+        random_value,
+        default_base_ms,
+        default_max_ms,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +132,22 @@ mod tests {
     fn command_execution_respects_only_the_explicit_skip_flag() {
         assert!(should_execute_message_command_inner(false));
         assert!(!should_execute_message_command_inner(true));
+    }
+
+    #[test]
+    fn self_command_execution_requires_the_explicit_self_command_switch() {
+        assert!(can_execute_self_command_inner(false, false));
+        assert!(can_execute_self_command_inner(false, true));
+        assert!(!can_execute_self_command_inner(true, false));
+        assert!(can_execute_self_command_inner(true, true));
+    }
+
+    #[test]
+    fn reconnect_delay_preserves_exponential_backoff_and_capped_jitter() {
+        assert_eq!(compute_reconnect_delay_inner(1.0, 1000.0, 15000.0, 0.15, 0.5, 5000.0, 60000.0), 1075.0);
+        assert_eq!(compute_reconnect_delay_inner(2.0, 1000.0, 15000.0, 0.15, 0.5, 5000.0, 60000.0), 2150.0);
+        assert_eq!(compute_reconnect_delay_inner(5.0, 1000.0, 15000.0, 0.15, 0.5, 5000.0, 60000.0), 15000.0);
+        assert_eq!(compute_reconnect_delay_inner(3.0, 1000.0, 15000.0, 2.0, 1.5, 5000.0, 60000.0), 6000.0);
     }
 
     #[test]

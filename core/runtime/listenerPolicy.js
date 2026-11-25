@@ -42,10 +42,47 @@ function shouldReplayOldMessage(rawTimestamp, reconnectSinceMs) {
   );
 }
 
+function canExecuteSelfCommand(isSelfMessage, allowSelfCommand) {
+  return requireRustListenerPolicy(
+    "listener_can_execute_self_command",
+    [isSelfMessage === true, allowSelfCommand === true]
+  );
+}
+
+function computeReconnectDelay(
+  attempt,
+  baseMs,
+  maxMs,
+  jitterRatio,
+  randomValue,
+  defaultBaseMs,
+  defaultMaxMs
+) {
+  const result = nativeCore.tryListenerPolicyOperation("listener_compute_reconnect_delay", [
+    Number(attempt),
+    Number(baseMs),
+    Number(maxMs),
+    Number(jitterRatio),
+    Number(randomValue),
+    Number(defaultBaseMs),
+    Number(defaultMaxMs)
+  ]);
+  if (!result?.used || typeof result.value !== "number" || Number.isNaN(result.value)) {
+    const status = nativeCore.getListenerPolicyDiagnostics?.() || {};
+    throw new Error(
+      "Rust listener reconnect policy is required: " +
+      (status.lastError || status.loadError || "native domain-core addon is unavailable")
+    );
+  }
+  return result.value;
+}
+
 module.exports = {
   shouldExecuteMessageCommand,
   shouldProcessUndoEvent,
   shouldCacheIncomingMessage,
   shouldReplayOldMessage,
+  canExecuteSelfCommand,
+  computeReconnectDelay,
   getNativeDiagnostics: nativeCore.getListenerPolicyDiagnostics
 };

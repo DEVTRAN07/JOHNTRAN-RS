@@ -38,13 +38,15 @@ const WATCHDOG_INTERVAL = 30000;
 const WATCHDOG_STALE_MS = 1800000;
 
 function computeReconnectDelay(attempt, baseMs = RECONNECT_BASE_DELAY, maxMs = RECONNECT_MAX_DELAY, jitterRatio = RECONNECT_JITTER_RATIO, random = Math.random) {
-  const step = Math.max(1, Math.floor(Number(attempt) || 1));
-  const base = Math.max(1, Number(baseMs) || RECONNECT_BASE_DELAY);
-  const maximum = Math.max(base, Number(maxMs) || RECONNECT_MAX_DELAY);
-  const jitter = Math.max(0, Math.min(0.5, Number(jitterRatio) || 0));
-  const raw = Math.min(base * (2 ** Math.min(16, step - 1)), maximum);
-  const spread = Math.floor(raw * jitter * Math.max(0, Math.min(1, Number(random()) || 0)));
-  return Math.min(maximum, raw + spread);
+  return listenerPolicy.computeReconnectDelay(
+    attempt,
+    baseMs,
+    maxMs,
+    jitterRatio,
+    random(),
+    RECONNECT_BASE_DELAY,
+    RECONNECT_MAX_DELAY
+  );
 }
 
 // Prevent accidental duplicate listener registration when startup paths race
@@ -435,8 +437,11 @@ function startListening(api) {
 
     // Lệnh từ tin self: chỉ chạy khi bật config allow_self_command
     // (selfListen: true → uidFrom bị rewrite thành uid bot = admin, cần flag rõ ràng)
-    const allowSelfCommand = global.config.allow_self_command === true;
-    const canRunCommand = !event.isSelf || allowSelfCommand;
+    const allowSelfCommand = global.config?.allow_self_command === true;
+    const canRunCommand = listenerPolicy.canExecuteSelfCommand(
+      event?.isSelf === true,
+      allowSelfCommand
+    );
     const isGroupThread = event?.type === ThreadType.Group;
     const groupAdmission = isGroupThread
       ? resolveGroupMessageAdmission(threadInfo, content, prefix)
