@@ -3,162 +3,120 @@
 const nativeCore = require("../../../native");
 
 /**
- * Group-level bot policy.
+ * Pure group policy adapter.
  *
- * Pure domain functions only: no Zalo SDK, database, filesystem or timers.
- * Callers provide the already-cached group snapshot so this module is safe
- * to use from the message hot path.
+ * JS only unwraps the already-cached DB snapshot and maps Rust results back
+ * onto application records. All ON/OFF, command exception, menu flag and
+ * snapshot decisions are made by the Rust domain core.
  */
-function isEnabledFallback(threadOrData) {
+function requireRust(operation, args = []) {
+  const result = nativeCore.tryGroupStateOperation(operation, args);
+  if (!result?.used) {
+    const status = nativeCore.getGroupStateDiagnostics?.() || {};
+    throw new Error(
+      "Rust group-state policy is required (" + operation + "): " +
+      (status.lastError || status.loadError || "native domain-core addon is unavailable")
+    );
+  }
+  return result.value;
+}
+
+function readBotEnabled(threadOrData) {
   const data = threadOrData?.data && typeof threadOrData.data === "object"
     ? threadOrData.data
     : threadOrData;
-  return data?.bot_enabled === true;
-}
-
-function isAllowedControlFallback(commandName, args = []) {
-  return String(commandName || "").trim().toLowerCase() === "bot" &&
-    ["on", "status"].includes(String(args?.[0] || "").trim().toLowerCase());
-}
-
-function isAllowedControlMessageFallback(content, prefix) {
-  if (typeof content !== "string" || typeof prefix !== "string" || !prefix) return false;
-  if (!content.startsWith(prefix)) return false;
-  const parts = content.slice(prefix.length).trim().split(/\s+/);
-  return isAllowedControlFallback(parts.shift() || "", parts);
-}
-
-function canRunCommandInGroupFallback(threadInfo, commandName, args = []) {
-  return isEnabledFallback(threadInfo) || isAllowedControlFallback(commandName, args);
-}
-
-function attachGroupBotStateFallback(groups, threadRecords) {
-  const enabledIds = new Set(
-    (Array.isArray(threadRecords) ? threadRecords : [])
-      .filter(record => isEnabledFallback(record))
-      .map(record => String(record?.threadId || record?.id || ""))
-      .filter(Boolean)
-  );
-  return (Array.isArray(groups) ? groups : []).map(group => ({
-    ...group,
-    botEnabled: enabledIds.has(String(group?.gid || ""))
-  }));
-}
-
-function getGroupBotStateSnapshotFallback(threadRecords) {
-  return (Array.isArray(threadRecords) ? threadRecords : [])
-    .map(record => ({
-      gid: String(record?.threadId || record?.id || ""),
-      botEnabled: isEnabledFallback(record)
-    }))
-    .filter(record => record.gid);
-}
-
-
-function callGroupStateNative(operation, args = []) {
-  return nativeCore.tryGroupStateOperation(operation, args);
+  return Boolean(data && typeof data === "object" && data.bot_enabled === true);
 }
 
 function isEnabled(threadOrData) {
-  const data = threadOrData?.data && typeof threadOrData.data === "object"
-    ? threadOrData.data
-    : threadOrData;
-  const enabled = data?.bot_enabled === true;
-  const result = callGroupStateNative("group_is_enabled", [enabled]);
-  return result.used && typeof result.value === "boolean"
-    ? result.value
-    : isEnabledFallback(threadOrData);
+  const value = requireRust("group_is_enabled", [readBotEnabled(threadOrData)]);
+  if (typeof value !== "boolean") throw new TypeError("Rust group_is_enabled must return a boolean");
+  return value;
 }
 
 function isAllowedControl(commandName, args = []) {
-  const result = callGroupStateNative("group_is_allowed_control", [
+  const value = requireRust("group_is_allowed_control", [
     String(commandName || ""),
     String(args?.[0] || "")
   ]);
-  return result.used && typeof result.value === "boolean"
-    ? result.value
-    : isAllowedControlFallback(commandName, args);
+  if (typeof value !== "boolean") throw new TypeError("Rust group control policy must return a boolean");
+  return value;
 }
 
 function isAllowedControlMessage(content, prefix) {
-  if (typeof content !== "string" || typeof prefix !== "string" || !prefix) return false;
-  const result = callGroupStateNative("group_is_allowed_control_message", [content, prefix]);
-  return result.used && typeof result.value === "boolean"
-    ? result.value
-    : isAllowedControlMessageFallback(content, prefix);
+  const value = requireRust("group_is_allowed_control_message", [
+    typeof content === "string" ? content : "",
+    typeof prefix === "string" ? prefix : ""
+  ]);
+  if (typeof value !== "boolean") {
+    throw new TypeError("Rust group control-message policy must return a boolean");
+  }
+  return value;
 }
 
 /**
- * Returns the committed bot-enabled state and the /bot on|status exception
- * in one native operation for the WebSocket listener.
+ * One Rust crossing owns both the cached enabled flag and the only allowed
+ * command exception (/bot on|status) while the group is OFF.
  */
 function resolveMessageAdmission(threadOrData, content, prefix) {
-  const botEnabled = isEnabledFallback(threadOrData);
-  // Enabled groups do not need the /bot on|status exception. Avoid parsing
-  // every ordinary message or crossing N-API on the common active-group path.
-  if (botEnabled) return { botEnabled: true, allowControl: false };
-
-  const safeContent = typeof content === "string" ? content : "";
-  const safePrefix = typeof prefix === "string" ? prefix : "";
-  const result = callGroupStateNative("group_message_admission", [
-    botEnabled,
-    safeContent,
-    safePrefix
+  const enabled = readBotEnabled(threadOrData);
+  const value = requireRust("group_message_admission", [
+    enabled,
+    typeof content === "string" ? content : "",
+    typeof prefix === "string" ? prefix : ""
   ]);
-  if (result.used && Array.isArray(result.value) && result.value.length === 2 &&
-      typeof result.value[0] === "boolean" && typeof result.value[1] === "boolean") {
-    return { botEnabled: result.value[0], allowControl: result.value[1] };
+  if (!Array.isArray(value) || value.length !== 2 ||
+      typeof value[0] !== "boolean" || typeof value[1] !== "boolean") {
+    throw new TypeError("Rust group_message_admission returned an invalid result tuple");
   }
-  return {
-    botEnabled,
-    allowControl: isAllowedControlMessageFallback(content, prefix)
-  };
+  return { botEnabled: value[0], allowControl: value[1] };
 }
 
 function canRunCommandInGroup(threadInfo, commandName, args = []) {
-  const enabled = isEnabledFallback(threadInfo);
-  const result = callGroupStateNative("group_can_run_command", [
-    enabled,
+  const value = requireRust("group_can_run_command", [
+    readBotEnabled(threadInfo),
     String(commandName || ""),
     String(args?.[0] || "")
   ]);
-  return result.used && typeof result.value === "boolean"
-    ? result.value
-    : canRunCommandInGroupFallback(threadInfo, commandName, args);
+  if (typeof value !== "boolean") throw new TypeError("Rust group_can_run_command must return a boolean");
+  return value;
 }
 
 function attachGroupBotState(groups, threadRecords) {
   const groupList = Array.isArray(groups) ? groups : [];
   const records = Array.isArray(threadRecords) ? threadRecords : [];
   const enabledIds = records
-    .filter(record => isEnabledFallback(record))
+    .filter(record => readBotEnabled(record))
     .map(record => String(record?.threadId || record?.id || ""))
     .filter(Boolean);
   const groupIds = groupList.map(group => String(group?.gid || ""));
-  const result = callGroupStateNative("group_enabled_flags", [enabledIds, groupIds]);
-  if (result.used && Array.isArray(result.value) && result.value.length === groupList.length &&
-      result.value.every(value => typeof value === "boolean")) {
-    return groupList.map((group, index) => ({
-      ...group,
-      botEnabled: result.value[index]
-    }));
+  const flags = requireRust("group_enabled_flags", [enabledIds, groupIds]);
+  if (!Array.isArray(flags) || flags.length !== groupList.length ||
+      !flags.every(value => typeof value === "boolean")) {
+    throw new TypeError("Rust group_enabled_flags returned an invalid flag array");
   }
-  return attachGroupBotStateFallback(groups, threadRecords);
+  return groupList.map((group, index) => ({
+    ...group,
+    botEnabled: flags[index]
+  }));
 }
 
 function getGroupBotStateSnapshot(threadRecords) {
   const records = Array.isArray(threadRecords) ? threadRecords : [];
   const gids = records.map(record => String(record?.threadId || record?.id || ""));
-  const enabledFlags = records.map(record => isEnabledFallback(record));
-  const result = callGroupStateNative("group_state_snapshot", [gids, enabledFlags]);
-  if (result.used && Array.isArray(result.value)) {
-    const snapshot = result.value.map(item => ({
-      gid: String(item?.gid || ""),
-      botEnabled: item?.botEnabled === true || item?.bot_enabled === true
-    })).filter(item => item.gid);
-    if (snapshot.length === gids.filter(Boolean).length) return snapshot;
+  const enabledFlags = records.map(readBotEnabled);
+  const snapshot = requireRust("group_state_snapshot", [gids, enabledFlags]);
+  if (!Array.isArray(snapshot)) {
+    throw new TypeError("Rust group_state_snapshot returned a non-array value");
   }
-  return getGroupBotStateSnapshotFallback(threadRecords);
+  const normalized = snapshot.map(item => ({
+    gid: String(item?.gid || ""),
+    botEnabled: item?.botEnabled === true || item?.bot_enabled === true
+  })).filter(item => item.gid);
+  if (normalized.length !== gids.filter(Boolean).length) {
+    throw new TypeError("Rust group_state_snapshot returned an incomplete snapshot");
+  }
+  return normalized;
 }
 
 module.exports = {
@@ -169,7 +127,5 @@ module.exports = {
   canRunCommandInGroup,
   attachGroupBotState,
   getGroupBotStateSnapshot,
-  getNativeDiagnostics: nativeCore.getGroupStateDiagnostics,
-  __test: { isEnabledFallback, isAllowedControlFallback, isAllowedControlMessageFallback,
-    canRunCommandInGroupFallback, attachGroupBotStateFallback, getGroupBotStateSnapshotFallback }
+  getNativeDiagnostics: nativeCore.getGroupStateDiagnostics
 };

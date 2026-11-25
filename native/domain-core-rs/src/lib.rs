@@ -864,7 +864,13 @@ fn is_allowed_control_message_inner(content: &str, prefix: &str) -> bool {
 }
 
 fn group_message_admission_inner(bot_enabled: bool, content: &str, prefix: &str) -> Vec<bool> {
-    vec![bot_enabled, is_allowed_control_message_inner(content, prefix)]
+    // The control-command exception only applies while the group is OFF.
+    // Enabled groups dispatch all normal commands and must not be marked as
+    // control-only messages by the listener.
+    vec![
+        bot_enabled,
+        !bot_enabled && is_allowed_control_message_inner(content, prefix),
+    ]
 }
 
 #[napi]
@@ -1340,6 +1346,7 @@ mod tests {
     #[test]
     fn combined_group_message_admission_preserves_off_group_control_rules() {
         assert_eq!(group_message_admission_inner(true, "/hello", "/"), vec![true, false]);
+        assert_eq!(group_message_admission_inner(true, "/bot on", "/"), vec![true, false]);
         assert_eq!(group_message_admission_inner(false, "/bot on", "/"), vec![false, true]);
         assert_eq!(group_message_admission_inner(false, "/bot status extra", "/"), vec![false, true]);
         assert_eq!(group_message_admission_inner(false, "/bot off", "/"), vec![false, false]);
