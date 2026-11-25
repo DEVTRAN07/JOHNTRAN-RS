@@ -49,6 +49,12 @@ fn message_id(raw: &serde_json::Value, sender: &str, cli: Option<String>) -> Opt
     })
 }
 
+fn is_self_message(raw: &serde_json::Value, sender: &str, bot: &str) -> bool {
+    sender == bot || sender == "0"
+        || [raw.get("isSelf"), raw.pointer("/data/isSelf")]
+            .into_iter().flatten().any(|v| v.as_bool() == Some(true))
+}
+
 /// Chu kỳ flush đếm topchat (ms) — khớp JS `DEFAULT_FLUSH_DELAY_MS`
 /// trong `plugins/events/topchatCounter.js` (2.5s, env
 /// `JT_TOPCHAT_FLUSH_MS` ghi đè, kẹp 100–10000ms).
@@ -185,6 +191,10 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                     ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
                                     _ => continue,
                                 };
+                                let is_self = is_self_message(raw, &uid_from, &bot.uid);
+                                if is_self && !cfg.zalo_client_config.self_listen {
+                                    continue;
+                                }
                                 if let Some(id) = message_id(raw, &uid_from, cli_msg_id) {
                                     let key = (is_group, thread_id.clone(), id);
                                     if !processed.insert(key.clone()) {
@@ -224,7 +234,6 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                     continue;
                                 }
                                 // Tin self chỉ chạy khi bật allow_self_command.
-                                let is_self = uid_from == bot.uid;
                                 if is_self && !cfg.allow_self_command {
                                     continue;
                                 }
@@ -307,5 +316,18 @@ mod tests {
         assert!(key(42, "text") != key(43, "photo"));
         assert!(key(43, "photo") == key(43, "photo"));
         assert!(key(0, "text") != key(0, "photo"));
+    }
+
+    #[test]
+    fn self_filter_distinguishes_senders_within_same_batch() {
+        let batch = ListenerEvent::GroupMessage(json!({"data": {"groupMsgs": [
+            {"idTo":"group", "uidFrom":"0"}, {"idTo":"group", "uidFrom":"user"}
+        ]}}));
+        let senders: Vec<_> = expand_group_messages(batch, "bot").into_iter().filter_map(|e| {
+            let (_, sender, _, _, _) = parse_message_event(&e)?;
+            let ListenerEvent::GroupMessage(raw) = e else { return None };
+            (!is_self_message(&raw, &sender, "bot")).then_some(sender)
+        }).collect();
+        assert_eq!(senders, ["user"]);
     }
 }

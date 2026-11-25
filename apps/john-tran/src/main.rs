@@ -56,7 +56,8 @@ fn make_store() -> Arc<Store> {
 
 async fn login_with_retry(cfg: &Config, health_state: &Arc<HealthState>) -> Result<ZaloBot, String> {
     // Thử cookie trước như JS cũ.
-    match ZaloBot::login_cookie(&cfg.account_file).await {
+    let self_listen = cfg.zalo_client_config.self_listen;
+    match ZaloBot::login_cookie(&cfg.account_file, self_listen).await {
         Ok(bot) => {
             println!("[zalo] Đã đăng nhập bằng cookie, uid={}", bot.uid);
             return Ok(bot);
@@ -76,7 +77,7 @@ async fn login_with_retry(cfg: &Config, health_state: &Arc<HealthState>) -> Resu
             let mut msg = health_state.login_message.write().await;
             *msg = "Đang chờ quét mã QR — mở /qr để xem".to_string();
         }
-        match ZaloBot::login_qr(&cfg.user_agent, &cfg.account_file, Some(&cfg.qrcode_path)).await
+        match ZaloBot::login_qr(&cfg.user_agent, &cfg.account_file, Some(&cfg.qrcode_path), self_listen).await
         {
             Ok(bot) => {
                 println!("[zalo] Đã đăng nhập bằng QR, uid={}", bot.uid);
