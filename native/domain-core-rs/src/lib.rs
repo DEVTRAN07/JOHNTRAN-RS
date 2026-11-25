@@ -3,7 +3,6 @@ use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 mod job_queue;
@@ -14,6 +13,14 @@ mod message_cache_store;
 mod thread_queue;
 mod config_service;
 mod listener_policy;
+mod storage_schema;
+use storage_schema::storage_normalize_store_value;
+pub use storage_schema::{
+    storage_count_store_records,
+    storage_normalize_store_data,
+    storage_serialize_store_pretty,
+    storage_write_atomic,
+};
 use job_queue::{job_queue_mutation_json, NativeJobQueueState};
 pub use message_cache_queue::NativeMessageCacheMutationQueue;
 pub use message_cache_store::NativeMessageCacheStore;
@@ -26,59 +33,6 @@ pub struct GroupStateSnapshot {
     pub gid: String,
     pub bot_enabled: bool,
 }
-
-fn storage_normalize_store_value(
-    parsed: Value,
-    table_names: &[String],
-) -> napi::Result<Value> {
-    let Some(input) = parsed.as_object() else {
-        return Err(napi::Error::from_reason("Cấu trúc database JSON không hợp lệ"));
-    };
-
-    let mut output = Map::new();
-    for name in table_names {
-        let value = input.get(name).cloned().unwrap_or(Value::Null);
-        if !value.is_null() && !value.is_object() {
-            return Err(napi::Error::from_reason(format!(
-                "Bảng {name} không phải object hợp lệ"
-            )));
-        }
-        output.insert(name.clone(), if value.is_null() {
-            Value::Object(Map::new())
-        } else {
-            value
-        });
-    }
-    Ok(Value::Object(output))
-}
-
-#[napi]
-pub fn storage_normalize_store_data(
-    input_json: String,
-    table_names: Vec<String>,
-) -> napi::Result<String> {
-    let parsed: Value = serde_json::from_str(&input_json)
-        .map_err(|_| napi::Error::from_reason("Cấu trúc database JSON không hợp lệ"))?;
-    let output = storage_normalize_store_value(parsed, &table_names)?;
-    serde_json::to_string(&output)
-        .map_err(|error| napi::Error::from_reason(error.to_string()))
-}
-
-#[napi]
-pub fn storage_count_store_records(
-    input_json: String,
-    table_names: Vec<String>,
-) -> napi::Result<u32> {
-    let parsed: Value = serde_json::from_str(&input_json)
-        .map_err(|error| napi::Error::from_reason(error.to_string()))?;
-    let Some(data) = parsed.as_object() else { return Ok(0); };
-    let count = table_names.iter()
-        .filter_map(|name| data.get(name).and_then(Value::as_object))
-        .map(Map::len)
-        .sum::<usize>();
-    Ok(count.min(u32::MAX as usize) as u32)
-}
-
 
 #[napi]
 pub struct NativeJsonStoreWriter {
@@ -778,50 +732,6 @@ mod json_writer_scheduler_tests {
         assert_eq!(scheduler.schedule_debounce(10.0), 400.0);
     }
 }
-
-#[napi]
-pub fn storage_serialize_store_pretty(data: Value) -> napi::Result<String> {
-    serde_json::to_string_pretty(&data)
-        .map_err(|error| napi::Error::from_reason(format!("serialize JSON store: {error}")))
-}
-
-#[napi]
-pub fn storage_write_atomic(
-    target_path: String,
-    temporary_path: String,
-    contents: String,
-) -> napi::Result<bool> {
-    let target = Path::new(&target_path);
-    let temporary = Path::new(&temporary_path);
-    let target_parent = target.parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let temporary_parent = temporary.parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    if target_parent != temporary_parent {
-        return Err(napi::Error::from_reason(
-            "JSON writer temporary file must be in the target directory"
-        ));
-    }
-
-    fs::create_dir_all(target_parent)
-        .map_err(|error| napi::Error::from_reason(format!("create JSON store directory: {error}")))?;
-
-    if let Err(error) = fs::write(temporary, contents.as_bytes()) {
-        let _ = fs::remove_file(temporary);
-        return Err(napi::Error::from_reason(format!("write JSON store temporary file: {error}")));
-    }
-
-    if let Err(error) = fs::rename(temporary, target) {
-        let _ = fs::remove_file(temporary);
-        return Err(napi::Error::from_reason(format!("atomically replace JSON store: {error}")));
-    }
-
-    Ok(true)
-}
-
 
 fn is_js_whitespace(character: char) -> bool {
     matches!(
