@@ -1277,6 +1277,8 @@ pub struct AntiInput<'a> {
 /// Kết quả một lần chạy pipeline.
 #[derive(Debug)]
 pub enum AntiOutcome {
+    /// Local rule matched in observe-only mode. Never contains message content.
+    Observed { rule: String },
     /// Không làm gì. `reason` để log (giống `logAntiSkip` của JS).
     /// `state_changed=true` nghĩa là [`AntiState`] đã đổi (vd join lần đầu
     /// chỉ ghi lịch sử) — router vẫn cần lưu state.
@@ -1655,8 +1657,6 @@ pub fn render_reaction_notice(
 // Pipeline chính
 // ---------------------------------------------------------------------------
 
-const NULL_VALUE: Value = Value::Null;
-
 fn value_to_string(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -1697,6 +1697,7 @@ enum NudeStage {
 }
 
 struct Plan<'a> {
+    observe_only: bool,
     event_type: AntiEventType,
     event: &'a Value,
     data: &'a Value,
@@ -1737,8 +1738,10 @@ impl<'a> Plan<'a> {
             badwords,
             now_ms,
         } = input;
-        let data = event.get("data").unwrap_or(&NULL_VALUE);
-        let mut user_id = v_str(data, "uidFrom").unwrap_or("").to_string();
+        let data = event.get("data").unwrap_or(event);
+        let mut user_id = v_str(data, "uidFrom")
+            .or_else(|| v_str(data, "uid_from"))
+            .unwrap_or("").to_string();
         if user_id.is_empty() && event_type == AntiEventType::Undo {
             user_id = cached_undo
                 .and_then(|c| v_str(c, "uidFrom"))
@@ -1760,10 +1763,14 @@ impl<'a> Plan<'a> {
         };
         let is_self = event.get("isSelf").and_then(|v| v.as_bool()).unwrap_or(false);
         Self {
+            observe_only: false,
             event_type,
             event,
             data,
-            thread_id: v_str(event, "threadId").unwrap_or("").to_string(),
+            thread_id: v_str(event, "threadId")
+                .or_else(|| v_str(event, "thread_id"))
+                .or_else(|| v_str(data, "threadId"))
+                .unwrap_or("").to_string(),
             user_id,
             user_name,
             is_self,
@@ -1898,6 +1905,11 @@ impl<'a> Plan<'a> {
     /// Thực thi một vi phạm đã phát hiện: xóa tin + đăng ký cảnh cáo/kick
     /// + notice — port `enforceAntiViolation`.
     fn enforce(&mut self, violation: PendingViolation) -> AntiOutcome {
+        if self.observe_only {
+            return AntiOutcome::Observed {
+                rule: violation.warning_key.trim_end_matches("_warnings").to_owned(),
+            };
+        }
         if !self.bot_role.is_privileged() {
             return self.ignore("bot-chua-co-qtv");
         }
@@ -2026,7 +2038,7 @@ impl<'a> Plan<'a> {
         // QR trong ảnh thường: chỉ giải mã khi bot có QTV (JS gate bằng
         // ensureBotKey); không có QTV thì coi như không có QR.
         let should_scan_qr = self.flags.anti_qr && kind == Some("photo") && !self.flags.anti_photo;
-        if should_scan_qr && self.bot_role.is_privileged() {
+        if should_scan_qr && !self.observe_only && self.bot_role.is_privileged() {
             if let Some(url) = get_image_url(self.data) {
                 return MediaStage::NeedQr(url);
             }
@@ -2085,7 +2097,7 @@ impl<'a> Plan<'a> {
     }
 
     fn stage_nude(&mut self, kind: Option<&str>) -> NudeStage {
-        if !self.flags.anti_nude || !is_photo_message(self.data) {
+        if self.observe_only || !self.flags.anti_nude || !is_photo_message(self.data) {
             return NudeStage::Pass;
         }
         let Some(image_url) = get_image_url(self.data) else {
@@ -2117,17 +2129,23 @@ impl<'a> Plan<'a> {
         let urls = extract_message_urls(self.data);
         if !urls.is_empty() && self.flags.anti_danger_link && !skip_danger_scan {
             // JS: không có QTV thì return khỏi handler.
-            if !self.bot_role.is_privileged() {
+            if !self.observe_only && !self.bot_role.is_privileged() {
                 return self.ignore("bot-chua-co-qtv");
             }
             let mut to_scan: Vec<String> = Vec::new();
             for url in &urls {
                 if is_group_invite_url(url) {
+                    if self.observe_only {
+                        return AntiOutcome::Observed { rule: "anti_danger_link".into() };
+                    }
                     let reason = format!(
                         "phát hiện link mời nhóm khác trên Zalo hoặc URL không an toàn ({}).",
                         truncate_utf16(url, 90)
                     );
                     return self.enforce(self.violation("anti_link_warnings", &reason, Vec::new()));
+                }
+                if self.observe_only {
+                    continue;
                 }
                 match self.rates.url_scan_cached(url, self.now_ms) {
                     Some(true) => {
@@ -2544,6 +2562,40 @@ pub fn plan_anti_event(input: AntiInput<'_>) -> AntiOutcome {
     plan.run()
 }
 
+/// Only burst windows survive between messages. The caller can receive a rule
+/// name, never a moderation action, notice, URL, or message body.
+pub struct MessageObserver {
+    rates: AntiRates,
+    badwords: Vec<String>,
+}
+
+impl MessageObserver {
+    pub fn new(badwords: Vec<String>) -> Self {
+        Self { rates: AntiRates::default(), badwords }
+    }
+
+    pub fn observe(
+        &mut self, event: &Value, flags: &AntiFlags,
+        bot_id: &str, allow_self: bool, now_ms: u64,
+    ) -> Option<String> {
+        let mut state = AntiState::default();
+        let mut echo = AntiSelfEcho::default();
+        let mut recall = IntentionalRecall::default();
+        let mut plan = Plan::from_input(AntiInput {
+            event_type: AntiEventType::Message, event, is_group: true, flags,
+            state: &mut state, rates: &mut self.rates, echo: &mut echo, recall: &mut recall,
+            bot_role: BotRole::Unknown, bot_own_id: bot_id, allow_self_anti: allow_self,
+            cached_undo: None, badwords: &self.badwords, now_ms,
+        });
+        plan.observe_only = true;
+        plan.is_self = plan.is_bot_authored();
+        match plan.run() {
+            AntiOutcome::Observed { rule } => Some(rule),
+            _ => None,
+        }
+    }
+}
+
 /// Tiếp tục sau khi quét URL xong. `unsafe_url`: URL đầu tiên không an
 /// toàn (link mời nhóm / `scanURL` trả `isSafe=false`), hoặc `None` nếu
 /// tất cả an toàn → đi tiếp kiểm tra anti_link rồi spam.
@@ -2773,6 +2825,39 @@ mod tests {
 
     fn ev_photo() -> Value {
         json!({"threadId": "G1", "isSelf": false, "data": {"uidFrom": "U1", "dName": "An", "msgType": "chat.photo", "content": {"title": "", "href": "https://example.com/a.jpg", "thumb": "https://example.com/t.jpg"}, "cliMsgId": "c1", "msgId": "m1"}})
+    }
+
+    #[test]
+    fn observer_reports_local_matches_without_external_checks() {
+        let mut observer = MessageObserver::new(default_badwords());
+        let mut flags = AntiFlags {
+            anti_qr: true, anti_nude: true, anti_danger_link: true, ..Default::default()
+        };
+        assert_eq!(observer.observe(&ev_photo(), &flags, "bot", false, 1), None);
+        flags.anti_link = true;
+        let link = json!({"thread_id":"G1","uid_from":"U1","content":"https://example.org"});
+        assert_eq!(observer.observe(&link, &flags, "bot", false, 2).as_deref(), Some("anti_link"));
+        assert_eq!(observer.observe(&link, &flags, "U1", false, 3), None);
+        assert_eq!(observer.observe(&link, &flags, "U1", true, 4).as_deref(), Some("anti_link"));
+        let invite = ev_text("https://zalo.me/g/abcd");
+        assert_eq!(observer.observe(&invite, &flags, "bot", false, 5).as_deref(), Some("anti_danger_link"));
+        flags.anti_photo = true;
+        assert_eq!(observer.observe(&ev_photo(), &flags, "bot", false, 6).as_deref(), Some("anti_photo"));
+        assert_eq!(observer.observe(&ev_text("xin chào"), &flags, "bot", false, 7), None);
+    }
+
+    #[test]
+    fn observer_burst_is_scoped_to_group() {
+        let flags = AntiFlags { anti_spam: true, ..Default::default() };
+        let mut observer = MessageObserver::new(vec![]);
+        let first = ev_text("hello");
+        for ms in 0..ANTI_SPAM_LIMIT {
+            assert!(observer.observe(&first, &flags, "bot", false, ms as u64).is_none());
+        }
+        let mut second = first.clone();
+        second["threadId"] = json!("G2");
+        assert!(observer.observe(&second, &flags, "bot", false, 100).is_none());
+        assert_eq!(observer.observe(&first, &flags, "bot", false, 101).as_deref(), Some("anti_spam"));
     }
 
     fn ev_kind(msg_type: &str, content: Value) -> Value {

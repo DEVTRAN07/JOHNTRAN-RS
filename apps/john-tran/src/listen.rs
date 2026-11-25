@@ -72,6 +72,10 @@ async fn flush_topchat_drained(
 /// 3 lần fail liên tiếp). Caller (main) dọn dẹp rồi exit(2) như cũ.
 pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
     let cfg = router.config.clone();
+    if router.load_observation_settings().await.is_err() {
+        tracing::warn!("Không nạp được cấu hình quan sát Anti của các nhóm");
+    }
+    let audit_clock = Instant::now();
     let mut consecutive_failures = 0u32;
     let mut last_event = Instant::now();
     let mut processed: HashSet<String> = HashSet::new();
@@ -192,6 +196,13 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                         &uid_from,
                                         &today,
                                     );
+                                }
+                                if let ListenerEvent::GroupMessage(raw) = &event {
+                                    if let Some(rule) = router.observe_group_message(
+                                        &thread_id, raw, &bot.uid, audit_clock.elapsed().as_millis() as u64,
+                                    ).await {
+                                        tracing::info!(target: "anti", mode = "observe", group = %thread_id, %rule, "Tin nhắn khớp quy tắc Anti");
+                                    }
                                 }
                                 // Bỏ qua chat riêng nếu tắt.
                                 if !is_group && !cfg.allow_private_command {

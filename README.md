@@ -183,8 +183,10 @@ Khi nào xong sẽ báo sau.
 - Còn 10 lệnh vẫn chạy bằng chương trình con riêng (spawn binary) thay vì
   chạy thẳng trong code: `tiktok`, `infofb`, `getavt`, `getvd`, `getvoice`,
   `vdgirl`, `girl`, `hon`, `adc`, `getlink`. Đang nối dần sang chạy thẳng.
-- Chưa nối dây vào luồng nghe tin: cache tin nhắn (đã có code, chưa ai gọi),
-  pipeline kiểm tra Anti (đã có code, chưa gọi), tick tự gửi `autosend`.
+- Anti đang ở **chế độ quan sát**: trong nhóm đã `/bot on`, bật `/antilink on`
+  để ghi log khi tin nhắn khớp quy tắc. Không xóa tin, gửi cảnh cáo hay kick.
+  Xem [phạm vi kiểm tra](docs/ANTI_MODERATION.md). Cache tin nhắn và lịch
+  tự gửi `autosend` chưa nối vào luồng nghe tin.
 - Thư viện Zalo dùng là `zalo-rs` trên GitHub `DEVTRAN07/Zalo-rs`
   (pin `d2ba2818`), gói trong crate `crates/zalo/`.
 - Giấy phép: xem `LICENSE`.

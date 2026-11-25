@@ -2,6 +2,17 @@
 
 Các lệnh Anti chỉ bật/tắt trong nhóm và chỉ trưởng nhóm hoặc phó nhóm đã được Zalo xác minh mới được thay đổi trạng thái. Cấu hình được lưu theo từng nhóm.
 
+**Hiện tại: chỉ quan sát tin nhắn nhóm mới.** Bật `/bot on` và `/antilink on`,
+gửi một link trong nhóm rồi xem log `mode="observe"`, `group` và `rule`.
+Log Anti không chứa nội dung tin, URL hay ID người gửi. `/antilink off` tắt
+quy tắc ngay; `/bot off` tắt toàn bộ quan sát cho nhóm. Tin vẫn đi tiếp qua
+bộ xử lý lệnh như bình thường.
+
+Các quy tắc cục bộ kiểm tra văn bản, loại media, dấu QR trong payload, link
+mời nhóm và tần suất gửi. Không tải ảnh, gọi AI hay tra cứu URL bên ngoài;
+không xử lý sự kiện vào nhóm, reaction hoặc thu hồi. Bảng dưới mô tả ý nghĩa
+quy tắc, **không phải** các hình phạt đang được thực thi.
+
 | Lệnh | Chức năng | Ghi chú |
 |---|---|---|
 | `/anti` | Hiển thị toàn bộ trạng thái bảo vệ | Canvas hiển thị ON/OFF |
@@ -27,7 +38,7 @@ Các lệnh Anti chỉ bật/tắt trong nhóm và chỉ trưởng nhóm hoặc 
 | `/antiword` | Chặn từ/cụm từ trong danh sách | Dùng từ khóa tích hợp và `assets/spam/badwords.txt` |
 | `/antirecall` | Khôi phục tin bị thu hồi | Phụ thuộc cache và loại nội dung còn hỗ trợ |
 
-## Quy tắc cảnh cáo
+## Quy tắc cảnh cáo dự kiến (chưa thực thi)
 
 Với các vi phạm nội dung (link, ảnh nhạy cảm, media, từ cấm, spam, mention ẩn và payload lỗi), bot xóa/thu hồi tin nếu API Zalo cho phép, lưu cảnh cáo theo từng nhóm và thành viên. Ba lần vi phạm đầu là cảnh cáo; vi phạm lần thứ tư mới thử kick. Nếu Zalo từ chối kick, số cảnh cáo được giữ ở 3 để thử lại khi người đó tái phạm. Anti-Reaction dùng cùng ngưỡng cảnh cáo nhưng Zalo SDK không cung cấp thao tác gỡ reaction của người khác.
 

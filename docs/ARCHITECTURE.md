@@ -98,16 +98,10 @@ Còn lại chạy thẳng trong code.
 ## Chống spam trong nhóm (Anti) hoạt động ra sao
 
 Mỗi nhóm có 22 công tắc riêng (ví dụ `antilink`, `antispam`, `antirecall`).
-Quản trị nhóm gõ `/antilink on` là bật, `/antilink off` là tắt.
-Bật rồi thì bot kiểm tra từng tin nhắn trong nhóm đó.
-
-Tin vi phạm bị xử lý theo 3 mức: cảnh cáo lần 1, lần 2, lần 3.
-Tới lần 4, bot thử kick người đó ra khỏi nhóm.
-Tin bị thu hồi: nếu bật `antirecall`, bot gửi lại nội dung đã thu hồi.
-
-Lưu ý: code kiểm tra đã viết xong nhưng **chưa nối vào luồng nghe tin**,
-nên hiện tại công tắc chỉ lưu trạng thái, chưa chặn tin thật.
-Việc nối dây còn lại xem ở mục "Việc chưa xong" dưới đây.
+Trong nhóm đã `/bot on`, quản trị nhóm gõ `/antilink on` để bật quan sát,
+`/antilink off` để tắt. Sau khi bỏ tin trùng, bot kiểm tra các quy tắc cục bộ
+trước khi xử lý lệnh. Khi khớp, bot chỉ ghi mã nhóm và tên quy tắc vào log.
+Không gửi cảnh cáo, xóa tin, kick thành viên hoặc khôi phục tin đã thu hồi.
 
 ## Thẻ ảnh (Canvas) vẽ như thế nào
 
@@ -139,7 +133,7 @@ Tools, Anti, Group, Admin, Bot, Special — đủ 64 lệnh.
 
 ## Việc chưa xong
 
-1. Nối cache tin nhắn + pipeline kiểm tra Anti vào luồng nghe tin.
+1. Nối cache tin nhắn. Anti hiện chỉ quan sát quy tắc cục bộ trên tin nhắn nhóm, chưa thực thi hình phạt.
 2. Nối 10 lệnh còn chạy bằng chương trình con riêng sang chạy thẳng trong code.
 3. Tick tự gửi `autosend` (60 giây một lần) chưa có.
 4. Panel web bản Rust chưa làm (hiện chỉ có `docs/panel.html` tĩnh).
@@ -211,7 +205,8 @@ JOHNTRAN-JS/
   Moderations, timeout 8 giây, ngưỡng sexual mặc định 0,9) + `qr_scan.rs`
   (rqrr, timeout 5 giây, tối đa 5 MB) + `url_scan.rs` (POST scan-url;
   link `zalo.me/g` coi là không an toàn ngay) + `state.rs` (lưu bền
-  `anti_state:<thread_id>`). Code đủ, **chưa nối vào listen**.
+  `anti_state:<thread_id>`). Luồng nghe tin chỉ dùng bộ kiểm tra cục bộ,
+  không gọi các dịch vụ quét hoặc lưu bộ đếm cảnh cáo.
 - **Zalo wrapper** (`crates/zalo/src/client.rs`, 1984 dòng): `send_message`,
   `send_message_with_mentions`, `send_sticker`, `send_voice` +
   `upload_voice_url`, `delete_message`, `undo_message`,

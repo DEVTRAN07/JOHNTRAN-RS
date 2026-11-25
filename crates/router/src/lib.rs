@@ -23,6 +23,8 @@
 // - ZaloBot gắn sau khi login (set_bot, main gọi sau login); trước đó
 //   lệnh cần API Zalo trả text lỗi rõ ràng, không panic.
 
+mod anti_observe;
+
 use config::Config;
 use music::command::{parse_args, MusicAction};
 use music::models::{pick_prompt, track_card, track_header};
@@ -47,6 +49,7 @@ pub struct Router {
     /// Config lúc khởi động (listen.rs đọc trực tiếp field này).
     pub config: Config,
     pub thread_store: ThreadStore,
+    anti_observer: Mutex<anti_observe::GroupObserver>,
     music: Mutex<MusicEngine>,
     pending_music: Mutex<HashMap<String, Pending>>,
     spam: Mutex<HashMap<String, Vec<Instant>>>,
@@ -250,6 +253,7 @@ impl Router {
         Self {
             config,
             thread_store,
+            anti_observer: Mutex::new(anti_observe::GroupObserver::new()),
             music: Mutex::new(MusicEngine::new(vec![])),
             pending_music: Mutex::new(HashMap::new()),
             spam: Mutex::new(HashMap::new()),
@@ -2006,6 +2010,7 @@ impl Router {
     /// Gửi thẻ thông báo sau khi đổi cờ anti (JS sendAntiToggleNotice):
     /// vẽ Canvas "card", lỗi thì gửi text dự phòng.
     async fn send_anti_notice(&self, notice: &anti::ToggleNotice) -> Reply {
+        let mode = "Chế độ quan sát: không xóa tin, cảnh cáo hay kick.";
         let spec = serde_json::json!({
             "type": "card",
             "title": "THÔNG BÁO HỆ THỐNG",
@@ -2013,7 +2018,7 @@ impl Router {
             "theme": "success",
             "rows": [{
                 "label": "CẬP NHẬT BẢO VỆ NHÓM",
-                "lines": [notice.label, notice.status_line(), notice.detail]
+                "lines": [notice.label, notice.status_line(), mode]
             }],
             "footer": "JOHNTRAN • GROUP SECURITY"
         });
@@ -2034,10 +2039,10 @@ impl Router {
                             file: path,
                         }
                     }
-                    Err(_) => Reply::Text(notice.fallback()),
+                    Err(_) => Reply::Text(format!("{}\n{mode}", notice.fallback())),
                 }
             }
-            Err(_) => Reply::Text(notice.fallback()),
+            Err(_) => Reply::Text(format!("{}\n{mode}", notice.fallback())),
         }
     }
 
@@ -2112,7 +2117,7 @@ impl Router {
             } => {
                 let mut data = data;
                 set_anti_flag(&mut data, key, enabled);
-                if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
+                if let Err(e) = self.save_observation_settings(thread_id, &data).await {
                     return Reply::Text(format!("❌ Không lưu được thiết lập anti: {e}"));
                 }
                 self.send_anti_notice(&notice).await
@@ -2192,7 +2197,7 @@ impl Router {
             } => {
                 let mut data = data;
                 set_anti_flag(&mut data, key, enabled);
-                if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
+                if let Err(e) = self.save_observation_settings(thread_id, &data).await {
                     return Reply::Text(format!("❌ Không lưu được thiết lập anti: {e}"));
                 }
                 self.send_anti_notice(&notice).await
@@ -2229,7 +2234,7 @@ impl Router {
                     .await
                     .unwrap_or_default();
                 data.bot_enabled = Some(enabled);
-                match self.thread_store.set_data(&tid, &data).await {
+                match self.save_observation_settings(&tid, &data).await {
                     Ok(()) => Reply::Text(text),
                     Err(e) => Reply::Text(format!("❌ Không lưu được thiết lập bot: {e}")),
                 }
