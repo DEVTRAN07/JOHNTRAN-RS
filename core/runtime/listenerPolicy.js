@@ -49,6 +49,22 @@ function canExecuteSelfCommand(isSelfMessage, allowSelfCommand) {
   );
 }
 
+function isNavigation(commandName, content, prefix) {
+  if (!content) return false;
+  return requireRustListenerPolicy(
+    "listener_is_navigation",
+    [String(commandName || ""), String(content), String(prefix || "")]
+  );
+}
+
+function isCommandNav(commandName, content, prefix) {
+  if (!content) return false;
+  return requireRustListenerPolicy(
+    "listener_is_command_navigation",
+    [String(commandName || ""), String(content), String(prefix || "")]
+  );
+}
+
 function computeReconnectDelay(
   attempt,
   baseMs,
@@ -84,5 +100,7 @@ module.exports = {
   shouldReplayOldMessage,
   canExecuteSelfCommand,
   computeReconnectDelay,
+  isNavigation,
+  isCommandNav,
   getNativeDiagnostics: nativeCore.getListenerPolicyDiagnostics
 };

@@ -1,5 +1,57 @@
 use napi_derive::napi;
 
+const NAV_WORDS: [&str; 9] = [
+    "next", "prev", "previous", "back", "prevpage", "nextpage", "out", "exit", "close",
+];
+const MENU_NAMES: [&str; 3] = ["menu", "help", "menu2"];
+
+fn command_nav_parts<'a>(content: &'a str, prefix: &str) -> Vec<&'a str> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let text = super::trim_js(content).to_lowercase();
+    let normalized_prefix = prefix.to_lowercase();
+    let body = if !normalized_prefix.is_empty() && text.starts_with(&normalized_prefix) {
+        super::trim_js(&text[normalized_prefix.len()..])
+    } else {
+        text.as_str()
+    };
+    body.split(super::is_js_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn is_navigation_inner(command_name: &str, content: &str, prefix: &str) -> bool {
+    if content.is_empty() || !MENU_NAMES.contains(&command_name) {
+        return false;
+    }
+    let parts = command_nav_parts(content, prefix);
+    if parts.len() < 2 {
+        return false;
+    }
+    let action = parts[1];
+    NAV_WORDS.contains(&action) ||
+        (action.len() >= 1 && action.len() <= 2 && action.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn is_command_nav_inner(command_name: &str, content: &str, prefix: &str) -> bool {
+    if content.is_empty() || MENU_NAMES.contains(&command_name) {
+        return false;
+    }
+    let parts = command_nav_parts(content, prefix);
+    parts.len() >= 2 && NAV_WORDS.contains(&parts[1])
+}
+
+#[napi]
+pub fn listener_is_navigation(command_name: String, content: String, prefix: String) -> bool {
+    is_navigation_inner(&command_name, &content, &prefix)
+}
+
+#[napi]
+pub fn listener_is_command_navigation(command_name: String, content: String, prefix: String) -> bool {
+    is_command_nav_inner(&command_name, &content, &prefix)
+}
+
 fn should_execute_message_command_inner(skip_command_execution: bool) -> bool {
     !skip_command_execution
 }
@@ -127,6 +179,34 @@ pub fn listener_compute_reconnect_delay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_navigation_accepts_navigation_words_and_one_or_two_digit_pages() {
+        assert!(is_navigation_inner("menu", "/menu next", "/"));
+        assert!(is_navigation_inner("help", "!help previous", "!"));
+        assert!(is_navigation_inner("menu2", "/menu2 1", "/"));
+        assert!(is_navigation_inner("menu", "/menu 12", "/"));
+        assert!(!is_navigation_inner("menu", "/menu 123", "/"));
+        assert!(!is_navigation_inner("menu", "/menu on", "/"));
+        assert!(!is_navigation_inner("scl", "/scl next", "/"));
+    }
+
+    #[test]
+    fn generic_command_navigation_excludes_menu_and_requires_a_navigation_word() {
+        assert!(is_command_nav_inner("scl", "/scl next", "/"));
+        assert!(is_command_nav_inner("music", "!music prev", "!"));
+        assert!(!is_command_nav_inner("menu", "/menu next", "/"));
+        assert!(!is_command_nav_inner("scl", "/scl 2", "/"));
+        assert!(!is_command_nav_inner("scl", "/scl on", "/"));
+    }
+
+    #[test]
+    fn command_navigation_uses_javascript_trim_whitespace_and_prefix_rules() {
+        assert!(is_navigation_inner("menu", "/menu\u{FEFF}next", "/"));
+        assert!(is_navigation_inner("menu", "/menu\u{00A0}2", "/"));
+        assert!(is_navigation_inner("menu", "menu next", "/"));
+        assert!(!is_navigation_inner("menu", "/menu\u{0085}next", "/"));
+    }
 
     #[test]
     fn command_execution_respects_only_the_explicit_skip_flag() {

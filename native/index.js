@@ -347,7 +347,11 @@ function getListenerPolicyDiagnostics() {
     "listener_should_execute_message_command",
     "listener_should_process_undo_event",
     "listener_should_cache_incoming_message",
-    "listener_should_replay_old_message"
+    "listener_should_replay_old_message",
+    "listener_can_execute_self_command",
+    "listener_compute_reconnect_delay",
+    "listener_is_navigation",
+    "listener_is_command_navigation"
   ];
   const complete = required.every(operation => {
     const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
