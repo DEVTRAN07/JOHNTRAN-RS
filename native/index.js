@@ -387,7 +387,7 @@ function tryAntiProtectionOperation(operation, args = []) {
 let permissionPolicyLastError = null;
 
 function tryPermissionPolicyOperation(operation, args = []) {
-  if (process.env.JT_RUST_PERMISSION_POLICY === "0" || !domainCoreNative.ok) {
+  if (!domainCoreNative.ok) {
     return { used: false, value: null };
   }
   const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
@@ -600,7 +600,7 @@ function getPermissionPolicyDiagnostics() {
     return typeof domainCoreNative.mod?.[operation] === "function" ||
       typeof domainCoreNative.mod?.[camelName] === "function";
   });
-  const enabled = process.env.JT_RUST_PERMISSION_POLICY !== "0";
+  const enabled = true;
   return {
     loaded: domainCoreNative.ok,
     enabled,
