@@ -43,5 +43,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Check Rust workspace
         run: cargo check --workspace
+      - name: Build worker for cache client tests
+        run: cargo build -p cache --bin message-cache
       - name: Test Rust workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude john-tran-supervisor
+      # Các test supervisor vừa ghi script giả vừa spawn tiến trình.
+      # Chạy riêng để tiến trình fork song song không giữ FD ghi (ETXTBSY).
+      - name: Test supervisor subprocesses
+        run: cargo test -p john-tran-supervisor -- --test-threads=1
