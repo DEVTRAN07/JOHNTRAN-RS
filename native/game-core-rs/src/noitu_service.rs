@@ -356,7 +356,6 @@ impl NoituServiceStore {
                     "token": number_field(session, "soloTurnToken", 0)
                 }))
             }
-            "solo_set_processing" => {
             "solo_claim_turn" => {
                 let expected_token = number_field(&payload, "token", -1);
                 let now = number_field(&payload, "now", 0);
@@ -401,7 +400,7 @@ impl NoituServiceStore {
                     "session": if claimed { Some(session) } else { None }
                 }))
             }
-
+            "solo_set_processing" => {
                 let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
                     return Ok(failure("NO_GAME", None));
                 };
