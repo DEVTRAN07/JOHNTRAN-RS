@@ -5,7 +5,7 @@
 // đếm trong bộ nhớ, flush gộp mỗi 2.5s — xem TopchatPending trong
 // commands::metrics.)
 //   1. Mở WebSocket listen, nhận ListenerEvent.
-//   2. Dedup theo cliMsgId (giữ tối đa 1000 id gần nhất).
+//   2. Dedup theo msgId; chỉ dùng cliMsgId khi thiếu ID máy chủ.
 //   3. Replay old_messages: chỉ log, không thực thi lại lệnh cũ
 //      (bản cũ cũng chỉ log; lọc theo timestamp là phase sau).
 //   4. Watchdog: nếu quá 30 phút không có event thì cảnh báo
@@ -23,10 +23,31 @@ use commands::syscmds::vietnam_date_key_now;
 use commands::EventFields;
 use router::{Reply, Router};
 use zalo::{expand_group_messages, parse_message_event, ZaloBot, ZaloEvent as ListenerEvent};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum MessageId {
+    Server(String),
+    Client { sender: String, id: String, kind: String },
+}
+
+fn message_id(raw: &serde_json::Value, sender: &str, cli: Option<String>) -> Option<MessageId> {
+    let data = raw.get("data").unwrap_or(raw);
+    let server = data.get("msgId").and_then(|v| match v {
+        serde_json::Value::String(s) if !s.is_empty() && s != "0" => Some(s.clone()),
+        _ => v.as_u64().filter(|&n| n != 0).map(|n| n.to_string()),
+    });
+    server.map(MessageId::Server).or_else(|| {
+        cli.filter(|s| !s.is_empty() && s != "0").map(|id| MessageId::Client {
+            sender: sender.to_owned(),
+            id,
+            kind: data.get("msgType").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
+        })
+    })
+}
 
 /// Chu kỳ flush đếm topchat (ms) — khớp JS `DEFAULT_FLUSH_DELAY_MS`
 /// trong `plugins/events/topchatCounter.js` (2.5s, env
@@ -79,6 +100,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
     let mut consecutive_failures = 0u32;
     let mut last_event = Instant::now();
     let mut processed = HashSet::new();
+    let mut insertion_order = VecDeque::new();
     // Đếm topchat trong bộ nhớ (port phần "pending" của JS
     // topchatCounter): tin nhóm đã qua dedup chỉ cộng vào RAM, tick
     // dưới đây flush gộp vào ThreadStore — KHÔNG ghi store theo từng
@@ -163,15 +185,14 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                     ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
                                     _ => continue,
                                 };
-                                // Dedup cliMsgId như JS cũ.
-                                if let Some(id) = cli_msg_id {
-                                    if !processed.insert((thread_id.clone(), id)) {
+                                if let Some(id) = message_id(raw, &uid_from, cli_msg_id) {
+                                    let key = (is_group, thread_id.clone(), id);
+                                    if !processed.insert(key.clone()) {
                                         continue;
                                     }
-                                    if processed.len() > 1000 {
-                                        if let Some(first) = processed.iter().next().cloned() {
-                                            processed.remove(&first);
-                                        }
+                                    insertion_order.push_back(key);
+                                    if insertion_order.len() > 1000 {
+                                        processed.remove(&insertion_order.pop_front().unwrap());
                                     }
                                 }
                                 // Đếm topchat (realtime): mỗi tin nhắn nhóm đã
@@ -270,5 +291,21 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
         let delay = std::cmp::min(5000u64 * consecutive_failures as u64, 60000);
         println!("[listen] Kết nối lại sau {delay}ms...");
         tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn caption_and_photo_can_share_client_id_but_replays_match() {
+        let key = |msg, kind| {
+            message_id(&json!({"data":{"msgId":msg, "msgType":kind}}), "user", Some("1".into()))
+        };
+        assert!(key(42, "text") != key(43, "photo"));
+        assert!(key(43, "photo") == key(43, "photo"));
+        assert!(key(0, "text") != key(0, "photo"));
     }
 }
