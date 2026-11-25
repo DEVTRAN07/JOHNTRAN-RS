@@ -82,6 +82,43 @@ function canRunCommandInGroup(threadInfo, commandName, args = []) {
   return value;
 }
 
+function resolveModerationSkips({
+  isGroupThread = false,
+  threadData = null,
+  threadInfo = null,
+  antiCommand = null,
+  skipAnti = false,
+  skipGuard = false
+} = {}) {
+  const hasSnapshot = Boolean(threadData && typeof threadData === "object");
+  const source = hasSnapshot ? (threadData?.data || threadData) : null;
+  const getRelevantKeys = antiCommand?._test?.getRelevantAntiProtectionKeys;
+  const antiRulesResolved = isGroupThread === true &&
+    hasSnapshot &&
+    skipAnti !== true &&
+    typeof getRelevantKeys === "function";
+  const activeAntiRules = antiRulesResolved
+    ? getRelevantKeys("message").map(key => source?.[key] === true)
+    : [];
+  const eventGuardEnabled = hasSnapshot &&
+    (threadInfo?.event_guard ?? source?.event_guard) === true;
+
+  const result = requireRust("group_resolve_moderation_skips", [
+    isGroupThread === true,
+    hasSnapshot,
+    skipAnti === true,
+    skipGuard === true,
+    antiRulesResolved,
+    activeAntiRules,
+    eventGuardEnabled
+  ]);
+  if (!Array.isArray(result) || result.length !== 2 ||
+      typeof result[0] !== "boolean" || typeof result[1] !== "boolean") {
+    throw new TypeError("Rust moderation skip policy returned an invalid result tuple");
+  }
+  return { skipAnti: result[0], skipGuard: result[1] };
+}
+
 function attachGroupBotState(groups, threadRecords) {
   const groupList = Array.isArray(groups) ? groups : [];
   const records = Array.isArray(threadRecords) ? threadRecords : [];
@@ -125,6 +162,7 @@ module.exports = {
   isAllowedControlMessage,
   resolveMessageAdmission,
   canRunCommandInGroup,
+  resolveModerationSkips,
   attachGroupBotState,
   getGroupBotStateSnapshot,
   getNativeDiagnostics: nativeCore.getGroupStateDiagnostics

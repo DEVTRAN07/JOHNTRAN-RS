@@ -873,6 +873,32 @@ fn group_message_admission_inner(bot_enabled: bool, content: &str, prefix: &str)
     ]
 }
 
+fn group_resolve_moderation_skips_inner(
+    is_group_thread: bool,
+    has_snapshot: bool,
+    skip_anti: bool,
+    skip_guard: bool,
+    anti_rules_resolved: bool,
+    active_anti_rules: &[bool],
+    event_guard_enabled: bool,
+) -> Vec<bool> {
+    let mut skip_anti_result = skip_anti || !is_group_thread;
+    let mut skip_guard_result = skip_guard || !is_group_thread;
+
+    // No trusted settings snapshot means fail open: let the moderation
+    // modules perform their own established fallback rather than skipping them.
+    if is_group_thread && has_snapshot {
+        if !skip_anti_result && anti_rules_resolved {
+            skip_anti_result = !active_anti_rules.iter().any(|enabled| *enabled);
+        }
+        if !skip_guard_result {
+            skip_guard_result = !event_guard_enabled;
+        }
+    }
+
+    vec![skip_anti_result, skip_guard_result]
+}
+
 #[napi]
 pub fn group_is_enabled(bot_enabled: bool) -> bool {
     bot_enabled
@@ -906,6 +932,29 @@ pub fn group_can_run_command(
     first_arg: String,
 ) -> bool {
     bot_enabled || is_allowed_control_inner(&command_name, &first_arg)
+}
+
+/// One Rust decision for skipping disabled Anti/Guard handlers using a trusted
+/// group settings snapshot. The JS layer passes only booleans from the snapshot.
+#[napi]
+pub fn group_resolve_moderation_skips(
+    is_group_thread: bool,
+    has_snapshot: bool,
+    skip_anti: bool,
+    skip_guard: bool,
+    anti_rules_resolved: bool,
+    active_anti_rules: Vec<bool>,
+    event_guard_enabled: bool,
+) -> Vec<bool> {
+    group_resolve_moderation_skips_inner(
+        is_group_thread,
+        has_snapshot,
+        skip_anti,
+        skip_guard,
+        anti_rules_resolved,
+        &active_anti_rules,
+        event_guard_enabled,
+    )
 }
 
 #[napi]
@@ -1352,6 +1401,44 @@ mod tests {
         assert_eq!(group_message_admission_inner(false, "/bot off", "/"), vec![false, false]);
         assert_eq!(group_message_admission_inner(false, "/menu on", "/"), vec![false, false]);
         assert_eq!(group_message_admission_inner(false, "/bot on", ""), vec![false, false]);
+    }
+
+    #[test]
+    fn moderation_skip_policy_preserves_snapshot_fail_open_and_explicit_skips() {
+        assert_eq!(
+            group_resolve_moderation_skips_inner(false, false, false, false, false, &[], false),
+            vec![true, true]
+        );
+        assert_eq!(
+            group_resolve_moderation_skips_inner(true, false, false, false, true, &[false], false),
+            vec![false, false],
+            "a missing group snapshot must fail open"
+        );
+        assert_eq!(
+            group_resolve_moderation_skips_inner(true, true, false, false, true, &[false, false], false),
+            vec![true, true]
+        );
+        assert_eq!(
+            group_resolve_moderation_skips_inner(true, true, false, false, true, &[true, false], false),
+            vec![false, true]
+        );
+        assert_eq!(
+            group_resolve_moderation_skips_inner(true, true, false, false, true, &[false], true),
+            vec![true, false]
+        );
+        assert_eq!(
+            group_resolve_moderation_skips_inner(true, true, true, false, false, &[], true),
+            vec![true, false]
+        );
+        assert_eq!(
+            group_resolve_moderation_skips_inner(true, true, false, true, false, &[], false),
+            vec![false, true]
+        );
+        assert_eq!(
+            group_resolve_moderation_skips_inner(true, true, false, false, false, &[], false),
+            vec![false, true],
+            "missing Anti rule metadata must not skip Anti"
+        );
     }
 
     #[test]

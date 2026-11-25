@@ -10,7 +10,8 @@ const metrics = require("./metrics");
 const { createCipherReadyGate, requestOldMessagesThen } = require("./topchat/historyBootstrap");
 const { createReconnectFailureTracker } = require("./topchat/reconnectState");
 const {
-  resolveMessageAdmission: resolveGroupMessageAdmission
+  resolveMessageAdmission: resolveGroupMessageAdmission,
+  resolveModerationSkips: resolveGroupModerationSkips
 } = require("./runtime/groupBotState");
 
 const Threads = require("./controller/controllerThreads");
@@ -136,34 +137,8 @@ function shouldProcessUndoEvent(event) {
   return event?.isSelf !== true || global.config?.allow_self_anti === true;
 }
 
-function resolveMessageModerationSkips({
-  isGroupThread = false,
-  threadData = null,
-  threadInfo = null,
-  antiCommand = null,
-  skipAnti = false,
-  skipGuard = false
-} = {}) {
-  let skipAntiHandler = skipAnti === true || !isGroupThread;
-  let skipGuardHandler = skipGuard === true || !isGroupThread;
-  const hasSnapshot = Boolean(threadData && typeof threadData === "object");
-
-  // When the listener has a trusted group snapshot, it can safely avoid
-  // constructing wrappers for disabled moderation modules. If the snapshot
-  // is unavailable, fail open and let the modules perform their own fallback.
-  if (isGroupThread && hasSnapshot) {
-    const source = threadData?.data || threadData;
-    const getRelevantKeys = antiCommand?._test?.getRelevantAntiProtectionKeys;
-    if (!skipAntiHandler && typeof getRelevantKeys === "function") {
-      const relevantKeys = getRelevantKeys("message");
-      skipAntiHandler = !relevantKeys.some(key => source?.[key] === true);
-    }
-    if (!skipGuardHandler) {
-      skipGuardHandler = (threadInfo?.event_guard ?? source?.event_guard) !== true;
-    }
-  }
-
-  return { skipAnti: skipAntiHandler, skipGuard: skipGuardHandler };
+function resolveMessageModerationSkips(options = {}) {
+  return resolveGroupModerationSkips(options);
 }
 
 function shouldCacheIncomingMessage(event) {

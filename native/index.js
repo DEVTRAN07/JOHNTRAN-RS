@@ -670,6 +670,7 @@ function getGroupStateDiagnostics() {
     "group_can_run_command",
     "group_enabled_flags",
     "group_state_snapshot",
+    "group_resolve_moderation_skips",
     "group_classify_bot_role"
   ];
   const complete = required.every(operation => {

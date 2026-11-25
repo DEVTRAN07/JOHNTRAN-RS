@@ -112,6 +112,19 @@ test("command moderation fails open for groups without a trusted settings snapsh
   }), { skipAnti: true, skipGuard: true });
 });
 
+test("command moderation fails open when Anti protection metadata cannot be resolved", () => {
+  const record = {
+    threadId: "moderation-metadata-unavailable",
+    data: { anti_link: false, event_guard: false }
+  };
+  assert.deepEqual(listener.resolveMessageModerationSkips({
+    isGroupThread: true,
+    threadData: record,
+    threadInfo: record.data,
+    antiCommand: {}
+  }), { skipAnti: false, skipGuard: true });
+});
+
 test.after(() => {
   global.client = previousClient;
 });

@@ -29,6 +29,7 @@ test("Rust group-state addon exposes every group policy operation", t => {
     "groupCanRunCommand",
     "groupEnabledFlags",
     "groupStateSnapshot",
+    "groupResolveModerationSkips",
     "groupClassifyBotRole"
   ]) {
     assert.ok(diagnostics.exports.includes(name) ||
