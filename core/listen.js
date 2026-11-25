@@ -9,6 +9,7 @@ const { performance } = require("node:perf_hooks");
 const metrics = require("./metrics");
 const { createCipherReadyGate, requestOldMessagesThen } = require("./topchat/historyBootstrap");
 const { createReconnectFailureTracker } = require("./topchat/reconnectState");
+const listenerPolicy = require("./runtime/listenerPolicy");
 const {
   resolveMessageAdmission: resolveGroupMessageAdmission,
   resolveModerationSkips: resolveGroupModerationSkips,
@@ -57,7 +58,7 @@ function claimListenerRegistration(api) {
 }
 
 function shouldExecuteMessageCommand(options = {}) {
-  return options.skipCommandExecution !== true;
+  return listenerPolicy.shouldExecuteMessageCommand(options.skipCommandExecution === true);
 }
 
 // The panel transcript is auxiliary UI state. Defer its bounded in-memory
@@ -135,7 +136,10 @@ function getThreadDataForMessage(event, Threads) {
 }
 
 function shouldProcessUndoEvent(event) {
-  return event?.isSelf !== true || global.config?.allow_self_anti === true;
+  return listenerPolicy.shouldProcessUndoEvent(
+    event?.isSelf === true,
+    global.config?.allow_self_anti === true
+  );
 }
 
 function resolveMessageModerationSkips(options = {}) {
@@ -144,12 +148,16 @@ function resolveMessageModerationSkips(options = {}) {
 
 function shouldCacheIncomingMessage(event) {
   if (!event) return false;
-  if (event.isSelf !== true) return true;
-  if (event.type !== ThreadType.Group || global.config?.allow_self_anti !== true) return false;
+  const isSelfMessage = event.isSelf === true;
+  const allowed = listenerPolicy.shouldCacheIncomingMessage(
+    isSelfMessage,
+    event.type === ThreadType.Group,
+    global.config?.allow_self_anti === true
+  );
+  if (!allowed || !isSelfMessage) return allowed;
 
-  // In self-test mode cache bot-authored test messages so /antirecall can
-  // restore them. Do not cache Anti-generated notices/media, whose own recall
-  // timers must not be replayed as user content.
+  // Anti-generated notices/media are plugin-specific payloads, so only this
+  // final content-origin check remains in the JS transport adapter.
   try {
     const anti = require("../plugins/commands/anti");
     return !anti?._test?.isAntiGeneratedSelfEcho?.(event, false);
@@ -159,10 +167,10 @@ function shouldCacheIncomingMessage(event) {
 }
 
 function shouldReplayOldMessage(message, reconnectSince) {
-  const rawTimestamp = Number(message?.data?.ts);
-  if (!Number.isFinite(rawTimestamp) || rawTimestamp <= 0) return false;
-  const timestamp = rawTimestamp < 1e12 ? rawTimestamp * 1000 : rawTimestamp;
-  return timestamp >= reconnectSince - 5000;
+  return listenerPolicy.shouldReplayOldMessage(
+    Number(message?.data?.ts),
+    Number(reconnectSince)
+  );
 }
 
 

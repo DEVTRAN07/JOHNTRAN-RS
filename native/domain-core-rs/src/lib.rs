@@ -13,10 +13,12 @@ mod message_cache_queue;
 mod message_cache_store;
 mod thread_queue;
 mod config_service;
+mod listener_policy;
 use job_queue::{job_queue_mutation_json, NativeJobQueueState};
 pub use message_cache_queue::NativeMessageCacheMutationQueue;
 pub use message_cache_store::NativeMessageCacheStore;
 pub use config_service::{config_redact_json, config_validate_json};
+pub use listener_policy::*;
 
 
 #[napi(object)]

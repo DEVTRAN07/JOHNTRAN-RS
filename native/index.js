@@ -320,6 +320,50 @@ function getMenuGroupDiagnostics() {
 let storageSchemaLastError = null;
 let configCoreLastError = null;
 
+let listenerPolicyLastError = null;
+
+function tryListenerPolicyOperation(operation, args = []) {
+  if (!domainCoreNative.ok) {
+    return { used: false, value: null };
+  }
+  const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+  const fn = domainCoreNative.mod[operation] || domainCoreNative.mod[camelName];
+  if (typeof fn !== "function") {
+    listenerPolicyLastError = "Rust listener-policy export is missing: " + operation;
+    return { used: false, value: null };
+  }
+  try {
+    const value = fn(...args);
+    listenerPolicyLastError = null;
+    return { used: true, value };
+  } catch (error) {
+    listenerPolicyLastError = String(error?.stack || error?.message || error);
+    return { used: false, value: null };
+  }
+}
+
+function getListenerPolicyDiagnostics() {
+  const required = [
+    "listener_should_execute_message_command",
+    "listener_should_process_undo_event",
+    "listener_should_cache_incoming_message",
+    "listener_should_replay_old_message"
+  ];
+  const complete = required.every(operation => {
+    const camelName = operation.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+    return typeof domainCoreNative.mod?.[operation] === "function" ||
+      typeof domainCoreNative.mod?.[camelName] === "function";
+  });
+  return {
+    loaded: domainCoreNative.ok,
+    enabled: true,
+    active: domainCoreNative.ok && complete,
+    exports: domainCoreNative.ok ? Object.keys(domainCoreNative.mod || {}) : [],
+    lastError: listenerPolicyLastError,
+    loadError: domainCoreNative.ok ? null : String(domainCoreNative.err?.message || domainCoreNative.err)
+  };
+}
+
 function tryGroupStateOperation(operation, args = []) {
   if (!domainCoreNative.ok) {
     return { used: false, value: null };
@@ -1564,6 +1608,8 @@ const nativeApi = {
   getTlmnServiceDiagnostics,
   tryGhepchuServiceOperation,
   getGhepchuServiceDiagnostics,
+  tryListenerPolicyOperation,
+  getListenerPolicyDiagnostics,
   tryGroupStateOperation,
   getGroupStateDiagnostics,
   tryCommandRegistryOperation,
