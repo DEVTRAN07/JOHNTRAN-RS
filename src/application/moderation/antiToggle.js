@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const { ThreadType } = require("zalo-client");
 const { getGroupAdminState } = require("../../../core/runtime/groupAdmin");
 const { getBotGroupRole } = require("../../../core/runtime/botGroupKey");
+const nativeCore = require("../../../native");
 
 const FEATURES = Object.freeze({
   anticard: { key:"anti_card", label:"chặn gửi danh thiếp", cardLabel:"Anti-Card", detail:"Chặn nội dung danh thiếp / chia sẻ hồ sơ.", usage:"anticard [on/off]" },
@@ -78,7 +79,7 @@ async function sendAntiToggleNotice(api, threadId, type, options = {}) {
   }
 }
 
-async function runAntiToggle(featureName, context = {}) {
+async function runAntiToggleFallback(featureName, context = {}) {
   const spec = FEATURES[featureName];
   if (!spec) throw new Error("Anti feature không hợp lệ");
 
@@ -158,6 +159,98 @@ async function runAntiToggle(featureName, context = {}) {
     enabled,
     detail: spec.detail
   });
+}
+
+
+async function runAntiToggle(featureName, context = {}) {
+  const spec = FEATURES[featureName];
+  if (!spec) throw new Error("Anti feature không hợp lệ");
+
+  const feature = {
+    key: spec.key,
+    flags: Array.isArray(spec.flags) ? spec.flags : [],
+    label: spec.label,
+    cardLabel: spec.cardLabel,
+    detail: spec.detail,
+    usage: spec.usage
+  };
+  const runPlan = (input = {}) => nativeCore.tryCommandCoreOperation(
+    "anti_toggle_command_plan",
+    {
+      featureName,
+      feature,
+      ...input
+    }
+  );
+
+  // Detect an older native binary before any external Zalo/DB work. This keeps
+  // the compatibility path from repeating group-admin API calls.
+  const capability = runPlan({ isGroup: false });
+  if (!capability?.used) return runAntiToggleFallback(featureName, context);
+
+  const api = context.api;
+  const event = context.event || {};
+  const threadId = String(event.threadId || "");
+  const type = event.type;
+  const prefix = global.config?.prefix || "/";
+  const send = message => api.sendMessage({ msg: message }, threadId, type);
+
+  const isGroup = Boolean(threadId) && type === ThreadType.Group;
+  if (!isGroup) {
+    const rejected = runPlan({ threadId, isGroup: false, isGroupAdmin: false });
+    return send(rejected.value?.message || "⚠️ Lệnh này chỉ sử dụng được trong nhóm Zalo.");
+  }
+
+  const requesterId = event.data?.uidFrom;
+  const groupAdminState = await getGroupAdminState(api, threadId, requesterId);
+  const isGroupAdmin = groupAdminState === true;
+  if (!isGroupAdmin) {
+    const rejected = runPlan({
+      threadId, isGroup: true, isGroupAdmin: false, prefix,
+      mode: String(context.args?.[0] || "").trim().toLowerCase()
+    });
+    return send(rejected.value?.message ||
+      "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ này.");
+  }
+
+  const record = await context.Threads.getData(threadId);
+  const data = { ...(record?.data || {}) };
+  const mode = String(context.args?.[0] || "").trim().toLowerCase();
+  const base = {
+    threadId,
+    isGroup: true,
+    isGroupAdmin: true,
+    mode,
+    prefix,
+    data,
+    hasAiKey: Boolean(process.env.OPENAI_API_KEY || process.env.JT_ANTINUDE_OPENAI_API_KEY),
+    botRole: "not_checked"
+  };
+
+  let result = runPlan(base);
+  if (!result?.used) {
+    throw new Error("Rust Anti command planner became unavailable: " +
+      (nativeCore.getCommandCoreDiagnostics?.().lastError || "native command-core is unavailable"));
+  }
+
+  if (result.value?.action === "requires_bot_role") {
+    const botRole = await getBotGroupRole(api, threadId);
+    result = runPlan({ ...base, botRole });
+    if (!result?.used) {
+      throw new Error("Rust Anti command planner failed after bot-role lookup: " +
+        (nativeCore.getCommandCoreDiagnostics?.().lastError || "native command-core is unavailable"));
+    }
+  }
+
+  const plan = result.value || {};
+  if (plan.action === "send") return send(plan.message || "Không thể xử lý thiết lập Anti.");
+  if (plan.action !== "save" || !plan.data || !plan.notice) {
+    throw new Error("Rust Anti command planner returned an invalid result");
+  }
+
+  const save = context.Threads.setDataAndWait || context.Threads.setData;
+  await save.call(context.Threads, threadId, plan.data);
+  return sendAntiToggleNotice(api, threadId, type, plan.notice);
 }
 
 module.exports = { FEATURES, runAntiToggle, sendAntiToggleNotice };
