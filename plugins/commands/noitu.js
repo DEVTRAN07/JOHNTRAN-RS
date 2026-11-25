@@ -194,7 +194,7 @@ function scheduleSoloTurn(api, event, session) {
 
 function isCurrentSoloSession(session) {
   return Boolean(session && session.mode === "solo_bot" &&
-    session.status === "active" && !session.soloFinished &&
+    session.status === "active" &&
     game.get(session.threadId) === session);
 }
 
@@ -217,17 +217,15 @@ async function sendSoloPrompt(api, event, session, msg) {
   return session.lastBotResponse;
 }
 
-function soloScore(session) {
-  return Math.max(0, Number(session?.players?.get(String(session?.humanUid))?.points) || 0);
-}
-
-async function finishSoloTimeout(api, event, session) {
-  if (!session || session.soloFinished || game.get(session.threadId) !== session) return false;
-  if (session.processing) return false;
-  session.soloFinished = true;
+async function finishSoloTimeout(api, event, session, now = Date.now()) {
+  if (!session || game.get(session.threadId) !== session) return false;
+  const finished = game.finishSolo(session.threadId, "timeout", {
+    token: session.soloTurnToken,
+    now
+  });
+  if (!finished?.ok) return false;
   clearSoloTurnTimers(session.threadId);
-  const score = soloScore(session);
-  game.stop(session.threadId);
+  const score = Number(finished.score) || 0;
   await recallSoloLastPrompt(api, session);
   await sendSoloTaggedResult(api, event, session,
     "⏱️ Hết giờ! **-0⭐** phạt.\n" +
@@ -237,12 +235,14 @@ async function finishSoloTimeout(api, event, session) {
   return true;
 }
 
-async function finishSoloLoss(api, event, session, reason = "Bạn đã sai 3 lần.") {
-  if (!session || session.soloFinished || game.get(session.threadId) !== session) return false;
-  session.soloFinished = true;
+async function finishSoloLoss(api, event, session, reason = "Bạn đã sai 3 lần.", outcome = "loss") {
+  if (!session || game.get(session.threadId) !== session) return false;
+  const finished = game.finishSolo(session.threadId, outcome, {
+    maxWrong: SOLO_MAX_WRONG
+  });
+  if (!finished?.ok) return false;
   clearSoloTurnTimers(session.threadId);
-  const score = soloScore(session);
-  game.stop(session.threadId);
+  const score = Number(finished.score) || 0;
   await recallSoloLastPrompt(api, session);
   await sendSoloTaggedResult(api, event, session,
     "❌ " + reason + "\n" +
@@ -600,12 +600,11 @@ async function startSoloBotGame({ api, event }) {
   if (!result.ok) return send(api, event, "⚠️ Nhóm đang có ván Nối Từ. Hãy kết thúc ván hiện tại trước.");
   const session = result.session;
   session.threadType = event.type;
-  session.soloWrongAttempts = 0;
   const openingMeaning = await noituBotAI.getPhraseMeaning(session.currentPhrase.display, { timeoutMs: 700 })
     .catch(() => noituBotAI.getCuratedMeaning(session.currentPhrase.display));
   if (game.get(threadId) !== session || session.status !== "active") return;
   if (!openingMeaning?.definition) {
-    game.stop(threadId);
+    game.finishSolo(threadId, "aborted");
     return send(api, event, "⚠️ Chưa tải được ý nghĩa từ mở màn. Hãy thử lại sau nhé!");
   }
   session.currentMeaning = openingMeaning.definition;
@@ -638,7 +637,8 @@ async function playSoloBotTurn({ api, event, session, Users }) {
 
   if (!isCurrentSoloSession(session)) return true;
   if (!reply || !meaning?.definition) {
-    game.stop(session.threadId);
+    const finished = game.finishSolo(session.threadId, "ai_win");
+    if (!finished?.ok) return true;
     clearSoloTurnTimers(session.threadId);
     const score = await updateNoituScore(Users || defaultUsers, session.humanUid, 5, { botWin: true, mode: "solo" });
     const rewardLine = score
@@ -657,7 +657,8 @@ async function playSoloBotTurn({ api, event, session, Users }) {
   const botResult = game.play(session.threadId, session.botUid, reply.display);
   if (!botResult.ok) {
     if (!isCurrentSoloSession(session)) return true;
-    game.stop(session.threadId);
+    const finished = game.finishSolo(session.threadId, "ai_error");
+    if (!finished?.ok) return true;
     clearSoloTurnTimers(session.threadId);
     await recallSoloLastPrompt(api, session);
     await sendSoloTaggedResult(api, event, session, "🏆 AI gặp lỗi nối từ. Bạn thắng ván này và được +5⭐!");
@@ -686,19 +687,21 @@ async function handleSoloBotText({ api, event, Users, session }) {
 
   const action = content.toLocaleLowerCase("vi-VN");
   if (["lose", "thua"].includes(action)) {
-    await finishSoloLoss(api, event, session, "🏳️ Bạn đã chủ động chịu thua.");
+    await finishSoloLoss(api, event, session, "🏳️ Bạn đã chủ động chịu thua.", "forfeit");
     return true;
   }
   if (["stop", "cancel"].includes(action)) {
+    const finished = game.finishSolo(threadId, "stop");
+    if (!finished?.ok) return true;
     clearSoloTurnTimers(threadId);
-    game.stop(threadId);
     await recallSoloLastPrompt(api, session);
     await send(api, event, "🛑 Đã dừng ván Nối Từ Solo. Không cộng thêm điểm thưởng.");
     return true;
   }
   if (["leave", "out", "quit"].includes(action)) {
+    const finished = game.finishSolo(threadId, "stop");
+    if (!finished?.ok) return true;
     clearSoloTurnTimers(threadId);
-    game.stop(threadId);
     await recallSoloLastPrompt(api, session);
     await send(api, event, "👋 Bạn đã rời ván Solo. Không cộng thêm điểm thưởng.");
     return true;
@@ -1314,7 +1317,9 @@ module.exports.run = async function ({ args = [], api, event, Users, Threads }) 
 
   if (action === "leave") {
     if (game.get(threadId)?.mode === "solo_bot") {
-      game.stop(threadId);
+      const finished = game.finishSolo(threadId, "stop");
+      if (!finished?.ok) return send(api, event, "⚠️ Ván Solo đã kết thúc hoặc không còn hợp lệ.");
+      clearSoloTurnTimers(threadId);
       return send(api, event, "👋 Đã kết thúc ván Solo với AI. Không cộng hoặc trừ điểm.");
     }
     const result = game.leave(threadId, uid);
@@ -1353,7 +1358,13 @@ module.exports.run = async function ({ args = [], api, event, Users, Threads }) 
     const session = game.get(threadId);
     if (!session) return send(api, event, "⚠️ Không có ván nào đang chạy.");
     if (session.ownerId !== uid && !isAdmin(uid)) return send(api, event, "⛔ Chỉ chủ ván hoặc Admin mới được dừng.");
-    game.stop(threadId);
+    if (session.mode === "solo_bot") {
+      const finished = game.finishSolo(threadId, "stop");
+      if (!finished?.ok) return send(api, event, "⚠️ Ván Solo đã kết thúc hoặc không còn hợp lệ.");
+      clearSoloTurnTimers(threadId);
+    } else {
+      game.stop(threadId);
+    }
     return send(api, event, "🛑 Đã dừng game Nối Từ.");
   }
 

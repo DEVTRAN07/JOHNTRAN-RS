@@ -485,3 +485,12 @@ Regression test khóa cả fast filter lẫn danh sách input vẫn phải vào 
 Các service Rust đã sở hữu `add_score`, `leaderboard` và `reset_profile`; tuy nhiên command và Classic event vẫn giữ phép tính JavaScript dự phòng khi N-API lỗi. Các nhánh tính điểm, sắp xếp BXH và reset profile trùng đã được gỡ. Node chỉ đọc User record, gửi snapshot sang Rust rồi ghi lại kết quả Rust trả về. Nếu Rust operation lỗi hoặc trả payload không hợp lệ, thao tác thất bại an toàn và không ghi một profile tự tính bằng JavaScript. Riêng event Classic vẫn gửi thông báo nước đi hợp lệ, đồng thời báo điểm chưa đồng bộ nếu ghi điểm thất bại.
 
 Adapter `noituService.update` cũng đổi sang gửi candidate snapshot sang Rust trước; chỉ sau khi nhận lại session hợp lệ mới cập nhật object mirror hiện tại. Lỗi N-API/response không còn làm cache JavaScript lệch khỏi state Rust. Thêm regression tests cho score/rank/reset Rust failure và lỗi replace. Canvas/card, nội dung phản hồi Zalo, User storage schema và I/O DB không đổi.
+
+
+## Cập nhật 25-11-2026 — Rust xác thực và kết thúc vòng đời Nối Từ Solo
+
+Thêm operation `solo_finish` vào `NoituServiceStore`. Rust xác minh session còn active và đúng mode Solo, kiểm tra outcome hợp lệ, token lượt hiện tại, deadline hết hạn, cờ processing và ngưỡng số lần sai trước khi chuyển session sang `stopped`, ghi `soloFinished/soloOutcome/soloFinishedAt`, lấy điểm người chơi và loại session khỏi store trong cùng một transition. Các outcome được phân loại rõ: timeout, loss, forfeit, stop, ai_win, ai_error và aborted. Timeout không thể kết thúc sớm, callback cũ hoặc lượt đang xử lý không thể đóng nhầm session; loss không thể được xác nhận trước khi đủ số lần sai.
+
+Adapter `noituService.finishSolo` chỉ áp dụng snapshot đã được Rust commit rồi xóa compatibility cache. Plugin không còn tự đặt `soloFinished` hoặc tự quyết định điều kiện thắng/thua; các nhánh timeout, ba lần sai, chịu thua, dừng/rời ván, AI không có đáp án, AI play lỗi và khởi tạo không có nghĩa đều gọi transition Rust. Node tiếp tục giữ timer callback, thu hồi prompt, mention, gửi tin Zalo và cập nhật User store.
+
+Bổ sung Rust unit tests và Node parity tests cho premature loss, stale token, timeout sớm, processing, session removal và các đường kết thúc. Không đổi card/canvas, thông báo, mention hoặc schema dữ liệu.

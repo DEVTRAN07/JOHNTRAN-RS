@@ -330,6 +330,26 @@ function registerSoloMistake(threadId, maxWrong = 3) {
   return response;
 }
 
+function finishSolo(threadId, outcome, options = {}) {
+  const key = String(threadId);
+  const token = Number(options.token);
+  const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
+  const response = invoke("solo_finish", {
+    threadId: key,
+    outcome: String(outcome || ""),
+    maxWrong: Number.isFinite(Number(options.maxWrong)) ? Number(options.maxWrong) : 3,
+    now,
+    ...(Number.isSafeInteger(token) && token >= 0 ? { token } : {})
+  });
+  if (!response?.ok || !response.session || typeof response.session !== "object") {
+    return response;
+  }
+  const current = get(key);
+  const finishedSession = applySession(key, response.session, current);
+  Map.prototype.delete.call(sessions, key);
+  return { ...response, session: finishedSession };
+}
+
 function rankLeaderboard(rows, mode = "all", month = null) {
   const ranked = invoke("leaderboard", {
     rows: Array.isArray(rows) ? rows : [],
@@ -374,4 +394,4 @@ function getNativeDiagnostics() {
   return nativeCore.getNoituServiceDiagnostics();
 }
 
-module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, prepareSoloSubmission, claimSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, addScoreToProfile, resetLeaderboardProfile, sessions, getNativeDiagnostics };
+module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, prepareSoloSubmission, claimSoloTurn, setSoloProcessing, registerSoloMistake, finishSolo, rankLeaderboard, addScoreToProfile, resetLeaderboardProfile, sessions, getNativeDiagnostics };

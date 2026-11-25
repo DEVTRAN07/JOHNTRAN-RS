@@ -572,13 +572,89 @@ impl NoituServiceStore {
                     "session": session
                 }))
             }
+            "solo_finish" => {
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(failure("NO_GAME", None));
+                };
+                if session.get("status").and_then(Value::as_str) != Some("active")
+                    || session.get("mode").and_then(Value::as_str) != Some("solo_bot")
+                {
+                    return Ok(failure("NOT_SOLO_GAME", Some(&session)));
+                }
+
+                let outcome = text_field(&payload, "outcome", "");
+                let allowed = ["timeout", "loss", "forfeit", "stop", "ai_win", "ai_error", "aborted"];
+                if !allowed.contains(&outcome.as_str()) {
+                    return Ok(failure("INVALID_OUTCOME", Some(&session)));
+                }
+
+                if let Some(expected_token) = payload.get("token").and_then(Value::as_i64) {
+                    let actual_token = number_field(&session, "soloTurnToken", 0);
+                    if expected_token != actual_token {
+                        return Ok(failure("STALE_TURN", Some(&session)));
+                    }
+                }
+
+                let now = number_field(&payload, "now", 0);
+                match outcome.as_str() {
+                    "timeout" => {
+                        let Some(ends_at) = session.get("soloTurnEndsAt").and_then(Value::as_i64) else {
+                            return Ok(failure("TURN_NOT_STARTED", Some(&session)));
+                        };
+                        if now < ends_at {
+                            return Ok(failure("TURN_NOT_EXPIRED", Some(&session)));
+                        }
+                        if session.get("processing").and_then(Value::as_bool).unwrap_or(false) {
+                            return Ok(failure("PROCESSING", Some(&session)));
+                        }
+                    }
+                    "loss" => {
+                        let maximum = number_field(&payload, "maxWrong", 3).max(1);
+                        let attempts = number_field(&session, "soloWrongAttempts", 0);
+                        if attempts < maximum {
+                            return Ok(failure("NOT_LOST", Some(&session)));
+                        }
+                    }
+                    "ai_win" | "ai_error" => {
+                        let bot_uid = text_field(&session, "botUid", "");
+                        let turn_uid = text_field(&session, "turnUid", "");
+                        if bot_uid.is_empty() || turn_uid != bot_uid {
+                            return Ok(failure("NOT_AI_TURN", Some(&session)));
+                        }
+                    }
+                    _ => {}
+                }
+
+                let human_uid = text_field(&session, "humanUid", "");
+                let score = session.get("players")
+                    .and_then(Value::as_array)
+                    .and_then(|players| players.iter().find(|player| {
+                        player.get("uid").and_then(Value::as_str) == Some(human_uid.as_str())
+                    }))
+                    .map(|player| number_field(player, "points", 0).max(0))
+                    .unwrap_or(0);
+
+                session["status"] = json!("stopped");
+                session["soloFinished"] = json!(true);
+                session["soloOutcome"] = json!(outcome);
+                session["soloFinishedAt"] = json!(now);
+                session["processing"] = json!(false);
+                self.sessions.remove(&thread_id);
+
+                Ok(json!({
+                    "ok": true,
+                    "outcome": outcome,
+                    "score": score,
+                    "session": session
+                }))
+            }
             "stop" => {
                 let Some(mut session) = self.sessions.remove(&thread_id) else {
                     return Ok(Value::Null);
                 };
                 session["status"] = json!("stopped");
                 Ok(session)
-            }
+            }}
             "get" => Ok(self.sessions.get(&thread_id).cloned().unwrap_or(Value::Null)),
             "list" => Ok(Value::Array(self.sessions.values().cloned().collect())),
             "delete" => Ok(json!(self.sessions.remove(&thread_id).is_some())),
@@ -608,6 +684,110 @@ mod tests {
             "startPhrase": "học sinh",
             "now": 100
         }))
+    }
+
+    fn create_solo(store: &mut NoituServiceStore, thread_id: &str) -> Value {
+        execute(store, "solo_create", json!({
+            "threadId": thread_id,
+            "ownerId": "human",
+            "ownerName": "Human",
+            "botUid": format!("bot:{thread_id}"),
+            "randomValue": 0.0,
+            "now": 100
+        }))
+    }
+
+    #[test]
+    fn solo_finish_rejects_premature_loss_and_commits_only_after_three_mistakes() {
+        let mut store = NoituServiceStore::default();
+        let created = create_solo(&mut store, "solo-finish-loss");
+        assert_eq!(created["ok"], true);
+
+        let premature = execute(&mut store, "solo_finish", json!({
+            "threadId":"solo-finish-loss",
+            "outcome":"loss",
+            "maxWrong":3,
+            "now":200
+        }));
+        assert_eq!(premature["ok"], false);
+        assert_eq!(premature["code"], "NOT_LOST");
+
+        for _ in 0..3 {
+            let mistake = execute(&mut store, "solo_register_mistake", json!({
+                "threadId":"solo-finish-loss",
+                "maxWrong":3
+            }));
+            assert_eq!(mistake["ok"], true);
+        }
+
+        let finished = execute(&mut store, "solo_finish", json!({
+            "threadId":"solo-finish-loss",
+            "outcome":"loss",
+            "maxWrong":3,
+            "now":300
+        }));
+        assert_eq!(finished["ok"], true);
+        assert_eq!(finished["outcome"], "loss");
+        assert_eq!(finished["score"], 0);
+        assert_eq!(finished["session"]["status"], "stopped");
+        assert_eq!(finished["session"]["soloFinished"], true);
+        assert_eq!(execute(&mut store, "get", json!({"threadId":"solo-finish-loss"})), Value::Null);
+    }
+
+    #[test]
+    fn solo_timeout_finish_requires_current_token_expiry_and_no_processing() {
+        let mut store = NoituServiceStore::default();
+        let created = create_solo(&mut store, "solo-finish-timeout");
+        assert_eq!(created["ok"], true);
+        let turn = execute(&mut store, "solo_start_turn", json!({
+            "threadId":"solo-finish-timeout",
+            "now":1000,
+            "durationMs":1000
+        }));
+        let token = turn["token"].as_i64().unwrap();
+
+        let stale = execute(&mut store, "solo_finish", json!({
+            "threadId":"solo-finish-timeout",
+            "outcome":"timeout",
+            "token":token - 1,
+            "now":2000
+        }));
+        assert_eq!(stale["code"], "STALE_TURN");
+
+        let early = execute(&mut store, "solo_finish", json!({
+            "threadId":"solo-finish-timeout",
+            "outcome":"timeout",
+            "token":token,
+            "now":1999
+        }));
+        assert_eq!(early["code"], "TURN_NOT_EXPIRED");
+
+        execute(&mut store, "solo_set_processing", json!({
+            "threadId":"solo-finish-timeout",
+            "processing":true
+        }));
+        let processing = execute(&mut store, "solo_finish", json!({
+            "threadId":"solo-finish-timeout",
+            "outcome":"timeout",
+            "token":token,
+            "now":2000
+        }));
+        assert_eq!(processing["code"], "PROCESSING");
+
+        execute(&mut store, "solo_set_processing", json!({
+            "threadId":"solo-finish-timeout",
+            "processing":false
+        }));
+        let finished = execute(&mut store, "solo_finish", json!({
+            "threadId":"solo-finish-timeout",
+            "outcome":"timeout",
+            "token":token,
+            "now":2000
+        }));
+        assert_eq!(finished["ok"], true);
+        assert_eq!(finished["outcome"], "timeout");
+        assert_eq!(finished["session"]["soloOutcome"], "timeout");
+        assert_eq!(execute(&mut store, "get", json!({"threadId":"solo-finish-timeout"})), Value::Null);
     }
 
     #[test]

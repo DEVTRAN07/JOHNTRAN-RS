@@ -304,9 +304,11 @@ test("Solo timeout applies zero-star penalty and tags the actual player uid", as
     async sendMessage(payload) { sent.push(payload); }
   };
   try {
+    const turn = gameService.beginSoloTurnWithSchedule(threadId, Date.now(), 60_000);
+    assert.equal(turn.ok, true);
     assert.equal(await command._test.finishSoloTimeout(api, {
       threadId, type: 2, data: { uidFrom: "timeout-player", dName: "Timeout Player" }
-    }, session), true);
+    }, session, turn.endsAt), true);
     assert.equal(gameService.get(threadId), null);
     assert.equal(undoCalls.length, 1);
     assert.match(sent[0].msg, /Hết giờ/);
@@ -787,4 +789,21 @@ test("idle groups skip Nối Từ event handling, active sessions are detected",
   } finally {
     gameService.sessions.delete("active-noitu-group");
   }
+});
+
+
+test("Solo three-strike and timeout completion use Rust finish state transitions", () => {
+  const threadId = "solo-finish-command-contract-" + Date.now();
+  const session = command._test.createSoloBotSession(threadId, "human", "Human", () => 0).session;
+  assert.equal(command._test.isCurrentSoloSession(session), true);
+  const notLost = gameService.finishSolo(threadId, "loss");
+  assert.equal(notLost.code, "NOT_LOST");
+  [1, 2].forEach(() => gameService.registerSoloMistake(threadId, 3));
+  assert.equal(command._test.isCurrentSoloSession(session), true);
+  gameService.registerSoloMistake(threadId, 3);
+  const finished = gameService.finishSolo(threadId, "loss");
+  assert.equal(finished.ok, true);
+  assert.equal(finished.session.status, "stopped");
+  assert.equal(command._test.isCurrentSoloSession(session), false);
+  assert.equal(gameService.get(threadId), null);
 });

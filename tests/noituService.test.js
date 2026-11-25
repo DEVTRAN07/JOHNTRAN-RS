@@ -296,3 +296,43 @@ test("Rust Nối Từ service creates the complete Solo session and rejects dupl
   game.stop(threadId);
   assert.equal(game.get(threadId), null);
 });
+
+
+test("Rust Nối Từ solo finish owns loss, timeout, token checks and session removal", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ service addon is not built or has been explicitly disabled");
+    return;
+  }
+
+  const lossId = "noitu-solo-finish-loss-" + Date.now();
+  const lost = game.createSoloSession(lossId, "human", "Human", { random: () => 0, now: 100 });
+  assert.equal(lost.ok, true);
+  const premature = game.finishSolo(lossId, "loss", { now: 200 });
+  assert.equal(premature.ok, false);
+  assert.equal(premature.code, "NOT_LOST");
+  [1, 2, 3].forEach(() => game.registerSoloMistake(lossId, 3));
+  const loss = game.finishSolo(lossId, "loss", { now: 300 });
+  assert.equal(loss.ok, true);
+  assert.equal(loss.outcome, "loss");
+  assert.equal(loss.session.soloFinished, true);
+  assert.equal(game.get(lossId), null);
+
+  const timeoutId = "noitu-solo-finish-timeout-" + Date.now();
+  const timed = game.createSoloSession(timeoutId, "human", "Human", { random: () => 0, now: 100 });
+  assert.equal(timed.ok, true);
+  const turn = game.beginSoloTurnWithSchedule(timeoutId, 1_000, 1_000);
+  const stale = game.finishSolo(timeoutId, "timeout", { token: turn.token - 1, now: 2_000 });
+  assert.equal(stale.code, "STALE_TURN");
+  const early = game.finishSolo(timeoutId, "timeout", { token: turn.token, now: 1_999 });
+  assert.equal(early.code, "TURN_NOT_EXPIRED");
+  game.setSoloProcessing(timeoutId, true);
+  const processing = game.finishSolo(timeoutId, "timeout", { token: turn.token, now: 2_000 });
+  assert.equal(processing.code, "PROCESSING");
+  game.setSoloProcessing(timeoutId, false);
+  const timeout = game.finishSolo(timeoutId, "timeout", { token: turn.token, now: 2_000 });
+  assert.equal(timeout.ok, true);
+  assert.equal(timeout.outcome, "timeout");
+  assert.equal(timeout.session.soloOutcome, "timeout");
+  assert.equal(game.get(timeoutId), null);
+});
