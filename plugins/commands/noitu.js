@@ -734,12 +734,12 @@ async function handleSoloBotText({ api, event, Users, session }) {
   }
 
   const submittedAt = Date.now();
-  const turnState = game.checkSoloTurn(threadId, session.soloTurnToken, submittedAt);
+  const turnState = game.claimSoloTurn(threadId, session.soloTurnToken, submittedAt);
   if (turnState.current && turnState.expired) {
     await finishSoloTimeout(api, event, session);
     return true;
   }
-  if (!turnState.current || turnState.processing) return true;
+  if (!turnState.claimed) return true;
 
   const phrase = noituEngine.parsePhrase(content);
   if (!phrase) {
@@ -759,7 +759,6 @@ async function handleSoloBotText({ api, event, Users, session }) {
     return registerSoloMistake(api, event, session, "Cụm từ này đã được dùng rồi.");
   }
 
-  if (!game.setSoloProcessing(threadId, true)) return true;
   try {
     const meaning = await noituBotAI.getPhraseMeaning(phrase.display, { timeoutMs: 700 });
     if (game.get(threadId) !== session || session.status !== "active") return true;

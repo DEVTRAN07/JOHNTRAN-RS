@@ -357,6 +357,51 @@ impl NoituServiceStore {
                 }))
             }
             "solo_set_processing" => {
+            "solo_claim_turn" => {
+                let expected_token = number_field(&payload, "token", -1);
+                let now = number_field(&payload, "now", 0);
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(json!({
+                        "ok": true, "current": false, "expired": false,
+                        "remainingMs": 0, "processing": false
+                    }));
+                };
+                let current = session.get("status").and_then(Value::as_str) == Some("active")
+                    && session.get("mode").and_then(Value::as_str) == Some("solo_bot")
+                    && number_field(&session, "soloTurnToken", 0) == expected_token
+                    && expected_token >= 0;
+                let deadline = session.get("soloTurnEndsAt").and_then(Value::as_i64)
+                    .or_else(|| payload.get("legacyEndsAt").and_then(Value::as_i64));
+                let remaining_ms = deadline
+                    .map(|deadline| deadline.saturating_sub(now).max(0))
+                    .unwrap_or(i64::MAX);
+                let expired = current && deadline.is_some() && remaining_ms == 0;
+                let already_processing = session.get("processing").and_then(Value::as_bool).unwrap_or(false);
+                let claimed = current && !expired && !already_processing;
+                if claimed {
+                    session["processing"] = json!(true);
+                    let wrong_attempts = number_field(&session, "soloWrongAttempts", 0)
+                        .max(number_field(&payload, "legacyWrongAttempts", 0));
+                    session["soloWrongAttempts"] = json!(wrong_attempts);
+                    if session.get("soloTurnEndsAt").and_then(Value::as_i64).is_none() {
+                        if let Some(deadline) = payload.get("legacyEndsAt").and_then(Value::as_i64) {
+                            session["soloTurnEndsAt"] = json!(deadline);
+                        }
+                    }
+                    self.save(session.clone());
+                }
+                Ok(json!({
+                    "ok": claimed,
+                    "current": current,
+                    "expired": expired,
+                    "remainingMs": if current { remaining_ms } else { 0 },
+                    "processing": current && (already_processing || claimed),
+                    "claimed": claimed,
+                    "token": number_field(&session, "soloTurnToken", 0),
+                    "session": if claimed { Some(session) } else { None }
+                }))
+            }
+
                 let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
                     return Ok(failure("NO_GAME", None));
                 };

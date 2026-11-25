@@ -140,7 +140,37 @@ test("Rust Nối Từ service owns Solo turn deadlines, stale timer tokens, proc
 });
 
 
-test("Rust Nối Từ service creates the complete Solo session atomically", t => {
+test("Rust Nối Từ service creates the complete Solo session atomically", t => {test("Rust Nối Từ claims a Solo turn atomically and rejects duplicate claims", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "noitu-solo-claim-" + Date.now();
+  const created = game.createSoloSession(threadId, "human", "Human", { random: () => 0, now: 100 });
+  assert.equal(created.ok, true);
+  const turn = game.beginSoloTurnWithSchedule(threadId, 100, 60_000);
+  assert.equal(turn.ok, true);
+  const first = game.claimSoloTurn(threadId, turn.token, 101);
+  assert.equal(first.current, true);
+  assert.equal(first.claimed, true);
+  assert.equal(first.processing, true);
+  const duplicate = game.claimSoloTurn(threadId, turn.token, 102);
+  assert.equal(duplicate.current, true);
+  assert.equal(duplicate.claimed, false);
+  assert.equal(duplicate.processing, true);
+  const stale = game.claimSoloTurn(threadId, turn.token - 1, 102);
+  assert.equal(stale.current, false);
+  assert.equal(stale.claimed, false);
+  game.setSoloProcessing(threadId, false);
+  const expired = game.claimSoloTurn(threadId, turn.token, 60_100);
+  assert.equal(expired.current, true);
+  assert.equal(expired.expired, true);
+  assert.equal(expired.claimed, false);
+  game.stop(threadId);
+});
+
+
   const diagnostics = game.getNativeDiagnostics?.();
   if (!diagnostics?.active) {
     t.skip("Rust Nối Từ service addon is not built or has been explicitly disabled");

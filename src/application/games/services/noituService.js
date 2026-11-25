@@ -229,6 +229,28 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     });
   }
 
+  function claimSoloTurn(threadId, token, now = Date.now()) {
+    const key = String(threadId);
+    const session = get(key);
+    const legacyWrongAttempts = session?.soloWrongAttempts != null &&
+      Number.isFinite(Number(session.soloWrongAttempts))
+      ? Number(session.soloWrongAttempts)
+      : undefined;
+    const legacyEndsAt = session?.soloTurnEndsAt != null &&
+      Number.isFinite(Number(session.soloTurnEndsAt))
+      ? Number(session.soloTurnEndsAt)
+      : undefined;
+    const response = invoke("solo_claim_turn", {
+      threadId: key,
+      token: Number(token),
+      now,
+      ...(legacyWrongAttempts !== undefined ? { legacyWrongAttempts } : {}),
+      ...(legacyEndsAt !== undefined ? { legacyEndsAt } : {})
+    });
+    if (response?.session) applySession(key, response.session);
+    return response;
+  }
+
   function setSoloProcessing(threadId, processing) {
     const key = String(threadId);
     const session = get(key);
@@ -310,7 +332,7 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return nativeCore.getNoituServiceDiagnostics();
   }
 
-  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, addScoreToProfile, resetLeaderboardProfile, sessions, getNativeDiagnostics };
+  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, claimSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, addScoreToProfile, resetLeaderboardProfile, sessions, getNativeDiagnostics };
 } else {
 "use strict";
 
@@ -497,6 +519,6 @@ function registerSoloMistake(threadId, maxWrong = 3) {
     session
   };
 }
-module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, setSoloProcessing, registerSoloMistake, sessions };
+module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, claimSoloTurn, setSoloProcessing, registerSoloMistake, sessions };
 
 }
