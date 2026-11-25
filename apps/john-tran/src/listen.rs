@@ -22,7 +22,7 @@ use commands::metrics::{merge_topchat_counts, TopchatPending};
 use commands::syscmds::vietnam_date_key_now;
 use commands::EventFields;
 use router::{Reply, Router};
-use zalo::{parse_message_event, ZaloBot, ZaloEvent as ListenerEvent};
+use zalo::{expand_group_messages, parse_message_event, ZaloBot, ZaloEvent as ListenerEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -78,7 +78,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
     let audit_clock = Instant::now();
     let mut consecutive_failures = 0u32;
     let mut last_event = Instant::now();
-    let mut processed: HashSet<String> = HashSet::new();
+    let mut processed = HashSet::new();
     // Đếm topchat trong bộ nhớ (port phần "pending" của JS
     // topchatCounter): tin nhóm đã qua dedup chỉ cộng vào RAM, tick
     // dưới đây flush gộp vào ThreadStore — KHÔNG ghi store theo từng
@@ -156,24 +156,18 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                             println!("[listen] Lỗi: {msg}");
                         }
                         ListenerEvent::Message(_) | ListenerEvent::GroupMessage(_) => {
-                            // Payload thô để rút mentions/quote (1 lần, tại đây).
-                            // Router nhận qua handle_command rồi dựng CmdCtx
-                            // bằng commands::CmdCtx::new(..., event_fields).
-                            let raw_value: Option<&serde_json::Value> = match &event {
-                                ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => {
-                                    Some(v)
-                                }
-                                _ => None,
-                            };
-                            if let Some((thread_id, uid_from, text, is_group, cli_msg_id)) =
-                                parse_message_event(&event)
-                            {
+                            for event in expand_group_messages(event, &bot.uid) {
+                                let Some((thread_id, uid_from, text, is_group, cli_msg_id)) =
+                                    parse_message_event(&event) else { continue };
+                                let raw = match &event {
+                                    ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
+                                    _ => continue,
+                                };
                                 // Dedup cliMsgId như JS cũ.
-                                if let Some(id) = cli_msg_id.clone() {
-                                    if processed.contains(&id) {
+                                if let Some(id) = cli_msg_id {
+                                    if !processed.insert((thread_id.clone(), id)) {
                                         continue;
                                     }
-                                    processed.insert(id);
                                     if processed.len() > 1000 {
                                         if let Some(first) = processed.iter().next().cloned() {
                                             processed.remove(&first);
@@ -197,7 +191,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                         &today,
                                     );
                                 }
-                                if let ListenerEvent::GroupMessage(raw) = &event {
+                                if is_group {
                                     if let Some(rule) = router.observe_group_message(
                                         &thread_id, raw, &bot.uid, audit_clock.elapsed().as_millis() as u64,
                                     ).await {
@@ -220,10 +214,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                 // Rút mentions / quote / quoted_uid 1 lần từ
                                 // event thô (parseQuote + extractMentions của
                                 // JS: commands::parse_event_fields).
-                                let event_fields: EventFields = match raw_value {
-                                    Some(v) => commands::parse_event_fields(v, &text),
-                                    None => EventFields::default(),
-                                };
+                                let event_fields: EventFields = commands::parse_event_fields(raw, &text);
                                 // 1) Lệnh có prefix.
                                 let prefix = cfg.prefix.clone();
                                 let reply = if text_trim.starts_with(&prefix) {

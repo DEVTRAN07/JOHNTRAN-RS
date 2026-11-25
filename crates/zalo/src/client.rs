@@ -1298,6 +1298,50 @@ impl ZaloBot {
     }
 }
 
+/// SDK trả nguyên frame 521; mỗi phần tử `groupMsgs` có nhóm riêng ở `idTo`.
+pub fn expand_group_messages(event: ListenerEvent, bot_id: &str) -> Vec<ListenerEvent> {
+    let ListenerEvent::GroupMessage(mut raw) = event else { return vec![event] };
+    let batch = if raw.get("groupMsgs").is_some() {
+        raw.get_mut("groupMsgs")
+    } else {
+        raw.pointer_mut("/data/groupMsgs")
+    };
+    let rows = match batch {
+        Some(Value::Array(rows)) => std::mem::take(rows),
+        Some(_) => return vec![],
+        None => {
+            if raw.get("idTo").is_none() || raw.get("threadId").is_some() {
+                return vec![ListenerEvent::GroupMessage(raw)];
+            }
+            vec![raw]
+        }
+    };
+    fn id(value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Number(n) if n.is_u64() => Some(n.to_string()),
+            _ => None,
+        }
+    }
+    rows.into_iter().filter_map(|mut data| {
+        if data.get("content").and_then(|v| v.get("deleteMsg")).is_some() {
+            return None; // Thu hồi không phải tin nhắn mới.
+        }
+        let thread_id = id(data.get("idTo")?)?;
+        let sender = id(data.get("uidFrom")?)?;
+        let is_self = sender == "0";
+        data["uidFrom"] = Value::String(if is_self { bot_id.to_owned() } else { sender });
+        for key in ["cliMsgId", "msgId"] {
+            if let Some(n) = data.get(key).and_then(Value::as_u64) {
+                data[key] = Value::String(n.to_string());
+            }
+        }
+        Some(ListenerEvent::GroupMessage(serde_json::json!({
+            "threadId": thread_id, "isSelf": is_self, "data": data
+        })))
+    }).collect()
+}
+
 /// Trích thread_id và text từ event Message/GroupMessage (payload thô Value).
 /// Trả (thread_id, uid_from, text, is_group, cli_msg_id) nếu parse được.
 pub fn parse_message_event(event: &ListenerEvent) -> Option<(String, String, String, bool, Option<String>)> {

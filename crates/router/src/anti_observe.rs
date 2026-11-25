@@ -98,6 +98,30 @@ mod tests {
         router.thread_store.set_data("off", &off).await.unwrap();
         router.load_observation_settings().await.unwrap();
         let snapshot = store.all().await.unwrap();
+        let batch = zalo::ZaloEvent::GroupMessage(json!({"groupMsgs": [
+            {"idTo":"on", "uidFrom":"7", "cliMsgId":1, "content":"https://example.org"},
+            {"uidFrom":"7", "content":"no group"},
+            {"idTo":"on", "uidFrom":"7", "content":{"deleteMsg":{}}},
+            {"idTo":"off", "uidFrom":"0", "cliMsgId":1, "content":"https://example.org"}
+        ]}));
+        let mut matches = vec![];
+        for event in zalo::expand_group_messages(batch, "bot") {
+            let (group, sender, _, is_group, cli) = zalo::parse_message_event(&event).unwrap();
+            assert!(is_group);
+            assert_eq!(cli.as_deref(), Some("1"));
+            let zalo::ZaloEvent::GroupMessage(raw) = event else {
+                panic!("expected group")
+            };
+            let rule = router.observe_group_message(&group, &raw, "bot", 0).await;
+            matches.push((group, sender, rule));
+        }
+        assert_eq!(
+            matches,
+            [
+                ("on".into(), "7".into(), Some("anti_link".into())),
+                ("off".into(), "bot".into(), None),
+            ]
+        );
         let message = |group: &str| {
             json!({"threadId": group, "data": {
                 "uidFrom": "sender", "msgType": "chat.text", "content": "https://example.org/private"
