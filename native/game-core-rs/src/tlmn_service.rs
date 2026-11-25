@@ -1606,6 +1606,17 @@ impl TlmnServiceStore {
     pub fn execute(&mut self, operation: &str, payload: Value) -> Result<Value, String> {
         let thread_id = text(&payload, "threadId");
         match operation {
+            "calculate_leftover_penalty" | "calculate_dead_weapon_penalty" => {
+                let cards = cards_from_value(payload.get("cards").unwrap_or(&Value::Null));
+                let bet = integer(&payload, "bet", 5_000).max(1);
+                let include_ordinary = operation == "calculate_leftover_penalty";
+                Ok(json!(leftover_penalty(&cards, bet, include_ordinary)))
+            }
+            "calculate_settlement" => {
+                let room = payload.get("room").cloned().unwrap_or(Value::Null);
+                let calculated_at = integer(&payload, "now", 0);
+                Ok(calculate_settlement(&room, calculated_at))
+            }
             "create" => {
                 let owner = player_from_value(payload.get("owner").unwrap_or(&Value::Null));
                 if thread_id.is_empty() || text(&owner, "uid").is_empty() {

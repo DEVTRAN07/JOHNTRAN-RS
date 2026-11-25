@@ -490,6 +490,32 @@ function createTlmnRustAdapter(legacy, nativeCore) {
       .map(snapshot);
   }
 
+  function calculateSettlement(roomOrThreadId) {
+    const room = roomOrThreadId && typeof roomOrThreadId === "object"
+      ? roomOrThreadId
+      : get(roomOrThreadId);
+    if (!room) return null;
+    if (room.threadId) syncRoom(room);
+    return invoke("calculate_settlement", {
+      room: toWireRoom(room),
+      now: Date.now()
+    });
+  }
+
+  function calculateLeftoverPenalty(cards, bet) {
+    return Number(invoke("calculate_leftover_penalty", {
+      cards: Array.isArray(cards) ? cards : [],
+      bet: Math.max(1, Math.floor(Number(bet) || 5_000))
+    })) || 0;
+  }
+
+  function calculateDeadWeaponPenalty(cards, bet) {
+    return Number(invoke("calculate_dead_weapon_penalty", {
+      cards: Array.isArray(cards) ? cards : [],
+      bet: Math.max(1, Math.floor(Number(bet) || 5_000))
+    })) || 0;
+  }
+
   function watchTurn(threadId, callback, timeoutMs = legacy.MOVE_TIMEOUT_MS || 60_000) {
     const key = String(threadId || "");
     clearTimer(key);
@@ -592,6 +618,9 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     serialize,
     restore,
     listActive,
+    calculateSettlement,
+    calculateLeftoverPenalty,
+    calculateDeadWeaponPenalty,
     getNativeDiagnostics: diagnostics
   };
 }
