@@ -737,7 +737,7 @@ mod tests {
         });
         let base = json!({
             "featureName":"antilink",
-            "feature":feature,
+            "feature":feature.clone(),
             "threadId":"g1",
             "isGroup":true,
             "isGroupAdmin":true,
