@@ -235,9 +235,7 @@ impl Router {
         let thread_store = ThreadStore {
             store: Store {
                 backend: match &store.backend {
-                    store::StoreBackend::Json(p) => {
-                        store::StoreBackend::Json(p.clone())
-                    }
+                    store::StoreBackend::Json(p) => store::StoreBackend::Json(p.clone()),
                     store::StoreBackend::Supabase(c) => {
                         store::StoreBackend::Supabase(c.clone())
                     }

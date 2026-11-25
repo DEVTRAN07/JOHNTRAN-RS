@@ -22,14 +22,18 @@ pub enum StoreError { #[error("io: {0}")] Io(#[from] std::io::Error), #[error("j
 // restart mà không báo lỗi. Giờ SupabaseClient gọi PostgREST thật,
 // set()/delete() chỉ Ok khi remote đã nhận.
 pub enum StoreBackend {
-    Json(String),
+    Json(Arc<json::JsonStore>),
     Supabase(Arc<supabase::SupabaseClient>),
 }
 
 pub struct Store { pub backend: StoreBackend }
 
 impl Store {
-    pub fn new_json(path: &str) -> Self { Self { backend: StoreBackend::Json(path.to_string()) } }
+    pub fn new_json(path: &str) -> Self {
+        Self {
+            backend: StoreBackend::Json(Arc::new(json::JsonStore::new(path))),
+        }
+    }
     pub fn new_supabase(url: &str, key: &str) -> Self {
         Self {
             backend: StoreBackend::Supabase(Arc::new(supabase::SupabaseClient::new(url, key))),
@@ -48,25 +52,25 @@ impl Store {
 
     pub async fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
         match &self.backend {
-            StoreBackend::Json(p) => crate::json::get(p, key).await,
+            StoreBackend::Json(p) => p.get(key).await,
             StoreBackend::Supabase(client) => client.get(key).await,
         }
     }
     pub async fn set(&self, key: &str, value: &str) -> Result<(), StoreError> {
         match &self.backend {
-            StoreBackend::Json(p) => crate::json::set(p, key, value).await,
+            StoreBackend::Json(p) => p.set(key, value).await,
             StoreBackend::Supabase(client) => client.set(key, value).await,
         }
     }
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
         match &self.backend {
-            StoreBackend::Json(p) => crate::json::delete(p, key).await,
+            StoreBackend::Json(p) => p.delete(key).await,
             StoreBackend::Supabase(client) => client.delete(key).await,
         }
     }
     pub async fn all(&self) -> Result<HashMap<String, String>, StoreError> {
         match &self.backend {
-            StoreBackend::Json(p) => crate::json::all(p).await,
+            StoreBackend::Json(p) => p.all().await,
             StoreBackend::Supabase(client) => client.all().await,
         }
     }
