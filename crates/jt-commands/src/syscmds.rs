@@ -29,7 +29,7 @@
 //! - `welcome`: công tắc `event_welcome` của JS map sang field `welcome`
 //!   của `ThreadData` (chưa có field `event_welcome`/`event_goodbye` riêng).
 
-use crate::{CmdCtx, CmdReply};
+use crate::{CmdCtx, CmdReply, Mention};
 use jt_store::ThreadData;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -77,12 +77,8 @@ pub const WELCOME_ALIASES: &[&str] = &["wel"];
 pub const WELCOME_ROLE: u8 = 2;
 pub const WELCOME_COOLDOWN_SECS: u64 = 2;
 
-/// Một lượt tag/mention trong tin nhắn (router trích từ event Zalo).
-#[derive(Debug, Clone, Default)]
-pub struct Mention {
-    pub uid: String,
-    pub name: String,
-}
+// `Mention` (uid + tên + vị trí UTF-16) định nghĩa ở `lib.rs` — dùng chung
+// cho mọi lệnh (id/card lấy uid/name; pos/len dùng khi cần cắt tên từ text).
 
 // ---------------------------------------------------------------------------
 // Helper dùng chung
@@ -1914,6 +1910,9 @@ mod tests {
             thread_store,
             bot: None,
             started_at: std::time::Instant::now(),
+            mentions: vec![],
+            quoted: None,
+            quoted_uid: None,
         }
     }
 
@@ -1940,8 +1939,8 @@ mod tests {
     #[test]
     fn id_mentions_va_mac_dinh() {
         let ms = plan_id_mentions(&[
-            Mention { uid: "1".into(), name: "An".into() },
-            Mention { uid: "2".into(), name: "".into() },
+            Mention { uid: "1".into(), name: "An".into(), ..Default::default() },
+            Mention { uid: "2".into(), name: "".into(), ..Default::default() },
         ]);
         let text = match ms {
             Some(IdOutcome::Text(t)) => t,

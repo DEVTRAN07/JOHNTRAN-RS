@@ -2442,3 +2442,593 @@ pub fn admin_cmd_step(
         },
     }
 }
+
+#[cfg(test)]
+mod cmd_events_admin_tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn thread_data() -> ThreadData {
+        ThreadData::default()
+    }
+
+    // --- registry ---
+
+    #[test]
+    fn registry_du_64_lenh_va_tim_dung() {
+        assert_eq!(COMMAND_REGISTRY.len(), 64);
+        let names: Vec<&str> = COMMAND_REGISTRY.iter().map(|c| c.name).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(names.len(), sorted.len(), "trùng tên lệnh");
+        // Tra theo tên, alias, không phân biệt hoa thường.
+        assert_eq!(find_command("cmd").unwrap().name, "command");
+        assert_eq!(find_command("command").unwrap().name, "command");
+        assert_eq!(find_command("tinhtrang").unwrap().name, "status");
+        assert_eq!(find_command("RS").unwrap().name, "restart");
+        assert_eq!(find_command("hôn").unwrap().name, "hon");
+        assert!(find_command("khong-co-lenh-nay").is_none());
+        assert!(find_command("").is_none());
+        // scl/stk là 2 lệnh đặc biệt không có config chuẩn.
+        assert_eq!(find_command("scl").unwrap().category, "Nhạc");
+        assert_eq!(find_command("stk").unwrap().version, "2.0.0");
+    }
+
+    #[test]
+    fn normalize_folder_bo_dau_dung() {
+        assert_eq!(normalize_folder("Hệ Thống"), "hethong");
+        assert_eq!(normalize_folder("Tiện ích"), "tienich");
+        assert_eq!(normalize_folder("Quản lý nhóm"), "quanlynhom");
+        assert_eq!(normalize_folder("Nhạc"), "nhac");
+        assert_eq!(normalize_folder("MyBot"), "mybot");
+    }
+
+    #[test]
+    fn menu_group_dung_js_fallback() {
+        let status = find_command("status").unwrap();
+        assert_eq!(menu_group_for_command(status), Some("bot"));
+        let menu = find_command("menu").unwrap();
+        assert_eq!(menu_group_for_command(menu), None);
+        assert_eq!(
+            menu_group_for_command(find_command("scl").unwrap()),
+            Some("music")
+        );
+        assert_eq!(
+            menu_group_for_command(find_command("girl").unwrap()),
+            Some("hidden")
+        );
+        assert_eq!(
+            menu_group_for_command(find_command("caro").unwrap()),
+            Some("game")
+        );
+        assert_eq!(
+            menu_group_for_command(find_command("topchat").unwrap()),
+            Some("tools")
+        );
+        assert_eq!(
+            menu_group_for_command(find_command("welcome").unwrap()),
+            Some("manager")
+        );
+        assert_eq!(
+            menu_group_for_command(find_command("update").unwrap()),
+            Some("admin")
+        );
+    }
+
+    #[test]
+    fn collect_menu_groups_admin_thay_du_63_lenh() {
+        // 64 lệnh trừ "menu" (menuGroupForCommand trả null) = 63.
+        // LƯU Ý: ảnh menu thật của user hiện 64 lệnh, ADMIN 9 — bản
+        // fallback JS cho ADMIN 8; chênh 1 lệnh này cần đối chiếu với
+        // native core (menu_group_build_index) khi có điều kiện.
+        let groups = collect_menu_groups(true, false);
+        let total: usize = groups.iter().map(|g| g.count).sum();
+        assert_eq!(total, 63);
+        let count = |slug: &str| {
+            groups
+                .iter()
+                .find(|g| g.group.slug == slug)
+                .map(|g| g.count)
+                .unwrap_or(0)
+        };
+        assert_eq!(count("info"), 2);
+        assert_eq!(count("public"), 6);
+        assert_eq!(count("music"), 2);
+        assert_eq!(count("game"), 4);
+        assert_eq!(count("tools"), 4);
+        assert_eq!(count("anti"), 24);
+        assert_eq!(count("manager"), 3);
+        assert_eq!(count("admin"), 8);
+        assert_eq!(count("bot"), 6);
+        assert_eq!(count("hidden"), 4);
+        assert_eq!(count("test"), 0);
+        // Người thường chỉ thấy lệnh role 0.
+        let pub_groups = collect_menu_groups(false, false);
+        let pub_total: usize = pub_groups.iter().map(|g| g.count).sum();
+        assert!(pub_total < 63);
+        assert!(pub_groups.iter().all(|g| g
+            .commands
+            .iter()
+            .all(|c| c.role == 0)));
+    }
+
+    #[test]
+    fn cmd_list_text_dung_format_js() {
+        let text = cmd_list_text("/", true, false);
+        assert!(text.starts_with("JOHNTRAN · COMMAND CENTER\n"));
+        assert!(text.contains("📂 Anti · 24 lệnh · /anti"));
+        assert!(text.contains("📂 Bot · 6 lệnh · /bot"));
+        assert!(text.ends_with("Tổng: 63 lệnh"));
+    }
+
+    #[test]
+    fn cmd_folders_text_dung_format_js() {
+        let text = cmd_folders_text("/", "JOHNTRAN", "4.0.0", true, false);
+        assert!(text.contains("╭━━━〔 JOHNTRAN · TOÀN BỘ LỆNH 〕━━━╮"));
+        assert!(text.contains("│ 11 thư mục · 64 lệnh"));
+        assert!(text.contains("│ 〔🎵 Nhạc · 2〕"));
+        assert!(text.contains(
+            "│   • /scl <từ khóa | số thứ tự | next> — Tìm và tải nhạc từ SoundCloud"
+        ));
+        assert!(text.ends_with("JOHNTRAN · v4.0.0"));
+    }
+
+    #[test]
+    fn cmd_info_text_dung_format_js() {
+        let text = cmd_info_text("status", "/");
+        assert!(text.contains("Tên: status"));
+        assert!(text.contains("Nhóm menu: bot"));
+        assert!(text.contains("Quyền: 0"));
+        assert!(text.contains("Cú pháp: /status"));
+        assert!(text.contains("Phiên bản: 2.1.0"));
+        // "menu" không thuộc nhóm nào → JS in "null".
+        assert!(cmd_info_text("menu", "/").contains("Nhóm menu: null"));
+        assert_eq!(
+            cmd_info_text("xyz-khong-co", "/"),
+            "Không tìm thấy lệnh: xyz-khong-co"
+        );
+        assert_eq!(cmd_info_text("", "/"), "Dùng: /cmd info <tên lệnh>");
+        // usage rỗng thì dùng tên lệnh (như JS `usage || name`).
+        assert!(cmd_info_text("menu", "/").contains("Cú pháp: /menu"));
+    }
+
+    #[test]
+    fn cmd_step_cac_nhanh() {
+        // list / folders / info / help.
+        match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+            AdminStep::Reply(t) => assert!(t.contains("Tổng: 63 lệnh")),
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+            AdminStep::Reply(t) => assert!(t.contains("Tên: lyric")),
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(&[], "/", "JOHNTRAN", "4.0.0", true, false) {
+            AdminStep::Reply(t) => assert!(t.contains("COMMAND CENTER")),
+            other => panic!("sai bước: {other:?}"),
+        }
+        // load/reload/unload: kiểm tra guard đúng JS, cuối cùng báo
+        // không hỗ trợ nạp lại lúc chạy trong bản Rust.
+        match cmd_step(
+            &args(&["load", "status"]),
+            "/",
+            "JOHNTRAN",
+            "4.0.0",
+            true,
+            false,
+        ) {
+            AdminStep::Reply(t) => assert!(t.contains("không hỗ trợ nạp lại lệnh lúc chạy")),
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(
+            &args(&["load", "xyz-khong-co"]),
+            "/",
+            "JOHNTRAN",
+            "4.0.0",
+            true,
+            false,
+        ) {
+            AdminStep::Reply(t) => {
+                assert_eq!(t, "Không tìm thấy plugins/commands/xyz-khong-co.js")
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(
+            &args(&["load", ""]),
+            "/",
+            "JOHNTRAN",
+            "4.0.0",
+            true,
+            false,
+        ) {
+            AdminStep::Reply(t) => assert_eq!(t, "Dùng: /cmd load <tên file lệnh>"),
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(
+            &args(&["unload", "xyz-khong-co"]),
+            "/",
+            "JOHNTRAN",
+            "4.0.0",
+            true,
+            false,
+        ) {
+            AdminStep::Reply(t) => assert_eq!(t, "Lệnh chưa được tải: xyz-khong-co"),
+            other => panic!("sai bước: {other:?}"),
+        }
+    }
+
+    // --- events ---
+
+    #[test]
+    fn events_chan_chat_rieng_va_the_trang_thai() {
+        match events_step(false, "1", &thread_data(), &[], "/") {
+            AdminStep::Reply(t) => assert_eq!(t, "Lệnh chỉ dùng trong nhóm."),
+            other => panic!("sai bước: {other:?}"),
+        }
+        // Không args → thẻ trạng thái.
+        match events_step(true, "1", &thread_data(), &[], "/") {
+            AdminStep::RenderEventsStatusCard { spec } => {
+                assert_eq!(spec["type"], "events");
+                assert_eq!(spec["mode"], "status");
+                assert_eq!(spec["events"].as_array().unwrap().len(), 4);
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // Tên lạ cũng về thẻ trạng thái như JS.
+        match events_step(true, "1", &thread_data(), &args(&["xyz"]), "/") {
+            AdminStep::RenderEventsStatusCard { .. } => {}
+            other => panic!("sai bước: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn events_bat_tat_dung_text_js() {
+        match events_step(true, "1", &thread_data(), &args(&["welcome", "on"]), "/") {
+            AdminStep::SetEventFlagThenReply {
+                thread_id,
+                field,
+                enabled,
+                text,
+            } => {
+                assert_eq!(thread_id, "1");
+                assert_eq!(field, EventField::Welcome);
+                assert!(enabled);
+                assert_eq!(text, "Chào thành viên mới đã BẬT.");
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        match events_step(true, "1", &thread_data(), &args(&["rank", "off"]), "/") {
+            AdminStep::SetEventFlagThenReply { text, .. } => {
+                assert_eq!(text, "Level / EXP theo tin nhắn đã TẮT.")
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // Thiếu on/off → lỗi đúng câu JS.
+        match events_step(true, "1", &thread_data(), &args(&["bye"]), "/") {
+            AdminStep::Reply(t) => {
+                assert_eq!(t, "Thiếu trạng thái. Dùng: /events bye on|off")
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // guard on/off → thẻ Anti-Guard, không phải text.
+        match events_step(true, "1", &thread_data(), &args(&["guard", "on"]), "/") {
+            AdminStep::SetEventFlagThenGuardNotice {
+                thread_id,
+                enabled,
+            } => {
+                assert_eq!(thread_id, "1");
+                assert!(enabled);
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        assert!(guard_notice_text(true).contains("Đã bật thành công chế độ Anti-Guard"));
+        assert!(guard_notice_text(false).contains("Đã tắt thành công chế độ Anti-Guard"));
+        assert_eq!(
+            guard_notice_fallback_text(true),
+            "ℹ️ THÔNG BÁO HỆ THỐNG\n✓ Đã bật thành công chế độ Anti-Guard cho nhóm!"
+        );
+        let spec = guard_notice_spec(true);
+        assert_eq!(spec["chip"], "ANTI / ENABLED");
+        assert_eq!(spec["sections"][0]["lines"][1], "Trạng thái: ĐANG BẬT");
+    }
+
+    #[test]
+    fn events_guard_allow_host() {
+        assert_eq!(
+            normalize_guard_host("https://Example.COM/a/b"),
+            "example.com"
+        );
+        assert_eq!(normalize_guard_host("api.example.com"), "api.example.com");
+        let data = thread_data();
+        match events_step(
+            true,
+            "1",
+            &data,
+            &args(&["guard", "allow", "https://Example.com/x"]),
+            "/",
+        ) {
+            AdminStep::SetEventHostsThenReply {
+                thread_id,
+                hosts,
+                text,
+            } => {
+                assert_eq!(thread_id, "1");
+                assert_eq!(hosts, vec!["example.com".to_string()]);
+                assert_eq!(text, "Đã cho phép host: example.com");
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // Host đã có thì không trùng.
+        let mut data2 = thread_data();
+        data2.guard_allowed_hosts = Some(vec!["a.com".to_string()]);
+        match events_step(true, "1", &data2, &args(&["guard", "allow", "a.com"]), "/") {
+            AdminStep::SetEventHostsThenReply { hosts, .. } => {
+                assert_eq!(hosts, vec!["a.com".to_string()])
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // allow không có host → thẻ danh sách host.
+        match events_step(true, "1", &data2, &args(&["guard", "allow"]), "/") {
+            AdminStep::RenderEventsHostsCard { spec } => {
+                assert_eq!(spec["mode"], "hosts");
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // Text fallback danh sách host đúng JS.
+        assert!(events_hosts_text(&[], "/")
+            .contains("Chưa thêm host nào. Bot đang dùng danh sách mặc định."));
+        assert!(events_hosts_text(&["a.com".to_string()], "/")
+            .contains("• a.com"));
+        // Text trạng thái đúng JS.
+        let text = events_status_text(&data2, "/");
+        assert!(text.contains("Bật tắt: /events <tên> on|off"));
+        assert!(text.contains("• Chào thành viên mới: TẮT ❌"));
+    }
+
+    // --- admin command ---
+
+    #[test]
+    fn parse_admin_targets_uu_tien_mentions_va_loc_so() {
+        assert_eq!(
+            parse_admin_targets(&["111".to_string()], &args(&["add", "222"])),
+            vec!["111".to_string()]
+        );
+        assert_eq!(
+            parse_admin_targets(&[], &args(&["add", "111", "222,333", "abc", "12.5"])),
+            vec!["111".to_string(), "222".to_string(), "333".to_string()]
+        );
+        assert!(parse_admin_targets(&[], &args(&["add"])).is_empty());
+    }
+
+    #[test]
+    fn admin_add_rm_dung_logic_js() {
+        let current = vec!["111".to_string()];
+        // add không có target → lỗi.
+        match admin_cmd_step(
+            &args(&["add"]),
+            &[],
+            &current,
+            &[],
+            "1",
+            &thread_data(),
+            "JOHNTRAN",
+        ) {
+            AdminStep::Reply(t) => assert!(t.contains("cần thêm làm admin bot")),
+            other => panic!("sai bước: {other:?}"),
+        }
+        // add id đã có → không có id mới.
+        match admin_cmd_step(
+            &args(&["add", "111"]),
+            &[],
+            &current,
+            &[],
+            "1",
+            &thread_data(),
+            "JOHNTRAN",
+        ) {
+            AdminStep::Reply(t) => assert_eq!(t, "Không có người dùng nào mới cần thêm."),
+            other => panic!("sai bước: {other:?}"),
+        }
+        // add id mới → UpdateAdminList.
+        match admin_cmd_step(
+            &args(&["add", "222"]),
+            &[],
+            &current,
+            &[],
+            "1",
+            &thread_data(),
+            "JOHNTRAN",
+        ) {
+            AdminStep::UpdateAdminList {
+                list,
+                key,
+                updated,
+                changed,
+                action,
+            } => {
+                assert_eq!(list, AdminList::Admin);
+                assert_eq!(key, "admin_bot");
+                assert_eq!(updated, vec!["111".to_string(), "222".to_string()]);
+                assert_eq!(changed, vec!["222".to_string()]);
+                assert_eq!(action, AdminListAction::Added);
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // rm id không có trong danh sách → lỗi.
+        match admin_cmd_step(
+            &args(&["rm", "999"]),
+            &[],
+            &current,
+            &[],
+            "1",
+            &thread_data(),
+            "JOHNTRAN",
+        ) {
+            AdminStep::Reply(t) => {
+                assert_eq!(t, "Không có người dùng nào trong danh sách hiện tại.")
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // rm id có → UpdateAdminList removed.
+        match admin_cmd_step(
+            &args(&["rm", "111"]),
+            &[],
+            &current,
+            &[],
+            "1",
+            &thread_data(),
+            "JOHNTRAN",
+        ) {
+            AdminStep::UpdateAdminList {
+                updated, changed, ..
+            } => {
+                assert!(updated.is_empty());
+                assert_eq!(changed, vec!["111".to_string()]);
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // sp dùng danh sách support.
+        match admin_cmd_step(
+            &args(&["sp", "555"]),
+            &[],
+            &[],
+            &[],
+            "1",
+            &thread_data(),
+            "JOHNTRAN",
+        ) {
+            AdminStep::UpdateAdminList { list, key, .. } => {
+                assert_eq!(list, AdminList::Support);
+                assert_eq!(key, "support_bot");
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn admin_list_help_va_toggle_co() {
+        match admin_cmd_step(
+            &args(&["list"]),
+            &[],
+            &["1".to_string()],
+            &[],
+            "1",
+            &thread_data(),
+            "JOHNTRAN",
+        ) {
+            AdminStep::RenderAdminListCard { admins, supports } => {
+                assert_eq!(admins, vec!["1".to_string()]);
+                assert!(supports.is_empty());
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // adminonly đảo cờ: đang tắt → bật.
+        match admin_cmd_step(
+            &args(&["adminonly"]),
+            &[],
+            &[],
+            &[],
+            "7",
+            &thread_data(),
+            "JOHNTRAN",
+        ) {
+            AdminStep::SetThreadBoolThenReply {
+                thread_id,
+                key,
+                enabled,
+                text,
+            } => {
+                assert_eq!(thread_id, "7");
+                assert_eq!(key, "admin_only");
+                assert!(enabled);
+                assert_eq!(text, "Đã bật chế độ admin only.");
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // đang bật → tắt.
+        let mut data = thread_data();
+        data.box_only = Some(true);
+        match admin_cmd_step(&args(&["boxonly"]), &[], &[], &[], "7", &data, "JOHNTRAN") {
+            AdminStep::SetThreadBoolThenReply { key, text, .. } => {
+                assert_eq!(key, "box_only");
+                assert_eq!(text, "Đã tắt chế độ box only.");
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // Không action → thẻ hướng dẫn.
+        match admin_cmd_step(&[], &[], &[], &[], "1", &thread_data(), "JOHNTRAN") {
+            AdminStep::RenderAdminHelpCard { bot_name } => {
+                assert_eq!(bot_name, "JOHNTRAN")
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_config_array_text_dung_js() {
+        let yaml = "name_bot: \"BOT\"\nadmin_bot:\n  - \"111\"\n  - \"222\"\nsupport_bot:\n  - \"333\"\n";
+        let out = update_config_array_text(yaml, "admin_bot", &["111".to_string()]);
+        assert!(out.contains("admin_bot:\n  - \"111\"\n"));
+        assert!(!out.contains("- \"222\""));
+        assert!(out.contains("support_bot:\n  - \"333\"\n"));
+        assert!(out.ends_with('\n'));
+        // Mảng rỗng → chỉ còn dòng key.
+        let out2 = update_config_array_text(yaml, "support_bot", &[]);
+        assert!(out2.contains("support_bot:\n"));
+        assert!(!out2.contains("- \"333\""));
+        // Key không có → file nguyên vẹn.
+        assert_eq!(
+            update_config_array_text(yaml, "khong_co", &["1".to_string()]),
+            yaml
+        );
+    }
+
+    #[test]
+    fn admin_card_spec_dung_js() {
+        let entries = vec![
+            AdminEntry {
+                name: "An".to_string(),
+                uid: "111".to_string(),
+            },
+            AdminEntry {
+                name: "(Không rõ)".to_string(),
+                uid: "222".to_string(),
+            },
+        ];
+        let spec = admin_update_spec(
+            AdminList::Admin,
+            AdminListAction::Added,
+            &entries,
+            "JOHNTRAN",
+        );
+        assert_eq!(spec["type"], "admin");
+        assert_eq!(spec["title"], "Đã thêm admin bot");
+        assert_eq!(spec["subtitle"], "Số lượng: 2");
+        assert_eq!(spec["fallback"]["theme"], "success");
+        assert_eq!(spec["sections"][0]["title"], "DANH SÁCH ĐÃ THÊM");
+        let fb = admin_update_fallback_text(
+            AdminList::Admin,
+            AdminListAction::Removed,
+            &entries,
+            "JOHNTRAN",
+        );
+        assert!(fb.contains("Đã gỡ admin bot"));
+        assert!(fb.contains("An — 111"));
+        // Thẻ danh sách: subtitle card dùng "  ·  ", fallback dùng " • ".
+        let list_spec = admin_list_spec(&entries, &[], "JOHNTRAN");
+        assert_eq!(list_spec["subtitle"], "Admin: 2  ·  Support: 0");
+        assert_eq!(list_spec["fallback"]["subtitle"], "Admin: 2 • Support: 0");
+        assert_eq!(
+            list_spec["sections"][1]["items"][0]["name"],
+            "Không có support nào"
+        );
+        let help = admin_help_spec("JOHNTRAN");
+        assert_eq!(help["title"], "QUẢN LÝ ADMIN BOT");
+        assert_eq!(help["sections"][0]["items"].as_array().unwrap().len(), 8);
+        assert!(admin_help_fallback_text("JOHNTRAN").contains("admin list — Xem danh sách"));
+    }
+}

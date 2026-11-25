@@ -1,27 +1,46 @@
 # Sơ đồ cấu trúc — Bot Zalo JOHNTRAN bản Rust thuần
 
-> Tài liệu thiết kế dành riêng cho Rust. Mục tiêu: chuyển HOÀN TOÀN sang Rust,
-> đủ 64 lệnh, **không đổi tên/bỏ/gộp lệnh nào**, card Canvas giữ nguyên y hệt,
-> mọi phản hồi giữ nguyên nội dung/format như bản JS, chạy mượt.
+> Tài liệu này mô tả src THẬT trong repo, không phải thiết kế trên giấy.
+> Viết lại ngày 2026-11-25 sau đợt dọn code trùng (xóa 6 file binary chết).
+> Mục tiêu không đổi: chuyển HOÀN TOÀN sang Rust, đủ 64 lệnh, **không đổi
+> tên/bỏ/gộp lệnh nào**, card Canvas theo thiết kế mới, mọi phản hồi giữ
+> nguyên nội dung/format như bản JS, chạy mượt.
 > Repo đích: DEVTRAN07/JOHNTRAN-JS (làm tại chỗ, không tạo bot/repo mới).
-> Ngày viết: 2026-11-25. Trạng thái lúc viết: main b7d6edb, 745 file .js / 40 file .rs.
+> Commit WIP gần nhất lúc viết: `5bf7dbc` (main). File JS cũ vẫn còn trong
+> repo — chỉ xóa khi phần Rust thay thế nó đã verify chạy được.
+
+## 0. Trạng thái hiện tại (đọc trước khi tin bất cứ mục nào dưới đây)
+
+- Workspace Cargo duy nhất, 12 thành viên (xem §4). Tổng ~32.000 dòng Rust.
+- `cargo check -p jt-media` pass, `cargo check -p jt-music` pass (2026-11-25).
+- `cargo check -p jt-commands` FAIL tại thời điểm viết: lỗi cú pháp trong
+  khối test của `crates/jt-commands/src/lib.rs:771` (worker listen-pipeline
+  đang sửa dở file đó, không phải lỗi của code lệnh).
+- `cargo check --workspace` chưa xanh: `crates/jt-canvas/src/render.rs`
+  đang được worker Canvas port lại theo thiết kế mới.
+- Router vẫn spawn binary cho 13 lệnh (xem §5) — đây là phần trùng lặp
+  user đã chỉ ra, đang được gỡ dần (xem §5.2).
+- Chưa có: pipeline kiểm tra anti (chỉ có toggle ghi cờ), delmsg/autokick,
+  supervisor cho `/update`, panel web bằng Rust (panel hiện tại là
+  `docs/panel.html` + `docs/panel.js` chạy trong trình duyệt).
 
 ## 1. Nguyên tắc thiết kế
 
 1. **Một workspace Cargo duy nhất**, chia crate theo miền (domain), không chia theo file JS cũ.
-2. **Lệnh là dữ liệu, không phải file rời**: 64 lệnh gom theo nhóm chức năng trong
-   `jt-commands`, mỗi lệnh là một module/hàm có cùng `name`, `aliases`, `role`,
-   `description` như bản JS.
+2. **Lệnh là hàm Rust gọi in-process**: mỗi lệnh là `pub async fn <tên>(ctx: &CmdCtx<'_>) -> CmdReply`
+   trong `jt-commands` (quy ước trong `crates/jt-commands/src/lib.rs`).
+   `CmdCtx` mang thread_id, is_group, uid_from, args, config, thread_store,
+   `bot: Option<&ZaloBot>`, started_at — và mới thêm `mentions`, `quoted`
+   (media tin được reply), `quoted_uid` do worker listen-pipeline bổ sung.
 3. **Hành vi giữ nguyên 100%**: cùng prefix `/`, cùng alias (`tt`, `uid`, `lrc`,
    `tts`, `gai`, `nt`, `rs`, `up`...), cùng role 0/1/2, cùng câu trả lời.
-4. **Canvas là hợp đồng hình ảnh**: menu/card/stats/jobs/welcome render ra hình
-   y hệt bản JS (cùng theme, layout, font, vị trí). Chỉ đổi code vẽ từ node-canvas
-   sang crate Rust, không đổi mẫu vẽ.
-5. **Không có `unwrap()` trên đường nóng**: mọi lỗi I/O, API, parse đều trả
+4. **Canvas là hợp đồng hình ảnh**: menu/card/stats/jobs/welcome render theo
+   thiết kế mới (xem §7), không phải bản cũ.
+5. **Không có `unwrap()` trên đường nóng**: lỗi I/O, API, parse đều trả
    `Result` và log, bot không chết vì một tin nhắn lỗi.
 6. **Async toàn bộ** (tokio): listen, gửi tin, gọi API, ghi store đều không chặn nhau.
 
-## 2. Sơ đồ luồng tổng thể
+## 2. Sơ đồ luồng tổng thể (đúng src hiện tại)
 
 ```
                          ┌─────────────────────┐
@@ -31,236 +50,372 @@
                          ┌────────▼────────────┐
                          │  apps/john-tran     │
                          │  main.rs + listen   │
-                         │  - reconnect jitter │
-                         │  - watchdog 30s     │
                          │  - dedup cliMsgId   │
-                         │  - replay old msgs  │
+                         │  - watchdog 30 phút │
+                         │  - reconnect 5s→60s │
+                         │  - old_messages:    │
+                         │    chỉ log, chưa    │
+                         │    thực thi lại     │
                          └────────┬────────────┘
                                   │ Message đã lọc
-              ┌───────────────────┼───────────────────┐
-              ▼                   ▼                   ▼
-   ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐
-   │ jt-cache         │ │ jt-anti          │ │ jt-games         │
-   │ message-cache    │ │ pipeline anti    │ │ caro/noitu/sam/  │
-   │ lưu 50k tin để   │ │ kiểm tra tin vi  │ │ tlmn: state theo │
-   │ delmsg/antirecall│ │ phạm trước game  │ │ nhóm, theo lượt  │
-   └──────────────────┘ └──────────────────┘ └──────────────────┘
-                                  │
                          ┌────────▼────────────┐
                          │  jt-router          │
                          │  prefix → alias →   │
                          │  role 0/1/2 →       │
-                         │  cooldown → command │
+                         │  cooldown → spam    │
+                         │  guard 12 lệnh/10s  │
                          └────────┬────────────┘
                                   │
               ┌───────────────────┼───────────────────┐
               ▼                   ▼                   ▼
    ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐
-   │ jt-commands      │ │ jt-canvas        │ │ jt-music/media   │
-   │ 64 lệnh theo nhóm│ │ menu/card/stats/ │ │ scl/lyric/noi +  │
-   │ admin/anti/media │ │ jobs/welcome     │ │ tiktok/getvd/... │
-   │ /music/fun/system│ │ (hình y hệt JS)  │ │ tải media        │
+   │ jt-commands      │ │ jt-canvas        │ │ jt-music /       │
+   │ hàm lệnh gọi     │ │ render_png(spec) │ │ jt-media (lib)   │
+   │ in-process       │ │ menu/status/     │ │ scl/lyric/noi +  │
+   │ (xem §5.1)       │ │ welcome/theme... │ │ tải media        │
    └────────┬─────────┘ └────────┬─────────┘ └────────┬─────────┘
             │                    │                    │
-            └────────────────────┼────────────────────┘
-                                 ▼
-                    ┌────────────────────────┐
-                    │ jt-zalo send_message / │
-                    │ upload_attachment      │
-                    └────────────────────────┘
+            │   ┌────────────────┴────────────────────┘
+            │   │ 13 lệnh CÒN spawn binary (xem §5.2):
+            │   │ tiktok, infofb, getavt, getvd, getvoice,
+            │   │ vdgirl, girl, hon, autosend, autodown,
+            │   │ adc, getlink, card — router chạy binary
+            │   │ rồi parse JSON stdout (timeout 30s).
+            ▼
+   ┌────────────────────────────────────────┐
+   │ jt-zalo send_message / upload          │
+   │ (qua ZaloBot đã login)                 │
+   └────────────────────────────────────────┘
 
-   Dịch vụ nền (chạy song song):
-   - jt-store  : Supabase PostgREST (bot_threads/bot_users/bot_metrics/bot_stats)
-   - autosend  : scheduler gửi tin theo giờ cho nhóm đã bật
-   - topchat   : đếm tin theo user/ngày, reset 0h
-   - panel     : health server /health + /qr, bridge cho panel web
+   Chưa nối dây vào listen (phase sau — ghi rõ trong
+   apps/john-tran/src/listen.rs):
+   - jt-cache (ghi tin cho delmsg/antirecall)
+   - topchat (đếm tin theo user/ngày)
+   - panel record (schedulePanelIncomingRecord)
+   - kiểm tra nhóm đã /bot on (cờ bot_enabled đã có
+     trong ThreadData, chưa kiểm tra ở listen)
+
+   Dịch vụ nền:
+   - jt-store: Supabase PostgREST (bot_threads/bot_users/
+     bot_metrics/bot_stats) + mirror JSON local
+   - bridge (apps/john-tran/src/bin/bridge.rs): HTTP nội bộ
+     :4317, /render → canvas-render, /image → image-proc,
+     /media → media (spawn 3 binary jt-canvas/jt-media)
 ```
 
-## 3. Thuật toán chính (giữ nguyên logic JS, viết lại bằng Rust)
+## 3. Thuật toán chính (đúng logic JS, viết lại bằng Rust)
 
-### 3.1 Login — `jt-zalo/src/login.rs`
+### 3.1 Login — `crates/jt-zalo/src/login.rs` + `client.rs`
 ```
 1. Đọc account.json + cookie.json (nếu có) → login bằng cookie.
 2. Cookie fail → login QR, tối đa 8 lần, backoff giữa các lần.
-   - QR base64 → lưu qr.png + phục vụ qua /qr của health server.
-   - Lấy imei từ kết quả QR (GotLoginInfo); nếu không có thì sinh bằng generate_zalo_uuid.
-3. Login thành công → lưu lại account.json + cookie.json, ghi BotStats/login-state vào store.
-4. Hỗ trợ đọc cookie từ biến môi trường (parseCookieFromEnv) như bản JS.
+   QR base64 → lưu qr.png + phục vụ qua /qr của health server.
+3. Login thành công → lưu lại account.json + cookie.json.
+4. main.rs: health server chạy TRƯỚC khi login; sau login gắn ZaloBot
+   vào router (set_bot); spawn bridge nếu có binary bridge.
 ```
 
 ### 3.2 Listen — `apps/john-tran/src/listen.rs`
 ```
 1. Mở WebSocket listen, nhận ListenerEvent.
 2. Dedup theo cliMsgId (giữ tối đa 1000 id gần nhất).
-3. Replay old_messages: chỉ replay tin có timestamp mới hơn lần chạy trước.
-4. Watchdog mỗi 30s: nếu quá lâu không có event thì cảnh báo (không đợi có event mới kiểm tra).
-5. Mất kết nối → reconnect 5s → 60s, cộng jitter 15%; 3 lần fail liên tiếp → thoát mã 2 (để Render restart).
-6. Mọi tin đến: ghi vào jt-cache (cho delmsg/antirecall/undo), cộng bộ đếm topchat,
-   ghi bản ghi cho panel (schedulePanelIncomingRecord).
-7. Nhóm mặc định TẮT bot: chỉ nhóm nào đã `/bot on` mới xử lý lệnh.
+3. old_messages: chỉ log, KHÔNG thực thi lại lệnh cũ.
+4. Watchdog 30 PHÚT không có event thì cảnh báo (nhóm im lặng là
+   bình thường; bản sơ đồ cũ ghi 30s là SAI — giữ 30 phút như JS).
+5. Mất kết nối → reconnect 5s → 60s (CHƯA có jitter 15% như JS).
+   3 lần fail liên tiếp → thoát mã 2 (để Render restart).
+6. Mọi tin đến: router xử lý lệnh → gửi lại qua jt-zalo.
 ```
 
-### 3.3 Dispatch lệnh — `jt-router`
+### 3.3 Dispatch lệnh — `crates/jt-router/src/lib.rs` (1 file, 1539 dòng)
 ```
 1. Tin nhắn → tách prefix (mặc định "/") → tên lệnh.
-2. Tra bảng alias (~20 alias: tt→tiktok, uid→id, lrc→lyric, tts→noi, gai→girl,
-   nt→noitu, rs→restart, up→update, ...).
-3. Kiểm tra role: 0 = mọi người, 1 = support/nhóm, 2 = admin bot.
-   - Lệnh nhạy cảm: chặn ngoài nhóm admin đã đăng ký (require_admin_group_for_sensitive).
-   - box_only: kiểm tra quyền trưởng/phó nhóm live qua API.
-4. Cooldown riêng từng lệnh + chống spam chung 12 lệnh/10s/người.
-5. Thứ tự xử lý: anti trước → game đang chơi → lệnh.
-6. Chạy lệnh → trả lời: text / ảnh Canvas / file đính kèm (audioPath/imagePath/gifPath/...).
-7. Lệnh không tồn tại → gợi ý lệnh gần giống. Đo latency từng bước của pipeline.
+2. resolve_alias() ngay sau khi tách lệnh, TRƯỚC mọi kiểm tra
+   (disabled/admin/spam): tt→tiktok, uid→id, lrc/loibaihat→lyric,
+   tts/doc→noi, gai→girl, kiss/hôn→hon, nt→noitu, rs→restart,
+   up/capnhat→update, gl/link→getlink, avt/avatar→getavt,
+   vd/getvideo→getvd, gvo/voice→getvoice, fb/fbinfo→infofb,
+   sp/chui/tag→spam, sst/sticker→spamsticker, sk/event→events,
+   wel→welcome, topmsg→topchat, menutheme/doimau/wallpaper→theme,
+   thongke/metrics→stats, getcode/upcode→adc, autodl→autodown,
+   kick/tucam→autokick, cardinfo/userinfo/info→card,
+   queue/jobstatus→jobs, reset/reboot→reloadconfig,
+   saml/samloc→sam, tienlen/tienlenmiennam→tlmn, vdgai→vdgirl,
+   tinhtrang/system→status, command→cmd, utility→public,
+   group→manager, bot→mybot, special→hidden (slug menu).
+3. Kiểm tra role 0/1/2 + cooldown riêng từng lệnh + chống spam
+   chung 12 lệnh/10s/người.
+4. Chạy lệnh: in-process (§5.1) hoặc spawn binary (§5.2) →
+   trả Reply::Text / Attachment { text, file } / None.
+5. Thoát process (restart exit 2, update exit 3): router KHÔNG exit
+   ngay — hẹn thoát sau 1.5s để tin nhắn kịp gửi đi như JS.
 ```
 
-### 3.4 Pipeline anti — `jt-anti`
+### 3.4 Anti — `crates/jt-anti` + router (CHỈ toggle, CHƯA có pipeline kiểm tra)
 ```
-1. Mỗi nhóm có 1 map cờ anti (antilink, antiphoto, antivideo, antivoice, antistk,
-   antigif, antifile, antilocation, antiqr, anticard, antiinvite, antijoin,
-   antispam, antiword, antitaghide, antireaction, antiother, antidoodle,
-   antistklag, antinude, antisex, antirecall...).
-2. Lệnh toggle (vd /antilink on) chỉ ghi cờ on/off vào ThreadData (Supabase).
-3. Khi có tin mới: đọc cờ của nhóm → kiểm tra loại tin vi phạm → xóa tin
-   + cảnh cáo; đủ số lần → kick (antinude/antisex: qua AI kiểm duyệt ảnh trước).
-4. antirecall: lấy tin gốc từ jt-cache rồi gửi lại nội dung đã thu hồi.
-5. antispam/antijoin/antistklag: đếm tần suất theo user/thời gian, vượt ngưỡng thì chặn.
+1. FEATURES: 22 toggle, mỗi toggle 1 cờ trong ThreadData
+   (anti_card, anti_doodle, anti_file, anti_gif, anti_danger_link,
+   anti_join, anti_link, anti_location, anti_nude, anti_other,
+   anti_photo, anti_qr, anti_reaction, anti_undo, anti_sticker,
+   anti_sticker_spam, anti_taghide, anti_video, anti_voice, anti_word).
+   antinude + antisex CHUNG cờ anti_nude.
+2. Lệnh toggle chỉ: nhóm-only → QTV-only → hiện trạng / bật-tắt →
+   chặn bật khi bot không đủ quyền → chặn antinude/antisex khi thiếu
+   OPENAI_API_KEY → ghi cờ → gửi thẻ notice (chip "ANTI / ENABLED|DISABLED").
+3. Pipeline kiểm tra tin vi phạm (xóa/kick/cảnh cáo, antirecall khôi phục
+   từ jt-cache, đếm join/reaction, kiểm duyệt ảnh nude bằng AI):
+   CHƯA LÀM — phase sau, cần event message/undo/reaction/group_event.
 ```
 
-### 3.5 Game có state — `jt-games`
+### 3.5 Game có state — `crates/jt-games`
 ```
 - Một phòng game = một state machine gắn với threadId (nhóm).
-- caro: bàn 16x16, lượt X/O, đấu AI hoặc PvP, kiểm tra thắng 5 ô liên tiếp.
-- noitu: nối từ theo lượt, kiểm tra từ hợp lệ + hết giờ lượt.
-- sam/tlmn: chia bài 2–4 người, lượt đánh, báo Sâm, tính xu ảo.
-- State lưu trong bộ nhớ + đồng bộ nhẹ vào store; hết giờ/không ai chơi → dọn phòng.
+- caro: bàn 16x16, thắng 5 liên tiếp, AI, solo/PvP, lượt 60s,
+  lobby 5 phút, điểm sao, BXH (crates/jt-games/src/caro_cmd.rs).
+- noitu: classic + solo + quick + room, chuẩn hóa bỏ dấu.
+- sam: chia 10 lá, báo Sâm, tới trắng 5 loại.
+- tlmn: chia 13 lá, chặt đôi thông/tứ quý, tới trắng 8 loại.
+- State chỉ trong bộ nhớ (restart mất ván); chưa trừ/cộng ví xu thật
+  (settlement chỉ tính sổ); chưa render Canvas (gửi text).
+- ĐANG DỞ: 2 lớp lệnh /caro trùng nhau (fun.rs::caro mỏng của worker
+  game W7 vs caro_cmd.rs đầy đủ) — worker Caro đang gộp thành 1.
 ```
 
-### 3.6 Lệnh thường — `jt-commands`
+### 3.6 Lệnh thường — `crates/jt-commands`
 ```
 - Mỗi lệnh: parse args → gọi API (jt-zalo / jt-music / jt-media / jt-store)
   → format câu trả lời Y HỆT bản JS → gửi.
-- Lệnh Canvas (menu/card/stats/jobs/welcome): lấy dữ liệu → jt-canvas vẽ
-  theo đúng theme/layout cũ → gửi ảnh.
-- Lệnh admin (restart/update/reloadconfig): restart = trả lời rồi exit(2);
-  update = git pull rồi exit(2); reloadconfig = load lại config.yml thật.
+- Lệnh Canvas (menu/card/stats/jobs/welcome): lấy dữ liệu → jt-canvas
+  vẽ theo thiết kế mới (§7) → gửi ảnh; lỗi vẽ → trả text dự phòng
+  đúng nhánh catch của JS.
+- restart (alias rs, role 2): trả lời "Tiến hành khởi động lại bot"
+  rồi exit(2).
+- update (alias up/capnhat, role 2): KHÔNG git pull trong bot — ghi
+  data/update-request.json {id, botName, threadId, threadType, createdAt}
+  rồi exit(3) để supervisor git pull + restart. Supervisor Rust CHƯA CÓ;
+  chạy trực tiếp không có supervisor thì trả đúng lỗi "no supervisor" như JS.
+- reloadconfig (alias reset/reboot, role 2): load lại config.yml thật.
 ```
 
-## 4. Cấu trúc file/folder MỚI (đổi tên hoàn toàn)
+## 4. Cấu trúc file/folder THẬT (sau đợt dọn 2026-11-25)
 
-Tên cũ là cấu trúc JS (core/, plugins/, utils/...) — bản Rust dùng lại hoàn toàn
-theo miền. Bảng đối chiếu:
+Workspace root `Cargo.toml`: 12 thành viên, resolver 2, release
+opt-level 2, lto thin, codegen-units 1, strip. Không còn thư mục
+`core/`, `plugins/`, `utils/` kiểu JS trong phần Rust — nhưng file JS
+cũ vẫn còn nguyên trong repo (chưa xóa, xem §0).
 
-| Mới (Rust) | Cũ (JS) | Chứa gì |
+| File Rust thật | JS cũ tương ứng | Chứa gì |
 |---|---|---|
-| `Cargo.toml` (workspace) | `package.json` | Khai báo workspace + deps chung |
-| `config.yml` (giữ nguyên) | `config.yml` | Config người dùng đã có |
-| `apps/john-tran/src/main.rs` | `JohnTran.js` + `index.js` | Entry: login → listen → dispatch |
-| `apps/john-tran/src/listen.rs` | `core/listen.js` (965 dòng) | Vòng listen, reconnect, watchdog, dedup, replay |
-| `apps/john-tran/src/health.rs` | (mới, thay panel bridge) | Health server `/health`, `/qr`, `/` |
+| `apps/john-tran/src/main.rs` | `JohnTran.js` + `index.js` | Entry: config → health trước login → cookie login / QR tối đa 8 lần → Supabase sync → `listen::serve`; spawn `bridge` nếu có |
+| `apps/john-tran/src/listen.rs` | `core/listen.js` (965 dòng) | Vòng listen (§3.2). Chưa có hook jt-cache/topchat/panel/bot-on |
+| `apps/john-tran/src/health.rs` | (mới) | Health server `$PORT` mặc định 8000: `/health`, `/qr`, `/` |
+| `apps/john-tran/src/bin/bridge.rs` | (mới) | HTTP nội bộ :4317: `/render` → canvas-render, `/image` → image-proc, `/media` → media |
 | `crates/jt-zalo/src/lib.rs` | `Zalo-Client` (thư viện ngoài) | Re-export client API |
-| `crates/jt-zalo/src/login.rs` | `core/login.js` (404 dòng) | Login cookie/QR, lưu account+cookie |
-| `crates/jt-zalo/src/client.rs` | `zalo-client` calls rải rác | send_message, get_user_info, add_user_to_group... |
-| `crates/jt-config/src/lib.rs` | `config.yml` parse rải rác | Load config, đọc đủ field (kể cả privacy/services/music/canvas) |
-| `crates/jt-router/src/lib.rs` | `core/handle/handleCommand.js` | Prefix, alias, role, cooldown, gợi ý lệnh |
-| `crates/jt-router/src/gate.rs` | `evaluateCommandGateForUser` (N-API) | Duyệt role + quyền nhóm (viết lại bằng Rust) |
-| `crates/jt-store/src/lib.rs` | `supabase/*` | Supabase PostgREST + mirror bộ nhớ |
-| `crates/jt-store/src/cache.rs` | (mới) | LRU cache thật |
-| `crates/jt-cache/src/lib.rs` | `rust/message-cache` + `utils/messageCache.js` | Cache 50k tin, stdin/stdout JSON |
-| `crates/jt-anti/src/lib.rs` | `core/anti.js` (1639 dòng) + `plugins/commands/anti*.js` | Map cờ anti + pipeline kiểm tra |
-| `crates/jt-games/src/lib.rs` | `plugins/commands/caro.js`, `noitu.js`, `sam.js`, `tlmn.js` | State machine 4 game |
-| `crates/jt-music/src/lib.rs` | `core/music/*` | SoundCloud search/resolve/download, lyric, TTS |
-| `crates/jt-media/src/lib.rs` | `plugins/commands/tiktok.js`, `getvd.js`, `getvoice.js`, `autodown.js`... | Tải media, tách audio |
-| `crates/jt-canvas/src/lib.rs` | Canvas trong từng lệnh JS | Vẽ card: menu/card/stats/jobs/welcome |
-| `crates/jt-canvas/src/theme.rs` | `theme/*` (Aurora) | Theme nền, màu, font — giữ nguyên mẫu vẽ |
-| `crates/jt-commands/src/lib.rs` | `plugins/commands/` (64 file) | Registry 64 lệnh |
-| `crates/jt-commands/src/admin.rs` | `admin.js`, `adduser.js`, `bot.js`, `cmd.js`, `events.js`, `restart.js`, `update.js`, `reloadconfig.js` | Nhóm quản trị |
-| `crates/jt-commands/src/anti.rs` | `anti.js`, `anti*.js` (22 toggle) | Nhóm anti (toggle ghi cờ) |
-| `crates/jt-commands/src/media.rs` | `getavt.js`, `getlink.js`, `getvd.js`, `getvoice.js`, `girl.js`, `hon.js`, `vdgirl.js`, `infofb.js`, `adc.js` | Nhóm media |
-| `crates/jt-commands/src/music.rs` | `scl.js`, `lyric.js`, `noi.js` | Nhóm nhạc |
-| `crates/jt-commands/src/fun.rs` | `caro.js`, `noitu.js`, `sam.js`, `tlmn.js` | Nhóm game (gọi jt-games) |
-| `crates/jt-commands/src/system.rs` | `id.js`, `menu.js`, `stats.js`, `status.js`, `theme.js`, `topchat.js`, `jobs.js`, `card.js`, `welcome.js`, `autodown.js`, `autosend.js`, `autokick.js`, `delmsg.js`, `spam.js`, `spamsticker.js`, `stk.js` | Nhóm hệ thống |
-| `panel/` (giữ, port sau) | `panel/` | Panel web + bridge |
-| `docs/ARCHITECTURE.md` | (mới) | Bản sơ đồ này, đặt trong repo |
+| `crates/jt-zalo/src/login.rs` | `core/login.js` | Login cookie/QR, lưu account+cookie |
+| `crates/jt-zalo/src/client.rs` | zalo-client calls rải rác | send_message, get_user_info, get_group_info, find_user, add_user_to_group, get_all_groups |
+| `crates/jt-config/src/lib.rs` (953 dòng) | `config.yml` parse rải rác | Load config đủ field: privacy.allowed_hosts, music.*, services.*, panel.*, admin.users, check_update, logging_level; env override `JT_<SECTION>__<KEY>` thắng file; đọc `.env` cạnh config.yml |
+| `crates/jt-router/src/lib.rs` (1539 dòng) | `core/handle/handleCommand.js` | Toàn bộ router: alias, role, cooldown, spam guard, in-process arms + spawn binary (§5) |
+| `crates/jt-store/src/lib.rs` | `supabase/*` | Store + ThreadData (20 cờ anti + bot_enabled + event_welcome...) |
+| `crates/jt-store/src/cache.rs` | (mới) | LRU cache thật (get/put/evict) |
+| `crates/jt-store/src/json.rs` | (mới) | Mirror JSON local |
+| `crates/jt-store/src/metrics.rs` | (mới) | Đếm metric |
+| `crates/jt-store/src/supabase.rs` | `core/storage/supabase.js` | PostgREST thật: sync 4 bảng, set/delete chỉ Ok khi remote nhận |
+| `crates/jt-store/src/threads.rs` | (mới) | get_data ThreadData |
+| `crates/jt-store/src/users.rs` | (mới) | is_admin qua key `admin:<uid>` |
+| `crates/jt-cache/src/main.rs` (412 dòng) | `rust/message-cache` + `utils/messageCache.js` | **Binary worker** stdin/stdout JSON, cache 50k tin, flush file. KHÔNG phải lib — chưa nối dây vào listen (phase sau, cho delmsg/antirecall) |
+| `crates/jt-music/src/lib.rs` | `core/music/*` | MusicEngine + Pending |
+| `crates/jt-music/src/command.rs` | `core/music/*` | parse_args, MusicAction |
+| `crates/jt-music/src/models.rs` | `core/music/*` | pick_prompt, track_card, track_header |
+| `crates/jt-music/src/soundcloud.rs` (754 dòng) | `core/music/soundcloud.js` | SoundCloud search/resolve/download |
+| `crates/jt-media/src/lib.rs` | — | Khai báo module lib: http_client, image_proc, media |
+| `crates/jt-media/src/http_client.rs` | http-client cũ | HttpClient allowlist host + DoH (lib; binary đã xóa vì không còn ai gọi) |
+| `crates/jt-media/src/image_proc.rs` | image-proc cũ | resize/round/crop/thumbnail (lib; binary giữ vì bridge /image còn gọi) |
+| `crates/jt-media/src/media.rs` (89 dòng) | media cũ | **Engine ffmpeg**: Spec + run (convert_framed, convert_static, probe, thumbnail). KHÁC với jt-commands/src/media.rs (xem §6.2) |
+| `crates/jt-canvas/src/lib.rs` | — | Re-export render |
+| `crates/jt-canvas/src/render.rs` (2420 dòng) | `core/canvas/*.js` | dispatch theo spec `"type"` (xem §7). Đang port lại thiết kế mới |
+| `crates/jt-canvas/src/theme.rs` (1350 dòng) | `core/canvas/brandTheme.js` | aurora_palette (accent `#62dcff`) + default_palette cũ |
+| `crates/jt-canvas/src/menu_icons.rs` | `core/canvas/menuIcons.js` | Icon danh mục menu |
+| `crates/jt-canvas/src/ui_core.rs` + `ui_core/{styled,music_ui,reply}.rs` | (cũ) | StyledText, search_list, now_playing (thiết kế CŨ — xem §7) |
+| `crates/jt-canvas/src/bin/canvas-render.rs` | (mới) | Công cụ dev: đọc spec JSON stdin → PNG stdout; bridge /render cũng gọi nó |
+| `crates/jt-commands/src/lib.rs` (961 dòng) | `plugins/commands/` | Registry + quy ước CmdCtx/CmdReply; đang được worker listen-pipeline thêm mentions/quoted (dở dang, lỗi cú pháp ở khối test) |
+| `crates/jt-commands/src/admin.rs` (3034 dòng) | admin/adduser/bot/restart/update/reloadconfig | Nhóm quản trị (trả AdminStep để router diễn giải). cmd/events/admin đang được worker khác nối thêm |
+| `crates/jt-commands/src/anti.rs` (2 dòng) | — | **Stub rỗng** (chỉ comment). Logic anti thật ở crate jt-anti (§6.1) |
+| `crates/jt-commands/src/autocmds.rs` (2168 dòng) | spam/spamsticker/stk/autodown/autosend | Nhóm tự động/spam (in-process; router chưa nối dây — vẫn spawn bin) |
+| `crates/jt-commands/src/fun.rs` (1517 dòng) | caro/noitu/sam/tlmn | Hàm lệnh game mỏng gọi jt-games. Hàm caro trùng với caro_cmd.rs — đang gộp |
+| `crates/jt-commands/src/media.rs` (1578 dòng) | getavt/getlink/getvd/getvoice/girl/hon/vdgirl/infofb/adc | Nhóm media in-process (9 lệnh). Router chưa nối dây — vẫn spawn bin (§5.2) |
+| `crates/jt-commands/src/music.rs` (448 dòng) | lyric/noi (+ scl qua jt-music) | lyric (LRCLIB) + noi (Google TTS). Router ĐÃ nối in-process |
+| `crates/jt-commands/src/syscmds.rs` (2113 dòng) | id/menu/stats/topchat/jobs/card/welcome | Nhóm hệ thống (menu_spec đúng thiết kế mới; stats/jobs/topchat cần snapshot từ router) |
+| `crates/jt-commands/src/system.rs` | status | Lệnh status (main chat giữ): metrics /proc, spec status, render Aurora 1280×896 |
+| `crates/jt-anti/src/lib.rs` | `core/anti.js` + `plugins/commands/anti*.js` | Re-export features/hub/toggle |
+| `crates/jt-anti/src/features.rs` | antiToggle.js | Bảng 22 toggle (name/key/label/detail/usage) |
+| `crates/jt-anti/src/hub.rs` | anti.js (hub) | plan_hub, MENU_ITEMS, build_menu_text |
+| `crates/jt-anti/src/toggle.rs` | antiToggle.js | plan_toggle (đúng luồng JS: nhóm-only → QTV → trạng thái → chặn quyền bot → chặn AI key → lưu cờ → notice) |
+| `crates/jt-games/src/lib.rs` (4844 dòng) | caro/noitu/sam/tlmn | Engine 4 game (state machine) |
+| `crates/jt-games/src/caro_cmd.rs` (1753 dòng) | `plugins/commands/caro.js` | Lớp lệnh /caro đầy đủ (solo/pvp/join/bxh/reset/on/off, sao, timeout) |
 
-### Quy tắc đặt tên mới
-- Crate: tiền tố `jt-` + tên miền ngắn gọn (`jt-zalo`, `jt-router`, `jt-anti`...).
+### Quy tắc đặt tên
+- Crate: tiền tố `jt-` + tên miền (`jt-zalo`, `jt-router`, `jt-anti`...).
 - Binary: `apps/john-tran` — tên bot giữ nguyên `john-tran`.
 - Module lệnh: gom theo nhóm chức năng, không phải 1 file/lệnh như JS.
 - File: `snake_case.rs`; struct/fn: `PascalCase`/`snake_case` theo chuẩn Rust.
-- Không còn thư mục `core/`, `plugins/`, `utils/` kiểu JS trong phần Rust.
 
-## 6. Hiệu năng — phản hồi ngay lập tức, siêu nhanh, siêu mượt
+## 5. Lệnh nào in-process, lệnh nào còn spawn binary (phần user phàn nàn "src trùng")
 
-Mục tiêu thiết kế, không phải cam kết số tuyệt đối (số đo thực tế báo cáo khi test):
+### 5.1 Đã in-process (router gọi hàm Rust trực tiếp, không spawn)
 
-- **Đường trả lời không chặn**: parse + dispatch + kiểm tra role chạy ngay khi tin
-  đến. Mọi I/O chậm (API ngoài, tải media, vẽ Canvas, ghi Supabase) chạy
-  async/task riêng, không giữ tin nhắn chờ.
-- **Gọi in-process thay vì spawn process**: lệnh gọi thẳng thư viện Rust, không
-  spawn binary mới cho mỗi lệnh như bản JS cũ (đây là nguồn chậm lớn nhất).
-- **Tái sử dụng kết nối**: một WebSocket Zalo duy trì, HTTP client pool chung,
-  không mở kết nối mới cho mỗi tin.
-- **Cache**: menu text, avatar, kết quả SoundCloud (theo `cache_ttl`), theme —
-  cache trong bộ nhớ, chỉ gọi lại khi hết hạn.
-- **Ghi store bất đồng bộ**: ghi Supabase/topchat/panel chạy nền có retry, không
-  nằm trên đường trả lời.
-- **Đo latency từng bước** của pipeline (như bản JS đã làm). Mục tiêu nghiệm thu:
-  TẤT CẢ lệnh phản hồi dưới 1 giây (bản JS hiện tại mất 1–10 phút). Lệnh nào phụ
-  thuộc API ngoài chậm thì tối ưu bằng cache + gọi song song + trả lời ngay khi
-  có kết quả tối thiểu; đo từng lệnh và báo cáo lệnh nào chưa đạt cùng lý do thật.
-- **Nhanh hơn nhờ code, không nhờ cắt nội dung**: phản hồi giữ nguyên nội dung
-  và format như JS.
+| Lệnh | Ở đâu | Ghi chú |
+|---|---|---|
+| scl / music / nhac | jt-music (MusicEngine) | search/resolve/download SoundCloud |
+| lyric (+ loibaihat/lrc) | jt-commands/src/music.rs `run_lyric` | LRCLIB, timeout 15s, 2 lần thử |
+| noi (+ tts/doc) | jt-commands/src/music.rs `run_noi` | Google TTS, chunk ≤180 ký tự, tối đa 900 |
+| status (+ tinhtrang/system) | jt-commands/src/system.rs + jt-canvas | spec status → render_png Aurora |
+| menu / help | router `menu_text` (text) + syscmds `menu_spec` (Canvas) | menu_spec đúng thiết kế mới; render menu_grid cũ đang port lại |
+| id, upt, stats (text) | router trực tiếp / syscmds | upt tính từ started_at; stats text |
+| restart, adduser, bot, update, reloadconfig | jt-commands/src/admin.rs (AdminStep) | role 2; restart exit 2, update exit 3 (§3.6) |
+| anti (hub) + 22 toggle | jt-anti (plan_hub/plan_toggle) | chỉ ghi cờ ThreadData, chưa có pipeline kiểm tra |
+| id, stats, topchat, jobs, card, welcome | jt-commands/src/syscmds.rs | cần router truyền snapshot/mentions/quoted (đang nối dây) |
 
-## 5. Thứ tự làm
+### 5.2 Còn spawn binary (router `run_binary`, timeout 30s, parse JSON stdout)
 
-1. Dựng workspace mới theo mục 4, mang code Rust đã có (zalo-rs, router,
-   music-cmd, storage, message-cache) vào đúng crate mới, đổi tên theo bảng.
-2. Entry `apps/john-tran` chạy được: login → listen → router → 20 lệnh đã có.
-3. Port tiếp 44 lệnh còn lại theo nhóm (admin → media → system → anti toggle →
-   game → pipeline anti → autosend/topchat), giữ nguyên phản hồi.
-4. Canvas: đối chiếu hình render với bản JS từng lệnh một trước khi chốt.
-5. Verify: `cargo check --workspace` 0 lỗi, `cargo test` pass, chạy thử bot thật.
-6. Commit thẳng main JOHNTRAN-JS theo từng bước, không tạo nhánh.
+Đây là lý do src trông trùng: 9 lệnh media + card + autosend + autodown
+đã có bản hàm in-process trong jt-commands (media.rs / syscmds.rs /
+autocmds.rs) nhưng router VẪN gọi binary cũ. Xóa binary ngay lúc này sẽ
+làm các lệnh đó chết — phải nối dây router sang hàm in-process TRƯỚC,
+rồi mới xóa binary. Thứ tự đó là việc của worker router (đang làm).
+
+| Binary (src/bin) | Router gọi | Bản in-process đã có (chưa nối dây) |
+|---|---|---|
+| jt-media: tiktok | `run_binary("tiktok")` | CHƯA CÓ — tiktok chỉ có bản binary |
+| jt-media: infofb | `run_binary("infofb")` | jt-commands/src/media.rs `run_infofb` |
+| jt-media: getavt | `run_binary("getavt")` | jt-commands/src/media.rs `run_getavt` |
+| jt-media: getvd / getvoice / vdgirl | `run_binary(&cmd)` | jt-commands/src/media.rs (3 hàm) |
+| jt-media: girl / hon | `run_binary(&cmd)` | jt-commands/src/media.rs (2 hàm) |
+| jt-media: autodown | `run_binary("autodown")` | jt-commands/src/autocmds.rs |
+| jt-media: adc | `run_binary("adc")` | jt-commands/src/media.rs `run_adc` |
+| jt-media: getlink | `run_binary("getlink")` | jt-commands/src/media.rs `run_getlink` |
+| jt-commands: autosend | `run_binary(&cmd)` | jt-commands/src/autocmds.rs |
+| jt-commands: card | `run_binary("card")` | jt-commands/src/syscmds.rs `run_card` |
+
+Binary bridge còn dùng (KHÔNG phải lệnh, không xóa):
+`canvas-render` (bridge /render + dev), `image-proc` (bridge /image),
+`media` (bridge /media → jt-media::media::run).
+
+### 5.3 Đã xóa đợt dọn 2026-11-25 (6 file, đã kiểm tra không còn ai spawn)
+
+- `crates/jt-music/src/bin/lyric.rs`, `noi.rs` — router đã in-process (§5.1).
+- `crates/jt-commands/src/bin/menu.rs`, `upt.rs` — router đã in-process (§5.1).
+- `crates/jt-media/src/bin/http-client.rs` — không còn ai gọi (bridge chỉ
+  gọi canvas-render/image-proc/media; panel gọi HTTP bridge, không gọi binary).
+  Module lib `jt_media::http_client` vẫn giữ cho phase sau gọi in-process.
+- `crates/jt-canvas/src/bin/demo.rs` — demo in JSON của ui_core thiết kế cũ,
+  không ai gọi. (canvas-render.rs giữ lại — công cụ dev + bridge dùng.)
+
+## 6. Hai chỗ tưởng trùng tên (đã kiểm tra, KHÔNG gộp)
+
+### 6.1 `crates/jt-commands/src/anti.rs` vs crate `jt-anti`
+- `anti.rs` chỉ có 2 dòng comment, không có code nào — là stub giữ chỗ từ
+  lúc dựng khung. Mọi logic anti thật nằm ở crate `jt-anti`
+  (features/hub/toggle) và router gọi thẳng `jt_anti::*`.
+- Không xóa được đợt này vì `crates/jt-commands/src/lib.rs:10` còn khai
+  `pub mod anti;` (xóa file mà không sửa dòng đó thì crate không biên dịch).
+  Việc còn lại: 1 dòng — xóa file + xóa khai báo mod, làm sau khi các
+  worker xong (tránh đụng file lib.rs đang có người sửa).
+
+### 6.2 `crates/jt-media/src/media.rs` vs `crates/jt-commands/src/media.rs`
+- Hai tầng khác nhau thật, giữ cả hai:
+  - `jt-media/src/media.rs` (89 dòng) = **engine ffmpeg**: `Spec` + `run()`
+    (convert_framed, convert_static, probe, thumbnail). Dùng bởi binary
+    `media` mà bridge /media spawn.
+  - `jt-commands/src/media.rs` (1578 dòng) = **lớp lệnh**: 9 hàm lệnh
+    (getavt, getlink, getvd, getvoice, girl, hon, vdgirl, infofb, adc).
+    Nó chỉ dùng jt-media ở mức tài sản (`include_str!` hon.json), còn
+    HTTP/ffmpeg thì tự làm (getvoice tự gọi ffprobe/ffmpeg trong
+    `spawn_blocking`).
+- Nợ nhỏ ghi nhận: getvoice tự gọi ffmpeg thay vì dùng lại
+  `jt-media::media::run` (op khác nhau: transcode audio vs convert
+  ảnh) — gộp sau nếu cần, không phải trùng logic y hệt.
+
+## 7. Canvas + theme (thiết kế mới, user đã chốt)
+
+- Thương hiệu cố định **Aurora Cyber** (`core/canvas/brandTheme.js`,
+  accent `#62dcff`): màu thương hiệu không đổi.
+- **`/theme` chỉ chọn ẢNH NỀN, không chọn màu**: 3 ảnh Aurora Muse
+  01/02/03 (`core/canvas/themeBackgrounds.js`, tải khi cần, thiếu ảnh
+  thì fallback gradient Aurora), cú pháp `theme [1|2|3|random|next|reset]`,
+  lưu `theme/selection.json`, mặc định random.
+  `core/canvas/menuPalette.js` (preset màu blue-neon/gold/ocean...) là
+  CODE JS CŨ CHẾT — không file JS nào dùng — KHÔNG port thành bộ chọn màu.
+- Menu mới: **lưới 10 thẻ danh mục kính mờ trên nền ảnh photo**, không phải
+  lưới lệnh cũ: INFO 2, UTILITY 6, MUSIC 2, GAME 4, TOOLS 4, ANTI 24,
+  GROUP 3, ADMIN 9, BOT 6, SPECIAL 4 (tổng 64 lệnh); header JOHNTRAN-JS +
+  "DANH SÁCH TÍNH NĂNG" + đồng hồ; footer avatar người gọi +
+  "10 DANH MỤC · 64 LỆNH" + PREFIX / + v4.0.0. Dữ liệu từ
+  `collectMenuGroups`, thứ tự ưu tiên
+  ["info","public","music","game","tools","test","anti","manager","admin","bot","hidden"].
+- Dispatch hiện tại trong `jt-canvas/src/render.rs` (đang port lại):
+  `menu/menu_grid` (layout CŨ — đang thay), `menu-folder`, `vip/vip-card`,
+  `card`, `music-grid/search_grid`, `music-nowplaying/now_playing`,
+  `welcome/goodbye`, `theme/theme-settings`, `status` (thiết kế mới xong:
+  Aurora, 1280×896). `ui_core/*` + `menu_icons.rs` còn mang thiết kế cũ.
+- User dặn 2026-11-25: dừng bàn/chỉnh thiết kế card, tập trung cho bot
+  chạy được trước; khi bot chạy được user sẽ báo chỉnh sửa card sau.
+
+## 8. Hiệu năng — phản hồi ngay lập tức, siêu nhanh, siêu mượt
+
+Mục tiêu nghiệm thu: **TẤT CẢ lệnh phản hồi dưới 1 giây** (bản JS hiện mất
+1–10 phút). Bot Zalo có rất nhiều người dùng nên phải chịu tải song song,
+không để một lệnh làm nghẽn cả hệ thống. Số đo thực tế báo cáo khi test,
+không bịa số; lệnh nào phụ thuộc API ngoài chậm thì đo và báo rõ lý do thật.
+
+- **Đường trả lời không chặn**: parse + dispatch + kiểm tra role chạy ngay
+  khi tin đến. I/O chậm (API ngoài, tải media, vẽ Canvas, ghi Supabase)
+  chạy async/task riêng.
+- **Gọi in-process thay vì spawn binary**: lệnh gọi thẳng thư viện Rust.
+  Đây là nguồn chậm lớn nhất — nhưng §5.2 cho thấy 13 lệnh VẪN spawn
+  binary (mỗi lần gọi là 1 process + timeout 30s). Xóa spawn là việc
+  còn lại quan trọng nhất của router.
+- **Tái sử dụng kết nối**: một WebSocket Zalo duy trì, HTTP client pool
+  chung (`reqwest::Client` trong Router), không mở kết nối mới mỗi lệnh.
+- **Cache**: menu text, avatar, kết quả SoundCloud (theo `cache_ttl`),
+  theme — cache trong bộ nhớ, chỉ gọi lại khi hết hạn.
+- **Ghi store bất đồng bộ**: ghi Supabase/topchat chạy nền có retry,
+  không nằm trên đường trả lời.
+- **Đo latency từng bước** của pipeline (như bản JS đã làm).
+- **Nhanh hơn nhờ code, không nhờ cắt nội dung**: phản hồi giữ nguyên
+  nội dung và format như JS.
+
+## 9. Việc còn lệch so với sơ đồ này (todo, không giấu)
+
+1. **Router chưa nối dây xong**: 13 lệnh còn spawn binary (§5.2); game
+   (fun.rs/caro_cmd.rs) chưa nối dây vào router; syscmds cần snapshot/
+   mentions/quoted từ router; listen-pipeline (mentions/quoted/voice)
+   đang làm dở, làm hỏng biên dịch jt-commands tạm thời (§0).
+2. **File dài chờ tách** (chỉ tách sau khi các worker xong, tránh đụng):
+   jt-games lib.rs 4844 dòng, admin.rs 3034, render.rs 2420,
+   autocmds.rs 2168, syscmds.rs 2113, caro_cmd.rs 1753,
+   jt-commands media.rs 1578, router lib.rs 1539, fun.rs 1517,
+   theme.rs 1350, jt-commands lib.rs 961.
+3. **Trùng Caro đang gỡ**: fun.rs::caro vs caro_cmd.rs (§3.5).
+4. **Stub anti.rs rỗng** (§6.1): xóa file + 1 dòng khai báo mod sau.
+5. **Canvas đang port lại** (§7): render.rs chưa xanh; menu/vip/music/
+   welcome còn layout cũ; chỉ status xong thiết kế mới.
+6. **Chưa làm**: pipeline kiểm tra anti, delmsg/autokick (cần event
+   pipeline), supervisor `/update`, panel Rust, topchat đếm realtime,
+   jt-cache nối dây vào listen, nhóm mặc định tắt (/bot on) chưa kiểm
+   tra ở listen, reconnect chưa có jitter 15%, old_messages chưa lọc
+   theo timestamp.
+7. **Chưa verify**: QR login thật chỉ test được trên Render với tài khoản
+   Zalo thật (sandbox reqwest tới id.zalo.me lỗi, curl thì được qua proxy).
+
+## 10. Thứ tự làm tiếp
+
+1. Worker router nối dây: media/card/autosend/autodown sang hàm
+   in-process (§5.2) → xóa 11 binary lệnh + 2 binary jt-commands đó.
+2. Worker Caro gộp xong trùng → worker listen-pipeline sửa xong lỗi
+   cú pháp lib.rs → `cargo check --workspace` xanh.
+3. Worker Canvas port xong render thiết kế mới (menu/vip/music/welcome/theme).
+4. Verify: `cargo check --workspace` 0 lỗi, `cargo test` pass, đo latency
+   từng lệnh với tiêu chí <1s.
+5. Commit thẳng main JOHNTRAN-JS theo từng bước, không tạo nhánh.
+6. Deploy thử + quét QR bằng tài khoản thật; user báo chỉnh sửa card sau.
 7. Chỉ xóa file JS cũ khi phần Rust thay thế nó đã verify chạy được.
-
-## 6. Hiệu năng — phản hồi ngay lập tức (bổ sung 2026-11-25)
-
-Bot Zalo có rất nhiều người dùng nên phải chịu tải song song; một lệnh
-không được làm nghẽn cả hệ thống. Bản JS hiện tại phản hồi mất 1–10 phút
-— đây là điểm user quan tâm nhất.
-
-### 6.1 Tiêu chí nghiệm thu: mọi lệnh dưới 1 giây
-
-- **Tất cả lệnh phải phản hồi dưới 1s, kể cả lệnh media/Canvas.**
-  Đây là tiêu chí nghiệm thu, thay cho mọi mục tiêu cũ (~300ms text /
-  ~2s media). Lệnh text mục tiêu ~300ms nằm trong ngân sách 1s đó.
-- Đo latency từng lệnh khi nghiệm thu (đo từng bước pipeline như bản JS
-  đã làm: parse → dispatch → role check → gọi API → format → gửi).
-  Số đo thực tế sẽ đo ở phase verify, không bịa số.
-- Lệnh nào phụ thuộc API ngoài quá chậm không thể dưới 1s thì phải đo và
-  **báo cáo rõ lệnh đó + lý do thật + cách giảm (cache, ack sớm)** —
-  không giấu, không bịa số.
-
-### 6.2 Cách đạt được
-
-- **Đường trả lời không chặn:** parse + dispatch + role check chạy ngay
-  khi tin đến; mọi I/O chậm (gọi API ngoài, tải media, vẽ Canvas,
-  ghi Supabase) chạy async/task riêng, không giữ tin nhắn chờ.
-- **Xử lý song song:** các tin/lệnh khác nhau chạy song song trên tokio;
-  các gọi API ngoài độc lập gọi song song thay vì nối tiếp; trả lời ngay
-  khi có kết quả (ack sớm khi tác vụ nền còn chạy tiếp).
-- **Ưu tiên gọi in-process thay vì spawn binary:** gọi thư viện Rust trực
-  tiếp thay vì spawn binary/process mới cho mỗi lệnh như bản JS cũ —
-  đó là nguồn chậm lớn nhất cần loại bỏ. Layout `jt-commands` (lệnh là
-  module/hàm) chính là để phục vụ điều này; các `src/bin/*` giữ lại
-  chỉ là tạm thời, phase sau chuyển dần sang in-process.
-- **Tái sử dụng kết nối:** Zalo WS + HTTP client pool dùng chung, không
-  mở kết nối mới mỗi lệnh.
-- **Cache mạnh:** cache kết quả hay dùng (menu text, avatar, kết quả
-  SoundCloud theo cache_ttl, theme); cache hit thì trả lời ngay không
-  gọi API ngoài.
-- **Ghi store bất đồng bộ có retry:** ghi Supabase không chặn đường trả
-  lời; lỗi thì retry nền, không làm chậm tin nhắn.
-- **Phản hồi giữ nguyên nội dung/format như JS** — nhanh hơn nhờ code,
-  không phải nhờ cắt bớt nội dung.

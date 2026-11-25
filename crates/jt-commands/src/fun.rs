@@ -8,14 +8,16 @@
 //! tạm dùng uid (router bổ sung dName sau — xem báo cáo).
 //!
 //! CHƯA nối: canvas (gửi text thay cho card ảnh), ví xu (settlement
-//! chỉ tính sổ, chưa trừ/cộng ví thật), BXH + điểm sao (cần Users
-//! store), cờ bật/tắt game theo nhóm (cần thêm field vào ThreadData),
-//! hẹn giờ hết lượt (jt-games chỉ giữ deadline + ticket; router hẹn
-//! giờ rồi gọi `*_timeout_*`), tra nghĩa từ điển Nối Từ online,
-//! Ghép Chữ (`nt gc`), `nt check/words`, `tlmn pay/nap`.
+//! chỉ tính sổ, chưa trừ/cộng ví thật), BXH + điểm sao Nối Từ/Sâm/TLMN
+//! (cần Users store — riêng Caro đã có BXH/sao trong bộ nhớ qua
+//! `caro_cmd::MemUserStats`), cờ bật/tắt game theo nhóm (cần thêm field
+//! vào ThreadData), hẹn giờ hết lượt (jt-games chỉ giữ deadline +
+//! ticket; router hẹn giờ rồi gọi `*_timeout_*`), tra nghĩa từ điển
+//! Nối Từ online, Ghép Chữ (`nt gc`), `nt check/words`, `tlmn pay/nap`.
 
 use crate::{CmdCtx, CmdReply};
 use jt_games::caro;
+use jt_games::caro_cmd;
 use jt_games::noitu;
 use jt_games::sam;
 use jt_games::tlmn;
@@ -36,383 +38,97 @@ async fn send_private_hand(ctx: &CmdCtx<'_>, uid: &str, msg: &str) -> bool {
 }
 
 // ── Caro ────────────────────────────────────────────────────
+//
+// Chủ sở hữu duy nhất của logic `/caro` là
+// `jt-games::caro_cmd::CaroHandler` (port từ plugins/commands/caro.js:
+// menu/help, solo/pvp, BXH/sao, on/off, timeout). Hàm `caro` dưới đây
+// chỉ là adapter mỏng: dựng `CaroInput` từ `CmdCtx`, gọi handler trên
+// store toàn cục, chuyển `CaroOutput` về `CmdReply::Text` (Board →
+// fallback text vì Canvas chưa nối ở đường này) và áp dụng các effect
+// hẹn giờ/hủy ván. Router sau này sẽ gọi thẳng `CaroHandler` (giữ
+// `CaroHandler` riêng + implement `CaroUserStats` trên Users store) và
+// dùng `handle_incoming` cho tin nhắn thường — xem hợp đồng trong
+// `caro_cmd.rs`.
+//
+// CHƯA nối ở đường adapter này:
+// - Cờ `caro_enabled` theo nhóm (ThreadData chưa có field):
+//   `/caro on|off` vẫn trả câu báo như trước, không giả vờ bật/tắt.
+// - Hẹn giờ thật: effect ScheduleTurn/ScheduleLobby chỉ ghi deadline
+//   vào store (như `caro_arm_turn` trước đây); router hẹn giờ rồi gọi
+//   timeout sau.
+// - Tên hiển thị người chơi tạm dùng uid (CmdCtx chưa có dName).
 
-fn caro_help(prefix: &str) -> String {
-    [
-        "⚔️ GAME CỜ CARO 16×16",
-        "",
-        "🎮 CHẾ ĐỘ CHƠI",
-        &format!("Gõ {prefix}caro để mở menu chọn nhanh:"),
-        "• Gửi 1 / chọn 1 — Đấu Bot AI (Solo).",
-        "• Gửi 2 / chọn 2 — Tạo phòng PvP.",
-        &format!("{prefix}caro solo [x/o] [truoc/sau] — Đấu Bot AI"),
-        &format!("{prefix}caro pvp [x/o] — Tạo phòng 2 người"),
-        &format!("join caro hoặc {prefix}caro join — Tham gia phòng PvP"),
-        "",
-        "🎯 CÁCH ĐÁNH",
-        "• Bàn cờ có 256 ô, đánh bằng cách gửi số ô đang hiển thị (001–256).",
-        "• Năm quân liên tiếp theo hàng, cột hoặc đường chéo sẽ thắng.",
-        "• Mỗi lượt có 60 giây; quá giờ sẽ bị xử thua.",
-        "• Solo mặc định bạn cầm X và đi trước. truoc/sau chọn người đi trước; x/o chọn quân.",
-        "",
-        "⚙️ LỆNH TRONG VÁN",
-        "lose — Đầu hàng • leave — Rời phòng • stop — Hủy ván",
-        &format!("{prefix}caro board — Xem lại bàn cờ"),
-        "",
-        "🏆 XẾP HẠNG",
-        &format!("{prefix}caro bxh [all/solo/pvp] [tháng hoặc YYYY-MM]"),
-        &format!("{prefix}caro reset [solo/pvp] [all] — Admin đặt lại điểm"),
-        "",
-        "👑 ADMIN",
-        &format!("{prefix}caro on | off — Bật/tắt Caro trong nhóm hiện tại"),
-        "",
-        &format!("👉 Gõ {prefix}caro solo hoặc {prefix}caro pvp để bắt đầu!"),
-    ]
-    .join("\n")
-}
-
-fn caro_mode_menu(prefix: &str) -> String {
-    [
-        "⚔️ CARO 16×16 · CHỌN CHẾ ĐỘ",
-        "",
-        "1️⃣ ĐẤU VỚI AI — Solo, đánh luân phiên với Bot.",
-        "2️⃣ ĐẤU PvP — Tạo phòng để người khác tham gia.",
-        "",
-        "👉 Gửi 1 hoặc “chọn 1” để đấu AI.",
-        "👉 Gửi 2 hoặc “chọn 2” để tạo phòng PvP.",
-        "",
-        &format!("Lệnh nhanh: {prefix}caro solo | {prefix}caro pvp"),
-        "⏳ Lựa chọn có hiệu lực trong 55 giây.",
-    ]
-    .join("\n")
-}
-
-/// Kết quả ván Caro: tiêu đề + lý do + dòng điểm.
-/// Điểm sao/BXH cần Users store — CHƯA nối nên chỉ báo thắng/thua/hòa.
-fn caro_settle_text(session: &caro::CaroSession, winner_symbol: Option<char>, draw: bool, reason: &str) -> String {
-    let title = if draw {
-        "🤝 VÁN CARO HÒA!".to_string()
-    } else if reason == "timeout" {
-        format!("⏰ HẾT GIỜ — {} THẮNG!", session.player(winner_symbol.unwrap_or('X')).map(|p| p.name.clone()).unwrap_or_else(|| "Đối thủ".to_string()))
-    } else {
-        format!("🏆 {} THẮNG!", session.player(winner_symbol.unwrap_or('X')).map(|p| p.name.clone()).unwrap_or_else(|| "Người chơi".to_string()))
-    };
-    let reason_line = match reason {
-        "timeout" => "Người chơi đến lượt đã quá 60 giây.",
-        "resign" => "Đối phương đã đầu hàng.",
-        "leave" => "Đối phương đã rời phòng.",
-        _ => "",
-    };
-    let mut lines = vec![
-        "⚔️ KẾT THÚC VÁN CARO".to_string(),
-        title,
-        reason_line.to_string(),
-        "Điểm sao/BXH Caro chưa đồng bộ (cần Users store — xem báo cáo).".to_string(),
-        "Gõ !caro solo hoặc !caro pvp để chơi ván mới.".to_string(),
-    ];
-    lines.retain(|l| !l.is_empty());
-    lines.join("\n")
-}
-
-/// Sau mỗi nước đi: hẹn giờ lượt 60s (router kích hoạt khi hết giờ).
-fn caro_arm_turn(thread_id: &str) {
-    if let Ok(mut g) = games().lock() {
-        g.caro.schedule_turn_timeout(thread_id);
-    }
-}
-
-async fn caro_after_move(ctx: &CmdCtx<'_>, mut outcome: caro::MoveOutcome) -> CmdReply {
-    // Solo: tới lượt Bot thì Bot đánh ngay (tối đa 1 nước Bot mỗi lượt người).
-    loop {
-        let session = outcome.session.clone();
-        if outcome.finished {
-            let winner = outcome.winner_symbol;
-            let mut g = games().lock().expect("games lock");
-            g.caro.finish(ctx.thread_id);
-            drop(g);
-            return text(format!(
-                "{}\n{}",
-                caro::board_message(&session, "⚔️ KẾT THÚC VÁN CARO"),
-                caro_settle_text(&session, winner, outcome.draw, "")
-            ));
-        }
-        if session.mode == caro::Mode::Solo
-            && session.turn_player().is_some_and(|p| p.kind == caro::PlayerKind::Bot)
-        {
-            let bot_outcome = {
-                let mut g = games().lock().expect("games lock");
-                g.caro.bot_move(ctx.thread_id)
-            };
-            match bot_outcome {
-                Ok(next) => {
-                    outcome = next;
-                    continue;
-                }
-                Err(_) => return text("⚠️ Bot AI không đánh được nước này.".to_string()),
+/// Áp dụng effect của `CaroOutput` vào store toàn cục (đường adapter).
+/// - ScheduleTurn/ScheduleLobby: chỉ ghi deadline vào store.
+/// - CancelLobby: không cần làm gì — `join` đã chuyển phòng sang
+///   Active nên ticket lobby cũ tự vô hiệu (`expire_lobby` chỉ nhận
+///   phòng Waiting).
+/// - FinishGame: xóa session khỏi store.
+/// - SetGameEnabled: không áp dụng được (ThreadData chưa có cờ).
+fn caro_apply_effects(store: &mut caro::CaroStore, effects: &[caro_cmd::CaroEffect], thread_id: &str) {
+    for effect in effects {
+        match effect {
+            caro_cmd::CaroEffect::ScheduleTurn(_) => {
+                store.schedule_turn_timeout(thread_id);
+            }
+            caro_cmd::CaroEffect::ScheduleLobby(_) => {
+                store.schedule_lobby_timeout(thread_id);
+            }
+            caro_cmd::CaroEffect::CancelLobby => {}
+            caro_cmd::CaroEffect::FinishGame => {
+                store.finish(thread_id);
+            }
+            caro_cmd::CaroEffect::SetGameEnabled(_) => {
+                // Chưa lưu được cờ caro_enabled — xem ghi chú ở `caro`.
             }
         }
-        break;
     }
-    caro_arm_turn(ctx.thread_id);
-    let session = outcome.session.clone();
-    text(caro::board_message(
-        &games().lock().expect("games lock").caro.get(ctx.thread_id).unwrap_or(session),
-        "⚔️ CẬP NHẬT BÀN CỜ CARO",
-    ))
 }
 
 pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
-    let prefix = ctx.config.prefix.clone();
-    let args: Vec<String> = ctx.args.iter().map(|a| a.to_lowercase()).collect();
-    let action = args.first().cloned().unwrap_or_default();
-    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
-
-    // Tin nhắn thường "1"/"2"/"chọn 1" mở chế độ (router truyền vào args).
-    let mode_choice = match action.as_str() {
-        "1" | "chọn 1" | "chon 1" => Some("solo"),
-        "2" | "chọn 2" | "chon 2" => Some("pvp"),
-        _ => None,
+    let args: Vec<String> = ctx.args.clone();
+    // on/off: chặn trước khi delegate — handler sẽ trả "Đã bật/tắt"
+    // nhưng cờ không lưu được vào đâu (ThreadData chưa có field), nên
+    // giữ câu báo honest như trước.
+    if let Some(first) = args.first().map(|a| a.to_lowercase()) {
+        if first == "on" || first == "off" {
+            if !is_admin(ctx) {
+                return text("⛔ Chỉ Admin bot mới được bật/tắt Game Caro.".to_string());
+            }
+            return text("⚠️ Chưa lưu được cài đặt Caro: ThreadData chưa có cờ caro_enabled (cần thêm field — xem báo cáo).".to_string());
+        }
+    }
+    let input = caro_cmd::CaroInput {
+        thread_id: ctx.thread_id,
+        uid: ctx.uid_from,
+        name: ctx.uid_from,
+        args,
+        prefix: &ctx.config.prefix,
+        is_admin: is_admin(ctx),
+        game_enabled: true, // cờ caro_enabled chưa có trong ThreadData
+        other_game_busy: false, // router kiểm tra Nối Từ/Ghép Chữ sau
+        now_ms: now_ms(),
     };
-    // Tin nhắn thường "1"/"2"/"chọn 1" mở chế độ khi chưa có ván;
-    // khi ván đang chạy thì "1".."256" là số ô.
-    let active_now = games().lock().expect("games lock").caro.get(ctx.thread_id)
-        .is_some_and(|s| s.status != caro::Status::Ended);
-    if !active_now {
-        if let Some(mode) = mode_choice {
-            // Rơi xuống nhánh solo/pvp bên dưới.
-            let mut args2 = vec![mode.to_string()];
-            args2.extend(rest.iter().cloned());
-            return caro_mode_start(ctx, &args2).await;
-        }
+    // Thứ tự khóa cố định: handler → stats → games (tránh deadlock;
+    // handler không tự khóa lại các mutex này trong lúc xử lý).
+    let mut handler = caro_cmd::caro_handler().lock().expect("caro handler lock");
+    let mut stats = caro_cmd::mem_user_stats().lock().expect("caro stats lock");
+    let mut g = games().lock().expect("games lock");
+    let out = handler.handle_command(&mut g.caro, &mut *stats, input);
+    caro_apply_effects(&mut g.caro, &out.effects, ctx.thread_id);
+    if out.replies.is_empty() {
+        // JS `return false` — lệnh không làm gì thì không gửi gì.
+        return CmdReply::None;
     }
-    // Số ô 001–256 trong lúc ván đang chạy → đánh luôn.
-    if let Ok(cell) = action.parse::<u32>() {
-        if (1..=256).contains(&cell) {
-            let result = {
-                let mut g = games().lock().expect("games lock");
-                g.caro.play_move(ctx.thread_id, ctx.uid_from, cell)
-            };
-            return match result {
-                Ok(outcome) => caro_after_move(ctx, outcome).await,
-                Err(code) => text(match code {
-                    "NOT_TURN" => "⏳ Chưa đến lượt bạn.".to_string(),
-                    "OUT_OF_RANGE" => "⚠️ Ô không hợp lệ. Hãy nhập số từ 001 đến 256.".to_string(),
-                    "OCCUPIED" => "♻️ Ô này đã có quân. Hãy chọn ô khác.".to_string(),
-                    "NOT_PLAYER" => "⚠️ Bạn không tham gia ván Caro này.".to_string(),
-                    _ => "⚠️ Ván Caro đã kết thúc.".to_string(),
-                }),
-            };
-        }
-    }
-
-    if args.is_empty() {
-        let current = games().lock().expect("games lock").caro.get(ctx.thread_id);
-        if let Some(session) = current.filter(|s| s.status != caro::Status::Ended) {
-            return text(caro::board_message(&session, "⚔️ BÀN CỜ CARO HIỆN TẠI"));
-        }
-        return text(caro_mode_menu(&prefix));
-    }
-
-    if action == "help" {
-        return text(caro_help(&prefix));
-    }
-    if action == "board" || action == "status" {
-        return match games().lock().expect("games lock").caro.get(ctx.thread_id) {
-            Some(session) => text(caro::board_message(&session, "⚔️ BÀN CỜ CARO HIỆN TẠI")),
-            None => text("⚠️ Nhóm hiện không có ván Caro.".to_string()),
-        };
-    }
-    if action == "join" || action == "join caro" {
-        let result = {
-            let mut g = games().lock().expect("games lock");
-            g.caro.join(ctx.thread_id, ctx.uid_from, ctx.uid_from)
-        };
-        return match result {
-            Ok((session, player)) => {
-                caro_arm_turn(ctx.thread_id);
-                text(format!(
-                    "{}\n✅ {} đã vào phòng và cầm quân {}.",
-                    caro::board_message(&session, "⚔️ BẮT ĐẦU VÁN CARO PvP"),
-                    player.name,
-                    if session.players[0].as_ref().is_some_and(|p| p.uid == player.uid) { "X" } else { "O" }
-                ))
-            }
-            Err(code) => text(match code {
-                "NO_GAME" => "⚠️ Chưa có phòng Caro. Gõ !caro pvp để tạo phòng.".to_string(),
-                "NOT_WAITING" => "⚠️ Phòng Caro không còn chờ người tham gia.".to_string(),
-                "OWNER_CANNOT_JOIN" => "⚠️ Bạn là chủ phòng; hãy chờ người chơi khác tham gia.".to_string(),
-                "FULL" => "⚠️ Phòng Caro đã đủ 2 người.".to_string(),
-                _ => "⚠️ Không thể tham gia phòng Caro.".to_string(),
-            }),
-        };
-    }
-    if action == "lose" || action == "leave" || action == "stop" {
-        if action == "stop" {
-            let session = games().lock().expect("games lock").caro.get(ctx.thread_id);
-            let Some(session) = session else {
-                return text("⚠️ Không có ván Caro đang chạy.".to_string());
-            };
-            if session.owner_id != ctx.uid_from && !is_admin(ctx) {
-                return text("⛔ Chỉ chủ phòng hoặc Admin mới được hủy ván.".to_string());
-            }
-            let mut g = games().lock().expect("games lock");
-            let stopped = g.caro.stop(ctx.thread_id);
-            g.caro.finish(ctx.thread_id);
-            return match stopped {
-                Some(s) => text(format!("{}\n🛑 Chủ phòng/Admin đã hủy ván.\nKhông cộng/trừ sao.", caro::board_message(&s, "⚔️ CARO ĐÃ HỦY"))),
-                None => text("⚠️ Không có ván Caro đang chạy.".to_string()),
-            };
-        }
-        if action == "lose" {
-            let result = {
-                let mut g = games().lock().expect("games lock");
-                g.caro.resign(ctx.thread_id, ctx.uid_from)
-            };
-            return match result {
-                Ok(end) => {
-                    let mut g = games().lock().expect("games lock");
-                    g.caro.finish(ctx.thread_id);
-                    drop(g);
-                    text(format!(
-                        "{}\n{}",
-                        caro::board_message(&end.session, "⚔️ KẾT THÚC VÁN CARO"),
-                        caro_settle_text(&end.session, Some(end.winner_symbol), false, "resign")
-                    ))
-                }
-                Err(_) => text("⚠️ Không có ván Caro đang chạy.".to_string()),
-            };
-        }
-        // leave
-        let result = {
-            let mut g = games().lock().expect("games lock");
-            g.caro.leave(ctx.thread_id, ctx.uid_from)
-        };
-        return match result {
-            Ok(outcome) => {
-                if outcome.cancelled {
-                    let mut g = games().lock().expect("games lock");
-                    g.caro.finish(ctx.thread_id);
-                    text(format!(
-                        "{}\n👋 Chủ phòng đã rời phòng chờ.\nVán đã hủy, không cộng/trừ sao.",
-                        caro::board_message(&outcome.session, "⚔️ PHÒNG CARO ĐÃ HỦY")
-                    ))
-                } else if let Some(end) = outcome.end {
-                    let mut g = games().lock().expect("games lock");
-                    g.caro.finish(ctx.thread_id);
-                    drop(g);
-                    text(format!(
-                        "{}\n{}",
-                        caro::board_message(&end.session, "⚔️ KẾT THÚC VÁN CARO"),
-                        caro_settle_text(&end.session, Some(end.winner_symbol), false, "leave")
-                    ))
-                } else {
-                    text("⚠️ Bạn không ở trong phòng Caro này.".to_string())
-                }
-            }
-            Err(_) => text("⚠️ Bạn không ở trong phòng Caro này.".to_string()),
-        };
-    }
-    if action == "on" || action == "off" {
-        if !is_admin(ctx) {
-            return text("⛔ Chỉ Admin bot mới được bật/tắt Game Caro.".to_string());
-        }
-        return text("⚠️ Chưa lưu được cài đặt Caro: ThreadData chưa có cờ caro_enabled (cần thêm field — xem báo cáo).".to_string());
-    }
-    if action == "bxh" || action == "rank" {
-        return text("🏆 BXH Caro chưa khả dụng: cần Users store để đọc điểm (xem báo cáo).".to_string());
-    }
-    if action == "reset" {
-        if !is_admin(ctx) {
-            return text("⛔ Chỉ Admin bot mới được reset BXH Caro.".to_string());
-        }
-        return text("⚠️ Reset BXH Caro chưa khả dụng: cần Users store (xem báo cáo).".to_string());
-    }
-
-    let mode = mode_choice.or(match action.as_str() {
-        "solo" | "pvp" => Some(action.as_str()),
-        _ => None,
-    });
-    if let Some(mode) = mode {
-        let mut args2 = vec![mode.to_string()];
-        args2.extend(rest.iter().cloned());
-        return caro_mode_start(ctx, &args2).await;
-    }
-
-    text(caro_help(&prefix))
+    let joined = out
+        .replies
+        .iter()
+        .map(|r| r.fallback_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    text(joined)
 }
 
-/// Mở ván Caro solo/pvp. `args[0]` = "solo"|"pvp", còn lại là x/o, truoc/sau.
-async fn caro_mode_start(ctx: &CmdCtx<'_>, args: &[String]) -> CmdReply {
-    let mode = args.first().map(|s| s.as_str()).unwrap_or("");
-    let rest = &args[1..];
-    {
-        if mode == "solo" {
-            let symbol = if rest.contains(&"o".to_string()) { 'O' } else { 'X' };
-            let order = if rest.contains(&"sau".to_string()) {
-                Some(false)
-            } else if rest.iter().any(|r| r == "truoc" || r == "trước") {
-                Some(true)
-            } else {
-                None
-            };
-            let human_first = order.unwrap_or(symbol == 'X');
-            let result = {
-                let mut g = games().lock().expect("games lock");
-                g.caro.start_solo(ctx.thread_id, ctx.uid_from, ctx.uid_from, symbol, human_first)
-            };
-            return match result {
-                Ok(session) => {
-                    let opening = format!("✅ Bạn cầm quân {symbol}; {}.", if human_first { "bạn đi trước" } else { "Bot AI đi trước" });
-                    if !human_first {
-                        let bot_outcome = {
-                            let mut g = games().lock().expect("games lock");
-                            g.caro.bot_move(ctx.thread_id)
-                        };
-                        match bot_outcome {
-                            Ok(bot_outcome) => {
-                                let cell = bot_outcome.cell;
-                                let mut reply = caro_after_move(ctx, bot_outcome).await;
-                                if let CmdReply::Text(t) = &mut reply {
-                                    *t = format!("🤖 Bot AI đã đánh ô {cell}.\n{t}");
-                                }
-                                return reply;
-                            }
-                            Err(_) => return text("⚠️ Bot AI không đánh được nước mở đầu.".to_string()),
-                        }
-                    }
-                    caro_arm_turn(ctx.thread_id);
-                    text(format!(
-                        "{}\n{opening}",
-                        caro::board_message(&session, "⚔️ BẮT ĐẦU CARO SOLO")
-                    ))
-                }
-                Err(_) => text("⚠️ Nhóm đang có ván Caro. Gõ board để xem hoặc stop để hủy.".to_string()),
-            };
-        }
-        // pvp
-        let symbol = if rest.contains(&"o".to_string()) { 'O' } else { 'X' };
-        let result = {
-            let mut g = games().lock().expect("games lock");
-            g.caro.start_pvp(ctx.thread_id, ctx.uid_from, ctx.uid_from, symbol)
-        };
-        return match result {
-            Ok(session) => {
-                {
-                    let mut g = games().lock().expect("games lock");
-                    g.caro.schedule_lobby_timeout(ctx.thread_id);
-                }
-                let guest = if symbol == 'X' { 'O' } else { 'X' };
-                text(format!(
-                    "{}\n👤 {}: quân {symbol}\n🕹️ Đang chờ người chơi thứ hai (quân {guest}).\n👉 Người khác gõ join caro hoặc !caro join để tham gia.\n⏳ Phòng tự hủy sau 5 phút nếu không có người tham gia.",
-                    caro::board_message(&session, "⚔️ ĐÃ TẠO PHÒNG CARO PvP"),
-                    ctx.uid_from
-                ))
-            }
-            Err(_) => text("⚠️ Nhóm đang có ván Caro. Gõ board để xem hoặc stop để hủy.".to_string()),
-        }
-    }
-    text("⚠️ Chế độ Caro không hợp lệ.".to_string())
-}
 
 // ── Nối Từ ──────────────────────────────────────────────────
 

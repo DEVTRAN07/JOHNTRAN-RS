@@ -8,6 +8,8 @@ pub mod client;
 pub mod login;
 
 pub use client::{
-    parse_message_event, AddUserToGroupResponse, GetAllGroupsResponse, ZaloBot, ZaloEvent,
+    parse_message_event, AddUserToGroupResponse, DeleteMessageResponse, GetAllGroupsResponse,
+    GetStickerCategoryDetailResponse, RemoveUserFromGroupResponse, SendMention, SendStickerResponse,
+    SendVoiceResponse, StickerEntry, UndoResponse, ZaloBot, ZaloEvent,
 };
 pub use login::LoginResult;

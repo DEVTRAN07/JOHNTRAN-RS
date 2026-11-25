@@ -18,3 +18,4 @@ jt-zalo = { path = "../../crates/jt-zalo" }
 jt-config = { path = "../../crates/jt-config" }
 jt-router = { path = "../../crates/jt-router" }
 jt-store = { path = "../../crates/jt-store" }
+jt-commands = { path = "../../crates/jt-commands" }

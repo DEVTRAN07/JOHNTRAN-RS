@@ -9,11 +9,16 @@
 //! - Ảnh nền photo: 3 ảnh "Aurora Muse 01/02/03" trong thư mục theme/
 //!   (hinh-nen-gai-xinh-sexy-*.jpg), tải khi cần, thiếu ảnh thì dùng
 //!   gradient Aurora fallback như JS (không crash, không để trống).
+//! - Đây là nơi DUY NHẤT định nghĩa thư viện ảnh nền + selection:
+//!   `BACKGROUNDS` (kèm URL CDN), `read/write_selection`,
+//!   `resolve_stored_selection`, `theme_dir`. Lệnh /theme
+//!   (jt-commands/src/themecmd.rs) gọi sang đây, không định nghĩa riêng.
 //! - Không còn theme vàng cũ (default_palette / default_style đã xóa).
 //!   Mọi renderer đều dùng aurora_palette() + paint_aurora_background_opts().
 
 use fontdue::{Font, FontSettings};
 use image::RgbaImage;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -500,13 +505,18 @@ pub fn blend_image_clipped(
 // Ảnh nền theme — port core/canvas/themeBackgrounds.js
 // ===========================================================================
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct ThemeBackground {
     pub id: &'static str,
     pub key: &'static str,
     pub name: &'static str,
     pub file: &'static str,
+    /// URL CDN tải ảnh khi đĩa chưa có (JS `BACKGROUNDS[].url`).
+    pub url: &'static str,
 }
+
+/// Tên file lưu lựa chọn trong thư mục theme/ (JS `SELECTION_FILE`).
+pub const SELECTION_FILE_NAME: &str = "selection.json";
 
 pub const BACKGROUNDS: &[ThemeBackground] = &[
     ThemeBackground {
@@ -514,20 +524,141 @@ pub const BACKGROUNDS: &[ThemeBackground] = &[
         key: "27",
         name: "Aurora Muse 01",
         file: "hinh-nen-gai-xinh-sexy-27.jpg",
+        url: "https://thoitietmiennam.edu.vn/wp-content/uploads/2026/08/hinh-nen-gai-xinh-sexy-27.jpg",
     },
     ThemeBackground {
         id: "2",
         key: "18",
         name: "Aurora Muse 02",
         file: "hinh-nen-gai-xinh-sexy-18.jpg",
+        url: "https://thoitietmiennam.edu.vn/wp-content/uploads/2026/08/hinh-nen-gai-xinh-sexy-18.jpg",
     },
     ThemeBackground {
         id: "3",
         key: "16",
         name: "Aurora Muse 03",
         file: "hinh-nen-gai-xinh-sexy-16.jpg",
+        url: "https://thoitietmiennam.edu.vn/wp-content/uploads/2026/08/hinh-nen-gai-xinh-sexy-16.jpg",
     },
 ];
+
+/// Port JS `resolveStoredSelection`: chỉ `mode: "manual"` + id hợp lệ mới
+/// khóa ảnh; mọi trường hợp còn lại (kể cả lựa chọn cũ lưu trước khi có
+/// trường `mode`) đều về `"random"`.
+pub fn resolve_stored_selection(value: &serde_json::Value) -> String {
+    let selected = value
+        .get("selected")
+        .and_then(|x| x.as_str())
+        .unwrap_or("random")
+        .to_string();
+    let mode = value.get("mode").and_then(|x| x.as_str()).unwrap_or("");
+    if mode != "manual" {
+        return "random".to_string();
+    }
+    if BACKGROUNDS.iter().any(|b| b.id == selected) {
+        selected
+    } else {
+        "random".to_string()
+    }
+}
+
+/// Parse nội dung selection.json — file hỏng → `"random"`.
+pub fn resolve_selection_text(text: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) => resolve_stored_selection(&v),
+        Err(_) => "random".to_string(),
+    }
+}
+
+/// Đọc lựa chọn từ `theme/selection.json` trong 1 thư mục cho trước —
+/// file thiếu/hỏng → `"random"`.
+pub fn read_selection(dir: &Path) -> String {
+    match fs::read_to_string(dir.join(SELECTION_FILE_NAME)) {
+        Ok(text) => resolve_selection_text(&text),
+        Err(_) => "random".to_string(),
+    }
+}
+
+/// Tìm thư mục `theme/` — biến môi trường `JT_THEME_DIR` trước, rồi đi
+/// ngược từ thư mục làm việc và từ thư mục chứa binary (tối đa 8 cấp);
+/// không thấy thư mục nào có sẵn thì dùng `<cwd>/theme` (ghi selection
+/// sẽ tạo thư mục này).
+pub fn theme_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("JT_THEME_DIR") {
+        let d = d.trim();
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    let mut first: Option<PathBuf> = None;
+    for dir in theme_dir_candidates() {
+        if first.is_none() {
+            first = Some(dir.clone());
+        }
+        if dir.is_dir() {
+            return dir;
+        }
+    }
+    first.unwrap_or_else(|| PathBuf::from("theme"))
+}
+
+/// Ghi `theme/selection.json` atom (file tạm + rename) — port JS
+/// `setSelection`: `mode` = `"manual"` khi khóa ảnh, `"random"` khi về
+/// ngẫu nhiên; kèm `updatedAt` ISO UTC.
+pub fn write_selection(dir: &Path, selected: &str) -> Result<(), String> {
+    if let Err(e) = fs::create_dir_all(dir) {
+        return Err(format!("Không thể lưu nền theme: {e}"));
+    }
+    let selection_path = dir.join(SELECTION_FILE_NAME);
+    let tmp_path = dir.join(format!("{SELECTION_FILE_NAME}.{}.tmp", std::process::id()));
+    let body = serde_json::json!({
+        "selected": selected,
+        "mode": if selected == "random" { "random" } else { "manual" },
+        "updatedAt": iso_now_utc(),
+    });
+    let write_result = (|| -> std::io::Result<()> {
+        fs::write(
+            &tmp_path,
+            serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string()),
+        )?;
+        fs::rename(&tmp_path, &selection_path)?;
+        Ok(())
+    })();
+    match write_result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!("Không thể lưu nền theme: {e}"))
+        }
+    }
+}
+
+/// ISO 8601 UTC từ unix seconds — tính tay, không chrono (civil-from-days
+/// của Howard Hinnant).
+pub fn iso_from_unix(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000Z")
+}
+
+fn iso_now_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    iso_from_unix(secs)
+}
 
 fn theme_dir_candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
@@ -573,22 +704,9 @@ fn find_theme_file(file: &str) -> Option<PathBuf> {
 /// chỉ mode "manual" + id hợp lệ mới khóa ảnh; còn lại là "random".
 pub fn read_theme_selection() -> String {
     for dir in theme_dir_candidates() {
-        let p = dir.join("selection.json");
+        let p = dir.join(SELECTION_FILE_NAME);
         if let Ok(text) = fs::read_to_string(&p) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                let selected = v
-                    .get("selected")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("random")
-                    .to_string();
-                let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("");
-                if mode == "manual"
-                    && BACKGROUNDS.iter().any(|b| b.id == selected)
-                {
-                    return selected;
-                }
-            }
-            return "random".to_string();
+            return resolve_selection_text(&text);
         }
     }
     "random".to_string()

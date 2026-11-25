@@ -27,9 +27,11 @@ use jt_config::Config;
 use jt_music::command::{parse_args, MusicAction};
 use jt_music::models::{pick_prompt, track_card, track_header};
 use jt_music::{MusicEngine, Pending};
-use jt_zalo::ZaloBot;
+use jt_zalo::{SendMention, ZaloBot};
+use rand::seq::SliceRandom;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use jt_store::{Store, ThreadData, ThreadStore};
@@ -585,16 +587,30 @@ impl Router {
                     Err(e) => Reply::Text(format!("❌ card lỗi: {e}")),
                 }
             }
+            // /admin quản lý danh sách admin/support (plugins/commands/admin.js).
+            // Không args → thẻ hướng dẫn (RenderAdminHelpCard), đúng JS.
             "admin" => {
-                if Self::is_admin(&cfg, uid_from) {
-                    Reply::Text(format!(
-                        "👑 Bạn là admin bot.\nAdmin: {}\nSupport: {}",
-                        cfg.admin_bot.join(", "),
-                        cfg.support_bot.join(", ")
-                    ))
-                } else {
-                    Reply::Text("❌ Bạn không phải admin bot.".to_string())
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
                 }
+                // mention_uids: router chưa có mentions từ parse_message_event
+                // nên truyền rỗng — parse_admin_targets dùng args[1..] thay thế.
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let step = jt_commands::admin::admin_cmd_step(
+                    &args,
+                    &[],
+                    &cfg.admin_bot,
+                    &cfg.support_bot,
+                    thread_id,
+                    &data,
+                    &cfg.name_bot,
+                );
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
             }
             // ── Lệnh admin role 2 (jt-commands::admin) ──
             // Role 2 kiểm tra TRƯỚC khi gọi, câu từ chối y hệt JS
@@ -673,14 +689,51 @@ impl Router {
                 self.apply_admin_step(thread_id, is_group, step, &cfg)
                     .await
             }
+            // /events bật/tắt sự kiện tự động (plugins/commands/events.js).
+            "events" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let step = jt_commands::admin::events_step(
+                    is_group,
+                    thread_id,
+                    &data,
+                    &args,
+                    &cfg.prefix,
+                );
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
+            }
+            // /cmd trung tâm lệnh (plugins/commands/cmd.js) — chỉ đọc danh
+            // sách (list/folders/info); load/reload/unload bản Rust biên
+            // dịch sẵn không hỗ trợ (cmd_step trả câu rõ ràng).
+            "cmd" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let step = jt_commands::admin::cmd_step(
+                    &args,
+                    &cfg.prefix,
+                    &cfg.name_bot,
+                    "4.0.0",
+                    Self::is_admin(&cfg, uid_from),
+                    Self::is_support(&cfg, uid_from),
+                );
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
+            }
             // Hub anti: action link|undo|spam + on|off, không có thì menu.
             "anti" => {
                 self.handle_anti_hub(thread_id, is_group, uid_from, &args, &cfg)
                     .await
             }
             // Đã biết lệnh nhưng chưa port xong sang Rust — nói rõ, không báo sai.
-            "autokick" | "cmd" | "delmsg" | "events" | "spam" | "spamsticker"
-            | "stk" => Reply::Text(format!(
+            "autokick" | "delmsg" | "spam" | "spamsticker" | "stk" => Reply::Text(format!(
                 "ℹ️ Lệnh /{cmd} đã biết nhưng chưa port xong sang Rust, đang làm tiếp. Dùng /menu để xem lệnh đã chạy được."
             )),
             "" => Reply::None,
@@ -939,7 +992,7 @@ impl Router {
                 mode,
                 enabled_before: false,
             };
-            return match jt_anti::plan_hub(&input) {
+            return match jt_anti::hub::plan_hub(&input) {
                 jt_anti::HubOutcome::Send(text) => Reply::Text(text),
                 jt_anti::HubOutcome::ShowMenu => Reply::Text(jt_anti::build_menu_text(
                     &|_| false,
@@ -974,7 +1027,7 @@ impl Router {
             mode,
             enabled_before,
         };
-        match jt_anti::plan_hub(&input) {
+        match jt_anti::hub::plan_hub(&input) {
             jt_anti::HubOutcome::Send(text) => Reply::Text(text),
             jt_anti::HubOutcome::ShowMenu => {
                 // Menu bảo vệ nhóm dạng text y hệt JS (build_menu_text).
@@ -1034,7 +1087,7 @@ impl Router {
                 }
             }
             AdminStep::FindUserByPhone { phone } => {
-                self.handle_adduser_find(thread_id, &phone, cfg).await
+                self.handle_adduser_find(thread_id, &phone).await
             }
             AdminStep::AddUserToGroup { uid } => {
                 self.handle_adduser_add(thread_id, &uid).await
@@ -1069,16 +1122,210 @@ impl Router {
                     }
                 }
             }
+            // ── /events: cờ sự kiện + danh sách host guard ──
+            AdminStep::SetEventFlagThenReply {
+                thread_id: tid,
+                field,
+                enabled,
+                text,
+            } => {
+                let mut data = self
+                    .thread_store
+                    .get_data(&tid)
+                    .await
+                    .unwrap_or_default();
+                set_event_flag(&mut data, field, enabled);
+                match self.thread_store.set_data(&tid, &data).await {
+                    Ok(()) => Reply::Text(text),
+                    Err(e) => {
+                        Reply::Text(format!("❌ Không lưu được thiết lập sự kiện: {e}"))
+                    }
+                }
+            }
+            AdminStep::SetEventFlagThenGuardNotice {
+                thread_id: tid,
+                enabled,
+            } => {
+                let mut data = self
+                    .thread_store
+                    .get_data(&tid)
+                    .await
+                    .unwrap_or_default();
+                set_event_flag(&mut data, jt_commands::admin::EventField::Guard, enabled);
+                if let Err(e) = self.thread_store.set_data(&tid, &data).await {
+                    return Reply::Text(format!(
+                        "❌ Không lưu được thiết lập sự kiện: {e}"
+                    ));
+                }
+                // Thẻ thông báo "Anti-Guard" (sendAntiToggleNotice của JS).
+                let spec = jt_commands::admin::guard_notice_spec(enabled);
+                render_card_or_fallback(
+                    &spec,
+                    jt_commands::admin::guard_notice_fallback_text(enabled),
+                )
+            }
+            AdminStep::SetEventHostsThenReply {
+                thread_id: tid,
+                hosts,
+                text,
+            } => {
+                let mut data = self
+                    .thread_store
+                    .get_data(&tid)
+                    .await
+                    .unwrap_or_default();
+                data.guard_allowed_hosts = Some(hosts);
+                match self.thread_store.set_data(&tid, &data).await {
+                    Ok(()) => Reply::Text(text),
+                    Err(e) => {
+                        Reply::Text(format!("❌ Không lưu được danh sách host: {e}"))
+                    }
+                }
+            }
+            AdminStep::RenderEventsStatusCard { spec } => {
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                render_card_or_fallback(
+                    &spec,
+                    jt_commands::admin::events_status_text(&data, &cfg.prefix),
+                )
+            }
+            AdminStep::RenderEventsHostsCard { spec } => {
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let hosts = jt_commands::admin::event_hosts(&data);
+                render_card_or_fallback(
+                    &spec,
+                    jt_commands::admin::events_hosts_text(&hosts, &cfg.prefix),
+                )
+            }
+            // ── /admin: quản lý danh sách admin/support ──
+            AdminStep::UpdateAdminList {
+                list,
+                key,
+                updated,
+                changed,
+                action,
+            } => {
+                // Ghi mảng mới vào config.yml (port updateConfigArray của
+                // utils/config.js) rồi reload để có hiệu lực ngay.
+                let path = self.config_path.lock().await.clone();
+                let yaml = match std::fs::read_to_string(&path) {
+                    Ok(y) => y,
+                    Err(e) => {
+                        return Reply::Text(format!(
+                            "❌ Không đọc được config {path}: {e}."
+                        ))
+                    }
+                };
+                let new_text =
+                    jt_commands::admin::update_config_array_text(&yaml, key, &updated);
+                if let Err(e) = std::fs::write(&path, &new_text) {
+                    return Reply::Text(format!(
+                        "❌ Không ghi được config {path}: {e}."
+                    ));
+                }
+                *self.config_override.write().await = Some(jt_config::load(&path));
+                let entries = self.admin_entries(&changed).await;
+                let spec = jt_commands::admin::admin_update_spec(
+                    list,
+                    action,
+                    &entries,
+                    &cfg.name_bot,
+                );
+                render_card_or_fallback(
+                    &spec,
+                    jt_commands::admin::admin_update_fallback_text(
+                        list,
+                        action,
+                        &entries,
+                        &cfg.name_bot,
+                    ),
+                )
+            }
+            AdminStep::RenderAdminListCard { admins, supports } => {
+                let admin_entries = self.admin_entries(&admins).await;
+                let support_entries = self.admin_entries(&supports).await;
+                let spec = jt_commands::admin::admin_list_spec(
+                    &admin_entries,
+                    &support_entries,
+                    &cfg.name_bot,
+                );
+                render_card_or_fallback(
+                    &spec,
+                    jt_commands::admin::admin_list_fallback_text(
+                        &admin_entries,
+                        &support_entries,
+                        &cfg.name_bot,
+                    ),
+                )
+            }
+            AdminStep::SetThreadBoolThenReply {
+                thread_id: tid,
+                key,
+                enabled,
+                text,
+            } => {
+                let mut data = self
+                    .thread_store
+                    .get_data(&tid)
+                    .await
+                    .unwrap_or_default();
+                set_thread_bool(&mut data, key, enabled);
+                match self.thread_store.set_data(&tid, &data).await {
+                    Ok(()) => Reply::Text(text),
+                    Err(e) => {
+                        Reply::Text(format!("❌ Không lưu được thiết lập nhóm: {e}"))
+                    }
+                }
+            }
+            AdminStep::RenderAdminHelpCard { bot_name } => {
+                let spec = jt_commands::admin::admin_help_spec(&bot_name);
+                render_card_or_fallback(
+                    &spec,
+                    jt_commands::admin::admin_help_fallback_text(&bot_name),
+                )
+            }
         }
     }
 
+    /// Lấy tên hiển thị cho danh sách UID qua getUserInfo — port mapEntries
+    /// của admin.js ("(Không rõ)" khi không lấy được). Chưa có bot thì
+    /// trả toàn "(Không rõ)" để thẻ vẫn vẽ được với UID.
+    async fn admin_entries(&self, uids: &[String]) -> Vec<jt_commands::admin::AdminEntry> {
+        let mut out: Vec<jt_commands::admin::AdminEntry> = uids
+            .iter()
+            .map(|uid| jt_commands::admin::AdminEntry {
+                name: "(Không rõ)".to_string(),
+                uid: uid.clone(),
+            })
+            .collect();
+        if uids.is_empty() {
+            return out;
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return out;
+        };
+        let refs: Vec<&str> = uids.iter().map(|s| s.as_str()).collect();
+        let Ok(v) = bot.get_user_info(&refs).await else {
+            return out;
+        };
+        for entry in out.iter_mut() {
+            if let Some(name) = user_display_name(&v, &entry.uid) {
+                entry.name = name;
+            }
+        }
+        out
+    }
+
     /// Bước tra SĐT thành UID của /adduser (AdminStep::FindUserByPhone).
-    async fn handle_adduser_find(
-        &self,
-        thread_id: &str,
-        phone: &str,
-        cfg: &Config,
-    ) -> Reply {
+    async fn handle_adduser_find(&self, thread_id: &str, phone: &str) -> Reply {
         let Some(bot) = self.bot.lock().await.clone() else {
             return Reply::Text("⚠️ Lệnh adduser cần bot đã đăng nhập Zalo.".to_string());
         };
@@ -1093,7 +1340,19 @@ impl Router {
                         v.get("data").and_then(|d| d.get("uid")).and_then(|x| x.as_str())
                     });
                 let step = jt_commands::admin::adduser_on_find_user(phone, found_uid);
-                self.apply_admin_step(thread_id, true, step, cfg).await
+                // adduser_on_find_user chỉ trả AddUserToGroup hoặc Reply.
+                // Xử lý trực tiếp thay vì gọi lại apply_admin_step: 2 hàm
+                // async gọi lẫn nhau sẽ thành đệ quy vô hạn (E0733).
+                match step {
+                    jt_commands::admin::AdminStep::AddUserToGroup { uid } => {
+                        self.handle_adduser_add(thread_id, &uid).await
+                    }
+                    jt_commands::admin::AdminStep::Reply(text) => Reply::Text(text),
+                    _ => Reply::Text(
+                        "Không tìm thấy tài khoản Zalo nào với số điện thoại đó."
+                            .to_string(),
+                    ),
+                }
             }
             Err(e) => Reply::Text(jt_commands::admin::adduser_on_find_user_error(
                 zalo_error_code(&e),
@@ -1259,6 +1518,84 @@ fn schedule_exit(code: i32) {
     });
 }
 
+/// Vẽ thẻ Canvas từ spec; lỗi ở bất kỳ bước nào thì gửi text dự phòng
+/// (đúng hành vi fallback của JS reply.card). Dùng cho thẻ events,
+/// admin, Anti-Guard.
+fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply {
+    let png = match jt_canvas::render_png(spec) {
+        Ok(p) => p,
+        Err(_) => return Reply::Text(fallback),
+    };
+    let path = std::env::temp_dir().join(format!(
+        "jt-card-{}.png",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    match std::fs::write(&path, &png) {
+        Ok(()) => {
+            schedule_cleanup(path.clone());
+            Reply::Attachment {
+                text: String::new(),
+                file: path,
+            }
+        }
+        Err(_) => Reply::Text(fallback),
+    }
+}
+
+/// Ghi 1 cờ sự kiện vào ThreadData (cờ nào theo EventField).
+fn set_event_flag(
+    data: &mut ThreadData,
+    field: jt_commands::admin::EventField,
+    enabled: bool,
+) {
+    use jt_commands::admin::EventField;
+    match field {
+        EventField::Welcome => data.event_welcome = Some(enabled),
+        EventField::Bye => data.event_bye = Some(enabled),
+        EventField::Rank => data.event_rank = Some(enabled),
+        EventField::Guard => data.event_guard = Some(enabled),
+    }
+}
+
+/// Ghi 1 cờ bool của nhóm vào ThreadData theo key
+/// (admin_only / support_only / box_only).
+fn set_thread_bool(data: &mut ThreadData, key: &str, enabled: bool) {
+    match key {
+        "admin_only" => data.admin_only = Some(enabled),
+        "support_only" => data.support_only = Some(enabled),
+        "box_only" => data.box_only = Some(enabled),
+        _ => {}
+    }
+}
+
+/// Tìm tên hiển thị của 1 UID trong kết quả get_user_info của jt-zalo
+/// (UserInfoResponse: changed_profiles / unchanged_profiles là map
+/// key "{uid}_0" → profile có displayName). Không thấy → None.
+fn user_display_name(value: &serde_json::Value, uid: &str) -> Option<String> {
+    for bucket in ["changed_profiles", "unchanged_profiles"] {
+        if let Some(map) = value.get(bucket).and_then(|v| v.as_object()) {
+            for key in [format!("{uid}_0"), uid.to_string()] {
+                if let Some(profile) = map.get(&key) {
+                    if let Some(name) = profile
+                        .get("displayName")
+                        .or_else(|| profile.get("display_name"))
+                        .or_else(|| profile.get("name"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !name.is_empty() {
+                            return Some(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Hẹn xóa file tạm sau 60s — như JS xóa ảnh Canvas/mp3 sau 60s.
 fn schedule_cleanup(path: PathBuf) {
     tokio::spawn(async move {
@@ -1421,6 +1758,39 @@ fn _now_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_flag_va_thread_bool_ghi_dung_field() {
+        let mut d = ThreadData::default();
+        set_event_flag(&mut d, jt_commands::admin::EventField::Welcome, true);
+        assert_eq!(d.event_welcome, Some(true));
+        assert_eq!(d.event_guard, None);
+        set_event_flag(&mut d, jt_commands::admin::EventField::Guard, true);
+        assert_eq!(d.event_guard, Some(true));
+        set_thread_bool(&mut d, "admin_only", true);
+        assert_eq!(d.admin_only, Some(true));
+        set_thread_bool(&mut d, "box_only", false);
+        assert_eq!(d.box_only, Some(false));
+        set_thread_bool(&mut d, "key_la", true);
+        assert_eq!(d.admin_only, Some(true));
+    }
+
+    #[test]
+    fn user_display_name_tim_dung_bucket() {
+        let v = serde_json::json!({
+            "changed_profiles": {
+                "111_0": {"displayName": "An Nguyễn"},
+                "222_0": {"displayName": ""}
+            },
+            "unchanged_profiles": {
+                "333_0": {"displayName": "Bình Trần"}
+            }
+        });
+        assert_eq!(user_display_name(&v, "111"), Some("An Nguyễn".to_string()));
+        assert_eq!(user_display_name(&v, "222"), None);
+        assert_eq!(user_display_name(&v, "333"), Some("Bình Trần".to_string()));
+        assert_eq!(user_display_name(&v, "999"), None);
+    }
 
     #[test]
     fn group_admin_state_giong_js() {

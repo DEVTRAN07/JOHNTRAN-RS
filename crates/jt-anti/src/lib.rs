@@ -40,9 +40,22 @@
 //! - `antisex` và `antinude` chung key `anti_nude` y hệt bản JS.
 
 pub mod features;
+pub mod handle;
 pub mod hub;
 pub mod toggle;
 
 pub use features::{feature, AntiFeature, FEATURES, ALL_KEYS};
+pub use handle::{
+    apply_ai_verdict, apply_qr_verdict, apply_url_scan, plan_anti_event, AntiAction,
+    AntiEventType, AntiFlags, AntiInput, AntiOutcome, AntiRates, AntiSelfEcho, AntiState,
+    IntentionalRecall, JoinNoticeData, MsgRef, NudeNoticeData, PendingAiCheck, PendingQrDecode,
+    PendingUrlScan, PendingViolation, ReactionNoticeData, ViolationNoticeData,
+    ANTI_JOIN_WINDOW_MS, ANTI_NUDE_SEXUAL_THRESHOLD_DEFAULT, ANTI_NUDE_WARNING_LIMIT,
+    ANTI_QR_MAX_IMAGE_BYTES, ANTI_REACTION_LIMIT, ANTI_REACTION_WINDOW_MS,
+    ANTI_SELF_ECHO_LIMIT, ANTI_SELF_ECHO_TTL_MS, ANTI_SPAM_LIMIT, ANTI_SPAM_WINDOW_MS,
+    ANTI_STICKER_SPAM_LIMIT, ANTI_STICKER_SPAM_WINDOW_MS, INTENTIONAL_RECALL_MAX,
+    INTENTIONAL_RECALL_TTL_MS, URL_SCAN_CACHE_MAX, URL_SCAN_SAFE_TTL_MS,
+    URL_SCAN_UNSAFE_TTL_MS, WARNING_MAP_MAX,
+};
 pub use hub::{build_menu_text, bot_role_notice, hub_key, HubInput, HubOutcome, MenuItem, MENU_ITEMS};
 pub use toggle::{plan_toggle, BotRole, ToggleInput, ToggleNotice, ToggleOutcome};

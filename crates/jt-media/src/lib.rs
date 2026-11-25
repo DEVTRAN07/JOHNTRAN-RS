@@ -7,7 +7,10 @@
 //   http_client — HttpClient có allowlist host + DoH resolver (từ http-client cũ)
 //   image_proc  — resize/round/crop/thumbnail (từ image-proc cũ)
 //   media       — ffmpeg convert/probe/thumbnail (từ media cũ)
+//   cache       — media cache trên đĩa theo SHA-256 của URL (TTL 24h,
+//                 tối đa 500MB) — dùng cho /tiktok và các lệnh tải media.
 
+pub mod cache;
 pub mod http_client;
 pub mod image_proc;
 pub mod media;

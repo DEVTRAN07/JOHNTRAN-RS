@@ -40,6 +40,7 @@
 //!     (JS xóa trong finally sau khi send; ở đây file phải sống qua lúc
 //!     hàm trả về nên không tự xóa được).
 
+use crate::QuotedMedia;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -163,14 +164,8 @@ pub fn parse_user_profile(uid: &str, value: &Value) -> Option<UserProfile> {
     None
 }
 
-/// Media của tin được reply — tương đương JS parseQuote (core/mediaReply).
-/// Router/listen rút từ event thô rồi truyền vào; None = không reply gì.
-#[derive(Debug, Clone, Default)]
-pub struct QuotedMedia {
-    pub video: Option<String>,
-    pub image: Option<String>,
-    pub file: Option<String>,
-}
+// `QuotedMedia` đầy đủ (video/image/file/thumb/sticker/...) định nghĩa ở
+// `lib.rs` — getlink/getvd/getvoice chỉ đọc 3 URL video/image/file.
 
 /// Câu hint của JS khi tin reply không chứa đúng loại media.
 pub fn hint(kind: &str) -> String {

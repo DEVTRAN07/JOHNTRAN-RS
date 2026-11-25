@@ -208,6 +208,35 @@ pub trait CaroUserStats {
     }
 }
 
+/// Store thống kê Caro trong bộ nhớ cho đường `fun::caro` (router sau
+/// này implement `CaroUserStats` trên Users store thật — xem hợp đồng ở
+/// đầu file). Điểm sao chỉ tồn tại trong process: restart bot là mất,
+/// giống state ván Caro trong bộ nhớ.
+#[derive(Default)]
+pub struct MemUserStats {
+    map: HashMap<String, CaroUserData>,
+}
+
+impl CaroUserStats for MemUserStats {
+    fn load(&mut self, uid: &str) -> CaroUserData {
+        self.map.get(uid).cloned().unwrap_or_default()
+    }
+    fn save(&mut self, uid: &str, data: &CaroUserData) {
+        self.map.insert(uid.to_string(), data.clone());
+    }
+    fn all(&mut self) -> Vec<(String, CaroUserData)> {
+        self.map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+}
+
+/// Store thống kê Caro toàn cục (một instance duy nhất cho cả process),
+/// dùng cho đường `fun::caro` — xem [`MemUserStats`].
+pub fn mem_user_stats() -> &'static std::sync::Mutex<MemUserStats> {
+    static STATS: std::sync::OnceLock<std::sync::Mutex<MemUserStats>> =
+        std::sync::OnceLock::new();
+    STATS.get_or_init(|| std::sync::Mutex::new(MemUserStats::default()))
+}
+
 /// Một dòng trong câu thông báo điểm sau ván — y hệt `settleGame`.
 pub fn score_line(name: &str, result: GameResult, applied: Option<&ScoreDelta>) -> String {
     match (result, applied) {

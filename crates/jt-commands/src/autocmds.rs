@@ -53,6 +53,7 @@
 //!      `count`, gửi text hoàn thành/lỗi khi job kết thúc) + kho sticker
 //!      có TTL 30 phút cho spamsticker.
 
+use crate::Mention;
 use rand::seq::SliceRandom;
 use rand::Rng;
 use serde_json::{json, Value};
@@ -83,7 +84,7 @@ pub fn js_parse_int(s: &str) -> Option<i64> {
 /// `parseFloat(s)` của JS: số thực ở đầu chuỗi ("1.5x" → 1.5).
 pub fn js_parse_float(s: &str) -> Option<f64> {
     let s = s.trim_start();
-    let mut end = 0;
+    let end: usize;
     let b = s.as_bytes();
     let mut i = 0;
     if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
@@ -419,14 +420,6 @@ pub fn pick_sentence(
     pool.choose(&mut rng).cloned()
 }
 
-/// 1 mention trong tin spam (Zalo yêu cầu pos/uid/len).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mention {
-    pub pos: usize,
-    pub uid: String,
-    pub len: usize,
-}
-
 /// Dựng text tin spam kèm mention (port y hệt `buildText` trong spam.js):
 /// "@." cho mỗi mục tiêu rồi " {message}". pos/len tính theo độ dài
 /// chuỗi trước khi thêm nội dung (phần đầu toàn ký tự ASCII nên pos theo
@@ -439,8 +432,12 @@ pub fn build_spam_text(targets: &[String], message: &str) -> (String, Vec<Mentio
         let name = "@.";
         text.push_str(name);
         mentions.push(Mention {
-            pos,
+            // Mention GỬI ĐI (khác mention nhận vào từ event): Zalo chỉ cần
+            // pos/uid/len để tag, không cần tên hiển thị nên `name` để rỗng.
+            // Dùng chung kiểu đầy đủ `crate::Mention` thay vì struct riêng.
             uid: uid.clone(),
+            name: String::new(),
+            pos,
             len: name.len(),
         });
     }
@@ -748,7 +745,10 @@ pub async fn fetch_sticker_catalog(
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    let data: Value = res.json().await.map_err(|e| e.to_string())?;
+    // Không dùng `Response::json` (cần feature `json` mà jt-commands
+    // không bật — chỉ rustls-tls + gzip): đọc text rồi parse tay.
+    let body = res.text().await.map_err(|e| e.to_string())?;
+    let data: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
     let sets = data
         .pointer("/value/all")
         .or_else(|| data.pointer("/value/hot"))
@@ -1571,16 +1571,16 @@ mod tests {
     #[test]
     fn vn_parts_utc_cong_7() {
         // 2026-11-25 00:00:00 UTC = 07:00 giờ VN.
-        let (y, m, d, h, min) = vn_parts_at(1_795_996_800);
+        let (y, m, d, h, min) = vn_parts_at(1_795_564_800);
         assert_eq!((y, m, d, h, min), (2026, 11, 25, 7, 0));
         // 2026-11-25 17:00:00 UTC = 2026-11-26 00:00 giờ VN (qua ngày).
-        let (y, m, d, h, min) = vn_parts_at(1_796_058_000);
+        let (y, m, d, h, min) = vn_parts_at(1_795_626_000);
         assert_eq!((y, m, d, h, min), (2026, 11, 26, 0, 0));
     }
 
     #[test]
     fn autosend_hour_key_format() {
-        assert_eq!(autosend_hour_key_at(1_795_996_800), "2026-11-25-07");
+        assert_eq!(autosend_hour_key_at(1_795_564_800), "2026-11-25-07");
     }
 
     // ---------- spam ----------
@@ -1656,13 +1656,15 @@ mod tests {
             mentions,
             vec![
                 Mention {
-                    pos: 0,
                     uid: s("111"),
+                    name: String::new(),
+                    pos: 0,
                     len: 2
                 },
                 Mention {
-                    pos: 2,
                     uid: s("222"),
+                    name: String::new(),
+                    pos: 2,
                     len: 2
                 },
             ]
@@ -1770,7 +1772,7 @@ mod tests {
     }
 
     #[test]
-    fn spamsticker_start_with_pool() {
+    fn spamsticker_start_with_pool_ok_va_rong() {
         let pool = vec![StickerRef {
             id: "1".to_string(),
             cate_id: "abc".to_string(),
@@ -1891,23 +1893,23 @@ mod tests {
     #[test]
     fn autosend_tick_message_dung_format() {
         // 2026-11-25 00:00 UTC = 07:00 VN → câu 7h.
-        let msg = autosend_tick_message_at(1_795_996_800).expect("7h phải có tin");
+        let msg = autosend_tick_message_at(1_795_564_800).expect("7h phải có tin");
         assert!(msg.contains("Bây Giờ Là: 07:00"));
         assert!(msg.contains("Buổi sáng đầy năng lượng"));
         // 2026-11-25 18:00 UTC = 01:00 VN → giờ im lặng.
-        assert!(autosend_tick_message_at(1_796_061_600).is_none());
+        assert!(autosend_tick_message_at(1_795_629_600).is_none());
     }
 
     #[test]
-    fn autosend_next_send_text() {
+    fn autosend_next_send_text_format() {
         // Chưa gửi giờ này → sắp gửi.
         assert_eq!(
-            autosend_next_send_text(None, 1_795_996_800),
+            autosend_next_send_text(None, 1_795_564_800),
             "sắp gửi (trong vài phút tới)"
         );
         // Đã gửi giờ này (07h) → lần kế tiếp 08:00.
         assert_eq!(
-            autosend_next_send_text(Some("2026-11-25-07"), 1_795_996_800),
+            autosend_next_send_text(Some("2026-11-25-07"), 1_795_564_800),
             "đã gửi giờ 7 — lần kế tiếp: 08:00"
         );
     }
@@ -1916,13 +1918,13 @@ mod tests {
     fn autosend_plan_on_off_status_test() {
         let state = AutosendState::default();
         // Chưa bật + test → cảnh báo.
-        let step = autosend_plan(&args(&["test"]), true, &state, &[], 1_795_996_800);
+        let step = autosend_plan(&args(&["test"]), true, &state, &[], 1_795_564_800);
         match step {
             AutoStep::Reply(t) => assert!(t.contains("chưa bật autosend")),
             _ => panic!("mong Reply cảnh báo, got {step:?}"),
         }
         // Bật lần đầu → ghi cờ + gửi tin chào mừng ngay.
-        let step = autosend_plan(&args(&["on"]), true, &state, &[], 1_795_996_800);
+        let step = autosend_plan(&args(&["on"]), true, &state, &[], 1_795_564_800);
         match step {
             AutoStep::SetAutosendThenReply {
                 enabled,
@@ -1939,19 +1941,19 @@ mod tests {
             _ => panic!("mong SetAutosendThenReply, got {step:?}"),
         }
         // Không tham số → toggle (đang tắt → bật).
-        let step = autosend_plan(&[], true, &state, &[], 1_795_996_800);
+        let step = autosend_plan(&[], true, &state, &[], 1_795_564_800);
         assert!(matches!(
             step,
             AutoStep::SetAutosendThenReply { enabled: true, .. }
         ));
         // Status khi tắt.
-        let step = autosend_plan(&args(&["status"]), true, &state, &[], 1_795_996_800);
+        let step = autosend_plan(&args(&["status"]), true, &state, &[], 1_795_564_800);
         match step {
             AutoStep::Reply(t) => assert!(t.contains("ĐANG TẮT ❌")),
             _ => panic!("mong Reply status, got {step:?}"),
         }
         // Chat riêng → từ chối.
-        let step = autosend_plan(&args(&["on"]), false, &state, &[], 1_795_996_800);
+        let step = autosend_plan(&args(&["on"]), false, &state, &[], 1_795_564_800);
         match step {
             AutoStep::Reply(t) => assert!(t.contains("chỉ có thể dùng trong nhóm")),
             _ => panic!("mong Reply chỉ-nhóm, got {step:?}"),

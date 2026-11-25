@@ -25,8 +25,30 @@ use std::sync::{Mutex, OnceLock};
 /// Lớp lệnh `/caro` — xem [`caro_cmd`]: parse lệnh/tin nhắn thường,
 /// menu chọn chế độ, thống kê sao/BXH, và hợp đồng nối dây cho router.
 pub mod caro_cmd;
+pub mod noitu_cmd;
+pub mod sam_cmd;
+pub mod tlmn_cmd;
 
 /// Thời gian hiện tại (ms epoch). Dùng cho deadline hết giờ lượt.
+/// Định dạng số theo kiểu vi-VN (dấu chấm phân cách hàng nghìn): 1.234.567.
+/// JS dùng `Number.toLocaleString("vi-VN")`.
+pub fn format_vi(n: i64) -> String {
+    let neg = n < 0;
+    let digits: Vec<char> = n.unsigned_abs().to_string().chars().collect();
+    let mut out = String::new();
+    for (i, c) in digits.iter().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(*c);
+    }
+    if neg {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4571,7 +4593,7 @@ pub mod tlmn {
         } else if amount >= 1_000 && amount % 1_000 == 0 {
             format!("{}K$", amount / 1_000)
         } else {
-            format!("{amount}$")
+            format!("{}$", crate::format_vi(amount))
         }
     }
 
@@ -4814,16 +4836,31 @@ mod smoke_tests {
             // Tới trắng ngay — ván kết thúc, bỏ qua kiểm tra lượt.
             return;
         }
-        // Người có 3♠ đi trước (ván đầu).
+        // Người đi trước: người có 3♠ nếu 3♠ được chia, còn không thì
+        // người được chọn ngẫu nhiên. 2 người × 13 lá = chỉ 26/52 lá
+        // được chia nên 3♠ có ~50% không vào tay ai — test cũ assert
+        // cứng "leader luôn có 3♠" nên chập chờn 50/50 (đo 10 fail /
+        // 20 lần chạy). Store ở đây là local, không phải store toàn
+        // cục `games()` — nguyên nhân không phải race giữa các test.
         let leader = room.turn_uid.clone();
-        assert!(room.hands.get(&leader).is_some_and(|h| h.iter().any(|c| c.id() == "3b")));
-        // Đánh không có 3♠ ở nước đầu → bị từ chối.
-        let hand = room.hands.get(&leader).cloned().unwrap();
-        let other = hand.iter().find(|c| c.id() != "3b").copied().unwrap();
-        assert_eq!(
-            store.play("t", &leader, &other.code()).unwrap_err(),
-            "MUST_PLAY_THREE_SPADES"
-        );
-        assert!(store.play("t", &leader, "3b").is_ok());
+        let leader_hand = room.hands.get(&leader).cloned().unwrap();
+        if leader_hand.iter().any(|c| c.id() == "3b") {
+            // Nhánh 3♠ được chia: người có 3♠ đi trước và phải đánh 3♠.
+            assert!(room.hands.get(&leader).is_some_and(|h| h.iter().any(|c| c.id() == "3b")));
+            // Đánh không có 3♠ ở nước đầu → bị từ chối.
+            let other = leader_hand.iter().find(|c| c.id() != "3b").copied().unwrap();
+            assert_eq!(
+                store.play("t", &leader, &other.code()).unwrap_err(),
+                "MUST_PLAY_THREE_SPADES"
+            );
+            assert!(store.play("t", &leader, "3b").is_ok());
+        } else {
+            // Nhánh 3♠ không được chia: không ai có 3♠, người đi trước
+            // được đánh bất kỳ lá hợp lệ nào (`must_3b` trong
+            // `TlmnStore::play` chỉ bật khi người đánh đang giữ 3♠).
+            assert!(!room.hands.values().any(|h| h.iter().any(|c| c.id() == "3b")));
+            let first = leader_hand[0];
+            assert!(store.play("t", &leader, &first.code()).is_ok());
+        }
     }
 }

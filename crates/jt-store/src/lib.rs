@@ -117,6 +117,14 @@ pub struct ThreadData {
     pub event_rank: Option<bool>,
     pub event_guard: Option<bool>,
     pub guard_allowed_hosts: Option<Vec<String>>,
+    // Đếm topchat theo ngày (plugins/commands/topchat.js +
+    // core/topchat/stats.js): uid -> số tin nhắn trong ngày
+    // `topchat_date` (khóa ngày Việt Nam YYYY-MM-DD, UTC+7).
+    // Option: dữ liệu cũ thiếu field -> None, không lỗi deserialize
+    // (như các cờ anti ở trên). Tên/avatar thành viên KHÔNG lưu ở
+    // đây — router tra cứu khi chạy /topchat (xem syscmds.rs).
+    pub topchat_counts: Option<HashMap<String, u64>>,
+    pub topchat_date: Option<String>,
 }
 
 pub struct ThreadStore { pub store: Store }
@@ -215,5 +223,28 @@ mod tests {
             back.guard_allowed_hosts,
             Some(vec!["example.com".to_string()])
         );
+    }
+
+    #[test]
+    fn dem_topchat_moi_doc_duoc_tu_du_lieu_cu() {
+        // JSON cũ không có topchat_counts/topchat_date: phải là None,
+        // không lỗi deserialize.
+        let old = r#"{"prefix": "/", "anti_spam": true}"#;
+        let td: ThreadData = serde_json::from_str(old).unwrap();
+        assert_eq!(td.topchat_counts, None);
+        assert_eq!(td.topchat_date, None);
+        // Round-trip giữ nguyên bảng đếm + ngày.
+        let mut td2 = ThreadData::default();
+        td2.topchat_date = Some("2026-11-25".to_string());
+        let mut counts = std::collections::HashMap::new();
+        counts.insert("123".to_string(), 7u64);
+        counts.insert("456".to_string(), 2u64);
+        td2.topchat_counts = Some(counts);
+        let json = serde_json::to_string(&td2).unwrap();
+        let back: ThreadData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.topchat_date.as_deref(), Some("2026-11-25"));
+        let back_counts = back.topchat_counts.unwrap();
+        assert_eq!(back_counts.get("123"), Some(&7));
+        assert_eq!(back_counts.get("456"), Some(&2));
     }
 }

@@ -1,6 +1,9 @@
 // Vòng listen — tách từ main.rs cũ sang file riêng theo sơ đồ §3.2.
-// (Giữ nguyên logic cũ, chỉ dời code; chưa thêm ghi jt-cache / topchat /
-// schedulePanelIncomingRecord — các hook đó là phase sau.)
+// (Giữ nguyên logic cũ, chỉ dời code; chưa thêm ghi jt-cache /
+// schedulePanelIncomingRecord — các hook đó là phase sau.
+// Đếm topchat realtime ĐÃ móc vào đây: tin nhóm đã qua dedup tăng
+// đếm trong bộ nhớ, flush gộp mỗi 2.5s — xem TopchatPending trong
+// jt_commands::metrics.)
 //   1. Mở WebSocket listen, nhận ListenerEvent.
 //   2. Dedup theo cliMsgId (giữ tối đa 1000 id gần nhất).
 //   3. Replay old_messages: chỉ log, không thực thi lại lệnh cũ
@@ -15,12 +18,55 @@
 //   7. Nhóm mặc định TẮT bot: chỉ nhóm nào đã `/bot on` mới xử lý lệnh
 //      — cờ này chưa có trong ThreadData nên chưa kiểm tra ở đây (phase sau).
 
+use jt_commands::metrics::{merge_topchat_counts, TopchatPending};
+use jt_commands::syscmds::vietnam_date_key_now;
+use jt_commands::EventFields;
 use jt_router::{Reply, Router};
 use jt_zalo::{parse_message_event, ZaloBot, ZaloEvent as ListenerEvent};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
+
+/// Chu kỳ flush đếm topchat (ms) — khớp JS `DEFAULT_FLUSH_DELAY_MS`
+/// trong `plugins/events/topchatCounter.js` (2.5s, env
+/// `JT_TOPCHAT_FLUSH_MS` ghi đè, kẹp 100–10000ms).
+fn topchat_flush_ms() -> u64 {
+    std::env::var("JT_TOPCHAT_FLUSH_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|ms| ms.clamp(100, 10_000))
+        .unwrap_or(2500)
+}
+
+/// Ghi đếm topchat đã drain vào ThreadStore (chạy trong task riêng để
+/// không chặn vòng nhận event). Nhóm nào ghi lỗi thì trả đếm về
+/// pending để flush lại kỳ sau (không mất đếm).
+async fn flush_topchat_drained(
+    router: &Arc<Router>,
+    pending: &Arc<Mutex<TopchatPending>>,
+    drained: Vec<(String, String, HashMap<String, u64>)>,
+) {
+    for (thread_id, date, counts) in drained {
+        match router.thread_store.get_data(&thread_id).await {
+            Ok(mut data) => {
+                merge_topchat_counts(&mut data, &date, &counts);
+                if let Err(e) = router.thread_store.set_data(&thread_id, &data).await {
+                    println!(
+                        "[topchat] ghi đếm nhóm {thread_id} lỗi: {e} — trả về pending để flush lại"
+                    );
+                    pending.lock().unwrap().requeue(&thread_id, &date, counts);
+                }
+            }
+            Err(e) => {
+                println!(
+                    "[topchat] đọc dữ liệu nhóm {thread_id} lỗi: {e} — trả về pending để flush lại"
+                );
+                pending.lock().unwrap().requeue(&thread_id, &date, counts);
+            }
+        }
+    }
+}
 
 /// Chạy vòng listen cho tới khi cần thoát (SIGINT/SIGTERM hoặc
 /// 3 lần fail liên tiếp). Caller (main) dọn dẹp rồi exit(2) như cũ.
@@ -29,6 +75,15 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
     let mut consecutive_failures = 0u32;
     let mut last_event = Instant::now();
     let mut processed: HashSet<String> = HashSet::new();
+    // Đếm topchat trong bộ nhớ (port phần "pending" của JS
+    // topchatCounter): tin nhóm đã qua dedup chỉ cộng vào RAM, tick
+    // dưới đây flush gộp vào ThreadStore — KHÔNG ghi store theo từng
+    // tin (Json viết lại cả file, Supabase là 1 HTTP call) để khỏi
+    // chặn đường trả lời. Sống qua reconnect (tạo 1 lần ở đây).
+    let topchat_pending: Arc<Mutex<TopchatPending>> =
+        Arc::new(Mutex::new(TopchatPending::new()));
+    let mut flush_tick =
+        tokio::time::interval(Duration::from_millis(topchat_flush_ms()));
 
     'outer: loop {
         let mut rx = match bot.listen().await {
@@ -63,6 +118,19 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                     println!("[rust] Nhận SIGTERM, đang dừng...");
                     break 'outer;
                 }
+                _ = flush_tick.tick() => {
+                    // Flush đếm topchat: drain đếm chờ (nhanh, chỉ khóa
+                    // RAM) rồi ghi store trong task riêng — không chặn
+                    // vòng nhận event. Kỳ nào không có đếm chờ thì thôi.
+                    let drained = topchat_pending.lock().unwrap().drain_all();
+                    if !drained.is_empty() {
+                        let router2 = router.clone();
+                        let pending2 = topchat_pending.clone();
+                        tokio::spawn(async move {
+                            flush_topchat_drained(&router2, &pending2, drained).await;
+                        });
+                    }
+                }
                 event = rx.recv() => {
                     let Some(event) = event else {
                         println!("[listen] WebSocket đóng, kết nối lại...");
@@ -84,6 +152,20 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                             println!("[listen] Lỗi: {msg}");
                         }
                         ListenerEvent::Message(_) | ListenerEvent::GroupMessage(_) => {
+                            // Payload thô để rút mentions/quote (1 lần, tại đây).
+                            // TÍCH HỢP (worker router): handle_command hiện chỉ
+                            // nhận (thread_id, is_group, uid_from, text).
+                            // Khi router đổi chữ ký thành
+                            //   handle_command(&self, thread_id, is_group, uid_from, text, &event_fields)
+                            // thì bỏ tiền tố `_` ở dưới và truyền &event_fields
+                            // vào; router dựng CmdCtx bằng
+                            // jt_commands::CmdCtx::new(..., event_fields.clone()).
+                            let raw_value: Option<&serde_json::Value> = match &event {
+                                ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => {
+                                    Some(v)
+                                }
+                                _ => None,
+                            };
                             if let Some((thread_id, uid_from, text, is_group, cli_msg_id)) =
                                 parse_message_event(&event)
                             {
@@ -99,6 +181,23 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                         }
                                     }
                                 }
+                                // Đếm topchat (realtime): mỗi tin nhắn nhóm đã
+                                // qua dedup tăng đếm cho người gửi — kể cả tin
+                                // lệnh và tin của chính bot (như JS
+                                // topchatCounter: "Count that account like any
+                                // other member"). Chỉ tăng trong bộ nhớ
+                                // (TopchatPending); tick flush dưới đây ghi
+                                // gộp vào ThreadStore. Sang ngày mới:
+                                // merge_topchat_counts reset bảng đếm khi ghi
+                                // (rollover theo ngày giờ VN).
+                                if is_group {
+                                    let today = vietnam_date_key_now();
+                                    topchat_pending.lock().unwrap().note_message(
+                                        &thread_id,
+                                        &uid_from,
+                                        &today,
+                                    );
+                                }
                                 // Bỏ qua chat riêng nếu tắt.
                                 if !is_group && !cfg.allow_private_command {
                                     continue;
@@ -112,6 +211,15 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                 if text_trim.is_empty() {
                                     continue;
                                 }
+                                // Rút mentions / quote / quoted_uid 1 lần từ
+                                // event thô (parseQuote + extractMentions của
+                                // JS: jt_commands::parse_event_fields).
+                                // Chưa có nơi tiêu thụ: router sẽ nhận qua
+                                // handle_command (xem TÍCH HỢP ở trên).
+                                let _event_fields: EventFields = match raw_value {
+                                    Some(v) => jt_commands::parse_event_fields(v, &text),
+                                    None => EventFields::default(),
+                                };
                                 // 1) Lệnh có prefix.
                                 let prefix = cfg.prefix.clone();
                                 let reply = if text_trim.starts_with(&prefix) {
@@ -120,6 +228,14 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                     // 2) Điều hướng trần: số / next / prev / out cho nhạc đang chờ.
                                     router.handle_nav(&thread_id, &text_trim).await
                                 };
+                                // NOTE (voice): Reply hiện chỉ có Text /
+                                // Attachment / None. Khi router worker thêm
+                                // Reply::Voice (map từ CmdReply::Voice) thì
+                                // thêm arm gọi bot.send_voice — cần
+                                // ZaloBot::send_voice ở jt-zalo (phase sau,
+                                // JS gửi voice qua api.sendVoice với voiceUrl
+                                // đã upload; tạm thời router map Voice →
+                                // Attachment như /noi).
                                 match reply {
                                     Reply::None => {}
                                     Reply::Text(msg) => {
