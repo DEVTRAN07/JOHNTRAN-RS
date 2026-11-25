@@ -105,7 +105,16 @@ mod tests {
             {"idTo":"off", "uidFrom":"0", "cliMsgId":1, "content":"https://example.org"}
         ]}));
         let mut matches = vec![];
+        let mut recalls = 0;
         for event in zalo::expand_group_messages(batch, "bot") {
+            // Row deleteMsg giờ thành event recall (không phải tin nhắn
+            // mới): bỏ qua ở đường observe, nhưng phải trích được id gốc.
+            if let Some(recall) = zalo::parse_recall_event(&event) {
+                assert_eq!(recall.thread_id, "on");
+                assert_eq!(recall.uid_from, "7");
+                recalls += 1;
+                continue;
+            }
             let (group, sender, _, is_group, cli) = zalo::parse_message_event(&event).unwrap();
             assert!(is_group);
             assert_eq!(cli.as_deref(), Some("1"));
@@ -115,6 +124,7 @@ mod tests {
             let rule = router.observe_group_message(&group, &raw, "bot", 0).await;
             matches.push((group, sender, rule));
         }
+        assert_eq!(recalls, 1);
         assert_eq!(
             matches,
             [

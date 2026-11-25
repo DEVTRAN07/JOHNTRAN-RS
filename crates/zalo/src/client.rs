@@ -1360,7 +1360,45 @@ pub fn expand_group_messages(event: ListenerEvent, bot_id: &str) -> Vec<Listener
     }
     rows.into_iter().filter_map(|mut data| {
         if data.get("content").and_then(|v| v.get("deleteMsg")).is_some() {
-            return None; // Thu hồi không phải tin nhắn mới.
+            // Thu hồi (anti-recall): KHÔNG vứt như trước — giữ lại thành
+            // event recall (đánh dấu "recall": true) để listen.rs đưa vào
+            // pipeline anti-undo. parse_message_event() bỏ qua dạng này
+            // (không phải tin nhắn mới); xem parse_recall_event().
+            // Cần idTo + uidFrom để định tuyến (như tin thường); thiếu
+            // thì không định tuyến được nên vẫn bỏ.
+            let thread_id = id(data.get("idTo")?)?;
+            let sender = id(data.get("uidFrom")?)?;
+            let is_self = sender == "0";
+            data["uidFrom"] = Value::String(if is_self { bot_id.to_owned() } else { sender });
+            // Dẹt cliMsgId/msgId từ content.deleteMsg lên content để
+            // undo_cli_msg_id() của pipeline anti-recall đọc được, rồi
+            // chuẩn hóa id dạng số về chuỗi (như tin thường bên dưới).
+            if let Some(del) = data
+                .get("content")
+                .and_then(|v| v.get("deleteMsg"))
+                .cloned()
+            {
+                if let Some(content) = data.get_mut("content").and_then(|v| v.as_object_mut()) {
+                    for key in ["cliMsgId", "msgId"] {
+                        if content.get(key).is_none() {
+                            if let Some(v) = del.get(key).cloned() {
+                                content.insert(key.to_string(), v);
+                            }
+                        }
+                        if let Some(n) = content.get(key).and_then(Value::as_u64) {
+                            content.insert(key.to_string(), Value::String(n.to_string()));
+                        }
+                    }
+                }
+            }
+            for key in ["cliMsgId", "msgId"] {
+                if let Some(n) = data.get(key).and_then(Value::as_u64) {
+                    data[key] = Value::String(n.to_string());
+                }
+            }
+            return Some(ListenerEvent::GroupMessage(serde_json::json!({
+                "threadId": thread_id, "isSelf": is_self, "recall": true, "data": data
+            })));
         }
         let thread_id = id(data.get("idTo")?)?;
         let sender = id(data.get("uidFrom")?)?;
@@ -1377,8 +1415,70 @@ pub fn expand_group_messages(event: ListenerEvent, bot_id: &str) -> Vec<Listener
     }).collect()
 }
 
+/// Thông tin một lần thu hồi tin nhắn (event recall do
+/// [`expand_group_messages`] giữ lại từ row `deleteMsg`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallInfo {
+    /// ID nhóm nơi tin bị thu hồi.
+    pub thread_id: String,
+    /// Người thu hồi (uidFrom của row; "" nếu không rõ).
+    pub uid_from: String,
+    /// ID client của tin gốc (để tra nội dung trong cache tin nhắn).
+    pub cli_msg_id: Option<String>,
+    /// ID máy chủ của tin gốc.
+    pub msg_id: Option<String>,
+}
+
+/// Trích thông tin thu hồi từ event recall (đánh dấu `"recall": true`).
+/// Trả `None` cho mọi event không phải recall.
+pub fn parse_recall_event(event: &ListenerEvent) -> Option<RecallInfo> {
+    let v = match event {
+        ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
+        _ => return None,
+    };
+    if v.get("recall").and_then(|x| x.as_bool()) != Some(true) {
+        return None;
+    }
+    fn id_str(x: &Value) -> Option<String> {
+        match x {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Number(n) if n.is_u64() => Some(n.to_string()),
+            _ => None,
+        }
+    }
+    let thread_id = v
+        .get("threadId")
+        .and_then(id_str)
+        .or_else(|| v.get("data").and_then(|d| d.get("threadId")).and_then(id_str))
+        .or_else(|| v.get("idTo").and_then(id_str))
+        .or_else(|| v.get("data").and_then(|d| d.get("idTo")).and_then(id_str))?;
+    let data = v.get("data").unwrap_or(v);
+    let uid_from = data
+        .get("uidFrom")
+        .and_then(id_str)
+        .or_else(|| v.get("uidFrom").and_then(id_str))
+        .unwrap_or_default();
+    let content = data.get("content");
+    let cli_msg_id = content
+        .and_then(|c| c.get("cliMsgId"))
+        .and_then(id_str)
+        .or_else(|| data.get("cliMsgId").and_then(id_str));
+    let msg_id = content
+        .and_then(|c| c.get("msgId"))
+        .and_then(id_str)
+        .or_else(|| data.get("msgId").and_then(id_str));
+    Some(RecallInfo {
+        thread_id,
+        uid_from,
+        cli_msg_id,
+        msg_id,
+    })
+}
+
 /// Trích thread_id và text từ event Message/GroupMessage (payload thô Value).
 /// Trả (thread_id, uid_from, text, is_group, cli_msg_id) nếu parse được.
+/// Event recall (`"recall": true`) KHÔNG phải tin nhắn mới → trả `None`
+/// (dùng [`parse_recall_event`] cho dạng đó).
 pub fn parse_message_event(event: &ListenerEvent) -> Option<(String, String, String, bool, Option<String>)> {
     let value = match event {
         ListenerEvent::Message(v) => (v, false),
@@ -1386,6 +1486,9 @@ pub fn parse_message_event(event: &ListenerEvent) -> Option<(String, String, Str
         _ => return None,
     };
     let (v, is_group) = value;
+    if v.get("recall").and_then(|x| x.as_bool()) == Some(true) {
+        return None;
+    }
     // ID Zalo có thể là chuỗi hoặc số (u64) tùy frame — nhận cả hai.
     fn id_str(x: &Value) -> Option<String> {
         match x {
@@ -2147,6 +2250,47 @@ mod tests {
         assert_eq!(text, "/bot on");
         assert!(is_group);
         assert_eq!(cli.as_deref(), Some("7"));
+    }
+
+    // Hồi quy (anti-recall): row deleteMsg trong batch KHÔNG bị vứt nữa
+    // mà thành event recall — parse_message_event bỏ qua, còn
+    // parse_recall_event trích đủ id để tra tin gốc trong cache.
+    #[test]
+    fn delete_msg_row_becomes_recall_event() {
+        let batch = ListenerEvent::GroupMessage(serde_json::json!({"groupMsgs": [
+            {"idTo": "555", "uidFrom": "7", "content": "hello", "cliMsgId": "c1", "msgId": "m1"},
+            {"idTo": "555", "uidFrom": "7", "content": {"deleteMsg": {"cliMsgId": "c1", "msgId": "m1"}}},
+            {"idTo": "555", "uidFrom": "9", "content": "sau thu hồi", "cliMsgId": "c2", "msgId": "m2"}
+        ]}));
+        let expanded = expand_group_messages(batch, "bot");
+        assert_eq!(expanded.len(), 3);
+        // Tin thường vẫn parse như cũ.
+        assert_eq!(parse_message_event(&expanded[0]).unwrap().2, "hello");
+        assert_eq!(parse_message_event(&expanded[2]).unwrap().2, "sau thu hồi");
+        // Row thu hồi: không phải tin nhắn mới, nhưng trích được id gốc.
+        assert!(parse_message_event(&expanded[1]).is_none());
+        let recall = parse_recall_event(&expanded[1]).expect("row deleteMsg phải thành recall");
+        assert_eq!(recall.thread_id, "555");
+        assert_eq!(recall.uid_from, "7");
+        assert_eq!(recall.cli_msg_id.as_deref(), Some("c1"));
+        assert_eq!(recall.msg_id.as_deref(), Some("m1"));
+        assert!(parse_recall_event(&expanded[0]).is_none());
+    }
+
+    // Hồi quy: id trong deleteMsg dạng số (u64) cũng chuẩn hóa về chuỗi.
+    #[test]
+    fn delete_msg_row_numeric_ids_parse() {
+        let batch = ListenerEvent::GroupMessage(serde_json::json!({"groupMsgs": [
+            {"idTo": 555u64, "uidFrom": 7u64,
+             "content": {"deleteMsg": {"cliMsgId": 11u64, "msgId": 22u64}}}
+        ]}));
+        let expanded = expand_group_messages(batch, "bot");
+        assert_eq!(expanded.len(), 1);
+        let recall = parse_recall_event(&expanded[0]).expect("recall id số phải parse được");
+        assert_eq!(recall.thread_id, "555");
+        assert_eq!(recall.uid_from, "7");
+        assert_eq!(recall.cli_msg_id.as_deref(), Some("11"));
+        assert_eq!(recall.msg_id.as_deref(), Some("22"));
     }
 
     // Hồi quy: id nhóm / người gửi dạng số (u64) cũng parse được.
