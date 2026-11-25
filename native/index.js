@@ -797,8 +797,7 @@ function tryTlmnServiceOperation(operation, payload = {}) {
     return { used: false, value: null };
   }
   try {
-    const raw = tlmnServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
-    const value = JSON.parse(String(raw ?? "null"));
+    const value = tlmnServiceManager.execute(String(operation || ""), payload || {});
     tlmnServiceLastError = null;
     return { used: true, value };
   } catch (error) {
@@ -824,8 +823,7 @@ function tryGhepchuServiceOperation(operation, payload = {}) {
     return { used: false, value: null };
   }
   try {
-    const raw = ghepchuServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
-    const value = JSON.parse(String(raw ?? "null"));
+    const value = ghepchuServiceManager.execute(String(operation || ""), payload || {});
     ghepchuServiceLastError = null;
     return { used: true, value };
   } catch (error) {
@@ -932,8 +930,7 @@ function trySamServiceOperation(operation, payload = {}) {
     return { used: false, value: null };
   }
   try {
-    const raw = samServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
-    const value = JSON.parse(String(raw ?? "null"));
+    const value = samServiceManager.execute(String(operation || ""), payload || {});
     samServiceLastError = null;
     return { used: true, value };
   } catch (error) {
@@ -964,9 +961,9 @@ function trySamCalculateSettlement(room, now = Date.now()) {
     return { used: false, value: null };
   }
   try {
-    const raw = fn(JSON.stringify(room || {}), Number(now));
+    const value = fn(room || {}, Number(now));
     samEngineLastError = null;
-    return { used: true, value: JSON.parse(String(raw ?? "null")) };
+    return { used: true, value };
   } catch (error) {
     samEngineLastError = String(error?.stack || error?.message || error);
     return { used: false, value: null };
@@ -983,9 +980,9 @@ function trySamFinishRoom(room, winnerUid, reason = "normal", now = Date.now()) 
     return { used: false, value: null };
   }
   try {
-    const raw = fn(JSON.stringify(room || {}), String(winnerUid || ""), String(reason || "normal"), Number(now));
+    const value = fn(room || {}, String(winnerUid || ""), String(reason || "normal"), Number(now));
     samEngineLastError = null;
-    return { used: true, value: JSON.parse(String(raw ?? "null")) };
+    return { used: true, value };
   } catch (error) {
     samEngineLastError = String(error?.stack || error?.message || error);
     return { used: false, value: null };
@@ -1172,8 +1169,7 @@ function tryNoituAiOperation(operation, payload = {}) {
     return { used: false, value: null };
   }
   try {
-    const raw = run(String(operation || ""), JSON.stringify(payload || {}));
-    const value = JSON.parse(String(raw ?? "null"));
+    const value = run(String(operation || ""), payload || {});
     noituAiLastError = null;
     return { used: true, value };
   } catch (error) {
@@ -1207,8 +1203,7 @@ function tryNoituSessionOperation(operation, payload = {}) {
     return { used: false, value: null };
   }
   try {
-    const raw = run(String(operation || ""), JSON.stringify(payload || {}));
-    const value = JSON.parse(String(raw || "{}"));
+    const value = run(String(operation || ""), payload || {});
     if (!value || typeof value !== "object" || !value.session) {
       throw new Error("Rust Nối Từ session operation returned an invalid result");
     }
@@ -1226,8 +1221,7 @@ function tryNoituServiceOperation(operation, payload = {}) {
     return { used: false, value: null };
   }
   try {
-    const raw = noituServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
-    const value = JSON.parse(String(raw ?? "null"));
+    const value = noituServiceManager.execute(String(operation || ""), payload || {});
     noituServiceLastError = null;
     return { used: true, value };
   } catch (error) {
@@ -1253,8 +1247,7 @@ function tryNoituQuickServiceOperation(operation, payload = {}) {
     return { used: false, value: null };
   }
   try {
-    const raw = noituQuickServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
-    const value = JSON.parse(String(raw ?? "null"));
+    const value = noituQuickServiceManager.execute(String(operation || ""), payload || {});
     noituQuickServiceLastError = null;
     return { used: true, value };
   } catch (error) {
@@ -1280,8 +1273,7 @@ function tryNoituRoomOperation(operation, payload = {}) {
     return { used: false, value: null };
   }
   try {
-    const raw = noituRoomManager.execute(String(operation || ""), JSON.stringify(payload || {}));
-    const value = JSON.parse(String(raw ?? "null"));
+    const value = noituRoomManager.execute(String(operation || ""), payload || {});
     noituRoomLastError = null;
     return { used: true, value };
   } catch (error) {
@@ -1307,8 +1299,7 @@ function tryCaroServiceOperation(operation, payload = {}) {
     return { used: false, value: null };
   }
   try {
-    const raw = caroServiceManager.execute(String(operation || ""), JSON.stringify(payload || {}));
-    const value = JSON.parse(String(raw ?? "null"));
+    const value = caroServiceManager.execute(String(operation || ""), payload || {});
     caroServiceLastError = null;
     return { used: true, value };
   } catch (error) {

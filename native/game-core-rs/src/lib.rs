@@ -861,13 +861,9 @@ pub fn noitu_parse_phrase(value: String) -> Option<ParsedNoituPhrase> {
 }
 
 #[napi]
-pub fn noitu_ai_operation(operation: String, payload: String) -> napi::Result<String> {
-    let input = serde_json::from_str::<Value>(&payload)
-        .map_err(|error| napi::Error::from_reason(format!("invalid Nối Từ AI payload: {error}")))?;
-    let output = noitu_ai::execute(&operation, input)
-        .map_err(napi::Error::from_reason)?;
-    serde_json::to_string(&output)
-        .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ AI result failed: {error}")))
+pub fn noitu_ai_operation(operation: String, payload: Value) -> napi::Result<Value> {
+    noitu_ai::execute(&operation, payload)
+        .map_err(napi::Error::from_reason)
 }
 
 #[cfg(test)]
@@ -2739,13 +2735,9 @@ pub(crate) fn noitu_session_operation_inner(operation: &str, payload: Value) -> 
 }
 
 #[napi]
-pub fn noitu_session_operation(operation: String, payload: String) -> napi::Result<String> {
-    let value = serde_json::from_str::<Value>(&payload)
-        .map_err(|error| napi::Error::from_reason(format!("invalid Nối Từ payload: {error}")))?;
-    let result = noitu_session_operation_inner(&operation, value)
-        .map_err(napi::Error::from_reason)?;
-    serde_json::to_string(&result)
-        .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ result failed: {error}")))
+pub fn noitu_session_operation(operation: String, payload: Value) -> napi::Result<Value> {
+    noitu_session_operation_inner(&operation, payload)
+        .map_err(napi::Error::from_reason)
 }
 
 #[cfg(test)]
@@ -2879,15 +2871,11 @@ impl NativeNoituRoomManager {
     }
 
     #[napi]
-    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
-        let input = serde_json::from_str::<Value>(&payload)
-            .map_err(|error| napi::Error::from_reason(format!("invalid Nối Từ room payload: {error}")))?;
+    pub fn execute(&self, operation: String, payload: Value) -> napi::Result<Value> {
         let mut state = self.state.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let output = state.execute(&operation, input)
-            .map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&output)
-            .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ room result failed: {error}")))
+        state.execute(&operation, payload)
+            .map_err(napi::Error::from_reason)
     }
 }
 
@@ -2907,15 +2895,11 @@ impl NativeCaroServiceManager {
     }
 
     #[napi]
-    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
-        let input = serde_json::from_str::<Value>(&payload)
-            .map_err(|error| napi::Error::from_reason(format!("invalid Caro service payload: {error}")))?;
+    pub fn execute(&self, operation: String, payload: Value) -> napi::Result<Value> {
         let mut state = self.state.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let output = state.execute(&operation, input)
-            .map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&output)
-            .map_err(|error| napi::Error::from_reason(format!("serialize Caro service result failed: {error}")))
+        state.execute(&operation, payload)
+            .map_err(napi::Error::from_reason)
     }
 }
 
@@ -2935,15 +2919,11 @@ impl NativeNoituServiceManager {
     }
 
     #[napi]
-    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
-        let input = serde_json::from_str::<Value>(&payload)
-            .map_err(|error| napi::Error::from_reason(format!("invalid Nối Từ service payload: {error}")))?;
+    pub fn execute(&self, operation: String, payload: Value) -> napi::Result<Value> {
         let mut state = self.state.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let output = state.execute(&operation, input)
-            .map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&output)
-            .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ service result failed: {error}")))
+        state.execute(&operation, payload)
+            .map_err(napi::Error::from_reason)
     }
 }
 
@@ -2962,34 +2942,22 @@ impl NativeNoituQuickServiceManager {
     }
 
     #[napi]
-    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
-        let input = serde_json::from_str::<Value>(&payload)
-            .map_err(|error| napi::Error::from_reason(format!("invalid Nối Từ Tốc Độ payload: {error}")))?;
+    pub fn execute(&self, operation: String, payload: Value) -> napi::Result<Value> {
         let mut state = self.state.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let output = state.execute(&operation, input)
-            .map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&output)
-            .map_err(|error| napi::Error::from_reason(format!("serialize Nối Từ Tốc Độ result failed: {error}")))
+        state.execute(&operation, payload)
+            .map_err(napi::Error::from_reason)
     }
 }
 
 #[napi]
-pub fn sam_calculate_settlement(room_json: String, now: f64) -> napi::Result<String> {
-    let room = serde_json::from_str::<Value>(&room_json)
-        .map_err(|error| napi::Error::from_reason(format!("invalid Sâm settlement room: {error}")))?;
-    let output = sam_settlement::calculate_settlement(&room, now as i64);
-    serde_json::to_string(&output)
-        .map_err(|error| napi::Error::from_reason(format!("serialize Sâm settlement failed: {error}")))
+pub fn sam_calculate_settlement(room: Value, now: f64) -> napi::Result<Value> {
+    Ok(sam_settlement::calculate_settlement(&room, now as i64))
 }
 
 #[napi]
-pub fn sam_finish_room(room_json: String, winner_uid: String, reason: String, now: f64) -> napi::Result<String> {
-    let room = serde_json::from_str::<Value>(&room_json)
-        .map_err(|error| napi::Error::from_reason(format!("invalid Sâm finish room: {error}")))?;
-    let output = sam_settlement::finish_room(&room, &winner_uid, &reason, now as i64);
-    serde_json::to_string(&output)
-        .map_err(|error| napi::Error::from_reason(format!("serialize Sâm finish result failed: {error}")))
+pub fn sam_finish_room(room: Value, winner_uid: String, reason: String, now: f64) -> napi::Result<Value> {
+    Ok(sam_settlement::finish_room(&room, &winner_uid, &reason, now as i64))
 }
 
 #[napi]
@@ -3007,15 +2975,11 @@ impl NativeSamServiceManager {
     }
 
     #[napi]
-    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
-        let input = serde_json::from_str::<Value>(&payload)
-            .map_err(|error| napi::Error::from_reason(format!("invalid Sâm service payload: {error}")))?;
+    pub fn execute(&self, operation: String, payload: Value) -> napi::Result<Value> {
         let mut state = self.state.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let output = state.execute(&operation, input)
-            .map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&output)
-            .map_err(|error| napi::Error::from_reason(format!("serialize Sâm service result failed: {error}")))
+        state.execute(&operation, payload)
+            .map_err(napi::Error::from_reason)
     }
 }
 
@@ -3137,15 +3101,11 @@ impl NativeTlmnServiceManager {
     }
 
     #[napi]
-    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
-        let input = serde_json::from_str::<Value>(&payload)
-            .map_err(|error| napi::Error::from_reason(format!("invalid Tiến Lên service payload: {error}")))?;
+    pub fn execute(&self, operation: String, payload: Value) -> napi::Result<Value> {
         let mut state = self.state.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let output = state.execute(&operation, input)
-            .map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&output)
-            .map_err(|error| napi::Error::from_reason(format!("serialize Tiến Lên service result failed: {error}")))
+        state.execute(&operation, payload)
+            .map_err(napi::Error::from_reason)
     }
 }
 
@@ -3162,14 +3122,11 @@ impl NativeGhepchuServiceManager {
     }
 
     #[napi]
-    pub fn execute(&self, operation: String, payload: String) -> napi::Result<String> {
-        let input = serde_json::from_str::<Value>(&payload)
-            .map_err(|error| napi::Error::from_reason(format!("invalid Ghép Chữ service payload: {error}")))?;
+    pub fn execute(&self, operation: String, payload: Value) -> napi::Result<Value> {
         let mut state = self.state.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let output = state.execute(&operation, input).map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&output)
-            .map_err(|error| napi::Error::from_reason(format!("serialize Ghép Chữ service result failed: {error}")))
+        state.execute(&operation, payload)
+            .map_err(napi::Error::from_reason)
     }
 }
 
