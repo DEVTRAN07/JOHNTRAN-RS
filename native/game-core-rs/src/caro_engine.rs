@@ -7,12 +7,6 @@ const CELL_COUNT: usize = BOARD_SIZE * BOARD_SIZE;
 const WIN_LENGTH: usize = 5;
 const DIRECTIONS: [(isize, isize); 4] = [(0, 1), (1, 0), (1, 1), (1, -1)];
 
-#[napi(object)]
-pub struct MoveEvaluation {
-    pub won: bool,
-    pub draw: bool,
-}
-
 fn valid_board(board: &[Option<String>]) -> bool {
     board.len() == CELL_COUNT
 }
