@@ -555,3 +555,294 @@ fn anti_toggle_command_plan(input: &Value) -> Value {
 }
 
 /// Batch configuration audit. One N-API crossing handles every loaded command,
+
+
+/// Batch command-domain operations. JavaScript adapters pass a complete command
+/// payload once; Rust owns the deterministic plan and returns a stable JSON result.
+#[napi]
+pub fn command_audit_operation(operation: String, payload: String) -> Result<String> {
+    let input: Value = serde_json::from_str(&payload)
+        .map_err(|error| napi::Error::from_reason(format!("invalid command-core payload: {error}")))?;
+
+    let output = match operation.as_str() {
+        "command_status" => {
+            audit_command_status(
+                input.get("name"),
+                input.get("pluginConfig"),
+                input.get("config").unwrap_or(&Value::Null),
+            )
+        }
+        "build_statuses" => {
+            let commands = input.get("commands").and_then(Value::as_array)
+                .map(Vec::as_slice).unwrap_or(&[]);
+            Value::Array(audit_build_statuses(
+                input.get("config").unwrap_or(&Value::Null),
+                commands,
+            ))
+        }
+        "summarize" => {
+            let list = input.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            audit_summarize(list)
+        }
+        "media_reply_parse_quote" => media_reply_parse_inner(&input),
+        "getlink_command_plan" => getlink_command_plan(&input),
+        "id_command_plan" => id_command_plan(&input),
+        "anti_toggle_command_plan" => anti_toggle_command_plan(&input),
+        _ => return Err(napi::Error::from_reason(format!(
+            "unsupported command-core operation: {operation}"
+        ))),
+    };
+
+    serde_json::to_string(&output)
+        .map_err(|error| napi::Error::from_reason(format!("serialize command-core result: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_audit_matches_nested_required_and_optional_config_rules() {
+        let config = json!({
+            "services": {
+                "media_downloader_url": " ",
+                "disabled": false,
+                "features": []
+            }
+        });
+        let plugin = json!({
+            "category": "Tiện ích",
+            "description": "Kiểm tra cấu hình",
+            "role": 1,
+            "usage": "audit",
+            "requires": [
+                {"key":"services.media_downloader_url","label":"Endpoint"},
+                {"key":"services.disabled","optional":true},
+                {"key":"services.features","optional":true},
+                {"key":"services.token","label":"Token"}
+            ]
+        });
+        let status = audit_command_status(Some(&json!("audit")), Some(&plugin), &config);
+        assert_eq!(status["ready"], false);
+        assert_eq!(status["missing"], json!(["Endpoint", "Token"]));
+        assert_eq!(status["optionalMissing"], json!(["services.disabled", "services.features"]));
+        assert_eq!(status["category"], "Tiện ích");
+        assert_eq!(status["usage"], "audit");
+    }
+
+    #[test]
+    fn command_audit_preserves_javascript_truthiness_defaults() {
+        let plugin = json!({
+            "category": "",
+            "description": "",
+            "role": 0,
+            "usage": "",
+            "requires": []
+        });
+        let status = audit_command_status(Some(&json!("sample")), Some(&plugin), &Value::Null);
+        assert_eq!(status["category"], "Khác");
+        assert_eq!(status["description"], "");
+        assert_eq!(status["role"], 0);
+        assert_eq!(status["usage"], "sample");
+        assert_eq!(status["ready"], true);
+    }
+
+    #[test]
+    fn command_audit_summarizes_ready_and_blocked_commands() {
+        let list = vec![
+            json!({"name":"a","ready":true,"missing":[]}),
+            json!({"name":"b","ready":false,"missing":["Token"]}),
+            json!({"name":"c","ready":false,"missing":["Endpoint","Token"]})
+        ];
+        let summary = audit_summarize(&list);
+        assert_eq!(summary["total"], 3);
+        assert_eq!(summary["ready"], 1);
+        assert_eq!(summary["blocked"], 2);
+        assert_eq!(summary["blockedList"][0], json!({"name":"b","missing":["Token"]}));
+    }
+
+    #[test]
+    fn media_reply_parser_extracts_urls_and_webp_sticker_payload() {
+        let url = "https://files.zdn.vn/stickers/direct.webp?token=abc";
+        let payload = json!({
+            "quote": {
+                "attach": json!({"webp":url,"videoUrl":"https://cdn.example/video.mp4"}).to_string(),
+                "content": {"title":"sticker reply"},
+                "msg":"quoted sticker"
+            }
+        });
+        let parsed = media_reply_parse_inner(&payload);
+        assert_eq!(parsed["webpUrl"], url);
+        assert_eq!(parsed["video"], "https://cdn.example/video.mp4");
+        assert_eq!(parsed["text"], "quoted sticker");
+        assert_eq!(parsed["isSticker"], false);
+    }
+
+    #[test]
+    fn media_reply_parser_accepts_nested_webp_json_and_ignores_invalid_webp() {
+        let url = "https://files.zdn.vn/stickers/object.webp";
+        let payload = json!({
+            "quote": {
+                "attach": {
+                    "webp": json!({"url":url}).to_string(),
+                    "photoUrl": "https://cdn.example/photo.png"
+                }
+            }
+        });
+        let parsed = media_reply_parse_inner(&payload);
+        assert_eq!(parsed["webpUrl"], url);
+        assert_eq!(parsed["image"], "https://cdn.example/photo.png");
+
+        let invalid = json!({
+            "quote": {
+                "attach": {"webp":"not-json-or-url","photoUrl":"https://cdn.example/fallback.png"}
+            }
+        });
+        let parsed_invalid = media_reply_parse_inner(&invalid);
+        assert!(parsed_invalid["webpUrl"].is_null());
+        assert_eq!(parsed_invalid["image"], "https://cdn.example/fallback.png");
+    }
+
+    #[test]
+    fn getlink_plan_prefers_video_then_image_then_file() {
+        let plan = getlink_command_plan(&json!({
+            "media": {
+                "video":"https://cdn.example/video.mp4",
+                "image":"https://cdn.example/photo.png",
+                "file":"https://cdn.example/file.zip"
+            },
+            "linkAlive":true
+        }));
+        assert_eq!(plan["action"], "send");
+        assert_eq!(plan["kind"], "🎬 Video");
+        assert_eq!(plan["url"], "https://cdn.example/video.mp4");
+        assert!(plan["message"].as_str().unwrap_or_default().contains("✅ Link sống"));
+    }
+
+    #[test]
+    fn id_command_plan_handles_mentions_and_phone_lookup_results() {
+        let mentions = id_command_plan(&json!({
+            "mode":"mentions",
+            "mentions":[
+                {"uid":"u1","displayName":"Quang"},
+                {"userId":"u2","name":"Lan"},
+                {"name":"No UID"}
+            ]
+        }));
+        assert_eq!(mentions["action"], "text");
+        assert_eq!(mentions["message"], "🆔 DANH SÁCH ID\n👤 Quang — u1\n👤 Lan — u2");
+
+        let phone = id_command_plan(&json!({
+            "mode":"phone_result","phoneNumber":"0900000000","userId":"123456"
+        }));
+        assert_eq!(phone["action"], "send_card");
+        assert_eq!(phone["userId"], "123456");
+    }
+
+    #[test]
+    fn anti_toggle_planner_validates_admin_bot_role_and_ai_key() {
+        let feature = json!({
+            "key":"anti_link",
+            "label":"chặn liên kết mạng",
+            "cardLabel":"Anti-Link",
+            "detail":"Chặn mọi URL.",
+            "usage":"antilink [on/off]"
+        });
+        let base = json!({
+            "featureName":"antilink",
+            "feature":feature.clone(),
+            "threadId":"g1",
+            "isGroup":true,
+            "isGroupAdmin":true,
+            "mode":"on",
+            "prefix":"/",
+            "data":{"anti_link":false},
+            "botRole":"owner"
+        });
+        let enabled = anti_toggle_command_plan(&base);
+        assert_eq!(enabled["action"], "save");
+        assert_eq!(enabled["data"]["anti_link"], true);
+        assert_eq!(enabled["notice"]["label"], "Anti-Link");
+
+        let denied = anti_toggle_command_plan(&json!({
+            "featureName":"antilink",
+            "feature":feature,
+            "threadId":"g1","isGroup":true,"isGroupAdmin":true,
+            "mode":"on","botRole":"member"
+        }));
+        assert_eq!(denied["action"], "send");
+        assert!(denied["message"].as_str().unwrap_or_default().contains("chưa có quyền QTV"));
+
+        let no_ai = anti_toggle_command_plan(&json!({
+            "featureName":"antinude",
+            "feature":{"key":"anti_nude","label":"AI","cardLabel":"Anti-Nude","usage":"antinude [on/off]"},
+            "threadId":"g1","isGroup":true,"isGroupAdmin":true,
+            "mode":"on","botRole":"owner","hasAiKey":false
+        }));
+        assert!(no_ai["message"].as_str().unwrap_or_default().contains("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn anti_toggle_planner_preserves_status_and_shared_feature_flags() {
+        let status = anti_toggle_command_plan(&json!({
+            "featureName":"antinude",
+            "feature":{"key":"anti_nude","flags":["anti_nude","anti_sex"],"label":"AI","usage":"antinude [on/off]"},
+            "threadId":"g1","isGroup":true,"isGroupAdmin":true,
+            "mode":"","data":{"anti_nude":true,"anti_sex":true},"botRole":"member"
+        }));
+        assert_eq!(status["action"], "send");
+        assert!(status["message"].as_str().unwrap_or_default().contains("ĐANG BẬT"));
+        assert!(status["message"].as_str().unwrap_or_default().contains("tạm ngừng xử lý"));
+
+        let requires_role = anti_toggle_command_plan(&json!({
+            "featureName":"antilink",
+            "feature":{"key":"anti_link","label":"Link"},
+            "threadId":"g1","isGroup":true,"isGroupAdmin":true,
+            "mode":"on","data":{"anti_link":false}
+        }));
+        assert_eq!(requires_role["action"], "requires_bot_role");
+    }
+
+    #[test]
+    fn parses_command_and_arguments_like_legacy_pipeline() {
+        let parsed = parse_command_inner("/SCL   Sơn Tùng --format=aac", "/");
+        assert!(parsed.matched);
+        assert_eq!(parsed.command, "scl");
+        assert_eq!(parsed.args, vec!["Sơn", "Tùng", "--format=aac"]);
+    }
+
+    #[test]
+    fn supports_bom_and_unicode_whitespace() {
+        let parsed = parse_command_inner("/\u{FEFF}MENU\u{00A0}xin chào", "/");
+        assert!(parsed.matched);
+        assert_eq!(parsed.command, "menu");
+        assert_eq!(parsed.args, vec!["xin", "chào"]);
+    }
+
+    #[test]
+    fn prefix_only_message_has_no_command() {
+        let parsed = parse_command_inner("/ \t\n", "/");
+        assert!(parsed.matched);
+        assert!(parsed.command.is_empty());
+        assert!(parsed.args.is_empty());
+    }
+
+    #[test]
+    fn rejects_messages_without_a_nonempty_prefix() {
+        assert!(!parse_command_inner("hello", "/").matched);
+        assert!(!parse_command_inner("/menu", "").matched);
+    }
+
+    #[test]
+    fn does_not_split_on_next_line_character_that_javascript_s_does_not_treat_as_whitespace() {
+        let parsed = parse_command_inner("/menu arg\u{0085}tail", "/");
+        assert_eq!(parsed.command, "menu");
+        assert_eq!(parsed.args, vec!["arg\u{0085}tail"]);
+    }
+
+    #[test]
+    fn lowercases_vietnamese_command_names() {
+        let parsed = parse_command_inner("/ĐĂNG nhập", "/");
+        assert_eq!(parsed.command, "đăng");
+    }
+}
