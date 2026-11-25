@@ -2,6 +2,14 @@
 
 **ᴶᴼᴴᴺ ᵀᴿᴬᴺ** là một chatbot Zalo được phát triển bằng Node.js, dựa trên thư viện [Zalo-Client](https://github.com/DEVTRAN07/Zalo-Client)
 
+> [!NOTE]
+> 🦀 **Bản Rust (đang chuyển đổi):** bot đang được viết lại hoàn toàn bằng Rust **ngay trong repo này** — giữ nguyên 64 lệnh, phản hồi và card Canvas như bản JS.
+>
+> - Code Rust: workspace Cargo tại `crates/` (các crate `jt-*`) + binary `apps/john-tran` (kèm supervisor `apps/john-tran-supervisor`).
+> - Sơ đồ kiến trúc + lộ trình chuyển đổi: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+> - Chạy thử: `cargo build --release -p john-tran` rồi chạy `target/release/john-tran` (cấu hình xem trong `docs/ARCHITECTURE.md`).
+> - Code JavaScript cũ trong repo là bản legacy, sẽ được xóa khi bản Rust biên dịch xanh và chạy được.
+
 
 > [!IMPORTANT]
 > 🚧 **ᴶᴼᴴᴺ ᵀᴿᴬᴺ** hiện đang trong quá trình phát triển.
