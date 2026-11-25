@@ -4,7 +4,9 @@ const logger = require("./logger");
 const { JsonStore } = require("../core/storage");
 const { getJsonPersistenceStatus } = require("../core/storage/diagnostics");
 const { STORE_TABLES } = require("../src/infrastructure/storage/schema");
-cfunction resolveDatabaseConfigFallback(env = process.env) {
+const nativeCore = require("../native");
+
+function resolveDatabaseConfigFallback(env = process.env) {
   const requestedDriver = String(env.JT_DB_DRIVER || "").trim().toLowerCase();
   if (requestedDriver && !["json", "supabase"].includes(requestedDriver)) {
     throw new Error("JT_DB_DRIVER chỉ nhận json hoặc supabase.");
@@ -85,8 +87,6 @@ function resolveDatabaseConfig(env = process.env) {
 
   // Explicit JT_RUST_CONFIG_CORE=0 or an older build keeps a safe compatibility path.
   return resolveDatabaseConfigFallback(env);
-}
-: "", serviceKey: "", forced: false };
 }
 
 const DATABASE_CONFIG = resolveDatabaseConfig();
