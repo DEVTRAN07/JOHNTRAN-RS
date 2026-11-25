@@ -544,7 +544,7 @@ function getRateLimiterDiagnostics() {
   const limiterClass = domainCoreNative.ok
     ? domainCoreNative.mod.NativeSlidingWindowLimiter
     : null;
-  const enabled = process.env.JT_RUST_RATE_LIMITER === "1";
+  const enabled = true;
   return {
     loaded: domainCoreNative.ok,
     enabled,

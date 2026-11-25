@@ -35,25 +35,51 @@ function makeCommand(name, category, role = 0) {
 }
 
 function benchmarkRateLimiter() {
-  const previous = process.env.JT_RUST_RATE_LIMITER;
   const iterations = 100000;
   const users = 1000;
   const trials = 3;
 
-  function run(useRust) {
-    if (useRust) process.env.JT_RUST_RATE_LIMITER = "1";
-    else process.env.JT_RUST_RATE_LIMITER = "0";
-
+  function runJavaScriptReference() {
     const samples = [];
-    let nativeActive = false;
+    for (let trial = 0; trial < trials + 1; trial++) {
+      const entries = new Map();
+      const started = performance.now();
+      for (let index = 0; index < iterations; index++) {
+        const key = "user-" + (index % users);
+        const now = 1000000 + index;
+        let entry = entries.get(key);
+        if (!entry) {
+          entry = { timestamps: [], cursor: 0 };
+          entries.set(key, entry);
+        }
+        while (entry.cursor < entry.timestamps.length &&
+               now - entry.timestamps[entry.cursor] > 60000) entry.cursor++;
+        if (entry.timestamps.length - entry.cursor < 2000) {
+          entry.timestamps.push(now);
+          if (entry.cursor >= 64 && entry.cursor * 2 >= entry.timestamps.length) {
+            entry.timestamps = entry.timestamps.slice(entry.cursor);
+            entry.cursor = 0;
+          }
+        }
+      }
+      const elapsed = performance.now() - started;
+      if (trial > 0) samples.push(elapsed);
+    }
+    samples.sort((a, b) => a - b);
+    const medianMs = samples[Math.floor(samples.length / 2)];
+    return {
+      iterations, trials,
+      medianTotalMs: Number(medianMs.toFixed(2)),
+      avgUs: Number((medianMs * 1000 / iterations).toFixed(3))
+    };
+  }
 
+  function runRust() {
+    const samples = [];
     for (let trial = 0; trial < trials + 1; trial++) {
       const limiter = new SlidingWindowLimiter({
-        windowMs: 60000,
-        max: 2000,
-        maxKeys: users + 100
+        windowMs: 60000, max: 2000, maxKeys: users + 100
       });
-      nativeActive = Boolean(limiter._native);
       const started = performance.now();
       for (let index = 0; index < iterations; index++) {
         limiter.allow("user-" + (index % users), 1000000 + index);
@@ -62,59 +88,69 @@ function benchmarkRateLimiter() {
       if (trial > 0) samples.push(elapsed);
       limiter.clear();
     }
-
-    const sorted = samples.slice().sort((a, b) => a - b);
-    const medianMs = sorted[Math.floor(sorted.length / 2)];
+    samples.sort((a, b) => a - b);
+    const medianMs = samples[Math.floor(samples.length / 2)];
     return {
-      iterations,
-      trials,
-      nativeActive,
+      iterations, trials,
+      nativeActive: true,
       medianTotalMs: Number(medianMs.toFixed(2)),
       avgUs: Number((medianMs * 1000 / iterations).toFixed(3))
     };
   }
 
-  try {
-    if (!getNativeDiagnostics().loaded) {
-      return {
-        available: false,
-        reason: "Rust domain-core addon is not built",
-        javascript: run(false)
-      };
-    }
-
-    const javascript = run(false);
-    const rust = run(true);
-    return {
-      available: true,
-      javascript,
-      rust,
-      speedup: Number((javascript.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
-      note: "Synthetic local limiter throughput only; this does not include Zalo event or network latency."
-    };
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_RATE_LIMITER;
-    else process.env.JT_RUST_RATE_LIMITER = previous;
+  if (!getNativeDiagnostics().active) {
+    return { available: false, reason: "Rust domain-core rate limiter is unavailable" };
   }
+  const javascriptReference = runJavaScriptReference();
+  const rust = runRust();
+  return {
+    available: true,
+    javascriptReference,
+    rust,
+    speedup: Number((javascriptReference.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
+    note: "JS code exists only as a benchmark reference; production command admission always uses the Rust manager."
+  };
 }
 
 function benchmarkCooldownManager() {
-  const previous = process.env.JT_RUST_COOLDOWN_MANAGER;
   const iterations = 100000;
   const users = 1000;
   const trials = 3;
 
-  function run(useRust) {
-    process.env.JT_RUST_COOLDOWN_MANAGER = useRust ? "1" : "0";
+  function runJavaScriptReference() {
     const samples = [];
-    let nativeActive = false;
+    for (let trial = 0; trial < trials + 1; trial++) {
+      const state = new Map();
+      const started = performance.now();
+      for (let index = 0; index < iterations; index++) {
+        const command = "benchmark";
+        const user = "user-" + (index % users);
+        let bucket = state.get(command);
+        if (!bucket) {
+          bucket = new Map();
+          state.set(command, bucket);
+        }
+        const lastUsed = bucket.get(user);
+        if (lastUsed !== undefined && 1000000 - lastUsed < 60000) continue;
+        bucket.set(user, 1000000);
+      }
+      const elapsed = performance.now() - started;
+      if (trial > 0) samples.push(elapsed);
+    }
+    samples.sort((a, b) => a - b);
+    const medianMs = samples[Math.floor(samples.length / 2)];
+    return {
+      iterations, users, trials,
+      medianTotalMs: Number(medianMs.toFixed(2)),
+      avgUs: Number((medianMs * 1000 / iterations).toFixed(3))
+    };
+  }
 
+  function runRust() {
+    const samples = [];
     for (let trial = 0; trial < trials + 1; trial++) {
       const cooldowns = new Map();
-      const diagnostics = cooldown.getNativeDiagnostics();
-      nativeActive = Boolean(diagnostics.active);
       const started = performance.now();
-
       for (let index = 0; index < iterations; index++) {
         cooldown.consumeCooldown({
           cooldowns,
@@ -124,45 +160,30 @@ function benchmarkCooldownManager() {
           now: 1000000
         });
       }
-
       const elapsed = performance.now() - started;
       if (trial > 0) samples.push(elapsed);
     }
-
-    const sorted = samples.slice().sort((left, right) => left - right);
-    const medianMs = sorted[Math.floor(sorted.length / 2)];
+    samples.sort((a, b) => a - b);
+    const medianMs = samples[Math.floor(samples.length / 2)];
     return {
-      iterations,
-      users,
-      trials,
-      nativeActive,
+      iterations, users, trials, nativeActive: true,
       medianTotalMs: Number(medianMs.toFixed(2)),
       avgUs: Number((medianMs * 1000 / iterations).toFixed(3))
     };
   }
 
-  try {
-    if (!cooldown.getNativeDiagnostics().loaded) {
-      return {
-        available: false,
-        reason: "Rust domain-core addon or NativeCooldownManager is not built",
-        javascript: run(false)
-      };
-    }
-
-    const javascript = run(false);
-    const rust = run(true);
-    return {
-      available: true,
-      javascript,
-      rust,
-      speedup: Number((javascript.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
-      note: "Synthetic cooldown throughput only; includes synchronous N-API call overhead and excludes Zalo network/API latency."
-    };
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_COOLDOWN_MANAGER;
-    else process.env.JT_RUST_COOLDOWN_MANAGER = previous;
+  if (!cooldown.getNativeDiagnostics().active) {
+    return { available: false, reason: "Rust NativeCooldownManager is unavailable" };
   }
+  const javascriptReference = runJavaScriptReference();
+  const rust = runRust();
+  return {
+    available: true,
+    javascriptReference,
+    rust,
+    speedup: Number((javascriptReference.avgUs / Math.max(rust.avgUs, 0.001)).toFixed(2)),
+    note: "JS code exists only as a benchmark reference; production command cooldowns always use Rust."
+  };
 }
 
 function benchmarkEventRegistry() {
