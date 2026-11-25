@@ -755,6 +755,123 @@ mod tests {
     }
 
     #[test]
+    fn solo_create_builds_a_complete_two_player_session_and_rejects_duplicates() {
+        let mut store = NoituServiceStore::default();
+        let created = execute(&mut store, "solo_create", json!({
+            "threadId": "solo-create",
+            "ownerId": "human-1",
+            "ownerName": "Human",
+            "botUid": "johntran-ai:solo-create",
+            "randomValue": 0.0,
+            "now": 500
+        }));
+
+        assert_eq!(created["ok"], true);
+        let session = created.get("session").expect("Solo create should return a session");
+        assert_eq!(session["mode"], "solo_bot");
+        assert_eq!(session["humanUid"], "human-1");
+        assert_eq!(session["botUid"], "johntran-ai:solo-create");
+        assert_eq!(session["turnUid"], "human-1");
+        assert_eq!(session["status"], "active");
+        assert_eq!(session["soloWrongAttempts"], 0);
+        assert_eq!(session["soloTurnToken"], 0);
+        assert_eq!(session["processing"], false);
+        assert!(session["soloTurnStartedAt"].is_null());
+        assert!(session["soloTurnEndsAt"].is_null());
+
+        let players = session["players"].as_array().expect("Solo players should be an array");
+        assert_eq!(players.len(), 2);
+        assert!(players.iter().any(|player| player["uid"] == "human-1" && player["name"] == "Human"));
+        assert!(players.iter().any(|player| player["uid"] == "johntran-ai:solo-create" && player["name"] == "JOHNTRAN AI"));
+
+        let display = session["currentPhrase"]["display"].as_str().unwrap();
+        let normalized = session["currentPhrase"]["normalized"].as_str().unwrap();
+        assert!(!display.is_empty());
+        assert!(!normalized.is_empty());
+        assert_eq!(session["history"], json!([display]));
+        assert_eq!(session["used"], json!([normalized]));
+        let persisted = execute(&mut store, "get", json!({"threadId":"solo-create"}));
+        assert_eq!(&persisted, session);
+
+        let duplicate = execute(&mut store, "solo_create", json!({
+            "threadId": "solo-create",
+            "ownerId": "another-human",
+            "ownerName": "Another",
+            "botUid": "johntran-ai:solo-create-2",
+            "randomValue": 0.5,
+            "now": 600
+        }));
+        assert_eq!(duplicate["ok"], false);
+        assert_eq!(duplicate["code"], "RUNNING");
+        assert_eq!(duplicate["session"]["humanUid"], "human-1");
+    }
+
+    #[test]
+    fn solo_claim_turn_is_atomic_for_duplicate_stale_and_expired_callbacks() {
+        let mut store = NoituServiceStore::default();
+        let created = execute(&mut store, "solo_create", json!({
+            "threadId": "solo-claim-atomic",
+            "ownerId": "human-1",
+            "ownerName": "Human",
+            "botUid": "johntran-ai:solo-claim-atomic",
+            "randomValue": 0.0,
+            "now": 100
+        }));
+        assert_eq!(created["ok"], true);
+
+        let turn = execute(&mut store, "solo_begin_turn", json!({
+            "threadId": "solo-claim-atomic",
+            "now": 1_000,
+            "durationMs": 60_000
+        }));
+        assert_eq!(turn["ok"], true);
+        assert_eq!(turn["token"], 1);
+        assert_eq!(turn["endsAt"], 61_000);
+
+        let first = execute(&mut store, "solo_claim_turn", json!({
+            "threadId": "solo-claim-atomic",
+            "token": 1,
+            "now": 1_001
+        }));
+        assert_eq!(first["current"], true);
+        assert_eq!(first["claimed"], true);
+        assert_eq!(first["processing"], true);
+        assert_eq!(first["session"]["processing"], true);
+
+        let duplicate = execute(&mut store, "solo_claim_turn", json!({
+            "threadId": "solo-claim-atomic",
+            "token": 1,
+            "now": 1_002
+        }));
+        assert_eq!(duplicate["current"], true);
+        assert_eq!(duplicate["claimed"], false);
+        assert_eq!(duplicate["processing"], true);
+
+        let stale = execute(&mut store, "solo_claim_turn", json!({
+            "threadId": "solo-claim-atomic",
+            "token": 0,
+            "now": 1_002
+        }));
+        assert_eq!(stale["current"], false);
+        assert_eq!(stale["claimed"], false);
+
+        execute(&mut store, "solo_set_processing", json!({
+            "threadId": "solo-claim-atomic",
+            "processing": false
+        }));
+        let expired = execute(&mut store, "solo_claim_turn", json!({
+            "threadId": "solo-claim-atomic",
+            "token": 1,
+            "now": 61_000
+        }));
+        assert_eq!(expired["current"], true);
+        assert_eq!(expired["expired"], true);
+        assert_eq!(expired["remainingMs"], 0);
+        assert_eq!(expired["claimed"], false);
+        assert_eq!(expired["processing"], false);
+    }
+
+    #[test]
     fn pass_stop_import_and_clear_keep_store_consistent() {
         let mut store = NoituServiceStore::default();
         start(&mut store, "group-pass");
