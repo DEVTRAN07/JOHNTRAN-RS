@@ -367,10 +367,15 @@ test("bot self-undo is allowed only in Anti test mode and dispatched only to Ant
   assert.equal(shouldProcessUndoEvent({ isSelf: false }), true);
 
   const sources = getDispatchSources("undo", { isSelf: true }, true, events, commands);
-  assert.equal(sources.events.size, 0, "self-undo must not reach unrelated event plugins");
-  assert.deepEqual([...sources.commands.keys()], ["anti"]);
-  assert.equal(sources.commands.get("anti"), antiCommand);
+  // JS now passes the original plugin registries to the Rust event planner;
+  // onlyAnti=true tells Rust to return an Anti-only owner plan.
+  assert.equal(sources.events, events);
+  assert.equal(sources.commands, commands);
+  assert.equal(sources.onlyAnti, true);
 
   global.config = { allow_self_anti: false };
   assert.equal(shouldProcessUndoEvent({ isSelf: true }), false);
+  const deniedSources = getDispatchSources("undo", { isSelf: true }, true, events, commands);
+  assert.equal(deniedSources.onlyAnti, true,
+    "the Rust planner also receives allowOnlyAnti=false and returns no owners");
 });
