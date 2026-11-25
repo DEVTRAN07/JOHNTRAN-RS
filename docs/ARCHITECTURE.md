@@ -94,6 +94,7 @@ Còn lại chạy thẳng trong code.
 | `crates/canvas/` | Vẽ ảnh: menu, thẻ hồ sơ, bảng trạng thái, bảng nhạc. |
 | `crates/anti/` | 22 công tắc bảo vệ nhóm + kiểm tra tin nhắn vi phạm. |
 | `crates/games/` | Luật chơi caro, nối từ, sâm lốc, tiến lên. |
+| `crates/panel/` | Trang web quản lý bot: mở ở `/panel` (chung cổng với `/health`), có Tổng quan, Zalo Chat, Danh mục lệnh, Quản lý nhóm, Hồ sơ, Hệ thống. |
 
 ## Chống spam trong nhóm (Anti) hoạt động ra sao
 

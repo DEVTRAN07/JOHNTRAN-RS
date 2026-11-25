@@ -27,6 +27,155 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::mpsc;
+
+struct Job {
+    thread_id: String,
+    is_group: bool,
+    uid_from: String,
+    text_trim: String,
+    event_fields: EventFields,
+    received: Instant,
+}
+
+fn spawn_thread_worker(
+    router: Arc<Router>,
+    bot: Arc<ZaloBot>,
+    panel: Arc<panel::PanelState>,
+    prefix: String,
+) -> mpsc::UnboundedSender<Job> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
+    tokio::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            let reply = if job.text_trim.starts_with(&prefix) {
+                let started = Instant::now();
+                let reply = router
+                    .handle_command(
+                        &job.thread_id,
+                        job.is_group,
+                        &job.uid_from,
+                        &job.text_trim,
+                        &job.event_fields,
+                    )
+                    .await;
+                let name = job
+                    .text_trim
+                    .strip_prefix(prefix.as_str())
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                panel.note_command(&name, started.elapsed().as_secs_f64() * 1000.0);
+                reply
+            } else {
+                router
+                    .handle_plain_message(
+                        &job.thread_id,
+                        job.is_group,
+                        &job.uid_from,
+                        &job.text_trim,
+                        &job.event_fields,
+                    )
+                    .await
+            };
+
+            // NOTE (voice): Reply hiện chỉ có Text / Attachment / None.
+            // Khi router worker thêm Reply::Voice (map từ CmdReply::Voice)
+            // thì thêm arm gọi bot.send_voice.
+            match reply {
+                Reply::None => {}
+                Reply::Text(msg) => {
+                    if let Err(e) = bot.send_message(&job.thread_id, &msg, job.is_group).await {
+                        println!("[send] lỗi: {e}");
+                        panel.note_send_error();
+                    }
+                }
+                Reply::Attachment { text, file } => {
+                    if !text.is_empty() {
+                        if let Err(e) = bot
+                            .send_message(&job.thread_id, &text, job.is_group)
+                            .await
+                        {
+                            println!("[send] lỗi: {e}");
+                            panel.note_send_error();
+                        }
+                    }
+                    let path = file.to_string_lossy().to_string();
+                    if let Err(e) = bot
+                        .send_attachment(&job.thread_id, &path, job.is_group)
+                        .await
+                    {
+                        println!("[send] gửi file lỗi: {e}");
+                        panel.note_send_error();
+                    }
+                }
+            }
+
+            let ms = job.received.elapsed().as_millis() as u64;
+            if ms > 1000 {
+                tracing::warn!(
+                    target: "latency",
+                    thread = %job.thread_id,
+                    is_group = job.is_group,
+                    ms,
+                    "Phản hồi chậm"
+                );
+            } else {
+                tracing::debug!(
+                    target: "latency",
+                    thread = %job.thread_id,
+                    is_group = job.is_group,
+                    ms,
+                    "Phản hồi"
+                );
+            }
+        }
+    });
+    tx
+}
+
+fn enqueue_on_thread<J>(
+    workers: &mut HashMap<String, mpsc::UnboundedSender<J>>,
+    thread_id: String,
+    job: J,
+    spawn: impl Fn() -> mpsc::UnboundedSender<J>,
+) {
+    let mut job = job;
+    if let Some(sender) = workers.get(&thread_id) {
+        match sender.send(job) {
+            Ok(()) => return,
+            Err(error) => {
+                workers.remove(&thread_id);
+                job = error.0;
+            }
+        }
+    }
+
+    let sender = spawn();
+    if let Err(error) = sender.send(job) {
+        let replacement = spawn();
+        if replacement.send(error.0).is_ok() {
+            workers.insert(thread_id, replacement);
+        }
+    } else {
+        workers.insert(thread_id, sender);
+    }
+}
+
+fn enqueue_job(
+    workers: &mut HashMap<String, mpsc::UnboundedSender<Job>>,
+    job: Job,
+    router: &Arc<Router>,
+    bot: &Arc<ZaloBot>,
+    panel: &Arc<panel::PanelState>,
+    prefix: &str,
+) {
+    let thread_id = job.thread_id.clone();
+    enqueue_on_thread(workers, thread_id, job, || {
+        spawn_thread_worker(router.clone(), bot.clone(), panel.clone(), prefix.to_string())
+    });
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum MessageId {
@@ -97,7 +246,9 @@ async fn flush_topchat_drained(
 
 /// Chạy vòng listen cho tới khi cần thoát (SIGINT/SIGTERM hoặc
 /// 3 lần fail liên tiếp). Caller (main) dọn dẹp rồi exit(2) như cũ.
-pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
+/// `panel` nhận số liệu tin/lệnh/lỗi + tin gần đây + log cho panel
+/// (chỉ đếm trong bộ nhớ, không chặn đường trả lời).
+pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::PanelState>) {
     let cfg = router.config.clone();
     if router.load_observation_settings().await.is_err() {
         tracing::warn!("Không nạp được cấu hình quan sát Anti của các nhóm");
@@ -114,6 +265,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
     // chặn đường trả lời. Sống qua reconnect (tạo 1 lần ở đây).
     let topchat_pending: Arc<Mutex<TopchatPending>> =
         Arc::new(Mutex::new(TopchatPending::new()));
+    let mut workers: HashMap<String, mpsc::UnboundedSender<Job>> = HashMap::new();
     let mut flush_tick =
         tokio::time::interval(Duration::from_millis(topchat_flush_ms()));
 
@@ -174,17 +326,26 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                         println!("[listen] Cảnh báo: 30 phút không có event mới (có thể half-open)");
                     }
                     last_event = Instant::now();
-                    match &event {
-                        ListenerEvent::Connected => println!("[listen] WebSocket connected"),
+                    match event {
+                        ListenerEvent::Connected => {
+                            println!("[listen] WebSocket connected");
+                            panel.push_log("[listen] WebSocket connected");
+                        }
                         ListenerEvent::Disconnected { code, reason } => {
                             println!("[listen] WebSocket disconnected {code}: {reason}");
+                            panel.push_log(&format!(
+                                "[listen] WebSocket disconnected {code}: {reason}"
+                            ));
                             break;
                         }
                         ListenerEvent::Error(msg) => {
                             println!("[listen] Lỗi: {msg}");
+                            panel.push_log(&format!("[listen] Lỗi: {msg}"));
                         }
-                        ListenerEvent::Message(_) | ListenerEvent::GroupMessage(_) => {
-                            for event in expand_group_messages(event, &bot.uid) {
+                        message @ (ListenerEvent::Message(_)
+                        | ListenerEvent::GroupMessage(_)) => {
+                            let received = Instant::now();
+                            for event in expand_group_messages(message, &bot.uid) {
                                 let Some((thread_id, uid_from, text, is_group, cli_msg_id)) =
                                     parse_message_event(&event) else { continue };
                                 let raw = match &event {
@@ -204,6 +365,13 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                     if insertion_order.len() > 1000 {
                                         processed.remove(&insertion_order.pop_front().unwrap());
                                     }
+                                }
+                                // Đếm cho panel: mọi tin đã qua dedup
+                                // (kể cả tin riêng/tin self bị bỏ qua ở
+                                // dưới — panel đếm "tin đã nhận").
+                                panel.note_message();
+                                if !text.trim().is_empty() {
+                                    panel.note_recent(&thread_id, is_group, &uid_from, &text);
                                 }
                                 // Đếm topchat (realtime): mỗi tin nhắn nhóm đã
                                 // qua dedup tăng đếm cho người gửi — kể cả tin
@@ -245,41 +413,21 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                 // event thô (parseQuote + extractMentions của
                                 // JS: commands::parse_event_fields).
                                 let event_fields: EventFields = commands::parse_event_fields(raw, &text);
-                                // 1) Lệnh có prefix.
-                                let prefix = cfg.prefix.clone();
-                                let reply = if text_trim.starts_with(&prefix) {
-                                    router.handle_command(&thread_id, is_group, &uid_from, &text_trim, &event_fields).await
-                                } else {
-                                    // 2) Tin nhắn thường: điều hướng nhạc (số / next / prev /
-                                    // out) rồi nước đi game (Caro/Nối Từ/Sâm/Tiến Lên) khi
-                                    // đang có ván active — xem Router::handle_plain_message.
-                                    router.handle_plain_message(&thread_id, is_group, &uid_from, &text_trim, &event_fields).await
-                                };
-                                // NOTE (voice): Reply hiện chỉ có Text /
-                                // Attachment / None. Khi router worker thêm
-                                // Reply::Voice (map từ CmdReply::Voice) thì
-                                // thêm arm gọi bot.send_voice — cần
-                                // ZaloBot::send_voice ở zalo (phase sau,
-                                // JS gửi voice qua api.sendVoice với voiceUrl
-                                // đã upload; tạm thời router map Voice →
-                                // Attachment như /noi).
-                                match reply {
-                                    Reply::None => {}
-                                    Reply::Text(msg) => {
-                                        if let Err(e) = bot.send_message(&thread_id, &msg, is_group).await {
-                                            println!("[send] lỗi: {e}");
-                                        }
-                                    }
-                                    Reply::Attachment { text, file } => {
-                                        if !text.is_empty() {
-                                            let _ = bot.send_message(&thread_id, &text, is_group).await;
-                                        }
-                                        let path = file.to_string_lossy().to_string();
-                                        if let Err(e) = bot.send_attachment(&thread_id, &path, is_group).await {
-                                            println!("[send] gửi file lỗi: {e}");
-                                        }
-                                    }
-                                }
+                                enqueue_job(
+                                    &mut workers,
+                                    Job {
+                                        thread_id,
+                                        is_group,
+                                        uid_from,
+                                        text_trim,
+                                        event_fields,
+                                        received,
+                                    },
+                                    &router,
+                                    &bot,
+                                    &panel,
+                                    &cfg.prefix,
+                                );
                             }
                         }
                         ListenerEvent::OldMessages(v) => {
@@ -302,11 +450,11 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::sync::oneshot;
 
     #[test]
     fn caption_and_photo_can_share_client_id_but_replays_match() {
@@ -329,5 +477,101 @@ mod tests {
             (!is_self_message(&raw, &sender, "bot")).then_some(sender)
         }).collect();
         assert_eq!(senders, ["user"]);
+    }
+
+    struct TestJob {
+        name: &'static str,
+        delay: Duration,
+        hold: Option<oneshot::Receiver<()>>,
+        started: Option<oneshot::Sender<()>>,
+        done: Option<oneshot::Sender<()>>,
+    }
+
+    #[tokio::test]
+    async fn thread_workers_preserve_order_without_blocking_other_threads() {
+        let mut workers = HashMap::new();
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let (b_done, b_done_rx) = oneshot::channel();
+        let (a_started, a_started_rx) = oneshot::channel();
+        let (a_release, a_release_rx) = oneshot::channel();
+        let (a_last_done, a_last_done_rx) = oneshot::channel();
+
+        let spawn = {
+            let completed = completed.clone();
+            move || {
+                let (tx, mut rx) = mpsc::unbounded_channel::<TestJob>();
+                let completed = completed.clone();
+                tokio::spawn(async move {
+                    while let Some(job) = rx.recv().await {
+                        if let Some(started) = job.started {
+                            let _ = started.send(());
+                        }
+                        if let Some(hold) = job.hold {
+                            let _ = hold.await;
+                        }
+                        tokio::time::sleep(job.delay).await;
+                        completed.lock().unwrap().push(job.name);
+                        if let Some(done) = job.done {
+                            let _ = done.send(());
+                        }
+                    }
+                });
+                tx
+            }
+        };
+
+        enqueue_on_thread(
+            &mut workers,
+            "group-a".to_string(),
+            TestJob {
+                name: "a-slow",
+                delay: Duration::from_millis(20),
+                hold: Some(a_release_rx),
+                started: Some(a_started),
+                done: None,
+            },
+            &spawn,
+        );
+        enqueue_on_thread(
+            &mut workers,
+            "group-a".to_string(),
+            TestJob {
+                name: "a-last",
+                delay: Duration::ZERO,
+                hold: None,
+                started: None,
+                done: Some(a_last_done),
+            },
+            &spawn,
+        );
+        enqueue_on_thread(
+            &mut workers,
+            "group-b".to_string(),
+            TestJob {
+                name: "b-fast",
+                delay: Duration::ZERO,
+                hold: None,
+                started: None,
+                done: Some(b_done),
+            },
+            &spawn,
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), a_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), b_done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*completed.lock().unwrap(), vec!["b-fast"]);
+
+        let _ = a_release.send(());
+        tokio::time::timeout(Duration::from_secs(2), a_last_done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*completed.lock().unwrap(), vec!["b-fast", "a-slow", "a-last"]);
     }
 }

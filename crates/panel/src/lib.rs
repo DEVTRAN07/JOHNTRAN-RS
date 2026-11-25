@@ -1,0 +1,907 @@
+//! panel — web panel quản lý bot (dashboard, chat, lệnh, nhóm, hồ sơ, hệ thống).
+//!
+//! Viết lại từ panel cũ (`docs/panel.*` — đã xóa): giữ nguyên 6 mục và
+//! bố cục của panel cũ, nhưng chạy bằng Rust và nối với bot thật thay vì
+//! trang tĩnh gọi Panel API ngoài.
+//! - Chạy cùng health server của apps/john-tran (chung cổng $PORT),
+//!   route `/panel` và `/panel/api/*`. Không dùng framework web ngoài:
+//!   health server (tokio TcpListener + HTTP thô) gọi `routes::handle_request`
+//!   rồi tự ghi response.
+//! - Phiên bản bot hiển thị: 4.0.0 (khớp package.json JS cũ).
+//! - Số liệu là thật, đo trong tiến trình: tin nhắn/lệnh/lỗi đếm ở
+//!   listen.rs; log là ring buffer trong bộ nhớ (300 dòng); tin gần đây
+//!   ghi từ listen.rs (100 tin, từ lúc bot chạy); tên nhóm tra qua
+//!   ZaloBot::get_group_info (cache 60s).
+//! - Bảo mật: nếu `config.yml` đặt `panel.token` thì mọi route panel đều
+//!   cần token đó (query `?token=` hoặc header `Authorization: Bearer`);
+//!   để trống = mở (bot chạy trên máy của chủ bot).
+
+pub mod page;
+pub mod routes;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use store::{Store, ThreadData};
+
+/// Phiên bản bot hiển thị trên panel (khớp package.json JS cũ, v4.0.0).
+pub const BOT_VERSION: &str = "4.0.0";
+/// Số dòng log tối đa giữ trong bộ nhớ.
+pub const MAX_LOG_LINES: usize = 300;
+/// Số tin nhắn gần đây tối đa giữ trong bộ nhớ.
+pub const MAX_RECENT_MESSAGES: usize = 100;
+/// Tên nhóm cache bao lâu (tránh gọi Zalo API mỗi lần mở panel).
+const GROUP_NAME_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Giờ hiện tại dạng HH:MM:SS (giờ Việt Nam, UTC+7).
+fn hhmmss_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        + 7 * 3600;
+    format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+}
+
+/// Định dạng uptime kiểu JS `formatUptime` (status.js): "X ngày Y giờ Z phút".
+pub fn format_uptime(total_secs: u64) -> String {
+    let days = total_secs / 86400;
+    let hours = (total_secs % 86400) / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    if days > 0 {
+        format!("{days} ngày {hours} giờ {minutes} phút")
+    } else if hours > 0 {
+        format!("{hours} giờ {minutes} phút")
+    } else {
+        format!("{minutes} phút")
+    }
+}
+
+/// RAM của tiến trình (KB) — đọc /proc trên Linux; macOS/Windows trả None
+/// (hiện "—" trên panel, không bịa số).
+pub fn process_ram_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let num: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Một tin nhắn gần đây (ghi từ listen.rs, chỉ từ lúc bot chạy).
+#[derive(Debug, Clone)]
+pub struct RecentMessage {
+    pub thread_id: String,
+    pub is_group: bool,
+    pub uid_from: String,
+    pub text: String,
+    /// Epoch giây lúc nhận tin.
+    pub at_secs: u64,
+}
+
+/// Trạng thái dùng chung giữa vòng listen và panel HTTP.
+pub struct PanelState {
+    pub started_at: Instant,
+    pub messages: AtomicU64,
+    pub commands: AtomicU64,
+    pub send_errors: AtomicU64,
+    pub logged_in: AtomicBool,
+    log: Mutex<VecDeque<String>>,
+    recent: Mutex<VecDeque<RecentMessage>>,
+    /// Số lần mỗi lệnh đã chạy (tên lệnh sau alias, vd "menu").
+    cmd_counts: Mutex<HashMap<String, u64>>,
+    /// Độ trễ mỗi lệnh: (trung bình ms, lần cuối ms, số mẫu).
+    cmd_latency: Mutex<HashMap<String, (f64, f64, u64)>>,
+    store: Arc<Store>,
+    token: String,
+    name_bot: String,
+    prefix: String,
+    admin_count: usize,
+    support_count: usize,
+    bot: Mutex<Option<Arc<zalo::ZaloBot>>>,
+    uid: Mutex<Option<String>>,
+    group_names: Mutex<HashMap<String, (String, Instant)>>,
+}
+
+/// Một nhóm: thread id, tên (nếu tra được), bot bật/tắt, số cờ anti đang bật.
+#[derive(Debug, Clone)]
+pub struct GroupRow {
+    pub thread_id: String,
+    pub name: Option<String>,
+    pub bot_enabled: bool,
+    pub anti_on: usize,
+}
+
+impl PanelState {
+    pub fn new(
+        store: Arc<Store>,
+        token: String,
+        name_bot: String,
+        prefix: String,
+        admin_count: usize,
+        support_count: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            started_at: Instant::now(),
+            messages: AtomicU64::new(0),
+            commands: AtomicU64::new(0),
+            send_errors: AtomicU64::new(0),
+            logged_in: AtomicBool::new(false),
+            log: Mutex::new(VecDeque::new()),
+            recent: Mutex::new(VecDeque::new()),
+            cmd_counts: Mutex::new(HashMap::new()),
+            cmd_latency: Mutex::new(HashMap::new()),
+            store,
+            token,
+            name_bot,
+            prefix,
+            admin_count,
+            support_count,
+            bot: Mutex::new(None),
+            uid: Mutex::new(None),
+            group_names: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Tin nhắn đã qua dedup (listen.rs gọi 1 lần/tin).
+    pub fn note_message(&self) {
+        self.messages.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Lệnh có prefix vừa chạy xong, kèm độ trễ (ms).
+    pub fn note_command(&self, name: &str, elapsed_ms: f64) {
+        self.commands.fetch_add(1, Ordering::Relaxed);
+        *self.cmd_counts.lock().unwrap().entry(name.to_string()).or_insert(0) += 1;
+        let mut lat = self.cmd_latency.lock().unwrap();
+        let e = lat.entry(name.to_string()).or_insert((0.0, 0.0, 0));
+        let n = e.2 + 1;
+        e.0 = (e.0 * e.2 as f64 + elapsed_ms) / n as f64;
+        e.1 = elapsed_ms;
+        e.2 = n;
+    }
+
+    /// Lỗi gửi tin qua Zalo (listen.rs gọi khi send_message/send_attachment lỗi).
+    pub fn note_send_error(&self) {
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_logged_in(&self, value: bool) {
+        self.logged_in.store(value, Ordering::SeqCst);
+    }
+
+    /// Ghi 1 dòng vào nhật ký (ring buffer, tối đa MAX_LOG_LINES dòng).
+    pub fn push_log(&self, line: &str) {
+        let mut log = self.log.lock().unwrap();
+        log.push_back(format!("[{}] {line}", hhmmss_now()));
+        while log.len() > MAX_LOG_LINES {
+            log.pop_front();
+        }
+    }
+
+    /// Ghi 1 tin nhắn gần đây (nội dung cắt 500 ký tự để khỏi phình RAM).
+    pub fn note_recent(&self, thread_id: &str, is_group: bool, uid_from: &str, text: &str) {
+        let at_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut recent = self.recent.lock().unwrap();
+        recent.push_back(RecentMessage {
+            thread_id: thread_id.to_string(),
+            is_group,
+            uid_from: uid_from.to_string(),
+            text: text.chars().take(500).collect(),
+            at_secs,
+        });
+        while recent.len() > MAX_RECENT_MESSAGES {
+            recent.pop_front();
+        }
+    }
+
+    /// Gắn bot đã login (main gọi sau khi login xong) để panel tra tên
+    /// nhóm và gửi tin.
+    pub fn set_bot(&self, bot: Arc<zalo::ZaloBot>) {
+        *self.uid.lock().unwrap() = Some(bot.uid.clone());
+        *self.bot.lock().unwrap() = Some(bot);
+    }
+
+    fn bot(&self) -> Option<Arc<zalo::ZaloBot>> {
+        self.bot.lock().unwrap().clone()
+    }
+
+    /// Token panel có bật không (token rỗng = mở, không cần xác thực).
+    pub fn token_required(&self) -> bool {
+        !self.token.is_empty()
+    }
+
+    /// Kiểm tra token từ query `?token=` hoặc header Authorization Bearer.
+    pub fn check_token(&self, query_token: Option<&str>, auth_header: Option<&str>) -> bool {
+        if self.token.is_empty() {
+            return true;
+        }
+        if let Some(t) = query_token {
+            if t == self.token {
+                return true;
+            }
+        }
+        if let Some(h) = auth_header {
+            if let Some(t) = h.strip_prefix("Bearer ") {
+                if t.trim() == self.token {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    /// Backend store đang dùng, hiển thị ở mục Hệ thống.
+    fn store_backend_label(&self) -> String {
+        match &self.store.backend {
+            store::StoreBackend::Json(p) => format!("JSON ({})", p.path()),
+            store::StoreBackend::Supabase(_) => "Supabase".to_string(),
+        }
+    }
+
+    /// Tổng quan dashboard — đúng các ô metric của panel cũ.
+    pub async fn status_json(&self) -> Value {
+        let groups = self.group_rows().await;
+        let groups_enabled = groups.iter().filter(|g| g.bot_enabled).count();
+        json!({
+            "version": BOT_VERSION,
+            "name_bot": self.name_bot,
+            "prefix": self.prefix,
+            "uptime_secs": self.uptime_secs(),
+            "uptime": format_uptime(self.uptime_secs()),
+            "logged_in": self.logged_in.load(Ordering::SeqCst),
+            "uid": self.uid.lock().unwrap().clone(),
+            "messages": self.messages.load(Ordering::Relaxed),
+            "commands": self.commands.load(Ordering::Relaxed),
+            "send_errors": self.send_errors.load(Ordering::Relaxed),
+            "groups_total": groups.len(),
+            "groups_enabled": groups_enabled,
+            "ram_kb": process_ram_kb(),
+            "store_backend": self.store_backend_label(),
+        })
+    }
+
+    /// Toàn bộ 64 lệnh theo nhóm menu — đọc từ COMMAND_REGISTRY
+    /// (không hardcode tay), quyền admin để thấy đủ 64 lệnh.
+    /// `collect_menu_groups` chỉ gom được 63 (lệnh "menu" không thuộc
+    /// nhóm nào, như JS trả null) — panel gom nốt lệnh chưa có nhóm
+    /// vào nhóm theo category của nó (vd "menu" → Tools) để đủ 64
+    /// lệnh như footer /menu.
+    pub fn commands_json(&self) -> Value {
+        let mut groups = commands::admin::collect_menu_groups(true, true);
+        let grouped: std::collections::HashSet<&str> = groups
+            .iter()
+            .flat_map(|g| g.commands.iter().map(|c| c.name))
+            .collect();
+        for meta in commands::admin::COMMAND_REGISTRY {
+            if grouped.contains(meta.name) {
+                continue;
+            }
+            if !commands::admin::can_see(meta.role, true, true) {
+                continue;
+            }
+            let slug = fallback_group_slug(meta.category);
+            if let Some(g) = groups.iter_mut().find(|g| g.group.slug == slug) {
+                g.commands.push(meta);
+                g.commands.sort_by(|a, b| a.name.cmp(b.name));
+                g.count += 1;
+            } else if let Some(def) = commands::admin::MENU_GROUPS
+                .iter()
+                .find(|g| g.slug == slug)
+            {
+                groups.push(commands::admin::MenuGroupCommands {
+                    group: *def,
+                    count: 1,
+                    commands: vec![meta],
+                });
+            }
+        }
+        let total: usize = groups.iter().map(|g| g.count).sum();
+        let groups_json: Vec<Value> = groups
+            .iter()
+            .map(|g| {
+                json!({
+                    "slug": g.group.slug,
+                    "name": g.group.name,
+                    "icon": g.group.icon,
+                    "description": g.group.description,
+                    "count": g.count,
+                    "commands": g.commands.iter().map(|c| json!({
+                        "name": c.name,
+                        "aliases": c.aliases,
+                        "role": c.role,
+                        "description": c.description,
+                        "usage": c.usage,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        json!({ "total": total, "groups": groups_json })
+    }
+
+    /// Danh sách nhóm từ store — key thread là chuỗi toàn chữ số
+    /// (key khác như `metric:*`, `BotStats:*` bị loại).
+    pub async fn group_rows(&self) -> Vec<GroupRow> {
+        let all = match store::threads::get_all_thread_data(&self.store).await {
+            Ok(m) => m,
+            Err(_) => return Vec::new(),
+        };
+        let mut ids: Vec<String> = all
+            .keys()
+            .filter(|k| k.len() >= 5 && k.bytes().all(|b| b.is_ascii_digit()))
+            .cloned()
+            .collect();
+        ids.sort();
+        // Tra tên hàng loạt 1 lần cho các nhóm chưa có trong cache.
+        let names = self.resolve_group_names(&ids).await;
+        ids.into_iter()
+            .map(|id| {
+                let data = all.get(&id);
+                let bot_enabled = data.and_then(|d| d.bot_enabled).unwrap_or(false);
+                let anti_on = data.map(|d| count_anti_on(d)).unwrap_or(0);
+                GroupRow {
+                    name: names.get(&id).cloned(),
+                    thread_id: id,
+                    bot_enabled,
+                    anti_on,
+                }
+            })
+            .collect()
+    }
+
+    pub async fn groups_json(&self) -> Value {
+        let rows = self.group_rows().await;
+        json!({
+            "groups": rows.iter().map(|r| json!({
+                "thread_id": r.thread_id,
+                "name": r.name,
+                "bot_enabled": r.bot_enabled,
+                "anti_on": r.anti_on,
+                "anti_total": anti::ALL_KEYS.len(),
+            })).collect::<Vec<_>>()
+        })
+    }
+
+    /// Chi tiết 1 nhóm: 22 tính năng anti kèm trạng thái bật/tắt.
+    pub async fn group_detail_json(&self, thread_id: &str) -> Option<Value> {
+        let data = store::threads::get_data(&self.store, thread_id)
+            .await
+            .ok()?;
+        let name = self.resolve_group_names(&[thread_id.to_string()]).await;
+        let features: Vec<Value> = anti::FEATURES
+            .iter()
+            .map(|f| {
+                json!({
+                    "name": f.name,
+                    "key": f.key,
+                    "label": f.label,
+                    "detail": f.detail,
+                    "usage": f.usage,
+                    "enabled": anti_flag(&data, f.key),
+                })
+            })
+            .collect();
+        Some(json!({
+            "thread_id": thread_id,
+            "name": name.get(thread_id),
+            "bot_enabled": data.bot_enabled.unwrap_or(false),
+            "features": features,
+        }))
+    }
+
+    /// Bật/tắt 1 cờ anti của nhóm — ghi thẳng vào ThreadData như lệnh
+    /// toggle (`/antilink on`), router đọc lại ngay lần sau.
+    pub async fn set_anti(&self, thread_id: &str, key: &str, enabled: bool) -> Result<Value, String> {
+        if !anti::ALL_KEYS.contains(&key) {
+            return Err(format!("Không có tính năng anti '{key}'"));
+        }
+        let mut data = store::threads::get_data(&self.store, thread_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        set_anti_flag(&mut data, key, enabled);
+        store::threads::set_data(&self.store, thread_id, &data)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.push_log(&format!(
+            "[panel] anti {key} {} cho nhóm {thread_id}",
+            if enabled { "BẬT" } else { "TẮT" }
+        ));
+        Ok(json!({ "ok": true, "thread_id": thread_id, "key": key, "enabled": enabled }))
+    }
+
+    /// Bật/tắt bot trong 1 nhóm — cùng cờ `bot_enabled` mà lệnh `/bot on|off` dùng.
+    pub async fn set_bot_enabled(&self, thread_id: &str, enabled: bool) -> Result<Value, String> {
+        let mut data = store::threads::get_data(&self.store, thread_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        data.bot_enabled = Some(enabled);
+        store::threads::set_data(&self.store, thread_id, &data)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.push_log(&format!(
+            "[panel] bot {} cho nhóm {thread_id}",
+            if enabled { "BẬT" } else { "TẮT" }
+        ));
+        Ok(json!({ "ok": true, "thread_id": thread_id, "bot_enabled": enabled }))
+    }
+
+    /// Tin gần đây của 1 nhóm (mới nhất cuối), từ lúc bot chạy.
+    pub fn thread_messages_json(&self, thread_id: &str, limit: usize) -> Value {
+        let recent = self.recent.lock().unwrap();
+        let filtered: Vec<&RecentMessage> = recent
+            .iter()
+            .filter(|m| m.thread_id == thread_id)
+            .collect();
+        let start = filtered.len().saturating_sub(limit);
+        let msgs: Vec<Value> = filtered[start..]
+            .iter()
+            .map(|m| {
+                json!({
+                    "thread_id": m.thread_id,
+                    "is_group": m.is_group,
+                    "uid_from": m.uid_from,
+                    "text": m.text,
+                    "at_secs": m.at_secs,
+                })
+            })
+            .collect();
+        json!({ "thread_id": thread_id, "messages": msgs })
+    }
+
+    /// Gửi tin qua tài khoản bot đang login (mục Zalo Chat).
+    pub async fn send_message(&self, thread_id: &str, is_group: bool, msg: &str) -> Result<Value, String> {
+        let bot = self.bot().ok_or_else(|| "Bot chưa đăng nhập".to_string())?;
+        let msg_id = bot
+            .send_message(thread_id, msg, is_group)
+            .await
+            .map_err(|e| e)?;
+        self.push_log(&format!("[panel] đã gửi tin tới {thread_id}"));
+        Ok(json!({ "ok": true, "msg_id": msg_id }))
+    }
+
+    /// Hồ sơ bot (mục Hồ sơ & dữ liệu).
+    pub async fn profile_json(&self) -> Value {
+        let groups = self.group_rows().await;
+        json!({
+            "version": BOT_VERSION,
+            "name_bot": self.name_bot,
+            "prefix": self.prefix,
+            "uid": self.uid.lock().unwrap().clone(),
+            "logged_in": self.logged_in.load(Ordering::SeqCst),
+            "admin_count": self.admin_count,
+            "support_count": self.support_count,
+            "groups_total": groups.len(),
+            "groups_enabled": groups.iter().filter(|g| g.bot_enabled).count(),
+            "store_backend": self.store_backend_label(),
+            "uptime": format_uptime(self.uptime_secs()),
+        })
+    }
+
+    /// Giám sát hệ thống: tiến trình, database, độ trễ lệnh, top lệnh.
+    pub fn system_json(&self) -> Value {
+        let counts = self.cmd_counts.lock().unwrap();
+        let lat = self.cmd_latency.lock().unwrap();
+        let mut top: Vec<Value> = counts
+            .iter()
+            .map(|(name, count)| {
+                let (avg, last, _) = lat.get(name).copied().unwrap_or((0.0, 0.0, 0));
+                json!({
+                    "name": name,
+                    "count": count,
+                    "avg_ms": (avg * 10.0).round() / 10.0,
+                    "last_ms": (last * 10.0).round() / 10.0,
+                })
+            })
+            .collect();
+        top.sort_by(|a, b| {
+            b["count"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["count"].as_u64().unwrap_or(0))
+        });
+        top.truncate(10);
+        json!({
+            "version": BOT_VERSION,
+            "uptime_secs": self.uptime_secs(),
+            "uptime": format_uptime(self.uptime_secs()),
+            "messages": self.messages.load(Ordering::Relaxed),
+            "commands": self.commands.load(Ordering::Relaxed),
+            "send_errors": self.send_errors.load(Ordering::Relaxed),
+            "ram_kb": process_ram_kb(),
+            "store_backend": self.store_backend_label(),
+            "top_commands": top,
+        })
+    }
+
+    /// Nhật ký gần đây (mới nhất trước) — mục Giám sát hệ thống / Audit trail.
+    pub fn logs_json(&self, lines: usize) -> Value {
+        let log = self.log.lock().unwrap();
+        let out: Vec<String> = log.iter().rev().take(lines).cloned().collect();
+        json!({ "lines": out })
+    }
+
+    /// Tra tên nhiều nhóm 1 lần qua Zalo API (nhóm nào có trong cache
+    /// 60s thì dùng cache, không gọi lại).
+    async fn resolve_group_names(&self, ids: &[String]) -> HashMap<String, String> {
+        let mut out: HashMap<String, String> = HashMap::new();
+        let mut missing: Vec<String> = Vec::new();
+        {
+            let cache = self.group_names.lock().unwrap();
+            for id in ids {
+                if let Some((name, at)) = cache.get(id) {
+                    if at.elapsed() < GROUP_NAME_CACHE_TTL {
+                        out.insert(id.clone(), name.clone());
+                        continue;
+                    }
+                }
+                missing.push(id.clone());
+            }
+        }
+        if missing.is_empty() {
+            return out;
+        }
+        let Some(bot) = self.bot() else {
+            return out;
+        };
+        let Ok(value) = bot.get_group_info(missing.clone()).await else {
+            return out;
+        };
+        let mut cache = self.group_names.lock().unwrap();
+        for id in &missing {
+            if let Some(name) = extract_group_name(&value, id) {
+                cache.insert(id.clone(), (name.clone(), Instant::now()));
+                out.insert(id.clone(), name);
+            }
+        }
+        out
+    }
+}
+
+/// Nhóm menu theo category — dùng cho lệnh chưa có nhóm (hiện chỉ có
+/// "menu"): cùng bảng suy ra từ category của `menu_group_for_command`,
+/// bỏ qua ngoại lệ "menu không thuộc nhóm nào".
+fn fallback_group_slug(category: &str) -> &'static str {
+    match category {
+        "Tiện ích" => "tools",
+        "Hệ thống" => "admin",
+        "Nhóm" => "manager",
+        "Nhạc" => "music",
+        "Game" | "Giải trí" => "game",
+        _ => "hidden",
+    }
+}
+
+/// Đọc cờ anti từ ThreadData theo key — cùng bảng với
+/// `anti_flag` trong router (21 key, xem `anti::ALL_KEYS`).
+pub fn anti_flag(data: &ThreadData, key: &str) -> bool {
+    match key {
+        "anti_card" => data.anti_card.unwrap_or(false),
+        "anti_doodle" => data.anti_doodle.unwrap_or(false),
+        "anti_file" => data.anti_file.unwrap_or(false),
+        "anti_gif" => data.anti_gif.unwrap_or(false),
+        "anti_danger_link" => data.anti_danger_link.unwrap_or(false),
+        "anti_join" => data.anti_join.unwrap_or(false),
+        "anti_link" => data.anti_link.unwrap_or(false),
+        "anti_location" => data.anti_location.unwrap_or(false),
+        "anti_nude" => data.anti_nude.unwrap_or(false),
+        "anti_other" => data.anti_other.unwrap_or(false),
+        "anti_photo" => data.anti_photo.unwrap_or(false),
+        "anti_qr" => data.anti_qr.unwrap_or(false),
+        "anti_reaction" => data.anti_reaction.unwrap_or(false),
+        "anti_spam" => data.anti_spam.unwrap_or(false),
+        "anti_undo" => data.anti_undo.unwrap_or(false),
+        "anti_sticker" => data.anti_sticker.unwrap_or(false),
+        "anti_sticker_spam" => data.anti_sticker_spam.unwrap_or(false),
+        "anti_taghide" => data.anti_taghide.unwrap_or(false),
+        "anti_video" => data.anti_video.unwrap_or(false),
+        "anti_voice" => data.anti_voice.unwrap_or(false),
+        "anti_word" => data.anti_word.unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Ghi cờ anti vào ThreadData theo key — cùng bảng với
+/// `set_anti_flag` trong router. Trả false khi key lạ.
+pub fn set_anti_flag(data: &mut ThreadData, key: &str, enabled: bool) -> bool {
+    let slot = match key {
+        "anti_card" => &mut data.anti_card,
+        "anti_doodle" => &mut data.anti_doodle,
+        "anti_file" => &mut data.anti_file,
+        "anti_gif" => &mut data.anti_gif,
+        "anti_danger_link" => &mut data.anti_danger_link,
+        "anti_join" => &mut data.anti_join,
+        "anti_link" => &mut data.anti_link,
+        "anti_location" => &mut data.anti_location,
+        "anti_nude" => &mut data.anti_nude,
+        "anti_other" => &mut data.anti_other,
+        "anti_photo" => &mut data.anti_photo,
+        "anti_qr" => &mut data.anti_qr,
+        "anti_reaction" => &mut data.anti_reaction,
+        "anti_spam" => &mut data.anti_spam,
+        "anti_undo" => &mut data.anti_undo,
+        "anti_sticker" => &mut data.anti_sticker,
+        "anti_sticker_spam" => &mut data.anti_sticker_spam,
+        "anti_taghide" => &mut data.anti_taghide,
+        "anti_video" => &mut data.anti_video,
+        "anti_voice" => &mut data.anti_voice,
+        "anti_word" => &mut data.anti_word,
+        _ => return false,
+    };
+    *slot = Some(enabled);
+    true
+}
+
+/// Đếm số cờ anti đang bật trong ThreadData.
+pub fn count_anti_on(data: &ThreadData) -> usize {
+    anti::ALL_KEYS
+        .iter()
+        .filter(|k| anti_flag(data, k))
+        .count()
+}
+
+/// Rút tên nhóm từ kết quả `get_group_info` của Zalo
+/// (`gridInfoMap[id].name`, kèm vài dạng dự phòng).
+fn extract_group_name(value: &Value, id: &str) -> Option<String> {
+    for key in ["name", "groupName", "threadName"] {
+        if let Some(s) = value
+            .get("gridInfoMap")
+            .and_then(|m| m.get(id))
+            .and_then(|g| g.get(key))
+            .and_then(|v| v.as_str())
+        {
+            if !s.trim().is_empty() {
+                return Some(s.trim().to_string());
+            }
+        }
+    }
+    if let Some(s) = value
+        .get(id)
+        .and_then(|g| g.get("name"))
+        .and_then(|v| v.as_str())
+    {
+        if !s.trim().is_empty() {
+            return Some(s.trim().to_string());
+        }
+    }
+    // Dạng mảng: tìm phần tử có id/gridId khớp rồi lấy name.
+    if let Some(arr) = value.get("gridInfoMap").and_then(|v| v.as_array()) {
+        for g in arr {
+            let gid = g
+                .get("gridId")
+                .and_then(|v| v.as_str())
+                .or_else(|| g.get("id").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            if gid == id {
+                if let Some(s) = g.get("name").and_then(|v| v.as_str()) {
+                    if !s.trim().is_empty() {
+                        return Some(s.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn temp_store(tag: &str) -> (Arc<Store>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "panel-test-{}-{}-{}.json",
+            tag,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        (Arc::new(Store::new_json(path.to_str().unwrap())), path)
+    }
+
+    fn state_for_test(tag: &str) -> (Arc<PanelState>, std::path::PathBuf) {
+        let (store, path) = temp_store(tag);
+        let st = PanelState::new(store, String::new(), "BOT".into(), "/".into(), 1, 1);
+        (st, path)
+    }
+
+    fn cleanup(path: &std::path::PathBuf) {
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn uptime_dinh_dang_nhu_js() {
+        assert_eq!(format_uptime(45), "0 phút");
+        assert_eq!(format_uptime(3661), "1 giờ 1 phút");
+        assert_eq!(format_uptime(90061), "1 ngày 1 giờ 1 phút");
+    }
+
+    #[test]
+    fn dem_va_log_ring_buffer() {
+        let (st, path) = state_for_test("counters");
+        st.note_message();
+        st.note_message();
+        st.note_command("menu", 12.5);
+        st.note_command("menu", 7.5);
+        st.note_send_error();
+        assert_eq!(st.messages.load(Ordering::Relaxed), 2);
+        assert_eq!(st.commands.load(Ordering::Relaxed), 2);
+        assert_eq!(st.send_errors.load(Ordering::Relaxed), 1);
+        // Độ trễ trung bình (12.5 + 7.5) / 2 = 10.
+        let lat = st.cmd_latency.lock().unwrap();
+        assert_eq!(lat.get("menu"), Some(&(10.0, 7.5, 2)));
+        drop(lat);
+        for i in 0..(MAX_LOG_LINES + 50) {
+            st.push_log(&format!("dong {i}"));
+        }
+        assert_eq!(st.log.lock().unwrap().len(), MAX_LOG_LINES);
+        assert!(st
+            .log
+            .lock()
+            .unwrap()
+            .back()
+            .unwrap()
+            .ends_with("dong 349"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn tin_gan_day_gioi_han_100() {
+        let (st, path) = state_for_test("recent");
+        for i in 0..(MAX_RECENT_MESSAGES + 10) {
+            st.note_recent("123456", true, "999", &format!("tin {i}"));
+        }
+        let v = st.thread_messages_json("123456", 200);
+        assert_eq!(v["messages"].as_array().unwrap().len(), MAX_RECENT_MESSAGES);
+        assert_eq!(v["messages"][0]["text"], "tin 10");
+        // Nhóm khác không lẫn vào.
+        assert_eq!(
+            st.thread_messages_json("654321", 10)["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn co_anti_doc_ghi_dung_bang_router() {
+        let mut d = ThreadData::default();
+        assert!(!anti_flag(&d, "anti_link"));
+        assert!(set_anti_flag(&mut d, "anti_link", true));
+        assert!(anti_flag(&d, "anti_link"));
+        assert!(!set_anti_flag(&mut d, "khong_co", true));
+        assert_eq!(count_anti_on(&d), 1);
+        // antisex/antinude chung key anti_nude.
+        assert!(set_anti_flag(&mut d, "anti_nude", true));
+        assert_eq!(count_anti_on(&d), 2);
+        assert_eq!(anti::ALL_KEYS.len(), 21);
+        assert_eq!(anti::FEATURES.len(), 22);
+    }
+
+    #[tokio::test]
+    async fn anti_toggle_ghi_vao_store_that() {
+        let (st, path) = state_for_test("toggle");
+        let out = st.set_anti("123456", "anti_link", true).await.unwrap();
+        assert_eq!(out["enabled"], true);
+        let data = store::threads::get_data(&st.store, "123456").await.unwrap();
+        assert_eq!(data.anti_link, Some(true));
+        st.set_anti("123456", "anti_link", false).await.unwrap();
+        let data = store::threads::get_data(&st.store, "123456").await.unwrap();
+        assert_eq!(data.anti_link, Some(false));
+        assert!(st.set_anti("123456", "key_la", true).await.is_err());
+        // Bật/tắt bot trong nhóm.
+        st.set_bot_enabled("123456", true).await.unwrap();
+        let data = store::threads::get_data(&st.store, "123456").await.unwrap();
+        assert_eq!(data.bot_enabled, Some(true));
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn nhom_chi_liet_ke_thread_id_so() {
+        let (st, path) = state_for_test("groups");
+        // Gieo dữ liệu: 2 nhóm thật + key metric + key BotStats (phải bị loại).
+        let mut d = ThreadData::default();
+        d.bot_enabled = Some(true);
+        d.anti_link = Some(true);
+        store::threads::set_data(&st.store, "111111", &d)
+            .await
+            .unwrap();
+        store::threads::set_data(&st.store, "222222", &ThreadData::default())
+            .await
+            .unwrap();
+        st.store.set("metric:commands", "5").await.unwrap();
+        st.store.set("BotStats:x", "{}").await.unwrap();
+        let rows = st.group_rows().await;
+        let ids: Vec<&str> = rows.iter().map(|r| r.thread_id.as_str()).collect();
+        assert_eq!(ids, vec!["111111", "222222"]);
+        assert!(rows[0].bot_enabled);
+        assert_eq!(rows[0].anti_on, 1);
+        assert_eq!(rows[1].anti_on, 0);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn lenh_du_64_theo_nhom_menu() {
+        let (st, path) = state_for_test("commands");
+        let v = st.commands_json();
+        assert_eq!(v["total"], 64);
+        assert_eq!(commands::admin::COMMAND_REGISTRY.len(), 64);
+        // Tổng các nhóm cũng phải bằng 64 (lệnh "menu" được gom vào Tools).
+        let sum: usize = v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["count"].as_u64().unwrap_or(0) as usize)
+            .sum();
+        assert_eq!(sum, 64);
+        let tools = v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["slug"] == "tools")
+            .unwrap();
+        assert!(tools["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "menu"));
+        // Nhóm Anti phải có 24 lệnh (đúng menu thật của user).
+        let anti = v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["slug"] == "anti")
+            .unwrap();
+        assert_eq!(anti["count"], 24);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn chi_tiet_nhom_co_22_tinh_nang() {
+        let (st, path) = state_for_test("detail");
+        let v = st.group_detail_json("123456").await.unwrap();
+        assert_eq!(v["features"].as_array().unwrap().len(), 22);
+        assert_eq!(v["bot_enabled"], false);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn ten_nhom_rut_tu_grid_info_map() {
+        let v = json!({"gridInfoMap": {"123456": {"name": "Nhóm Test", "gridId": "123456"}}});
+        assert_eq!(
+            extract_group_name(&v, "123456").as_deref(),
+            Some("Nhóm Test")
+        );
+        assert_eq!(extract_group_name(&v, "999999"), None);
+    }
+
+    #[test]
+    fn token_rong_thi_mo_token_sai_thi_chan() {
+        let (open, p1) = state_for_test("token-open");
+        assert!(open.check_token(None, None));
+        let (store, p2) = temp_store("token-closed");
+        let closed = PanelState::new(store, "secret123".into(), "B".into(), "/".into(), 0, 0);
+        assert!(!closed.check_token(None, None));
+        assert!(!closed.check_token(Some("sai"), None));
+        assert!(closed.check_token(Some("secret123"), None));
+        assert!(closed.check_token(None, Some("Bearer secret123")));
+        assert!(!closed.check_token(None, Some("Bearer sai")));
+        cleanup(&p1);
+        cleanup(&p2);
+    }
+}

@@ -133,6 +133,18 @@ async fn main() {
     };
 
     let store = make_store();
+    // Panel quản lý bot (crates/panel): chung cổng health ($PORT),
+    // route /panel + /panel/api/*. Token lấy từ config.yml (panel.token).
+    let panel_state = panel::PanelState::new(
+        store.clone(),
+        cfg.panel.token.clone(),
+        cfg.name_bot.clone(),
+        cfg.prefix.clone(),
+        cfg.admin_bot.len(),
+        cfg.support_bot.len(),
+    );
+    panel_state.push_log("[rust] Panel đã khởi động — mở /panel trên cổng health");
+    health_state.set_panel(panel_state.clone()).await;
     // Supabase: đợi sync xong mới xử lý tin (best-effort, như JS cũ).
     if let Err(e) = store.sync().await {
         println!("[db] Chưa đồng bộ được database: {e} (vẫn chạy tiếp với mirror/cache)");
@@ -160,6 +172,10 @@ async fn main() {
     // đọc đúng file.
     router.set_bot(bot.clone()).await;
     router.set_config_path(config_path).await;
+    // Gắn bot vào panel (tra tên nhóm + gửi tin từ mục Zalo Chat).
+    panel_state.set_bot(bot.clone());
+    panel_state.set_logged_in(true);
+    panel_state.push_log(&format!("[zalo] Đã đăng nhập, uid={}", bot.uid));
     health_state
         .logged_in
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -186,7 +202,8 @@ async fn main() {
     // Vòng listen chính (tách sang listen.rs): tự reconnect như JS cũ
     // (delay 5s -> 60s, tối đa 3 lần fail liên tiếp thì thoát code 2
     // để supervisor restart). Trả về khi vòng listen kết thúc.
-    listen::serve(bot, router).await;
+    // panel_state đi kèm để đếm tin/lệnh/lỗi + ghi log cho panel.
+    listen::serve(bot, router, panel_state).await;
 
     health_handle.abort();
     if let Some(mut b) = bridge.take() {

@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a0f14">
+<meta name="color-scheme" content="dark">
+<title>JOHNTRAN · Panel</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#0a0f14;--bg-soft:#0e141b;--surface:#111a22;--surface-2:#16222c;--surface-3:#1c2a36;
+  --line:rgba(180,210,225,.10);--line-strong:rgba(180,210,225,.20);
+  --text:#eef2f7;--muted:#8fa3b0;--muted-2:#5f7280;
+  --accent:#62dcff;--accent-hi:#a5e8ff;--accent-dim:rgba(98,220,255,.13);
+  --green:#52d6a0;--red:#ff727a;--yellow:#f4c76b;--blue:#8caef7;
+  --radius:14px;
+  font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text)}
+body{background-image:radial-gradient(800px 400px at 85% -10%,rgba(98,220,255,.08),transparent 60%),radial-gradient(600px 400px at -10% 100%,rgba(98,220,255,.05),transparent 60%);background-attachment:fixed}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+[hidden]{display:none!important}
+.shell{min-height:100vh;display:flex}
+.sidebar{position:fixed;inset:0 auto 0 0;width:252px;background:rgba(12,18,24,.96);border-right:1px solid var(--line);padding:24px 16px 16px;display:flex;flex-direction:column;z-index:30}
+.brand{display:flex;align-items:center;gap:12px;padding:2px 8px 28px;color:inherit;text-decoration:none}
+.brand-mark{width:42px;height:42px;border-radius:12px;background:linear-gradient(145deg,#a5e8ff,#1d9ec9);color:#06222b;display:grid;place-items:center;font-size:14px;font-weight:900;letter-spacing:-1px}
+.brand-copy{display:grid;gap:4px}.brand-copy b{font-size:13px;letter-spacing:2px}.brand-copy small{font-size:9px;letter-spacing:2px;color:var(--muted-2);font-weight:700}
+.side-label{font-size:9px;letter-spacing:1.8px;color:var(--muted-2);font-weight:800;padding:0 10px 10px}
+.nav{display:grid;gap:5px}
+.nav-item{width:100%;height:46px;display:flex;align-items:center;gap:12px;padding:0 10px;background:transparent;border:1px solid transparent;border-radius:10px;color:#a6b4bf;text-align:left}
+.nav-item:hover{background:rgba(255,255,255,.04);color:var(--text)}
+.nav-item.active{background:linear-gradient(100deg,var(--accent-dim),rgba(98,220,255,.03));border-color:rgba(98,220,255,.25);color:var(--accent-hi);box-shadow:inset 2px 0 var(--accent)}
+.nav-icon{width:20px;text-align:center;font-size:18px}
+.nav-item span:nth-child(2){font-size:13px;font-weight:650;flex:1}
+.nav-item kbd{font-size:9px;color:#58606b}
+.sidebar-bottom{margin-top:auto;display:grid;gap:8px}
+.host-chip{display:flex;gap:10px;align-items:center;padding:12px 10px;border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,.02)}
+.host-chip b{font-size:11px;font-weight:750;display:block}.host-chip small{font-size:10px;color:var(--muted-2)}
+.live-dot{width:7px;height:7px;border-radius:50%;background:#737b87;flex-shrink:0}
+.live-dot.online{background:var(--green);box-shadow:0 0 12px rgba(82,214,160,.55)}
+.live-dot.offline{background:var(--red)}
+.side-link{background:transparent;border:0;color:var(--muted);padding:8px 10px;text-align:left;font-size:11px;text-decoration:none;border-radius:8px}
+.side-link:hover{background:rgba(255,255,255,.04);color:var(--text)}
+.main{width:calc(100% - 252px);margin-left:252px;min-width:0}
+.topbar{min-height:76px;border-bottom:1px solid var(--line);padding:14px 34px;display:flex;align-items:center;justify-content:space-between;gap:12px;background:rgba(10,15,20,.8);position:sticky;top:0;z-index:20;flex-wrap:wrap}
+.topbar h1{font-size:17px;margin:4px 0 0;font-weight:750}
+.eyebrow{font-size:9px;letter-spacing:1.8px;color:var(--muted-2);font-weight:800}
+.top-actions{display:flex;align-items:center;gap:10px}
+.connection-pill{display:flex;gap:8px;align-items:center;padding:8px 11px;border:1px solid var(--line);border-radius:99px;color:var(--muted);font-size:10px}
+.connection-pill i{width:7px;height:7px;border-radius:50%;background:#737b87;display:inline-block}
+.connection-pill.online i{background:var(--green);box-shadow:0 0 10px rgba(82,214,160,.5)}
+.connection-pill.offline i{background:var(--red)}
+.clock{font-size:11px;color:var(--muted-2);font-variant-numeric:tabular-nums}
+.icon-btn{width:34px;height:34px;border-radius:9px;border:1px solid var(--line);background:rgba(255,255,255,.03);color:#aeb4be;font-size:16px;display:grid;place-items:center}
+.icon-btn:hover{border-color:rgba(98,220,255,.4);color:var(--accent-hi)}
+.view{display:none;max-width:1400px;margin:0 auto;padding:28px 34px 60px}
+.view.active{display:block}
+.page-intro{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px;flex-wrap:wrap}
+.page-intro h2{font-size:24px;margin:6px 0 4px;font-weight:750}
+.page-intro p{font-size:12px;color:var(--muted);margin:0;line-height:1.6}
+.button{height:36px;padding:0 13px;border-radius:9px;border:1px solid var(--line-strong);background:rgba(255,255,255,.04);font-size:11px;font-weight:700}
+.button:hover{border-color:rgba(98,220,255,.4);color:var(--accent-hi)}
+.button-primary{background:var(--accent);border-color:transparent;color:#06222b}
+.button-primary:hover{background:var(--accent-hi);color:#06222b}
+.button-quiet{background:transparent;color:#b8bec7}
+.metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:28px}
+.metric{min-height:104px;padding:18px;border:1px solid var(--line);border-radius:13px;background:linear-gradient(145deg,rgba(255,255,255,.035),rgba(255,255,255,.01));display:grid;align-content:space-between;gap:8px}
+.metric span{font-size:9px;letter-spacing:1.2px;color:var(--muted);font-weight:800}
+.metric b{font-size:24px;font-weight:750}
+.metric small{font-size:10px;color:var(--muted-2)}
+.surface{border:1px solid var(--line);border-radius:13px;background:rgba(17,26,34,.85);padding:18px;min-width:0}
+.section-heading{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:14px}
+.section-heading h3{font-size:14px;margin:4px 0 0;font-weight:720}
+.overview-bottom{display:grid;grid-template-columns:1fr 1fr;gap:13px;margin-top:16px}
+.bot-row{display:grid;grid-template-columns:minmax(200px,1.3fr) minmax(150px,.9fr) auto;gap:16px;align-items:center;padding:16px;border:1px solid var(--line);border-radius:12px;background:rgba(17,26,34,.85)}
+.bot-identity{display:flex;gap:11px;align-items:center;min-width:0}
+.bot-mark{width:38px;height:38px;border-radius:11px;background:var(--accent-dim);color:var(--accent-hi);display:grid;place-items:center;font-size:16px;flex-shrink:0}
+.bot-name{font-size:12px;font-weight:750}.bot-meta{font-size:10px;color:var(--muted-2);margin-top:4px}
+.status-label{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:11px}
+.status-label .dot{width:7px;height:7px;background:#737b87;border-radius:50%}
+.status-label.online .dot{background:var(--green);box-shadow:0 0 9px rgba(82,214,160,.45)}
+.status-label.waiting .dot{background:var(--yellow)}
+.bot-stats{display:flex;gap:14px;color:var(--muted-2);font-size:10px;flex-wrap:wrap}
+.bot-stats b{color:#d5d8dd}
+.bot-actions{display:flex;gap:6px;flex-wrap:wrap}
+.mini-action{height:30px;padding:0 10px;border:1px solid var(--line);border-radius:7px;background:rgba(255,255,255,.02);color:#b8bec7;font-size:10px;text-decoration:none;display:inline-grid;place-items:center}
+.mini-action:hover{border-color:rgba(98,220,255,.4);color:var(--accent-hi)}
+.top-command-list{display:grid;gap:10px}
+.top-command{display:flex;align-items:center;gap:10px;font-size:11px}
+.top-command .rank{width:20px;color:var(--muted-2)}
+.top-command code{color:var(--accent-hi);font-size:11px}
+.top-command .bar{height:4px;flex:1;border-radius:9px;background:rgba(255,255,255,.07);overflow:hidden}
+.top-command .bar i{height:100%;display:block;background:linear-gradient(90deg,#1d9ec9,#62dcff);border-radius:9px}
+.empty-state{padding:24px 12px;text-align:center;color:var(--muted-2);font-size:11px;line-height:1.6}
+pre.log{background:#0a0f14;border:1px solid var(--line);border-radius:10px;padding:14px;font-size:11px;line-height:1.7;color:#b9c6cf;overflow:auto;max-height:320px;margin:0;white-space:pre-wrap;word-break:break-word}
+.chat-workspace{display:grid;grid-template-columns:minmax(220px,300px) 1fr;gap:12px;align-items:start}
+.thread-list{display:grid;gap:6px;max-height:560px;overflow:auto}
+.thread-item{padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.015);text-align:left;width:100%}
+.thread-item:hover{border-color:var(--line-strong)}
+.thread-item.active{border-color:rgba(98,220,255,.45);background:var(--accent-dim)}
+.thread-item b{font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.thread-item small{font-size:10px;color:var(--muted-2)}
+.msg-list{display:grid;gap:8px;max-height:420px;overflow:auto;padding:4px}
+.msg{padding:9px 12px;border-radius:10px;background:rgba(255,255,255,.04);font-size:12px;line-height:1.6;word-break:break-word}
+.msg small{display:block;font-size:9px;color:var(--muted-2);margin-bottom:3px}
+.composer{display:flex;gap:8px;margin-top:12px}
+.composer input{flex:1;height:38px;border-radius:9px;border:1px solid var(--line-strong);background:rgba(255,255,255,.03);padding:0 12px;font-size:12px}
+.filter-row{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap}
+.search-wrap{flex:1;display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:9px;padding:0 12px;background:rgba(255,255,255,.02);min-width:200px}
+.search-wrap input{flex:1;height:36px;border:0;background:transparent;font-size:12px;outline:none}
+select{height:36px;border-radius:9px;border:1px solid var(--line);background:var(--surface-2);padding:0 10px;font-size:12px}
+.folder-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;margin-bottom:18px}
+.folder-card{padding:14px;border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,.02);text-align:left;width:100%}
+.folder-card:hover{border-color:rgba(98,220,255,.4)}
+.folder-card.active{border-color:var(--accent);background:var(--accent-dim)}
+.folder-card b{font-size:13px;display:block}
+.folder-card small{font-size:10px;color:var(--muted-2);display:block;margin-top:4px;line-height:1.5}
+.folder-card .count{font-size:10px;color:var(--accent-hi);margin-top:8px;display:block}
+table.cmd{width:100%;border-collapse:collapse;font-size:12px}
+table.cmd th,table.cmd td{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+table.cmd th{font-size:9px;letter-spacing:1.2px;color:var(--muted-2)}
+table.cmd code{color:var(--accent-hi)}
+.role-tag{font-size:10px;padding:2px 7px;border-radius:99px;border:1px solid var(--line-strong);color:var(--muted);white-space:nowrap}
+.policy-banner{display:flex;gap:12px;padding:14px;border:1px solid rgba(98,220,255,.25);border-radius:12px;background:rgba(98,220,255,.05);margin-bottom:16px}
+.policy-banner b{font-size:12px}.policy-banner p{font-size:11px;color:var(--muted);margin:4px 0 0;line-height:1.6}
+.group-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.group-card{padding:16px;border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,.02)}
+.group-card.active{border-color:rgba(98,220,255,.4)}
+.group-card b{font-size:13px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.group-card small{font-size:10px;color:var(--muted-2);display:block;margin-top:4px}
+.group-card .row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px}
+.switch{position:relative;width:44px;height:24px;flex-shrink:0}
+.switch input{opacity:0;width:0;height:0}
+.switch span{position:absolute;inset:0;border-radius:99px;background:rgba(255,255,255,.12);transition:.2s}
+.switch span:before{content:"";position:absolute;width:18px;height:18px;border-radius:50%;background:#fff;top:3px;left:3px;transition:.2s}
+.switch input:checked+span{background:var(--accent)}
+.switch input:checked+span:before{transform:translateX(20px)}
+.anti-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
+.anti-item{padding:12px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.015)}
+.anti-item b{font-size:12px;display:block}
+.anti-item small{font-size:10px;color:var(--muted-2);display:block;margin-top:4px;line-height:1.5}
+.anti-item .row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px}
+.detail-table{display:grid;gap:0;font-size:12px}
+.detail-row{display:flex;justify-content:space-between;gap:12px;padding:10px 2px;border-bottom:1px solid var(--line)}
+.detail-row span{color:var(--muted-2)}
+.detail-row b{font-weight:600;text-align:right;word-break:break-all}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tab{height:32px;padding:0 13px;border-radius:99px;border:1px solid var(--line);background:transparent;font-size:11px;color:var(--muted)}
+.tab.active{background:var(--accent-dim);border-color:rgba(98,220,255,.45);color:var(--accent-hi)}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--surface-3);border:1px solid var(--line-strong);padding:10px 16px;border-radius:10px;font-size:12px;z-index:60;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);display:grid;place-items:center;z-index:50;padding:16px}
+.overlay .box{width:min(92vw,380px);padding:24px;border:1px solid rgba(98,220,255,.3);border-radius:14px;background:var(--surface)}
+.overlay h2{font-size:15px;margin:0 0 8px}.overlay p{font-size:12px;color:var(--muted);line-height:1.6}
+.overlay input{width:100%;height:38px;border-radius:8px;border:1px solid var(--line-strong);background:var(--bg);padding:0 10px;margin:10px 0}
+@media (max-width:960px){
+  .sidebar{position:static;width:100%;padding:14px;border-right:0;border-bottom:1px solid var(--line)}
+  .brand{padding-bottom:12px}
+  .nav{grid-template-columns:repeat(3,1fr)}
+  .nav-item kbd{display:none}
+  .nav-item span:nth-child(2){font-size:11px}
+  .sidebar-bottom{display:none}
+  .shell{flex-direction:column}
+  .main{width:100%;margin-left:0}
+  .topbar{padding:12px 16px}
+  .view{padding:20px 16px 48px}
+  .metric-grid{grid-template-columns:repeat(2,1fr)}
+  .overview-bottom{grid-template-columns:1fr}
+  .chat-workspace{grid-template-columns:1fr}
+  .bot-row{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="shell">
+<aside class="sidebar">
+  <a class="brand" href="/panel"><span class="brand-mark">JT</span><span class="brand-copy"><b>JOHNTRAN</b><small>CONTROL CENTER</small></span></a>
+  <div class="side-label">WORKSPACE</div>
+  <nav class="nav" aria-label="Workspace">
+    <button class="nav-item active" data-view="overview"><span class="nav-icon">◫</span><span>Tổng quan</span><kbd>01</kbd></button>
+    <button class="nav-item" data-view="chat"><span class="nav-icon">◌</span><span>Zalo Chat</span><kbd>02</kbd></button>
+    <button class="nav-item" data-view="commands"><span class="nav-icon">⌘</span><span>Danh mục lệnh</span><kbd>03</kbd></button>
+    <button class="nav-item" data-view="groups"><span class="nav-icon">◎</span><span>Quản lý nhóm</span><kbd>04</kbd></button>
+  </nav>
+  <div class="side-label" style="margin-top:22px">SYSTEM</div>
+  <nav class="nav" aria-label="System">
+    <button class="nav-item" data-view="profile"><span class="nav-icon">▣</span><span>Hồ sơ &amp; dữ liệu</span><kbd>05</kbd></button>
+    <button class="nav-item" data-view="system"><span class="nav-icon">⌁</span><span>Giám sát hệ thống</span><kbd>06</kbd></button>
+  </nav>
+  <div class="sidebar-bottom">
+    <div class="host-chip"><span class="live-dot" id="sideDot"></span><span><b id="sideConnection">Chưa kết nối</b><small id="sideHost">Panel trên máy bot</small></span></div>
+    <button class="side-link" id="tokenButton">⚙ Đổi token panel</button>
+    <a class="side-link" href="/qr" target="_blank">Mở mã QR đăng nhập ↗</a>
+    <a class="side-link" href="/">Trang trạng thái ↗</a>
+  </div>
+</aside>
+
+<main class="main">
+<header class="topbar">
+  <div><div class="eyebrow">JOHNTRAN / <span id="crumb">OVERVIEW</span></div><h1 id="viewTitle">Tổng quan hệ thống</h1></div>
+  <div class="top-actions"><span class="connection-pill" id="connectionPill"><i></i><span id="connectionText">Đang kiểm tra</span></span><span class="clock" id="clock"></span><button class="icon-btn" id="refreshButton" title="Làm mới">↻</button></div>
+</header>
+
+<section class="view active" id="view-overview">
+  <div class="page-intro"><div><div class="eyebrow">LIVE OPERATIONS</div><h2>Chào mừng trở lại.</h2><p>Theo dõi bot, phiên Zalo và hoạt động máy chủ tại một nơi.</p></div><div><span class="clock" id="lastSync">Chưa đồng bộ</span></div></div>
+  <div class="metric-grid" id="metricsGrid">
+    <div class="metric"><span>BOT ĐANG CHẠY</span><b id="mRunning">—</b><small id="mRunningSub">Đang tải dữ liệu</small></div>
+    <div class="metric"><span>LỆNH ĐÃ XỬ LÝ</span><b id="mCommands">—</b><small>Từ lúc bot chạy</small></div>
+    <div class="metric"><span>LỖI GỬI TIN</span><b id="mErrors">—</b><small>Từ lúc bot chạy</small></div>
+    <div class="metric"><span>NHÓM ĐANG BẬT</span><b id="mGroups">—</b><small id="mGroupsSub">—</small></div>
+  </div>
+  <div class="section-heading"><div><span class="eyebrow">PROCESS CONTROL</span><h3>Bot &amp; tiến trình</h3></div></div>
+  <div class="bot-row" id="botRow">
+    <div class="bot-identity"><div class="bot-mark">JT</div><div><div class="bot-name" id="botName">JOHNTRAN</div><div class="bot-meta" id="botMeta">Đang tải…</div></div></div>
+    <div><div class="status-label" id="botStatus"><span class="dot"></span><span>Đang kiểm tra</span></div><div class="bot-stats" id="botStats"></div></div>
+    <div class="bot-actions"><a class="mini-action" href="/qr" target="_blank">Xem QR</a><button class="mini-action" id="reloadOverview">Làm mới</button></div>
+  </div>
+  <div class="overview-bottom">
+    <div class="surface"><div class="section-heading"><div><span class="eyebrow">ACTIVITY</span><h3>Top lệnh</h3></div></div><div class="top-command-list" id="topCommands"><div class="empty-state">Chưa có dữ liệu</div></div></div>
+    <div class="surface"><div class="section-heading"><div><span class="eyebrow">AUDIT TRAIL</span><h3>Nhật ký gần đây</h3></div><button class="button button-quiet" id="reloadLogs">↻</button></div><pre class="log" id="auditLog">Đang tải nhật ký…</pre></div>
+  </div>
+</section>
+
+<section class="view" id="view-chat">
+  <div class="page-intro"><div><div class="eyebrow">ZALO CONNECT</div><h2>Hội thoại</h2><p>Đọc tin nhắn gần đây (từ lúc bot chạy) và gửi tin qua tài khoản Zalo của bot.</p></div></div>
+  <div class="chat-workspace">
+    <div class="surface"><div class="section-heading"><div><span class="eyebrow">THREADS</span><h3>Nhóm</h3></div><button class="button button-quiet" id="reloadThreads">↻</button></div>
+      <div class="filter-row"><div class="search-wrap"><span>⌕</span><input id="threadSearch" placeholder="Tìm tên hoặc ID…" autocomplete="off"></div></div>
+      <div class="thread-list" id="threadList"><div class="empty-state">Đang tải nhóm…</div></div>
+    </div>
+    <div class="surface">
+      <div class="section-heading"><div><span class="eyebrow">CONVERSATION</span><h3 id="activeThreadName">Chọn nhóm</h3></div><small id="activeThreadSub" style="color:var(--muted-2)">Chưa mở cuộc trò chuyện</small></div>
+      <div class="msg-list" id="messageList"><div class="empty-state">Chọn một nhóm ở danh sách bên trái.</div></div>
+      <div class="composer"><input id="chatMessage" placeholder="Nhập tin nhắn…" autocomplete="off"><button class="button button-primary" id="sendButton">Gửi ↗</button></div>
+    </div>
+  </div>
+</section>
+
+<section class="view" id="view-commands">
+  <div class="page-intro"><div><div class="eyebrow">COMMAND REGISTRY</div><h2>Quản lý lệnh</h2><p>Đồng bộ trực tiếp với /menu trên Zalo — đủ 64 lệnh.</p></div><button class="button button-quiet" id="reloadCommands">↻ Tải lại</button></div>
+  <div class="filter-row">
+    <div class="search-wrap"><span>⌕</span><input id="commandSearch" placeholder="Tìm lệnh…"></div>
+    <select id="commandRole"><option value="">Mọi quyền</option><option value="0">Thành viên (0)</option><option value="1">Support (1)</option><option value="2">Admin (2)</option></select>
+  </div>
+  <div class="folder-grid" id="commandFolders"><div class="empty-state">Đang tải thư mục lệnh…</div></div>
+  <div class="surface">
+    <div class="section-heading"><div><span class="eyebrow">SELECTED FOLDER</span><h3 id="commandFolderTitle">Chọn nhóm lệnh</h3></div><span style="color:var(--muted-2);font-size:11px" id="commandFolderCount">0 lệnh</span></div>
+    <div style="overflow:auto"><table class="cmd"><thead><tr><th>LỆNH</th><th>TÊN NGẮN</th><th>QUYỀN</th><th>MÔ TẢ</th><th>CÁCH DÙNG</th></tr></thead><tbody id="commandGrid"><tr><td colspan="5"><div class="empty-state">Chọn một nhóm lệnh ở trên.</div></td></tr></tbody></table></div>
+  </div>
+</section>
+
+<section class="view" id="view-groups">
+  <div class="page-intro"><div><div class="eyebrow">GROUP CONFIGURATION</div><h2>Quản lý nhóm</h2><p>Chọn nhóm và quản lý quyền phản hồi của bot theo từng nhóm.</p></div><button class="button button-quiet" id="reloadGroups">↻ Làm mới nhóm</button></div>
+  <div class="policy-banner"><div>◇</div><div><b>Bot mặc định TẮT trong nhóm mới</b><p>Bot chỉ xử lý lệnh và sự kiện khi nhóm có bot bật. Khi đang tắt, <code>/bot on</code> và <code>/bot status</code> vẫn được phép sử dụng.</p></div></div>
+  <div class="surface" style="margin-bottom:14px">
+    <div class="filter-row">
+      <div class="search-wrap"><span>⌕</span><input id="groupSearch" placeholder="Tìm tên nhóm hoặc ID…" autocomplete="off"></div>
+      <div class="tabs" id="groupFilter">
+        <button type="button" class="tab active" data-filter="all">Tất cả</button>
+        <button type="button" class="tab" data-filter="on">Bot đang bật</button>
+        <button type="button" class="tab" data-filter="off">Bot đang tắt</button>
+      </div>
+    </div>
+    <div class="group-grid" id="groupCardGrid"><div class="empty-state">Đang tải nhóm…</div></div>
+  </div>
+  <div class="surface" id="antiPanel" hidden>
+    <div class="section-heading"><div><span class="eyebrow">ANTI-PROTECTION</span><h3 id="antiTitle">Bảo vệ nhóm</h3></div><span style="color:var(--muted-2);font-size:11px" id="antiSummary">0/22 chế độ đang bật</span></div>
+    <p style="font-size:11px;color:var(--muted);margin:0 0 14px;line-height:1.6">Bật hoặc tắt từng chế độ bảo vệ cho nhóm đang chọn. Lưu riêng từng nhóm · Bot cần quyền trưởng/phó nhóm để thực thi.</p>
+    <div class="anti-grid" id="antiGrid"><div class="empty-state">Đang tải cấu hình bảo vệ…</div></div>
+  </div>
+</section>
+
+<section class="view" id="view-profile">
+  <div class="page-intro"><div><div class="eyebrow">ACCOUNT DATA</div><h2>Hồ sơ &amp; dữ liệu</h2><p>Thông tin tài khoản Zalo được bot ghi nhận gần nhất.</p></div><button class="button button-quiet" id="reloadProfile">↻ Làm mới dữ liệu</button></div>
+  <div class="surface">
+    <div class="bot-identity" style="margin-bottom:14px"><div class="bot-mark" style="width:52px;height:52px;font-size:20px">JT</div><div><div class="bot-name" style="font-size:15px" id="profileName">Chưa có dữ liệu</div><div class="bot-meta" id="profileUid">—</div></div></div>
+    <div class="detail-table" id="profileDetails"><div class="empty-state">Đang tải hồ sơ…</div></div>
+    <p style="font-size:11px;color:var(--muted-2);margin:14px 0 0;line-height:1.6">Danh sách bạn bè: bản Rust chưa có API lấy danh sách bạn bè, chỉ hiển thị nhóm bot đã tham gia.</p>
+  </div>
+</section>
+
+<section class="view" id="view-system">
+  <div class="page-intro"><div><div class="eyebrow">INFRASTRUCTURE</div><h2>Hệ thống</h2><p>Trạng thái tiến trình, database, độ trễ lệnh và nhật ký quản trị.</p></div><button class="button button-quiet" id="reloadSystem">↻ Làm mới</button></div>
+  <div class="overview-bottom" style="margin-top:0">
+    <div class="surface"><div class="section-heading"><div><span class="eyebrow">MASTER PROCESS</span><h3>Máy chủ</h3></div></div><div class="detail-table" id="systemDetails"><div class="empty-state">Đang tải dữ liệu…</div></div></div>
+    <div class="surface"><div class="section-heading"><div><span class="eyebrow">DATABASE HEALTH</span><h3>Cơ sở dữ liệu</h3></div></div><div class="detail-table" id="databaseDetails"><div class="empty-state">Đang kiểm tra…</div></div></div>
+  </div>
+  <div class="surface" style="margin-top:13px"><div class="section-heading"><div><span class="eyebrow">COMMAND LATENCY</span><h3>Độ trễ phản hồi lệnh</h3></div></div>
+    <div style="overflow:auto"><table class="cmd"><thead><tr><th>LỆNH</th><th>SỐ LẦN</th><th>TRUNG BÌNH</th><th>LẦN CUỐI</th></tr></thead><tbody id="latencyBody"><tr><td colspan="4"><div class="empty-state">Chưa có dữ liệu — chạy vài lệnh rồi quay lại.</div></td></tr></tbody></table></div>
+  </div>
+  <div class="surface" style="margin-top:13px"><div class="section-heading"><div><span class="eyebrow">AUDIT TRAIL</span><h3>Nhật ký quản trị</h3></div><button class="button button-quiet" id="reloadAudit">↻</button></div><pre class="log" id="auditLog">Chưa có dữ liệu.</pre></div>
+</section>
+</main>
+</div>
+
+<div class="overlay" id="tokenOverlay" hidden>
+  <div class="box"><h2>Nhập token panel</h2><p>Panel này có đặt token (config.yml → panel.token). Token chỉ lưu trong phiên trình duyệt hiện tại.</p>
+  <input id="tokenInput" type="password" placeholder="Panel token" autocomplete="current-password">
+  <div style="display:flex;gap:8px"><button class="button button-quiet" id="tokenCancel" style="flex:1">Đóng</button><button class="button button-primary" id="tokenSave" style="flex:1">Lưu &amp; kết nối</button></div></div>
+</div>
+<div class="toast" id="toast" hidden></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function token(){ return sessionStorage.getItem("jt_panel_token") || new URLSearchParams(location.search).get("token") || ""; }
+async function api(path, opts){
+  opts = opts || {};
+  const t = token();
+  const url = t ? path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(t) : path;
+  const r = await fetch(url, {method: opts.method || "GET", headers: {"Content-Type":"application/json"}, body: opts.body, cache:"no-store"});
+  if (r.status === 401){ $("#tokenOverlay").hidden = false; throw new Error("Cần token panel"); }
+  const data = await r.json().catch(()=>({}));
+  if (!r.ok) throw new Error(data.error || ("Lỗi " + r.status));
+  return data;
+}
+function toast(msg){ const el=$("#toast"); el.textContent=msg; el.hidden=false; setTimeout(()=>{el.hidden=true;},3000); }
+function setConn(ok, text){
+  $("#connectionText").textContent = text;
+  $("#connectionPill").classList.toggle("online", !!ok);
+  $("#connectionPill").classList.toggle("offline", !ok);
+  $("#sideDot").classList.toggle("online", !!ok);
+  $("#sideDot").classList.toggle("offline", !ok);
+  $("#sideConnection").textContent = text;
+}
+function tickClock(){ const d=new Date(); $("#clock").textContent = d.toLocaleTimeString("vi-VN"); }
+setInterval(tickClock, 1000); tickClock();
+
+// ── Chuyển view ──
+const TITLES = {overview:["OVERVIEW","Tổng quan hệ thống"],chat:["ZALO CHAT","Hội thoại"],commands:["COMMANDS","Quản lý lệnh"],groups:["GROUPS","Quản lý nhóm"],profile:["PROFILE","Hồ sơ & dữ liệu"],system:["SYSTEM","Giám sát hệ thống"]};
+let currentView = "overview";
+function showView(name){
+  currentView = name;
+  $$(".nav-item").forEach(b => b.classList.toggle("active", b.dataset.view === name));
+  $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + name));
+  $("#crumb").textContent = TITLES[name][0];
+  $("#viewTitle").textContent = TITLES[name][1];
+  if (name === "overview") loadOverview();
+  if (name === "chat") loadThreads();
+  if (name === "commands") loadCommands();
+  if (name === "groups") loadGroups();
+  if (name === "profile") loadProfile();
+  if (name === "system") loadSystem();
+}
+$$(".nav-item").forEach(b => b.addEventListener("click", () => showView(b.dataset.view)));
+$("#refreshButton").addEventListener("click", () => showView(currentView));
+$("#tokenButton").addEventListener("click", () => { $("#tokenOverlay").hidden = false; });
+$("#tokenCancel").addEventListener("click", () => { $("#tokenOverlay").hidden = true; });
+$("#tokenSave").addEventListener("click", () => {
+  const t = $("#tokenInput").value.trim();
+  if (!t) return;
+  sessionStorage.setItem("jt_panel_token", t);
+  $("#tokenOverlay").hidden = true;
+  showView(currentView);
+});
+
+// ── Tổng quan ──
+async function loadOverview(){
+  try{
+    const s = await api("/panel/api/status");
+    const sys = await api("/panel/api/system");
+    const logs = await api("/panel/api/logs?lines=30");
+    setConn(true, s.logged_in ? "Đã đăng nhập" : "Đang chờ đăng nhập");
+    $("#mRunning").textContent = s.logged_in ? "ONLINE" : "CHỜ QR";
+    $("#mRunningSub").textContent = "Phiên bản " + s.version + " · Uptime " + s.uptime;
+    $("#mCommands").textContent = s.commands;
+    $("#mErrors").textContent = s.send_errors;
+    $("#mGroups").textContent = s.groups_enabled + "/" + s.groups_total;
+    $("#mGroupsSub").textContent = s.messages + " tin nhắn đã nhận";
+    $("#botName").textContent = s.name_bot + "  ·  v" + s.version;
+    $("#botMeta").textContent = s.uid ? ("UID bot: " + s.uid + " · Prefix: " + s.prefix) : ("Prefix: " + s.prefix + " · Chưa đăng nhập");
+    const st = $("#botStatus");
+    st.className = "status-label " + (s.logged_in ? "online" : "waiting");
+    st.querySelector("span:last-child").textContent = s.logged_in ? "Đang chạy" : "Chờ quét QR tại /qr";
+    $("#botStats").innerHTML = "<span>Uptime <b>" + esc(s.uptime) + "</b></span><span>Tin nhắn <b>" + s.messages + "</b></span><span>Lệnh <b>" + s.commands + "</b></span><span>Nhóm bật <b>" + s.groups_enabled + "/" + s.groups_total + "</b></span>";
+    const top = sys.top_commands || [];
+    $("#topCommands").innerHTML = top.length ? top.map((c,i)=>{
+      const max = top[0].count || 1;
+      return '<div class="top-command"><span class="rank">' + (i+1) + '</span><code>/' + esc(c.name) + '</code><span class="bar"><i style="width:' + Math.round(c.count/max*100) + '%"></i></span><b>' + c.count + ' lần · ' + c.avg_ms + 'ms</b></div>';
+    }).join("") : '<div class="empty-state">Chưa có lệnh nào chạy từ lúc bot khởi động.</div>';
+    $("#auditLog").textContent = (logs.lines || []).join("\n") || "Chưa có nhật ký.";
+    $("#lastSync").textContent = "Đồng bộ lúc " + new Date().toLocaleTimeString("vi-VN");
+  }catch(e){ setConn(false, "Chưa kết nối"); }
+}
+$("#reloadOverview").addEventListener("click", loadOverview);
+$("#reloadLogs").addEventListener("click", async () => {
+  const logs = await api("/panel/api/logs?lines=30");
+  $("#auditLog").textContent = (logs.lines || []).join("\n") || "Chưa có nhật ký.";
+});
+
+// ── Zalo Chat ──
+let chatThreads = [], activeThread = null;
+async function loadThreads(){
+  try{
+    const d = await api("/panel/api/groups");
+    chatThreads = d.groups || [];
+    renderThreads();
+  }catch(e){ $("#threadList").innerHTML = '<div class="empty-state">Không tải được nhóm: ' + esc(e.message) + '</div>'; }
+}
+function renderThreads(){
+  const q = ($("#threadSearch").value || "").toLowerCase();
+  const list = chatThreads.filter(g => !q || (g.name || "").toLowerCase().includes(q) || g.thread_id.includes(q));
+  $("#threadList").innerHTML = list.length ? list.map(g =>
+    '<button class="thread-item' + (activeThread === g.thread_id ? " active" : "") + '" data-id="' + g.thread_id + '"><b>' + esc(g.name || ("Nhóm " + g.thread_id)) + '</b><small>' + g.thread_id + ' · ' + (g.bot_enabled ? "Bot đang bật" : "Bot đang tắt") + '</small></button>'
+  ).join("") : '<div class="empty-state">Không có nhóm nào khớp.</div>';
+  $$("#threadList .thread-item").forEach(b => b.addEventListener("click", () => openThread(b.dataset.id)));
+}
+$("#threadSearch").addEventListener("input", renderThreads);
+$("#reloadThreads").addEventListener("click", loadThreads);
+async function openThread(id){
+  activeThread = id;
+  const g = chatThreads.find(x => x.thread_id === id);
+  $("#activeThreadName").textContent = (g && g.name) || ("Nhóm " + id);
+  $("#activeThreadSub").textContent = id + " · " + ((g && g.bot_enabled) ? "Bot đang bật" : "Bot đang tắt");
+  renderThreads();
+  try{
+    const d = await api("/panel/api/threads/" + encodeURIComponent(id) + "/messages?limit=80");
+    const msgs = d.messages || [];
+    $("#messageList").innerHTML = msgs.length ? msgs.map(m =>
+      '<div class="msg"><small>' + new Date(m.at_secs * 1000).toLocaleString("vi-VN") + ' · ' + esc(m.uid_from) + '</small>' + esc(m.text) + '</div>'
+    ).join("") : '<div class="empty-state">Chưa có tin nhắn nào từ lúc bot chạy.</div>';
+    $("#messageList").scrollTop = $("#messageList").scrollHeight;
+  }catch(e){ $("#messageList").innerHTML = '<div class="empty-state">Không tải được tin nhắn: ' + esc(e.message) + '</div>'; }
+}
+async function sendChat(){
+  const input = $("#chatMessage");
+  const msg = input.value.trim();
+  if (!msg || !activeThread) { if (!activeThread) toast("Chọn một nhóm trước."); return; }
+  try{
+    await api("/panel/api/threads/" + encodeURIComponent(activeThread) + "/send", {method:"POST", body: JSON.stringify({msg: msg, is_group: true})});
+    input.value = "";
+    toast("Đã gửi tin.");
+    openThread(activeThread);
+  }catch(e){ toast("Gửi lỗi: " + e.message); }
+}
+$("#sendButton").addEventListener("click", sendChat);
+$("#chatMessage").addEventListener("keydown", e => { if (e.key === "Enter") sendChat(); });
+
+// ── Danh mục lệnh ──
+let cmdGroups = [], selectedFolder = null;
+async function loadCommands(){
+  try{
+    const d = await api("/panel/api/commands");
+    cmdGroups = d.groups || [];
+    renderFolders();
+    if (!selectedFolder && cmdGroups.length) selectFolder(cmdGroups[0].slug);
+    else if (selectedFolder) selectFolder(selectedFolder);
+  }catch(e){ $("#commandFolders").innerHTML = '<div class="empty-state">Không tải được lệnh: ' + esc(e.message) + '</div>'; }
+}
+function renderFolders(){
+  $("#commandFolders").innerHTML = cmdGroups.map(g =>
+    '<button class="folder-card' + (selectedFolder === g.slug ? " active" : "") + '" data-slug="' + g.slug + '"><b>' + esc(g.icon) + ' ' + esc(g.name) + '</b><small>' + esc(g.description) + '</small><span class="count">' + g.count + ' lệnh</span></button>'
+  ).join("");
+  $$("#commandFolders .folder-card").forEach(b => b.addEventListener("click", () => selectFolder(b.dataset.slug)));
+}
+function selectFolder(slug){
+  selectedFolder = slug;
+  const g = cmdGroups.find(x => x.slug === slug);
+  if (!g) return;
+  renderFolders();
+  $("#commandFolderTitle").textContent = g.icon + " " + g.name;
+  $("#commandFolderCount").textContent = g.count + " lệnh";
+  renderCommandRows();
+}
+function renderCommandRows(){
+  const g = cmdGroups.find(x => x.slug === selectedFolder);
+  if (!g) return;
+  const q = ($("#commandSearch").value || "").toLowerCase();
+  const role = $("#commandRole").value;
+  const rows = g.commands.filter(c =>
+    (!q || c.name.includes(q) || (c.description || "").toLowerCase().includes(q)) &&
+    (role === "" || String(c.role) === role)
+  );
+  $("#commandGrid").innerHTML = rows.length ? rows.map(c =>
+    '<tr><td><code>/' + esc(c.name) + '</code></td><td>' + (c.aliases || []).map(a => "/" + esc(a)).join(", ") + '</td><td><span class="role-tag">role ' + c.role + '</span></td><td>' + esc(c.description) + '</td><td><code>' + esc(c.usage || "") + '</code></td></tr>'
+  ).join("") : '<tr><td colspan="5"><div class="empty-state">Không có lệnh nào khớp.</div></td></tr>';
+}
+$("#commandSearch").addEventListener("input", renderCommandRows);
+$("#commandRole").addEventListener("change", renderCommandRows);
+$("#reloadCommands").addEventListener("click", loadCommands);
+
+// ── Quản lý nhóm ──
+let allGroups = [], groupFilter = "all", selectedGroup = null;
+async function loadGroups(){
+  try{
+    const d = await api("/panel/api/groups");
+    allGroups = d.groups || [];
+    renderGroupCards();
+    if (selectedGroup) openAnti(selectedGroup);
+  }catch(e){ $("#groupCardGrid").innerHTML = '<div class="empty-state">Không tải được nhóm: ' + esc(e.message) + '</div>'; }
+}
+function renderGroupCards(){
+  const q = ($("#groupSearch").value || "").toLowerCase();
+  const list = allGroups.filter(g =>
+    (groupFilter === "all" || (groupFilter === "on" ? g.bot_enabled : !g.bot_enabled)) &&
+    (!q || (g.name || "").toLowerCase().includes(q) || g.thread_id.includes(q))
+  );
+  $("#groupCardGrid").innerHTML = list.length ? list.map(g =>
+    '<div class="group-card' + (selectedGroup === g.thread_id ? " active" : "") + '" data-id="' + g.thread_id + '"><b>' + esc(g.name || ("Nhóm " + g.thread_id)) + '</b><small>' + g.thread_id + ' · Anti đang bật ' + g.anti_on + '/' + g.anti_total + '</small><div class="row"><span style="font-size:11px;color:' + (g.bot_enabled ? "var(--green)" : "var(--muted)") + '">' + (g.bot_enabled ? "● Bot đang bật" : "○ Bot đang tắt") + '</span><button class="button button-quiet" data-act="anti">Bảo vệ</button></div></div>'
+  ).join("") : '<div class="empty-state">Không có nhóm nào khớp.</div>';
+  $$("#groupCardGrid .group-card").forEach(card => {
+    card.addEventListener("click", e => {
+      if (e.target.dataset.act === "anti") openAnti(card.dataset.id);
+      else toggleBot(card.dataset.id);
+    });
+  });
+}
+$("#groupSearch").addEventListener("input", renderGroupCards);
+$$("#groupFilter .tab").forEach(b => b.addEventListener("click", () => {
+  groupFilter = b.dataset.filter;
+  $$("#groupFilter .tab").forEach(x => x.classList.toggle("active", x === b));
+  renderGroupCards();
+}));
+$("#reloadGroups").addEventListener("click", loadGroups);
+async function toggleBot(id){
+  const g = allGroups.find(x => x.thread_id === id);
+  if (!g) return;
+  try{
+    await api("/panel/api/groups/" + encodeURIComponent(id) + "/bot", {method:"POST", body: JSON.stringify({enabled: !g.bot_enabled})});
+    toast(g.bot_enabled ? "Đã tắt bot trong nhóm." : "Đã bật bot trong nhóm.");
+    loadGroups();
+  }catch(e){ toast("Lỗi: " + e.message); }
+}
+async function openAnti(id){
+  selectedGroup = id;
+  renderGroupCards();
+  const panel = $("#antiPanel");
+  panel.hidden = false;
+  panel.scrollIntoView({behavior:"smooth", block:"start"});
+  try{
+    const d = await api("/panel/api/groups/" + encodeURIComponent(id));
+    const on = d.features.filter(f => f.enabled).length;
+    $("#antiTitle").textContent = "Bảo vệ nhóm — " + (d.name || d.thread_id);
+    $("#antiSummary").textContent = on + "/" + d.features.length + " chế độ đang bật";
+    $("#antiGrid").innerHTML = d.features.map(f =>
+      '<div class="anti-item"><b>' + esc(f.name) + '</b><small>' + esc(f.detail) + '</small><div class="row"><span style="font-size:10px;color:var(--muted-2)">' + esc(f.usage) + '</span><label class="switch"><input type="checkbox" data-key="' + esc(f.key) + '"' + (f.enabled ? " checked" : "") + '><span></span></label></div></div>'
+    ).join("");
+    $$("#antiGrid input[type=checkbox]").forEach(cb => cb.addEventListener("change", async () => {
+      try{
+        await api("/panel/api/groups/" + encodeURIComponent(id) + "/anti", {method:"POST", body: JSON.stringify({key: cb.dataset.key, enabled: cb.checked})});
+        toast(cb.checked ? "Đã bật " + cb.dataset.key : "Đã tắt " + cb.dataset.key);
+        openAnti(id);
+        loadGroups();
+      }catch(e){ cb.checked = !cb.checked; toast("Lỗi: " + e.message); }
+    }));
+  }catch(e){ $("#antiGrid").innerHTML = '<div class="empty-state">Không tải được cấu hình: ' + esc(e.message) + '</div>'; }
+}
+
+// ── Hồ sơ ──
+async function loadProfile(){
+  try{
+    const p = await api("/panel/api/profile");
+    $("#profileName").textContent = p.name_bot + "  ·  v" + p.version;
+    $("#profileUid").textContent = p.uid ? ("UID bot: " + p.uid) : "Chưa đăng nhập — quét QR tại /qr";
+    $("#profileDetails").innerHTML =
+      detailRow("Trạng thái", p.logged_in ? "Đã đăng nhập" : "Chưa đăng nhập") +
+      detailRow("Prefix lệnh", p.prefix) +
+      detailRow("Admin bot", p.admin_count + " người") +
+      detailRow("Support", p.support_count + " người") +
+      detailRow("Nhóm đã tham gia", p.groups_total + " nhóm (" + p.groups_enabled + " đang bật bot)") +
+      detailRow("Database", p.store_backend) +
+      detailRow("Uptime", p.uptime);
+  }catch(e){ $("#profileDetails").innerHTML = '<div class="empty-state">Không tải được hồ sơ: ' + esc(e.message) + '</div>'; }
+}
+function detailRow(k, v){ return '<div class="detail-row"><span>' + esc(k) + '</span><b>' + esc(v) + '</b></div>'; }
+$("#reloadProfile").addEventListener("click", loadProfile);
+
+// ── Hệ thống ──
+async function loadSystem(){
+  try{
+    const s = await api("/panel/api/system");
+    const logs = await api("/panel/api/logs?lines=100");
+    $("#systemDetails").innerHTML =
+      detailRow("Phiên bản", "v" + s.version) +
+      detailRow("Uptime", s.uptime) +
+      detailRow("Tin nhắn đã nhận", s.messages) +
+      detailRow("Lệnh đã xử lý", s.commands) +
+      detailRow("Lỗi gửi tin", s.send_errors) +
+      detailRow("RAM tiến trình", s.ram_kb ? (Math.round(s.ram_kb / 1024) + " MB") : "— (chỉ đo được trên Linux)");
+    $("#databaseDetails").innerHTML =
+      detailRow("Backend", s.store_backend) +
+      detailRow("Trạng thái", "Đang chạy");
+    const top = s.top_commands || [];
+    $("#latencyBody").innerHTML = top.length ? top.map(c =>
+      '<tr><td><code>/' + esc(c.name) + '</code></td><td>' + c.count + '</td><td>' + c.avg_ms + ' ms</td><td>' + c.last_ms + ' ms</td></tr>'
+    ).join("") : '<tr><td colspan="4"><div class="empty-state">Chưa có dữ liệu — chạy vài lệnh rồi quay lại.</div></td></tr>';
+    $("#auditLog").textContent = (logs.lines || []).join("\n") || "Chưa có nhật ký.";
+  }catch(e){ $("#systemDetails").innerHTML = '<div class="empty-state">Không tải được: ' + esc(e.message) + '</div>'; }
+}
+$("#reloadSystem").addEventListener("click", loadSystem);
+$("#reloadAudit").addEventListener("click", async () => {
+  const logs = await api("/panel/api/logs?lines=100");
+  $("#auditLog").textContent = (logs.lines || []).join("\n") || "Chưa có nhật ký.";
+});
+
+// Tự làm mới mục Tổng quan mỗi 15 giây khi đang mở.
+setInterval(() => { if (currentView === "overview") loadOverview(); }, 15000);
+showView("overview");
+</script>
+</body>
+</html>
