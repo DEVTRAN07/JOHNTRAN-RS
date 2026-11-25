@@ -742,7 +742,7 @@ async function handleSoloBotText({ api, event, Users, session }) {
     await finishSoloTimeout(api, event, session);
     return true;
   }
-  if (!prepared.current || prepared.processing) return true;
+  if (!prepared.current || (prepared.processing && !prepared.claimed)) return true;
   if (prepared.code === "NOT_TURN") return true;
   if (prepared.code === "INVALID_PHRASE") {
     if (!session.invalidPhraseNoticeSent) {
