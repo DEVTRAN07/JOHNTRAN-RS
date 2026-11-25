@@ -20,7 +20,7 @@ const COMMAND_GATE_RESULTS = Object.freeze({
   5: Object.freeze({ kind: "group-denied", denied: GROUP_DENIED_MESSAGES[3] })
 });
 
-function requireRustPermission(operation, args = []) {
+function requireRust(operation, args = []) {
   const result = nativeCore.tryPermissionPolicyOperation(operation, args);
   if (!result?.used) {
     const status = nativeCore.getPermissionPolicyDiagnostics?.() || {};

@@ -147,7 +147,7 @@ test("Rust group-state helpers handle empty and malformed collections safely", t
 test("bot group-key classifier continues to distinguish owner, deputy, member and unknown", () => {
   assert.equal(botGroupKey.classifyBotGroupRole({ creatorId: "bot", adminIds: [] }, "bot"), "owner");
   assert.equal(botGroupKey.classifyBotGroupRole({ creatorId: "owner", adminIds: ["bot"] }, "bot"), "deputy");
-  assert.equal(botGroupKey.classifyBotRole ? botGroupKey.classifyBotRole({ creatorId: "owner", adminIds: ["admin"] }, "bot") : botGroupKey.classifyBotGroupRole({ creatorId: "owner", adminIds: ["admin"] }, "bot"), "member");
+  assert.equal(botGroupKey.classifyBotGroupRole({ creatorId: "owner", adminIds: ["admin"] }, "bot"), "member");
   assert.equal(botGroupKey.classifyBotGroupRole({ creatorId: "owner" }, "bot"), "unknown");
   assert.equal(botGroupKey.classifyBotGroupRole(null, "bot"), "unknown");
 });

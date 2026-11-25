@@ -55,19 +55,17 @@ class SlidingWindowLimiter {
 
   allow(key, now = Date.now()) {
     if (key === undefined || key === null || key === "") return false;
-    const timestamp = Number(now);
-    if (!Number.isFinite(timestamp) || timestamp < 0) {
+    if (typeof now !== "number" || !Number.isFinite(now) || now < 0) {
       throw new TypeError("rate limiter timestamp must be a finite non-negative number");
     }
-    return Boolean(this._native.allow(String(key), timestamp));
+    return Boolean(this._native.allow(String(key), now));
   }
 
   prune(now = Date.now(), force = false) {
-    const timestamp = Number(now);
-    if (!Number.isFinite(timestamp) || timestamp < 0) {
+    if (typeof now !== "number" || !Number.isFinite(now) || now < 0) {
       throw new TypeError("rate limiter prune timestamp must be a finite non-negative number");
     }
-    this._native.prune(timestamp, Boolean(force));
+    this._native.prune(now, Boolean(force));
   }
 
   clear() {
