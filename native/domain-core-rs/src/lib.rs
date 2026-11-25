@@ -4240,7 +4240,7 @@ mod native_event_registry_manager_tests {
                 {"owner":5,"key":"broken","hasRun":false,"types":["message"],"allowCommandMessages":true}
             ],
             "commands": [
-                {"owner":0,"key":"anti","hasHandleEvent":true,"eventTypes":["message","reaction"],"allowCommandMessages":true},
+                {"owner":0,"key":"anti","hasHandleEvent":true,"eventTypes":["message","undo","reaction","group_event"],"allowCommandMessages":true},
                 {"owner":1,"key":"noitu","hasHandleEvent":true,"eventTypes":["message"],"allowCommandMessages":true},
                 {"owner":2,"key":"tlmn","hasHandleEvent":true,"eventTypes":null,"allowCommandMessages":true},
                 {"owner":3,"key":"custom-command","hasHandleEvent":true,"eventTypes":["message"],"allowCommandMessages":true},
