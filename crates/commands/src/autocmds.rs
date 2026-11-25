@@ -1,0 +1,2167 @@
+//! Nhóm lệnh tự động / spam — port từ plugins/commands/*.js sang hàm Rust
+//! in-process (không spawn binary mỗi lệnh).
+//!
+//! Đã port xong (logic thuần, chỉ dùng std + serde_json + reqwest + rand):
+//!   - spam        (alias sp, chui, tag)     — plugins/commands/spam.js
+//!   - spamsticker (alias sst, sticker)      — plugins/commands/spamsticker.js
+//!   - stk                                   — plugins/commands/stk.js
+//!                                              → core/stk/command.js
+//!   - autodown    (alias autodl)            — plugins/commands/autodown.js
+//!                                              (chỉ phần lệnh `run`)
+//!   - autosend                              — plugins/commands/autosend.js
+//!                                              (chỉ phần lệnh `run`)
+//!
+//! Không port đợt này (ghi rõ trong báo cáo cho main chat):
+//!   - delmsg / autokick — cần pipeline event message/undo/group_event
+//!     (phase sau, như đã định).
+//!   - noitu / sam / tlmn — worker game đang làm.
+//!   - `autodown.handleEvent` (pipeline tự tải media khi có link) và
+//!     `autosend.onLoad` (tick gửi 1 tin/giờ) — cần pipeline event +
+//!     scheduler, phase sau. File này chỉ port phần LỆNH (on/off/status/
+//!     test) và giữ nguyên toàn bộ câu trả lời + bảng tin nhắn theo giờ.
+//!
+//! Thiết kế (theo mẫu đã có trong crate — admin.rs `AdminStep`,
+//! music.rs hàm thuần — chứ KHÔNG theo `CmdCtx`/`CmdReply` trong lib.rs,
+//! vì `CmdReply` chỉ có Text/Attachment/None, không biểu diễn được:
+//! job spam chạy nền theo thời gian, bước build kho sticker rồi mới chạy,
+//! bước ghi cờ vào ThreadData, hay bước xử lý stk qua service Discord).
+//! Các hàm ở đây là logic thuần, KHÔNG gọi trực tiếp Zalo API / store /
+//! config. Chúng trả về [`AutoStep`] — bước tiếp theo mà router (router,
+//! nơi duy nhất chạm API/store/config) phải thực hiện rồi gửi trả lời.
+//! Mọi câu trả lời giữ nguyên từng chữ như bản JS.
+//!
+//! Việc còn kẹt, cần worker khác làm (không bịa API):
+//!   1. zalo chưa có wrapper `send_sticker` (spamsticker gọi
+//!      `api.sendSticker({id, cateId, type})`) và chưa có cách gửi kèm
+//!      mention (spam build text kèm mentions pos/uid/len; hiện
+//!      `ZaloBot::send_message` chỉ nhận text thuần) — cần wrapper mới
+//!      (upstream `send_message_options` đã có `mention_info`).
+//!   2. zalo chưa có wrapper `get_sticker_category_detail` (kho
+//!      sticker của spamsticker gọi `api.getStickerCategoryDetail(cateId)`).
+//!   3. `ThreadData` (store) chưa có cờ `autodown` (JS lưu object
+//!      `{enabled: bool}` hoặc `true`), `auto_send: bool`,
+//!      `auto_send_hour: String` — lệnh autodown/autosend trả về bước
+//!      [`AutoStep::SetThreadFlag`] / [`AutoStep::SetAutosendThenReply`]
+//!      để router/store áp dụng khi field đã có.
+//!   4. Lệnh stk: bước [`AutoStep::ProcessStk`] cần service xử lý Discord
+//!      decoration (tải khung từ GitHub raw, ghép avatar + khung, gửi
+//!      custom sticker qua `api.sendCustomStickerUrl`) — tức là port
+//!      core/stkDiscordService.js (1135 dòng, dùng canvas) sang Rust,
+//!      chưa có worker nào làm.
+//!   5. Router cần bộ chạy serial job (tương đương core/serialJob.js:
+//!      1 job/thread, `times=0` = không giới hạn, dừng bằng off, đếm
+//!      `count`, gửi text hoàn thành/lỗi khi job kết thúc) + kho sticker
+//!      có TTL 30 phút cho spamsticker.
+
+use crate::Mention;
+use rand::seq::SliceRandom;
+use rand::Rng;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// ===========================================================================
+// Helper dùng chung
+// ===========================================================================
+
+/// `parseInt(s, 10)` của JS: dấu trừ tùy ý + các chữ số đầu chuỗi.
+/// Khác `str::parse`: "5abc" → 5, "" → None, "abc" → None.
+pub fn js_parse_int(s: &str) -> Option<i64> {
+    let s = s.trim_start();
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let v: i64 = digits.parse().ok()?;
+    Some(if neg { -v } else { v })
+}
+
+/// `parseFloat(s)` của JS: số thực ở đầu chuỗi ("1.5x" → 1.5).
+pub fn js_parse_float(s: &str) -> Option<f64> {
+    let s = s.trim_start();
+    let end: usize;
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        i += 1;
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    while i < b.len() {
+        match b[i] {
+            b'0'..=b'9' => {
+                seen_digit = true;
+                i += 1;
+            }
+            b'.' if !seen_dot => {
+                seen_dot = true;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    end = i;
+    if !seen_digit {
+        return None;
+    }
+    s[..end].parse::<f64>().ok()
+}
+
+/// Hiển thị delay mili-giây theo giây như JS (`delay / 1000`):
+/// 1500 → "1.5", 1000 → "1", 300 → "0.3".
+pub fn fmt_delay_secs(delay_ms: u64) -> String {
+    if delay_ms % 1000 == 0 {
+        return format!("{}", delay_ms / 1000);
+    }
+    let mut s = format!("{:.3}", delay_ms as f64 / 1000.0);
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    s
+}
+
+/// Giờ Việt Nam (Asia/Ho_Chi_Minh = UTC+7 cố định, không DST), tính từ
+/// unix timestamp — không cần crate chrono.
+pub fn vn_parts_at(unix_secs: u64) -> (i32, u32, u32, u32, u32) {
+    let local = unix_secs + 7 * 3600;
+    let days = (local / 86_400) as i64;
+    let secs_of_day = local % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    (
+        y,
+        m,
+        d,
+        (secs_of_day / 3600) as u32,
+        ((secs_of_day % 3600) / 60) as u32,
+    )
+}
+
+/// Thuật toán civil-from-days (Howard Hinnant): số ngày kể từ epoch
+/// 1970-01-01 → (năm, tháng, ngày).
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y } as i32, m, d)
+}
+
+pub fn vn_now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ===========================================================================
+// Bước tiếp theo cho router (`AutoStep`, theo mẫu `AdminStep`)
+// ===========================================================================
+
+/// Một bước của lệnh tự động/spam: text cần gửi + hiệu ứng router phải làm.
+/// Thứ tự: router gửi `reply` trước (nếu có), rồi mới làm `effect`,
+/// trừ các bước ghi rõ "ghi ... rồi gửi" thì làm hiệu ứng trước.
+#[derive(Debug, Clone)]
+pub enum AutoStep {
+    /// Chỉ gửi text, xong việc.
+    Reply(String),
+    /// Gửi text kèm 1 file đính kèm (đường dẫn file đã có sẵn).
+    ReplyWithAttachment { text: String, file: PathBuf },
+    /// Dừng job spam đang chạy của thread này. Router tự tra job rồi
+    /// format text bằng [`spam_stop_text`] / [`spam_no_job_text`].
+    StopSpamJob,
+    /// Dừng job spam sticker đang chạy của thread này. Router tự tra job
+    /// rồi format text bằng [`sticker_stop_text`] / [`sticker_no_job_text`].
+    StopStickerJob,
+    /// Chạy job spam tin nhắn: router gửi `start_text` trước, rồi lặp:
+    /// mỗi tick chọn câu (`custom_message` nếu có, không thì 1 câu ngẫu
+    /// nhiên trong `sentence_pool`), dựng text kèm mention bằng
+    /// [`build_spam_text`], gửi, đếm, đợi `delay_ms`; `times == 0` là
+    /// không giới hạn (dừng bằng /spam off). Kết thúc: gửi
+    /// [`spam_complete_text`] (hoặc [`spam_error_text`] khi lỗi).
+    StartSpamJob {
+        targets: Vec<String>,
+        custom_message: Option<String>,
+        sentence_pool: Vec<String>,
+        times: i64,
+        times_text: String,
+        delay_ms: u64,
+        start_text: String,
+    },
+    /// Chạy job spam sticker: router gửi `start_text` trước, rồi lặp mỗi
+    /// 1200ms: chọn ngẫu nhiên 1 sticker trong `pool` rồi gửi qua
+    /// `sendSticker` (cần wrapper zalo, xem mục 1 đầu file);
+    /// `times == 0` là không giới hạn. Kết thúc: gửi
+    /// [`sticker_complete_text`] (hoặc [`sticker_error_text`] khi lỗi).
+    StartStickerJob {
+        pool: Vec<StickerRef>,
+        times: i64,
+        times_text: String,
+        start_text: String,
+    },
+    /// Cần (nạp lại) kho sticker trước khi làm tiếp. Router build kho
+    /// (fetch catalog từ [`STICKER_STORE_URL`] + gọi
+    /// `getStickerCategoryDetail` từng bộ, lọc bằng
+    /// [`is_effect_sticker`]) rồi gọi lại hàm tương ứng:
+    /// Test → [`spamsticker_test_text`], Reload → [`spamsticker_reload_text`],
+    /// Start → [`spamsticker_start_with_pool`].
+    NeedStickerPool { action: StickerPoolAction },
+    /// Ghi 1 cờ vào ThreadData của thread rồi thôi (không gửi gì thêm).
+    /// `key` là tên field trong ThreadData, `value` là giá trị JSON.
+    /// Router/store áp dụng khi field đã có trong `ThreadData`
+    /// (xem mục 3 đầu file).
+    SetThreadFlag { key: &'static str, value: Value },
+    /// Ghi 1 cờ vào ThreadData rồi gửi text.
+    SetThreadFlagThenReply {
+        key: &'static str,
+        value: Value,
+        text: String,
+    },
+    /// Bật/tắt autosend: ghi `auto_send` (+ `auto_send_hour` khi bật)
+    /// vào ThreadData rồi gửi `text`; nếu `immediate` có giá trị thì
+    /// gửi thêm 1 tin chào mừng ngay sau đó (kèm GIF nếu tải được —
+    /// `gif_url` là URL ngẫu nhiên trong assets/autosend.json, tải lỗi
+    /// thì chỉ gửi text như JS).
+    SetAutosendThenReply {
+        enabled: bool,
+        hour_key: Option<String>,
+        text: String,
+        immediate: Option<AutosendSend>,
+    },
+    /// Gửi menu khung Discord: router tải ảnh menu từ `menu_url`
+    /// (GitHub raw) về file tạm rồi gửi kèm `text`.
+    SendStkMenu { text: String, menu_url: String },
+    /// Tạo sticker Discord khung `decoration_id`: router resolve nguồn
+    /// media (URL ảnh/sticker/video được reply, hoặc avatar Zalo của
+    /// người gửi lệnh nếu không reply media), rồi xử lý qua service
+    /// Discord decoration (tải khung, ghép ảnh, gửi custom sticker —
+    /// xem mục 4 đầu file).
+    ProcessStk { decoration_id: u32 },
+}
+
+/// Hành động cần kho sticker của spamsticker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickerPoolAction {
+    /// Kiểm tra nguồn (không spam).
+    Test,
+    /// Nạp lại kho.
+    Reload,
+    /// Bật spam sticker, `times_arg` là args[1] thô (None = không nhập).
+    Start { times_arg: Option<i64> },
+}
+
+/// 1 tin autosend gửi ngay (khi bật lần đầu): text + URL GIF trang trí
+/// (tùy chọn — tải lỗi thì chỉ gửi text).
+#[derive(Debug, Clone)]
+pub struct AutosendSend {
+    pub text: String,
+    pub gif_url: Option<String>,
+}
+
+// ===========================================================================
+// spam — plugins/commands/spam.js
+// ===========================================================================
+
+pub const SPAM_NAME: &str = "spam";
+pub const SPAM_ALIASES: &[&str] = &["sp", "chui", "tag"];
+pub const SPAM_ROLE: u8 = 2;
+pub const SPAM_COOLDOWN_SECS: u64 = 5;
+pub const SPAM_DEFAULT_TIMES: i64 = 20;
+pub const SPAM_MAX_TIMES: i64 = 500;
+pub const SPAM_DEFAULT_DELAY_MS: u64 = 1500;
+
+/// Kết quả tách tham số /spam (port y hệt `parseArgs` trong spam.js).
+#[derive(Debug, Clone, Default)]
+pub struct SpamArgs {
+    /// UID mục tiêu (10+ chữ số, không trùng).
+    pub targets: Vec<String>,
+    /// Ngôn ngữ đã chọn (tên file trong assets/spam/, chữ thường).
+    pub langs: Vec<String>,
+    /// Nội dung tự gõ (rỗng = lấy câu ngẫu nhiên trong folder).
+    pub message: String,
+    /// Số lần gửi (0 = không giới hạn).
+    pub times: i64,
+    /// Khoảng cách giữa 2 lần gửi (ms).
+    pub delay_ms: u64,
+}
+
+/// Tách tham số /spam: @tag/uid | ngôn ngữ | nội dung | -t | -d.
+/// `known_langs` là tên các ngôn ngữ đã nạp (chữ thường).
+pub fn parse_spam_args(args: &[String], known_langs: &[String]) -> SpamArgs {
+    let mut out = SpamArgs {
+        times: SPAM_DEFAULT_TIMES,
+        delay_ms: SPAM_DEFAULT_DELAY_MS,
+        ..Default::default()
+    };
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let lower = arg.to_lowercase();
+        if lower == "-t" && i + 1 < args.len() {
+            let t = js_parse_int(&args[i + 1]);
+            out.times = match t {
+                Some(v) if v >= 0 => v.min(SPAM_MAX_TIMES),
+                _ => SPAM_DEFAULT_TIMES,
+            };
+            i += 2;
+            continue;
+        }
+        if lower == "-d" && i + 1 < args.len() {
+            let d = js_parse_float(&args[i + 1]);
+            let secs = match d {
+                Some(v) if v.is_finite() && v > 0.0 => v,
+                _ => SPAM_DEFAULT_DELAY_MS as f64 / 1000.0,
+            };
+            let clamped = secs.clamp(0.3, 30.0);
+            out.delay_ms = (clamped * 1000.0) as u64;
+            i += 2;
+            continue;
+        }
+        // UID (10+ số) hoặc ngôn ngữ (tên file tồn tại).
+        if arg.len() >= 10 && arg.chars().all(|c| c.is_ascii_digit()) {
+            if !out.targets.contains(arg) {
+                out.targets.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if known_langs.iter().any(|l| l == &lower) {
+            if !out.langs.contains(&lower) {
+                out.langs.push(lower);
+            }
+            i += 1;
+            continue;
+        }
+        rest.push(arg.clone());
+        i += 1;
+    }
+    out.message = rest.join(" ").trim().to_string();
+    out
+}
+
+/// Nạp ngôn từ spam từ folder (port y hệt `loadWords` trong spam.js):
+/// mỗi file `.txt` = 1 ngôn ngữ, mỗi dòng (bỏ trống + dòng `#`) = 1 câu.
+///
+/// QUIRK giữ nguyên như JS: folder assets/spam/ chứa cả `badwords.txt`
+/// (từ cấm cho event guard) nên nó cũng bị nạp thành ngôn ngữ tên
+/// "badwords" — JS làm vậy nên bản Rust giữ y hệt, không loại trừ riêng.
+pub fn load_spam_words(dir: &Path) -> HashMap<String, Vec<String>> {
+    let mut loaded: HashMap<String, Vec<String>> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return loaded;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".txt") {
+            continue;
+        }
+        let lang = name.trim_end_matches(".txt").to_lowercase();
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let lines: Vec<String> = content
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|t| !t.is_empty() && !t.starts_with('#'))
+            .collect();
+        if !lines.is_empty() {
+            loaded.insert(lang, lines);
+        }
+    }
+    loaded
+}
+
+/// Tên các ngôn ngữ đã nạp, xếp theo thứ tự chữ cái (ổn định để hiển
+/// thị — JS dùng thứ tự đọc folder, thực tế cũng gần như xếp chữ cái).
+pub fn spam_lang_names(words: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut names: Vec<String> = words.keys().cloned().collect();
+    names.sort();
+    names
+}
+
+fn spam_total_sentences(words: &HashMap<String, Vec<String>>) -> usize {
+    words.values().map(|v| v.len()).sum()
+}
+
+/// Chọn 1 câu ngẫu nhiên (port y hệt `pickSentence` trong spam.js):
+/// chọn ngôn ngữ trước rồi chọn câu → đều nhau giữa các ngôn ngữ.
+/// `langs` rỗng = lấy ngẫu nhiên tất cả ngôn ngữ.
+pub fn pick_sentence(
+    words: &HashMap<String, Vec<String>>,
+    langs: &[String],
+) -> Option<String> {
+    let mut rng = rand::thread_rng();
+    let chosen: Vec<&String> = if langs.is_empty() {
+        words.keys().collect()
+    } else {
+        langs.iter().filter(|l| words.contains_key(*l)).collect()
+    };
+    if chosen.is_empty() {
+        return None;
+    }
+    let lang = chosen[rng.gen_range(0..chosen.len())];
+    let pool = words.get(lang)?;
+    pool.choose(&mut rng).cloned()
+}
+
+/// Dựng text tin spam kèm mention (port y hệt `buildText` trong spam.js):
+/// "@." cho mỗi mục tiêu rồi " {message}". pos/len tính theo độ dài
+/// chuỗi trước khi thêm nội dung (phần đầu toàn ký tự ASCII nên pos theo
+/// byte = theo ký tự = theo UTF-16 code unit như JS).
+pub fn build_spam_text(targets: &[String], message: &str) -> (String, Vec<Mention>) {
+    let mut text = String::new();
+    let mut mentions = Vec::new();
+    for uid in targets {
+        let pos = text.len();
+        let name = "@.";
+        text.push_str(name);
+        mentions.push(Mention {
+            // Mention GỬI ĐI (khác mention nhận vào từ event): Zalo chỉ cần
+            // pos/uid/len để tag, không cần tên hiển thị nên `name` để rỗng.
+            // Dùng chung kiểu đầy đủ `crate::Mention` thay vì struct riêng.
+            uid: uid.clone(),
+            name: String::new(),
+            pos,
+            len: name.len(),
+        });
+    }
+    text.push(' ');
+    text.push_str(message);
+    (text, mentions)
+}
+
+/// Text khi dừng spam (router tra job đang chạy để lấy count).
+pub fn spam_stop_text(count: i64, times_text: &str) -> String {
+    format!("✅ Đã dừng spam (đã gửi {count}/{times_text}).")
+}
+
+/// Text khi không có spam nào đang chạy.
+pub fn spam_no_job_text() -> String {
+    "❌ Không có spam nào đang chạy.".to_string()
+}
+
+/// Text khi job spam chạy xong.
+pub fn spam_complete_text(count: i64) -> String {
+    format!("✅ Đã spam xong {count} lần.")
+}
+
+/// Text khi job spam lỗi giữa chừng.
+pub fn spam_error_text() -> String {
+    "❌ Lỗi khi gửi tin nhắn.".to_string()
+}
+
+fn spam_usage_text(prefix: &str, lang_list: &str) -> String {
+    format!(
+        "⚠️ Cách dùng:\n\
+         {prefix}spam <@tag|uid> [ngôn ngữ] [tin nhắn] [-t n] [-d s]\n\
+         {prefix}spam off — dừng\n\
+         {prefix}spam reload — nạp lại ngôn ngữ\n\
+         {prefix}spam list — xem ngôn ngữ\n\
+         \n\
+         🌐 Ngôn ngữ: {lang_list} (bỏ trống = tất cả)\n\
+         📌 Ví dụ:\n\
+         • /spam @bạn → 20 lần, câu ngẫu nhiên mọi ngôn ngữ\n\
+         • /spam @bạn en → chỉ tiếng Anh\n\
+         • /spam @bạn vi en → pha tiếng Việt + Anh\n\
+         • /spam @bạn Xin chào -t 5 -d 1 → nội dung tự gõ\n\
+         • /spam @bạn -t 0 → không giới hạn (dừng bằng /spam off)"
+    )
+}
+
+/// Chạy lệnh /spam: trả về bước tiếp theo cho router.
+/// - `mentions`: UID được tag trong tin nhắn gọi lệnh (router rút từ
+///   event thô, tương đương `data.mentions` của JS).
+/// - `spam_dir`: folder assets/spam (ngôn từ nạp từ đây).
+/// - `is_running`: có job spam đang chạy trong thread này không (router
+///   tra bảng job của nó — JS tra `running` Map).
+/// - `prefix`: prefix lệnh (vd "/").
+pub fn spam_plan(
+    args: &[String],
+    mentions: &[String],
+    prefix: &str,
+    spam_dir: &Path,
+    is_running: bool,
+) -> AutoStep {
+    let sub = args
+        .first()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+
+    // ===== TẮT =====
+    if sub == "off" || sub == "stop" {
+        return AutoStep::StopSpamJob;
+    }
+
+    // ===== NẠP LẠI NGÔN NGỮ =====
+    if sub == "reload" || sub == "load" {
+        let words = load_spam_words(spam_dir);
+        let total = spam_total_sentences(&words);
+        let names = spam_lang_names(&words);
+        if total > 0 {
+            return AutoStep::Reply(format!(
+                "✅ Đã nạp {total} câu / {} ngôn ngữ: {}",
+                names.len(),
+                names
+                    .iter()
+                    .map(|l| l.to_uppercase())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        return AutoStep::Reply(
+            "❌ Không đọc được câu nào trong assets/spam/ — kiểm tra folder.".to_string(),
+        );
+    }
+
+    // ===== XEM NGÔN NGỮ =====
+    if sub == "list" || sub == "lang" || sub == "langs" || sub == "info" {
+        let words = load_spam_words(spam_dir);
+        let names = spam_lang_names(&words);
+        let total = spam_total_sentences(&words);
+        let detail: Vec<String> = names
+            .iter()
+            .map(|l| format!("• {}: {} câu", l.to_uppercase(), words[l].len()))
+            .collect();
+        return AutoStep::Reply(format!(
+            "📚 NGÔN NGỮ SPAM ({total} câu)\n{}\n\n\
+             Cách dùng: {prefix}spam @bạn en (chỉ tiếng Anh)\n\
+             Hoặc: {prefix}spam @bạn vi en zh (nhiều ngôn ngữ)\n\
+             Không gõ ngôn ngữ = lấy ngẫu nhiên tất cả.",
+            detail.join("\n")
+        ));
+    }
+
+    // ===== Thu thập mục tiêu: tag trước, sau đó args =====
+    let words = load_spam_words(spam_dir);
+    let names = spam_lang_names(&words);
+    let mut targets: Vec<String> = Vec::new();
+    for uid in mentions {
+        if !targets.contains(uid) {
+            targets.push(uid.clone());
+        }
+    }
+    let opts = parse_spam_args(args, &names);
+    for t in &opts.targets {
+        if !targets.contains(t) {
+            targets.push(t.clone());
+        }
+    }
+
+    if targets.is_empty() {
+        let lang_list = names.join(" | ");
+        return AutoStep::Reply(spam_usage_text(prefix, &lang_list));
+    }
+
+    if is_running {
+        return AutoStep::Reply("⚠️ Spam đang chạy. Gõ /spam off để dừng.".to_string());
+    }
+
+    let using_folder = opts.message.is_empty();
+    if using_folder && names.is_empty() {
+        return AutoStep::Reply("❌ Không có câu spam nào trong assets/spam/.".to_string());
+    }
+
+    let times_text = if opts.times == 0 {
+        "∞".to_string()
+    } else {
+        opts.times.to_string()
+    };
+
+    // Kho câu cho job: ngôn ngữ đã chọn, hoặc tất cả nếu không chọn.
+    let sentence_pool: Vec<String> = if using_folder {
+        let langs: Vec<&String> = if opts.langs.is_empty() {
+            names.iter().collect()
+        } else {
+            opts.langs
+                .iter()
+                .filter(|l| words.contains_key(*l))
+                .collect()
+        };
+        let mut pool = Vec::new();
+        for l in langs {
+            if let Some(list) = words.get(l) {
+                pool.extend(list.iter().cloned());
+            }
+        }
+        pool
+    } else {
+        Vec::new()
+    };
+
+    let lang_text = if using_folder {
+        if opts.langs.is_empty() {
+            format!(
+                "câu ngẫu nhiên tất cả {} ngôn ngữ ({} câu)",
+                names.len(),
+                spam_total_sentences(&words)
+            )
+        } else {
+            let count: usize = opts
+                .langs
+                .iter()
+                .map(|l| words.get(l).map(|v| v.len()).unwrap_or(0))
+                .sum();
+            format!(
+                "ngôn ngữ: {} ({count} câu)",
+                opts.langs
+                    .iter()
+                    .map(|l| l.to_uppercase())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    } else {
+        String::new()
+    };
+
+    let start_text = format!(
+        "▶️ Bắt đầu spam {times_text} lần • mỗi {}s\n\
+         👥 {} người • {}\n\
+         Dừng: {prefix}spam off",
+        fmt_delay_secs(opts.delay_ms),
+        targets.len(),
+        if using_folder {
+            lang_text
+        } else {
+            format!("nội dung: {}", opts.message)
+        }
+    );
+
+    AutoStep::StartSpamJob {
+        targets,
+        custom_message: if using_folder {
+            None
+        } else {
+            Some(opts.message)
+        },
+        sentence_pool,
+        times: opts.times,
+        times_text,
+        delay_ms: opts.delay_ms,
+        start_text,
+    }
+}
+
+// ===========================================================================
+// spamsticker — plugins/commands/spamsticker.js
+// ===========================================================================
+
+pub const SPAMSTICKER_NAME: &str = "spamsticker";
+pub const SPAMSTICKER_ALIASES: &[&str] = &["sst", "sticker"];
+pub const SPAMSTICKER_ROLE: u8 = 2;
+pub const SPAMSTICKER_COOLDOWN_SECS: u64 = 5;
+pub const SPAMSTICKER_SEND_DELAY_MS: u64 = 1200;
+pub const SPAMSTICKER_MAX_TIMES: i64 = 500;
+pub const SPAMSTICKER_DEFAULT_TIMES: i64 = 100;
+/// Nguồn danh mục sticker (public, không cần login) — core/stickerStore.js.
+pub const STICKER_STORE_URL: &str = "https://stickers.zaloapp.com/sticker";
+/// Số bộ sticker quét mỗi lần nạp kho (quét hết 214 bộ rất lâu).
+pub const STICKER_MAX_CATES: usize = 24;
+/// Kho sticker có hạn 30 phút rồi phải nạp lại.
+pub const STICKER_POOL_TTL_MS: u64 = 30 * 60 * 1000;
+
+/// 1 sticker hiệu ứng trong kho (port từ core/stickerStore.js `build`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StickerRef {
+    pub id: String,
+    #[serde(rename = "cateId")]
+    pub cate_id: String,
+    #[serde(rename = "type")]
+    pub type_: i64,
+    #[serde(rename = "effectId")]
+    pub effect_id: i64,
+}
+
+/// Trạng thái kho sticker hiện tại (router giữ, truyền vào planner).
+#[derive(Debug, Clone, Default)]
+pub struct StickerPoolInfo {
+    /// Số sticker trong kho (0 = chưa nạp).
+    pub total: usize,
+    /// Kho còn hạn dùng không (nạp trong 30 phút gần nhất).
+    pub fresh: bool,
+    /// Log chi tiết lần nạp gần nhất (tối đa 5 dòng).
+    pub log: Vec<String>,
+}
+
+/// Sticker có hiệu ứng full màn hình không (port `isEffectSticker`):
+/// có field effectId thì effectId > 0; không có thì fallback theo type
+/// (sticker động type >= 1 cũng là loại nặng).
+pub fn is_effect_sticker(effect_id: Option<i64>, type_: i64) -> bool {
+    match effect_id {
+        Some(v) => v > 0,
+        None => type_ >= 1,
+    }
+}
+
+/// Nhận diện danh sách sticker từ nhiều shape trả về của API Zalo
+/// (port `extractStickers` trong core/stickerStore.js).
+pub fn extract_stickers(response: &Value) -> Vec<Value> {
+    if let Some(arr) = response.as_array() {
+        return arr.clone();
+    }
+    if !response.is_object() {
+        return Vec::new();
+    }
+    for key in ["stickers", "items", "data", "list", "result"] {
+        if let Some(v) = response.get(key) {
+            if let Some(arr) = v.as_array() {
+                return arr.clone();
+            }
+            if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                return items.clone();
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Lấy danh sách ID các bộ sticker từ catalog public
+/// (port `fetchCateIds` trong core/stickerStore.js). Router gọi hàm này
+/// rồi gọi `getStickerCategoryDetail` từng bộ qua Zalo API (chưa có
+/// wrapper trong zalo — xem mục 2 đầu file), lọc bằng
+/// [`is_effect_sticker`] để build kho.
+pub async fn fetch_sticker_catalog(
+    client: &reqwest::Client,
+) -> Result<Vec<String>, String> {
+    let res = client
+        .get(STICKER_STORE_URL)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    // Không dùng `Response::json` (cần feature `json` mà commands
+    // không bật — chỉ rustls-tls + gzip): đọc text rồi parse tay.
+    let body = res.text().await.map_err(|e| e.to_string())?;
+    let data: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let sets = data
+        .pointer("/value/all")
+        .or_else(|| data.pointer("/value/hot"))
+        .or_else(|| data.pointer("/value/popular"));
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(arr) = sets.and_then(|v| v.as_array()) {
+        for s in arr {
+            if let Some(id) = s.get("id").and_then(|x| x.as_str()) {
+                let id = id.to_string();
+                if !id.is_empty() && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Err("stickers.zaloapp.com không trả về bộ sticker nào".to_string());
+    }
+    Ok(ids)
+}
+
+/// Phân tích số lần spam sticker từ args[1] — port y hệt JS:
+/// `parseInt(args[1])`, NaN hoặc < 0 → 100; `wanted || 500` rồi kẹp
+/// tối đa 500; `wanted === 0` → không giới hạn (job.times = 0).
+/// Trả về (job_times, times_text): job_times = 0 nghĩa là vô hạn.
+pub fn parse_sticker_times(wanted: Option<i64>) -> (i64, String) {
+    match wanted {
+        None => (SPAMSTICKER_DEFAULT_TIMES, SPAMSTICKER_DEFAULT_TIMES.to_string()),
+        Some(w) if w < 0 => (
+            SPAMSTICKER_DEFAULT_TIMES,
+            SPAMSTICKER_DEFAULT_TIMES.to_string(),
+        ),
+        Some(0) => (0, "∞ (tới khi off)".to_string()),
+        Some(w) => {
+            let times = w.min(SPAMSTICKER_MAX_TIMES);
+            (times, times.to_string())
+        }
+    }
+}
+
+/// Text khi dừng spam sticker (router tra job đang chạy để lấy count).
+pub fn sticker_stop_text(count: i64, times_text: &str) -> String {
+    format!("✅ Đã dừng spam sticker (đã gửi {count}/{times_text}).")
+}
+
+/// Text khi không có spam sticker nào đang chạy.
+pub fn sticker_no_job_text() -> String {
+    "❌ Không có spam sticker nào đang chạy.".to_string()
+}
+
+/// Text khi job spam sticker chạy xong.
+pub fn sticker_complete_text(count: i64) -> String {
+    format!("✅ Đã spam xong {count} sticker hiệu ứng.")
+}
+
+/// Text khi job spam sticker lỗi giữa chừng (cắt tối đa 300 ký tự như JS).
+pub fn sticker_error_text(count: i64, times_text: &str, err: &str) -> String {
+    let msg = format!(
+        "❌ Lỗi khi gửi sticker (đã gửi {count}/{times_text}) — Zalo có thể đang chặn.\n{err}"
+    );
+    msg.chars().take(300).collect()
+}
+
+/// Text kiểm tra nguồn sticker (test): 3 sticker mẫu đầu kho.
+pub fn spamsticker_test_text(pool: &[StickerRef]) -> String {
+    let sample: Vec<String> = pool
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, s)| {
+            format!(
+                "{}. id={} cate={} type={} effect={}",
+                i + 1,
+                s.id,
+                s.cate_id.chars().take(10).collect::<String>(),
+                s.type_,
+                if s.effect_id != 0 {
+                    s.effect_id.to_string()
+                } else {
+                    "?".to_string()
+                }
+            )
+        })
+        .collect();
+    format!(
+        "✅ Nguồn sticker OK — {} sticker hiệu ứng\n{}\n\nGõ /spamsticker on để bắt đầu.",
+        pool.len(),
+        sample.join("\n")
+    )
+}
+
+/// Text xem kho sticker (list): tổng số + trạng thái + log lần nạp gần
+/// nhất khi kho rỗng (port y hệt nhánh list trong spamsticker.js).
+pub fn spamsticker_stats_text(info: &StickerPoolInfo) -> String {
+    let mut msg = format!(
+        "📦 Kho sticker hiệu ứng: {} sticker\nTrạng thái: {}",
+        info.total,
+        if info.fresh {
+            "sẵn sàng ✅"
+        } else {
+            "cần nạp lại (dùng /spamsticker reload)"
+        }
+    );
+    if info.total == 0 {
+        let log = if info.log.is_empty() {
+            "(chưa nạp)".to_string()
+        } else {
+            info.log.join("\n")
+        };
+        msg.push_str(&format!("\n\n🔎 Log nạp gần nhất:\n{log}"));
+    }
+    msg
+}
+
+/// Text nạp lại kho thành công.
+pub fn spamsticker_reload_text(pool_len: usize) -> String {
+    format!("✅ Đã nạp {pool_len} sticker hiệu ứng từ stickers.zaloapp.com.")
+}
+
+/// Text nạp kho thất bại.
+pub fn spamsticker_build_error_text(err: &str) -> String {
+    format!("❌ Nạp sticker thất bại: {err}")
+}
+
+/// Text nạp kho thất bại ở nhánh test.
+pub fn spamsticker_test_error_text(err: &str) -> String {
+    format!("❌ Không nạp được sticker: {err}")
+}
+
+fn spamsticker_usage_text(prefix: &str) -> String {
+    format!(
+        "⚠️ Cách dùng:\n\
+         {prefix}spamsticker on [số lần] — bật spam sticker hiệu ứng\n\
+         {prefix}spamsticker off — tắt\n\
+         {prefix}spamsticker list — xem kho sticker\n\
+         {prefix}spamsticker test — kiểm tra nguồn (không spam)\n\
+         {prefix}spamsticker reload — nạp lại kho\n\
+         \n\
+         Sticker hiệu ứng = loại bắn hiệu ứng full màn hình, gửi liên tiếp sẽ lag điện thoại."
+    )
+}
+
+/// Chạy lệnh /spamsticker: trả về bước tiếp theo cho router.
+/// - `pool`: trạng thái kho hiện tại (None = chưa từng nạp).
+/// - `is_running`: có job spam sticker đang chạy trong thread này không.
+/// Các nhánh test/reload/on trả về [`AutoStep::NeedStickerPool`] để
+/// router build kho rồi gọi lại [`spamsticker_start_with_pool`] /
+/// [`spamsticker_test_text`] / [`spamsticker_reload_text`].
+pub fn spamsticker_plan(
+    args: &[String],
+    prefix: &str,
+    is_running: bool,
+    pool: Option<&StickerPoolInfo>,
+) -> AutoStep {
+    let sub = args
+        .first()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+
+    // ===== TẮT =====
+    if sub == "off" || sub == "stop" {
+        return AutoStep::StopStickerJob;
+    }
+
+    // ===== KIỂM TRA NGUỒN (test 1 bộ, không spam) =====
+    if sub == "test" || sub == "check" {
+        return AutoStep::NeedStickerPool {
+            action: StickerPoolAction::Test,
+        };
+    }
+
+    // ===== XEM KHO =====
+    if sub == "list" || sub == "info" || sub == "stats" {
+        let info = pool.cloned().unwrap_or_default();
+        return AutoStep::Reply(spamsticker_stats_text(&info));
+    }
+
+    // ===== NẠP LẠI KHO =====
+    if sub == "reload" || sub == "load" {
+        return AutoStep::NeedStickerPool {
+            action: StickerPoolAction::Reload,
+        };
+    }
+
+    // ===== BẬT =====
+    if sub != "on" && sub != "start" && sub != "bat" {
+        return AutoStep::Reply(spamsticker_usage_text(prefix));
+    }
+
+    if is_running {
+        return AutoStep::Reply(
+            "⚠️ Spam sticker đang chạy trong nhóm này. Gõ /spamsticker off để dừng."
+                .to_string(),
+        );
+    }
+
+    let times_arg = args.get(1).and_then(|s| js_parse_int(s));
+    AutoStep::NeedStickerPool {
+        action: StickerPoolAction::Start { times_arg },
+    }
+}
+
+/// Sau khi router đã có kho sticker (build/ensure xong), gọi hàm này
+/// cho nhánh `on` để lấy bước chạy job (port phần BẬT trong spamsticker.js).
+/// Kho rỗng → trả text lỗi y hệt JS (throw trong `run()` của job).
+pub fn spamsticker_start_with_pool(
+    pool: &[StickerRef],
+    times_arg: Option<i64>,
+    prefix: &str,
+) -> AutoStep {
+    if pool.is_empty() {
+        return AutoStep::Reply(
+            "❌ Kho sticker rỗng — dùng /spamsticker reload.".to_string(),
+        );
+    }
+    let (times, times_text) = parse_sticker_times(times_arg);
+    let start_text = format!(
+        "▶️ Bắt đầu spam {times_text} sticker hiệu ứng (kho {} sticker).\nTắt: {prefix}spamsticker off",
+        pool.len()
+    );
+    AutoStep::StartStickerJob {
+        pool: pool.to_vec(),
+        times,
+        times_text,
+        start_text,
+    }
+}
+
+// ===========================================================================
+// stk — plugins/commands/stk.js → core/stk/command.js
+// (Discord avatar decoration — 200 khung)
+// ===========================================================================
+
+pub const STK_NAME: &str = "stk";
+pub const STK_ALIASES: &[&str] = &[];
+pub const STK_ROLE: u8 = 0;
+pub const STK_COOLDOWN_SECS: u64 = 0;
+/// Repo GitHub chứa ảnh khung + menu (core/stk/assets.js).
+/// JS cho phép override bằng env STK_DISCORD_RAW_BASE_URL.
+pub const STK_RAW_BASE_URL: &str =
+    "https://raw.githubusercontent.com/DEVTRAN07/Discord-decor/745a7ad1d155d03bda4466a92e52c3c578f279ab";
+
+/// 1 khung Discord trong catalog (core/data/stkDiscord200.json).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StkDecoration {
+    pub id: u32,
+    pub name: &'static str,
+    pub vi: &'static str,
+    pub file: &'static str,
+    pub icon: &'static str,
+}
+
+/// Tra khung theo số thứ tự 1–200 (port `getDecoration` trong
+/// core/stkDiscordService.js). Ngoài khoảng → None.
+pub fn stk_decoration(id: u32) -> Option<&'static StkDecoration> {
+    if !(1..=200).contains(&id) {
+        return None;
+    }
+    STK_CATALOG.get((id - 1) as usize)
+}
+
+/// URL ảnh khung trên GitHub raw (port `buildRawAssetUrl`).
+pub fn stk_frame_url(id: u32) -> Option<String> {
+    stk_decoration(id).map(|d| format!("{}/{}", STK_RAW_BASE_URL, d.file))
+}
+
+/// URL ảnh menu 200 khung trên GitHub raw.
+pub fn stk_menu_url() -> String {
+    format!("{STK_RAW_BASE_URL}/menu.jpg")
+}
+
+/// Kết quả tách tham số /stk (port y hệt `parseArguments`).
+#[derive(Debug, Clone, Default)]
+pub struct StkArgs {
+    /// Không tham số / menu / help / list → hiện menu.
+    pub menu: bool,
+    /// Số khung 1–200 (nếu hợp lệ).
+    pub decoration_id: Option<u32>,
+    /// Lỗi cú pháp (gửi kèm "⚠️ " như JS).
+    pub error: Option<String>,
+}
+
+/// Tách tham số /stk: không tham số → menu; 1 số 1–200 → khung đó.
+pub fn parse_stk_args(args: &[String]) -> StkArgs {
+    let tokens: Vec<String> = args
+        .iter()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect();
+
+    if tokens.is_empty()
+        || ["menu", "help", "list"].contains(&tokens[0].to_lowercase().as_str())
+    {
+        return StkArgs {
+            menu: true,
+            ..Default::default()
+        };
+    }
+
+    if tokens[0].to_lowercase() == "dis" {
+        return StkArgs {
+            error: Some(
+                "Cú pháp /stk dis đã bỏ. Dùng /stk để xem menu hoặc /stk 12 để tạo khung số 12."
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+    }
+
+    if tokens.len() != 1 || !is_stk_number(&tokens[0]) {
+        return StkArgs {
+            error: Some(
+                "Cú pháp: /stk để xem menu hoặc /stk <1-200> để tạo sticker.".to_string(),
+            ),
+            ..Default::default()
+        };
+    }
+
+    let decoration_id = tokens[0].parse::<u32>().unwrap_or(0);
+    if !(1..=200).contains(&decoration_id) {
+        return StkArgs {
+            decoration_id: Some(decoration_id),
+            error: Some(format!(
+                "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến 200."
+            )),
+            ..Default::default()
+        };
+    }
+
+    StkArgs {
+        decoration_id: Some(decoration_id),
+        ..Default::default()
+    }
+}
+
+/// Số 1–3 chữ số (regex JS /^\d{1,3}$/).
+fn is_stk_number(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 3 && s.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Text hướng dẫn /stk (port y hệt `helpText`).
+pub fn stk_help_text(prefix: &str) -> String {
+    format!(
+        "✨ DISCORD AVATAR DECORATION — 200 KHUNG ✨\n\
+         \n\
+         Xem danh sách khung: {prefix}stk\n\
+         1. Reply vào ảnh, sticker, GIF hoặc video.\n\
+         2. Gõ: {prefix}stk <1-200>\n\
+         \n\
+         Ví dụ: {prefix}stk 12\n\
+         Không reply media? Bot sẽ thử dùng avatar Zalo của người gửi lệnh."
+    )
+}
+
+/// Chạy lệnh /stk: trả về bước tiếp theo cho router.
+/// - Không tham số / menu / help / list → tải ảnh menu từ GitHub raw
+///   rồi gửi kèm text (lỗi tải → router gửi helpText + cảnh báo nguồn,
+///   dùng [`stk_menu_error_text`]).
+/// - Lỗi cú pháp → text "⚠️ ..." y hệt JS.
+/// - Khung hợp lệ → [`AutoStep::ProcessStk`] (router resolve media rồi
+///   xử lý qua service Discord — xem mục 4 đầu file).
+pub fn stk_plan(args: &[String], prefix: &str) -> AutoStep {
+    let options = parse_stk_args(args);
+    if options.menu {
+        return AutoStep::SendStkMenu {
+            text: "✨ AVATAR DECORATION — DISCORD (200 KHUNG) ✨".to_string(),
+            menu_url: stk_menu_url(),
+        };
+    }
+    if let Some(err) = options.error {
+        return AutoStep::Reply(format!("⚠️ {err}"));
+    }
+    if let Some(id) = options.decoration_id {
+        if stk_decoration(id).is_none() {
+            return AutoStep::Reply(format!("❌ Không tìm thấy khung #{id}."));
+        }
+        return AutoStep::ProcessStk { decoration_id: id };
+    }
+    AutoStep::Reply(stk_help_text(prefix))
+}
+
+/// Text khi không tải/gửi được menu Discord (port nhánh catch của
+/// `sendMenu` trong core/stk/command.js).
+pub fn stk_menu_error_text(prefix: &str, err: &str) -> String {
+    let err_short: String = err.chars().take(260).collect();
+    format!(
+        "{}\n\n⚠️ Không gửi được menu Discord từ kho raw GitHub.\nNguồn ảnh: {STK_RAW_BASE_URL}\nLỗi: {err_short}",
+        stk_help_text(prefix)
+    )
+}
+
+/// Text lỗi khi tạo sticker Discord thất bại (port nhánh catch của job
+/// trong core/stk/command.js). `error_id` là mã 8 ký tự router tự sinh,
+/// `stage` là giai đoạn lỗi, `details` là mô tả (cắt 280 ký tự).
+pub fn stk_process_error_text(
+    tag: &str,
+    error_id: &str,
+    stage: &str,
+    details: &str,
+) -> String {
+    let details_short: String = details.chars().take(280).collect();
+    format!(
+        "{tag}\n❌ Đã xảy ra lỗi khi tạo sticker Discord.\nMã lỗi: {error_id}\nGiai đoạn: {stage}\n{details_short}"
+    )
+}
+
+// ===========================================================================
+// autodown — plugins/commands/autodown.js (chỉ phần lệnh `run`)
+// ===========================================================================
+
+pub const AUTODOWN_NAME: &str = "autodown";
+pub const AUTODOWN_ALIASES: &[&str] = &["autodl"];
+pub const AUTODOWN_ROLE: u8 = 0;
+pub const AUTODOWN_COOLDOWN_SECS: u64 = 3;
+
+/// Cấu hình autodown (port `DEFAULTS` + `global.config.autodown`).
+/// Router truyền config đã gộp (mặc định dưới đây khi không có config).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AutodownConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_rate_max")]
+    pub rate_limit_max: u32,
+    #[serde(default = "default_rate_window_ms")]
+    pub rate_limit_window_ms: u64,
+    #[serde(default = "default_circuit_fail")]
+    pub circuit_fail_threshold: u32,
+    #[serde(default = "default_circuit_cooldown_ms")]
+    pub circuit_cooldown_ms: u64,
+    #[serde(default = "default_dedup_ttl_ms")]
+    pub url_dedup_ttl_ms: u64,
+    #[serde(default = "default_cache_ttl_ms")]
+    pub cache_ttl_ms: u64,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_downloads: u32,
+    #[serde(default = "default_max_video_mb")]
+    pub max_video_mb: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_rate_max() -> u32 {
+    5
+}
+fn default_rate_window_ms() -> u64 {
+    300_000
+}
+fn default_circuit_fail() -> u32 {
+    3
+}
+fn default_circuit_cooldown_ms() -> u64 {
+    600_000
+}
+fn default_dedup_ttl_ms() -> u64 {
+    120_000
+}
+fn default_cache_ttl_ms() -> u64 {
+    600_000
+}
+fn default_max_concurrent() -> u32 {
+    3
+}
+fn default_max_video_mb() -> u32 {
+    200
+}
+
+impl Default for AutodownConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rate_limit_max: 5,
+            rate_limit_window_ms: 300_000,
+            circuit_fail_threshold: 3,
+            circuit_cooldown_ms: 600_000,
+            url_dedup_ttl_ms: 120_000,
+            cache_ttl_ms: 600_000,
+            max_concurrent_downloads: 3,
+            max_video_mb: 200,
+        }
+    }
+}
+
+/// Trạng thái runtime của pipeline autodown (router giữ; pipeline
+/// `handleEvent` là phase sau nên ban đầu toàn 0/false).
+#[derive(Debug, Clone, Default)]
+pub struct AutodownStats {
+    pub active_downloads: u32,
+    /// Mạch nào đang mở: tiktok/youtube/meta/twitter/generic.
+    pub circuits_open: HashMap<String, bool>,
+}
+
+/// Text trạng thái /autodown (port y hệt nhánh status trong autodown.js).
+pub fn autodown_status_text(
+    group_enabled: bool,
+    cfg: &AutodownConfig,
+    stats: &AutodownStats,
+) -> String {
+    let circuits = ["tiktok", "youtube", "meta", "twitter", "generic"]
+        .iter()
+        .map(|p| {
+            let open = stats.circuits_open.get(*p).copied().unwrap_or(false);
+            format!("{p}:{}", if open { "OPEN" } else { "ok" })
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "📥 AutoDown status\n\
+         • Nhóm: {}\n\
+         • Global enabled: {}\n\
+         • Rate: {}/{}s\n\
+         • Circuit: fail {}, cooldown {}s\n\
+         • Cache TTL: {}s | Dedup: {}s\n\
+         • Max concurrent: {} | Max video: {}MB\n\
+         • Active downloads: {}\n\
+         • Circuits: {circuits}",
+        if group_enabled { "BẬT" } else { "TẮT" },
+        cfg.enabled,
+        cfg.rate_limit_max,
+        cfg.rate_limit_window_ms / 1000,
+        cfg.circuit_fail_threshold,
+        cfg.circuit_cooldown_ms / 1000,
+        cfg.cache_ttl_ms / 1000,
+        cfg.url_dedup_ttl_ms / 1000,
+        cfg.max_concurrent_downloads,
+        cfg.max_video_mb,
+        stats.active_downloads,
+    )
+}
+
+/// Chạy lệnh /autodown: trả về bước tiếp theo cho router.
+/// - `is_group`: chỉ dùng trong nhóm (JS check `type !== Group`).
+/// - `group_enabled`: cờ autodown hiện tại của nhóm (router đọc từ
+///   ThreadData — field chưa có, xem mục 3 đầu file; khi chưa có thì
+///   coi như TẮT như JS `threadData?.autodown` falsy).
+/// - `cfg`/`stats`: cấu hình + trạng thái runtime cho nhánh status.
+pub fn autodown_plan(
+    args: &[String],
+    prefix: &str,
+    is_group: bool,
+    group_enabled: bool,
+    cfg: &AutodownConfig,
+    stats: &AutodownStats,
+) -> AutoStep {
+    if !is_group {
+        return AutoStep::Reply("❌ /autodown chỉ dùng trong nhóm.".to_string());
+    }
+
+    let action = args
+        .first()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| "status".to_string());
+
+    if action == "on" || action == "off" {
+        let next = action == "on";
+        return AutoStep::SetThreadFlagThenReply {
+            key: "autodown",
+            value: json!({ "enabled": next }),
+            text: format!("✅ AutoDown đã {} cho nhóm này.", if next { "BẬT" } else { "TẮT" }),
+        };
+    }
+
+    if action == "status" {
+        return AutoStep::Reply(autodown_status_text(group_enabled, cfg, stats));
+    }
+
+    AutoStep::Reply(format!("Dùng: {prefix}autodown on|off|status"))
+}
+
+// ===========================================================================
+// autosend — plugins/commands/autosend.js (chỉ phần lệnh `run`)
+// ===========================================================================
+
+pub const AUTOSEND_NAME: &str = "autosend";
+pub const AUTOSEND_ALIASES: &[&str] = &[];
+pub const AUTOSEND_ROLE: u8 = 1;
+pub const AUTOSEND_COOLDOWN_SECS: u64 = 2;
+
+/// Câu theo giờ cố định (port y hệt `HOURLY_MESSAGES` trong autosend.js).
+/// Giờ không có trong bảng (1–5h sáng) → bot im lặng.
+pub const HOURLY_MESSAGES: &[(u32, &str)] = &[
+    (0, "Khuya ròi, chúc ai còn thức một đêm an yên nhé🌙 Ngủ ngon cả nhà😴"),
+    (6, "Chúc mọi người buổi sáng vui vẻ😉 Dậy sớm thành công rồi, cố lên nhé!💪"),
+    (7, "Buổi sáng đầy năng lượng nhaa các bạn😙 Đi học đi làm thôi nào!"),
+    (8, "Dậy đê ngủ như heo😒 Tính nướng tới bao giờ đây😠 Đi muộn giờ đó nha!"),
+    (9, "Sáng năng suất rồi đó mọi người☕ Tập trung làm việc nào!"),
+    (10, "Giờ làm việc chắc chắn rồi💼 Nhớ uống nước và nghỉ mắt nhé!"),
+    (11, "Sắp đến giờ nghỉ trưa rồi🍱 Cố gắng lên nha!"),
+    (12, "Chúc mọi người buổi trưa vui vẻ😋 Đừng bỏ bữa nhé!"),
+    (13, "Nghỉ trưa xíu rồi bắt đầu buổi chiều nha😇"),
+    (14, "Chúc mọi người buổi chiều vui vẻ🙌"),
+    (15, "Buổi chiều đầy năng lượng😼 Chiều làm gì thì làm nào!"),
+    (16, "Chiều rồi, xả stress thôi 🎉"),
+    (17, "Hết giờ làm rồi về nhà thôi mọi người 😎"),
+    (18, "Về nhà nhớ tắm rửa ăn uống nha 🚿🍚"),
+    (19, "Tối rồi, nghỉ ngơi đi mọi người 🥱"),
+    (20, "Tối nay có ai rảnh đi chơi hông nè? 😜"),
+    (21, "Nhớ ăn tối đầy đủ nhé, giữ sức khỏe 💪"),
+    (22, "Tối rồi, tắt điện thoại và đi ngủ thôi 📴🛌"),
+    (23, "Khuya rùi ngủ ngon nhé các bạn😇 Ngủ sớm cho da đẹp dáng xinh nha💤"),
+];
+
+/// Câu theo giờ (None = giờ im lặng 1–5h).
+pub fn hourly_message(hour: u32) -> Option<&'static str> {
+    HOURLY_MESSAGES
+        .iter()
+        .find(|(h, _)| *h == hour)
+        .map(|(_, m)| *m)
+}
+
+/// Khóa giờ đã gửi — "YYYY-MM-DD-HH" (port `hourKey`, giờ VN).
+pub fn autosend_hour_key_at(unix_secs: u64) -> String {
+    let (y, m, d, h, _) = vn_parts_at(unix_secs);
+    format!("{y:04}-{m:02}-{d:02}-{h:02}")
+}
+
+/// Tin nhắn tự động của giờ hiện tại (port `autoMessage`).
+/// None = giờ im lặng, không gửi.
+pub fn autosend_tick_message_at(unix_secs: u64) -> Option<String> {
+    let (_, _, _, h, min) = vn_parts_at(unix_secs);
+    let body = hourly_message(h)?;
+    Some(format!(
+        "➢ 𝐍𝐨𝐭𝐢𝐟𝐢𝐜𝐚𝐭𝐢𝐨𝐧 🏆\n\
+         ➝ Bây Giờ Là: {h:02}:{min:02}\n\
+         ➝ Đây Là Tin Nhắn Tự Động)\n\
+         ━━━━━━━━━━\n\
+         [ 𝗡𝗢̣̂𝗜 𝗗𝗨𝗡𝗚 ]  {body}"
+    ))
+}
+
+/// Tin nhắn gửi ngay khi bật autosend lần đầu (port nhánh bật trong run):
+/// tin theo giờ hiện tại, hoặc fallback khi giờ im lặng.
+pub fn autosend_welcome_message_at(unix_secs: u64) -> String {
+    if let Some(msg) = autosend_tick_message_at(unix_secs) {
+        return msg;
+    }
+    let mut rng = rand::thread_rng();
+    let body = HOURLY_MESSAGES
+        .choose(&mut rng)
+        .map(|(_, m)| *m)
+        .unwrap_or("");
+    format!(
+        "➢ 𝐍𝐨𝐭𝐢𝐟𝐢𝐜𝐚𝐭𝐢𝐨𝐧 🏆\n\
+         ➝ Đây Là Tin Nhắn Tự Động (1 tiếng/lần)\n\
+         ━━━━━━━━━━\n\
+         [ 𝗡𝗢̣̂𝗜 𝗗𝗨𝗡𝗚 ]  {body}"
+    )
+}
+
+/// Thời gian còn lại tới lần gửi kế tiếp, cho lệnh status
+/// (port `nextSendText`).
+pub fn autosend_next_send_text(last_hour_key: Option<&str>, now_unix_secs: u64) -> String {
+    let current = autosend_hour_key_at(now_unix_secs);
+    if last_hour_key == Some(current.as_str()) {
+        let (_, _, _, h, _) = vn_parts_at(now_unix_secs);
+        let next = (h + 1) % 24;
+        format!("đã gửi giờ {h} — lần kế tiếp: {next:02}:00")
+    } else {
+        "sắp gửi (trong vài phút tới)".to_string()
+    }
+}
+
+/// Trạng thái autosend của nhóm (router đọc từ ThreadData — field
+/// `auto_send` / `auto_send_hour` chưa có, xem mục 3 đầu file).
+#[derive(Debug, Clone, Default)]
+pub struct AutosendState {
+    pub enabled: bool,
+    pub last_hour_key: Option<String>,
+}
+
+/// Chạy lệnh /autosend: trả về bước tiếp theo cho router.
+/// - `is_group`: chỉ dùng trong nhóm (JS check `type === User`).
+/// - `state`: trạng thái hiện tại của nhóm.
+/// - `gif_urls`: URL GIF trang trí (assets/autosend.json, 64 gif imgur);
+///   router chọn 1 URL ngẫu nhiên khi gửi tin chào mừng — tải lỗi thì
+///   chỉ gửi text như JS.
+/// - `now_unix_secs`: thời gian hiện tại (giờ VN, để test được).
+pub fn autosend_plan(
+    args: &[String],
+    is_group: bool,
+    state: &AutosendState,
+    gif_urls: &[String],
+    now_unix_secs: u64,
+) -> AutoStep {
+    if !is_group {
+        return AutoStep::Reply("❌ Lệnh chỉ có thể dùng trong nhóm".to_string());
+    }
+
+    let action = args
+        .first()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+
+    // ===== TEST: gửi ngay 1 tin thử (không đợi 1 tiếng) =====
+    if action == "test" || action == "thu" {
+        if !state.enabled {
+            return AutoStep::Reply(
+                "⚠️ Nhóm này chưa bật autosend. Gõ `autosend on` trước đã.".to_string(),
+            );
+        }
+        return AutoStep::Reply(
+            "📩 Tin thử autosend\nNếu thấy tin này là tính năng hoạt động.".to_string(),
+        );
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("all") {
+        return AutoStep::Reply(
+            "❌ Không thể bật hàng loạt. Autosend chỉ bật/tắt trong từng nhóm: gõ `autosend on` / `autosend off` trong nhóm muốn điều khiển."
+                .to_string(),
+        );
+    }
+
+    // ===== STATUS =====
+    if action == "status" || action == "stt" {
+        let next = autosend_next_send_text(state.last_hour_key.as_deref(), now_unix_secs);
+        return AutoStep::Reply(format!(
+            "📩 Autosend nhóm này: {}\n⏱️ Nhịp gửi: 1 tiếng/lần — lần kế tiếp: {next}\nGõ autosend test để gửi tin thử ngay.",
+            if state.enabled {
+                "ĐANG BẬT ✅"
+            } else {
+                "ĐANG TẮT ❌"
+            }
+        ));
+    }
+
+    // ===== ON / OFF / toggle (không tham số → đảo trạng thái) =====
+    let status = if action == "on" || action == "off" {
+        action == "on"
+    } else {
+        !state.enabled
+    };
+
+    let text = format!(
+        "📩 Autosend đã được {} cho nhóm này.",
+        if status {
+            "bật ✅ (1 tiếng/lần)"
+        } else {
+            "tắt ❌"
+        }
+    );
+
+    // Bật xong gửi ngay 1 tin để người dùng THẤY nó chạy (lần đầu mỗi nhóm).
+    // Ghi giờ hiện tại là "đã gửi" — tick tự động gửi lại từ giờ kế tiếp.
+    if status && !state.enabled {
+        let gif_url = {
+            let mut rng = rand::thread_rng();
+            gif_urls.choose(&mut rng).cloned()
+        };
+        return AutoStep::SetAutosendThenReply {
+            enabled: true,
+            hour_key: Some(autosend_hour_key_at(now_unix_secs)),
+            text,
+            immediate: Some(AutosendSend {
+                text: autosend_welcome_message_at(now_unix_secs),
+                gif_url,
+            }),
+        };
+    }
+
+    AutoStep::SetAutosendThenReply {
+        enabled: status,
+        hour_key: if status {
+            Some(autosend_hour_key_at(now_unix_secs))
+        } else {
+            None
+        },
+        text,
+        immediate: None,
+    }
+}
+
+// ===========================================================================
+// Catalog 200 khung Discord (core/data/stkDiscord200.json)
+// ===========================================================================
+//
+// Bảng này được sinh từ file catalog gốc của JS — xem STK_CATALOG ở cuối
+// file. `stk_decoration(id)` tra theo số thứ tự 1–200.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn s(v: &str) -> String {
+        v.to_string()
+    }
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| s(x)).collect()
+    }
+
+    // ---------- helper JS-parse ----------
+    #[test]
+    fn js_parse_int_giong_js() {
+        assert_eq!(js_parse_int("5"), Some(5));
+        assert_eq!(js_parse_int("5abc"), Some(5));
+        assert_eq!(js_parse_int("-12x"), Some(-12));
+        assert_eq!(js_parse_int("abc"), None);
+        assert_eq!(js_parse_int(""), None);
+        assert_eq!(js_parse_int("0"), Some(0));
+    }
+
+    #[test]
+    fn js_parse_float_giong_js() {
+        assert_eq!(js_parse_float("1.5"), Some(1.5));
+        assert_eq!(js_parse_float("2x"), Some(2.0));
+        assert_eq!(js_parse_float("abc"), None);
+    }
+
+    #[test]
+    fn fmt_delay_secs_giong_js() {
+        assert_eq!(fmt_delay_secs(1500), "1.5");
+        assert_eq!(fmt_delay_secs(1000), "1");
+        assert_eq!(fmt_delay_secs(300), "0.3");
+        assert_eq!(fmt_delay_secs(1200), "1.2");
+        assert_eq!(fmt_delay_secs(30000), "30");
+    }
+
+    // ---------- giờ VN ----------
+    #[test]
+    fn vn_parts_utc_cong_7() {
+        // 2026-11-25 00:00:00 UTC = 07:00 giờ VN.
+        let (y, m, d, h, min) = vn_parts_at(1_795_564_800);
+        assert_eq!((y, m, d, h, min), (2026, 11, 25, 7, 0));
+        // 2026-11-25 17:00:00 UTC = 2026-11-26 00:00 giờ VN (qua ngày).
+        let (y, m, d, h, min) = vn_parts_at(1_795_626_000);
+        assert_eq!((y, m, d, h, min), (2026, 11, 26, 0, 0));
+    }
+
+    #[test]
+    fn autosend_hour_key_format() {
+        assert_eq!(autosend_hour_key_at(1_795_564_800), "2026-11-25-07");
+    }
+
+    // ---------- spam ----------
+    fn write_spam_dir() -> (tempfile_path::TempDir, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "jt_spam_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut f = std::fs::File::create(dir.join("vi.txt")).unwrap();
+        writeln!(f, "# chú thích\n\nCâu một\nCâu hai").unwrap();
+        let mut f = std::fs::File::create(dir.join("en.txt")).unwrap();
+        writeln!(f, "Hello world").unwrap();
+        (tempfile_path::TempDir(dir.clone()), dir)
+    }
+
+    // TempDir tự dọn khi drop (tránh phụ thuộc crate tempfile).
+    mod tempfile_path {
+        use std::path::PathBuf;
+        pub struct TempDir(pub PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn load_spam_words_bo_chu_thich_va_dong_trong() {
+        let (_guard, dir) = write_spam_dir();
+        let words = load_spam_words(&dir);
+        assert_eq!(words["vi"], vec!["Câu một", "Câu hai"]);
+        assert_eq!(words["en"], vec!["Hello world"]);
+    }
+
+    #[test]
+    fn parse_spam_args_day_du() {
+        let langs = vec![s("vi"), s("en"), s("zh")];
+        let a = parse_spam_args(
+            &args(&["1234567890", "vi", "en", "Xin", "chào", "-t", "5", "-d", "1"]),
+            &langs,
+        );
+        assert_eq!(a.targets, vec!["1234567890"]);
+        assert_eq!(a.langs, vec!["vi", "en"]);
+        assert_eq!(a.message, "Xin chào");
+        assert_eq!(a.times, 5);
+        assert_eq!(a.delay_ms, 1000);
+    }
+
+    #[test]
+    fn parse_spam_args_t0_va_gioi_han() {
+        let langs = vec![s("vi")];
+        let a = parse_spam_args(&args(&["-t", "0"]), &langs);
+        assert_eq!(a.times, 0); // 0 = không giới hạn
+        let a = parse_spam_args(&args(&["-t", "9999"]), &langs);
+        assert_eq!(a.times, 500); // kẹp tối đa 500
+        let a = parse_spam_args(&args(&["-t", "abc"]), &langs);
+        assert_eq!(a.times, 20); // sai → mặc định
+        let a = parse_spam_args(&args(&["-d", "0.1"]), &langs);
+        assert_eq!(a.delay_ms, 300); // kẹp tối thiểu 0.3s
+        let a = parse_spam_args(&args(&["-d", "99"]), &langs);
+        assert_eq!(a.delay_ms, 30_000); // kẹp tối đa 30s
+    }
+
+    #[test]
+    fn build_spam_text_mention_dung_pos() {
+        let (text, mentions) = build_spam_text(&[s("111"), s("222")], "hello");
+        assert_eq!(text, "@.@. hello");
+        assert_eq!(
+            mentions,
+            vec![
+                Mention {
+                    uid: s("111"),
+                    name: String::new(),
+                    pos: 0,
+                    len: 2
+                },
+                Mention {
+                    uid: s("222"),
+                    name: String::new(),
+                    pos: 2,
+                    len: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn spam_plan_usage_khi_khong_co_muc_tieu() {
+        let (_guard, dir) = write_spam_dir();
+        let step = spam_plan(&[], &[], "/", &dir, false);
+        match step {
+            AutoStep::Reply(t) => assert!(t.starts_with("⚠️ Cách dùng:")),
+            _ => panic!("mong Reply usage, got {step:?}"),
+        }
+    }
+
+    #[test]
+    fn spam_plan_off_tra_ve_stop() {
+        let (_guard, dir) = write_spam_dir();
+        let step = spam_plan(&args(&["off"]), &[], "/", &dir, false);
+        assert!(matches!(step, AutoStep::StopSpamJob));
+    }
+
+    #[test]
+    fn spam_plan_start_tao_job_dung_tham_so() {
+        let (_guard, dir) = write_spam_dir();
+        let step = spam_plan(&args(&["1234567890", "-t", "5"]), &[], "/", &dir, false);
+        match step {
+            AutoStep::StartSpamJob {
+                targets,
+                times,
+                delay_ms,
+                start_text,
+                ..
+            } => {
+                assert_eq!(targets, vec!["1234567890"]);
+                assert_eq!(times, 5);
+                assert_eq!(delay_ms, 1500);
+                assert!(start_text.contains("Bắt đầu spam 5 lần"));
+            }
+            _ => panic!("mong StartSpamJob, got {step:?}"),
+        }
+    }
+
+    #[test]
+    fn spam_plan_bao_dang_chay() {
+        let (_guard, dir) = write_spam_dir();
+        let step = spam_plan(&args(&["1234567890"]), &[], "/", &dir, true);
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("Spam đang chạy")),
+            _ => panic!("mong Reply đang chạy, got {step:?}"),
+        }
+    }
+
+    // ---------- spamsticker ----------
+    #[test]
+    fn parse_sticker_times_giong_js() {
+        assert_eq!(parse_sticker_times(None), (100, "100".to_string()));
+        assert_eq!(parse_sticker_times(Some(0)), (0, "∞ (tới khi off)".to_string()));
+        assert_eq!(parse_sticker_times(Some(5)), (5, "5".to_string()));
+        assert_eq!(parse_sticker_times(Some(600)), (500, "500".to_string()));
+        assert_eq!(parse_sticker_times(Some(-3)), (100, "100".to_string()));
+    }
+
+    #[test]
+    fn is_effect_sticker_giong_js() {
+        assert!(is_effect_sticker(Some(3), 0));
+        assert!(!is_effect_sticker(Some(0), 1));
+        assert!(is_effect_sticker(None, 1)); // fallback theo type
+        assert!(!is_effect_sticker(None, 0));
+    }
+
+    #[test]
+    fn extract_stickers_nhieu_shape() {
+        let v: Value = serde_json::json!({"data": {"items": [{"id": "1"}]}});
+        assert_eq!(extract_stickers(&v).len(), 1);
+        let v: Value = serde_json::json!([{"id": "1"}, {"id": "2"}]);
+        assert_eq!(extract_stickers(&v).len(), 2);
+        let v: Value = serde_json::json!({"stickers": []});
+        assert!(extract_stickers(&v).is_empty());
+    }
+
+    #[test]
+    fn spamsticker_plan_usage_va_off() {
+        let step = spamsticker_plan(&[], "/", false, None);
+        match step {
+            AutoStep::Reply(t) => assert!(t.starts_with("⚠️ Cách dùng:")),
+            _ => panic!("mong Reply usage, got {step:?}"),
+        }
+        let step = spamsticker_plan(&args(&["off"]), "/", false, None);
+        assert!(matches!(step, AutoStep::StopStickerJob));
+    }
+
+    #[test]
+    fn spamsticker_plan_list_khi_chua_nap() {
+        let step = spamsticker_plan(&args(&["list"]), "/", false, None);
+        match step {
+            AutoStep::Reply(t) => {
+                assert!(t.contains("0 sticker"));
+                assert!(t.contains("cần nạp lại"));
+                assert!(t.contains("(chưa nạp)"));
+            }
+            _ => panic!("mong Reply stats, got {step:?}"),
+        }
+    }
+
+    #[test]
+    fn spamsticker_start_with_pool_ok_va_rong() {
+        let pool = vec![StickerRef {
+            id: "1".to_string(),
+            cate_id: "abc".to_string(),
+            type_: 1,
+            effect_id: 5,
+        }];
+        let step = spamsticker_start_with_pool(&pool, Some(0), "/");
+        match step {
+            AutoStep::StartStickerJob {
+                times, times_text, ..
+            } => {
+                assert_eq!(times, 0);
+                assert_eq!(times_text, "∞ (tới khi off)");
+            }
+            _ => panic!("mong StartStickerJob, got {step:?}"),
+        }
+        let step = spamsticker_start_with_pool(&[], Some(5), "/");
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("Kho sticker rỗng")),
+            _ => panic!("mong Reply kho rỗng, got {step:?}"),
+        }
+    }
+
+    // ---------- stk ----------
+    #[test]
+    fn parse_stk_args_giong_js() {
+        let a = parse_stk_args(&[]);
+        assert!(a.menu && a.decoration_id.is_none() && a.error.is_none());
+        let a = parse_stk_args(&args(&["menu"]));
+        assert!(a.menu);
+        let a = parse_stk_args(&args(&["12"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert!(a.error.is_none());
+        let a = parse_stk_args(&args(&["0"]));
+        assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
+        let a = parse_stk_args(&args(&["201"]));
+        assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
+        let a = parse_stk_args(&args(&["dis"]));
+        assert!(a.error.as_deref().unwrap().contains("/stk dis đã bỏ"));
+        let a = parse_stk_args(&args(&["12", "34"]));
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+        let a = parse_stk_args(&args(&["abc"]));
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+    }
+
+    #[test]
+    fn stk_decoration_tra_dung_khung() {
+        let d = stk_decoration(1).expect("khung 1 phải có");
+        assert_eq!(d.id, 1);
+        assert_eq!(d.name, "Angry");
+        assert_eq!(d.file, "1_a_3c97a2d37f433a7913a1c7b7a735d000.png");
+        assert!(stk_decoration(200).is_some());
+        assert!(stk_decoration(201).is_none());
+        assert!(stk_decoration(0).is_none());
+        assert_eq!(STK_CATALOG.len(), 200);
+    }
+
+    #[test]
+    fn stk_plan_menu_va_loi() {
+        let step = stk_plan(&[], "/");
+        match step {
+            AutoStep::SendStkMenu { menu_url, .. } => {
+                assert!(menu_url.ends_with("/menu.jpg"));
+                assert!(menu_url.starts_with("https://raw.githubusercontent.com/"));
+            }
+            _ => panic!("mong SendStkMenu, got {step:?}"),
+        }
+        let step = stk_plan(&args(&["12"]), "/");
+        assert!(matches!(step, AutoStep::ProcessStk { decoration_id: 12 }));
+        let step = stk_plan(&args(&["999"]), "/");
+        match step {
+            AutoStep::Reply(t) => assert!(t.starts_with("⚠️ Khung #999 không tồn tại")),
+            _ => panic!("mong Reply lỗi, got {step:?}"),
+        }
+    }
+
+    // ---------- autodown ----------
+    #[test]
+    fn autodown_plan_on_off_status() {
+        let cfg = AutodownConfig::default();
+        let stats = AutodownStats::default();
+        let step = autodown_plan(&args(&["on"]), "/", true, false, &cfg, &stats);
+        match step {
+            AutoStep::SetThreadFlagThenReply { key, value, text } => {
+                assert_eq!(key, "autodown");
+                assert_eq!(value, json!({ "enabled": true }));
+                assert!(text.contains("BẬT"));
+            }
+            _ => panic!("mong SetThreadFlagThenReply, got {step:?}"),
+        }
+        let step = autodown_plan(&args(&["status"]), "/", true, true, &cfg, &stats);
+        match step {
+            AutoStep::Reply(t) => {
+                assert!(t.contains("Nhóm: BẬT"));
+                assert!(t.contains("Rate: 5/300s"));
+                assert!(t.contains("Max video: 200MB"));
+                assert!(t.contains("Circuits: tiktok:ok"));
+            }
+            _ => panic!("mong Reply status, got {step:?}"),
+        }
+        let step = autodown_plan(&args(&["on"]), "/", false, false, &cfg, &stats);
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("chỉ dùng trong nhóm")),
+            _ => panic!("mong Reply chỉ-nhóm, got {step:?}"),
+        }
+    }
+
+    // ---------- autosend ----------
+    #[test]
+    fn autosend_hourly_messages_du_bang() {
+        assert_eq!(HOURLY_MESSAGES.len(), 19);
+        assert_eq!(hourly_message(6).unwrap(), hourly_message(6).unwrap());
+        assert!(hourly_message(1).is_none()); // giờ im lặng
+        assert!(hourly_message(5).is_none());
+        assert!(hourly_message(0).is_some());
+    }
+
+    #[test]
+    fn autosend_tick_message_dung_format() {
+        // 2026-11-25 00:00 UTC = 07:00 VN → câu 7h.
+        let msg = autosend_tick_message_at(1_795_564_800).expect("7h phải có tin");
+        assert!(msg.contains("Bây Giờ Là: 07:00"));
+        assert!(msg.contains("Buổi sáng đầy năng lượng"));
+        // 2026-11-25 18:00 UTC = 01:00 VN → giờ im lặng.
+        assert!(autosend_tick_message_at(1_795_629_600).is_none());
+    }
+
+    #[test]
+    fn autosend_next_send_text_format() {
+        // Chưa gửi giờ này → sắp gửi.
+        assert_eq!(
+            autosend_next_send_text(None, 1_795_564_800),
+            "sắp gửi (trong vài phút tới)"
+        );
+        // Đã gửi giờ này (07h) → lần kế tiếp 08:00.
+        assert_eq!(
+            autosend_next_send_text(Some("2026-11-25-07"), 1_795_564_800),
+            "đã gửi giờ 7 — lần kế tiếp: 08:00"
+        );
+    }
+
+    #[test]
+    fn autosend_plan_on_off_status_test() {
+        let state = AutosendState::default();
+        // Chưa bật + test → cảnh báo.
+        let step = autosend_plan(&args(&["test"]), true, &state, &[], 1_795_564_800);
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("chưa bật autosend")),
+            _ => panic!("mong Reply cảnh báo, got {step:?}"),
+        }
+        // Bật lần đầu → ghi cờ + gửi tin chào mừng ngay.
+        let step = autosend_plan(&args(&["on"]), true, &state, &[], 1_795_564_800);
+        match step {
+            AutoStep::SetAutosendThenReply {
+                enabled,
+                hour_key,
+                immediate,
+                ..
+            } => {
+                assert!(enabled);
+                assert_eq!(hour_key.as_deref(), Some("2026-11-25-07"));
+                let imm = immediate.expect("bật lần đầu phải gửi tin ngay");
+                assert!(imm.text.contains("Bây Giờ Là: 07:00"));
+                assert!(imm.gif_url.is_none()); // không có gif → chỉ text
+            }
+            _ => panic!("mong SetAutosendThenReply, got {step:?}"),
+        }
+        // Không tham số → toggle (đang tắt → bật).
+        let step = autosend_plan(&[], true, &state, &[], 1_795_564_800);
+        assert!(matches!(
+            step,
+            AutoStep::SetAutosendThenReply { enabled: true, .. }
+        ));
+        // Status khi tắt.
+        let step = autosend_plan(&args(&["status"]), true, &state, &[], 1_795_564_800);
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("ĐANG TẮT ❌")),
+            _ => panic!("mong Reply status, got {step:?}"),
+        }
+        // Chat riêng → từ chối.
+        let step = autosend_plan(&args(&["on"]), false, &state, &[], 1_795_564_800);
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("chỉ có thể dùng trong nhóm")),
+            _ => panic!("mong Reply chỉ-nhóm, got {step:?}"),
+        }
+    }
+}
+
+/// Catalog 200 khung Discord — sinh từ core/data/stkDiscord200.json
+/// (version trong JSON: 1). Thứ tự mảng = id 1..=200.
+pub static STK_CATALOG: &[StkDecoration; 200] = &[
+    StkDecoration { id: 1, name: "Angry", vi: "Tức giận", file: "1_a_3c97a2d37f433a7913a1c7b7a735d000.png", icon: "💢" },
+    StkDecoration { id: 2, name: "Cat Ears", vi: "Tai mèo", file: "2_a_c3cffc19e9784f7d0b005eecdf1b566e.png", icon: "🐱" },
+    StkDecoration { id: 3, name: "Dismay", vi: "Hoang mang", file: "3_a_51d3bb502109eec26c76386ec980bc8b.png", icon: "💧" },
+    StkDecoration { id: 4, name: "Ki Energy", vi: "Khí thế", file: "4_a_f3af281c65cf0cf590e9e1f59e9c6cf6.png", icon: "⚡" },
+    StkDecoration { id: 5, name: "Radiating Energy", vi: "Hào quang tím", file: "5_a_c7e1751e8122f1b475cb3006966fb28c.png", icon: "🔮" },
+    StkDecoration { id: 6, name: "Reyna's Leer", vi: "Mắt Reyna", file: "6_a_a87e3efa4de2956331831681231ce63b.png", icon: "👁️" },
+    StkDecoration { id: 7, name: "Astronaut Helmet", vi: "Mũ phi hành gia", file: "7_a_c9b84ee80a335a9d59b69352e34574f6.png", icon: "👨‍🚀" },
+    StkDecoration { id: 8, name: "Solar Orbit", vi: "Vòng lửa Mặt Trời", file: "8_a_9a6bf0ab30a6719d6eb09fa4996984ca.png", icon: "🔥" },
+    StkDecoration { id: 9, name: "Stardust", vi: "Bụi sao tinh tú", file: "9_a_a47890109a231f72dae7b17b27164676.png", icon: "✨" },
+    StkDecoration { id: 10, name: "Fallen Angel", vi: "Cánh thiên thần đen", file: "10_a_0559ecfc5e0d72ed1a2c5f1a6fd84558.png", icon: "🪽" },
+    StkDecoration { id: 11, name: "Sakura", vi: "Hoa anh đào", file: "11_sakura.png", icon: "🌸" },
+    StkDecoration { id: 12, name: "Hologram Dragon", vi: "Rồng Hologram", file: "12_hologram_dragon.png", icon: "🐉" },
+    StkDecoration { id: 13, name: "Cyber Katana", vi: "Kiếm Cyber", file: "13_cyber_katana.png", icon: "🗡️" },
+    StkDecoration { id: 14, name: "Malefic Crown", vi: "Vương miện hắc ám", file: "14_malefic_crown.png", icon: "👑" },
+    StkDecoration { id: 15, name: "Heartbloom", vi: "Trái tim nở hoa", file: "15_heartbloom.png", icon: "💖" },
+    StkDecoration { id: 16, name: "Glowing Runes", vi: "Cổ tự ma thuật", file: "16_glowing_runes.png", icon: "🌀" },
+    StkDecoration { id: 17, name: "Ghosts", vi: "Bóng ma bí ẩn", file: "17_ghosts.png", icon: "👻" },
+    StkDecoration { id: 18, name: "Dragon Balls", vi: "Ngọc rồng", file: "18_dragon_balls.png", icon: "🔮" },
+    StkDecoration { id: 19, name: "Neon Cat Hoodie", vi: "Mũ mèo Neon", file: "19_neon_cat_hoodie.png", icon: "🐾" },
+    StkDecoration { id: 20, name: "Angel Wings", vi: "Cánh thiên thần", file: "20_angel.png", icon: "👼" },
+    StkDecoration { id: 21, name: "Kitsune", vi: "Cáo Kitsune", file: "21_kitsune.png", icon: "🦊" },
+    StkDecoration { id: 22, name: "Devil Horns", vi: "Sừng ác ma", file: "22_devil.png", icon: "😈" },
+    StkDecoration { id: 23, name: "Fire Flame", vi: "Lửa rực cháy", file: "23_fire.png", icon: "🔥" },
+    StkDecoration { id: 24, name: "Ocean Wave", vi: "Sóng biển", file: "24_water.png", icon: "🌊" },
+    StkDecoration { id: 25, name: "Lightning Surge", vi: "Sấm sét", file: "25_lightning.png", icon: "⚡" },
+    StkDecoration { id: 26, name: "Black Hole", vi: "Hố đen vũ trụ", file: "26_black_hole.png", icon: "🌌" },
+    StkDecoration { id: 27, name: "UFO Abduction", vi: "Tàu ngoài hành tinh", file: "27_ufo.png", icon: "🛸" },
+    StkDecoration { id: 28, name: "Glitch Matrix", vi: "Ma trận Glitch", file: "28_glitch.png", icon: "💠" },
+    StkDecoration { id: 29, name: "Cybernetic Visor", vi: "Kính Cybernetic", file: "29_cybernetic.png", icon: "🕶️" },
+    StkDecoration { id: 30, name: "Blade Storm", vi: "Bão phi tiêu Jett", file: "30_blade_storm.png", icon: "🗡️" },
+    StkDecoration { id: 31, name: "Omen's Cowl", vi: "Mũ trùm Omen", file: "31_omens_cowl.png", icon: "👤" },
+    StkDecoration { id: 32, name: "Viper Poison", vi: "Độc dược Viper", file: "32_viper_poison_cloud.png", icon: "🧪" },
+    StkDecoration { id: 33, name: "Flaming Sword", vi: "Kiếm lửa hừng hực", file: "33_flaming_sword.png", icon: "⚔️" },
+    StkDecoration { id: 34, name: "Magic Portal", vi: "Cổng không gian tím", file: "34_magic_portal_purple.png", icon: "🌀" },
+    StkDecoration { id: 35, name: "Fairy Sprites", vi: "Tiên nữ lấp lánh", file: "35_fairy_sprites.png", icon: "✨" },
+    StkDecoration { id: 36, name: "Phoenix Aura", vi: "Phượng hoàng lửa", file: "36_phoenix.png", icon: "🦅" },
+    StkDecoration { id: 37, name: "Aurora Borealis", vi: "Cực quang phương bắc", file: "37_aurora.png", icon: "🌌" },
+    StkDecoration { id: 38, name: "Water Bubbles", vi: "Bong bóng nước", file: "38_bubble.png", icon: "🫧" },
+    StkDecoration { id: 39, name: "Summer Fireflies", vi: "Đom đóm mùa hè", file: "39_fireflies.png", icon: "✨" },
+    StkDecoration { id: 40, name: "Aim For Love", vi: "Mũi tên tình yêu", file: "40_aim_for_love.png", icon: "💘" },
+    StkDecoration { id: 41, name: "Lovestruck Hearts", vi: "Trái tim si tình", file: "41_lovestruck.png", icon: "💕" },
+    StkDecoration { id: 42, name: "Crimson Candle", vi: "Nến đỏ huyền bí", file: "42_candlelight_crimson.png", icon: "🕯️" },
+    StkDecoration { id: 43, name: "Bloodthirsty Fangs", vi: "Răng nanh Ma Cà Rồng", file: "43_bloodthirsty.png", icon: "🩸" },
+    StkDecoration { id: 44, name: "Midnight Witch Hat", vi: "Mũ phù thủy bóng đêm", file: "44_witch_hat_midnight.png", icon: "🧙‍♀️" },
+    StkDecoration { id: 45, name: "Ramen Bowl", vi: "Tô mì Ramen bốc khói", file: "45_ramen_bowl.png", icon: "🍜" },
+    StkDecoration { id: 46, name: "Starry Eyed", vi: "Mắt sao lung linh", file: "46_starry_eyed.png", icon: "🤩" },
+    StkDecoration { id: 47, name: "In Love Hearts", vi: "Mắt trái tim yêu thương", file: "47_in_love.png", icon: "😍" },
+    StkDecoration { id: 48, name: "Shocked Pulse", vi: "Giật mình kinh ngạc", file: "48_shocked.png", icon: "⚡" },
+    StkDecoration { id: 49, name: "Soul Leaving Body", vi: "Hồn lìa khỏi xác", file: "49_soul_leaving_body.png", icon: "👻" },
+    StkDecoration { id: 50, name: "Derpy Frog", vi: "Chú ếch ngố", file: "50_frog_derpy.png", icon: "🐸" },
+    StkDecoration { id: 51, name: "Neon Cat Hoodie (Blue)", vi: "Neon Cat Hoodie (Blue)", file: "51_neon_cat_hoodie_blue.png", icon: "🐱" },
+    StkDecoration { id: 52, name: "Neon Cat Hoodie (Pink)", vi: "Neon Cat Hoodie (Pink)", file: "52_neon_cat_hoodie_pink.png", icon: "🐱" },
+    StkDecoration { id: 53, name: "Neon Cat Hoodie (Black)", vi: "Neon Cat Hoodie (Black)", file: "53_neon_cat_hoodie_black.png", icon: "🐱" },
+    StkDecoration { id: 54, name: "Neon Decora Hair", vi: "Neon Decora Hair", file: "54_neon_decora_hair.png", icon: "✨" },
+    StkDecoration { id: 55, name: "Neon Spike Choker", vi: "Neon Spike Choker", file: "55_neon_spike_choker.png", icon: "✨" },
+    StkDecoration { id: 56, name: "Mischievous Kitties", vi: "Mischievous Kitties", file: "56_mischievous_kitties.png", icon: "🐱" },
+    StkDecoration { id: 57, name: "Skully Charms", vi: "Skully Charms", file: "57_skully_charms.png", icon: "💀" },
+    StkDecoration { id: 58, name: "Rawr xD", vi: "Rawr xD", file: "58_rawr_xd.png", icon: "✨" },
+    StkDecoration { id: 59, name: "Bonsai", vi: "Bonsai", file: "59_bonsai.png", icon: "🪴" },
+    StkDecoration { id: 60, name: "Sakura City", vi: "Sakura City", file: "60_sakura_city.png", icon: "🌸" },
+    StkDecoration { id: 61, name: "O.N.I", vi: "O.N.I", file: "61_o_n_i.png", icon: "👺" },
+    StkDecoration { id: 62, name: "Jingasa", vi: "Jingasa", file: "62_jingasa.png", icon: "✨" },
+    StkDecoration { id: 63, name: "Cat Onesie", vi: "Cat Onesie", file: "63_cat_onesie.png", icon: "🐱" },
+    StkDecoration { id: 64, name: "Cat Onesie (Pink)", vi: "Cat Onesie (Pink)", file: "64_cat_onesie_pink.png", icon: "🐱" },
+    StkDecoration { id: 65, name: "Cat Onesie (Black)", vi: "Cat Onesie (Black)", file: "65_cat_onesie_black.png", icon: "🐱" },
+    StkDecoration { id: 66, name: "Shy", vi: "Shy", file: "66_shy.png", icon: "🥺" },
+    StkDecoration { id: 67, name: "Shy (In Love)", vi: "Shy (In Love)", file: "67_shy_in_love.png", icon: "💖" },
+    StkDecoration { id: 68, name: "Rumbling", vi: "Rumbling", file: "68_rumbling.png", icon: "💥" },
+    StkDecoration { id: 69, name: "Magical Girl", vi: "Magical Girl", file: "69_magical_girl.png", icon: "🧙" },
+    StkDecoration { id: 70, name: "Sakura Scholar", vi: "Sakura Scholar", file: "70_sakura_scholar.png", icon: "🌸" },
+    StkDecoration { id: 71, name: "Sushi Roll", vi: "Sushi Roll", file: "71_sushi_roll.png", icon: "🍣" },
+    StkDecoration { id: 72, name: "Ramen Bowl (Toppings)", vi: "Ramen Bowl (Toppings)", file: "72_ramen_bowl_toppings.png", icon: "🍜" },
+    StkDecoration { id: 73, name: "Angry (Pink)", vi: "Angry (Pink)", file: "73_angry_pink.png", icon: "💢" },
+    StkDecoration { id: 74, name: "Angry (Yellow)", vi: "Angry (Yellow)", file: "74_angry_yellow.png", icon: "💢" },
+    StkDecoration { id: 75, name: "Radiating Energy (Blue)", vi: "Radiating Energy (Blue)", file: "75_radiating_energy_blue.png", icon: "🔮" },
+    StkDecoration { id: 76, name: "Sweat Drops", vi: "Sweat Drops", file: "76_sweat_drops.png", icon: "💧" },
+    StkDecoration { id: 77, name: "Sweat Drops (Cyan)", vi: "Sweat Drops (Cyan)", file: "77_sweat_drops_cyan.png", icon: "💧" },
+    StkDecoration { id: 78, name: "Sweat Drops (Pink)", vi: "Sweat Drops (Pink)", file: "78_sweat_drops_pink.png", icon: "💧" },
+    StkDecoration { id: 79, name: "Soul Leaving Body (Blue)", vi: "Soul Leaving Body (Blue)", file: "79_soul_leaving_body_blue.png", icon: "👻" },
+    StkDecoration { id: 80, name: "Starry Eyed (Green)", vi: "Starry Eyed (Green)", file: "80_starry_eyed_green.png", icon: "🤩" },
+    StkDecoration { id: 81, name: "Starry Eyed (Pink)", vi: "Starry Eyed (Pink)", file: "81_starry_eyed_pink.png", icon: "🤩" },
+    StkDecoration { id: 82, name: "Shocked (Green)", vi: "Shocked (Green)", file: "82_shocked_green.png", icon: "⚡" },
+    StkDecoration { id: 83, name: "Shocked (Yellow)", vi: "Shocked (Yellow)", file: "83_shocked_yellow.png", icon: "⚡" },
+    StkDecoration { id: 84, name: "In Love (Blue)", vi: "In Love (Blue)", file: "84_in_love_blue.png", icon: "💖" },
+    StkDecoration { id: 85, name: "In Love (Green)", vi: "In Love (Green)", file: "85_in_love_green.png", icon: "💖" },
+    StkDecoration { id: 86, name: "Ki Energy (Green)", vi: "Ki Energy (Green)", file: "86_ki_energy_green.png", icon: "⚡" },
+    StkDecoration { id: 87, name: "Ki Energy (Cyan)", vi: "Ki Energy (Cyan)", file: "87_ki_energy_cyan.png", icon: "⚡" },
+    StkDecoration { id: 88, name: "Ki Energy (Blue)", vi: "Ki Energy (Blue)", file: "88_ki_energy_blue.png", icon: "⚡" },
+    StkDecoration { id: 89, name: "Ki Energy (Fuchsia)", vi: "Ki Energy (Fuchsia)", file: "89_ki_energy_fuchsia.png", icon: "⚡" },
+    StkDecoration { id: 90, name: "Heartbloom (Purple)", vi: "Heartbloom (Purple)", file: "90_heartbloom_purple.png", icon: "💖" },
+    StkDecoration { id: 91, name: "Heartbloom (Blue)", vi: "Heartbloom (Blue)", file: "91_heartbloom_blue.png", icon: "💖" },
+    StkDecoration { id: 92, name: "Heartbloom (Yellow)", vi: "Heartbloom (Yellow)", file: "92_heartbloom_yellow.png", icon: "💖" },
+    StkDecoration { id: 93, name: "Heartbloom (Green)", vi: "Heartbloom (Green)", file: "93_heartbloom_green.png", icon: "💖" },
+    StkDecoration { id: 94, name: "Dismay (Purple)", vi: "Dismay (Purple)", file: "94_dismay_purple.png", icon: "💧" },
+    StkDecoration { id: 95, name: "Dismay (Pink)", vi: "Dismay (Pink)", file: "95_dismay_pink.png", icon: "💧" },
+    StkDecoration { id: 96, name: "Dismay (Yellow)", vi: "Dismay (Yellow)", file: "96_dismay_yellow.png", icon: "💧" },
+    StkDecoration { id: 97, name: "Dismay (Green)", vi: "Dismay (Green)", file: "97_dismay_green.png", icon: "💧" },
+    StkDecoration { id: 98, name: "In Tears", vi: "In Tears", file: "98_in_tears.png", icon: "😭" },
+    StkDecoration { id: 99, name: "In Tears (Purple)", vi: "In Tears (Purple)", file: "99_in_tears_purple.png", icon: "😭" },
+    StkDecoration { id: 100, name: "In Tears (Pink)", vi: "In Tears (Pink)", file: "100_in_tears_pink.png", icon: "😭" },
+    StkDecoration { id: 101, name: "Trick Pumpkin", vi: "Trick Pumpkin", file: "101_trick_pumpkin.png", icon: "🎃" },
+    StkDecoration { id: 102, name: "Treat Pumpkin", vi: "Treat Pumpkin", file: "102_treat_pumpkin.png", icon: "🎃" },
+    StkDecoration { id: 103, name: "Trick Spider", vi: "Trick Spider", file: "103_trick_spider.png", icon: "🕷️" },
+    StkDecoration { id: 104, name: "Treat Spider", vi: "Treat Spider", file: "104_treat_spider.png", icon: "🕷️" },
+    StkDecoration { id: 105, name: "Trick Skull", vi: "Trick Skull", file: "105_trick_skull.png", icon: "💀" },
+    StkDecoration { id: 106, name: "Treat Skull", vi: "Treat Skull", file: "106_treat_skull.png", icon: "💀" },
+    StkDecoration { id: 107, name: "Treat Ghost", vi: "Treat Ghost", file: "107_treat_ghost.png", icon: "👻" },
+    StkDecoration { id: 108, name: "The Final Peel", vi: "The Final Peel", file: "108_the_final_peel.png", icon: "🍌" },
+    StkDecoration { id: 109, name: "Warframe Clem", vi: "Warframe Clem", file: "109_warframe_clem.png", icon: "✨" },
+    StkDecoration { id: 110, name: "Dart Monkey", vi: "Dart Monkey", file: "110_dart_monkey.png", icon: "🐵" },
+    StkDecoration { id: 111, name: "KOM", vi: "KOM", file: "111_kom.png", icon: "✨" },
+    StkDecoration { id: 112, name: "Mr. M", vi: "Mr. M", file: "112_mr_m.png", icon: "✨" },
+    StkDecoration { id: 113, name: "skate.", vi: "skate.", file: "113_skate.png", icon: "🛹" },
+    StkDecoration { id: 114, name: "Airona Fireworks", vi: "Airona Fireworks", file: "114_airona_fireworks.png", icon: "🎆" },
+    StkDecoration { id: 115, name: "Daredevil", vi: "Daredevil", file: "115_daredevil.png", icon: "✨" },
+    StkDecoration { id: 116, name: "Champions Tactibear", vi: "Champions Tactibear", file: "116_champions_tactibear.png", icon: "🧸" },
+    StkDecoration { id: 117, name: "Travel Ring", vi: "Travel Ring", file: "117_travel_ring.png", icon: "💍" },
+    StkDecoration { id: 118, name: "A Real Fungi", vi: "A Real Fungi", file: "118_a_real_fungi.png", icon: "🍄" },
+    StkDecoration { id: 119, name: "Dream Dive Stars", vi: "Dream Dive Stars", file: "119_dream_dive_stars.png", icon: "✨" },
+    StkDecoration { id: 120, name: "Lover Girl Autumn", vi: "Lover Girl Autumn", file: "120_lover_girl_autumn.png", icon: "🍂" },
+    StkDecoration { id: 121, name: "Cab Monster", vi: "Cab Monster", file: "121_cab_monster.png", icon: "👾" },
+    StkDecoration { id: 122, name: "Black Phone 2", vi: "Black Phone 2", file: "122_black_phone_2.png", icon: "📱" },
+    StkDecoration { id: 123, name: "Cosy Deer", vi: "Cosy Deer", file: "123_cosy_deer.png", icon: "🦌" },
+    StkDecoration { id: 124, name: "Atsu's Mask", vi: "Atsu's Mask", file: "124_atsus_mask.png", icon: "👺" },
+    StkDecoration { id: 125, name: "Autumn Foliage", vi: "Autumn Foliage", file: "125_autumn_foliage.png", icon: "🍂" },
+    StkDecoration { id: 126, name: "Tactibear Flex", vi: "Tactibear Flex", file: "126_tactibear_flex.png", icon: "🧸" },
+    StkDecoration { id: 127, name: "Hoppy Boi", vi: "Hoppy Boi", file: "127_hoppy_boi.png", icon: "✨" },
+    StkDecoration { id: 128, name: "Forest Frolic", vi: "Forest Frolic", file: "128_forest_frolic.png", icon: "🌲" },
+    StkDecoration { id: 129, name: "Angela Avatar", vi: "Angela Avatar", file: "129_angela_avatar.png", icon: "✨" },
+    StkDecoration { id: 130, name: "Echo 4", vi: "Echo 4", file: "130_echo_4.png", icon: "✨" },
+    StkDecoration { id: 131, name: "NBA 2K26", vi: "NBA 2K26", file: "131_nba_2k26.png", icon: "✨" },
+    StkDecoration { id: 132, name: "Eye of Prophesy", vi: "Eye of Prophesy", file: "132_eye_of_prophesy.png", icon: "👁️" },
+    StkDecoration { id: 133, name: "inZOI Psycat", vi: "inZOI Psycat", file: "133_inzoi_psycat.png", icon: "🐱" },
+    StkDecoration { id: 134, name: "ESPN", vi: "ESPN", file: "134_espn.png", icon: "✨" },
+    StkDecoration { id: 135, name: "Cow Glider", vi: "Cow Glider", file: "135_cow_glider.png", icon: "🐮" },
+    StkDecoration { id: 136, name: "Wendy’s x Wednesday", vi: "Wendy’s x Wednesday", file: "136_wendys_x_wednesday.png", icon: "✨" },
+    StkDecoration { id: 137, name: "BF Soldier Helmet", vi: "BF Soldier Helmet", file: "137_bf_soldier_helmet.png", icon: "🪖" },
+    StkDecoration { id: 138, name: "Bing Bong", vi: "Bing Bong", file: "138_bing_bong.png", icon: "✨" },
+    StkDecoration { id: 139, name: "Hank Hill", vi: "Hank Hill", file: "139_hank_hill.png", icon: "✨" },
+    StkDecoration { id: 140, name: "The Entity", vi: "The Entity", file: "140_the_entity.png", icon: "👾" },
+    StkDecoration { id: 141, name: "Descendant", vi: "Descendant", file: "141_descendant.png", icon: "✨" },
+    StkDecoration { id: 142, name: "Sweet Tooth", vi: "Sweet Tooth", file: "142_sweet_tooth.png", icon: "🍬" },
+    StkDecoration { id: 143, name: "Chomp Chomp", vi: "Chomp Chomp", file: "143_chomp_chomp.png", icon: "✨" },
+    StkDecoration { id: 144, name: "Call of Duty: Mobile", vi: "Call of Duty: Mobile", file: "144_call_of_duty_mobile.png", icon: "✨" },
+    StkDecoration { id: 145, name: "Phoenix", vi: "Phoenix", file: "145_jean_grey_phoenix.png", icon: "🦅" },
+    StkDecoration { id: 146, name: "THPS Half Pipe", vi: "THPS Half Pipe", file: "146_thps_half_pipe.png", icon: "✨" },
+    StkDecoration { id: 147, name: "Mecha BREAK", vi: "Mecha BREAK", file: "147_mecha_break.png", icon: "✨" },
+    StkDecoration { id: 148, name: "Moomoo Hood", vi: "Moomoo Hood", file: "148_moomoo_hood.png", icon: "🐮" },
+    StkDecoration { id: 149, name: "VALORANT Summer Kickoff", vi: "VALORANT Summer Kickoff", file: "149_valorant_summer_kickoff.png", icon: "✨" },
+    StkDecoration { id: 150, name: "Palia", vi: "Palia", file: "150_palia.png", icon: "✨" },
+    StkDecoration { id: 151, name: "I'm Dancin'!", vi: "I’m Dancin’!", file: "151_im_dancin.png", icon: "✨" },
+    StkDecoration { id: 152, name: "Finger Gun", vi: "Finger Gun", file: "152_finger_gun.png", icon: "✨" },
+    StkDecoration { id: 153, name: "Bandit Mask", vi: "Bandit Mask", file: "153_bandit_mask.png", icon: "👺" },
+    StkDecoration { id: 154, name: "Mad Moxxi", vi: "Mad Moxxi", file: "154_mad_moxxi.png", icon: "✨" },
+    StkDecoration { id: 155, name: "Elpis", vi: "Elpis", file: "155_elpis.png", icon: "✨" },
+    StkDecoration { id: 156, name: "Loot Lightshow", vi: "Loot Lightshow", file: "156_loot_lightshow.png", icon: "✨" },
+    StkDecoration { id: 157, name: "Lunar Flowers", vi: "Lunar Flowers", file: "157_lunar_flowers.png", icon: "🌸" },
+    StkDecoration { id: 158, name: "Starlight Tiara", vi: "Starlight Tiara", file: "158_starlight_tiara.png", icon: "✨" },
+    StkDecoration { id: 159, name: "Astral Aura", vi: "Astral Aura", file: "159_astral_aura.png", icon: "✨" },
+    StkDecoration { id: 160, name: "Luna Moths", vi: "Luna Moths", file: "160_luna_moths.png", icon: "✨" },
+    StkDecoration { id: 161, name: "Moonlit Charms", vi: "Moonlit Charms", file: "161_moonlit_charms.png", icon: "🌙" },
+    StkDecoration { id: 162, name: "Liquid Moon", vi: "Liquid Moon", file: "162_liquid_moon.png", icon: "🌙" },
+    StkDecoration { id: 163, name: "Terrarium", vi: "Terrarium", file: "163_terrarium.png", icon: "✨" },
+    StkDecoration { id: 164, name: "Mushcaps", vi: "Mushcaps", file: "164_mushcaps.png", icon: "✨" },
+    StkDecoration { id: 165, name: "Blossomburst", vi: "Blossomburst", file: "165_blossomburst.png", icon: "✨" },
+    StkDecoration { id: 166, name: "Greenhouse Cat", vi: "Greenhouse Cat", file: "166_greenhouse_cat.png", icon: "🐱" },
+    StkDecoration { id: 167, name: "Rainy Canopy", vi: "Rainy Canopy", file: "167_rainy_canopy.png", icon: "✨" },
+    StkDecoration { id: 168, name: "Snowdrops", vi: "Snowdrops", file: "168_snowdrops.png", icon: "❄️" },
+    StkDecoration { id: 169, name: "Gomah", vi: "Gomah", file: "169_gomah.png", icon: "✨" },
+    StkDecoration { id: 170, name: "Shenron", vi: "Shenron", file: "170_shenron.png", icon: "🐉" },
+    StkDecoration { id: 171, name: "Mini Goku", vi: "Mini Goku", file: "171_mini_goku.png", icon: "✨" },
+    StkDecoration { id: 172, name: "Mini Vegeta", vi: "Mini Vegeta", file: "172_mini_vegeta.png", icon: "✨" },
+    StkDecoration { id: 173, name: "Glorio", vi: "Glorio", file: "173_glorio.png", icon: "✨" },
+    StkDecoration { id: 174, name: "Mini Supreme Kai", vi: "Mini Supreme Kai", file: "174_mini_supreme_kai.png", icon: "✨" },
+    StkDecoration { id: 175, name: "Mini Piccolo", vi: "Mini Piccolo", file: "175_mini_piccolo.png", icon: "✨" },
+    StkDecoration { id: 176, name: "Panzy", vi: "Panzy", file: "176_panzy.png", icon: "✨" },
+    StkDecoration { id: 177, name: "Spirit Blossom Zed", vi: "Spirit Blossom Zed", file: "177_spirit_blossom_zed.png", icon: "✨" },
+    StkDecoration { id: 178, name: "Spirit Blossom Morgana", vi: "Spirit Blossom Morgana", file: "178_spirit_blossom_morgana.png", icon: "✨" },
+    StkDecoration { id: 179, name: "Spirit Blossom Karma", vi: "Spirit Blossom Karma", file: "179_spirit_blossom_karma.png", icon: "✨" },
+    StkDecoration { id: 180, name: "Spirit Blossom Springs", vi: "Spirit Blossom Springs", file: "180_spirit_blossom_springs.png", icon: "✨" },
+    StkDecoration { id: 181, name: "Yunara", vi: "Yunara", file: "181_yunara.png", icon: "✨" },
+    StkDecoration { id: 182, name: "Sippy Juice", vi: "Sippy Juice", file: "182_sippy_juice.png", icon: "❄️" },
+    StkDecoration { id: 183, name: "Sunflowers", vi: "Sunflowers", file: "183_sunflowers.png", icon: "🌸" },
+    StkDecoration { id: 184, name: "Beach Hat", vi: "Beach Hat", file: "184_beach_hat.png", icon: "✨" },
+    StkDecoration { id: 185, name: "a duck", vi: "a duck", file: "185_a_duck.png", icon: "🦆" },
+    StkDecoration { id: 186, name: "Berry Bunny", vi: "Berry Bunny", file: "186_berry_bunny.png", icon: "🐰" },
+    StkDecoration { id: 187, name: "Mochi Bunny (Pink)", vi: "Mochi Bunny (Pink)", file: "187_mochi_bunny_pink.png", icon: "🐰" },
+    StkDecoration { id: 188, name: "Mochi Bunny (Blue)", vi: "Mochi Bunny (Blue)", file: "188_mochi_bunny_blue.png", icon: "🐰" },
+    StkDecoration { id: 189, name: "Nibbles", vi: "Nibbles", file: "189_nibbles.png", icon: "✨" },
+    StkDecoration { id: 190, name: "Donut Cow", vi: "Donut Cow", file: "190_donut_cow.png", icon: "🥐" },
+    StkDecoration { id: 191, name: "Donut Cat", vi: "Donut Cat", file: "191_donut_cat.png", icon: "🐱" },
+    StkDecoration { id: 192, name: "Donut Bear", vi: "Donut Bear", file: "192_donut_bear.png", icon: "🐻" },
+    StkDecoration { id: 193, name: "Bread Doggy", vi: "Bread Doggy", file: "193_bread_doggy.png", icon: "🐶" },
+    StkDecoration { id: 194, name: "Ice Cream Frog", vi: "Ice Cream Frog", file: "194_ice_cream_frog.png", icon: "❄️" },
+    StkDecoration { id: 195, name: "Jelly Bear", vi: "Jelly Bear", file: "195_jelly_bear.png", icon: "🐻" },
+    StkDecoration { id: 196, name: "Steampunk Cat Ears", vi: "Steampunk Cat Ears", file: "196_steampunk_cat_ears.png", icon: "🐱" },
+    StkDecoration { id: 197, name: "Mech Flora", vi: "Mech Flora", file: "197_mech_flora.png", icon: "🤖" },
+    StkDecoration { id: 198, name: "Bowler Hat", vi: "Bowler Hat", file: "198_bowler_hat.png", icon: "✨" },
+    StkDecoration { id: 199, name: "Brass Beats", vi: "Brass Beats", file: "199_brass_beats.png", icon: "🎧" },
+    StkDecoration { id: 200, name: "Timekeeper's Clock", vi: "Timekeeper's Clock", file: "200_timekeepers_clock.png", icon: "✨" },
+];

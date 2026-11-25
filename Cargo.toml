@@ -3,17 +3,17 @@ resolver = "2"
 members = [
   "apps/john-tran",
   "apps/john-tran-supervisor",
-  "crates/jt-zalo",
-  "crates/jt-config",
-  "crates/jt-router",
-  "crates/jt-store",
-  "crates/jt-cache",
-  "crates/jt-music",
-  "crates/jt-media",
-  "crates/jt-canvas",
-  "crates/jt-commands",
-  "crates/jt-anti",
-  "crates/jt-games",
+  "crates/zalo",
+  "crates/config",
+  "crates/router",
+  "crates/store",
+  "crates/cache",
+  "crates/music",
+  "crates/media",
+  "crates/canvas",
+  "crates/commands",
+  "crates/anti",
+  "crates/games",
 ]
 
 [profile.release]

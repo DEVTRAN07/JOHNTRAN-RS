@@ -1,6 +1,6 @@
 // Entry point thuần Rust — không spawn Node nữa.
 //   config.yml -> login cookie, fail thì QR (tối đa 8 lần như JS cũ)
-//   -> sync Supabase (best-effort) -> listen WebSocket qua jt-zalo
+//   -> sync Supabase (best-effort) -> listen WebSocket qua zalo
 //   -> router Rust xử lý lệnh -> gửi lại qua Zalo API.
 // Health server mở trước login để Render/Koyeb thấy port ngay.
 // Bridge binary (axum) vẫn được spawn nếu có, để phục vụ /render, /image, /media.
@@ -11,10 +11,10 @@ mod listen;
 mod update_report;
 
 use health::HealthState;
-use jt_config::Config;
-use jt_router::Router;
-use jt_store::Store;
-use jt_zalo::ZaloBot;
+use config::Config;
+use router::Router;
+use store::Store;
+use zalo::ZaloBot;
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
@@ -100,7 +100,7 @@ async fn main() {
     banner();
 
     let config_path = std::env::var("JT_CONFIG").unwrap_or_else(|_| "config.yml".to_string());
-    let cfg = jt_config::load(&config_path);
+    let cfg = config::load(&config_path);
     println!("[config] prefix={} name={} admin={} support={}",
         cfg.prefix, cfg.name_bot, cfg.admin_bot.len(), cfg.support_bot.len());
     for (i, id) in cfg.admin_bot.iter().enumerate() {

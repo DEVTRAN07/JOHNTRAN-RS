@@ -1,0 +1,1985 @@
+// Client Zalo: ZaloBot bao quanh ZaloApi upstream thật (crate `zalo-rs`,
+// git DEVTRAN07/Zalo-rs). Không bịa API — chỉ dùng API đã kiểm chứng:
+//   ZaloApi::send_message(msg, thread_id, thread_type: u8)
+//   ZaloApi::send_message_options(SendMessageOptions)
+//   ZaloApi::listen(Option<ListenOptions>) -> ListenResponse { rx }
+//   ZaloApi::get_group_info / get_user_info / find_user / keep_alive
+//   ZaloApi::add_user_to_group(member_ids: Vec<String>, group_id: &str)
+//     -> AddUserToGroupResponse { error_members, error_data }
+//   ZaloApi::remove_user_from_group(member_ids: Vec<String>, group_id: &str)
+//     -> RemoveUserFromGroupResponse { error_members }
+//   ZaloApi::delete_message(dest: DeleteMessageDestination, only_me: bool)
+//     -> DeleteMessageResponse { status }
+//     dest = DeleteMessageDestination { data: DeleteMessageData
+//       { cli_msg_id, msg_id, uid_from }, thread_id, thread_type }
+//     Upstream tự chặn: tin của chính bot + only_me=false -> lỗi
+//     "use undo api instead"; chat riêng + only_me=false -> lỗi
+//     "Can't delete message for everyone in a private chat".
+//   ZaloApi::undo(payload: UndoPayload { msg_id: Value, cli_msg_id: Value },
+//     thread_id, thread_type: ThreadType) -> UndoResponse { status }
+//     Xóa tin của chính bot cho mọi người (nhóm: /api/group/undomsg,
+//     riêng: /api/message/undo).
+//   ZaloApi::get_all_groups() -> GetAllGroupsResponse { version, grid_ver_map }
+//   ZaloApi::send_sticker(sticker: SendStickerPayload
+//       { id, cate_id (cateId), sticker_type (type) },
+//     thread_id, thread_type: ThreadType) -> SendStickerResponse { msg_id: Value }
+//     Upstream tự chặn: id == 0 -> "Missing sticker id",
+//     sticker_type == 0 -> "Missing sticker type".
+//     JS gọi api.sendSticker({id, cateId, type}, threadId, type) — xem
+//     plugins/commands/spamsticker.js:113.
+//   ZaloApi::send_message_options(SendMessageOptions) với
+//     mention_info: Option<Value> — nhóm + có mention -> /api/group/mention,
+//     riêng thì bỏ qua mention. mentionInfo là CHUỖI JSON của mảng
+//     [{pos, len, uid}] (client TS stringify; bằng chứng: plain
+//     send_message gửi "mentionInfo": "" cho chat riêng, send_link.rs
+//     cũng set Value::String rỗng).
+//   ZaloApi::get_sticker_category_detail(cate_id: i64)
+//     -> GetStickerCategoryDetailResponse = Value (thô, nhiều shape;
+//     JS stickerStore.js chấp nhận [stickers|items|data|list|result]
+//     hoặc data.items). Chỉ nhận i64 — cateId dạng hash-chuỗi không
+//     gọi được qua API này (JS thử cả chuỗi lẫn số, Rust chỉ có số).
+//   ZaloApi::send_card(options: SendCardOptions { user_id (userId),
+//     phone_number (phoneNumber)?, ttl? }, thread_id, thread_type)
+//     -> SendCardResponse { msg_id: i64 }. JS: api.sendCard(
+//     {userId, phoneNumber}, threadId, type) — /id (SendContactCard)
+//     và anti-recall khôi phục danh thiếp (chat.recommended user).
+//   ZaloApi::send_video(options: SendVideoOptions { msg?, video_url
+//     (videoUrl), thumbnail_url (thumbnailUrl), duration?, width?,
+//     height?, ttl? }, thread_id, thread_type) -> SendVideoResponse
+//     { msg_id: Value }. Video gửi bằng URL (không upload file) —
+//     anti-recall khôi phục video đã thu hồi (JS anti.js sendVideo).
+//     Upstream tự chặn video_url/thumbnail_url rỗng.
+//   ZaloApi::send_link(options: SendLinkOptions { msg?, link,
+//     ttl? }, thread_id, thread_type) -> SendLinkResponse
+//     { msg_id: Value }. Upstream tự parse link (parse_link) lấy
+//     title/desc/thumb trước khi gửi — anti-recall khôi phục link
+//     (JS anti.js sendLink, chat.recommended link).
+//   ZaloApi::add_reaction(icon: Value { rType, source, icon },
+//     dest: AddReactionDestination { data: { msgId, cliMsgId },
+//     threadId, type }) -> Result<Value>. JS: api.addReaction(
+//     {rType: 0, source: 6, icon}, {data, threadId, type}) —
+//     noitu (solo prompt), /stk (react tin người dùng), message.js
+//     (👀 -> ✅/😢 trạng thái lệnh + đồng hồ đếm ngược recall).
+//   Custom sticker (KHÔNG có sẵn trong upstream — là extension
+//     `target.custom(...)` của JS core/stickerService.js, dùng
+//     ApiClient công khai của upstream: encode_aes + service_url
+//     ("file") + get_http (session client có cookie)):
+//     upload_sticker_image: POST multipart chunkContent lên
+//       /api/group|message/photo_original/upload
+//       (?type=11|2&params=<AES>) — y hệt upload_attachment.rs
+//       của upstream; trả Value thô, caller lấy CDN URL.
+//     send_custom_sticker_url: POST form params=<AES> lên
+//       /api/group|message/photo_url qua post_encrypted — y hệt
+//       send_card.rs (service_url + make_url + post_encrypted).
+//     fetch_zalo_media: GET có cookie qua ApiClient::request_get
+//       (URL CDN Zalo: zdn.vn|dlfl.vn|zadn.vn|zaloapp.com|zalo.me|
+//       zalo.ai), ≤20MB, ≥64 byte — JS fetchZaloMedia.
+// Login (cookie/QR) nằm ở login.rs — cùng impl ZaloBot, khác file.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use zalo_rs::api::add_reaction::{AddReactionDestination, AddReactionMessageData};
+use zalo_rs::api::delete_message::{DeleteMessageData, DeleteMessageDestination};
+use zalo_rs::api::send_card::SendCardOptions;
+use zalo_rs::api::send_link::SendLinkOptions;
+use zalo_rs::api::send_message::SendMessageOptions;
+use zalo_rs::api::send_sticker::SendStickerPayload;
+use zalo_rs::api::send_video::SendVideoOptions;
+use zalo_rs::api::send_voice::SendVoiceOptions;
+use zalo_rs::api::undo::UndoPayload;
+use zalo_rs::api::upload_attachment::{
+    AttachmentSource, UploadAttachmentResponse, UploadAttachmentType,
+};
+use zalo_rs::api::{ListenOptions, ListenResponse};
+use zalo_rs::context::ContextBase;
+use zalo_rs::models::r#enum::ThreadType;
+use zalo_rs::ws::ListenerEvent;
+use zalo_rs::ZaloApi;
+
+pub use zalo_rs::api::{
+    AddUserToGroupResponse, DeleteMessageResponse, GetAllGroupsResponse,
+    GetStickerCategoryDetailResponse, RemoveUserFromGroupResponse, ScanUrlResponse,
+    SendCardResponse, SendLinkResponse, SendStickerResponse, SendVideoResponse, SendVoiceResponse,
+    UndoResponse,
+};
+pub use zalo_rs::ws::ListenerEvent as ZaloEvent;
+
+pub struct ZaloBot {
+    pub(crate) api: ZaloApi,
+    pub uid: String,
+}
+
+fn thread_type_u8(is_group: bool) -> u8 {
+    if is_group { 1 } else { 0 }
+}
+
+fn thread_type(is_group: bool) -> ThreadType {
+    if is_group {
+        ThreadType::Group
+    } else {
+        ThreadType::User
+    }
+}
+
+/// Dựng `DeleteMessageDestination` upstream cho `delete_message`.
+/// Hàm thuần (không gọi mạng) để test được mapping field mà không cần
+/// đăng nhập Zalo thật. `thread_type` luôn set rõ (Group/User) thay vì
+/// để None cho upstream tự mặc định User.
+fn delete_destination(
+    thread_id: &str,
+    cli_msg_id: &str,
+    msg_id: &str,
+    uid_from: &str,
+    is_group: bool,
+) -> DeleteMessageDestination {
+    DeleteMessageDestination {
+        data: DeleteMessageData {
+            cli_msg_id: cli_msg_id.to_string(),
+            msg_id: msg_id.to_string(),
+            uid_from: uid_from.to_string(),
+        },
+        thread_id: thread_id.to_string(),
+        thread_type: Some(thread_type(is_group)),
+    }
+}
+
+/// Dựng `UndoPayload` upstream cho `undo`.
+/// Hàm thuần để test được mapping field mà không cần đăng nhập.
+/// Upstream nhận `Value` cho cả 2 id (có thể là chuỗi hoặc số);
+/// wrapper này truyền chuỗi như `delete_message` (id Zalo dạng
+/// chuỗi số) — upstream gửi lên `msgId` = msg_id,
+/// `cliMsgIdUndo` = cli_msg_id.
+fn undo_payload(msg_id: &str, cli_msg_id: &str) -> UndoPayload {
+    UndoPayload {
+        msg_id: Value::String(msg_id.to_string()),
+        cli_msg_id: Value::String(cli_msg_id.to_string()),
+    }
+}
+
+/// Một mention GỬI ĐI kèm tin nhắn (spam tag người dùng).
+/// Zalo chỉ cần pos/uid/len (đơn vị UTF-16, đúng như JS
+/// `build_spam_text` trong commands::autocmds tính) — không cần
+/// tên hiển thị. Đây là kiểu gửi đi, khác `TMention` upstream
+/// (nhận vào, có thêm `type_`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendMention {
+    pub uid: String,
+    pub pos: i64,
+    pub len: i64,
+}
+
+/// Một sticker đã parse từ `get_sticker_category_detail` — khớp
+/// đúng mapping của JS `core/stickerStore.js` (pool spamsticker):
+/// id bắt buộc; cateId lấy từ entry hoặc fallback; type thiếu/0
+/// -> 1 (JS `Number(st.type) || 1`); effectId thiếu -> 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickerEntry {
+    pub id: String,
+    pub cate_id: String,
+    pub sticker_type: i64,
+    pub effect_id: i64,
+}
+
+/// Dựng `SendStickerPayload` upstream cho `send_sticker`.
+/// Hàm thuần để test được mapping field mà không cần đăng nhập.
+/// `cate_id` là i64 — upstream chỉ nhận số (xem lưu ý ở
+/// `get_sticker_category_detail`).
+fn sticker_payload(id: i64, cate_id: i64, sticker_type: i64) -> SendStickerPayload {
+    SendStickerPayload {
+        id,
+        cate_id,
+        sticker_type,
+    }
+}
+
+/// Dựng giá trị `mentionInfo` cho `SendMessageOptions`.
+/// Hàm thuần để test được format mà không cần đăng nhập.
+/// Upstream chèn Value này nguyên vẹn vào param `mentionInfo`;
+/// client TS gửi dạng CHUỖI JSON của mảng [{pos, len, uid}]
+/// (bằng chứng: plain `send_message` gửi `"mentionInfo": ""`
+/// cho chat riêng) nên wrapper cũng serialize thành chuỗi, không
+/// gửi mảng trần.
+fn mention_info_value(mentions: &[SendMention]) -> Value {
+    Value::String(serde_json::to_string(mentions).unwrap_or_else(|_| "[]".to_string()))
+}
+
+/// Dựng `SendVoiceOptions` upstream cho `send_voice`.
+/// Hàm thuần để test được mapping field mà không cần đăng nhập.
+fn send_voice_options(voice_url: &str, ttl: Option<i64>) -> SendVoiceOptions {
+    SendVoiceOptions {
+        voice_url: voice_url.to_string(),
+        ttl,
+    }
+}
+
+/// Áp đúng quy tắc của JS `utils/media.js::processAudio` cho voiceUrl:
+/// URL đã kết thúc bằng `.aac` (kể cả kèm `?`/`#` sau) thì giữ
+/// nguyên, còn lại thêm `.aac` vào cuối (Zalo chỉ nhận voice dạng
+/// AAC; file upload lên là .aac nhưng fileUrl trả về có thể không
+/// có đuôi).
+fn voice_url_from_file_url(file_url: &str) -> String {
+    let lower = file_url.to_ascii_lowercase();
+    let has_aac = lower.ends_with(".aac")
+        || lower.contains(".aac?")
+        || lower.contains(".aac#");
+    if has_aac {
+        file_url.to_string()
+    } else {
+        format!("{file_url}.aac")
+    }
+}
+
+/// Lấy URL file đầu tiên (không rỗng) từ kết quả `upload_attachment`.
+/// Hàm thuần để test được mapping mà không cần đăng nhập.
+/// Video/File -> `file_url`; Image -> `normal_url` (dự phòng;
+/// voice dùng file .aac nên luôn rơi vào variant File).
+fn uploaded_file_url(resp: &UploadAttachmentResponse) -> Option<String> {
+    resp.iter().find_map(|entry| {
+        let url = match entry {
+            UploadAttachmentType::Video(v) => v.file_url.as_str(),
+            UploadAttachmentType::File(f) => f.file_url.as_str(),
+            UploadAttachmentType::Image(img) => img.normal_url.as_str(),
+        };
+        let url = url.trim();
+        if url.is_empty() {
+            None
+        } else {
+            Some(url.to_string())
+        }
+    })
+}
+
+/// Trích danh sách sticker thô từ response của
+/// `get_sticker_category_detail` — port y hệt JS
+/// `core/stickerStore.js::extractStickers` (API Zalo có thể trả
+/// nhiều shape): response là mảng -> chính nó; nếu không, thử
+/// lần lượt các key `stickers|items|data|list|result`, mỗi key
+/// là mảng thì lấy, hoặc là object có `.items` là mảng thì lấy.
+/// Trả về tham chiếu vào response (caller giữ response sống).
+pub fn extract_sticker_entries(response: &Value) -> Vec<&Value> {
+    if let Some(arr) = response.as_array() {
+        return arr.iter().collect();
+    }
+    if !response.is_object() {
+        return Vec::new();
+    }
+    for key in ["stickers", "items", "data", "list", "result"] {
+        if let Some(value) = response.get(key) {
+            if let Some(arr) = value.as_array() {
+                return arr.iter().collect();
+            }
+            if let Some(items) = value.get("items").and_then(|v| v.as_array()) {
+                return items.iter().collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Parse một entry sticker thô thành `StickerEntry` — port y hệt
+/// JS `core/stickerStore.js` (hàm `build`: `id` bắt buộc, `type`
+/// thiếu/0 -> 1, `effectId` thiếu -> 0; `cateId` thiếu thì dùng
+/// fallback là cateId của category đang quét). `id`/`cateId`
+/// chấp nhận cả số lẫn chuỗi (JSON Zalo trả cả hai dạng).
+/// Trả None khi entry thiếu `id` (JS `isEffectSticker` cũng bỏ
+/// qua sticker không có id).
+pub fn parse_sticker_entry(entry: &Value, fallback_cate_id: &str) -> Option<StickerEntry> {
+    fn as_str(v: &Value) -> Option<String> {
+        match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+    fn as_i64_or(v: Option<&Value>, default: i64) -> i64 {
+        match v {
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(default),
+            Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(default),
+            _ => default,
+        }
+    }
+    let id = entry.get("id").and_then(as_str).filter(|s| !s.is_empty())?;
+    let cate_id = entry
+        .get("cateId")
+        .and_then(as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_cate_id.to_string());
+    // JS: Number(st.type) || 1 — type 0 cũng rơi về 1 (upstream
+    // send_sticker chặn type == 0 nên 1 là giá trị an toàn).
+    let raw_type = as_i64_or(entry.get("type"), 1);
+    let sticker_type = if raw_type == 0 { 1 } else { raw_type };
+    let effect_id = as_i64_or(entry.get("effectId"), 0);
+    Some(StickerEntry {
+        id,
+        cate_id,
+        sticker_type,
+        effect_id,
+    })
+}
+
+/// Số ms hiện tại (Date.now() của JS) — dùng làm clientId cho
+/// upload/gửi sticker (JS `now()` trong stickerService.js).
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Dựng `SendCardOptions` upstream cho `send_card`.
+/// Hàm thuần để test được mapping field mà không cần đăng nhập.
+/// JS: api.sendCard({userId, phoneNumber}, threadId, type)
+/// (plugins/commands/id.js:127; anti.js khôi phục danh thiếp).
+fn send_card_options(user_id: &str, phone_number: Option<&str>) -> SendCardOptions {
+    SendCardOptions {
+        user_id: user_id.to_string(),
+        phone_number: phone_number.map(|s| s.to_string()),
+        ttl: None,
+    }
+}
+
+/// Dựng `SendVideoOptions` upstream cho `send_video`.
+/// Hàm thuần để test được mapping field mà không cần đăng nhập.
+/// JS: api.sendVideo({videoUrl, thumbnailUrl, duration, width,
+/// height, msg}, threadId, type) (core/message.js:434; anti.js
+/// khôi phục video). Upstream chặn video_url/thumbnail_url rỗng
+/// ("Missing videoUrl"/"Missing thumbnailUrl") — wrapper truyền
+/// nguyên giá trị, không tự bịa thumb.
+fn send_video_options(
+    msg: Option<&str>,
+    video_url: &str,
+    thumbnail_url: &str,
+    duration: i64,
+    width: i64,
+    height: i64,
+) -> SendVideoOptions {
+    SendVideoOptions {
+        msg: msg.map(|s| s.to_string()),
+        video_url: video_url.to_string(),
+        thumbnail_url: thumbnail_url.to_string(),
+        duration: Some(duration),
+        width: Some(width),
+        height: Some(height),
+        ttl: None,
+    }
+}
+
+/// Dựng `SendLinkOptions` upstream cho `send_link`.
+/// Hàm thuần để test được mapping field mà không cần đăng nhập.
+/// JS: api.sendLink({msg, link}, threadId, type) (anti.js khôi
+/// phục link, chat.recommended link). Upstream tự parse link lấy
+/// title/desc/thumb nên wrapper chỉ cần msg + link.
+fn send_link_options(msg: Option<&str>, link: &str) -> SendLinkOptions {
+    SendLinkOptions {
+        msg: msg.map(|s| s.to_string()),
+        link: link.to_string(),
+        ttl: None,
+    }
+}
+
+/// Dựng object icon cho `add_reaction` — đúng shape JS gửi:
+/// `{ rType: 0, source: 6, icon }` (core/message.js:450,
+/// core/stk/command.js:109, plugins/commands/noitu.js:123).
+/// Hàm thuần để test được mapping mà không cần đăng nhập.
+fn reaction_icon(icon: &str) -> Value {
+    serde_json::json!({
+        "rType": 0,
+        "source": 6,
+        "icon": icon,
+    })
+}
+
+/// Dựng `AddReactionDestination` upstream cho `add_reaction`.
+/// Hàm thuần để test được mapping field mà không cần đăng nhập.
+fn reaction_destination(
+    msg_id: &str,
+    cli_msg_id: &str,
+    thread_id: &str,
+    is_group: bool,
+) -> AddReactionDestination {
+    AddReactionDestination {
+        data: AddReactionMessageData {
+            msg_id: msg_id.to_string(),
+            cli_msg_id: cli_msg_id.to_string(),
+        },
+        thread_id: thread_id.to_string(),
+        thread_type: thread_type(is_group),
+    }
+}
+
+// ── Custom sticker (port JS core/stickerService.js) ────────────────
+// Các hằng số đúng JS: kích thước sticker 512, file upload tối đa
+// 512KB, nguồn media tối đa 20MB, host fallback khi service map
+// không có "file".
+const STICKER_SIZE: i64 = 512;
+const MAX_STICKER_BYTES: u64 = 512 * 1024;
+const MAX_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
+const STICKER_SUFFIX: &str = "?sticker.webp";
+
+/// Dựng JSON params cho `uploadStickerImage` — đúng từng field JS
+/// (core/stickerService.js): totalChunk 1 (upload 1 chunk duy
+/// nhất), fileName, clientId = now(), totalSize, imei, isE2EE 0,
+/// jxl 0, chunkId 1, nhóm -> grid, riêng -> toid. Hàm thuần để
+/// test được mapping mà không cần đăng nhập.
+fn sticker_upload_params(
+    file_name: &str,
+    total_size: u64,
+    imei: &str,
+    thread_id: &str,
+    is_group: bool,
+    client_id: i64,
+) -> Value {
+    let mut params = serde_json::json!({
+        "totalChunk": 1,
+        "fileName": file_name,
+        "clientId": client_id,
+        "totalSize": total_size,
+        "imei": imei,
+        "isE2EE": 0,
+        "jxl": 0,
+        "chunkId": 1,
+    });
+    if is_group {
+        params["grid"] = Value::String(thread_id.to_string());
+    } else {
+        params["toid"] = Value::String(thread_id.to_string());
+    }
+    params
+}
+
+/// Dựng URL upload sticker — đúng cách upstream
+/// `upload_attachment.rs` dựng: `{file_base}/{group|message}/
+/// photo_original/upload?type=11|2&params=<AES đã encode URL>`.
+/// `file_base` là `service_url("file", "/api")` (host file từ
+/// service map, đúng `resolveUploadHost` của JS). Hàm thuần.
+fn sticker_upload_url(file_base: &str, is_group: bool, encrypted_params: &str) -> String {
+    let path = if is_group {
+        "group/photo_original/upload"
+    } else {
+        "message/photo_original/upload"
+    };
+    let type_param = if is_group { "11" } else { "2" };
+    format!(
+        "{}/{}?type={}&params={}",
+        file_base.trim_end_matches('/'),
+        path,
+        type_param,
+        urlencoding::encode(encrypted_params)
+    )
+}
+
+/// Lấy URL CDN từ kết quả `uploadStickerImage` — đúng thứ tự ưu
+/// tiên của JS (core/stickerService.js processSticker):
+/// data.normalUrl || data.hdUrl || data.thumbUrl || data.url ||
+/// data.oriUrl || root.normalUrl || root.hdUrl || root.thumbUrl
+/// || root.url. Public để router (luồng /stk `ProcessStk`)
+/// dùng sau khi gọi `upload_sticker_image`.
+pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
+    fn non_empty(v: Option<&Value>) -> Option<String> {
+        v.and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    let data = uploaded.get("data");
+    for key in ["normalUrl", "hdUrl", "thumbUrl", "url", "oriUrl"] {
+        if let Some(u) = data.and_then(|d| non_empty(d.get(key))) {
+            return Some(u);
+        }
+    }
+    for key in ["normalUrl", "hdUrl", "thumbUrl", "url"] {
+        if let Some(u) = non_empty(uploaded.get(key)) {
+            return Some(u);
+        }
+    }
+    None
+}
+
+/// Áp đúng quy tắc JS `buildStickerUrl` (core/stickerService.js):
+/// cắt mọi query (`?sticker.webp...`, `?Sticker_by_...`, `?...`
+/// bất kỳ), trim; nếu force_webp thì đổi đuôi thành `.webp`;
+/// cuối cùng thêm `?sticker.webp`. Public để router (luồng /stk
+/// `ProcessStk`) dùng khi dựng URL gửi cho
+/// `send_custom_sticker_url`.
+pub fn build_sticker_url(cdn_url: &str, force_webp: bool) -> String {
+    let mut url = cdn_url.split('?').next().unwrap_or("").trim().to_string();
+    if force_webp {
+        if let Some(dot) = url.rfind('.') {
+            if let Some(slash) = url.rfind('/') {
+                if dot > slash {
+                    url.truncate(dot);
+                    url.push_str(".webp");
+                }
+            }
+        }
+    }
+    format!("{url}{STICKER_SUFFIX}")
+}
+
+/// Dựng JSON params cho `sendCustomStickerUrl` — đúng từng field
+/// JS (core/stickerService.js): clientId = now()*6000 (lạ nhưng
+/// đúng JS), oriUrl/thumbUrl/hdUrl = ảnh tĩnh, properties +
+/// webp + jcp là CHUỖI JSON, nhóm -> grid + visibility 0, riêng
+/// -> toId, reply -> refMessage. Trả kèm client_id để wrapper
+/// điền cliMsgId fallback khi response thiếu (đúng JS).
+/// Hàm thuần để test được mapping mà không cần đăng nhập.
+#[allow(clippy::too_many_arguments)]
+fn custom_sticker_params(
+    static_img_url: &str,
+    animation_img_url: Option<&str>,
+    thread_id: &str,
+    is_group: bool,
+    reply_msg_id: Option<&str>,
+    width: i64,
+    height: i64,
+    ttl: i64,
+) -> (Value, i64) {
+    let now = now_ms();
+    let client_id = now * 6000;
+    let webp_url = animation_img_url.unwrap_or(static_img_url);
+    let properties = serde_json::json!({
+        "subType": 0,
+        "color": -1,
+        "size": -1,
+        "type": 3,
+        "is_original": 0,
+        "ext": serde_json::to_string(&serde_json::json!({
+            "sSrcStr": "@NGH_STICKER",
+            "sSrcType": 0,
+        }))
+        .unwrap_or_default(),
+    });
+    let webp = serde_json::json!({
+        "width": width,
+        "height": height,
+        "url": webp_url,
+    });
+    let mut params = serde_json::json!({
+        "clientId": client_id,
+        "title": "",
+        "oriUrl": static_img_url,
+        "thumbUrl": static_img_url,
+        "hdUrl": static_img_url,
+        "width": width,
+        "height": height,
+        "properties": serde_json::to_string(&properties).unwrap_or_default(),
+        "contentId": now,
+        "thumb_width": width,
+        "thumb_height": height,
+        "webp": serde_json::to_string(&webp).unwrap_or_default(),
+        "msgBubbleLayoutType": 3,
+        "is_group_layout": 0,
+        "zsource": -1,
+        "jcp": serde_json::to_string(&serde_json::json!({ "pStickerType": 1 }))
+            .unwrap_or_default(),
+        "ttl": ttl,
+    });
+    if is_group {
+        params["grid"] = Value::String(thread_id.to_string());
+        params["visibility"] = Value::from(0);
+    } else {
+        params["toId"] = Value::String(thread_id.to_string());
+    }
+    if let Some(reply) = reply_msg_id {
+        params["refMessage"] = Value::String(reply.to_string());
+    }
+    (params, client_id)
+}
+
+/// Kiểm tra URL có phải media CDN Zalo không — đúng regex JS
+/// `ZALO_MEDIA_HOST_RE` (core/stickerService.js): host là hoặc
+/// kết thúc bằng zdn.vn|dlfl.vn|zadn.vn|zaloapp.com|zalo.me|
+/// zalo.ai. Hàm thuần.
+fn is_zalo_media_url(url: &str) -> bool {
+    let rest = match url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+        Some(r) => r,
+        None => return false,
+    };
+    let host = rest
+        .split(['/', '?', '#', ':'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    ["zdn.vn", "dlfl.vn", "zadn.vn", "zaloapp.com", "zalo.me", "zalo.ai"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Parse response của `uploadStickerImage` — y hệt fallback của
+/// upstream `upload_attachment.rs::post_chunk`: parse JSON thường,
+/// lỗi `error_code != 0` thì trả đúng câu lỗi, lấy `data` nếu có
+/// object không phải mảng, còn lại lấy root. Hàm thuần.
+fn sticker_upload_response_value(body: &[u8]) -> Result<Value, String> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|_| "Failed to parse upload response".to_string())?;
+    let data = value
+        .get("data")
+        .cloned()
+        .filter(|d| d.is_object())
+        .unwrap_or(value);
+    if let Some(code) = data.get("error_code").and_then(|v| v.as_i64()) {
+        if code != 0 {
+            let msg = data
+                .get("error_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Upload error")
+                .to_string();
+            return Err(msg);
+        }
+    }
+    Ok(data)
+}
+
+/// Dựng `ContextBase` từ session đang đăng nhập — `ApiClient::
+/// ctx_to_base` là pub(crate) nên không gọi được từ zalo;
+/// dựng tay từ các field public của `ContextSession` (y hệt
+/// nội dung ctx_to_base). Cần để lấy HTTP client có cookie cho
+/// upload multipart.
+fn session_base(api: &zalo_rs::api::ApiClient) -> ContextBase {
+    let s = api.ctx();
+    ContextBase {
+        api_type: s.api_type,
+        api_version: s.api_version,
+        imei: Some(s.imei.clone()),
+        user_agent: Some(s.user_agent.clone()),
+        language: Some(s.language.clone()),
+        secret_key: Some(s.secret_key.clone()),
+        uid: Some(s.uid.clone()),
+        options: s.options.clone(),
+        http: s.http.clone(),
+        login_info: Some(s.login_info.clone()),
+        settings: s.settings.clone(),
+        extra_ver: s.extra_ver.clone(),
+        upload_callbacks: s.upload_callbacks.clone(),
+    }
+}
+
+impl ZaloBot {
+    pub fn api(&self) -> &ZaloApi {
+        &self.api
+    }
+
+    /// Mở WebSocket listen, trả receiver cho caller tự xử lý event.
+    /// JS cũ tự reconnect/backfill/watchdog — caller (apps/john-tran/src/listen.rs) làm phần đó.
+    pub async fn listen(&self) -> Result<mpsc::UnboundedReceiver<ListenerEvent>, String> {
+        let resp: ListenResponse = self
+            .api
+            .listen(Some(ListenOptions {
+                retry_on_close: true,
+            }))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.rx)
+    }
+
+    pub async fn send_message(
+        &self,
+        thread_id: &str,
+        msg: &str,
+        is_group: bool,
+    ) -> Result<i64, String> {
+        let resp = self
+            .api
+            .send_message(msg, thread_id, thread_type_u8(is_group))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.msg_id)
+    }
+
+    pub async fn send_attachment(
+        &self,
+        thread_id: &str,
+        file: &str,
+        is_group: bool,
+    ) -> Result<i64, String> {
+        let opts = SendMessageOptions {
+            message: String::new(),
+            thread_id: thread_id.to_string(),
+            thread_type: thread_type(is_group),
+            mention_info: None,
+            quote_msg_id: None,
+            quote_owner_id: None,
+            quote_cli_id: None,
+            quote_type: None,
+            quote_ts: None,
+            quote_data: None,
+            quote_ttl: None,
+            attachments: Some(vec![AttachmentSource::Path(file.to_string())]),
+            text_properties: None,
+            urgency: None,
+            meta_data: None,
+            ttl: None,
+            visibility: None,
+        };
+        let resp = self
+            .api
+            .send_message_options(opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.msg_id)
+    }
+
+    pub async fn get_group_info(
+        &self,
+        group_ids: Vec<String>,
+    ) -> Result<serde_json::Value, String> {
+        let resp = self
+            .api
+            .get_group_info(group_ids)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(resp).map_err(|e| e.to_string())
+    }
+
+    pub async fn get_user_info(&self, uids: &[&str]) -> Result<serde_json::Value, String> {
+        let resp = self
+            .api
+            .get_user_info(uids)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(resp).map_err(|e| e.to_string())
+    }
+
+    pub async fn find_user(&self, phone: &str) -> Result<serde_json::Value, String> {
+        let resp = self
+            .api
+            .find_user(phone, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(resp).map_err(|e| e.to_string())
+    }
+
+    /// Thêm thành viên vào nhóm — cần cho lệnh /adduser.
+    /// Trả về nguyên `AddUserToGroupResponse` upstream để router dùng
+    /// `resp.error_members` (rỗng = thành công, theo
+    /// commands::admin::adduser_on_add_result).
+    pub async fn add_user_to_group(
+        &self,
+        member_ids: Vec<String>,
+        group_id: &str,
+    ) -> Result<AddUserToGroupResponse, String> {
+        let resp = self
+            .api
+            .add_user_to_group(member_ids, group_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Lấy tất cả nhóm bot đang tham gia — cần cho /bot status liệt kê
+    /// nhóm đang bật. `resp.grid_ver_map` map grid -> version; key chính
+    /// là danh sách group id, router đối chiếu với ThreadData.bot_enabled.
+    pub async fn get_all_groups(&self) -> Result<GetAllGroupsResponse, String> {
+        let resp = self
+            .api
+            .get_all_groups()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Xóa tin nhắn của người khác trong nhóm, cho mọi người thấy —
+    /// cần cho lệnh /delmsg (và anti-recall khi cần xóa tin vi phạm).
+    /// Luôn gọi upstream với `only_me = false` (xóa cho mọi người).
+    /// Upstream tự chặn 2 trường hợp và lỗi được trả về nguyên văn,
+    /// không nuốt lặng: (1) tin của chính bot + only_me=false ->
+    /// "To delete your message for everyone, use undo api instead"
+    /// (xóa tin của mình cho mọi người phải dùng undo API — xem
+    /// `undo_message` ngay dưới); (2) chat riêng + only_me=false ->
+    /// "Can't delete message for everyone in a private chat". Router
+    /// nhận lỗi đó thì báo đúng câu cho user, không giả vờ đã xóa.
+    /// `resp.status`: mã trạng thái upstream trả về (0 = OK theo quy
+    /// ước chung; lỗi HTTP/API đã thành Err từ trước).
+    pub async fn delete_message(
+        &self,
+        thread_id: &str,
+        cli_msg_id: &str,
+        msg_id: &str,
+        uid_from: &str,
+        is_group: bool,
+    ) -> Result<DeleteMessageResponse, String> {
+        let dest = delete_destination(thread_id, cli_msg_id, msg_id, uid_from, is_group);
+        let resp = self
+            .api
+            .delete_message(dest, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Xóa tin nhắn CỦA CHÍNH BOT cho mọi người — cần cho /delmsg khi
+    /// bot tự xóa tin mình gửi, và anti-recall khi cần thu hồi tin bot.
+    /// `delete_message` upstream từ chối trường hợp này ("To delete
+    /// your message for everyone, use undo api instead") nên phải dùng
+    /// undo API: nhóm -> /api/group/undomsg, riêng ->
+    /// /api/message/undo. Lỗi upstream trả nguyên văn, không nuốt.
+    /// `resp.status`: mã trạng thái upstream (0 = OK theo quy ước
+    /// chung; lỗi HTTP/API đã thành Err từ trước).
+    pub async fn undo_message(
+        &self,
+        thread_id: &str,
+        cli_msg_id: &str,
+        msg_id: &str,
+        is_group: bool,
+    ) -> Result<UndoResponse, String> {
+        let payload = undo_payload(msg_id, cli_msg_id);
+        let resp = self
+            .api
+            .undo(payload, thread_id, thread_type(is_group))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Kick thành viên khỏi nhóm — cần cho lệnh /autokick và anti.
+    /// Trả về nguyên `RemoveUserFromGroupResponse` upstream để router
+    /// dùng `resp.error_members` (rỗng = thành công, giống hệt
+    /// add_user_to_group; ai kick lỗi thì nằm trong danh sách đó).
+    pub async fn remove_user_from_group(
+        &self,
+        member_ids: Vec<String>,
+        group_id: &str,
+    ) -> Result<RemoveUserFromGroupResponse, String> {
+        let resp = self
+            .api
+            .remove_user_from_group(member_ids, group_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Gửi sticker — cần cho lệnh /spamsticker (job gửi sticker
+    /// hiệu ứng mỗi 1200ms). Trả về nguyên `SendStickerResponse`
+    /// upstream (`msg_id` dạng Value vì Zalo có thể trả chuỗi hoặc
+    /// số). Lỗi upstream trả nguyên văn, không nuốt: id == 0 ->
+    /// "Missing sticker id", sticker_type == 0 -> "Missing sticker
+    /// type" (JS luôn mặc định type = 1 khi thiếu nên router cứ
+    /// truyền type >= 1 là an toàn). `cate_id` là i64 — upstream
+    /// chỉ nhận số.
+    pub async fn send_sticker(
+        &self,
+        sticker_id: i64,
+        cate_id: i64,
+        sticker_type: i64,
+        thread_id: &str,
+        is_group: bool,
+    ) -> Result<SendStickerResponse, String> {
+        let payload = sticker_payload(sticker_id, cate_id, sticker_type);
+        let resp = self
+            .api
+            .send_sticker(payload, thread_id, thread_type(is_group))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Gửi tin nhắn kèm mentions (tag người dùng) — cần cho lệnh
+    /// /spam (mỗi tick tag 1 người). `mentions` là mảng
+    /// `SendMention { uid, pos, len }` với pos/len tính theo đơn vị
+    /// UTF-16 đúng như JS `build_spam_text` (commands::autocmds)
+    /// đã tính. Upstream chỉ dùng mention ở NHÓM (đi endpoint
+    /// /api/group/mention); chat riêng thì mention bị bỏ qua và
+    /// tin gửi như thường. Trả msg_id (i64) như `send_message`.
+    /// Lỗi upstream trả nguyên văn, không nuốt.
+    pub async fn send_message_with_mentions(
+        &self,
+        thread_id: &str,
+        msg: &str,
+        mentions: &[SendMention],
+        is_group: bool,
+    ) -> Result<i64, String> {
+        let opts = SendMessageOptions {
+            message: msg.to_string(),
+            thread_id: thread_id.to_string(),
+            thread_type: thread_type(is_group),
+            mention_info: if mentions.is_empty() {
+                None
+            } else {
+                Some(mention_info_value(mentions))
+            },
+            quote_msg_id: None,
+            quote_owner_id: None,
+            quote_cli_id: None,
+            quote_type: None,
+            quote_ts: None,
+            quote_data: None,
+            quote_ttl: None,
+            attachments: None,
+            text_properties: None,
+            urgency: None,
+            meta_data: None,
+            ttl: None,
+            visibility: None,
+        };
+        let resp = self
+            .api
+            .send_message_options(opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.msg_id)
+    }
+
+    /// Lấy chi tiết một category sticker (danh sách sticker kèm
+    /// effectId) — cần cho /spamsticker nạp kho sticker hiệu ứng.
+    /// Trả về nguyên `Value` thô của upstream (shape thay đổi theo
+    /// phiên bản Zalo) — router parse bằng helper thuần
+    /// `extract_sticker_entries` + `parse_sticker_entry` trong file
+    /// này (port đúng JS `core/stickerStore.js`), rồi lọc hiệu ứng
+    /// bằng `commands::autocmds::is_effect_sticker`.
+    /// GIỚI HẠN: upstream chỉ nhận `cate_id: i64`. JS thử cả cateId
+    /// dạng chuỗi (hash) lẫn số; cateId nào không parse được thành
+    /// số thì không gọi được qua wrapper này — router bỏ qua cate
+    /// đó khi quét kho (giống JS: `Number(cateId)` ra NaN thì lần
+    /// thử đó cũng rỗng). Lỗi upstream trả nguyên văn, không nuốt.
+    pub async fn get_sticker_category_detail(
+        &self,
+        cate_id: i64,
+    ) -> Result<GetStickerCategoryDetailResponse, String> {
+        let resp = self
+            .api
+            .get_sticker_category_detail(cate_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Quét URL bằng Zalo scanURL — bọc `ZaloApi::scan_url` (POST
+    /// `/api/scan-url`, params mã hóa `{"url": url}`).
+    /// Trả JSON thô (`ScanUrlResponse = Value`, đã bóc envelope):
+    /// `isSafe === false` nghĩa là không an toàn — xem
+    /// `anti::url_scan::scan_result_is_unsafe`. Dùng cho anti_link /
+    /// anti_danger_link (`NeedUrlScan`).
+    pub async fn scan_url(&self, url: &str) -> Result<ScanUrlResponse, String> {
+        let resp = self.api.scan_url(url).await.map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Gửi tin nhắn thoại — cần cho /noi (TTS) và /getvoice.
+    /// `voice_url` phải là URL ĐÃ UPLOAD của file .aac (không phải
+    /// đường dẫn local) — lấy bằng `upload_voice_url` ngay dưới
+    /// (đúng luồng JS: ffmpeg mp3->aac rồi upload, xem
+    /// `utils/media.js::processAudio`). Upstream tự đo `fileSize`
+    /// bằng HEAD request (lỗi thì coi như 0, không chặn gửi).
+    /// Trả về nguyên `SendVoiceResponse` upstream (`msg_id` dạng
+    /// Value). Lỗi upstream trả nguyên văn, không nuốt: voice_url
+    /// rỗng -> "Missing voiceUrl".
+    pub async fn send_voice(
+        &self,
+        thread_id: &str,
+        voice_url: &str,
+        ttl: Option<i64>,
+        is_group: bool,
+    ) -> Result<SendVoiceResponse, String> {
+        let opts = send_voice_options(voice_url, ttl);
+        let resp = self
+            .api
+            .send_voice(opts, thread_id, thread_type(is_group))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Upload file .aac lên Zalo rồi trả về voiceUrl dùng cho
+    /// `send_voice` — một nửa còn lại của luồng voice JS
+    /// (`utils/media.js::processAudio`: upload -> fileUrl ->
+    /// thêm ".aac" nếu thiếu). Caller PHẢI convert mp3->aac bằng
+    /// ffmpeg TRƯỚC khi gọi (như JS; commands::media::getvoice
+    /// đã làm bước này). File .aac đi vào loại upload File nên
+    /// kết quả có `file_url`. Lỗi khi Zalo không trả URL thì trả
+    /// đúng câu JS: "Zalo không trả URL file âm thanh sau upload."
+    /// Lỗi upload upstream trả nguyên văn, không nuốt.
+    pub async fn upload_voice_url(
+        &self,
+        aac_path: &str,
+        thread_id: &str,
+        is_group: bool,
+    ) -> Result<String, String> {
+        let resp = self
+            .api
+            .upload_attachment(
+                vec![AttachmentSource::Path(aac_path.to_string())],
+                thread_id,
+                thread_type(is_group),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let file_url = uploaded_file_url(&resp)
+            .ok_or_else(|| "Zalo không trả URL file âm thanh sau upload.".to_string())?;
+        Ok(voice_url_from_file_url(&file_url))
+    }
+
+    /// Gửi danh thiếp (contact card) — cần cho /id (router map
+    /// `IdOutcome::SendContactCard`, đúng JS plugins/commands/id.js
+    /// `api.sendCard({userId, phoneNumber}, threadId, type)`) và
+    /// anti-recall khôi phục danh thiếp (chat.recommended user).
+    /// `phone_number` là None khi chỉ có userId (nhánh anti).
+    /// Trả `SendCardResponse { msg_id: i64 }`. Lỗi upstream trả
+    /// nguyên văn, không nuốt.
+    pub async fn send_card(
+        &self,
+        user_id: &str,
+        phone_number: Option<&str>,
+        thread_id: &str,
+        is_group: bool,
+    ) -> Result<SendCardResponse, String> {
+        let opts = send_card_options(user_id, phone_number);
+        let resp = self
+            .api
+            .send_card(opts, thread_id, thread_type(is_group))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Gửi video bằng URL (không upload file) — cần cho anti-recall
+    /// khôi phục video đã thu hồi (`AntiAction::SendRestoreVideo`,
+    /// đúng JS anti.js `api.sendVideo({videoUrl, thumbnailUrl,
+    /// duration, width, height, msg}, threadId, type)`).
+    /// Upstream tự chặn video_url/thumbnail_url rỗng ("Missing
+    /// videoUrl"/"Missing thumbnailUrl") và tự đo fileSize bằng
+    /// HEAD (lỗi thì coi như 0). Trả `SendVideoResponse
+    /// { msg_id: Value }`. Lỗi upstream trả nguyên văn, không nuốt.
+    pub async fn send_video(
+        &self,
+        video_url: &str,
+        thumbnail_url: &str,
+        msg: Option<&str>,
+        duration: i64,
+        width: i64,
+        height: i64,
+        thread_id: &str,
+        is_group: bool,
+    ) -> Result<SendVideoResponse, String> {
+        let opts = send_video_options(msg, video_url, thumbnail_url, duration, width, height);
+        let resp = self
+            .api
+            .send_video(opts, thread_id, thread_type(is_group))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Gửi link (kèm preview) — cần cho anti-recall khôi phục link
+    /// đã thu hồi (`AntiAction::SendRestoreLink`, đúng JS anti.js
+    /// `api.sendLink({msg, link}, threadId, type)`, chat.recommended
+    /// link). Upstream tự parse link lấy title/desc/thumb trước
+    /// khi gửi. `msg` None thì upstream dùng chính link làm msg.
+    /// Trả `SendLinkResponse { msg_id: Value }`. Lỗi upstream trả
+    /// nguyên văn, không nuốt.
+    pub async fn send_link(
+        &self,
+        msg: Option<&str>,
+        link: &str,
+        thread_id: &str,
+        is_group: bool,
+    ) -> Result<SendLinkResponse, String> {
+        let opts = send_link_options(msg, link);
+        let resp = self
+            .api
+            .send_link(opts, thread_id, thread_type(is_group))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Thêm reaction (cảm xúc) vào một tin nhắn — cần cho /noitu
+    /// (solo prompt, đúng JS plugins/commands/noitu.js
+    /// `api.addReaction(icon, {data, threadId, type})`), /stk
+    /// (react tin người dùng, core/stk/command.js) và trạng thái
+    /// lệnh 👀 -> ✅/😢 của core/message.js. `icon` là emoji (vd
+    /// "👀", "✅", "😢"); upstream gửi `{rType: 0, source: 6,
+    /// icon}`. Trả Value thô của upstream. Lỗi upstream trả
+    /// nguyên văn, không nuốt.
+    pub async fn add_reaction(
+        &self,
+        icon: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+        thread_id: &str,
+        is_group: bool,
+    ) -> Result<Value, String> {
+        let dest = reaction_destination(msg_id, cli_msg_id, thread_id, is_group);
+        let resp = self
+            .api
+            .add_reaction(reaction_icon(icon), dest)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp)
+    }
+
+    /// Upload ảnh sticker đã composite lên Zalo — một nửa của
+    /// luồng /stk `ProcessStk` (đúng JS `api.uploadStickerImage(
+    /// {filePath, threadId, threadType})` trong
+    /// core/stickerService.js): file ≤512KB, upload 1 chunk
+    /// multipart `chunkContent` lên file service
+    /// (`/api/group|message/photo_original/upload`, params mã
+    /// hóa AES, type 11 nhóm / 2 riêng) — y hệt pattern
+    /// `upload_attachment.rs` của upstream. Trả Value thô đã
+    /// resolve (object `data` nếu có); caller lấy URL CDN bằng
+    /// helper thuần `pick_sticker_cdn_url` rồi gọi
+    /// `send_custom_sticker_url`. Lỗi upstream/validation trả
+    /// nguyên văn, không nuốt.
+    pub async fn upload_sticker_image(
+        &self,
+        file_path: &str,
+        thread_id: &str,
+        is_group: bool,
+    ) -> Result<Value, String> {
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| format!("Không tìm thấy file sticker cần upload: {e}"))?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_STICKER_BYTES {
+            return Err("File sticker rỗng hoặc vượt giới hạn 512 KB.".to_string());
+        }
+        let file_name = Path::new(file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let client = self.api.api_client();
+        let params = sticker_upload_params(
+            &file_name,
+            bytes.len() as u64,
+            &client.ctx().imei,
+            thread_id,
+            is_group,
+            now_ms(),
+        );
+        let encrypted = client
+            .encode_aes(&params.to_string())
+            .ok_or_else(|| "Không mã hóa được thông tin upload sticker.".to_string())?;
+        let file_base = client
+            .service_url("file", "/api")
+            .map_err(|e| e.to_string())?;
+        let url = sticker_upload_url(&file_base, is_group, &encrypted);
+        let base = session_base(client);
+        let http = zalo_rs::http::get_http(&base)
+            .await
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new().part(
+            "chunkContent",
+            reqwest::multipart::Part::bytes(bytes)
+                .file_name(file_name)
+                .mime_str("application/octet-stream")
+                .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new())),
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_static("https://chat.zalo.me"),
+        );
+        headers.insert(
+            reqwest::header::REFERER,
+            reqwest::header::HeaderValue::from_static("https://chat.zalo.me/"),
+        );
+        if let Ok(ua) = reqwest::header::HeaderValue::from_str(&client.ctx().user_agent) {
+            headers.insert(reqwest::header::USER_AGENT, ua);
+        }
+        let resp = http
+            .client
+            .post(&url)
+            .headers(headers)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("Upload failed with status {status}"));
+        }
+        let body = resp.bytes().await.map_err(|e| e.to_string())?;
+        sticker_upload_response_value(&body)
+    }
+
+    /// Gửi sticker tùy chỉnh bằng URL CDN — nửa còn lại của luồng
+    /// /stk `ProcessStk` (đúng JS `api.sendCustomStickerUrl(
+    /// {staticImgUrl, animationImgUrl, threadId, threadType,
+    /// reply, width, height})` trong core/stickerService.js):
+    /// POST form `params=<AES>` lên `/api/group|message/photo_url`
+    /// qua `post_encrypted` (y hệt send_card.rs). `width`/`height`
+    /// mặc định 512 khi caller truyền 0 (đúng JS `Number(...) ||
+    /// STICKER_SIZE`). `reply_msg_id` là msgId tin cần quote
+    /// (None = không quote). Trả Value thô; thiếu cliMsgId thì
+    /// điền clientId như JS. Lỗi upstream trả nguyên văn.
+    pub async fn send_custom_sticker_url(
+        &self,
+        static_img_url: &str,
+        animation_img_url: Option<&str>,
+        thread_id: &str,
+        is_group: bool,
+        reply_msg_id: Option<&str>,
+        width: i64,
+        height: i64,
+        ttl: i64,
+    ) -> Result<Value, String> {
+        if static_img_url.is_empty() || thread_id.is_empty() {
+            return Err("Thiếu URL sticker hoặc threadId.".to_string());
+        }
+        let width = if width > 0 { width } else { STICKER_SIZE };
+        let height = if height > 0 { height } else { STICKER_SIZE };
+        let client = self.api.api_client();
+        let (params, client_id) = custom_sticker_params(
+            static_img_url,
+            animation_img_url,
+            thread_id,
+            is_group,
+            reply_msg_id,
+            width,
+            height,
+            ttl,
+        );
+        let path = if is_group {
+            "/api/group/photo_url"
+        } else {
+            "/api/message/photo_url"
+        };
+        let base_url = client.service_url("file", path).map_err(|e| e.to_string())?;
+        let url = client.make_url(&base_url, &[], true).map_err(|e| e.to_string())?;
+        let mut result: Value = client
+            .post_encrypted(&url, &params)
+            .await
+            .map_err(|e| e.to_string())?;
+        if result.get("cliMsgId").is_none() {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("cliMsgId".to_string(), Value::String(client_id.to_string()));
+            }
+        }
+        Ok(result)
+    }
+
+    /// Tải media từ CDN Zalo bằng phiên đăng nhập — đúng JS
+    /// `api.fetchZaloMedia({url})` (core/stickerService.js):
+    /// chỉ nhận URL host CDN Zalo, ≤20MB, ≥64 byte, trả
+    /// (bytes, content-type). Dùng cho /stk `ProcessStk` khi
+    /// nguồn là link media Zalo (fetchSource). Lỗi trả đúng
+    /// câu JS, không nuốt.
+    pub async fn fetch_zalo_media(&self, url: &str) -> Result<(Vec<u8>, String), String> {
+        if !is_zalo_media_url(url) {
+            return Err("Chỉ được tải media từ CDN Zalo hợp lệ.".to_string());
+        }
+        let client = self.api.api_client();
+        let resp = client.request_get(url).await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Tải media lỗi HTTP {}", resp.status()));
+        }
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if content_length > MAX_SOURCE_BYTES {
+            return Err("Media vượt giới hạn 20 MB.".to_string());
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        if bytes.len() < 64 {
+            return Err("Media Zalo rỗng hoặc quá nhỏ.".to_string());
+        }
+        if bytes.len() as u64 > MAX_SOURCE_BYTES {
+            return Err("Media vượt giới hạn 20 MB.".to_string());
+        }
+        Ok((bytes.to_vec(), content_type))
+    }
+
+    pub async fn keep_alive(&self) -> Result<(), String> {
+        self.api.keep_alive().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Trích thread_id và text từ event Message/GroupMessage (payload thô Value).
+/// Trả (thread_id, uid_from, text, is_group, cli_msg_id) nếu parse được.
+pub fn parse_message_event(event: &ListenerEvent) -> Option<(String, String, String, bool, Option<String>)> {
+    let value = match event {
+        ListenerEvent::Message(v) => (v, false),
+        ListenerEvent::GroupMessage(v) => (v, true),
+        _ => return None,
+    };
+    let (v, is_group) = value;
+    // Payload có thể là { threadId, data: { content, uidFrom, cliMsgId, ... } }
+    // hoặc phẳng hơn; thử cả hai dạng.
+    let thread_id = v
+        .get("threadId")
+        .and_then(|x| x.as_str())
+        .or_else(|| v.get("thread_id").and_then(|x| x.as_str()))
+        .or_else(|| {
+            v.get("data")
+                .and_then(|d| d.get("threadId"))
+                .and_then(|x| x.as_str())
+        })
+        .unwrap_or("")
+        .to_string();
+    let data = v.get("data").unwrap_or(v);
+    let uid_from = data
+        .get("uidFrom")
+        .and_then(|x| x.as_str())
+        .or_else(|| data.get("uid_from").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let content = data.get("content");
+    let text = match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(o)) => o
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
+    let cli_msg_id = data
+        .get("cliMsgId")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    if thread_id.is_empty() {
+        return None;
+    }
+    Some((thread_id, uid_from, text, is_group, cli_msg_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // delete_message: mapping field -> DeleteMessageDestination upstream.
+    // Không gọi Zalo thật: chỉ kiểm tra struct/helper dựng đúng payload.
+
+    #[test]
+    fn delete_destination_group_fields() {
+        let dest = delete_destination("555", "cli-1", "msg-2", "uid-9", true);
+        assert_eq!(dest.thread_id, "555");
+        assert_eq!(dest.data.cli_msg_id, "cli-1");
+        assert_eq!(dest.data.msg_id, "msg-2");
+        assert_eq!(dest.data.uid_from, "uid-9");
+        assert_eq!(dest.thread_type, Some(ThreadType::Group));
+        // JSON đúng tên field upstream dùng (rename serde).
+        let v = serde_json::to_value(&dest).unwrap();
+        assert_eq!(v["data"]["cliMsgId"], "cli-1");
+        assert_eq!(v["data"]["msgId"], "msg-2");
+        assert_eq!(v["data"]["uidFrom"], "uid-9");
+        assert_eq!(v["threadId"], "555");
+        assert_eq!(v["type"], "Group");
+    }
+
+    #[test]
+    fn delete_destination_private_is_user() {
+        let dest = delete_destination("777", "c", "m", "u", false);
+        assert_eq!(dest.thread_type, Some(ThreadType::User));
+        let v = serde_json::to_value(&dest).unwrap();
+        assert_eq!(v["type"], "User");
+    }
+
+    #[test]
+    fn delete_response_status_roundtrip() {
+        let ok: DeleteMessageResponse = serde_json::from_str(r#"{"status": 0}"#).unwrap();
+        assert_eq!(ok.status, 0);
+        let other: DeleteMessageResponse =
+            serde_json::from_str(r#"{"status": 1}"#).unwrap();
+        assert_eq!(other.status, 1);
+        // Thiếu status -> mặc định 0 (derive Default + serde default).
+        let missing: DeleteMessageResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(missing.status, 0);
+    }
+
+    // undo_message: mapping field -> UndoPayload upstream.
+    // Không gọi Zalo thật: chỉ kiểm tra struct/helper dựng đúng payload.
+
+    #[test]
+    fn undo_payload_fields() {
+        let p = undo_payload("msg-2", "cli-1");
+        // JSON đúng tên field upstream dùng (rename serde).
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["msgId"], "msg-2");
+        assert_eq!(v["cliMsgId"], "cli-1");
+    }
+
+    #[test]
+    fn undo_response_status_roundtrip() {
+        let ok: UndoResponse = serde_json::from_str(r#"{"status": 0}"#).unwrap();
+        assert_eq!(ok.status, 0);
+        let other: UndoResponse = serde_json::from_str(r#"{"status": 1}"#).unwrap();
+        assert_eq!(other.status, 1);
+        // Thiếu status -> mặc định 0 (derive Default + serde default).
+        let missing: UndoResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(missing.status, 0);
+    }
+
+    // Re-export dùng được từ zalo::client::* và từ crate root
+    // (lib.rs) — router import 3 type response này, không cần mò
+    // đường dẫn upstream.
+    #[test]
+    fn reexports_usable_from_client_and_root() {
+        let _: crate::client::UndoResponse =
+            serde_json::from_str(r#"{"status": 0}"#).unwrap();
+        let _: crate::client::DeleteMessageResponse =
+            serde_json::from_str(r#"{"status": 0}"#).unwrap();
+        let _: crate::client::RemoveUserFromGroupResponse =
+            serde_json::from_str(r#"{}"#).unwrap();
+        let _: crate::UndoResponse = serde_json::from_str(r#"{"status": 0}"#).unwrap();
+        let _: crate::DeleteMessageResponse =
+            serde_json::from_str(r#"{"status": 0}"#).unwrap();
+        let _: crate::RemoveUserFromGroupResponse =
+            serde_json::from_str(r#"{}"#).unwrap();
+    }
+
+    // remove_user_from_group: mapping error_members -> thành công/thất bại.
+    // Upstream: errorMembers rỗng = kick thành công hết.
+
+    #[test]
+    fn remove_response_error_members_present() {
+        let resp: RemoveUserFromGroupResponse =
+            serde_json::from_str(r#"{"errorMembers": ["111", "222"]}"#).unwrap();
+        assert_eq!(resp.error_members, vec!["111".to_string(), "222".to_string()]);
+    }
+
+    #[test]
+    fn remove_response_missing_error_members_means_success() {
+        // Upstream có thể trả {} khi kick hết thành công.
+        let resp: RemoveUserFromGroupResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(resp.error_members.is_empty());
+    }
+
+    #[test]
+    fn remove_response_empty_list_means_success() {
+        let resp: RemoveUserFromGroupResponse =
+            serde_json::from_str(r#"{"errorMembers": []}"#).unwrap();
+        assert!(resp.error_members.is_empty());
+    }
+
+    // send_sticker: mapping field -> SendStickerPayload upstream.
+    // Không gọi Zalo thật: chỉ kiểm tra struct/helper dựng đúng payload.
+
+    #[test]
+    fn sticker_payload_fields() {
+        let p = sticker_payload(123, 456, 1);
+        // JSON đúng tên field upstream dùng (rename serde).
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["id"], 123);
+        assert_eq!(v["cateId"], 456);
+        assert_eq!(v["type"], 1);
+    }
+
+    #[test]
+    fn sticker_response_msg_id_roundtrip() {
+        // msg_id upstream là Value (chuỗi hoặc số đều được).
+        let s: SendStickerResponse = serde_json::from_str(r#"{"msgId": "987"}"#).unwrap();
+        assert_eq!(s.msg_id, Value::String("987".to_string()));
+        let n: SendStickerResponse = serde_json::from_str(r#"{"msgId": 987}"#).unwrap();
+        assert_eq!(n.msg_id, Value::from(987));
+        let missing: SendStickerResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(missing.msg_id, Value::Null);
+    }
+
+    // send_message_with_mentions: mentionInfo là CHUỖI JSON, không
+    // phải mảng trần (đúng client TS; xem comment ở mention_info_value).
+
+    #[test]
+    fn mention_info_value_is_json_string() {
+        let mentions = vec![
+            SendMention { uid: "111".to_string(), pos: 0, len: 5 },
+            SendMention { uid: "222".to_string(), pos: 6, len: 5 },
+        ];
+        let v = mention_info_value(&mentions);
+        // Phải là chuỗi (Value::String), không phải Value::Array.
+        let s = v.as_str().expect("mentionInfo phải là chuỗi JSON");
+        let parsed: Value = serde_json::from_str(s).unwrap();
+        assert_eq!(parsed[0]["uid"], "111");
+        assert_eq!(parsed[0]["pos"], 0);
+        assert_eq!(parsed[0]["len"], 5);
+        assert_eq!(parsed[1]["uid"], "222");
+        assert_eq!(parsed[1]["pos"], 6);
+        assert_eq!(parsed[1]["len"], 5);
+    }
+
+    #[test]
+    fn mention_info_value_empty_is_empty_array_string() {
+        let v = mention_info_value(&[]);
+        assert_eq!(v, Value::String("[]".to_string()));
+    }
+
+    // send_voice / upload_voice_url: mapping field + quy tắc ".aac"
+    // của JS processAudio. Không gọi Zalo thật.
+
+    #[test]
+    fn send_voice_options_fields() {
+        let o = send_voice_options("https://example.com/a.aac", Some(60));
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v["voiceUrl"], "https://example.com/a.aac");
+        assert_eq!(v["ttl"], 60);
+        let no_ttl = send_voice_options("https://example.com/a.aac", None);
+        assert_eq!(no_ttl.voice_url, "https://example.com/a.aac");
+        assert!(no_ttl.ttl.is_none());
+    }
+
+    #[test]
+    fn send_voice_response_msg_id_roundtrip() {
+        let s: SendVoiceResponse = serde_json::from_str(r#"{"msgId": "555"}"#).unwrap();
+        assert_eq!(s.msg_id, Value::String("555".to_string()));
+        let missing: SendVoiceResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(missing.msg_id, Value::Null);
+    }
+
+    #[test]
+    fn voice_url_from_file_url_keeps_aac() {
+        assert_eq!(
+            voice_url_from_file_url("https://cdn.zalo.me/f/abc.aac"),
+            "https://cdn.zalo.me/f/abc.aac"
+        );
+        // Đuôi .AAC viết hoa cũng giữ (regex JS có cờ i).
+        assert_eq!(
+            voice_url_from_file_url("https://cdn.zalo.me/f/abc.AAC"),
+            "https://cdn.zalo.me/f/abc.AAC"
+        );
+        // .aac kèm query/fragment vẫn giữ nguyên.
+        assert_eq!(
+            voice_url_from_file_url("https://cdn.zalo.me/f/abc.aac?sig=1"),
+            "https://cdn.zalo.me/f/abc.aac?sig=1"
+        );
+    }
+
+    #[test]
+    fn voice_url_from_file_url_appends_aac() {
+        assert_eq!(
+            voice_url_from_file_url("https://cdn.zalo.me/f/abc"),
+            "https://cdn.zalo.me/f/abc.aac"
+        );
+        assert_eq!(
+            voice_url_from_file_url("https://cdn.zalo.me/f/abc.mp3"),
+            "https://cdn.zalo.me/f/abc.mp3.aac"
+        );
+    }
+
+    #[test]
+    fn uploaded_file_url_picks_first_nonempty() {
+        use zalo_rs::api::upload_attachment::{
+            UploadAttachmentFileResponse, UploadAttachmentImageResponse,
+            UploadAttachmentVideoResponse,
+        };
+        // File variant -> file_url.
+        let file: UploadAttachmentResponse = vec![UploadAttachmentType::File(
+            UploadAttachmentFileResponse {
+                file_url: "https://cdn.zalo.me/f/1".to_string(),
+                ..Default::default()
+            },
+        )];
+        assert_eq!(
+            uploaded_file_url(&file).as_deref(),
+            Some("https://cdn.zalo.me/f/1")
+        );
+        // Video variant -> file_url.
+        let video: UploadAttachmentResponse = vec![UploadAttachmentType::Video(
+            UploadAttachmentVideoResponse {
+                file_url: "https://cdn.zalo.me/v/2".to_string(),
+                ..Default::default()
+            },
+        )];
+        assert_eq!(
+            uploaded_file_url(&video).as_deref(),
+            Some("https://cdn.zalo.me/v/2")
+        );
+        // Image variant -> normal_url (dự phòng).
+        let image: UploadAttachmentResponse = vec![UploadAttachmentType::Image(
+            UploadAttachmentImageResponse {
+                normal_url: "https://cdn.zalo.me/p/3".to_string(),
+                ..Default::default()
+            },
+        )];
+        assert_eq!(
+            uploaded_file_url(&image).as_deref(),
+            Some("https://cdn.zalo.me/p/3")
+        );
+        // file_url rỗng thì bỏ qua, lấy entry sau.
+        let mixed: UploadAttachmentResponse = vec![
+            UploadAttachmentType::File(UploadAttachmentFileResponse {
+                file_url: "".to_string(),
+                ..Default::default()
+            }),
+            UploadAttachmentType::File(UploadAttachmentFileResponse {
+                file_url: "https://cdn.zalo.me/f/9".to_string(),
+                ..Default::default()
+            }),
+        ];
+        assert_eq!(
+            uploaded_file_url(&mixed).as_deref(),
+            Some("https://cdn.zalo.me/f/9")
+        );
+        // Rỗng -> None.
+        let empty: UploadAttachmentResponse = Vec::new();
+        assert!(uploaded_file_url(&empty).is_none());
+    }
+
+    // get_sticker_category_detail: extract + parse đúng JS stickerStore.js.
+    // Không gọi Zalo thật.
+
+    #[test]
+    fn extract_sticker_entries_shapes() {
+        // Response là mảng -> chính nó.
+        let arr: Value = serde_json::from_str(r#"[{"id": 1}, {"id": 2}]"#).unwrap();
+        assert_eq!(extract_sticker_entries(&arr).len(), 2);
+        // Key "stickers".
+        let obj: Value =
+            serde_json::from_str(r#"{"stickers": [{"id": 1}, {"id": 2}, {"id": 3}]}"#)
+                .unwrap();
+        assert_eq!(extract_sticker_entries(&obj).len(), 3);
+        // Key "data" chứa object có "items" (đúng thứ tự JS: thử
+        // mảng trước, rồi .items — "data" là object nên rơi vào
+        // nhánh .items).
+        let nested: Value =
+            serde_json::from_str(r#"{"data": {"items": [{"id": 7}]}}"#).unwrap();
+        assert_eq!(extract_sticker_entries(&nested).len(), 1);
+        // Key "data" là mảng thẳng.
+        let data_arr: Value = serde_json::from_str(r#"{"data": [{"id": 5}]}"#).unwrap();
+        assert_eq!(extract_sticker_entries(&data_arr).len(), 1);
+        // Không có key nào -> rỗng.
+        let none: Value = serde_json::from_str(r#"{"foo": 1}"#).unwrap();
+        assert!(extract_sticker_entries(&none).is_empty());
+        // Không phải object/mảng -> rỗng.
+        assert!(extract_sticker_entries(&Value::String("x".into())).is_empty());
+    }
+
+    #[test]
+    fn parse_sticker_entry_full() {
+        let e: Value = serde_json::from_str(
+            r#"{"id": 123, "cateId": "456", "type": 2, "effectId": 5}"#,
+        )
+        .unwrap();
+        let st = parse_sticker_entry(&e, "999").unwrap();
+        assert_eq!(st.id, "123");
+        assert_eq!(st.cate_id, "456");
+        assert_eq!(st.sticker_type, 2);
+        assert_eq!(st.effect_id, 5);
+    }
+
+    #[test]
+    fn parse_sticker_entry_defaults_like_js() {
+        // Thiếu type -> 1 (JS Number(undefined) || 1); thiếu
+        // effectId -> 0; thiếu cateId -> fallback.
+        let e: Value = serde_json::from_str(r#"{"id": "77"}"#).unwrap();
+        let st = parse_sticker_entry(&e, "999").unwrap();
+        assert_eq!(st.id, "77");
+        assert_eq!(st.cate_id, "999");
+        assert_eq!(st.sticker_type, 1);
+        assert_eq!(st.effect_id, 0);
+        // type = 0 cũng về 1 (JS: 0 || 1).
+        let zero: Value = serde_json::from_str(r#"{"id": 1, "type": 0}"#).unwrap();
+        assert_eq!(parse_sticker_entry(&zero, "1").unwrap().sticker_type, 1);
+    }
+
+    #[test]
+    fn parse_sticker_entry_missing_id_is_none() {
+        let e: Value = serde_json::from_str(r#"{"cateId": "1", "type": 1}"#).unwrap();
+        assert!(parse_sticker_entry(&e, "1").is_none());
+        let empty: Value = serde_json::from_str(r#"{"id": ""}"#).unwrap();
+        assert!(parse_sticker_entry(&empty, "1").is_none());
+    }
+
+    // Re-export mới dùng được từ zalo::client::* và từ crate root.
+    #[test]
+    fn new_reexports_usable_from_client_and_root() {
+        let _: crate::client::SendStickerResponse =
+            serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+        let _: crate::client::SendVoiceResponse =
+            serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+        let _: crate::client::GetStickerCategoryDetailResponse =
+            serde_json::from_str(r#"{"stickers": []}"#).unwrap();
+        let _: crate::SendStickerResponse = serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+        let _: crate::SendVoiceResponse = serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+        let _: crate::GetStickerCategoryDetailResponse =
+            serde_json::from_str(r#"{"stickers": []}"#).unwrap();
+        let _: crate::SendMention = SendMention {
+            uid: "1".to_string(),
+            pos: 0,
+            len: 3,
+        };
+        let _: crate::StickerEntry = StickerEntry {
+            id: "1".to_string(),
+            cate_id: "2".to_string(),
+            sticker_type: 1,
+            effect_id: 0,
+        };
+    }
+
+    // send_card: mapping field -> SendCardOptions upstream.
+    #[test]
+    fn send_card_options_fields() {
+        let o = send_card_options("123", Some("0901234567"));
+        assert_eq!(o.user_id, "123");
+        assert_eq!(o.phone_number.as_deref(), Some("0901234567"));
+        assert_eq!(o.ttl, None);
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v["userId"], "123");
+        assert_eq!(v["phoneNumber"], "0901234567");
+        // Anti restore chỉ có userId, không có phone.
+        let o2 = send_card_options("456", None);
+        assert_eq!(o2.phone_number, None);
+        let v2 = serde_json::to_value(&o2).unwrap();
+        assert!(v2.get("phoneNumber").is_none() || v2["phoneNumber"].is_null());
+    }
+
+    #[test]
+    fn send_card_response_roundtrip() {
+        let ok: SendCardResponse = serde_json::from_str(r#"{"msgId": 42}"#).unwrap();
+        assert_eq!(ok.msg_id, 42);
+        let missing: SendCardResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(missing.msg_id, 0);
+        // Re-export mới dùng được từ client::* và crate root.
+        let _: crate::client::SendCardResponse =
+            serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+        let _: crate::SendCardResponse = serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+    }
+
+    // send_video: mapping field -> SendVideoOptions upstream.
+    #[test]
+    fn send_video_options_fields() {
+        let o = send_video_options(
+            Some("tin đã thu hồi"),
+            "https://x/v.mp4",
+            "https://x/t.jpg",
+            12,
+            1280,
+            720,
+        );
+        assert_eq!(o.video_url, "https://x/v.mp4");
+        assert_eq!(o.thumbnail_url, "https://x/t.jpg");
+        assert_eq!(o.msg.as_deref(), Some("tin đã thu hồi"));
+        assert_eq!(o.duration, Some(12));
+        assert_eq!(o.width, Some(1280));
+        assert_eq!(o.height, Some(720));
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v["videoUrl"], "https://x/v.mp4");
+        assert_eq!(v["thumbnailUrl"], "https://x/t.jpg");
+        // Không có msg -> None.
+        let o2 = send_video_options(None, "https://x/v.mp4", "https://x/t.jpg", 0, 0, 0);
+        assert_eq!(o2.msg, None);
+    }
+
+    #[test]
+    fn send_video_response_roundtrip() {
+        let ok: SendVideoResponse =
+            serde_json::from_str(r#"{"msgId": "123"}"#).unwrap();
+        assert_eq!(ok.msg_id, Value::String("123".to_string()));
+        let missing: SendVideoResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(missing.msg_id.is_null());
+        let _: crate::client::SendVideoResponse =
+            serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+        let _: crate::SendVideoResponse = serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+    }
+
+    // send_link: mapping field -> SendLinkOptions upstream.
+    #[test]
+    fn send_link_options_fields() {
+        let o = send_link_options(Some("xem link này"), "https://example.com/a");
+        assert_eq!(o.link, "https://example.com/a");
+        assert_eq!(o.msg.as_deref(), Some("xem link này"));
+        assert_eq!(o.ttl, None);
+        let o2 = send_link_options(None, "https://example.com/a");
+        assert_eq!(o2.msg, None);
+    }
+
+    #[test]
+    fn send_link_response_roundtrip() {
+        let ok: SendLinkResponse = serde_json::from_str(r#"{"msgId": 7}"#).unwrap();
+        assert_eq!(ok.msg_id, Value::from(7));
+        let missing: SendLinkResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(missing.msg_id.is_null());
+        let _: crate::client::SendLinkResponse =
+            serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+        let _: crate::SendLinkResponse = serde_json::from_str(r#"{"msgId": 1}"#).unwrap();
+    }
+
+    // add_reaction: icon + destination đúng shape JS gửi.
+    #[test]
+    fn reaction_icon_fields() {
+        let v = reaction_icon("👀");
+        assert_eq!(v["rType"], 0);
+        assert_eq!(v["source"], 6);
+        assert_eq!(v["icon"], "👀");
+    }
+
+    #[test]
+    fn reaction_destination_fields() {
+        let d = reaction_destination("m1", "c1", "t1", true);
+        assert_eq!(d.data.msg_id, "m1");
+        assert_eq!(d.data.cli_msg_id, "c1");
+        assert_eq!(d.thread_id, "t1");
+        assert_eq!(d.thread_type, ThreadType::Group);
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["data"]["msgId"], "m1");
+        assert_eq!(v["data"]["cliMsgId"], "c1");
+        assert_eq!(v["threadId"], "t1");
+        assert_eq!(v["type"], "Group");
+        let d2 = reaction_destination("m1", "c1", "t1", false);
+        assert_eq!(d2.thread_type, ThreadType::User);
+    }
+
+    // upload_sticker_image: params JSON đúng JS.
+    #[test]
+    fn sticker_upload_params_group_vs_private() {
+        let p = sticker_upload_params("stk.webp", 1024, "imei-1", "g1", true, 111);
+        assert_eq!(p["totalChunk"], 1);
+        assert_eq!(p["fileName"], "stk.webp");
+        assert_eq!(p["clientId"], 111);
+        assert_eq!(p["totalSize"], 1024);
+        assert_eq!(p["imei"], "imei-1");
+        assert_eq!(p["isE2EE"], 0);
+        assert_eq!(p["jxl"], 0);
+        assert_eq!(p["chunkId"], 1);
+        assert_eq!(p["grid"], "g1");
+        assert!(p.get("toid").is_none());
+        let p2 = sticker_upload_params("stk.webp", 10, "imei-1", "u1", false, 222);
+        assert_eq!(p2["toid"], "u1");
+        assert!(p2.get("grid").is_none());
+    }
+
+    #[test]
+    fn sticker_upload_url_group_vs_private() {
+        let u = sticker_upload_url("https://tt-files-wpa.chat.zalo.me/api", true, "ENC+1/2");
+        assert!(u.starts_with(
+            "https://tt-files-wpa.chat.zalo.me/api/group/photo_original/upload?type=11&params="
+        ));
+        // params đã encode URL (dấu + / thành %2B %2F).
+        assert!(u.contains("ENC%2B1%2F2"));
+        let u2 = sticker_upload_url("https://h/api/", false, "E");
+        assert_eq!(u2, "https://h/api/message/photo_original/upload?type=2&params=E");
+    }
+
+    #[test]
+    fn pick_sticker_cdn_url_priority() {
+        // Ưu tiên data.normalUrl trước.
+        let v: Value = serde_json::from_str(
+            r#"{"data": {"normalUrl": "https://n", "hdUrl": "https://h"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pick_sticker_cdn_url(&v).as_deref(), Some("https://n"));
+        // data không có thì xuống root; data.url sau thumbUrl.
+        let v2: Value = serde_json::from_str(
+            r#"{"data": {"url": "https://du"}, "thumbUrl": "https://rt"}"#,
+        )
+        .unwrap();
+        assert_eq!(pick_sticker_cdn_url(&v2).as_deref(), Some("https://du"));
+        let v3: Value = serde_json::from_str(r#"{"hdUrl": "https://rh"}"#).unwrap();
+        assert_eq!(pick_sticker_cdn_url(&v3).as_deref(), Some("https://rh"));
+        // Không có gì -> None (caller báo lỗi như JS).
+        let v4: Value = serde_json::from_str(r#"{"data": {}}"#).unwrap();
+        assert_eq!(pick_sticker_cdn_url(&v4), None);
+    }
+
+    #[test]
+    fn build_sticker_url_strips_query_and_suffix() {
+        // Cắt query, giữ nguyên đuôi khi không force webp.
+        assert_eq!(
+            build_sticker_url("https://cdn/a.png?x=1", false),
+            "https://cdn/a.png?sticker.webp"
+        );
+        // Force webp đổi đuôi.
+        assert_eq!(
+            build_sticker_url("https://cdn/a.png?sticker.webp&y=2", true),
+            "https://cdn/a.webp?sticker.webp"
+        );
+        // Không có đuôi thì giữ nguyên rồi thêm suffix.
+        assert_eq!(
+            build_sticker_url("https://cdn/abc", true),
+            "https://cdn/abc?sticker.webp"
+        );
+    }
+
+    #[test]
+    fn sticker_upload_response_value_ok_and_error() {
+        // data object -> lấy data.
+        let ok = sticker_upload_response_value(
+            br#"{"error_code": 0, "data": {"normalUrl": "https://n"}}"#,
+        )
+        .unwrap();
+        assert_eq!(ok["normalUrl"], "https://n");
+        // Root không có data -> lấy root.
+        let ok2 =
+            sticker_upload_response_value(br#"{"normalUrl": "https://n"}"#).unwrap();
+        assert_eq!(ok2["normalUrl"], "https://n");
+        // error_code != 0 -> đúng câu lỗi.
+        let err = sticker_upload_response_value(
+            br#"{"data": {"error_code": 5, "error_message": "het han"}}"#,
+        );
+        assert_eq!(err.unwrap_err(), "het han");
+        // JSON hỏng -> lỗi parse như upstream.
+        assert!(sticker_upload_response_value(b"not json").is_err());
+    }
+
+    // send_custom_sticker_url: params JSON đúng JS.
+    #[test]
+    fn custom_sticker_params_group_vs_private() {
+        let (p, client_id) = custom_sticker_params(
+            "https://cdn/s.webp",
+            Some("https://cdn/a.webp"),
+            "g1",
+            true,
+            Some("m9"),
+            512,
+            512,
+            0,
+        );
+        assert!(client_id > 0);
+        // clientId = now() * 6000 đúng JS — phải chia hết cho 6000.
+        assert_eq!(client_id % 6000, 0);
+        assert_eq!(p["clientId"], client_id);
+        assert_eq!(p["oriUrl"], "https://cdn/s.webp");
+        assert_eq!(p["thumbUrl"], "https://cdn/s.webp");
+        assert_eq!(p["hdUrl"], "https://cdn/s.webp");
+        assert_eq!(p["width"], 512);
+        assert_eq!(p["height"], 512);
+        assert_eq!(p["grid"], "g1");
+        assert_eq!(p["visibility"], 0);
+        assert_eq!(p["refMessage"], "m9");
+        assert_eq!(p["ttl"], 0);
+        // webp dùng animation URL khi có.
+        let webp: Value = serde_json::from_str(p["webp"].as_str().unwrap()).unwrap();
+        assert_eq!(webp["url"], "https://cdn/a.webp");
+        // properties là chuỗi JSON chứa type 3 + ext @NGH_STICKER.
+        let props: Value =
+            serde_json::from_str(p["properties"].as_str().unwrap()).unwrap();
+        assert_eq!(props["type"], 3);
+        assert!(props["ext"].as_str().unwrap().contains("@NGH_STICKER"));
+        // Chat riêng -> toId, không có grid/visibility/refMessage.
+        let (p2, _) = custom_sticker_params(
+            "https://cdn/s.webp",
+            None,
+            "u1",
+            false,
+            None,
+            300,
+            200,
+            5,
+        );
+        assert_eq!(p2["toId"], "u1");
+        assert!(p2.get("grid").is_none());
+        assert!(p2.get("refMessage").is_none());
+        // webp fallback về ảnh tĩnh khi không có animation.
+        let webp2: Value = serde_json::from_str(p2["webp"].as_str().unwrap()).unwrap();
+        assert_eq!(webp2["url"], "https://cdn/s.webp");
+        assert_eq!(p2["ttl"], 5);
+    }
+
+    // fetch_zalo_media: chỉ nhận host CDN Zalo.
+    #[test]
+    fn is_zalo_media_url_hosts() {
+        assert!(is_zalo_media_url("https://cdn.zdn.vn/a.jpg"));
+        assert!(is_zalo_media_url("http://dlfl.vn/a.png?x=1"));
+        assert!(is_zalo_media_url("https://foo.zalo.me/a"));
+        assert!(is_zalo_media_url("https://zaloapp.com/a"));
+        assert!(is_zalo_media_url("https://zadn.vn:8080/a"));
+        assert!(!is_zalo_media_url("https://example.com/a.jpg"));
+        assert!(!is_zalo_media_url("https://notzdn.vn/a.jpg"));
+        assert!(!is_zalo_media_url("https://zdn.vn.evil.com/a.jpg"));
+        assert!(!is_zalo_media_url("ftp://cdn.zdn.vn/a.jpg"));
+        assert!(!is_zalo_media_url(""));
+    }
+}

@@ -1,0 +1,1594 @@
+//! Lớp lệnh `/tlmn` (Tiến Lên Miền Nam) — port từ `plugins/commands/tlmn.js` (v1.0.0).
+//!
+//! Chủ sở hữu duy nhất của lớp lệnh Tiến Lên trong games. `crates/commands/src/fun.rs`
+//! chỉ còn adapter mỏng gọi sang đây (giữ nguyên signature `tlmn(ctx)`).
+//!
+//! Luật chơi và state machine nằm trong `crate::tlmn` (`lib.rs`) — file này chỉ là
+//! lớp lệnh: parse subcommand, gọi engine, xếp câu trả lời y hệt JS, trả về hiệu
+//! ứng cho router/adapter (gửi bài riêng, hẹn giờ lượt, xóa bàn, cộng/trừ xu).
+//!
+//! Ví xu ảo (JS `data.tlmn {coins, games, wins, losses, transactions, pendingTransfers}`)
+//! sống ở đây qua trait `TlmnWallet` — Sâm Lốc dùng CHUNG ví này (JS nói rõ
+//! "Xu ảo dùng chung ví với Tiến Lên"). Adapter dùng `MemTlmnWallet` (trong bộ
+//! nhớ, restart mất); router cài trait lên Users store thật thì xu mới bền.
+//!
+//! Giới hạn honest (ghi như caro — không giấu):
+//! - Không có đếm ngược 10s khi bấm start như JS: engine `TlmnStore::start`
+//!   chia bài ngay. Không có ký quỹ ví thật (`reserveRoomWallets`): engine
+//!   không kiểm tra xu khi bắt đầu. Xu chỉ cộng/trừ KHI KẾT THÚC ván vào ví
+//!   trong bộ nhớ; hoàn cược khi hủy bàn không trừ xu vì chưa từng trừ.
+//! - Không có persist/restore bàn (`onLoad` của JS): bàn chỉ trong bộ nhớ,
+//!   restart bot mất bàn.
+//! - `pay` không có hàng chờ đồng bộ (`pendingTransfers` của JS): chuyển xu
+//!   áp dụng ngay trong bộ nhớ.
+//! - Tên AI luyện tập của engine là "AI An"/"AI Bình"/"AI Chi" (JS: "🤖 AI •
+//!   Tân thủ"/"Chiến thuật"/"Cao thủ") — khác tên hiển thị, cùng vai trò.
+//! - `info` của JS là THÔNG TIN VÍ (số dư/hạng), KHÔNG phải trạng thái bàn
+//!   (fun.rs cũ làm sai điểm này — đã sửa theo JS).
+//! - Gợi ý (`goiy`) và `auto` của JS gửi RIÊNG (DM); handler trả hiệu ứng
+//!   `SendPrivate`, adapter gửi DM, gửi lỗi thì báo "⚠️ Chưa gửi được gợi ý
+//!   vào bài riêng." như JS.
+//! - Không có Canvas render bàn/bài: bài riêng gửi dạng text (`tlmn::hand_text`).
+//! - Hướng dẫn luật chi tiết (JS gửi riêng lần đầu nhận bài) chưa port text
+//!   trong đợt này — adapter hiện không gửi guide (ghi chú để làm sau).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+use crate::cards::format_cards;
+use crate::format_vi;
+use crate::tlmn::{
+    format_money, is_ai_uid, table_caption, white_hand_label, TlmnRoom,
+};
+use crate::{clean_name, Games};
+
+/// Tên lệnh JS.
+pub const TLMN_NAME: &str = "tlmn";
+/// Alias JS.
+pub const TLMN_ALIASES: &[&str] = &["tienlen", "tienlenmiennam"];
+/// Role JS (0 = mọi người).
+pub const TLMN_ROLE: u8 = 0;
+/// Cooldown JS (giây).
+pub const TLMN_COOLDOWN_SECS: u64 = 0;
+/// Mô tả JS.
+pub const TLMN_DESCRIPTION: &str = "Tiến Lên Miền Nam 2–4 người, bàn bài riêng và xu ảo";
+/// Nhóm JS.
+pub const TLMN_CATEGORY: &str = "Game";
+/// Cách dùng JS.
+pub const TLMN_USAGE: &str = "tlmn [go|join|leave|cuoc|info|bxh|pay|on|off|nap]";
+
+/// Thời gian mỗi lượt (ms) — khớp `TURN_TIMEOUT_MS` của engine/JS.
+pub const TLMN_TURN_MS: u64 = 60_000;
+/// Số xu mặc định khi tạo ví mới — khớp JS `DEFAULT_COINS`.
+pub const TLMN_DEFAULT_COINS: i64 = 100_000;
+/// Mức cược tối thiểu/tối đa (xu) — khớp JS `runCommand` nhánh cuoc.
+pub const TLMN_MIN_BET: i64 = 1_000;
+pub const TLMN_MAX_BET: i64 = 10_000_000;
+
+/// Ví xu ảo Tiến Lên của 1 người dùng — port JS `data.tlmn`.
+///
+/// JS còn `transactions` (2000 gần nhất) và `pendingTransfers` (50) — bản
+/// Rust chỉ giữ số dư + thống kê ván (đủ cho info/bxh/pay/nap/quyết toán).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlmnWalletData {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_coins")]
+    pub coins: i64,
+    #[serde(default)]
+    pub games: u32,
+    #[serde(default)]
+    pub wins: u32,
+    #[serde(default)]
+    pub losses: u32,
+}
+
+fn default_coins() -> i64 {
+    TLMN_DEFAULT_COINS
+}
+
+impl Default for TlmnWalletData {
+    fn default() -> Self {
+        TlmnWalletData {
+            name: String::new(),
+            coins: TLMN_DEFAULT_COINS,
+            games: 0,
+            wins: 0,
+            losses: 0,
+        }
+    }
+}
+
+/// Hạng VIP theo số xu — port JS `tierForCoins`.
+pub fn tlmn_tier(coins: i64) -> (&'static str, &'static str) {
+    if coins >= 10_000_000 {
+        ("👑 VIP Hoàng Gia", "Đại Gia Hoàng Gia")
+    } else if coins >= 3_000_000 {
+        ("💎 VIP Kim Cương", "Tỷ Phú Sòng Bài")
+    } else if coins >= 1_000_000 {
+        ("🥇 VIP Vàng", "Đại Gia")
+    } else if coins >= 300_000 {
+        ("🥈 VIP Bạc", "Phú Hào")
+    } else if coins >= 100_000 {
+        ("🥉 VIP Đồng", "Tân Binh Giàu Có")
+    } else {
+        ("🎟️ Thành viên", "Tân Binh Sòng Bài")
+    }
+}
+
+/// Store ví xu ảo — router cài lên Users store thật (Supabase/JSON) để xu bền
+/// qua restart. Adapter dùng `MemTlmnWallet`.
+pub trait TlmnWallet {
+    /// Tải ví của 1 uid (trả ví mặc định 100.000 xu nếu chưa có).
+    fn load(&mut self, uid: &str) -> TlmnWalletData;
+    /// Lưu ví; trả `false` khi không lưu được.
+    fn save(&mut self, uid: &str, data: &TlmnWalletData) -> bool;
+    /// Tất cả ví (cho BXH). Mặc định rỗng.
+    fn all(&mut self) -> Vec<(String, TlmnWalletData)> {
+        Vec::new()
+    }
+}
+
+/// Ví trong bộ nhớ — dùng cho adapter (khớp mẫu `MemUserStats` của caro).
+/// Restart bot mất xu (giống state ván); router thay bằng Users store thật.
+#[derive(Debug, Default)]
+pub struct MemTlmnWallet {
+    map: HashMap<String, TlmnWalletData>,
+}
+
+impl TlmnWallet for MemTlmnWallet {
+    fn load(&mut self, uid: &str) -> TlmnWalletData {
+        self.map.get(uid).cloned().unwrap_or_default()
+    }
+    fn save(&mut self, uid: &str, data: &TlmnWalletData) -> bool {
+        self.map.insert(uid.to_string(), data.clone());
+        true
+    }
+    fn all(&mut self) -> Vec<(String, TlmnWalletData)> {
+        self.map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+/// Ví xu ảo toàn cục trong bộ nhớ (adapter dùng).
+pub fn mem_tlmn_wallet() -> &'static Mutex<MemTlmnWallet> {
+    static WALLET: std::sync::OnceLock<std::sync::Mutex<MemTlmnWallet>> =
+        std::sync::OnceLock::new();
+    WALLET.get_or_init(|| Mutex::new(MemTlmnWallet::default()))
+}
+
+/// Parse số tiền — port JS `parseAmount`.
+///
+/// Chấp nhận `10k`, `1.5m`, `2tr`, `50000`; k = 1.000, m/tr = 1.000.000;
+/// làm tròn xuống. Trả `None` khi sai định dạng hoặc <= 0.
+pub fn parse_amount(raw: &str) -> Option<i64> {
+    let s: String = raw
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '$' | ',' | ' '))
+        .collect();
+    let (num_part, mult) = if let Some(stripped) = s.strip_suffix("tr") {
+        (stripped, 1_000_000.0)
+    } else if let Some(stripped) = s.strip_suffix('k') {
+        (stripped, 1_000.0)
+    } else if let Some(stripped) = s.strip_suffix('m') {
+        (stripped, 1_000_000.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    let num: f64 = num_part.parse().ok()?;
+    if !num.is_finite() || num <= 0.0 {
+        return None;
+    }
+    let amount = (num * mult).floor() as i64;
+    if amount > 0 {
+        Some(amount)
+    } else {
+        None
+    }
+}
+
+/// Text help — y hệt JS `help(prefix)`.
+pub fn tlmn_help(prefix: &str) -> String {
+    [
+        "🃏 LỆNH TIẾN LÊN MIỀN NAM".to_string(),
+        format!("{prefix}tlmn go — mở bàn • ai — luyện tập với AI"),
+        format!("{prefix}tlmn join <mã> — vào bàn • cuoc <số> — đặt cược"),
+        format!("{prefix}tlmn start • leave • stop • info • bxh"),
+        "Trong lượt: chon 1,2 • pass/bo • goiy • auto • 3dt • 4dt".to_string(),
+        "Hướng dẫn luật chi tiết được Bot gửi riêng một lần khi bạn nhận bài lần đầu."
+            .to_string(),
+    ]
+    .join("\n")
+}
+
+/// Text thông tin ví — y hệt JS `runCommand` nhánh `info`.
+pub fn tlmn_wallet_info_text(data: &TlmnWalletData) -> String {
+    let (vip, title) = tlmn_tier(data.coins);
+    [
+        "💰 TÀI SẢN SÒNG BÀI".to_string(),
+        format!("🪙 Số dư: {}", format_money(data.coins)),
+        vip.to_string(),
+        format!("🏆 Danh hiệu: {title}"),
+        format!(
+            "🎮 Số ván: {} • Thắng: {} • Thua: {}",
+            data.games, data.wins, data.losses
+        ),
+    ]
+    .join("\n")
+}
+
+/// Text BXH đại gia — y hệt JS `runCommand` nhánh `bxh`.
+pub fn tlmn_leaderboard_text(rows: &[(String, TlmnWalletData)]) -> String {
+    let mut sorted: Vec<&(String, TlmnWalletData)> = rows.iter().collect();
+    sorted.sort_by(|a, b| b.1.coins.cmp(&a.1.coins));
+    sorted.truncate(10);
+    if sorted.is_empty() {
+        return "🏆 Chưa có dữ liệu xếp hạng Tiến Lên.".to_string();
+    }
+    let mut lines = vec!["🏆 BXH ĐẠI GIA TIẾN LÊN".to_string(), String::new()];
+    for (i, (uid, data)) in sorted.iter().enumerate() {
+        let name = if data.name.is_empty() {
+            uid.clone()
+        } else {
+            data.name.clone()
+        };
+        lines.push(format!(
+            "{}. {} — {}",
+            i + 1,
+            name,
+            format_money(data.coins)
+        ));
+    }
+    lines.push(String::new());
+    lines.push("🪙 Tổng tài sản xu ảo trong sòng bài.".to_string());
+    lines.join("\n")
+}
+
+/// Text kết quả + quyết toán — port `tlmn_settlement_text` của fun.rs.
+///
+/// Khác fun.rs ở dòng cuối: ví trong bộ nhớ ĐÃ được cộng/trừ thật (xem
+/// `apply_settlement`) nên ghi rõ là "trong bộ nhớ", không nói "khi ví được nối".
+pub fn tlmn_settlement_text(room: &TlmnRoom) -> String {
+    let Some(settlement) = &room.settlement else {
+        return String::new();
+    };
+    let mut lines = vec![format!("🏁 KẾT QUẢ TIẾN LÊN #{}", room.id), String::new()];
+    if let Some((_, kind)) = &settlement.white_hand {
+        lines.push(format!(
+            "✨ TỚI TRẮNG: {} — {}.",
+            room.player_name(&settlement.winner_uid),
+            white_hand_label(kind)
+        ));
+    } else if settlement.ket_three_spades {
+        lines.push(format!(
+            "♠ KẾT 3 BÍCH: {} thắng bằng 3♠ cuối cùng!",
+            room.player_name(&settlement.winner_uid)
+        ));
+    } else {
+        lines.push(format!(
+            "🏆 {} đã đánh hết 13 lá và về nhất.",
+            room.player_name(&settlement.winner_uid)
+        ));
+    }
+    for row in &room.results {
+        lines.push(if row.2 == 1 {
+            format!("👑 THẮNG • {} — còn {} lá", row.1, row.3)
+        } else {
+            format!("❌ THUA • {} — còn {} lá", row.1, row.3)
+        });
+    }
+    lines.push(String::new());
+    lines.push(format!("💰 MỨC CƯỢC: {}", format_money(room.bet)));
+    for (uid, net) in &settlement.net {
+        lines.push(format!(
+            "{} {} xu • {}",
+            if *net >= 0 { "🟢 +" } else { "🔴 -" },
+            format_vi(net.abs()),
+            room.player_name(uid)
+        ));
+    }
+    lines.push(String::new());
+    lines.push("💰 Xu đã cộng/trừ trong bộ nhớ (ví thật chưa nối).".to_string());
+    lines.push("👉 Gõ !tlmn go để mở bàn mới.".to_string());
+    lines.join("\n")
+}
+
+/// Cộng/trừ xu quyết toán vào ví. Người thắng +1 ván/+1 thắng, người thua
+/// +1 ván/+1 thua; net = 0 vẫn tính 1 ván. Xu kẹp >= 0 (không âm).
+fn apply_settlement(wallet: &mut dyn TlmnWallet, room: &TlmnRoom) {
+    let Some(settlement) = &room.settlement else {
+        return;
+    };
+    for (uid, net) in &settlement.net {
+        let mut data: TlmnWalletData = wallet.load(uid);
+        if data.name.is_empty() {
+            data.name = room.player_name(uid);
+        }
+        data.coins = (data.coins + net).max(0);
+        data.games += 1;
+        if *net > 0 {
+            data.wins += 1;
+        } else if *net < 0 {
+            data.losses += 1;
+        }
+        wallet.save(uid, &data);
+    }
+}
+
+/// Đầu vào của lệnh `/tlmn` (đã qua prefix + alias).
+pub struct TlmnInput {
+    pub thread_id: String,
+    pub uid: String,
+    pub name: String,
+    /// Các token sau tên lệnh, giữ nguyên thứ tự (không lowercase).
+    pub args: Vec<String>,
+    pub prefix: String,
+    /// Người gửi có phải admin bot không (JS `isAdmin` — admin + spadmin).
+    pub is_admin: bool,
+    /// Lệnh chỉ chạy trong nhóm (JS `createOrJoin`/`createAiPractice` group-only).
+    pub is_group: bool,
+    /// Game có đang bật trong nhóm không (JS `isEnabled`, mặc định BẬT).
+    /// Adapter tạm truyền `true` vì `ThreadData` chưa có cờ `tlmn_enabled`.
+    pub game_enabled: bool,
+    /// Mention trong lệnh (uid, tên) — dùng cho `pay`/`nap`.
+    pub mentions: Vec<(String, String)>,
+    pub now_ms: u64,
+}
+
+/// Tin nhắn thường (không phải lệnh) có thể là nước đi Tiến Lên.
+pub struct TlmnIncoming {
+    pub thread_id: String,
+    pub uid: String,
+    pub name: String,
+    /// Nội dung tin nhắn gốc (giữ nguyên, không lowercase).
+    pub text: String,
+    pub is_admin: bool,
+    pub is_group: bool,
+    pub game_enabled: bool,
+    pub now_ms: u64,
+}
+
+/// Một câu trả lời của lớp lệnh Tiến Lên.
+#[derive(Debug, Clone)]
+pub enum TlmnReply {
+    /// Text gửi vào nhóm.
+    Text(String),
+}
+
+impl TlmnReply {
+    pub fn text(s: impl Into<String>) -> Self {
+        TlmnReply::Text(s.into())
+    }
+}
+
+/// Hiệu ứng router/adapter phải thực thi sau khi handler trả về.
+#[derive(Debug, Clone)]
+pub enum TlmnEffect {
+    /// Gửi bài riêng (DM) cho 1 người chơi (bài sau khi chia / đổi lượt / gợi ý).
+    SendPrivate { uid: String, text: String },
+    /// Xóa bàn khỏi store (ván đã kết thúc/quyết toán).
+    RemoveRoom,
+    /// Hẹn giờ lượt 60s: tới hạn gọi `handle_turn_timeout`.
+    ScheduleTurn { deadline_ms: u64, uid: String },
+    /// Hủy timer lượt đang chờ (ván đã kết thúc sớm).
+    CancelTurn,
+    /// Ghi cờ `tlmn_enabled` vào ThreadData (router viết store).
+    SetGameEnabled(bool),
+}
+
+/// Kết quả của 1 lần xử lý (lệnh hoặc tin nhắn thường).
+#[derive(Debug, Default)]
+pub struct TlmnOutput {
+    pub replies: Vec<TlmnReply>,
+    pub effects: Vec<TlmnEffect>,
+}
+
+impl TlmnOutput {
+    pub fn text(s: impl Into<String>) -> Self {
+        TlmnOutput {
+            replies: vec![TlmnReply::text(s)],
+            effects: Vec::new(),
+        }
+    }
+    pub fn empty() -> Self {
+        TlmnOutput::default()
+    }
+    pub fn with_effect(mut self, effect: TlmnEffect) -> Self {
+        self.effects.push(effect);
+        self
+    }
+    /// Ghép các reply text thành 1 chuỗi (adapter fun.rs gửi 1 tin).
+    pub fn joined_text(&self) -> String {
+        let mut parts = Vec::new();
+        for r in &self.replies {
+            let TlmnReply::Text(t) = r;
+            parts.push(t.clone());
+        }
+        parts.join("\n")
+    }
+}
+
+/// Handler lớp lệnh Tiến Lên (không giữ state — mọi bàn nằm trong `Games`).
+#[derive(Debug, Default)]
+pub struct TlmnHandler;
+
+impl TlmnHandler {
+    pub fn new() -> Self {
+        TlmnHandler
+    }
+
+    /// Hiệu ứng gửi bài riêng cho mọi người thật trong bàn.
+    fn deal_hands(&self, room: &TlmnRoom) -> Vec<TlmnEffect> {
+        room.players
+            .iter()
+            .filter(|p| !p.ai)
+            .map(|p| TlmnEffect::SendPrivate {
+                uid: p.uid.clone(),
+                text: crate::tlmn::hand_text(room, &p.uid, p.uid == room.turn_uid),
+            })
+            .collect()
+    }
+
+    /// Output kết thúc ván: caption + dòng kết quả + quyết toán + xóa bàn
+    /// + cộng/trừ xu vào ví chung.
+    fn finish_output(
+        &self,
+        wallet: &mut dyn TlmnWallet,
+        room: &TlmnRoom,
+        notice: &str,
+    ) -> TlmnOutput {
+        let mut out = TlmnOutput::empty();
+        let mut lines = vec![table_caption(room, notice)];
+        lines.push(tlmn_settlement_text(room));
+        out.replies.push(TlmnReply::text(lines.join("\n")));
+        apply_settlement(wallet, room);
+        out.effects.push(TlmnEffect::RemoveRoom);
+        out.effects.push(TlmnEffect::CancelTurn);
+        out
+    }
+
+    /// Caption bàn + hẹn giờ lượt (dùng sau khi chia bài / đánh / bỏ lượt).
+    fn caption_with_turn(&self, room: &TlmnRoom, notice: &str) -> TlmnOutput {
+        let mut out = TlmnOutput::text(table_caption(room, notice));
+        if room.status == crate::tlmn::RoomStatus::Playing {
+            if let Some(deadline) = room.turn_deadline_ms {
+                out.effects.push(TlmnEffect::ScheduleTurn {
+                    deadline_ms: deadline,
+                    uid: room.turn_uid.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Chạy các lượt AI luyện tập cho tới khi tới lượt người / hết ván.
+    /// Trả room mới nhất; `finished` = true khi AI đánh xong ván.
+    fn advance_ai(&self, games: &mut Games, thread_id: &str) -> (Option<TlmnRoom>, bool) {
+        let mut finished = false;
+        let mut last: Option<TlmnRoom> = None;
+        for _ in 0..12 {
+            let room = games.tlmn.get(thread_id);
+            let Some(room) = room else { break };
+            if room.status != crate::tlmn::RoomStatus::Playing || !is_ai_uid(&room.turn_uid) {
+                last = Some(room);
+                break;
+            }
+            let Some(outcome) = games.tlmn.ai_take_turn(thread_id) else {
+                break;
+            };
+            finished = outcome.finished;
+            last = Some(outcome.room.clone());
+            if finished {
+                break;
+            }
+        }
+        (last, finished)
+    }
+
+    /// Tên game đang xung đột với Tiến Lên trong nhóm (để in đúng text JS).
+    fn conflict_name(games: &Games, thread_id: &str) -> Option<&'static str> {
+        if games.sam.is_busy(thread_id) {
+            Some("Sâm Lốc")
+        } else if games.caro.is_busy(thread_id) {
+            Some("Caro")
+        } else if games.noitu.is_active(thread_id)
+            || games.noitu_quick.is_active(thread_id)
+            || games.noitu_rooms.get(thread_id).is_some()
+        {
+            Some("Nối Từ/Ghép Chữ")
+        } else {
+            None
+        }
+    }
+
+    /// Tin nhắn thường này có phải input của bàn Tiến Lên không?
+    ///
+    /// Khớp JS `shouldQueueIncoming`: chưa có bàn → chỉ "go"; có bàn →
+    /// stop/leave; đang chờ → go/start/join mã; đang chơi + người trong bàn
+    /// → goiy/auto/bo/cú pháp bài.
+    pub fn is_tlmn_message(
+        &self,
+        games: &Games,
+        thread_id: &str,
+        uid: &str,
+        text: &str,
+        game_enabled: bool,
+    ) -> bool {
+        if !game_enabled {
+            return false;
+        }
+        let lower = text.trim().to_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        let Some(room) = games.tlmn.get(thread_id) else {
+            return lower == "go";
+        };
+        if lower == "stop" || lower == "leave" {
+            return true;
+        }
+        match room.status {
+            crate::tlmn::RoomStatus::Waiting => {
+                lower == "go"
+                    || lower == "start"
+                    || (lower.starts_with("join ")
+                        && lower[5..].trim().len() == 5
+                        && lower[5..].trim().chars().all(|c| c.is_ascii_digit()))
+            }
+            crate::tlmn::RoomStatus::Playing => {
+                if !room.is_player(uid) {
+                    return false;
+                }
+                if matches!(
+                    lower.as_str(),
+                    "goi y" | "goiy" | "hint" | "suggest" | "auto" | "danh nhanh"
+                        | "ra nhanh" | "tu dong" | "bo" | "pass" | "skip"
+                ) {
+                    return true;
+                }
+                looks_like_tlmn_play(&lower)
+            }
+            crate::tlmn::RoomStatus::Finished => false,
+        }
+    }
+
+    /// Xử lý lệnh `/tlmn ...` — port JS `runCommand`.
+    pub fn handle_command(
+        &mut self,
+        games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        input: TlmnInput,
+    ) -> TlmnOutput {
+        let prefix = input.prefix.clone();
+        let action = input
+            .args
+            .first()
+            .map(|a| a.to_lowercase())
+            .unwrap_or_default();
+        let rest: Vec<String> = input.args.iter().skip(1).cloned().collect();
+
+        // help / không có action.
+        if action.is_empty() || action == "help" {
+            return TlmnOutput::text(tlmn_help(&prefix));
+        }
+
+        // ai / vsai / bot — luyện tập với 3 AI (chỉ Admin bot, JS).
+        if matches!(action.as_str(), "ai" | "vsai" | "bot") {
+            if !input.is_group {
+                return TlmnOutput::text(
+                    "⚠️ Hãy dùng !tlmn ai trong nhóm để mở bàn luyện tập.",
+                );
+            }
+            if !input.is_admin {
+                return TlmnOutput::text(
+                    "⛔ Chế độ luyện tập với AI hiện chỉ dành cho Admin bot.",
+                );
+            }
+            if !input.game_enabled {
+                return TlmnOutput::text("🚫 Game Tiến Lên đã tắt trong nhóm này.");
+            }
+            if games.tlmn.get(&input.thread_id).is_some() {
+                return TlmnOutput::text(
+                    "⚠️ Nhóm đang có bàn Tiến Lên hoặc dữ liệu bàn cần khôi phục. Hãy kết thúc bàn hiện tại trước.",
+                );
+            }
+            if let Some(conflict) = Self::conflict_name(games, &input.thread_id) {
+                return TlmnOutput::text(format!(
+                    "⚠️ Nhóm đang chơi game {conflict}. Hãy kết thúc game đó trước."
+                ));
+            }
+            return match games
+                .tlmn
+                .create_practice(&input.thread_id, &input.uid, &input.name)
+            {
+                Err(_) => TlmnOutput::text("⚠️ Không thể tạo bàn luyện tập với AI."),
+                Ok(_room) => match games.tlmn.start(&input.thread_id, &input.uid) {
+                    Err(_) => TlmnOutput::text("⚠️ Không thể bắt đầu bàn luyện tập."),
+                    Ok((room, finished)) => {
+                        if finished {
+                            return self.finish_output(wallet, &room, "");
+                        }
+                        let (room, finished) = self.advance_ai(games, &input.thread_id);
+                        let Some(room) = room else {
+                            return TlmnOutput::text("⚠️ Không thể bắt đầu bàn luyện tập.");
+                        };
+                        if finished {
+                            return self.finish_output(wallet, &room, "");
+                        }
+                        let mut out = self.caption_with_turn(
+                            &room,
+                            "🧠 Đã chia 13 lá. Luyện tập với 3 AI, không cược xu.",
+                        );
+                        out.effects.extend(self.deal_hands(&room));
+                        out
+                    }
+                },
+            };
+        }
+
+        // go — mở bàn hoặc vào bàn đang chờ.
+        if action == "go" {
+            if !input.is_group {
+                return TlmnOutput::text("⚠️ Game Tiến Lên chỉ mở trong nhóm.");
+            }
+            if !input.game_enabled {
+                return TlmnOutput::text("🚫 Game Tiến Lên đã tắt trong nhóm này.");
+            }
+            if let Some(room) = games.tlmn.get(&input.thread_id) {
+                match room.status {
+                    crate::tlmn::RoomStatus::Waiting => {
+                        return match games.tlmn.join_waiting(
+                            &input.thread_id,
+                            &input.uid,
+                            &input.name,
+                        ) {
+                            Err(_) => TlmnOutput::text("⚠️ Không thể vào bàn đang chờ."),
+                            Ok((room, already)) => {
+                                let notice = if already {
+                                    "✅ Bạn đã có tên trong bàn.".to_string()
+                                } else {
+                                    format!(
+                                        "✅ {} đã tham gia bàn.",
+                                        clean_name(&input.name, &input.uid)
+                                    )
+                                };
+                                TlmnOutput::text(table_caption(&room, &notice))
+                            }
+                        };
+                    }
+                    crate::tlmn::RoomStatus::Playing => {
+                        if room.is_player(&input.uid) {
+                            return TlmnOutput::text(table_caption(
+                                &room,
+                                "✅ Bạn đang ở trong ván này.",
+                            ));
+                        }
+                        return TlmnOutput::text(
+                            "⚠️ Nhóm đang có một ván Tiến Lên. Hãy chờ ván hiện tại kết thúc.",
+                        );
+                    }
+                    crate::tlmn::RoomStatus::Finished => {
+                        games.tlmn.remove(&input.thread_id);
+                    }
+                }
+            }
+            if let Some(conflict) = Self::conflict_name(games, &input.thread_id) {
+                return TlmnOutput::text(format!(
+                    "⚠️ Nhóm đang chơi game {conflict}. Hãy kết thúc game đó trước khi mở Tiến Lên."
+                ));
+            }
+            return match games
+                .tlmn
+                .create(&input.thread_id, &input.uid, &input.name, "")
+            {
+                Err(_) => TlmnOutput::text("⚠️ Nhóm đã có bàn Tiến Lên đang hoạt động."),
+                Ok(room) => TlmnOutput::text(table_caption(
+                    &room,
+                    "💡 Chủ phòng có thể đổi mức cược trước khi bấm start.",
+                )),
+            };
+        }
+
+        // join <mã> — vào bàn theo mã 5 chữ số.
+        if action == "join" {
+            if !input.is_group {
+                return TlmnOutput::text("⚠️ Hãy tham gia bàn trong nhóm đã mở bàn.");
+            }
+            if !input.game_enabled {
+                return TlmnOutput::text("🚫 Game Tiến Lên đã tắt trong nhóm này.");
+            }
+            if let Some(conflict) = Self::conflict_name(games, &input.thread_id) {
+                if games.tlmn.get(&input.thread_id).is_none() {
+                    return TlmnOutput::text(format!(
+                        "⚠️ Nhóm đang chơi game {conflict}."
+                    ));
+                }
+            }
+            let code = rest.first().cloned().unwrap_or_default();
+            if code.len() != 5 || !code.chars().all(|c| c.is_ascii_digit()) {
+                return TlmnOutput::text("⚠️ Mã bàn Tiến Lên phải có 5 chữ số.");
+            }
+            return match games
+                .tlmn
+                .join(&input.thread_id, &code, &input.uid, &input.name)
+            {
+                Err("ROOM_NOT_FOUND") => {
+                    TlmnOutput::text(format!("⚠️ Không tìm thấy bàn Tiến Lên {code}."))
+                }
+                Err("WRONG_GROUP") => {
+                    TlmnOutput::text(format!("⚠️ Bàn Tiến Lên {code} không thuộc nhóm này."))
+                }
+                Err("NOT_WAITING") => TlmnOutput::text(format!(
+                    "⚠️ Bàn Tiến Lên {code} đã bắt đầu hoặc đã kết thúc."
+                )),
+                Err("FULL") => TlmnOutput::text(format!("⚠️ Bàn Tiến Lên {code} đã đầy.")),
+                Err(_) => TlmnOutput::text("⚠️ Không thể tham gia bàn Tiến Lên."),
+                Ok((room, already)) => {
+                    let notice = if already {
+                        "✅ Bạn đã ở trong bàn.".to_string()
+                    } else {
+                        format!("✅ {} đã vào bàn.", clean_name(&input.name, &input.uid))
+                    };
+                    TlmnOutput::text(table_caption(&room, &notice))
+                }
+            };
+        }
+
+        // start — bắt đầu bàn đang chờ.
+        if action == "start" {
+            return match games.tlmn.start(&input.thread_id, &input.uid) {
+                Err("NO_GAME") | Err("NOT_WAITING") => {
+                    TlmnOutput::text("⚠️ Không có bàn đang chờ trong nhóm.")
+                }
+                Err("NOT_OWNER") => TlmnOutput::text("⛔ Chỉ chủ phòng mới được bắt đầu."),
+                Err("NEED_TWO_PLAYERS") => {
+                    TlmnOutput::text("⚠️ Cần ít nhất 2 người chơi mới bắt đầu được.")
+                }
+                Err(_) => TlmnOutput::text("⚠️ Không thể bắt đầu bàn Tiến Lên."),
+                Ok((room, finished)) => {
+                    if finished {
+                        return self.finish_output(wallet, &room, "");
+                    }
+                    let (room, finished) = self.advance_ai(games, &input.thread_id);
+                    let Some(room) = room else {
+                        return TlmnOutput::text("⚠️ Không thể bắt đầu bàn Tiến Lên.");
+                    };
+                    if finished {
+                        return self.finish_output(wallet, &room, "");
+                    }
+                    let mut out = self.caption_with_turn(
+                        &room,
+                        "🎮 Đã chia đúng 13 lá cho mỗi người.",
+                    );
+                    out.effects.extend(self.deal_hands(&room));
+                    out
+                }
+            };
+        }
+
+        // leave — rời bàn.
+        if action == "leave" {
+            return self.do_leave(games, wallet, &input.thread_id, &input.uid);
+        }
+
+        // stop — hủy bàn (chủ phòng).
+        if action == "stop" {
+            let Some(room) = games.tlmn.get(&input.thread_id) else {
+                return TlmnOutput::text("⚠️ Không có bàn Tiến Lên.");
+            };
+            if room.owner_id != input.uid {
+                return TlmnOutput::text("⛔ Chỉ chủ phòng mới được hủy bàn.");
+            }
+            return match games.tlmn.stop(&input.thread_id, &input.uid) {
+                Err(_) => TlmnOutput::text("⚠️ Không có bàn Tiến Lên."),
+                Ok(room) => TlmnOutput::text(format!("🛑 Đã hủy bàn #{}.", room.id))
+                    .with_effect(TlmnEffect::CancelTurn),
+            };
+        }
+
+        // cuoc / bet — đổi cược khi bàn đang chờ.
+        if matches!(action.as_str(), "cuoc" | "bet") {
+            let raw = rest.first().cloned().unwrap_or_default();
+            let Some(amount) = parse_amount(&raw) else {
+                return TlmnOutput::text("⚠️ Mức cược không hợp lệ. Ví dụ:!tlmn cuoc 10k.");
+            };
+            let Some(room) = games.tlmn.get(&input.thread_id) else {
+                return TlmnOutput::text("⚠️ Chỉ đổi cược khi bàn đang chờ.");
+            };
+            if room.status != crate::tlmn::RoomStatus::Waiting {
+                return TlmnOutput::text("⚠️ Ván đã bắt đầu, không thể đổi cược.");
+            }
+            if room.owner_id != input.uid {
+                return TlmnOutput::text("⛔ Chỉ chủ phòng được đổi cược.");
+            }
+            if !(TLMN_MIN_BET..=TLMN_MAX_BET).contains(&amount) {
+                return TlmnOutput::text("⚠️ Cược phải từ 1K$ đến 10M$.");
+            }
+            return match games.tlmn.set_bet(&input.thread_id, &input.uid, amount) {
+                Err("NOT_OWNER") => TlmnOutput::text("⛔ Chỉ chủ phòng được đổi cược."),
+                Err("INVALID_BET") => TlmnOutput::text("⚠️ Cược phải từ 1K$ đến 10M$."),
+                Err(_) => TlmnOutput::text("⚠️ Ván đã bắt đầu, không thể đổi cược."),
+                Ok(room) => TlmnOutput::text(table_caption(
+                    &room,
+                    &format!(
+                        "💰 Chủ phòng đã đổi mức cược thành {}.",
+                        format_money(amount)
+                    ),
+                )),
+            };
+        }
+
+        // mode — chế độ xếp hạng cũ đã bỏ (JS).
+        if action == "mode" {
+            return TlmnOutput::text(
+                "ℹ️ Luật mới kết thúc ván khi người đầu tiên đánh hết bài; chế độ xếp hạng cũ đã được bỏ.",
+            );
+        }
+
+        // on / off — bật/tắt game (Admin bot).
+        if action == "on" || action == "off" {
+            if !input.is_admin {
+                return TlmnOutput::text(
+                    "⛔ Chỉ Spadmin/Admin bot mới được bật hoặc tắt game.",
+                );
+            }
+            if action == "on" {
+                return TlmnOutput::text("🟢 Đã bật Tiến Lên trong nhóm.")
+                    .with_effect(TlmnEffect::SetGameEnabled(true));
+            }
+            games.tlmn.remove(&input.thread_id);
+            let mut out = TlmnOutput::text("🔴 Đã tắt Tiến Lên trong nhóm.");
+            out.effects.push(TlmnEffect::SetGameEnabled(false));
+            out.effects.push(TlmnEffect::CancelTurn);
+            return out;
+        }
+
+        // info — THÔNG TIN VÍ (JS), không phải trạng thái bàn.
+        if action == "info" {
+            let data = wallet.load(&input.uid);
+            return TlmnOutput::text(tlmn_wallet_info_text(&data));
+        }
+
+        // status — trạng thái bàn (thêm, như fun.rs cũ).
+        if action == "status" {
+            return match games.tlmn.get(&input.thread_id) {
+                Some(room) => TlmnOutput::text(table_caption(&room, "")),
+                None => TlmnOutput::text("⚠️ Nhóm chưa có bàn Tiến Lên."),
+            };
+        }
+
+        // bxh / rank — bảng xếp hạng đại gia.
+        if matches!(action.as_str(), "bxh" | "rank") {
+            let rows = wallet.all();
+            return TlmnOutput::text(tlmn_leaderboard_text(&rows));
+        }
+
+        // pay / nap — chuyển / nạp xu.
+        if matches!(action.as_str(), "pay" | "nap") {
+            let target = input.mentions.first().cloned();
+            let amount = rest.last().and_then(|r| parse_amount(r));
+            let (Some((target_uid, target_name)), Some(amount)) = (target, amount) else {
+                return TlmnOutput::text(format!(
+                    "⚠️ Dùng:!tlmn {action} @user 10k."
+                ));
+            };
+            if target_uid == input.uid {
+                return TlmnOutput::text("⚠️ Không thể chuyển xu cho chính mình.");
+            }
+            if action == "nap" && !input.is_admin {
+                return TlmnOutput::text("⛔ Chỉ Spadmin/Admin bot mới được nạp xu.");
+            }
+            if action == "pay" {
+                let mut sender = wallet.load(&input.uid);
+                if sender.coins < amount {
+                    return TlmnOutput::text(format!(
+                        "💸 Bạn không đủ xu để chuyển {}.",
+                        format_money(amount)
+                    ));
+                }
+                sender.coins -= amount;
+                if !wallet.save(&input.uid, &sender) {
+                    return TlmnOutput::text(
+                        "⏳ Giao dịch đã lưu chờ xử lý. Không gửi lại lệnh.",
+                    );
+                }
+                let mut receiver = wallet.load(&target_uid);
+                if receiver.name.is_empty() {
+                    receiver.name = target_name;
+                }
+                receiver.coins += amount;
+                if !wallet.save(&target_uid, &receiver) {
+                    return TlmnOutput::text(
+                        "⏳ Người nhận đã được cộng xu; bot đang hoàn tất biên nhận, không cần gửi lại lệnh.",
+                    );
+                }
+                return TlmnOutput::text(format!(
+                    "✅ Đã chuyển {} cho người chơi.",
+                    format_money(amount)
+                ));
+            }
+            // nap
+            let mut receiver = wallet.load(&target_uid);
+            if receiver.name.is_empty() {
+                receiver.name = target_name;
+            }
+            receiver.coins += amount;
+            if !wallet.save(&target_uid, &receiver) {
+                return TlmnOutput::text(
+                    "❌ Không thể cập nhật ví người nhận; vui lòng thử lại sau.",
+                );
+            }
+            return TlmnOutput::text(format!(
+                "✅ Đã nạp {} cho người chơi.",
+                format_money(amount)
+            ));
+        }
+
+        // goiy / hint / suggest — gợi ý nước đi (gửi RIÊNG như JS).
+        if matches!(action.as_str(), "goiy" | "hint" | "suggest") {
+            return self.do_hint(games, &input.thread_id, &input.uid);
+        }
+
+        // auto — bot đánh giúp (nước gợi ý) hoặc tự bỏ lượt.
+        if action == "auto" {
+            return self.do_auto(games, wallet, &input.thread_id, &input.uid, &input.name);
+        }
+
+        // pass / bo — bỏ lượt.
+        if matches!(action.as_str(), "pass" | "bo") {
+            return self.do_pass(games, wallet, &input.thread_id, &input.uid, &input.name);
+        }
+
+        // Không khớp nhánh nào → help như JS.
+        TlmnOutput::text(tlmn_help(&prefix))
+    }
+
+    /// Rời bàn — port JS `doLeave`.
+    fn do_leave(
+        &mut self,
+        games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        thread_id: &str,
+        uid: &str,
+    ) -> TlmnOutput {
+        let Some(room) = games.tlmn.get(thread_id) else {
+            return TlmnOutput::text("⚠️ Bạn chưa ở trong bàn Tiến Lên.");
+        };
+        if !room.is_player(uid) {
+            return TlmnOutput::text("⚠️ Bạn không có trong bàn Tiến Lên này.");
+        }
+        let was_playing = room.status == crate::tlmn::RoomStatus::Playing;
+        match games.tlmn.leave(thread_id, uid) {
+            Err(_) => TlmnOutput::text("⚠️ Bạn chưa ở trong bàn Tiến Lên."),
+            Ok(outcome) => {
+                if outcome.cancelled {
+                    let mut out = TlmnOutput::text(table_caption(
+                        &outcome.room,
+                        "👋 Một người chơi đã rời bàn.",
+                    ));
+                    out.replies.push(TlmnReply::text("👋 Bạn đã rời bàn chờ."));
+                    out
+                } else if outcome.finished {
+                    self.finish_output(wallet, &outcome.room, "")
+                } else {
+                    let mut out =
+                        self.caption_with_turn(&outcome.room, "👋 Một người chơi đã rời bàn.");
+                    out.replies.push(TlmnReply::text(if was_playing {
+                        "🚪 Bạn đã rời ván và bị xếp cuối bàn."
+                    } else {
+                        "👋 Bạn đã rời bàn chờ."
+                    }));
+                    out
+                }
+            }
+        }
+    }
+
+    /// Gợi ý nước đi — port JS `sendMoveHint` (gửi RIÊNG như JS).
+    ///
+    /// Không có nước hợp lệ → gợi ý bỏ lượt (gửi riêng). Lỗi gửi DM được
+    /// adapter báo lại bằng text "⚠️ Chưa gửi được gợi ý vào bài riêng."
+    /// (xem `TlmnEffect::SendPrivate`).
+    fn do_hint(&mut self, games: &mut Games, thread_id: &str, uid: &str) -> TlmnOutput {
+        let Some(room) = games.tlmn.get(thread_id) else {
+            return TlmnOutput::text("⚠️ Không có ván Tiến Lên đang chơi.");
+        };
+        if room.status != crate::tlmn::RoomStatus::Playing || room.turn_uid != uid {
+            return TlmnOutput::text("⏳ Chưa đến lượt bạn.");
+        }
+        let Some(combo) = games.tlmn.hint_move(thread_id, uid) else {
+            return TlmnOutput::empty().with_effect(TlmnEffect::SendPrivate {
+                uid: uid.to_string(),
+                text: "⛔ Không có bộ hợp lệ để chặn. Bạn có thể gõ bo để bỏ lượt."
+                    .to_string(),
+            });
+        };
+        let input = combo
+            .cards
+            .iter()
+            .map(|c| c.code())
+            .collect::<Vec<_>>()
+            .join(" ");
+        TlmnOutput::empty().with_effect(TlmnEffect::SendPrivate {
+            uid: uid.to_string(),
+            text: format!(
+                "⚡ GỢI Ý NƯỚC ĐÁNH NHANH\nBộ: {}\nLá: {}\nLệnh: {}\nCó thể gõ auto để bot đánh giúp hoặc tự chọn bằng chon 1,2.",
+                combo.kind.label(),
+                format_cards(&combo.cards),
+                input
+            ),
+        })
+    }
+
+    /// Bot đánh giúp — port JS `chooseQuickMove` + `doPlay` trong `handleIncoming`.
+    fn do_auto(
+        &mut self,
+        games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        thread_id: &str,
+        uid: &str,
+        _name: &str,
+    ) -> TlmnOutput {
+        let Some(room) = games.tlmn.get(thread_id) else {
+            return TlmnOutput::text("⚠️ Không có ván Tiến Lên đang chơi.");
+        };
+        if room.status != crate::tlmn::RoomStatus::Playing || room.turn_uid != uid {
+            return TlmnOutput::text("⏳ Chưa đến lượt bạn.");
+        }
+        let Some(combo) = games.tlmn.hint_move(thread_id, uid) else {
+            // JS: không tìm được nước đánh → báo riêng, để người chơi tự gõ bo.
+            return TlmnOutput::empty().with_effect(TlmnEffect::SendPrivate {
+                uid: uid.to_string(),
+                text: "⛔ Không tìm được nước đánh hợp lệ; hãy gõ bo nếu được phép."
+                    .to_string(),
+            });
+        };
+        let input = combo
+            .cards
+            .iter()
+            .map(|c| c.code())
+            .collect::<Vec<_>>()
+            .join(" ");
+        match games.tlmn.play(thread_id, uid, &input) {
+            Err(_) => TlmnOutput::text("⚠️ Bot không đánh được nước gợi ý."),
+            Ok(outcome) => {
+                if outcome.finished {
+                    return self.finish_output(wallet, &outcome.room, "");
+                }
+                let (room, finished) = self.advance_ai(games, thread_id);
+                let Some(room) = room else {
+                    return TlmnOutput::text("⚠️ Ván Tiến Lên đã kết thúc.");
+                };
+                if finished {
+                    return self.finish_output(wallet, &room, "");
+                }
+                let mut out = self.caption_with_turn(
+                    &room,
+                    &format!(
+                        "🤖 Bot đã đánh giúp bạn: {}.",
+                        format_cards(&outcome.combo.cards)
+                    ),
+                );
+                out.effects.extend(self.deal_hands(&room));
+                out
+            }
+        }
+    }
+
+    /// Bỏ lượt — dùng chung cho lệnh `/tlmn pass` và tin nhắn thường "bo".
+    fn do_pass(
+        &mut self,
+        games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        thread_id: &str,
+        uid: &str,
+        name: &str,
+    ) -> TlmnOutput {
+        match games.tlmn.pass(thread_id, uid) {
+            Err("NOT_PLAYER") => TlmnOutput::text("⚠️ Bạn không tham gia bàn này."),
+            Err("NOT_TURN") => TlmnOutput::text("⏳ Chưa đến lượt bạn."),
+            Err("CANNOT_PASS_ON_LEAD") => TlmnOutput::text(
+                "⚠️ Bạn đang được quyền ra bài, không thể bỏ lượt ở vòng mới.",
+            ),
+            Err("LEADER_CANNOT_PASS") => TlmnOutput::text(
+                "⚠️ Người vừa đánh bài không thể tự bỏ lượt ở vòng đó.",
+            ),
+            Err("NO_GAME") => TlmnOutput::text("⚠️ Ván đã kết thúc."),
+            Err(_) => TlmnOutput::text("⚠️ Không thể bỏ lượt."),
+            Ok(outcome) => {
+                let (room, finished) = self.advance_ai(games, thread_id);
+                let Some(room) = room else {
+                    return TlmnOutput::text("⚠️ Ván Tiến Lên đã kết thúc.");
+                };
+                if finished {
+                    return self.finish_output(wallet, &room, "");
+                }
+                let notice = if outcome.round_cleared {
+                    format!("↪️ {name} đã bỏ lượt • Vòng mới bắt đầu.")
+                } else {
+                    format!("↪️ {name} đã bỏ lượt.")
+                };
+                let mut out = self.caption_with_turn(&room, &notice);
+                out.effects.extend(self.deal_hands(&room));
+                out
+            }
+        }
+    }
+
+    /// Đánh bài — dùng chung cho lệnh `/tlmn <nước>` và tin nhắn thường.
+    fn do_play(
+        &mut self,
+        games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        thread_id: &str,
+        uid: &str,
+        name: &str,
+        text: &str,
+    ) -> TlmnOutput {
+        let Some(room) = games.tlmn.get(thread_id) else {
+            return TlmnOutput::text(tlmn_help("/"));
+        };
+        if room.status != crate::tlmn::RoomStatus::Playing {
+            return TlmnOutput::text(tlmn_help("/"));
+        }
+        if !room.is_player(uid) {
+            return TlmnOutput::text(tlmn_help("/"));
+        }
+        match games.tlmn.play(thread_id, uid, text) {
+            Err("NOT_PLAYER") => TlmnOutput::text("⚠️ Bạn không tham gia bàn này."),
+            Err("NOT_TURN") => TlmnOutput::text("⏳ Chưa đến lượt bạn."),
+            Err("UNRECOGNIZED_PLAY") => TlmnOutput::text(
+                "⚠️ Không hiểu cách đánh. Ví dụ: 4b, doi 4, sanh 4567, tuquy 4.",
+            ),
+            Err("INVALID_SELECTION") => TlmnOutput::text(
+                "⚠️ Số lá không hợp lệ. Dùng chon 1 hoặc chon 1,2 theo số trên ảnh.",
+            ),
+            Err("EMPTY_PLAY") => TlmnOutput::text("⚠️ Hãy nhập lá bài muốn đánh."),
+            Err("NOT_ENOUGH_CARDS") => {
+                TlmnOutput::text("⚠️ Bạn không có đủ lá để tạo tổ hợp đó.")
+            }
+            Err("INVALID_STRAIGHT") => TlmnOutput::text(
+                "⚠️ Sảnh phải gồm ít nhất 3 lá liên tiếp và không được có heo.",
+            ),
+            Err("INVALID_COMBINATION") => TlmnOutput::text(
+                "⚠️ Bộ bài không hợp lệ. Hãy kiểm tra lẻ/đôi/sám/sảnh/tứ quý/đôi thông.",
+            ),
+            Err("CARD_NOT_IN_HAND") => {
+                TlmnOutput::text("⚠️ Lá bài đó không có trong bài riêng của bạn.")
+            }
+            Err("DUPLICATE_CARD") => {
+                TlmnOutput::text("⚠️ Bạn đã nhập trùng một lá bài.")
+            }
+            Err("CANNOT_BEAT") => {
+                TlmnOutput::text("⛔ Bài này không chặt được bộ đang nằm trên bàn.")
+            }
+            Err("ALREADY_PASSED") => TlmnOutput::text(
+                "⛔ Bạn đã bỏ lượt; chỉ được quay lại vòng này bằng 4 đôi thông.",
+            ),
+            Err("MUST_PLAY_THREE_SPADES") => {
+                TlmnOutput::text("♠ Ván đầu phải đánh 3♠.")
+            }
+            Err("NO_GAME") => TlmnOutput::text("⚠️ Ván đã kết thúc."),
+            Err(_) => TlmnOutput::text("⚠️ Không thể đánh bộ bài này."),
+            Ok(outcome) => {
+                if outcome.finished {
+                    return self.finish_output(wallet, &outcome.room, "");
+                }
+                let hand_count = outcome.room.hand_count(uid);
+                let mut notice = format!(
+                    "✅ {} vừa đánh {} • Còn {} lá.",
+                    name,
+                    format_cards(&outcome.combo.cards),
+                    hand_count
+                );
+                if let Some(chop) = &outcome.chop {
+                    notice.push_str(&format!("\n⚔️ Chặt {}!", format_money(chop.amount)));
+                }
+                let (room, finished) = self.advance_ai(games, thread_id);
+                let Some(room) = room else {
+                    return TlmnOutput::text("⚠️ Ván Tiến Lên đã kết thúc.");
+                };
+                if finished {
+                    return self.finish_output(wallet, &room, "");
+                }
+                let mut out = self.caption_with_turn(&room, &notice);
+                out.effects.extend(self.deal_hands(&room));
+                out
+            }
+        }
+    }
+
+    /// Xử lý tin nhắn thường trong nhóm đang có bàn Tiến Lên — port JS
+    /// `handleIncoming` / `shouldQueueIncoming`.
+    ///
+    /// Router chỉ gọi khi `is_tlmn_message` trả true.
+    pub fn handle_incoming(
+        &mut self,
+        games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        incoming: TlmnIncoming,
+    ) -> TlmnOutput {
+        let text = incoming.text.trim().to_string();
+        let lower = text.to_lowercase();
+        let thread_id = incoming.thread_id.clone();
+        let uid = incoming.uid.clone();
+        let name = incoming.name.clone();
+
+        // Chưa có bàn → chỉ "go" mở bàn.
+        if games.tlmn.get(&thread_id).is_none() {
+            if lower == "go" {
+                let input = TlmnInput {
+                    thread_id: thread_id.clone(),
+                    uid: uid.clone(),
+                    name: name.clone(),
+                    args: vec!["go".to_string()],
+                    prefix: "/".to_string(),
+                    is_admin: incoming.is_admin,
+                    is_group: incoming.is_group,
+                    game_enabled: incoming.game_enabled,
+                    mentions: Vec::new(),
+                    now_ms: incoming.now_ms,
+                };
+                return self.handle_command(games, wallet, input);
+            }
+            return TlmnOutput::empty();
+        }
+
+        // stop / leave nhận ở mọi trạng thái bàn.
+        if lower == "stop" {
+            let input = TlmnInput {
+                thread_id: thread_id.clone(),
+                uid: uid.clone(),
+                name: name.clone(),
+                args: vec!["stop".to_string()],
+                prefix: "/".to_string(),
+                is_admin: incoming.is_admin,
+                is_group: incoming.is_group,
+                game_enabled: incoming.game_enabled,
+                mentions: Vec::new(),
+                now_ms: incoming.now_ms,
+            };
+            return self.handle_command(games, wallet, input);
+        }
+        if lower == "leave" {
+            return self.do_leave(games, wallet, &thread_id, &uid);
+        }
+
+        let Some(room) = games.tlmn.get(&thread_id) else {
+            return TlmnOutput::empty();
+        };
+        if room.status == crate::tlmn::RoomStatus::Waiting {
+            if lower == "go" {
+                let input = TlmnInput {
+                    thread_id: thread_id.clone(),
+                    uid: uid.clone(),
+                    name: name.clone(),
+                    args: vec!["go".to_string()],
+                    prefix: "/".to_string(),
+                    is_admin: incoming.is_admin,
+                    is_group: incoming.is_group,
+                    game_enabled: incoming.game_enabled,
+                    mentions: Vec::new(),
+                    now_ms: incoming.now_ms,
+                };
+                return self.handle_command(games, wallet, input);
+            }
+            if lower == "start" {
+                let input = TlmnInput {
+                    thread_id: thread_id.clone(),
+                    uid: uid.clone(),
+                    name: name.clone(),
+                    args: vec!["start".to_string()],
+                    prefix: "/".to_string(),
+                    is_admin: incoming.is_admin,
+                    is_group: incoming.is_group,
+                    game_enabled: incoming.game_enabled,
+                    mentions: Vec::new(),
+                    now_ms: incoming.now_ms,
+                };
+                return self.handle_command(games, wallet, input);
+            }
+            if lower.starts_with("join ") {
+                let code = lower[5..].trim().to_string();
+                let input = TlmnInput {
+                    thread_id: thread_id.clone(),
+                    uid: uid.clone(),
+                    name: name.clone(),
+                    args: vec!["join".to_string(), code],
+                    prefix: "/".to_string(),
+                    is_admin: incoming.is_admin,
+                    is_group: incoming.is_group,
+                    game_enabled: incoming.game_enabled,
+                    mentions: Vec::new(),
+                    now_ms: incoming.now_ms,
+                };
+                return self.handle_command(games, wallet, input);
+            }
+            return TlmnOutput::empty();
+        }
+        if room.status != crate::tlmn::RoomStatus::Playing || !room.is_player(&uid) {
+            return TlmnOutput::empty();
+        }
+        if matches!(lower.as_str(), "goi y" | "goiy" | "hint" | "suggest") {
+            return self.do_hint(games, &thread_id, &uid);
+        }
+        if matches!(
+            lower.as_str(),
+            "auto" | "danh nhanh" | "ra nhanh" | "tu dong"
+        ) {
+            return self.do_auto(games, wallet, &thread_id, &uid, &name);
+        }
+        if matches!(lower.as_str(), "bo" | "pass" | "skip") {
+            return self.do_pass(games, wallet, &thread_id, &uid, &name);
+        }
+        if looks_like_tlmn_play(&lower) {
+            return self.do_play(games, wallet, &thread_id, &uid, &name, &text);
+        }
+        TlmnOutput::empty()
+    }
+
+    /// Router gọi khi tới deadline lượt (hiệu ứng `ScheduleTurn`).
+    pub fn handle_turn_timeout(
+        &mut self,
+        games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        thread_id: &str,
+        uid: &str,
+    ) -> TlmnOutput {
+        match games.tlmn.timeout_turn(thread_id, uid) {
+            Err(_) => TlmnOutput::empty(),
+            Ok(outcome) => {
+                if outcome.finished {
+                    return self.finish_output(wallet, &outcome.room, "");
+                }
+                let (room, finished) = self.advance_ai(games, thread_id);
+                let Some(room) = room else {
+                    return TlmnOutput::text("⚠️ Ván Tiến Lên đã kết thúc.");
+                };
+                if finished {
+                    return self.finish_output(wallet, &room, "");
+                }
+                let notice = if outcome.action == "pass" {
+                    "⏰ Hết 60 giây, Bot tự bỏ lượt.".to_string()
+                } else {
+                    let cards = outcome
+                        .combo
+                        .as_ref()
+                        .map(|c| format_cards(&c.cards))
+                        .unwrap_or_default();
+                    format!("⏰ Hết 60 giây, Bot tự đánh {cards}.")
+                };
+                let mut out = self.caption_with_turn(&room, &notice);
+                out.effects.extend(self.deal_hands(&room));
+                out
+            }
+        }
+    }
+}
+
+/// Handler Tiến Lên toàn cục trong bộ nhớ (adapter dùng).
+pub fn tlmn_handler() -> &'static Mutex<TlmnHandler> {
+    static HANDLER: std::sync::OnceLock<std::sync::Mutex<TlmnHandler>> =
+        std::sync::OnceLock::new();
+    HANDLER.get_or_init(|| Mutex::new(TlmnHandler::new()))
+}
+
+/// Tin nhắn thường này có giống cú pháp đánh bài Tiến Lên không?
+///
+/// Port JS `handleIncoming`: mã lá `(10|[3-9]|[jqka2])(ch|dt|b|r|c|t)`,
+/// hoặc mở đầu bằng từ tổ hợp (doi/doithong/sam/tuquy/sanh/le) hoặc
+/// `chon`/`select`/`vitri`.
+pub fn looks_like_tlmn_play(lower: &str) -> bool {
+    let text = lower.trim();
+    if text.is_empty() {
+        return false;
+    }
+    // Từ tổ hợp / chọn vị trí ở đầu.
+    for word in [
+        "doi", "doithong", "pair", "double", "sam", "triple", "tuquy", "four", "sanh",
+        "straight", "le", "single", "chon", "select", "vitri",
+    ] {
+        if text == word || text.starts_with(&format!("{word} ")) {
+            return true;
+        }
+    }
+    if text.starts_with("tu quy") || text.starts_with("vi tri") || text.starts_with("doi thong")
+        || text.starts_with("sam co")
+    {
+        return true;
+    }
+    // Mã lá: quét từng token, chấp nhận "3b", "10c", "ach", "2t", "qdt"...
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|c: char| !c.is_alphanumeric());
+        if token.len() < 2 {
+            continue;
+        }
+        let (rank, suit) = if let Some(rest) = token.strip_prefix("10") {
+            ("10", rest)
+        } else {
+            (&token[..1], &token[1..])
+        };
+        let rank_ok = matches!(rank, "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "j" | "q" | "k" | "a" | "2");
+        let suit_ok = matches!(suit, "ch" | "dt" | "b" | "r" | "c" | "t");
+        if rank_ok && suit_ok {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(thread: &str, uid: &str, args: &[&str]) -> TlmnInput {
+        TlmnInput {
+            thread_id: thread.to_string(),
+            uid: uid.to_string(),
+            name: format!("Người {uid}"),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            prefix: "/".to_string(),
+            is_admin: false,
+            is_group: true,
+            game_enabled: true,
+            mentions: Vec::new(),
+            now_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn admin_input(thread: &str, uid: &str, args: &[&str]) -> TlmnInput {
+        let mut i = input(thread, uid, args);
+        i.is_admin = true;
+        i
+    }
+
+    #[test]
+    fn parse_amount_k_m_tr() {
+        assert_eq!(parse_amount("10k"), Some(10_000));
+        assert_eq!(parse_amount("1.5m"), Some(1_500_000));
+        assert_eq!(parse_amount("2tr"), Some(2_000_000));
+        assert_eq!(parse_amount("50000"), Some(50_000));
+        assert_eq!(parse_amount("0"), None);
+        assert_eq!(parse_amount("abc"), None);
+        assert_eq!(parse_amount("10x"), None);
+    }
+
+    #[test]
+    fn wallet_tier_va_info() {
+        let mut w = MemTlmnWallet::default();
+        let data = w.load("u1");
+        assert_eq!(data.coins, TLMN_DEFAULT_COINS);
+        let text = tlmn_wallet_info_text(&data);
+        assert!(text.contains("TÀI SẢN SÒNG BÀI"));
+        assert!(text.contains("100K$"), "{text}");
+        assert!(text.contains("Tân Binh Giàu Có"), "{text}");
+        assert_eq!(tlmn_tier(10_000_000).1, "Đại Gia Hoàng Gia");
+        assert_eq!(tlmn_tier(50_000).1, "Tân Binh Sòng Bài");
+    }
+
+    #[test]
+    fn command_go_start_choi_1_nuoc() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = TlmnHandler::new();
+        let out = h.handle_command(&mut games, &mut wallet, input("t1", "u1", &["go"]));
+        assert!(out.joined_text().contains("BÀN CHƠI TIẾN LÊN"), "{}", out.joined_text());
+        let out = h.handle_command(&mut games, &mut wallet, input("t1", "u2", &["go"]));
+        assert!(out.joined_text().contains("đã tham gia bàn"), "{}", out.joined_text());
+        let out = h.handle_command(&mut games, &mut wallet, input("t1", "u1", &["start"]));
+        let text = out.joined_text();
+        assert!(text.contains("Đã chia đúng 13 lá"), "{text}");
+        // Lượt đầu: người giữ 3♠ đi trước (hoặc người ngẫu nhiên nếu 3♠
+        // không được chia — engine tự chọn). Đánh lá đầu tay: hợp lệ thì
+        // qua, không thì engine bắt lỗi 3♠.
+        let room = games.tlmn.get("t1").unwrap();
+        let turn_uid = room.turn_uid.clone();
+        let hand = room.hands.get(&turn_uid).unwrap().clone();
+        assert_eq!(hand.len(), 13);
+        let first_code = hand[0].code();
+        // Nước đi là tin nhắn thường → qua handle_incoming (JS handleIncoming),
+        // không phải handle_command (JS run trả help cho action lạ).
+        let inc = TlmnIncoming {
+            thread_id: "t1".to_string(),
+            uid: turn_uid.clone(),
+            name: format!("Người {turn_uid}"),
+            text: first_code.clone(),
+            is_admin: false,
+            is_group: true,
+            game_enabled: true,
+            now_ms: 1_700_000_000_000,
+        };
+        assert!(h.is_tlmn_message(&games, "t1", &turn_uid, &first_code, true));
+        let out = h.handle_incoming(&mut games, &mut wallet, inc);
+        // Nước đầu phải là 3♠ nếu người đi trước giữ nó, ngược lại đánh
+        // lá thường là hợp lệ.
+        let text = out.joined_text();
+        assert!(
+            text.contains("vừa đánh") || text.contains("phải đánh 3♠"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn command_info_bxh_pay_nap() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = TlmnHandler::new();
+        // info = ví, không phải trạng thái bàn.
+        let out = h.handle_command(&mut games, &mut wallet, input("t2", "u1", &["info"]));
+        assert!(out.joined_text().contains("TÀI SẢN SÒNG BÀI"), "{}", out.joined_text());
+        // bxh rỗng.
+        let out = h.handle_command(&mut games, &mut wallet, input("t2", "u1", &["bxh"]));
+        assert!(out.joined_text().contains("Chưa có dữ liệu xếp hạng"));
+        // pay: thiếu mention/amount.
+        let out = h.handle_command(&mut games, &mut wallet, input("t2", "u1", &["pay"]));
+        assert!(out.joined_text().contains("Dùng:!tlmn pay @user 10k"));
+        // pay 10k cho u2.
+        let mut i = input("t2", "u1", &["pay", "10k"]);
+        i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
+        let out = h.handle_command(&mut games, &mut wallet, i);
+        assert!(out.joined_text().contains("Đã chuyển 10K$"), "{}", out.joined_text());
+        assert_eq!(wallet.load("u1").coins, 90_000);
+        assert_eq!(wallet.load("u2").coins, 110_000);
+        // nap cần admin.
+        let mut i = input("t2", "u1", &["nap", "5k"]);
+        i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
+        let out = h.handle_command(&mut games, &mut wallet, i);
+        assert!(out.joined_text().contains("Chỉ Spadmin/Admin bot"));
+        let mut i = admin_input("t2", "a1", &["nap", "5k"]);
+        i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
+        let out = h.handle_command(&mut games, &mut wallet, i);
+        assert!(out.joined_text().contains("Đã nạp 5K$"), "{}", out.joined_text());
+        assert_eq!(wallet.load("u2").coins, 115_000);
+        // bxh có dữ liệu: u2 giàu nhất.
+        let out = h.handle_command(&mut games, &mut wallet, input("t2", "u1", &["bxh"]));
+        let text = out.joined_text();
+        assert!(text.contains("BXH ĐẠI GIA TIẾN LÊN"), "{text}");
+        assert!(text.contains("Người u2"), "{text}");
+    }
+
+    #[test]
+    fn command_ai_chi_admin_va_on_off() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = TlmnHandler::new();
+        let out = h.handle_command(&mut games, &mut wallet, input("t3", "u1", &["ai"]));
+        assert!(out.joined_text().contains("chỉ dành cho Admin bot"), "{}", out.joined_text());
+        let out = h.handle_command(&mut games, &mut wallet, admin_input("t3", "a1", &["ai"]));
+        let text = out.joined_text();
+        assert!(text.contains("Luyện tập với 3 AI") || text.contains("Đã chia 13 lá"), "{text}");
+        // on/off cần admin.
+        let out = h.handle_command(&mut games, &mut wallet, input("t3", "u1", &["off"]));
+        assert!(out.joined_text().contains("Chỉ Spadmin/Admin bot"));
+        let out = h.handle_command(&mut games, &mut wallet, admin_input("t3", "a1", &["off"]));
+        assert!(out.joined_text().contains("Đã tắt Tiến Lên"));
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, TlmnEffect::SetGameEnabled(false))));
+    }
+
+    #[test]
+    fn looks_like_play_nhan_dang_cu_phap() {
+        assert!(looks_like_tlmn_play("3b"));
+        assert!(looks_like_tlmn_play("10c"));
+        assert!(looks_like_tlmn_play("doi 7"));
+        assert!(looks_like_tlmn_play("chon 1,2"));
+        assert!(looks_like_tlmn_play("sanh 345"));
+        assert!(!looks_like_tlmn_play("xin chào mọi người"));
+        assert!(!looks_like_tlmn_play("bo"));
+    }
+
+    #[test]
+    fn format_money_khop_js() {
+        assert_eq!(format_money(1_000_000), "1M$");
+        assert_eq!(format_money(5_000), "5K$");
+        assert_eq!(format_money(1_500), "1.500$");
+        assert_eq!(format_money(500), "500$");
+    }
+}

@@ -1,9 +1,9 @@
 // Vòng listen — tách từ main.rs cũ sang file riêng theo sơ đồ §3.2.
-// (Giữ nguyên logic cũ, chỉ dời code; chưa thêm ghi jt-cache /
+// (Giữ nguyên logic cũ, chỉ dời code; chưa thêm ghi cache /
 // schedulePanelIncomingRecord — các hook đó là phase sau.
 // Đếm topchat realtime ĐÃ móc vào đây: tin nhóm đã qua dedup tăng
 // đếm trong bộ nhớ, flush gộp mỗi 2.5s — xem TopchatPending trong
-// jt_commands::metrics.)
+// commands::metrics.)
 //   1. Mở WebSocket listen, nhận ListenerEvent.
 //   2. Dedup theo cliMsgId (giữ tối đa 1000 id gần nhất).
 //   3. Replay old_messages: chỉ log, không thực thi lại lệnh cũ
@@ -14,15 +14,15 @@
 //      là bình thường; giữ 30 phút như cũ, phase sau cân nhắc lại.
 //   5. Mất kết nối → reconnect 5s → 60s (chưa cộng jitter 15% như sơ đồ;
 //      phase sau bổ sung); 3 lần fail liên tiếp → thoát mã 2 (main exit 2).
-//   6. Mọi tin đến: router xử lý lệnh → gửi lại qua jt-zalo.
+//   6. Mọi tin đến: router xử lý lệnh → gửi lại qua zalo.
 //   7. Nhóm mặc định TẮT bot: chỉ nhóm nào đã `/bot on` mới xử lý lệnh
 //      — cờ này chưa có trong ThreadData nên chưa kiểm tra ở đây (phase sau).
 
-use jt_commands::metrics::{merge_topchat_counts, TopchatPending};
-use jt_commands::syscmds::vietnam_date_key_now;
-use jt_commands::EventFields;
-use jt_router::{Reply, Router};
-use jt_zalo::{parse_message_event, ZaloBot, ZaloEvent as ListenerEvent};
+use commands::metrics::{merge_topchat_counts, TopchatPending};
+use commands::syscmds::vietnam_date_key_now;
+use commands::EventFields;
+use router::{Reply, Router};
+use zalo::{parse_message_event, ZaloBot, ZaloEvent as ListenerEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -154,7 +154,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                         ListenerEvent::Message(_) | ListenerEvent::GroupMessage(_) => {
                             // Payload thô để rút mentions/quote (1 lần, tại đây).
                             // Router nhận qua handle_command rồi dựng CmdCtx
-                            // bằng jt_commands::CmdCtx::new(..., event_fields).
+                            // bằng commands::CmdCtx::new(..., event_fields).
                             let raw_value: Option<&serde_json::Value> = match &event {
                                 ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => {
                                     Some(v)
@@ -208,9 +208,9 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                 }
                                 // Rút mentions / quote / quoted_uid 1 lần từ
                                 // event thô (parseQuote + extractMentions của
-                                // JS: jt_commands::parse_event_fields).
+                                // JS: commands::parse_event_fields).
                                 let event_fields: EventFields = match raw_value {
-                                    Some(v) => jt_commands::parse_event_fields(v, &text),
+                                    Some(v) => commands::parse_event_fields(v, &text),
                                     None => EventFields::default(),
                                 };
                                 // 1) Lệnh có prefix.
@@ -227,7 +227,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                 // Attachment / None. Khi router worker thêm
                                 // Reply::Voice (map từ CmdReply::Voice) thì
                                 // thêm arm gọi bot.send_voice — cần
-                                // ZaloBot::send_voice ở jt-zalo (phase sau,
+                                // ZaloBot::send_voice ở zalo (phase sau,
                                 // JS gửi voice qua api.sendVoice với voiceUrl
                                 // đã upload; tạm thời router map Voice →
                                 // Attachment như /noi).

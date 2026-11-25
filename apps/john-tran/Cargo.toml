@@ -14,8 +14,8 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 axum = "0.7"
-jt-zalo = { path = "../../crates/jt-zalo" }
-jt-config = { path = "../../crates/jt-config" }
-jt-router = { path = "../../crates/jt-router" }
-jt-store = { path = "../../crates/jt-store" }
-jt-commands = { path = "../../crates/jt-commands" }
+zalo = { path = "../../crates/zalo" }
+config = { path = "../../crates/config" }
+router = { path = "../../crates/router" }
+store = { path = "../../crates/store" }
+commands = { path = "../../crates/commands" }

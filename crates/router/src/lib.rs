@@ -1,0 +1,3233 @@
+// Router lệnh Rust — port logic từ core/handle/handleCommand.js và
+// core/listen.js, nhưng dùng code Rust đã có thay vì plugin JS.
+// (Đã dời từ apps cũ john-tran sang crates/router; chỉ đổi tên crate.)
+//
+// - Lệnh thư viện (dùng trực tiếp, in-process): /scl qua music,
+//   /lyric + /noi qua commands::music, /status qua
+//   commands::system + canvas, thread data qua store.
+// - Lệnh admin (role 2, commands::admin): restart, adduser, bot,
+//   update, reloadconfig — map AdminStep sang Reply + hiệu ứng.
+// - Lệnh anti (anti): hub `anti` + 22 toggle ghi cờ vào ThreadData.
+// - Lệnh binary (spawn binary cùng thư mục như bridge làm): tiktok,
+//   infofb, getavt, getvd, getvoice, girl, hon, vdgirl, adc, getlink.
+//   Mỗi binary in JSON ra stdout, router parse JSON và trả text / file
+//   đính kèm.
+// - Lệnh in-process (commands): spam, spamsticker, stk, delmsg,
+//   autokick, autodown, autosend — chạy qua AutoStep/EventStep, job
+//   spam/sticker chạy nền 1 job/nhóm (port core/serialJob.js).
+// - Lệnh tự có trong router: menu, id, upt, stats, help.
+// - Chống spam như JS: tối đa 12 lệnh / 10 giây / user.
+// - Thoát process (restart exit 2, update exit 3): router KHÔNG exit ngay
+//   trong handle_command vì listen.rs gửi Reply sau đó — router hẹn
+//   thoát sau 1.5s (schedule_exit) để tin nhắn kịp gửi đi như JS.
+// - ZaloBot gắn sau khi login (set_bot, main gọi sau login); trước đó
+//   lệnh cần API Zalo trả text lỗi rõ ràng, không panic.
+
+use config::Config;
+use music::command::{parse_args, MusicAction};
+use music::models::{pick_prompt, track_card, track_header};
+use music::{MusicEngine, Pending};
+use zalo::{SendMention, ZaloBot};
+use rand::seq::SliceRandom;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use store::{Store, ThreadData, ThreadStore};
+use tokio::sync::{Mutex, RwLock};
+
+pub enum Reply {
+    Text(String),
+    Attachment { text: String, file: PathBuf },
+    None,
+}
+
+pub struct Router {
+    /// Config lúc khởi động (listen.rs đọc trực tiếp field này).
+    pub config: Config,
+    pub thread_store: ThreadStore,
+    music: Mutex<MusicEngine>,
+    pending_music: Mutex<HashMap<String, Pending>>,
+    spam: Mutex<HashMap<String, Vec<Instant>>>,
+    started_at: Instant,
+    /// ZaloBot đã login — main gắn bằng set_bot() sau khi login xong.
+    /// None cho tới lúc đó; lệnh cần API Zalo trả text lỗi rõ ràng.
+    bot: Mutex<Option<Arc<ZaloBot>>>,
+    /// HTTP client dùng chung cho lyric/noi (LRCLIB, Google TTS).
+    http: reqwest::Client,
+    /// Đường dẫn config.yml để /reloadconfig đọc lại (mặc định
+    /// "config.yml"; main có thể đổi qua set_config_path theo JT_CONFIG).
+    config_path: Mutex<String>,
+    /// Cờ chống /update chạy chồng (JS: biến `requested` trong update.js).
+    update_requested: Mutex<bool>,
+    /// Config sau /reloadconfig (ưu tiên hơn `config` khi có).
+    config_override: RwLock<Option<Config>>,
+    /// Job spam tin nhắn đang chạy, 1 job/nhóm (JS: `running` trong
+    /// spam.js, port core/serialJob.js). Bọc Arc để task nền tự dọn
+    /// job khỏi map khi kết thúc.
+    spam_jobs: Arc<Mutex<HashMap<String, Arc<SpamJobState>>>>,
+    /// Job spam sticker đang chạy, 1 job/nhóm (JS: `running` trong
+    /// spamsticker.js).
+    sticker_jobs: Arc<Mutex<HashMap<String, Arc<SpamJobState>>>>,
+    /// Kho sticker hiệu ứng đã nạp (TTL 30 phút như JS stickerStore.js).
+    sticker_pool: Mutex<Option<StickerPoolCache>>,
+    /// URL GIF autosend (assets/autosend.json) — nạp lười 1 lần.
+    autosend_gifs: Mutex<Option<Vec<String>>>,
+}
+
+/// Trạng thái 1 job spam/spamsticker đang chạy (port `job` trong
+/// spam.js/spamsticker.js + core/serialJob.js): đếm số tin đã gửi,
+/// text "X/Y" để báo dừng, cờ dừng (off chỉ đặt cờ + xóa khỏi map,
+/// task nền tự thoát lặng như JS `stopSerialJob`).
+struct SpamJobState {
+    count: Mutex<i64>,
+    times_text: String,
+    cancelled: AtomicBool,
+}
+
+/// Kho sticker hiệu ứng đã nạp — router giữ để /spamsticker list/test
+/// không phải tải lại, hết hạn 30 phút thì nạp lại (JS stickerStore.js).
+struct StickerPoolCache {
+    stickers: Vec<commands::autocmds::StickerRef>,
+    fetched_at: Instant,
+    log: Vec<String>,
+}
+
+const SPAM_WINDOW: Duration = Duration::from_secs(10);
+const SPAM_MAX: usize = 12;
+
+/// Câu từ chối khi không đủ quyền admin bot — y hệt JS
+/// (core/runtime/middleware/permissions.js: ROLE_DENIED_MESSAGE).
+const ROLE_DENIED: &str = "🚫 Bạn không có quyền sử dụng lệnh này.";
+
+fn binary_path(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join(name);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+async fn run_binary(name: &str, args: &[String]) -> Result<serde_json::Value, String> {
+    let path = binary_path(name);
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(&path)
+            .args(args)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("{name} timeout sau 30s"))?
+    .map_err(|e| format!("không chạy được {name}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| format!("{name} trả về không phải JSON: {}", stdout.trim().chars().take(200).collect::<String>()))?;
+    if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+        if !err.is_empty() {
+            return Err(err.to_string());
+        }
+    }
+    // Một số binary trả {"error": null} — coi là ok.
+    if parsed.get("error").is_some_and(|v| !v.is_null()) {
+        if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+            return Err(err.to_string());
+        }
+    }
+    Ok(parsed)
+}
+
+/// Từ JSON của binary, rút ra (text, file đính kèm nếu có).
+fn reply_from_json(cmd: &str, v: &serde_json::Value) -> Reply {
+    // Ưu tiên file đính kèm.
+    for key in ["audioPath", "imagePath", "gifPath", "pngPath", "canvasPath"] {
+        if let Some(p) = v.get(key).and_then(|x| x.as_str()) {
+            if !p.is_empty() {
+                let text = v
+                    .get("text")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return Reply::Attachment {
+                    text,
+                    file: PathBuf::from(p),
+                };
+            }
+        }
+    }
+    // Media URL -> trả link dạng text.
+    for key in ["mediaUrl", "videoUrl", "play", "hdplay", "wmplay"] {
+        if let Some(u) = v.get(key).and_then(|x| x.as_str()) {
+            if !u.is_empty() {
+                let title = v
+                    .get("title")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                if title.is_empty() {
+                    return Reply::Text(u.to_string());
+                }
+                return Reply::Text(format!("{title}\n{u}"));
+            }
+        }
+    }
+    // Text trực tiếp.
+    for key in ["lyrics", "lyric", "text", "code", "link", "url", "result"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return Reply::Text(s.to_string());
+            }
+        }
+    }
+    // Còn lại: in JSON gọn, cắt 2000 ký tự.
+    let s = serde_json::to_string_pretty(v).unwrap_or_default();
+    let short: String = s.chars().take(2000).collect();
+    Reply::Text(format!("{cmd}: {short}"))
+}
+
+/// Bảng alias của JS (plugins/commands/*/config.aliases), đối chiếu trực tiếp
+/// từ file JS. Trả về tên lệnh gốc; lệnh không có alias thì trả lại chính nó.
+/// Áp dụng ngay sau khi tách lệnh, trước mọi kiểm tra (disabled/admin/spam),
+/// để /tt chạy y như /tiktok kể cả khi nhóm tắt "tiktok".
+fn resolve_alias(cmd: &str) -> &str {
+    match cmd {
+        "getcode" | "upcode" => "adc",
+        "autodl" => "autodown",
+        "kick" | "tucam" => "autokick",
+        "cardinfo" | "userinfo" | "info" => "card",
+        "command" => "cmd",
+        "event" | "sk" => "events",
+        "avt" | "avatar" => "getavt",
+        "link" | "gl" => "getlink",
+        "vd" | "getvideo" => "getvd",
+        "gvo" | "voice" => "getvoice",
+        "gai" => "girl",
+        "kiss" | "hôn" => "hon",
+        "uid" => "id",
+        "fbinfo" | "fb" => "infofb",
+        "queue" | "jobstatus" => "jobs",
+        "loibaihat" | "lrc" => "lyric",
+        "tts" | "doc" => "noi",
+        "nt" => "noitu",
+        "reset" | "reboot" => "reloadconfig",
+        "rs" => "restart",
+        "saml" | "samloc" => "sam",
+        "sp" | "chui" | "tag" => "spam",
+        "sst" | "sticker" => "spamsticker",
+        "thongke" | "metrics" => "stats",
+        "tinhtrang" | "system" => "status",
+        "menutheme" | "doimau" | "wallpaper" => "theme",
+        "tt" | "tik" => "tiktok",
+        "tienlen" | "tienlenmiennam" => "tlmn",
+        "topmsg" => "topchat",
+        "up" | "capnhat" => "update",
+        "vdgai" => "vdgirl",
+        "wel" => "welcome",
+        _ => cmd,
+    }
+}
+
+impl Router {
+    pub fn new(config: Config, store: Arc<Store>) -> Self {
+        let thread_store = ThreadStore {
+            store: Store {
+                backend: match &store.backend {
+                    store::StoreBackend::Json(p) => {
+                        store::StoreBackend::Json(p.clone())
+                    }
+                    store::StoreBackend::Supabase(c) => {
+                        store::StoreBackend::Supabase(c.clone())
+                    }
+                },
+            },
+        };
+        // ThreadStore cần Store riêng; dùng chung backend qua clone ở trên.
+        // Lưu ý: Store không Clone, nên thread_store giữ một Store mới
+        // cùng backend — mirror Supabase là Arc nên vẫn chung dữ liệu.
+        Self {
+            config,
+            thread_store,
+            music: Mutex::new(MusicEngine::new(vec![])),
+            pending_music: Mutex::new(HashMap::new()),
+            spam: Mutex::new(HashMap::new()),
+            started_at: Instant::now(),
+            bot: Mutex::new(None),
+            http: reqwest::Client::new(),
+            config_path: Mutex::new("config.yml".to_string()),
+            update_requested: Mutex::new(false),
+            config_override: RwLock::new(None),
+            spam_jobs: Arc::new(Mutex::new(HashMap::new())),
+            sticker_jobs: Arc::new(Mutex::new(HashMap::new())),
+            sticker_pool: Mutex::new(None),
+            autosend_gifs: Mutex::new(None),
+        }
+    }
+
+    /// Gắn ZaloBot đã login để các lệnh cần API Zalo (adduser, anti,
+    /// /bot status) hoạt động. Main gọi sau khi login xong; trước đó
+    /// các lệnh đó trả text lỗi rõ ràng thay vì panic.
+    pub async fn set_bot(&self, bot: Arc<ZaloBot>) {
+        *self.bot.lock().await = Some(bot);
+    }
+
+    /// Đổi đường dẫn config.yml cho /reloadconfig (mặc định "config.yml";
+    /// main nên gọi với giá trị JT_CONFIG nếu có).
+    pub async fn set_config_path(&self, path: String) {
+        *self.config_path.lock().await = path;
+    }
+
+    /// Config đang có hiệu lực: bản /reloadconfig (nếu có) ưu tiên hơn
+    /// config lúc khởi động. Lưu ý listen.rs vẫn đọc `router.config`
+    /// trực tiếp (config lúc khởi động) cho prefix/allow ở vòng ngoài —
+    /// đổi listen.rs để đọc effective config là việc của phase sau.
+    async fn effective_config(&self) -> Config {
+        if let Some(c) = self.config_override.read().await.clone() {
+            return c;
+        }
+        self.config.clone()
+    }
+
+    fn is_admin(cfg: &Config, uid: &str) -> bool {
+        cfg.admin_bot.iter().any(|x| x == uid)
+    }
+
+    fn is_support(cfg: &Config, uid: &str) -> bool {
+        Self::is_admin(cfg, uid) || cfg.support_bot.iter().any(|x| x == uid)
+    }
+
+    async fn check_spam(&self, uid: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.spam.lock().await;
+        let hist = map.entry(uid.to_string()).or_default();
+        hist.retain(|t| now.duration_since(*t) <= SPAM_WINDOW);
+        hist.push(now);
+        hist.len() <= SPAM_MAX
+    }
+
+    /// Xử lý tin nhắn đã có prefix. Trả Reply để main gửi đi.
+    /// `event_fields` là mentions/quote đã rút sẵn ở listen.rs — router
+    /// dựng CmdCtx từ đó để các lệnh id/card/admin/spam/delmsg/autokick
+    /// có mentions/quoted/quoted_uid thật (không parse lại từ text).
+    pub async fn handle_command(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        text: &str,
+        event_fields: &commands::EventFields,
+    ) -> Reply {
+        // Config đang có hiệu lực (bản /reloadconfig nếu có).
+        let cfg = self.effective_config().await;
+        let prefix = cfg.prefix.clone();
+        // Prefix riêng của nhóm (lưu trong storage) nếu có.
+        let thread_prefix = self
+            .thread_store
+            .get_data(thread_id)
+            .await
+            .ok()
+            .and_then(|d| d.prefix)
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| prefix.clone());
+        if !text.starts_with(&thread_prefix) {
+            return Reply::None;
+        }
+        if !self.check_spam(uid_from).await {
+            return Reply::Text(
+                "⚠️ Bạn gửi lệnh quá nhanh, chờ 10 giây rồi thử lại.".to_string(),
+            );
+        }
+        let rest = text[thread_prefix.len()..].trim().to_string();
+        if rest.is_empty() {
+            return Reply::None;
+        }
+        let mut parts = rest.split_whitespace();
+        let cmd = parts.next().unwrap_or("").to_lowercase();
+        // Alias JS → tên lệnh gốc (vd /tt chạy y như /tiktok, kể cả kiểm tra
+        // lệnh bị tắt trong nhóm và quyền admin).
+        let cmd = resolve_alias(&cmd).to_string();
+        let args: Vec<String> = parts.map(|s| s.to_string()).collect();
+        let args_str = args.join(" ");
+
+        // Kiểm tra lệnh bị tắt trong nhóm / chỉ admin.
+        if let Ok(td) = self.thread_store.get_data(thread_id).await {
+            if let Some(disabled) = td.disabled_commands {
+                if disabled.iter().any(|c| c == &cmd) {
+                    return Reply::Text(format!("🚫 Lệnh '{cmd}' đã bị tắt trong nhóm này."));
+                }
+            }
+            if td.admin_only.unwrap_or(false) && !Self::is_admin(&cfg, uid_from) {
+                return Reply::Text(
+                    "❌ Nhóm đã bật chế độ chỉ admin bot được dùng lệnh.".to_string(),
+                );
+            }
+            if td.support_only.unwrap_or(false) && !Self::is_support(&cfg, uid_from) {
+                return Reply::Text(
+                    "❌ Nhóm đã bật chế độ chỉ support bot hoặc admin bot được dùng lệnh."
+                        .to_string(),
+                );
+            }
+        }
+
+        // 22 lệnh toggle anti: tên lệnh tra trong bảng FEATURES của anti
+        // (không qua match bên dưới để khỏi liệt kê 22 nhánh). Hub `anti`
+        // không nằm trong FEATURES nên không đụng nhánh "anti" ở dưới.
+        if anti::feature(&cmd).is_some() {
+            return self
+                .handle_anti_toggle(thread_id, is_group, uid_from, &cmd, &args, &cfg)
+                .await;
+        }
+
+        // CmdCtx cho các lệnh in-process (commands): bot đã login
+        // (None khi chưa login — lệnh cần API Zalo trả text lỗi rõ ràng,
+        // không panic). Dựng 1 lần, mọi arm dùng chung.
+        let bot = self.bot.lock().await.clone();
+        let ctx = commands::CmdCtx::new(
+            thread_id,
+            is_group,
+            uid_from,
+            args.clone(),
+            &cfg,
+            &self.thread_store,
+            bot.as_deref(),
+            self.started_at,
+            event_fields.clone(),
+        );
+
+        match cmd.as_str() {
+            "menu" | "help" => {
+                // Menu mới: lưới 10 thẻ danh mục kính mờ Aurora
+                // (core/canvas/menu.js) — nhóm + tổng 64 lệnh lấy từ
+                // menu thật của JS (ảnh mẫu của user 2026-11-25).
+                let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                let groups = menu_groups();
+                cmd_reply_to_reply(
+                    commands::syscmds::run_menu(&ctx, Some(&groups), 64, &name, &avatar)
+                        .await,
+                )
+            }
+            "id" => {
+                let (sender_name, _) = self.requester_profile(uid_from).await;
+                let sender_name = sender_name.unwrap_or_default();
+                match commands::syscmds::run_id(&ctx, &ctx.mentions, &sender_name).await {
+                    commands::syscmds::IdOutcome::Text(t) => Reply::Text(t),
+                    // JS gửi contact card qua api.sendCard — zalo chưa
+                    // có wrapper sendCard nên gửi phần text của thẻ
+                    // (đúng nội dung JS, chỉ thiếu cái thẻ bấm được).
+                    commands::syscmds::IdOutcome::SendContactCard { message, .. } => {
+                        Reply::Text(message)
+                    }
+                }
+            }
+            "upt" => {
+                let secs = self.started_at.elapsed().as_secs();
+                let h = secs / 3600;
+                let m = (secs % 3600) / 60;
+                let s = secs % 60;
+                Reply::Text(format!(
+                    "⏱️ Bot đã chạy {h}h {m}m {s}s\n🤖 {} 4.0.0",
+                    cfg.name_bot
+                ))
+            }
+            "stats" => Reply::Text(format!(
+                "📊 {}\n⏱️ Uptime: {}s\n👑 Admin: {}\n🛠️ Support: {}",
+                cfg.name_bot,
+                self.started_at.elapsed().as_secs(),
+                cfg.admin_bot.len(),
+                cfg.support_bot.len()
+            )),
+            "status" | "tinhtrang" | "system" => {
+                // Như status.js: chat riêng luôn bật; nhóm chỉ bật khi
+                // bot_enabled=true trong ThreadData (mặc định tắt).
+                // Tên nhóm: router không có nguồn tên nhóm (không có
+                // ZaloBot / cache group info) nên dùng tên mặc định như JS.
+                let group_name = if is_group {
+                    "Nhóm hiện tại".to_string()
+                } else {
+                    "Tin nhắn riêng".to_string()
+                };
+                let group_enabled = if is_group {
+                    self.thread_store
+                        .get_data(thread_id)
+                        .await
+                        .ok()
+                        .and_then(|td| td.bot_enabled)
+                        .unwrap_or(false)
+                } else {
+                    true
+                };
+                let device = commands::system::collect_device_metrics();
+                let spec = commands::system::status_spec(
+                    &cfg.name_bot,
+                    "", // bot_avatar: router chưa có ZaloBot để lấy avatar bot.
+                    "4.0.0",
+                    self.started_at.elapsed().as_secs(),
+                    &group_name,
+                    group_enabled,
+                    &device,
+                );
+                match canvas::render_png(&spec) {
+                    Ok(png) => {
+                        let path = std::env::temp_dir().join(format!(
+                            "jt-status-{thread_id}-{}.png",
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0)
+                        ));
+                        match std::fs::write(&path, &png) {
+                            Ok(()) => {
+                                // JS xóa ảnh Canvas sau 60s (bot.js/antiToggle.js
+                                // đều hẹn 60s) — dọn file tạm tương tự.
+                                schedule_cleanup(path.clone());
+                                Reply::Attachment {
+                                    text: String::new(),
+                                    file: path,
+                                }
+                            }
+                            Err(e) => Reply::Text(
+                                commands::system::status_error_text(&e.to_string()),
+                            ),
+                        }
+                    }
+                    Err(e) => Reply::Text(commands::system::status_error_text(&e)),
+                }
+            }
+            "scl" | "music" | "nhac" => self.handle_music(thread_id, &args).await,
+            "lyric" => {
+                // In-process qua commands::music (không spawn binary nữa).
+                // Không nhập tên bài thì lấy bài SoundCloud vừa tìm gần nhất
+                // trong nhóm (pending của engine); không có thì run_lyric
+                // trả đúng câu lỗi của JS.
+                let pending_track = {
+                    let pending = self.pending_music.lock().await;
+                    pending
+                        .get(thread_id)
+                        .and_then(|p| p.tracks.first().cloned())
+                };
+                let mut engine = self.music.lock().await;
+                match commands::music::run_lyric(
+                    &self.http,
+                    &mut engine,
+                    pending_track.as_ref(),
+                    &args,
+                )
+                .await
+                {
+                    Ok(text) => Reply::Text(text),
+                    // Err đã là câu lỗi y hệt bản JS, trả nguyên văn.
+                    Err(e) => Reply::Text(e),
+                }
+            }
+            "tiktok" => {
+                if args.is_empty() {
+                    return Reply::Text("Dùng: /tiktok <link TikTok>".to_string());
+                }
+                match run_binary("tiktok", &vec![args_str.clone()]).await {
+                    Ok(v) => reply_from_json("tiktok", &v),
+                    Err(e) => Reply::Text(format!("❌ tiktok lỗi: {e}")),
+                }
+            }
+            "infofb" => {
+                if args.is_empty() {
+                    return Reply::Text("Dùng: /infofb <tên/link Facebook>".to_string());
+                }
+                match run_binary("infofb", &vec![args_str.clone()]).await {
+                    Ok(v) => reply_from_json("infofb", &v),
+                    Err(e) => Reply::Text(format!("❌ infofb lỗi: {e}")),
+                }
+            }
+            "noi" => {
+                // In-process qua commands::music (không spawn binary nữa).
+                // quoted_text: nội dung tin được reply (nếu có) — /noi đọc
+                // cả text đó như JS (run_noi dùng khi args rỗng).
+                let quoted_text = ctx
+                    .quoted
+                    .as_ref()
+                    .map(|q| q.text.as_str())
+                    .filter(|s| !s.is_empty());
+                match commands::music::run_noi(
+                    &self.http,
+                    &args,
+                    quoted_text,
+                    cfg.ai.tts_enabled,
+                    &cfg.prefix,
+                )
+                .await
+                {
+                    commands::music::NoiOutcome::Text(text) => Reply::Text(text),
+                    commands::music::NoiOutcome::Voice { audio_path, text } => {
+                        // Như khối finally của JS: dọn file mp3 tạm sau khi
+                        // gửi (hẹn 60s như JS dọn ảnh Canvas).
+                        schedule_cleanup(audio_path.clone());
+                        Reply::Attachment {
+                            text,
+                            file: audio_path,
+                        }
+                    }
+                }
+            }
+            "getavt" => {
+                if args.is_empty() {
+                    return Reply::Text("Dùng: /getavt <link avatar>".to_string());
+                }
+                match run_binary("getavt", &vec![args_str.clone()]).await {
+                    Ok(v) => reply_from_json("getavt", &v),
+                    Err(e) => Reply::Text(format!("❌ getavt lỗi: {e}")),
+                }
+            }
+            "getvd" | "getvoice" | "vdgirl" => {
+                if args.is_empty() {
+                    return Reply::Text(format!("Dùng: /{cmd} <link video>"));
+                }
+                match run_binary(&cmd, &vec![args_str.clone()]).await {
+                    Ok(v) => reply_from_json(&cmd, &v),
+                    Err(e) => Reply::Text(format!("❌ {cmd} lỗi: {e}")),
+                }
+            }
+            "girl" | "hon" => {
+                match run_binary(&cmd, &[]).await {
+                    Ok(v) => reply_from_json(&cmd, &v),
+                    Err(e) => Reply::Text(format!("❌ {cmd} lỗi: {e}")),
+                }
+            }
+            "adc" => {
+                if args.len() < 2 {
+                    return Reply::Text(
+                        "Dùng: /adc get <link pastebin/dpaste> | /adc upload <code>"
+                            .to_string(),
+                    );
+                }
+                match run_binary("adc", &args).await {
+                    Ok(v) => reply_from_json("adc", &v),
+                    Err(e) => Reply::Text(format!("❌ adc lỗi: {e}")),
+                }
+            }
+            "getlink" => {
+                if args.is_empty() {
+                    return Reply::Text("Dùng: /getlink <text chứa link>".to_string());
+                }
+                match run_binary("getlink", &vec![args_str.clone()]).await {
+                    Ok(v) => reply_from_json("getlink", &v),
+                    Err(e) => Reply::Text(format!("❌ getlink lỗi: {e}")),
+                }
+            }
+            "card" => {
+                // Thẻ hồ sơ Kenne400k (plugins/commands/card.js):
+                // chọn uid theo thứ tự mention → arg số → reply → mình,
+                // rồi lấy hồ sơ qua get_user_info + vẽ profile_card.
+                // LƯU Ý: canvas chưa có renderer "profile_card" nên
+                // run_card hiện trả text lỗi render — cần worker Canvas
+                // bổ sung renderer (đúng spec card_spec trong syscmds).
+                cmd_reply_to_reply(
+                    commands::syscmds::run_card(
+                        &ctx,
+                        &ctx.mentions,
+                        ctx.quoted_uid.as_deref(),
+                    )
+                    .await,
+                )
+            }
+            // /admin quản lý danh sách admin/support (plugins/commands/admin.js).
+            // Không args → thẻ hướng dẫn (RenderAdminHelpCard), đúng JS.
+            "admin" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                // mention_uids: UID được tag trong tin nhắn (listen rút
+                // sẵn qua EventFields) — parse_admin_targets dùng tag
+                // trước, args[1..] làm dự phòng như JS.
+                let mention_uids: Vec<String> =
+                    ctx.mentions.iter().map(|m| m.uid.clone()).collect();
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let step = commands::admin::admin_cmd_step(
+                    &args,
+                    &mention_uids,
+                    &cfg.admin_bot,
+                    &cfg.support_bot,
+                    thread_id,
+                    &data,
+                    &cfg.name_bot,
+                );
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
+            }
+            // ── Lệnh admin role 2 (commands::admin) ──
+            // Role 2 kiểm tra TRƯỚC khi gọi, câu từ chối y hệt JS
+            // (ROLE_DENIED). AdminStep quyết định hiệu ứng tiếp theo.
+            "restart" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                self.apply_admin_step(
+                    thread_id,
+                    is_group,
+                    commands::admin::restart(),
+                    &cfg,
+                )
+                .await
+            }
+            "adduser" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let step = commands::admin::adduser_start(is_group, &args);
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
+            }
+            "bot" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let currently =
+                    commands::admin::is_group_bot_enabled(data.bot_enabled);
+                let step = commands::admin::bot_step(
+                    is_group,
+                    thread_id,
+                    &args,
+                    &cfg.prefix,
+                    currently,
+                );
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
+            }
+            "update" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let already = *self.update_requested.lock().await;
+                // JS: JT_UPDATE_SUPERVISOR=1 hoặc JT_PANEL_CHILD=1 (kèm
+                // process.send). Rust không có IPC tới giám sát nên chỉ
+                // kiểm tra được biến môi trường; file update-request.json
+                // là kênh thật để giám sát đọc (xem apply_admin_step).
+                let supervisor_managed = std::env::var("JT_UPDATE_SUPERVISOR")
+                    .map(|v| v == "1")
+                    .unwrap_or(false)
+                    || std::env::var("JT_PANEL_CHILD")
+                        .map(|v| v == "1")
+                        .unwrap_or(false);
+                let git_dir_exists = std::path::Path::new(".git").exists();
+                let step = commands::admin::update_start(
+                    already,
+                    supervisor_managed,
+                    git_dir_exists,
+                );
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
+            }
+            "reloadconfig" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text("❌ Chỉ admin bot mới reload được config.".to_string());
+                }
+                let path = self.config_path.lock().await.clone();
+                let step = commands::admin::reloadconfig(&path);
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
+            }
+            // /events bật/tắt sự kiện tự động (plugins/commands/events.js).
+            "events" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let step = commands::admin::events_step(
+                    is_group,
+                    thread_id,
+                    &data,
+                    &args,
+                    &cfg.prefix,
+                );
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
+            }
+            // /cmd trung tâm lệnh (plugins/commands/cmd.js) — chỉ đọc danh
+            // sách (list/folders/info); load/reload/unload bản Rust biên
+            // dịch sẵn không hỗ trợ (cmd_step trả câu rõ ràng).
+            "cmd" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let step = commands::admin::cmd_step(
+                    &args,
+                    &cfg.prefix,
+                    &cfg.name_bot,
+                    "4.0.0",
+                    Self::is_admin(&cfg, uid_from),
+                    Self::is_support(&cfg, uid_from),
+                );
+                self.apply_admin_step(thread_id, is_group, step, &cfg)
+                    .await
+            }
+            // Hub anti: action link|undo|spam + on|off, không có thì menu.
+            "anti" => {
+                self.handle_anti_hub(thread_id, is_group, uid_from, &args, &cfg)
+                    .await
+            }
+            // /spam — role 2 (plugins/commands/spam.js).
+            "spam" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let mention_uids: Vec<String> =
+                    ctx.mentions.iter().map(|m| m.uid.clone()).collect();
+                let is_running =
+                    self.spam_jobs.lock().await.contains_key(thread_id);
+                let step = commands::autocmds::spam_plan(
+                    &args,
+                    &mention_uids,
+                    &cfg.prefix,
+                    std::path::Path::new("assets/spam"),
+                    is_running,
+                );
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // /spamsticker — role 2 (plugins/commands/spamsticker.js).
+            "spamsticker" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let is_running =
+                    self.sticker_jobs.lock().await.contains_key(thread_id);
+                let pool_info = {
+                    let guard = self.sticker_pool.lock().await;
+                    guard.as_ref().map(|c| {
+                        commands::autocmds::StickerPoolInfo {
+                            total: c.stickers.len(),
+                            fresh: c.fetched_at.elapsed()
+                                < Duration::from_secs(30 * 60),
+                            log: c.log.clone(),
+                        }
+                    })
+                };
+                let step = commands::autocmds::spamsticker_plan(
+                    &args,
+                    &cfg.prefix,
+                    is_running,
+                    pool_info.as_ref(),
+                );
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // /stk — role 0 (plugins/commands/stk.js → core/stk/command.js).
+            "stk" => {
+                let step = commands::autocmds::stk_plan(&args, &cfg.prefix);
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // /delmsg — role 0 (plugins/commands/delmsg.js).
+            "delmsg" => {
+                let step = commands::eventcmds::delmsg_plan(&ctx);
+                self.apply_event_step(thread_id, is_group, step).await
+            }
+            // /autokick — role 1 (plugins/commands/autokick.js).
+            "autokick" => {
+                if !Self::is_support(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let step = commands::eventcmds::autokick_plan(&ctx);
+                self.apply_event_step(thread_id, is_group, step).await
+            }
+            // /autodown — role 0 (plugins/commands/autodown.js, chỉ phần lệnh).
+            "autodown" => {
+                let group_enabled = self.raw_autodown_enabled(thread_id).await;
+                let step = commands::autocmds::autodown_plan(
+                    &args,
+                    &cfg.prefix,
+                    is_group,
+                    group_enabled,
+                    &commands::autocmds::AutodownConfig::default(),
+                    &commands::autocmds::AutodownStats::default(),
+                );
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // /autosend — role 1 (plugins/commands/autosend.js, chỉ phần lệnh).
+            "autosend" => {
+                if !Self::is_support(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let state = self.raw_autosend_state(thread_id).await;
+                let gifs = self.autosend_gif_urls().await;
+                let step = commands::autocmds::autosend_plan(
+                    &args,
+                    is_group,
+                    &state,
+                    &gifs,
+                    commands::autocmds::vn_now_unix_secs(),
+                );
+                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+            }
+            // 4 lệnh game — role 0, cooldown 0 theo JS. Adapter mỏng ở
+            // commands::fun tự định tuyến lệnh/tin nhắn thường bên trong
+            // (nước đi bằng tin nhắn thường đi qua handle_plain_message).
+            "caro" => cmd_reply_to_reply(commands::fun::caro(&ctx).await),
+            "noitu" => cmd_reply_to_reply(commands::fun::noitu(&ctx).await),
+            "sam" => cmd_reply_to_reply(commands::fun::sam(&ctx).await),
+            "tlmn" => cmd_reply_to_reply(commands::fun::tlmn(&ctx).await),
+            "" => Reply::None,
+            _ => Reply::Text("⚠️ Lệnh không tồn tại! Gõ /menu để xem danh sách.".to_string()),
+        }
+    }
+
+    /// Điều hướng không cần prefix: số / next / prev / out cho nhạc đang chờ.
+    pub async fn handle_nav(&self, thread_id: &str, text: &str) -> Reply {
+        let nav = text.trim().to_lowercase();
+        let is_number = !nav.is_empty() && nav.chars().all(|c| c.is_ascii_digit());
+        let is_word = matches!(nav.as_str(), "next" | "prev" | "previous" | "back" | "out" | "exit" | "close");
+        if !is_number && !is_word {
+            return Reply::None;
+        }
+        let mut pending = self.pending_music.lock().await;
+        let Some(p) = pending.get_mut(thread_id) else {
+            return Reply::None;
+        };
+        let action = parse_args(&[nav.clone()]);
+        match action {
+            MusicAction::Pick(idx) => {
+                if idx == 0 || idx > p.tracks.len() {
+                    return Reply::Text(format!(
+                        "⚠️ Chọn số từ 1 đến {}.",
+                        p.tracks.len()
+                    ));
+                }
+                let track = p.tracks[idx - 1].clone();
+                let total = p.tracks.len();
+                pending.remove(thread_id);
+                Reply::Text(format!(
+                    "🎵 Đã chọn:\n{}\n\nLink: {}",
+                    track_card(&track, idx - 1, total),
+                    track.source_url.clone().unwrap_or_default()
+                ))
+            }
+            MusicAction::Next => {
+                p.page += 1;
+                Reply::Text(format!("➡️ Trang nhạc {}", p.page))
+            }
+            MusicAction::Prev => {
+                if p.page > 1 {
+                    p.page -= 1;
+                }
+                Reply::Text(format!("⬅️ Trang nhạc {}", p.page))
+            }
+            MusicAction::Close => {
+                pending.remove(thread_id);
+                Reply::Text("👋 Đã đóng kết quả nhạc.".to_string())
+            }
+            _ => Reply::None,
+        }
+    }
+
+    /// Tin nhắn thường (không prefix) cho game: số ô Caro, cụm Nối Từ,
+    /// mã lá bài Sâm/Tiến Lên... — gọi SAU handle_nav (nhạc đang chờ
+    /// ưu tiên số/next/prev/out) và CHỈ khi đang có ván game active
+    /// trong nhóm (xem active_game_for_message). Không phải nước đi
+    /// thì trả Reply::None — tin chat thường không bị trả lời bậy.
+    /// Không áp dụng chống spam lệnh / lệnh tắt trong nhóm ở đường này
+    /// (như handleEvent game của JS); bật/tắt game theo nhóm là cờ
+    /// riêng trong ThreadData (chưa có field — adapter trả câu báo).
+    pub async fn handle_plain_message(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        text: &str,
+        event_fields: &commands::EventFields,
+    ) -> Reply {
+        // 1) Điều hướng nhạc không prefix — giữ nguyên hành vi cũ.
+        let nav = self.handle_nav(thread_id, text).await;
+        if !matches!(nav, Reply::None) {
+            return nav;
+        }
+        // 2) Nước đi game bằng tin nhắn thường.
+        let Some(game) = Self::active_game_for_message(thread_id, uid_from, text) else {
+            return Reply::None;
+        };
+        let cfg = self.effective_config().await;
+        let bot = self.bot.lock().await.clone();
+        let args: Vec<String> = text.split_whitespace().map(|s| s.to_string()).collect();
+        let ctx = commands::CmdCtx::new(
+            thread_id,
+            is_group,
+            uid_from,
+            args,
+            &cfg,
+            &self.thread_store,
+            bot.as_deref(),
+            self.started_at,
+            event_fields.clone(),
+        );
+        match game {
+            "caro" => cmd_reply_to_reply(commands::fun::caro(&ctx).await),
+            "noitu" => cmd_reply_to_reply(commands::fun::noitu(&ctx).await),
+            "sam" => cmd_reply_to_reply(commands::fun::sam(&ctx).await),
+            _ => cmd_reply_to_reply(commands::fun::tlmn(&ctx).await),
+        }
+    }
+
+    /// Tin nhắn thường có phải nước đi của 1 ván game đang active không.
+    /// Trả tên game ("caro"/"noitu"/"sam"/"tlmn"), None nếu không.
+    /// Thứ tự cố định caro → noitu → sam → tlmn (1 tin chỉ đi 1 game;
+    /// vd "pass"/"bo" vừa khớp Sâm vừa khớp Tiến Lên thì Sâm thắng
+    /// khi người gửi đang ở cả 2 bàn — JS cấm mở 2 game cùng lúc nên
+    /// thực tế không xảy ra khi cờ other_game_busy được nối).
+    /// - noitu/sam/tlmn: `is_*_message` đã kiểm tra ván active + người
+    ///   chơi + hình dạng tin (nghiêm ngặt), dùng thẳng.
+    /// - caro: `is_caro_message` chỉ kiểm tra hình dạng (số ô / "join
+    ///   caro" / stop...) mà không kiểm tra ván, nên cần thêm "đang
+    ///   có ván/phòng Caro (Waiting/Active) trong nhóm" — không thì
+    ///   số "5" lẻ trong chat thường cũng bị nhận là nước Caro
+    ///   (handle_command của Caro trả help khi không có ván).
+    /// Chỉ khóa std Mutex để kiểm tra (không await khi đang giữ khóa);
+    /// khóa theo thứ tự handler → games như adapter trong fun.rs.
+    /// Mutex poisoned → None (fail-closed: tin thường bị bỏ qua).
+    fn active_game_for_message(
+        thread_id: &str,
+        uid_from: &str,
+        text: &str,
+    ) -> Option<&'static str> {
+        // Caro.
+        {
+            let mut handler = games::caro_cmd::caro_handler().lock().ok()?;
+            if handler.is_caro_message(thread_id, uid_from, text, games::now_ms()) {
+                let g = games::games().lock().ok()?;
+                if g.caro
+                    .get(thread_id)
+                    .is_some_and(|s| matches!(s.status, games::caro::Status::Waiting | games::caro::Status::Active))
+                {
+                    return Some("caro");
+                }
+            }
+        }
+        // Nối Từ.
+        {
+            let handler = games::noitu_cmd::noitu_handler().lock().ok()?;
+            let g = games::games().lock().ok()?;
+            if handler.is_noitu_message(&g, thread_id, uid_from) {
+                return Some("noitu");
+            }
+        }
+        // Sâm.
+        {
+            let handler = games::sam_cmd::sam_handler().lock().ok()?;
+            let g = games::games().lock().ok()?;
+            if handler.is_sam_message(&g, thread_id, uid_from, text) {
+                return Some("sam");
+            }
+        }
+        // Tiến Lên (game_enabled=true: cờ tlmn_enabled chưa có trong
+        // ThreadData, giống adapter trong fun.rs).
+        {
+            let handler = games::tlmn_cmd::tlmn_handler().lock().ok()?;
+            let g = games::games().lock().ok()?;
+            if handler.is_tlmn_message(&g, thread_id, uid_from, text, true) {
+                return Some("tlmn");
+            }
+        }
+        None
+    }
+
+    async fn handle_music(&self, thread_id: &str, args: &[String]) -> Reply {
+        // Nếu đã có pending và args là số/next/prev/out thì xử lý như nav.
+        if !args.is_empty() {
+            let first = args[0].to_lowercase();
+            let is_nav = first.chars().all(|c| c.is_ascii_digit())
+                || matches!(
+                    first.as_str(),
+                    "next" | "prev" | "previous" | "back" | "out" | "exit" | "close"
+                );
+            if is_nav {
+                return self.handle_nav(thread_id, &first).await;
+            }
+        }
+        let query = args.join(" ");
+        if query.is_empty() {
+            return Reply::Text(
+                "Dùng: /scl <tên bài> — ví dụ: /scl see tình\nGõ số để chọn bài, next/prev để lật trang, out để đóng."
+                    .to_string(),
+            );
+        }
+        let mut engine = self.music.lock().await;
+        match engine.search("scl", &query, Some(10)).await {
+            Ok(tracks) => {
+                if tracks.is_empty() {
+                    return Reply::Text(format!("😔 Không tìm thấy bài nào cho \"{query}\"."));
+                }
+                let pending = Pending {
+                    provider_name: "scl".to_string(),
+                    tracks: tracks.clone(),
+                    query: query.clone(),
+                    page: 1,
+                    quality: None,
+                };
+                self.pending_music
+                    .lock()
+                    .await
+                    .insert(thread_id.to_string(), pending);
+                let total = tracks.len();
+                let mut text = track_header(&query, &tracks, "SoundCloud");
+                for (i, t) in tracks.iter().enumerate() {
+                    text.push('\n');
+                    text.push_str(&track_card(t, i, total));
+                }
+                text.push('\n');
+                text.push_str(&pick_prompt());
+                Reply::Text(text)
+            }
+            Err(e) => Reply::Text(format!("❌ scl lỗi: {e}")),
+        }
+    }
+
+    /// Tên + avatar của người gửi (cho /menu, /id) qua get_user_info.
+    /// Không có bot hoặc tra cứu lỗi → (None, "") để caller tự fallback
+    /// (menu dùng UID, /id dùng "Người dùng" như JS khi thiếu tên).
+    async fn requester_profile(&self, uid: &str) -> (Option<String>, String) {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return (None, String::new());
+        };
+        let Ok(raw) = bot.get_user_info(&[uid]).await else {
+            return (None, String::new());
+        };
+        match commands::syscmds::pick_user_profile(&raw, uid) {
+            Some(u) => (
+                if u.name.is_empty() {
+                    None
+                } else {
+                    Some(u.name)
+                },
+                u.avatar_url,
+            ),
+            None => (None, String::new()),
+        }
+    }
+
+    /// Đọc record thread dạng JSON thô (để đọc/ghi các key mà ThreadData
+    /// chưa có field: `auto_kick`, `autodown`, `auto_send`,
+    /// `auto_send_hour`). Thiếu record hoặc parse lỗi → object rỗng.
+    /// LƯU Ý: `ThreadStore::set_data` serialize lại ThreadData nên sẽ
+    /// LÀM MẤT các key thô này nếu gọi sau — muốn bền thì phải thêm field
+    /// vào ThreadData (store, việc sau); hiện tại các lệnh ghi cờ thô
+    /// xong không gọi set_data đè lên cùng thread trong cùng lượt.
+    async fn raw_thread_json(&self, thread_id: &str) -> serde_json::Value {
+        match self.thread_store.store.get(thread_id).await {
+            Ok(Some(s)) => serde_json::from_str(&s)
+                .unwrap_or(serde_json::Value::Object(Default::default())),
+            _ => serde_json::Value::Object(Default::default()),
+        }
+    }
+
+    /// Ghi 1 key vào record thread (merge vào JSON cũ, giữ nguyên các
+    /// key khác) — mẫu của AutoStep::SetThreadFlag / auto_kick.
+    async fn set_raw_thread_key(
+        &self,
+        thread_id: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut v = self.raw_thread_json(thread_id).await;
+        let Some(obj) = v.as_object_mut() else {
+            return Err("dữ liệu nhóm không phải object".to_string());
+        };
+        obj.insert(key.to_string(), value);
+        let text = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        self.thread_store
+            .store
+            .set(thread_id, &text)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Cờ bật autodown của nhóm — JS lưu `{enabled: bool}` hoặc `true`.
+    async fn raw_autodown_enabled(&self, thread_id: &str) -> bool {
+        let v = self.raw_thread_json(thread_id).await;
+        match v.get("autodown") {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(o) => o
+                .get("enabled")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Trạng thái autosend của nhóm (key `auto_send` / `auto_send_hour`).
+    async fn raw_autosend_state(
+        &self,
+        thread_id: &str,
+    ) -> commands::autocmds::AutosendState {
+        let v = self.raw_thread_json(thread_id).await;
+        commands::autocmds::AutosendState {
+            enabled: v
+                .get("auto_send")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            last_hour_key: v
+                .get("auto_send_hour")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+        }
+    }
+
+    /// URL GIF autosend (assets/autosend.json, 64 gif imgur) — nạp lười
+    /// 1 lần rồi cache trong RAM. File thiếu/hỏng → danh sách rỗng
+    /// (autosend_plan tự chọn gif ngẫu nhiên, rỗng thì không kèm GIF).
+    async fn autosend_gif_urls(&self) -> Vec<String> {
+        {
+            let guard = self.autosend_gifs.lock().await;
+            if let Some(g) = guard.as_ref() {
+                return g.clone();
+            }
+        }
+        let urls: Vec<String> = std::fs::read_to_string("assets/autosend.json")
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        *self.autosend_gifs.lock().await = Some(urls.clone());
+        urls
+    }
+
+    /// Thực thi một AutoStep (spam/spamsticker/stk/autodown/autosend):
+    /// trả Reply để listen.rs gửi; job nền thì đăng ký + spawn task rồi
+    /// trả text bắt đầu ngay (không chặn đường trả lời). Vòng lặp thay
+    /// cho đệ quy async (tránh E0733 như apply_admin_step trước đây).
+    async fn apply_auto_step(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        step: commands::autocmds::AutoStep,
+        cfg: &Config,
+    ) -> Reply {
+        use commands::autocmds::{AutoStep, StickerPoolAction};
+        let mut step = step;
+        loop {
+            match step {
+                AutoStep::Reply(text) => return Reply::Text(text),
+                AutoStep::ReplyWithAttachment { text, file } => {
+                    return Reply::Attachment { text, file }
+                }
+                AutoStep::StopSpamJob => return self.stop_spam_job(thread_id).await,
+                AutoStep::StopStickerJob => {
+                    return self.stop_sticker_job(thread_id).await
+                }
+                AutoStep::StartSpamJob {
+                    targets,
+                    custom_message,
+                    sentence_pool,
+                    times,
+                    times_text,
+                    delay_ms,
+                    start_text,
+                } => {
+                    return self
+                        .start_spam_job(
+                            thread_id,
+                            is_group,
+                            targets,
+                            custom_message,
+                            sentence_pool,
+                            times,
+                            times_text,
+                            delay_ms,
+                            start_text,
+                        )
+                        .await;
+                }
+                AutoStep::StartStickerJob {
+                    pool,
+                    times,
+                    times_text,
+                    start_text,
+                } => {
+                    return self
+                        .start_sticker_job(
+                            thread_id, is_group, pool, times, times_text, start_text,
+                        )
+                        .await;
+                }
+                AutoStep::NeedStickerPool { action } => {
+                    match self.ensure_sticker_pool().await {
+                        Ok(pool) => {
+                            step = match action {
+                                StickerPoolAction::Test => {
+                                    return Reply::Text(
+                                        commands::autocmds::spamsticker_test_text(
+                                            &pool,
+                                        ),
+                                    );
+                                }
+                                StickerPoolAction::Reload => {
+                                    return Reply::Text(
+                                        commands::autocmds::spamsticker_reload_text(
+                                            pool.len(),
+                                        ),
+                                    );
+                                }
+                                StickerPoolAction::Start { times_arg } => {
+                                    commands::autocmds::spamsticker_start_with_pool(
+                                        &pool, times_arg, &cfg.prefix,
+                                    )
+                                }
+                            };
+                            continue;
+                        }
+                        Err(text) => return Reply::Text(text),
+                    }
+                }
+                AutoStep::SetThreadFlag { key, value } => {
+                    return match self.set_raw_thread_key(thread_id, key, value).await {
+                        Ok(()) => Reply::None,
+                        Err(e) => {
+                            Reply::Text(format!("❌ Không lưu được thiết lập: {e}"))
+                        }
+                    };
+                }
+                AutoStep::SetThreadFlagThenReply { key, value, text } => {
+                    return match self.set_raw_thread_key(thread_id, key, value).await {
+                        Ok(()) => Reply::Text(text),
+                        Err(e) => {
+                            Reply::Text(format!("❌ Không lưu được thiết lập: {e}"))
+                        }
+                    };
+                }
+                AutoStep::SetAutosendThenReply {
+                    enabled,
+                    hour_key,
+                    text,
+                    immediate,
+                } => {
+                    if let Err(e) = self
+                        .set_raw_thread_key(
+                            thread_id,
+                            "auto_send",
+                            serde_json::json!(enabled),
+                        )
+                        .await
+                    {
+                        return Reply::Text(format!(
+                            "❌ Không lưu được thiết lập autosend: {e}"
+                        ));
+                    }
+                    let hour_value = hour_key
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null);
+                    if let Err(e) = self
+                        .set_raw_thread_key(thread_id, "auto_send_hour", hour_value)
+                        .await
+                    {
+                        return Reply::Text(format!(
+                            "❌ Không lưu được thiết lập autosend: {e}"
+                        ));
+                    }
+                    if let Some(send) = immediate {
+                        self.send_autosend_welcome(thread_id, is_group, send)
+                            .await;
+                    }
+                    return Reply::Text(text);
+                }
+                AutoStep::SendStkMenu { text, menu_url } => {
+                    return self.send_stk_menu(text, &menu_url, &cfg.prefix).await;
+                }
+                AutoStep::ProcessStk { decoration_id } => {
+                    // Service ghép khung Discord (core/stkDiscordService.js,
+                    // 1135 dòng, dùng canvas + sendCustomStickerUrl) chưa
+                    // được port — không bịa ảnh, báo rõ để user biết.
+                    return Reply::Text(format!(
+                        "❌ Chưa hỗ trợ tạo khung Discord #{decoration_id} trên bản Rust — service ghép ảnh chưa được port. Dùng /stk để xem menu 200 khung."
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Dừng job spam đang chạy của nhóm (JS: /spam off).
+    async fn stop_spam_job(&self, thread_id: &str) -> Reply {
+        let job = self.spam_jobs.lock().await.remove(thread_id);
+        match job {
+            None => Reply::Text(commands::autocmds::spam_no_job_text()),
+            Some(state) => {
+                state.cancelled.store(true, Ordering::SeqCst);
+                let count = *state.count.lock().await;
+                Reply::Text(commands::autocmds::spam_stop_text(
+                    count,
+                    &state.times_text,
+                ))
+            }
+        }
+    }
+
+    /// Dừng job spam sticker đang chạy của nhóm (JS: /spamsticker off).
+    async fn stop_sticker_job(&self, thread_id: &str) -> Reply {
+        let job = self.sticker_jobs.lock().await.remove(thread_id);
+        match job {
+            None => Reply::Text(commands::autocmds::sticker_no_job_text()),
+            Some(state) => {
+                state.cancelled.store(true, Ordering::SeqCst);
+                let count = *state.count.lock().await;
+                Reply::Text(commands::autocmds::sticker_stop_text(
+                    count,
+                    &state.times_text,
+                ))
+            }
+        }
+    }
+
+    /// Đăng ký + chạy job spam tin nhắn (JS: startSerialJob trong spam.js):
+    /// mỗi `delay_ms` gửi 1 tin (câu tự gõ hoặc ngẫu nhiên trong kho),
+    /// kèm mention tag mục tiêu; đủ `times` (0 = vô hạn) thì gửi text
+    /// hoàn thành; lỗi gửi thì gửi text lỗi rồi dừng; off chỉ đặt cờ
+    /// dừng — task tự thoát lặng, không gửi thêm text hoàn thành.
+    async fn start_spam_job(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        targets: Vec<String>,
+        custom_message: Option<String>,
+        sentence_pool: Vec<String>,
+        times: i64,
+        times_text: String,
+        delay_ms: u64,
+        start_text: String,
+    ) -> Reply {
+        let state = Arc::new(SpamJobState {
+            count: Mutex::new(0),
+            times_text: times_text.clone(),
+            cancelled: AtomicBool::new(false),
+        });
+        {
+            let mut jobs = self.spam_jobs.lock().await;
+            if jobs.contains_key(thread_id) {
+                return Reply::Text(
+                    "⚠️ Spam đang chạy. Gõ /spam off để dừng.".to_string(),
+                );
+            }
+            jobs.insert(thread_id.to_string(), state.clone());
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            self.spam_jobs.lock().await.remove(thread_id);
+            return Reply::Text("⚠️ Lệnh spam cần bot đã đăng nhập Zalo.".to_string());
+        };
+        let thread_id_owned = thread_id.to_string();
+        let jobs_map = self.spam_jobs.clone();
+        let state_task = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                if state_task.cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let count = *state_task.count.lock().await;
+                if times != 0 && count >= times {
+                    let _ = bot
+                        .send_message(
+                            &thread_id_owned,
+                            &commands::autocmds::spam_complete_text(count),
+                            is_group,
+                        )
+                        .await;
+                    break;
+                }
+                if state_task.cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let message = match &custom_message {
+                    Some(m) => m.clone(),
+                    None => sentence_pool
+                        .choose(&mut rand::thread_rng())
+                        .cloned()
+                        .unwrap_or_else(|| "Hello".to_string()),
+                };
+                let (text, mentions) =
+                    commands::autocmds::build_spam_text(&targets, &message);
+                let send_mentions: Vec<SendMention> = mentions
+                    .iter()
+                    .map(|m| SendMention {
+                        uid: m.uid.clone(),
+                        pos: m.pos as i64,
+                        len: m.len as i64,
+                    })
+                    .collect();
+                let res = if send_mentions.is_empty() {
+                    bot.send_message(&thread_id_owned, &text, is_group)
+                        .await
+                        .map(|_| ())
+                } else {
+                    bot.send_message_with_mentions(
+                        &thread_id_owned,
+                        &text,
+                        &send_mentions,
+                        is_group,
+                    )
+                    .await
+                    .map(|_| ())
+                };
+                match res {
+                    Ok(_) => {
+                        *state_task.count.lock().await += 1;
+                    }
+                    Err(e) => {
+                        println!("[spam] lỗi gửi: {e}");
+                        let _ = bot
+                            .send_message(
+                                &thread_id_owned,
+                                &commands::autocmds::spam_error_text(),
+                                is_group,
+                            )
+                            .await;
+                        break;
+                    }
+                }
+            }
+            // Dọn job khỏi map khi kết thúc (chỉ xóa khi vẫn là job này —
+            // off đã xóa trước đó thì thôi).
+            let mut jobs = jobs_map.lock().await;
+            if let Some(cur) = jobs.get(&thread_id_owned) {
+                if Arc::ptr_eq(cur, &state_task) {
+                    jobs.remove(&thread_id_owned);
+                }
+            }
+        });
+        Reply::Text(start_text)
+    }
+
+    /// Đăng ký + chạy job spam sticker (JS: startSerialJob trong
+    /// spamsticker.js): mỗi 1200ms gửi 1 sticker hiệu ứng ngẫu nhiên
+    /// trong kho; đủ `times` (0 = vô hạn) thì gửi text hoàn thành; lỗi
+    /// gửi thì gửi text lỗi rồi dừng.
+    async fn start_sticker_job(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        pool: Vec<commands::autocmds::StickerRef>,
+        times: i64,
+        times_text: String,
+        start_text: String,
+    ) -> Reply {
+        let state = Arc::new(SpamJobState {
+            count: Mutex::new(0),
+            times_text: times_text.clone(),
+            cancelled: AtomicBool::new(false),
+        });
+        {
+            let mut jobs = self.sticker_jobs.lock().await;
+            if jobs.contains_key(thread_id) {
+                return Reply::Text(
+                    "⚠️ Spam sticker đang chạy trong nhóm này. Gõ /spamsticker off để dừng."
+                        .to_string(),
+                );
+            }
+            jobs.insert(thread_id.to_string(), state.clone());
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            self.sticker_jobs.lock().await.remove(thread_id);
+            return Reply::Text(
+                "⚠️ Lệnh spamsticker cần bot đã đăng nhập Zalo.".to_string(),
+            );
+        };
+        let thread_id_owned = thread_id.to_string();
+        let jobs_map = self.sticker_jobs.clone();
+        let state_task = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(
+                    commands::autocmds::SPAMSTICKER_SEND_DELAY_MS,
+                ))
+                .await;
+                if state_task.cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let count = *state_task.count.lock().await;
+                if times != 0 && count >= times {
+                    let _ = bot
+                        .send_message(
+                            &thread_id_owned,
+                            &commands::autocmds::sticker_complete_text(count),
+                            is_group,
+                        )
+                        .await;
+                    break;
+                }
+                if state_task.cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Some(sticker) =
+                    pool.choose(&mut rand::thread_rng()).cloned()
+                else {
+                    break;
+                };
+                let id = sticker.id.parse::<i64>().unwrap_or(0);
+                let cate_id = sticker.cate_id.parse::<i64>().unwrap_or(0);
+                match bot
+                    .send_sticker(id, cate_id, sticker.type_, &thread_id_owned, is_group)
+                    .await
+                {
+                    Ok(_) => {
+                        *state_task.count.lock().await += 1;
+                    }
+                    Err(e) => {
+                        println!("[spamsticker] lỗi gửi: {e}");
+                        let _ = bot
+                            .send_message(
+                                &thread_id_owned,
+                                &commands::autocmds::sticker_error_text(
+                                    count, &times_text, &e,
+                                ),
+                                is_group,
+                            )
+                            .await;
+                        break;
+                    }
+                }
+            }
+            let mut jobs = jobs_map.lock().await;
+            if let Some(cur) = jobs.get(&thread_id_owned) {
+                if Arc::ptr_eq(cur, &state_task) {
+                    jobs.remove(&thread_id_owned);
+                }
+            }
+        });
+        Reply::Text(start_text)
+    }
+
+    /// Nạp (hoặc dùng lại) kho sticker hiệu ứng — port `build` trong
+    /// core/stickerStore.js: lấy danh sách bộ từ stickers.zaloapp.com,
+    /// xáo trộn, quét tối đa 24 bộ qua get_sticker_category_detail,
+    /// chỉ giữ sticker hiệu ứng (is_effect_sticker) mà API gửi được
+    /// (id/cateId phải là số). Kho còn hạn 30 phút thì dùng lại, không
+    /// tải lại. Lỗi nạp kho → text lỗi đúng JS.
+    async fn ensure_sticker_pool(
+        &self,
+    ) -> Result<Vec<commands::autocmds::StickerRef>, String> {
+        {
+            let guard = self.sticker_pool.lock().await;
+            if let Some(c) = guard.as_ref() {
+                if !c.stickers.is_empty()
+                    && c.fetched_at.elapsed() < Duration::from_secs(30 * 60)
+                {
+                    return Ok(c.stickers.clone());
+                }
+            }
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Err(
+                "⚠️ Lệnh spamsticker cần bot đã đăng nhập Zalo để nạp kho sticker."
+                    .to_string(),
+            );
+        };
+        let cate_ids =
+            match commands::autocmds::fetch_sticker_catalog(&self.http).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(commands::autocmds::spamsticker_build_error_text(&e))
+                }
+            };
+        let mut ids = cate_ids.clone();
+        ids.shuffle(&mut rand::thread_rng());
+        let mut picked: Vec<commands::autocmds::StickerRef> = Vec::new();
+        let mut log: Vec<String> = Vec::new();
+        for cate_id in ids
+            .iter()
+            .take(commands::autocmds::STICKER_MAX_CATES)
+        {
+            let Ok(cate_num) = cate_id.parse::<i64>() else {
+                log.push(format!("{cate_id}: LỖI cateId không phải số"));
+                continue;
+            };
+            match bot.get_sticker_category_detail(cate_num).await {
+                Ok(resp) => {
+                    let entries = zalo::client::extract_sticker_entries(&resp);
+                    let mut effects = 0usize;
+                    for st in &entries {
+                        let Some(parsed) = zalo::client::parse_sticker_entry(
+                            st, cate_id,
+                        ) else {
+                            continue;
+                        };
+                        // effectId vắng mặt → fallback theo type (như JS);
+                        // parse_sticker_entry đã mặc định effectId=0 nên
+                        // phải đọc lại field thô để phân biệt.
+                        let eff = st.get("effectId").and_then(|v| v.as_i64());
+                        if !commands::autocmds::is_effect_sticker(
+                            eff,
+                            parsed.sticker_type,
+                        ) {
+                            continue;
+                        }
+                        if parsed.id.parse::<i64>().is_err()
+                            || parsed.cate_id.parse::<i64>().is_err()
+                        {
+                            continue;
+                        }
+                        effects += 1;
+                        picked.push(commands::autocmds::StickerRef {
+                            id: parsed.id,
+                            cate_id: parsed.cate_id,
+                            type_: parsed.sticker_type,
+                            effect_id: parsed.effect_id,
+                        });
+                    }
+                    log.push(if effects > 0 {
+                        format!("{cate_id}: {} sticker, {effects} hiệu ứng", entries.len())
+                    } else {
+                        format!("{cate_id}: {} sticker", entries.len())
+                    });
+                }
+                Err(e) => {
+                    let short: String = e.chars().take(60).collect();
+                    log.push(format!("{cate_id}: LỖI {short}"));
+                }
+            }
+        }
+        if log.len() > 5 {
+            log.truncate(5);
+        }
+        let mut guard = self.sticker_pool.lock().await;
+        *guard = Some(StickerPoolCache {
+            stickers: picked.clone(),
+            fetched_at: Instant::now(),
+            log,
+        });
+        Ok(picked)
+    }
+
+    /// Tải ảnh menu khung Discord (GitHub raw) về file tạm rồi gửi kèm
+    /// text — port `sendMenu` trong core/stk/command.js. Lỗi tải →
+    /// text lỗi đúng JS (kèm hướng dẫn).
+    async fn send_stk_menu(&self, text: String, menu_url: &str, prefix: &str) -> Reply {
+        let err_text = |e: &str| {
+            Reply::Text(commands::autocmds::stk_menu_error_text(prefix, e))
+        };
+        let resp = match self
+            .http
+            .get(menu_url)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return err_text(&e.to_string()),
+        };
+        match resp.bytes().await {
+            Ok(bytes) if !bytes.is_empty() => {
+                let path = std::env::temp_dir().join(format!(
+                    "jt-stk-menu-{}.jpg",
+                    _now_ms()
+                ));
+                match std::fs::write(&path, &bytes) {
+                    Ok(()) => {
+                        schedule_cleanup(path.clone());
+                        Reply::Attachment { text, file: path }
+                    }
+                    Err(e) => err_text(&e.to_string()),
+                }
+            }
+            Ok(_) => err_text("ảnh menu rỗng"),
+            Err(e) => err_text(&e.to_string()),
+        }
+    }
+
+    /// Gửi tin chào mừng khi bật autosend lần đầu (JS: autosend on gửi
+    /// ngay 1 tin để user THẤY nó chạy). Gửi sau 1s để tin "đã bật"
+    /// (Reply trả về trước) tới trước; kèm GIF ngẫu nhiên nếu tải được,
+    /// tải lỗi thì chỉ gửi text — đúng JS. Chạy nền, không chặn lệnh.
+    async fn send_autosend_welcome(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        send: commands::autocmds::AutosendSend,
+    ) {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return;
+        };
+        let http = self.http.clone();
+        let thread_id = thread_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let _ = bot.send_message(&thread_id, &send.text, is_group).await;
+            if let Some(url) = send.gif_url {
+                if let Ok(resp) = http
+                    .get(&url)
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() {
+                            let path = std::env::temp_dir().join(format!(
+                                "jt-autosend-{}.gif",
+                                SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis())
+                                    .unwrap_or(0)
+                            ));
+                            if std::fs::write(&path, &bytes).is_ok() {
+                                let p = path.to_string_lossy().to_string();
+                                let _ = bot
+                                    .send_attachment(&thread_id, &p, is_group)
+                                    .await;
+                                schedule_cleanup(path);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Thực thi một EventStep (delmsg/autokick): trả Reply để listen.rs
+    /// gửi. `delmsg` tra tin gần đây qua worker cache rồi xóa từng
+    /// tin (tin của bot → undo, tin người khác → delete); `autokick`
+    /// đọc/ghi config `auto_kick` ở record thread dạng JSON thô.
+    async fn apply_event_step(
+        &self,
+        _thread_id: &str,
+        _is_group: bool,
+        step: commands::eventcmds::EventStep,
+    ) -> Reply {
+        use commands::eventcmds::EventStep;
+        match step {
+            EventStep::Reply(text) => Reply::Text(text),
+            EventStep::CheckDelmsgGroupAdmin {
+                thread_id: tid,
+                target_uid,
+                count,
+                caller_uid,
+            } => {
+                let info = match self.bot.lock().await.clone() {
+                    Some(bot) => bot.get_group_info(vec![tid.clone()]).await.ok(),
+                    None => None,
+                };
+                match commands::eventcmds::delmsg_on_group_admin(
+                    info.as_ref(),
+                    &tid,
+                    &target_uid,
+                    count,
+                    &caller_uid,
+                ) {
+                    EventStep::DeleteRecentMessages {
+                        thread_id: t2,
+                        target_uid: u2,
+                        count: c2,
+                    } => self.delete_recent_messages(&t2, &u2, c2).await,
+                    EventStep::Reply(text) => Reply::Text(text),
+                    _ => Reply::Text(
+                        commands::eventcmds::delmsg_group_info_error_text(),
+                    ),
+                }
+            }
+            EventStep::DeleteRecentMessages {
+                thread_id: tid,
+                target_uid,
+                count,
+            } => self.delete_recent_messages(&tid, &target_uid, count).await,
+            EventStep::LoadAutoKickConfig {
+                thread_id: tid,
+                action,
+            } => {
+                let raw = self.raw_thread_json(&tid).await;
+                let config =
+                    commands::eventcmds::AutoKickConfig::from_thread_json(&raw);
+                match commands::eventcmds::autokick_on_config(config, action, &tid)
+                {
+                    EventStep::SetAutoKickConfigThenReply {
+                        thread_id: t2,
+                        config: cfg2,
+                        text,
+                    } => match self
+                        .set_raw_thread_key(&t2, "auto_kick", cfg2.to_value())
+                        .await
+                    {
+                        Ok(()) => Reply::Text(text),
+                        Err(e) => Reply::Text(format!(
+                            "❌ Không lưu được thiết lập autokick: {e}"
+                        )),
+                    },
+                    EventStep::Reply(text) => Reply::Text(text),
+                    _ => Reply::Text("❌ Lỗi xử lý autokick.".to_string()),
+                }
+            }
+            EventStep::SetAutoKickConfigThenReply {
+                thread_id: tid,
+                config,
+                text,
+            } => match self
+                .set_raw_thread_key(&tid, "auto_kick", config.to_value())
+                .await
+            {
+                Ok(()) => Reply::Text(text),
+                Err(e) => Reply::Text(format!(
+                    "❌ Không lưu được thiết lập autokick: {e}"
+                )),
+            },
+            EventStep::WarnAutoKickUser {
+                display_name,
+                word,
+                warnings,
+                ..
+            } => Reply::Text(commands::eventcmds::autokick_warn_text(
+                &display_name,
+                &word,
+                warnings,
+            )),
+            EventStep::KickAutoKickUser {
+                thread_id: tid,
+                uid,
+                display_name,
+                word,
+            } => match self.bot.lock().await.clone() {
+                None => Reply::Text(commands::eventcmds::autokick_kick_failed_text(
+                    &display_name,
+                    "bot chưa đăng nhập",
+                )),
+                Some(bot) => {
+                    match bot.remove_user_from_group(vec![uid], &tid).await {
+                        Ok(resp) if resp.error_members.is_empty() => {
+                            Reply::Text(commands::eventcmds::autokick_kick_text(
+                                &display_name,
+                                &word,
+                            ))
+                        }
+                        Ok(resp) => Reply::Text(
+                            commands::eventcmds::autokick_kick_failed_text(
+                                &display_name,
+                                &format!("kick lỗi: {}", resp.error_members.join(",")),
+                            ),
+                        ),
+                        Err(e) => Reply::Text(
+                            commands::eventcmds::autokick_kick_failed_text(
+                                &display_name, &e,
+                            ),
+                        ),
+                    }
+                }
+            },
+        }
+    }
+
+    /// Xóa N tin gần nhất của 1 người trong nhóm (bước cuối của /delmsg):
+    /// tra worker cache (op `query`, cửa sổ 24h), lọc đúng tin qua
+    /// `get_recent_messages`, xóa từng tin — tin của chính bot thì
+    /// `undo_message`, tin người khác thì `delete_message` (upstream
+    /// chặn sai trường hợp nên router chọn đúng API trước khi gọi).
+    /// Cache rỗng → text "cache trống" đúng JS (chưa có tin nào được
+    /// ghi vào cache — listen chưa nối upsert vào cache, việc sau).
+    async fn delete_recent_messages(
+        &self,
+        thread_id: &str,
+        target_uid: &str,
+        count: i64,
+    ) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text("⚠️ Lệnh delmsg cần bot đã đăng nhập Zalo.".to_string());
+        };
+        let bot_uid = bot.uid.clone();
+        let now_ms = _now_ms() as i64;
+        let entries = match query_message_cache(
+            thread_id,
+            target_uid,
+            now_ms - 24 * 3600 * 1000,
+            count,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Reply::Text(format!("❌ Không tra được cache tin nhắn: {e}"))
+            }
+        };
+        let messages = commands::eventcmds::get_recent_messages(
+            &entries,
+            thread_id,
+            target_uid,
+            count.max(0) as usize,
+            now_ms,
+        );
+        if messages.is_empty() {
+            println!(
+                "[delmsg] cache miss: {}",
+                commands::eventcmds::get_cache_miss_summary(
+                    &entries, thread_id, target_uid, now_ms
+                )
+            );
+            return Reply::Text(commands::eventcmds::delmsg_cache_empty_text());
+        }
+        let total = messages.len();
+        let mut deleted = 0usize;
+        let mut failed = 0usize;
+        for m in &messages {
+            let res = if m.uid_from == bot_uid {
+                bot.undo_message(thread_id, &m.cli_msg_id, &m.msg_id, true)
+                    .await
+                    .map(|_| ())
+            } else {
+                bot.delete_message(thread_id, &m.cli_msg_id, &m.msg_id, &m.uid_from, true)
+                    .await
+                    .map(|_| ())
+            };
+            match res {
+                Ok(()) => deleted += 1,
+                Err(e) => {
+                    failed += 1;
+                    println!("[delmsg] xóa tin {} lỗi: {e}", m.msg_id);
+                }
+            }
+        }
+        Reply::Text(commands::eventcmds::delmsg_result_text(
+            deleted, total, failed,
+        ))
+    }
+
+    /// Lấy bot đã login + group info của nhóm (None nếu chưa login hoặc
+    /// gọi API lỗi). Dùng chung cho anti toggle/hub.
+    async fn bot_and_group_info(
+        &self,
+        thread_id: &str,
+    ) -> Option<(Arc<ZaloBot>, Option<serde_json::Value>)> {
+        let bot = self.bot.lock().await.clone()?;
+        let info = bot
+            .get_group_info(vec![thread_id.to_string()])
+            .await
+            .ok()
+            .and_then(|v| group_info_of(&v, thread_id));
+        Some((bot, info))
+    }
+
+    /// Gửi thẻ thông báo sau khi đổi cờ anti (JS sendAntiToggleNotice):
+    /// vẽ Canvas "card", lỗi thì gửi text dự phòng.
+    async fn send_anti_notice(&self, notice: &anti::ToggleNotice) -> Reply {
+        let spec = serde_json::json!({
+            "type": "card",
+            "title": "THÔNG BÁO HỆ THỐNG",
+            "subtitle": notice.text(),
+            "theme": "success",
+            "rows": [{
+                "label": "CẬP NHẬT BẢO VỆ NHÓM",
+                "lines": [notice.label, notice.status_line(), notice.detail]
+            }],
+            "footer": "JOHNTRAN • GROUP SECURITY"
+        });
+        match canvas::render_png(&spec) {
+            Ok(png) => {
+                let path = std::env::temp_dir().join(format!(
+                    "jt-anti-{}.png",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                ));
+                match std::fs::write(&path, &png) {
+                    Ok(()) => {
+                        schedule_cleanup(path.clone());
+                        Reply::Attachment {
+                            text: "ℹ️ THÔNG BÁO HỆ THỐNG".to_string(),
+                            file: path,
+                        }
+                    }
+                    Err(_) => Reply::Text(notice.fallback()),
+                }
+            }
+            Err(_) => Reply::Text(notice.fallback()),
+        }
+    }
+
+    /// Một lệnh toggle anti (22 lệnh trong anti::FEATURES).
+    async fn handle_anti_toggle(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        cmd: &str,
+        args: &[String],
+        cfg: &Config,
+    ) -> Reply {
+        let Some(feature) = anti::feature(cmd) else {
+            return Reply::Text("⚠️ Lệnh không tồn tại! Gõ /menu để xem danh sách.".to_string());
+        };
+        let has_ai_key = std::env::var("OPENAI_API_KEY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+            || std::env::var("JT_ANTINUDE_OPENAI_API_KEY")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        // Không phải nhóm: plan_toggle trả ngay câu "chỉ sử dụng được
+        // trong nhóm", không cần bot hay group info.
+        if !is_group {
+            let input = anti::ToggleInput {
+                is_group: false,
+                is_group_admin: false,
+                bot_role: anti::BotRole::Unknown,
+                has_ai_key,
+                prefix: &cfg.prefix,
+                mode: args.first().map(|s| s.as_str()).unwrap_or(""),
+                enabled_before: false,
+            };
+            return match anti::plan_toggle(feature, &input) {
+                anti::ToggleOutcome::Send(text) => Reply::Text(text),
+                // Không tới được đây: plan_toggle với is_group=false luôn Send.
+                anti::ToggleOutcome::Save { notice, .. } => {
+                    Reply::Text(notice.fallback())
+                }
+            };
+        }
+        let Some((bot, info)) = self.bot_and_group_info(thread_id).await else {
+            return Reply::Text(
+                "⚠️ Lệnh anti cần bot đã đăng nhập Zalo để kiểm tra quyền nhóm."
+                    .to_string(),
+            );
+        };
+        let is_group_admin = group_admin_state(info.as_ref(), uid_from).unwrap_or(false);
+        let bot_role = bot_role_of(info.as_ref(), &bot.uid);
+        let data = self
+            .thread_store
+            .get_data(thread_id)
+            .await
+            .unwrap_or_default();
+        let enabled_before = anti_flag(&data, feature.key);
+        let input = anti::ToggleInput {
+            is_group,
+            is_group_admin,
+            bot_role,
+            has_ai_key,
+            prefix: &cfg.prefix,
+            mode: args.first().map(|s| s.as_str()).unwrap_or(""),
+            enabled_before,
+        };
+        match anti::plan_toggle(feature, &input) {
+            anti::ToggleOutcome::Send(text) => Reply::Text(text),
+            anti::ToggleOutcome::Save {
+                key,
+                enabled,
+                notice,
+            } => {
+                let mut data = data;
+                set_anti_flag(&mut data, key, enabled);
+                if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
+                    return Reply::Text(format!("❌ Không lưu được thiết lập anti: {e}"));
+                }
+                self.send_anti_notice(&notice).await
+            }
+        }
+    }
+
+    /// Hub `anti`: action link|undo|spam + on|off, không có thì menu.
+    async fn handle_anti_hub(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        args: &[String],
+        cfg: &Config,
+    ) -> Reply {
+        let action = args.first().map(|s| s.as_str()).unwrap_or("");
+        let mode = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        if !is_group {
+            let input = anti::HubInput {
+                is_group: false,
+                is_group_admin: false,
+                bot_role: anti::BotRole::Unknown,
+                action,
+                mode,
+                enabled_before: false,
+            };
+            return match anti::hub::plan_hub(&input) {
+                anti::HubOutcome::Send(text) => Reply::Text(text),
+                anti::HubOutcome::ShowMenu => Reply::Text(anti::build_menu_text(
+                    &|_| false,
+                    &cfg.prefix,
+                )),
+                // Không tới được đây: plan_hub với is_group=false luôn Send.
+                anti::HubOutcome::Save { notice, .. } => {
+                    Reply::Text(notice.fallback())
+                }
+            };
+        }
+        let Some((bot, info)) = self.bot_and_group_info(thread_id).await else {
+            return Reply::Text(
+                "⚠️ Lệnh anti cần bot đã đăng nhập Zalo để kiểm tra quyền nhóm."
+                    .to_string(),
+            );
+        };
+        let is_group_admin = group_admin_state(info.as_ref(), uid_from).unwrap_or(false);
+        let bot_role = bot_role_of(info.as_ref(), &bot.uid);
+        let data = self
+            .thread_store
+            .get_data(thread_id)
+            .await
+            .unwrap_or_default();
+        let key = anti::hub_key(action);
+        let enabled_before = key.map(|k| anti_flag(&data, k)).unwrap_or(false);
+        let input = anti::HubInput {
+            is_group,
+            is_group_admin,
+            bot_role,
+            action,
+            mode,
+            enabled_before,
+        };
+        match anti::hub::plan_hub(&input) {
+            anti::HubOutcome::Send(text) => Reply::Text(text),
+            anti::HubOutcome::ShowMenu => {
+                // Menu bảo vệ nhóm dạng text y hệt JS (build_menu_text).
+                // Bản Canvas của menu là việc của canvas (phase sau).
+                Reply::Text(anti::build_menu_text(
+                    &|k| anti_flag(&data, k),
+                    &cfg.prefix,
+                ))
+            }
+            anti::HubOutcome::Save {
+                key,
+                enabled,
+                notice,
+            } => {
+                let mut data = data;
+                set_anti_flag(&mut data, key, enabled);
+                if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
+                    return Reply::Text(format!("❌ Không lưu được thiết lập anti: {e}"));
+                }
+                self.send_anti_notice(&notice).await
+            }
+        }
+    }
+
+    /// Thực thi một AdminStep: trả Reply để listen.rs gửi; các hiệu ứng
+    /// (ghi cờ, thoát, ghi file update) làm đúng thứ tự như JS.
+    async fn apply_admin_step(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        step: commands::admin::AdminStep,
+        cfg: &Config,
+    ) -> Reply {
+        use commands::admin::AdminStep;
+        match step {
+            AdminStep::Reply(text) => Reply::Text(text),
+            AdminStep::ReplyThenExit { text, code } => {
+                // Hẹn thoát sau 1.5s để listen.rs kịp gửi reply trước;
+                // exit ngay trong handle_command sẽ làm mất tin nhắn.
+                schedule_exit(code);
+                Reply::Text(text)
+            }
+            AdminStep::SetBotEnabledThenReply {
+                thread_id: tid,
+                enabled,
+                text,
+            } => {
+                let mut data = self
+                    .thread_store
+                    .get_data(&tid)
+                    .await
+                    .unwrap_or_default();
+                data.bot_enabled = Some(enabled);
+                match self.thread_store.set_data(&tid, &data).await {
+                    Ok(()) => Reply::Text(text),
+                    Err(e) => Reply::Text(format!("❌ Không lưu được thiết lập bot: {e}")),
+                }
+            }
+            AdminStep::FindUserByPhone { phone } => {
+                self.handle_adduser_find(thread_id, &phone).await
+            }
+            AdminStep::AddUserToGroup { uid } => {
+                self.handle_adduser_add(thread_id, &uid).await
+            }
+            AdminStep::ReloadConfigThenReply { config_path, text } => {
+                // config::load không bao giờ lỗi (đọc lỗi trả defaults)
+                // trong khi JS load lỗi thì exit(1) — kiểm tra đọc được
+                // file trước khi swap để không swap nhầm config rỗng.
+                match std::fs::read_to_string(&config_path) {
+                    Err(e) => Reply::Text(format!(
+                        "❌ Không đọc được config {config_path}: {e}. Giữ config cũ."
+                    )),
+                    Ok(_) => {
+                        let new_cfg = config::load(&config_path);
+                        *self.config_override.write().await = Some(new_cfg);
+                        Reply::Text(text)
+                    }
+                }
+            }
+            AdminStep::RenderBotGroupsCard => self.handle_bot_status(cfg).await,
+            AdminStep::RequestUpdateThenExit { ack_text, code } => {
+                let bot_name =
+                    std::env::var("JT_BOT_NAME").unwrap_or_else(|_| "main".to_string());
+                match write_update_request(&bot_name, thread_id, is_group) {
+                    Ok(()) => {
+                        *self.update_requested.lock().await = true;
+                        schedule_exit(code);
+                        Reply::Text(ack_text)
+                    }
+                    Err(e) => {
+                        Reply::Text(commands::admin::update_write_error_text(&e))
+                    }
+                }
+            }
+            // ── /events: cờ sự kiện + danh sách host guard ──
+            AdminStep::SetEventFlagThenReply {
+                thread_id: tid,
+                field,
+                enabled,
+                text,
+            } => {
+                let mut data = self
+                    .thread_store
+                    .get_data(&tid)
+                    .await
+                    .unwrap_or_default();
+                set_event_flag(&mut data, field, enabled);
+                match self.thread_store.set_data(&tid, &data).await {
+                    Ok(()) => Reply::Text(text),
+                    Err(e) => {
+                        Reply::Text(format!("❌ Không lưu được thiết lập sự kiện: {e}"))
+                    }
+                }
+            }
+            AdminStep::SetEventFlagThenGuardNotice {
+                thread_id: tid,
+                enabled,
+            } => {
+                let mut data = self
+                    .thread_store
+                    .get_data(&tid)
+                    .await
+                    .unwrap_or_default();
+                set_event_flag(&mut data, commands::admin::EventField::Guard, enabled);
+                if let Err(e) = self.thread_store.set_data(&tid, &data).await {
+                    return Reply::Text(format!(
+                        "❌ Không lưu được thiết lập sự kiện: {e}"
+                    ));
+                }
+                // Thẻ thông báo "Anti-Guard" (sendAntiToggleNotice của JS).
+                let spec = commands::admin::guard_notice_spec(enabled);
+                render_card_or_fallback(
+                    &spec,
+                    commands::admin::guard_notice_fallback_text(enabled),
+                )
+            }
+            AdminStep::SetEventHostsThenReply {
+                thread_id: tid,
+                hosts,
+                text,
+            } => {
+                let mut data = self
+                    .thread_store
+                    .get_data(&tid)
+                    .await
+                    .unwrap_or_default();
+                data.guard_allowed_hosts = Some(hosts);
+                match self.thread_store.set_data(&tid, &data).await {
+                    Ok(()) => Reply::Text(text),
+                    Err(e) => {
+                        Reply::Text(format!("❌ Không lưu được danh sách host: {e}"))
+                    }
+                }
+            }
+            AdminStep::RenderEventsStatusCard { spec } => {
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                render_card_or_fallback(
+                    &spec,
+                    commands::admin::events_status_text(&data, &cfg.prefix),
+                )
+            }
+            AdminStep::RenderEventsHostsCard { spec } => {
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let hosts = commands::admin::event_hosts(&data);
+                render_card_or_fallback(
+                    &spec,
+                    commands::admin::events_hosts_text(&hosts, &cfg.prefix),
+                )
+            }
+            // ── /admin: quản lý danh sách admin/support ──
+            AdminStep::UpdateAdminList {
+                list,
+                key,
+                updated,
+                changed,
+                action,
+            } => {
+                // Ghi mảng mới vào config.yml (port updateConfigArray của
+                // utils/config.js) rồi reload để có hiệu lực ngay.
+                let path = self.config_path.lock().await.clone();
+                let yaml = match std::fs::read_to_string(&path) {
+                    Ok(y) => y,
+                    Err(e) => {
+                        return Reply::Text(format!(
+                            "❌ Không đọc được config {path}: {e}."
+                        ))
+                    }
+                };
+                let new_text =
+                    commands::admin::update_config_array_text(&yaml, key, &updated);
+                if let Err(e) = std::fs::write(&path, &new_text) {
+                    return Reply::Text(format!(
+                        "❌ Không ghi được config {path}: {e}."
+                    ));
+                }
+                *self.config_override.write().await = Some(config::load(&path));
+                let entries = self.admin_entries(&changed).await;
+                let spec = commands::admin::admin_update_spec(
+                    list,
+                    action,
+                    &entries,
+                    &cfg.name_bot,
+                );
+                render_card_or_fallback(
+                    &spec,
+                    commands::admin::admin_update_fallback_text(
+                        list,
+                        action,
+                        &entries,
+                        &cfg.name_bot,
+                    ),
+                )
+            }
+            AdminStep::RenderAdminListCard { admins, supports } => {
+                let admin_entries = self.admin_entries(&admins).await;
+                let support_entries = self.admin_entries(&supports).await;
+                let spec = commands::admin::admin_list_spec(
+                    &admin_entries,
+                    &support_entries,
+                    &cfg.name_bot,
+                );
+                render_card_or_fallback(
+                    &spec,
+                    commands::admin::admin_list_fallback_text(
+                        &admin_entries,
+                        &support_entries,
+                        &cfg.name_bot,
+                    ),
+                )
+            }
+            AdminStep::SetThreadBoolThenReply {
+                thread_id: tid,
+                key,
+                enabled,
+                text,
+            } => {
+                let mut data = self
+                    .thread_store
+                    .get_data(&tid)
+                    .await
+                    .unwrap_or_default();
+                set_thread_bool(&mut data, key, enabled);
+                match self.thread_store.set_data(&tid, &data).await {
+                    Ok(()) => Reply::Text(text),
+                    Err(e) => {
+                        Reply::Text(format!("❌ Không lưu được thiết lập nhóm: {e}"))
+                    }
+                }
+            }
+            AdminStep::RenderAdminHelpCard { bot_name } => {
+                let spec = commands::admin::admin_help_spec(&bot_name);
+                render_card_or_fallback(
+                    &spec,
+                    commands::admin::admin_help_fallback_text(&bot_name),
+                )
+            }
+        }
+    }
+
+    /// Lấy tên hiển thị cho danh sách UID qua getUserInfo — port mapEntries
+    /// của admin.js ("(Không rõ)" khi không lấy được). Chưa có bot thì
+    /// trả toàn "(Không rõ)" để thẻ vẫn vẽ được với UID.
+    async fn admin_entries(&self, uids: &[String]) -> Vec<commands::admin::AdminEntry> {
+        let mut out: Vec<commands::admin::AdminEntry> = uids
+            .iter()
+            .map(|uid| commands::admin::AdminEntry {
+                name: "(Không rõ)".to_string(),
+                uid: uid.clone(),
+            })
+            .collect();
+        if uids.is_empty() {
+            return out;
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return out;
+        };
+        let refs: Vec<&str> = uids.iter().map(|s| s.as_str()).collect();
+        let Ok(v) = bot.get_user_info(&refs).await else {
+            return out;
+        };
+        for entry in out.iter_mut() {
+            if let Some(name) = user_display_name(&v, &entry.uid) {
+                entry.name = name;
+            }
+        }
+        out
+    }
+
+    /// Bước tra SĐT thành UID của /adduser (AdminStep::FindUserByPhone).
+    async fn handle_adduser_find(&self, thread_id: &str, phone: &str) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text("⚠️ Lệnh adduser cần bot đã đăng nhập Zalo.".to_string());
+        };
+        match bot.find_user(phone).await {
+            Ok(v) => {
+                // FindUserResponse flatten data: uid ở cấp cao nhất,
+                // phòng khi lồng trong "data" thì thử thêm một cấp.
+                let found_uid = v
+                    .get("uid")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| {
+                        v.get("data").and_then(|d| d.get("uid")).and_then(|x| x.as_str())
+                    });
+                let step = commands::admin::adduser_on_find_user(phone, found_uid);
+                // adduser_on_find_user chỉ trả AddUserToGroup hoặc Reply.
+                // Xử lý trực tiếp thay vì gọi lại apply_admin_step: 2 hàm
+                // async gọi lẫn nhau sẽ thành đệ quy vô hạn (E0733).
+                match step {
+                    commands::admin::AdminStep::AddUserToGroup { uid } => {
+                        self.handle_adduser_add(thread_id, &uid).await
+                    }
+                    commands::admin::AdminStep::Reply(text) => Reply::Text(text),
+                    _ => Reply::Text(
+                        "Không tìm thấy tài khoản Zalo nào với số điện thoại đó."
+                            .to_string(),
+                    ),
+                }
+            }
+            Err(e) => Reply::Text(commands::admin::adduser_on_find_user_error(
+                zalo_error_code(&e),
+            )),
+        }
+    }
+
+    /// Bước thêm UID vào nhóm của /adduser (AdminStep::AddUserToGroup).
+    async fn handle_adduser_add(&self, thread_id: &str, uid: &str) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text("⚠️ Lệnh adduser cần bot đã đăng nhập Zalo.".to_string());
+        };
+        match bot.add_user_to_group(vec![uid.to_string()], thread_id).await {
+            Ok(resp) => Reply::Text(commands::admin::adduser_on_add_result(
+                uid,
+                &resp.error_members,
+            )),
+            Err(e) => Reply::Text(commands::admin::adduser_on_add_error(
+                zalo_error_code(&e),
+                &e,
+            )),
+        }
+    }
+
+    /// /bot status: thu thập nhóm đang bật rồi vẽ thẻ Canvas "bot-groups"
+    /// (port từ plugins/commands/bot.js collectEnabledGroups +
+    /// sendStatusCard). Nhóm lấy theo lô 20 như JS collectBotGroupKeys.
+    async fn handle_bot_status(&self, cfg: &Config) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text(commands::admin::bot_status_error_text(
+                "bot chưa đăng nhập Zalo",
+            ));
+        };
+        let all = match bot.get_all_groups().await {
+            Ok(r) => r,
+            Err(e) => return Reply::Text(commands::admin::bot_status_error_text(&e)),
+        };
+        let all_ids: Vec<String> = all.grid_ver_map.keys().cloned().collect();
+        let stored = match store::threads::get_all_thread_data(&self.thread_store.store)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                return Reply::Text(commands::admin::bot_status_error_text(
+                    &e.to_string(),
+                ))
+            }
+        };
+        // Group info cho tất cả nhóm (dùng chung cho cả danh sách nhóm
+        // đang bật lẫn bảng quyền QTV).
+        let mut info_by_id: HashMap<String, serde_json::Value> = HashMap::new();
+        for batch in all_ids.chunks(20) {
+            if let Ok(v) = bot.get_group_info(batch.to_vec()).await {
+                if let Some(map) = v.get("gridInfoMap").and_then(|x| x.as_object()) {
+                    for (gid, g) in map {
+                        info_by_id.insert(gid.clone(), g.clone());
+                    }
+                }
+            }
+        }
+        let mut summary = commands::admin::BotGroupKeySummary {
+            total_groups: all_ids.len(),
+            ..Default::default()
+        };
+        let mut groups: Vec<commands::admin::EnabledGroup> = Vec::new();
+        for gid in &all_ids {
+            let info = info_by_id.get(gid);
+            let role = bot_role_of(info, &bot.uid);
+            let raw_name = info
+                .and_then(|x| x.get("name"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let name = if raw_name.is_empty() {
+                format!("Nhóm {}", &gid[gid.len().saturating_sub(6)..])
+            } else {
+                raw_name.to_string()
+            };
+            let key_group = commands::admin::BotKeyGroup {
+                gid: gid.clone(),
+                name: name.clone(),
+                role: role.as_str().to_string(),
+            };
+            match role {
+                anti::BotRole::Owner => {
+                    summary.owner_count += 1;
+                    summary.key_groups.push(key_group);
+                }
+                anti::BotRole::Deputy => {
+                    summary.deputy_count += 1;
+                    summary.key_groups.push(key_group);
+                }
+                anti::BotRole::Member => summary.no_key_groups.push(key_group),
+                anti::BotRole::Unknown => summary.unknown_groups.push(key_group),
+            }
+            let enabled = stored
+                .get(gid)
+                .map(|d| commands::admin::is_group_bot_enabled(d.bot_enabled))
+                .unwrap_or(false);
+            if enabled {
+                // JS: avatar = avt || fullAvt.
+                let avatar = info
+                    .and_then(|x| x.get("avt"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        info.and_then(|x| x.get("fullAvt"))
+                            .and_then(|x| x.as_str())
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                groups.push(commands::admin::EnabledGroup {
+                    gid: gid.clone(),
+                    name,
+                    avatar,
+                    total_member: info
+                        .and_then(|x| x.get("totalMember"))
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0) as u64,
+                });
+            }
+        }
+        let spec = commands::admin::bot_status_spec(&cfg.name_bot, "", "4.0.0", &groups);
+        match canvas::render_png(&spec) {
+            Ok(png) => {
+                let path = std::env::temp_dir().join(format!(
+                    "jt-bot-groups-{}.png",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                ));
+                match std::fs::write(&path, &png) {
+                    Ok(()) => {
+                        schedule_cleanup(path.clone());
+                        Reply::Attachment {
+                            text: String::new(),
+                            file: path,
+                        }
+                    }
+                    Err(e) => {
+                        Reply::Text(commands::admin::bot_status_error_text(&e.to_string()))
+                    }
+                }
+            }
+            // canvas chưa có renderer "bot-groups": gửi bảng text quyền
+            // QTV thay vì chỉ báo lỗi (JS khi render lỗi thì báo lỗi;
+            // bảng text vẫn đúng dữ liệu đã thu thập).
+            Err(_) => Reply::Text(commands::admin::build_bot_group_key_status(&summary)),
+        }
+    }
+}
+
+// Giữ HashSet import dùng cho dedup ở main (tránh warning dead_code khi build riêng).
+#[allow(dead_code)]
+fn _dedup_hint(_: &HashSet<String>) {}
+
+/// Hẹn thoát process sau 1.5s — đủ để listen.rs gửi reply trước.
+/// Dùng cho restart (exit 2) và update (exit 3).
+fn schedule_exit(code: i32) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        std::process::exit(code);
+    });
+}
+
+/// Vẽ thẻ Canvas từ spec; lỗi ở bất kỳ bước nào thì gửi text dự phòng
+/// (đúng hành vi fallback của JS reply.card). Dùng cho thẻ events,
+/// admin, Anti-Guard.
+fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply {
+    let png = match canvas::render_png(spec) {
+        Ok(p) => p,
+        Err(_) => return Reply::Text(fallback),
+    };
+    let path = std::env::temp_dir().join(format!(
+        "jt-card-{}.png",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    match std::fs::write(&path, &png) {
+        Ok(()) => {
+            schedule_cleanup(path.clone());
+            Reply::Attachment {
+                text: String::new(),
+                file: path,
+            }
+        }
+        Err(_) => Reply::Text(fallback),
+    }
+}
+
+/// Chuyển CmdReply của commands sang Reply của router (dùng cho
+/// /menu, /card — các lệnh trả CmdReply trực tiếp).
+fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
+    match r {
+        commands::CmdReply::Text(t) => Reply::Text(t),
+        commands::CmdReply::Attachment { text, file } => {
+            Reply::Attachment { text, file }
+        }
+        // Voice (AAC) chưa có đường gửi riêng (cần ZaloBot::send_voice
+        // + upload — zalo đã có send_voice/upload_voice_url nhưng
+        // Reply chưa có biến thể Voice); tạm gửi như file đính kèm,
+        // giống /noi hiện tại.
+        commands::CmdReply::Voice { text, file } => {
+            Reply::Attachment { text, file }
+        }
+        commands::CmdReply::None => Reply::None,
+    }
+}
+
+/// 10 nhóm menu + số lệnh — đúng menu thật của JS (ảnh mẫu của user,
+/// tổng 64 lệnh; nhóm Test 0 lệnh nên không đưa vào). Thứ tự xếp theo
+/// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
+/// LƯU Ý: logic fallback trong JS đếm được 63 lệnh / ADMIN 8 (lệnh
+/// `menu` không thuộc nhóm nào); menu thật trên Zalo hiển thị 64 /
+/// ADMIN 9 — giữ theo menu thật, không tự đổi.
+fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
+    const COUNTS: &[(&str, &str, &str, u32)] = &[
+        ("Info", "info", "Thông tin tài khoản & hướng dẫn", 2),
+        ("Utility", "public", "Tiện ích dùng chung cho mọi người", 6),
+        ("Music", "music", "Tìm kiếm và nghe nhạc", 2),
+        ("Game", "game", "Trò chơi giải trí", 4),
+        ("Tools", "tools", "Tự động hóa tác vụ", 4),
+        ("Anti", "anti", "Bảo vệ nhóm và chống spam", 24),
+        ("Group", "manager", "Quản lý thành viên và tin nhắn", 3),
+        ("Admin", "admin", "Lệnh dành cho quản trị viên", 9),
+        ("Bot", "bot", "Theo dõi và điều khiển hoạt động bot", 6),
+        ("Special", "hidden", "Các lệnh đặc biệt, không hiển thị công khai", 4),
+    ];
+    let mut groups: Vec<commands::syscmds::MenuGroup> = COUNTS
+        .iter()
+        .map(|(name, slug, desc, count)| commands::syscmds::MenuGroup {
+            name: name.to_string(),
+            usage: format!("{count} lệnh"),
+            category: desc.to_string(),
+            slug: slug.to_string(),
+        })
+        .collect();
+    commands::syscmds::sort_menu_groups(&mut groups);
+    groups
+}
+
+/// Tra tin nhắn gần đây qua worker cache (binary `message-cache`,
+/// file snapshot `data/message_cache.json` — cùng đường dẫn JS dùng ở
+/// utils/messageCache.js). Spawn 1 lần/query: worker nạp snapshot lúc
+/// khởi động, đọc 1 dòng request rồi trả 1 dòng response; đóng stdin
+/// thì worker thoát. Trả danh sách entry (Value thô) để
+/// `get_recent_messages` lọc tiếp.
+async fn query_message_cache(
+    thread_id: &str,
+    uid_from: &str,
+    since_ms: i64,
+    limit: i64,
+) -> Result<Vec<serde_json::Value>, String> {
+    use tokio::io::AsyncWriteExt;
+    let path = binary_path("message-cache");
+    let req = serde_json::json!({
+        "id": 1,
+        "op": "query",
+        "thread_id": thread_id,
+        "uid_from": uid_from,
+        "since_ms": since_ms,
+        "limit": limit,
+    });
+    let mut child = tokio::process::Command::new(&path)
+        .arg("data/message_cache.json")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("không chạy được message-cache: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin
+            .write_all(format!("{req}\n").as_bytes())
+            .await;
+        // stdin đóng khi drop → worker đọc EOF rồi thoát.
+    }
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .map_err(|_| "message-cache timeout sau 10s".to_string())?
+        .map_err(|e| format!("đọc message-cache lỗi: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .ok_or("message-cache không trả gì")?;
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("message-cache trả JSON lỗi: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("cache query thất bại")
+            .to_string());
+    }
+    Ok(v.get("messages")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// Ghi 1 cờ sự kiện vào ThreadData (cờ nào theo EventField).
+fn set_event_flag(
+    data: &mut ThreadData,
+    field: commands::admin::EventField,
+    enabled: bool,
+) {
+    use commands::admin::EventField;
+    match field {
+        EventField::Welcome => data.event_welcome = Some(enabled),
+        EventField::Bye => data.event_bye = Some(enabled),
+        EventField::Rank => data.event_rank = Some(enabled),
+        EventField::Guard => data.event_guard = Some(enabled),
+    }
+}
+
+/// Ghi 1 cờ bool của nhóm vào ThreadData theo key
+/// (admin_only / support_only / box_only).
+fn set_thread_bool(data: &mut ThreadData, key: &str, enabled: bool) {
+    match key {
+        "admin_only" => data.admin_only = Some(enabled),
+        "support_only" => data.support_only = Some(enabled),
+        "box_only" => data.box_only = Some(enabled),
+        _ => {}
+    }
+}
+
+/// Tìm tên hiển thị của 1 UID trong kết quả get_user_info của zalo
+/// (UserInfoResponse: changed_profiles / unchanged_profiles là map
+/// key "{uid}_0" → profile có displayName). Không thấy → None.
+fn user_display_name(value: &serde_json::Value, uid: &str) -> Option<String> {
+    for bucket in ["changed_profiles", "unchanged_profiles"] {
+        if let Some(map) = value.get(bucket).and_then(|v| v.as_object()) {
+            for key in [format!("{uid}_0"), uid.to_string()] {
+                if let Some(profile) = map.get(&key) {
+                    if let Some(name) = profile
+                        .get("displayName")
+                        .or_else(|| profile.get("display_name"))
+                        .or_else(|| profile.get("name"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !name.is_empty() {
+                            return Some(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Hẹn xóa file tạm sau 60s — như JS xóa ảnh Canvas/mp3 sau 60s.
+fn schedule_cleanup(path: PathBuf) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let _ = std::fs::remove_file(&path);
+    });
+}
+
+/// Ghi data/update-request.json cho giám sát đọc (port từ
+/// core/runtime/updateReport.js writeUpdateRequest): ghi qua file tạm
+/// rồi rename (atomic). id dạng jt-<millis>-<pid>.
+fn write_update_request(bot_name: &str, thread_id: &str, is_group: bool) -> Result<(), String> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let req = serde_json::json!({
+        "id": format!("jt-{millis}-{}", std::process::id()),
+        "botName": bot_name,
+        "threadId": thread_id,
+        "threadType": if is_group { 1 } else { 0 },
+        "createdAt": millis,
+    });
+    let dir = std::path::Path::new("data");
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".update-request.{}.tmp", std::process::id()));
+    let text = serde_json::to_string_pretty(&req).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, format!("{text}\n")).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join("update-request.json")).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Trích mã lỗi Zalo từ chuỗi lỗi upstream — Display của ZaloApiError
+/// là "{message} (code {code})", vd "… (code 216)".
+fn zalo_error_code(msg: &str) -> Option<i64> {
+    let marker = "(code ";
+    let start = msg.find(marker)? + marker.len();
+    let rest = &msg[start..];
+    let end = rest.find(')')?;
+    rest[..end].trim().parse().ok()
+}
+
+/// Đọc gridInfoMap[gid] từ kết quả get_group_info của zalo.
+fn group_info_of(value: &serde_json::Value, gid: &str) -> Option<serde_json::Value> {
+    value.get("gridInfoMap")?.get(gid).cloned()
+}
+
+/// Trạng thái QTV box của một uid — port từ core/runtime/groupAdmin.js
+/// getGroupAdminState (đường fallback): creator hoặc trong adminIds →
+/// true; cả hai đều có mà không khớp → false (thành viên thường);
+/// thiếu dữ liệu → None (không xác minh được; JS coi như không phải admin).
+fn group_admin_state(info: Option<&serde_json::Value>, uid: &str) -> Option<bool> {
+    let info = info?;
+    let creator = info.get("creatorId").and_then(|v| v.as_str());
+    let admins = info.get("adminIds").and_then(|v| v.as_array());
+    if let Some(c) = creator {
+        if !c.is_empty() && c == uid {
+            return Some(true);
+        }
+    }
+    if let Some(list) = admins {
+        if list.iter().any(|x| x.as_str() == Some(uid)) {
+            return Some(true);
+        }
+    }
+    let creator_present = creator.map(|c| !c.is_empty()).unwrap_or(false);
+    if creator_present && admins.is_some() {
+        return Some(false);
+    }
+    None
+}
+
+/// Vai trò của tài khoản bot trong nhóm — port từ
+/// core/runtime/botGroupKey.js classifyBotGroupRole (đường fallback).
+fn bot_role_of(info: Option<&serde_json::Value>, bot_uid: &str) -> anti::BotRole {
+    let Some(info) = info else {
+        return anti::BotRole::Unknown;
+    };
+    let creator = info.get("creatorId").and_then(|v| v.as_str()).unwrap_or("");
+    let admins = info.get("adminIds").and_then(|v| v.as_array());
+    if !creator.is_empty() && creator == bot_uid {
+        return anti::BotRole::Owner;
+    }
+    if let Some(list) = admins {
+        if list.iter().any(|x| x.as_str() == Some(bot_uid)) {
+            return anti::BotRole::Deputy;
+        }
+    }
+    if !creator.is_empty() && admins.is_some() {
+        return anti::BotRole::Member;
+    }
+    anti::BotRole::Unknown
+}
+
+/// Đọc cờ anti trong ThreadData theo key (21 key trong anti::ALL_KEYS).
+fn anti_flag(data: &ThreadData, key: &str) -> bool {
+    match key {
+        "anti_card" => data.anti_card.unwrap_or(false),
+        "anti_doodle" => data.anti_doodle.unwrap_or(false),
+        "anti_file" => data.anti_file.unwrap_or(false),
+        "anti_gif" => data.anti_gif.unwrap_or(false),
+        "anti_danger_link" => data.anti_danger_link.unwrap_or(false),
+        "anti_join" => data.anti_join.unwrap_or(false),
+        "anti_link" => data.anti_link.unwrap_or(false),
+        "anti_location" => data.anti_location.unwrap_or(false),
+        "anti_nude" => data.anti_nude.unwrap_or(false),
+        "anti_other" => data.anti_other.unwrap_or(false),
+        "anti_photo" => data.anti_photo.unwrap_or(false),
+        "anti_qr" => data.anti_qr.unwrap_or(false),
+        "anti_reaction" => data.anti_reaction.unwrap_or(false),
+        "anti_spam" => data.anti_spam.unwrap_or(false),
+        "anti_undo" => data.anti_undo.unwrap_or(false),
+        "anti_sticker" => data.anti_sticker.unwrap_or(false),
+        "anti_sticker_spam" => data.anti_sticker_spam.unwrap_or(false),
+        "anti_taghide" => data.anti_taghide.unwrap_or(false),
+        "anti_video" => data.anti_video.unwrap_or(false),
+        "anti_voice" => data.anti_voice.unwrap_or(false),
+        "anti_word" => data.anti_word.unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Ghi cờ anti vào ThreadData theo key.
+fn set_anti_flag(data: &mut ThreadData, key: &str, enabled: bool) {
+    let slot = match key {
+        "anti_card" => &mut data.anti_card,
+        "anti_doodle" => &mut data.anti_doodle,
+        "anti_file" => &mut data.anti_file,
+        "anti_gif" => &mut data.anti_gif,
+        "anti_danger_link" => &mut data.anti_danger_link,
+        "anti_join" => &mut data.anti_join,
+        "anti_link" => &mut data.anti_link,
+        "anti_location" => &mut data.anti_location,
+        "anti_nude" => &mut data.anti_nude,
+        "anti_other" => &mut data.anti_other,
+        "anti_photo" => &mut data.anti_photo,
+        "anti_qr" => &mut data.anti_qr,
+        "anti_reaction" => &mut data.anti_reaction,
+        "anti_spam" => &mut data.anti_spam,
+        "anti_undo" => &mut data.anti_undo,
+        "anti_sticker" => &mut data.anti_sticker,
+        "anti_sticker_spam" => &mut data.anti_sticker_spam,
+        "anti_taghide" => &mut data.anti_taghide,
+        "anti_video" => &mut data.anti_video,
+        "anti_voice" => &mut data.anti_voice,
+        "anti_word" => &mut data.anti_word,
+        _ => return,
+    };
+    *slot = Some(enabled);
+}
+
+#[allow(dead_code)]
+fn _now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_flag_va_thread_bool_ghi_dung_field() {
+        let mut d = ThreadData::default();
+        set_event_flag(&mut d, commands::admin::EventField::Welcome, true);
+        assert_eq!(d.event_welcome, Some(true));
+        assert_eq!(d.event_guard, None);
+        set_event_flag(&mut d, commands::admin::EventField::Guard, true);
+        assert_eq!(d.event_guard, Some(true));
+        set_thread_bool(&mut d, "admin_only", true);
+        assert_eq!(d.admin_only, Some(true));
+        set_thread_bool(&mut d, "box_only", false);
+        assert_eq!(d.box_only, Some(false));
+        set_thread_bool(&mut d, "key_la", true);
+        assert_eq!(d.admin_only, Some(true));
+    }
+
+    #[test]
+    fn user_display_name_tim_dung_bucket() {
+        let v = serde_json::json!({
+            "changed_profiles": {
+                "111_0": {"displayName": "An Nguyễn"},
+                "222_0": {"displayName": ""}
+            },
+            "unchanged_profiles": {
+                "333_0": {"displayName": "Bình Trần"}
+            }
+        });
+        assert_eq!(user_display_name(&v, "111"), Some("An Nguyễn".to_string()));
+        assert_eq!(user_display_name(&v, "222"), None);
+        assert_eq!(user_display_name(&v, "333"), Some("Bình Trần".to_string()));
+        assert_eq!(user_display_name(&v, "999"), None);
+    }
+
+    #[test]
+    fn group_admin_state_giong_js() {
+        let info = serde_json::json!({"creatorId": "111", "adminIds": ["222", "333"]});
+        assert_eq!(group_admin_state(Some(&info), "111"), Some(true));
+        assert_eq!(group_admin_state(Some(&info), "222"), Some(true));
+        assert_eq!(group_admin_state(Some(&info), "999"), Some(false));
+        assert_eq!(group_admin_state(None, "111"), None);
+        let no_admins = serde_json::json!({"creatorId": "111"});
+        assert_eq!(group_admin_state(Some(&no_admins), "111"), Some(true));
+        assert_eq!(group_admin_state(Some(&no_admins), "999"), None);
+    }
+
+    #[test]
+    fn bot_role_giong_js() {
+        let info = serde_json::json!({"creatorId": "111", "adminIds": ["222"]});
+        assert_eq!(bot_role_of(Some(&info), "111"), anti::BotRole::Owner);
+        assert_eq!(bot_role_of(Some(&info), "222"), anti::BotRole::Deputy);
+        assert_eq!(bot_role_of(Some(&info), "999"), anti::BotRole::Member);
+        assert_eq!(bot_role_of(None, "111"), anti::BotRole::Unknown);
+    }
+
+    #[test]
+    fn anti_flag_doc_ghi_dung_key() {
+        let mut d = ThreadData::default();
+        assert!(!anti_flag(&d, "anti_link"));
+        set_anti_flag(&mut d, "anti_link", true);
+        assert!(anti_flag(&d, "anti_link"));
+        assert!(!anti_flag(&d, "anti_spam"));
+        set_anti_flag(&mut d, "anti_nude", true);
+        assert!(anti_flag(&d, "anti_nude"));
+        assert!(!anti_flag(&d, "khong_co_key"));
+    }
+
+    #[test]
+    fn zalo_error_code_trich_dung() {
+        assert_eq!(
+            zalo_error_code("Số điện thoại không hợp lệ (code 216)"),
+            Some(216)
+        );
+        assert_eq!(
+            zalo_error_code("Bot không có quyền (code 104)"),
+            Some(104)
+        );
+        assert_eq!(zalo_error_code("lỗi mạng"), None);
+    }
+
+    #[test]
+    fn menu_groups_du_64_lenh_dung_thu_tu() {
+        let groups = menu_groups();
+        assert_eq!(groups.len(), 10);
+        let total: u32 = groups
+            .iter()
+            .map(|g| {
+                g.usage
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(0)
+            })
+            .sum();
+        assert_eq!(total, 64);
+        let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
+        assert_eq!(
+            slugs,
+            vec![
+                "info", "public", "music", "game", "tools", "anti", "manager", "admin",
+                "bot", "hidden"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_thread_key_merge_giu_nguyen_field_cu() {
+        // Ghi cờ ThreadData trước, rồi ghi key thô (auto_kick) — cả hai
+        // phải còn trong record JSON (mẫu merge của SetThreadFlag).
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-raw-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("t1", &data)
+            .await
+            .expect("ghi ThreadData");
+        router
+            .set_raw_thread_key("t1", "auto_kick", serde_json::json!({"enabled": true, "words": ["x"], "violations": {}}))
+            .await
+            .expect("ghi key thô");
+        let raw = router.raw_thread_json("t1").await;
+        assert_eq!(raw.get("bot_enabled").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            raw.get("auto_kick")
+                .and_then(|v| v.get("enabled"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        // ThreadData đọc lại vẫn thấy bot_enabled.
+        let back = router
+            .thread_store
+            .get_data("t1")
+            .await
+            .expect("đọc ThreadData");
+        assert_eq!(back.bot_enabled, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_giong_js() {
+        // Mỗi alias lấy trực tiếp từ plugins/commands/*/config.aliases.
+        assert_eq!(resolve_alias("tt"), "tiktok");
+        assert_eq!(resolve_alias("tik"), "tiktok");
+        assert_eq!(resolve_alias("uid"), "id");
+        assert_eq!(resolve_alias("lrc"), "lyric");
+        assert_eq!(resolve_alias("loibaihat"), "lyric");
+        assert_eq!(resolve_alias("tts"), "noi");
+        assert_eq!(resolve_alias("doc"), "noi");
+        assert_eq!(resolve_alias("gai"), "girl");
+        assert_eq!(resolve_alias("kiss"), "hon");
+        assert_eq!(resolve_alias("hôn"), "hon");
+        assert_eq!(resolve_alias("nt"), "noitu");
+        assert_eq!(resolve_alias("rs"), "restart");
+        assert_eq!(resolve_alias("up"), "update");
+        assert_eq!(resolve_alias("capnhat"), "update");
+        assert_eq!(resolve_alias("gl"), "getlink");
+        assert_eq!(resolve_alias("link"), "getlink");
+        assert_eq!(resolve_alias("avt"), "getavt");
+        assert_eq!(resolve_alias("avatar"), "getavt");
+        assert_eq!(resolve_alias("vd"), "getvd");
+        assert_eq!(resolve_alias("getvideo"), "getvd");
+        assert_eq!(resolve_alias("gvo"), "getvoice");
+        assert_eq!(resolve_alias("voice"), "getvoice");
+        assert_eq!(resolve_alias("fb"), "infofb");
+        assert_eq!(resolve_alias("fbinfo"), "infofb");
+        assert_eq!(resolve_alias("sp"), "spam");
+        assert_eq!(resolve_alias("chui"), "spam");
+        assert_eq!(resolve_alias("tag"), "spam");
+        assert_eq!(resolve_alias("sst"), "spamsticker");
+        assert_eq!(resolve_alias("sticker"), "spamsticker");
+        assert_eq!(resolve_alias("sk"), "events");
+        assert_eq!(resolve_alias("event"), "events");
+        assert_eq!(resolve_alias("wel"), "welcome");
+        assert_eq!(resolve_alias("topmsg"), "topchat");
+        assert_eq!(resolve_alias("menutheme"), "theme");
+        assert_eq!(resolve_alias("doimau"), "theme");
+        assert_eq!(resolve_alias("wallpaper"), "theme");
+        assert_eq!(resolve_alias("tinhtrang"), "status");
+        assert_eq!(resolve_alias("system"), "status");
+        assert_eq!(resolve_alias("thongke"), "stats");
+        assert_eq!(resolve_alias("metrics"), "stats");
+        assert_eq!(resolve_alias("getcode"), "adc");
+        assert_eq!(resolve_alias("upcode"), "adc");
+        assert_eq!(resolve_alias("autodl"), "autodown");
+        assert_eq!(resolve_alias("kick"), "autokick");
+        assert_eq!(resolve_alias("tucam"), "autokick");
+        assert_eq!(resolve_alias("cardinfo"), "card");
+        assert_eq!(resolve_alias("userinfo"), "card");
+        assert_eq!(resolve_alias("info"), "card");
+        assert_eq!(resolve_alias("command"), "cmd");
+        assert_eq!(resolve_alias("queue"), "jobs");
+        assert_eq!(resolve_alias("jobstatus"), "jobs");
+        assert_eq!(resolve_alias("reset"), "reloadconfig");
+        assert_eq!(resolve_alias("reboot"), "reloadconfig");
+        assert_eq!(resolve_alias("saml"), "sam");
+        assert_eq!(resolve_alias("samloc"), "sam");
+        assert_eq!(resolve_alias("tienlen"), "tlmn");
+        assert_eq!(resolve_alias("tienlenmiennam"), "tlmn");
+        assert_eq!(resolve_alias("vdgai"), "vdgirl");
+        // Lệnh không có alias thì giữ nguyên.
+        assert_eq!(resolve_alias("tiktok"), "tiktok");
+        assert_eq!(resolve_alias("status"), "status");
+        assert_eq!(resolve_alias("menu"), "menu");
+        assert_eq!(resolve_alias(""), "");
+        assert_eq!(resolve_alias("lenhkhongco"), "lenhkhongco");
+    }
+}

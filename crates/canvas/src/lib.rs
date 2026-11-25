@@ -1,0 +1,21 @@
+// canvas — vẽ card: menu/card/stats/jobs/welcome (hình y hệt bản JS).
+//   render.rs / theme.rs — port thiết kế MỚI Aurora Cyber
+//   (core/canvas/{brandTheme,theme,menu,vip,music,welcome,settings}.js).
+//   ui_core    — helper UI/text (từ ui-core cũ): styled text Zalo + danh sách
+//                nhạc. ui-core không phải Canvas thuần, nhưng là helper UI
+//                dùng chung cho phần hiển thị nên đặt ở đây là hợp lý nhất;
+//                chưa có crate jt-ui riêng.
+// Binary `canvas-render` (src/bin/) giữ giao diện stdin JSON -> PNG stdout
+// để card/menu/upt/bridge vẫn spawn được tạm thời; phase sau gọi
+// render_png() in-process (xem docs/ARCHITECTURE.md mục Hiệu năng).
+
+pub mod menu_icons;
+pub mod profile_card;
+pub mod render;
+pub mod theme;
+pub mod ui_core;
+
+/// Vẽ theo spec JSON, trả PNG bytes — đường gọi in-process cho phase sau.
+pub fn render_png(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
+    render::dispatch(spec)
+}
