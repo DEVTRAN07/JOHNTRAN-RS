@@ -8,7 +8,7 @@ pub mod client;
 pub mod login;
 
 pub use client::{
-    parse_message_event, AddUserToGroupResponse, DeleteMessageResponse, GetAllGroupsResponse,
+    expand_group_messages, parse_message_event, AddUserToGroupResponse, DeleteMessageResponse, GetAllGroupsResponse,
     GetStickerCategoryDetailResponse, RemoveUserFromGroupResponse, ScanUrlResponse,
     SendCardResponse, SendLinkResponse, SendMention, SendStickerResponse, SendVideoResponse,
     SendVoiceResponse, StickerEntry, UndoResponse, ZaloBot, ZaloEvent,

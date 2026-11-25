@@ -5,7 +5,7 @@
 // đếm trong bộ nhớ, flush gộp mỗi 2.5s — xem TopchatPending trong
 // commands::metrics.)
 //   1. Mở WebSocket listen, nhận ListenerEvent.
-//   2. Dedup theo cliMsgId (giữ tối đa 1000 id gần nhất).
+//   2. Dedup theo msgId; chỉ dùng cliMsgId khi thiếu ID máy chủ.
 //   3. Replay old_messages: chỉ log, không thực thi lại lệnh cũ
 //      (bản cũ cũng chỉ log; lọc theo timestamp là phase sau).
 //   4. Watchdog: nếu quá 30 phút không có event thì cảnh báo
@@ -24,8 +24,8 @@ use commands::metrics::{merge_topchat_counts, TopchatPending};
 use commands::syscmds::vietnam_date_key_now;
 use commands::EventFields;
 use router::{Reply, Router};
-use zalo::{parse_message_event, ZaloBot, ZaloEvent as ListenerEvent};
-use std::collections::{HashMap, HashSet};
+use zalo::{expand_group_messages, parse_message_event, ZaloBot, ZaloEvent as ListenerEvent};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
@@ -179,6 +179,33 @@ fn enqueue_job(
     });
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum MessageId {
+    Server(String),
+    Client { sender: String, id: String, kind: String },
+}
+
+fn message_id(raw: &serde_json::Value, sender: &str, cli: Option<String>) -> Option<MessageId> {
+    let data = raw.get("data").unwrap_or(raw);
+    let server = data.get("msgId").and_then(|v| match v {
+        serde_json::Value::String(s) if !s.is_empty() && s != "0" => Some(s.clone()),
+        _ => v.as_u64().filter(|&n| n != 0).map(|n| n.to_string()),
+    });
+    server.map(MessageId::Server).or_else(|| {
+        cli.filter(|s| !s.is_empty() && s != "0").map(|id| MessageId::Client {
+            sender: sender.to_owned(),
+            id,
+            kind: data.get("msgType").and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
+        })
+    })
+}
+
+fn is_self_message(raw: &serde_json::Value, sender: &str, bot: &str) -> bool {
+    sender == bot || sender == "0"
+        || [raw.get("isSelf"), raw.pointer("/data/isSelf")]
+            .into_iter().flatten().any(|v| v.as_bool() == Some(true))
+}
+
 /// Chu kỳ flush đếm topchat (ms) — khớp JS `DEFAULT_FLUSH_DELAY_MS`
 /// trong `plugins/events/topchatCounter.js` (2.5s, env
 /// `JT_TOPCHAT_FLUSH_MS` ghi đè, kẹp 100–10000ms).
@@ -225,9 +252,14 @@ async fn flush_topchat_drained(
 /// (chỉ đếm trong bộ nhớ, không chặn đường trả lời).
 pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::PanelState>) {
     let cfg = router.config.clone();
+    if router.load_observation_settings().await.is_err() {
+        tracing::warn!("Không nạp được cấu hình quan sát Anti của các nhóm");
+    }
+    let audit_clock = Instant::now();
     let mut consecutive_failures = 0u32;
     let mut last_event = Instant::now();
-    let mut processed: HashSet<String> = HashSet::new();
+    let mut processed = HashSet::new();
+    let mut insertion_order = VecDeque::new();
     // Đếm topchat trong bộ nhớ (port phần "pending" của JS
     // topchatCounter): tin nhóm đã qua dedup chỉ cộng vào RAM, tick
     // dưới đây flush gộp vào ThreadStore — KHÔNG ghi store theo từng
@@ -304,7 +336,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                         println!("[listen] Cảnh báo: 30 phút không có event mới (có thể half-open)");
                     }
                     last_event = Instant::now();
-                    match &event {
+                    match event {
                         ListenerEvent::Connected => {
                             println!("[listen] WebSocket connected");
                             panel.push_log("[listen] WebSocket connected");
@@ -320,31 +352,29 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                             println!("[listen] Lỗi: {msg}");
                             panel.push_log(&format!("[listen] Lỗi: {msg}"));
                         }
-                        ListenerEvent::Message(_) | ListenerEvent::GroupMessage(_) => {
+                        message @ (ListenerEvent::Message(_)
+                        | ListenerEvent::GroupMessage(_)) => {
                             got_event = true;
                             let received = Instant::now();
-                            // Payload thô để rút mentions/quote (1 lần, tại đây).
-                            // Router nhận qua handle_command rồi dựng CmdCtx
-                            // bằng commands::CmdCtx::new(..., event_fields).
-                            let raw_value: Option<&serde_json::Value> = match &event {
-                                ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => {
-                                    Some(v)
+                            for event in expand_group_messages(message, &bot.uid) {
+                                let Some((thread_id, uid_from, text, is_group, cli_msg_id)) =
+                                    parse_message_event(&event) else { continue };
+                                let raw = match &event {
+                                    ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
+                                    _ => continue,
+                                };
+                                let is_self = is_self_message(raw, &uid_from, &bot.uid);
+                                if is_self && !cfg.zalo_client_config.self_listen {
+                                    continue;
                                 }
-                                _ => None,
-                            };
-                            if let Some((thread_id, uid_from, text, is_group, cli_msg_id)) =
-                                parse_message_event(&event)
-                            {
-                                // Dedup cliMsgId như JS cũ.
-                                if let Some(id) = cli_msg_id.clone() {
-                                    if processed.contains(&id) {
+                                if let Some(id) = message_id(raw, &uid_from, cli_msg_id) {
+                                    let key = (is_group, thread_id.clone(), id);
+                                    if !processed.insert(key.clone()) {
                                         continue;
                                     }
-                                    processed.insert(id);
-                                    if processed.len() > 1000 {
-                                        if let Some(first) = processed.iter().next().cloned() {
-                                            processed.remove(&first);
-                                        }
+                                    insertion_order.push_back(key);
+                                    if insertion_order.len() > 1000 {
+                                        processed.remove(&insertion_order.pop_front().unwrap());
                                     }
                                 }
                                 // Đếm cho panel: mọi tin đã qua dedup
@@ -371,14 +401,18 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         &today,
                                     );
                                 }
+                                if is_group {
+                                    if let Some(rule) = router.observe_group_message(
+                                        &thread_id, raw, &bot.uid, audit_clock.elapsed().as_millis() as u64,
+                                    ).await {
+                                        tracing::info!(target: "anti", mode = "observe", group = %thread_id, %rule, "Tin nhắn khớp quy tắc Anti");
+                                    }
+                                }
                                 // Bỏ qua chat riêng nếu tắt.
                                 if !is_group && !cfg.allow_private_command {
                                     continue;
                                 }
                                 // Tin self chỉ chạy khi bật allow_self_command.
-                                // (Acc bot cũng là acc user dùng — config.yml
-                                // đang bật true nên tin self vẫn chạy lệnh.)
-                                let is_self = uid_from == bot.uid;
                                 if is_self && !cfg.allow_self_command {
                                     println!("[listen] bỏ qua tin của chính bot (allow_self_command=false)");
                                     continue;
@@ -390,10 +424,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                 // Rút mentions / quote / quoted_uid 1 lần từ
                                 // event thô (parseQuote + extractMentions của
                                 // JS: commands::parse_event_fields).
-                                let event_fields: EventFields = match raw_value {
-                                    Some(v) => commands::parse_event_fields(v, &text),
-                                    None => EventFields::default(),
-                                };
+                                let event_fields: EventFields = commands::parse_event_fields(raw, &text);
                                 enqueue_job(
                                     &mut workers,
                                     Job {
@@ -441,14 +472,34 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     // thoát do SIGINT/SIGTERM hoặc 3 lần fail liên tiếp).
     bot.stop_listen().await;
 }
-
 #[cfg(test)]
 mod tests {
-    use super::enqueue_on_thread;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-    use tokio::sync::{mpsc, oneshot};
+    use super::*;
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn caption_and_photo_can_share_client_id_but_replays_match() {
+        let key = |msg, kind| {
+            message_id(&json!({"data":{"msgId":msg, "msgType":kind}}), "user", Some("1".into()))
+        };
+        assert!(key(42, "text") != key(43, "photo"));
+        assert!(key(43, "photo") == key(43, "photo"));
+        assert!(key(0, "text") != key(0, "photo"));
+    }
+
+    #[test]
+    fn self_filter_distinguishes_senders_within_same_batch() {
+        let batch = ListenerEvent::GroupMessage(json!({"data": {"groupMsgs": [
+            {"idTo":"group", "uidFrom":"0"}, {"idTo":"group", "uidFrom":"user"}
+        ]}}));
+        let senders: Vec<_> = expand_group_messages(batch, "bot").into_iter().filter_map(|e| {
+            let (_, sender, _, _, _) = parse_message_event(&e)?;
+            let ListenerEvent::GroupMessage(raw) = e else { return None };
+            (!is_self_message(&raw, &sender, "bot")).then_some(sender)
+        }).collect();
+        assert_eq!(senders, ["user"]);
+    }
 
     struct TestJob {
         name: &'static str,

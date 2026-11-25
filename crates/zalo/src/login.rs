@@ -50,7 +50,7 @@ fn resolve_cookie_path(account_path: &Path, cookie_field: &str) -> PathBuf {
 
 impl ZaloBot {
     /// Login bằng cookie từ account.json (định dạng JS cũ, xem header file).
-    pub async fn login_cookie(path: &Path) -> Result<Self, String> {
+    pub async fn login_cookie(path: &Path, self_listen: bool) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let parsed: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| e.to_string())?;
@@ -89,7 +89,7 @@ impl ZaloBot {
             return Err("cookie rỗng".to_string());
         }
         let client = ZaloClient::new(Options {
-            self_listen: true,
+            self_listen,
             ..Default::default()
         });
         let api = client
@@ -117,6 +117,7 @@ impl ZaloBot {
         user_agent: &str,
         account_path: &Path,
         qr_path: Option<&Path>,
+        self_listen: bool,
     ) -> Result<Self, String> {
         let mut ctx = create_context(30, 685);
         let store = Arc::new(reqwest_cookie_store::CookieStoreMutex::new(
@@ -178,6 +179,6 @@ impl ZaloBot {
         .map_err(|e| e.to_string())?;
         println!("[zalo] Đã lưu cookie vào {} và cập nhật {}", cookie_path.display(), account_path.display());
         // Login tiếp bằng cookie vừa lấy để có ZaloApi.
-        Self::login_cookie(account_path).await
+        Self::login_cookie(account_path, self_listen).await
     }
 }
