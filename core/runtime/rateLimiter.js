@@ -50,7 +50,7 @@ class SlidingWindowLimiter {
   }
 
   get pruneIterator() {
-    return this._native.hasPruneCursor ? NATIVE_PRUNE_ITERATOR : null;
+    return (this._native.hasPruneCursor ?? this._native.has_prune_cursor) ? NATIVE_PRUNE_ITERATOR : null;
   }
 
   allow(key, now = Date.now()) {

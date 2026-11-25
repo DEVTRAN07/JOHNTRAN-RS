@@ -76,6 +76,12 @@ function consumeCooldown({ cooldowns, commandName, userId, cooldownMs, now = Dat
   return remaining;
 }
 
+function getCommandCooldownSize(cooldowns, commandName) {
+  if (!(cooldowns instanceof Map)) throw new TypeError("cooldowns must be a Map");
+  const manager = nativeManagers.get(cooldowns);
+  return manager ? Number(manager.commandSize(String(commandName || ""))) || 0 : 0;
+}
+
 function getNativeDiagnostics() {
   return typeof nativeCore.getCooldownManagerDiagnostics === "function"
     ? nativeCore.getCooldownManagerDiagnostics()
@@ -85,6 +91,7 @@ function getNativeDiagnostics() {
 module.exports = {
   consumeCooldown,
   pruneExpired,
+  getCommandCooldownSize,
   MAX_COOLDOWN_USERS,
   PRUNE_EVERY,
   getNativeDiagnostics

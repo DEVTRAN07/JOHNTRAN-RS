@@ -4,10 +4,11 @@ const assert = require("node:assert/strict");
 const {
   consumeCooldown,
   pruneExpired,
+  getCommandCooldownSize,
   MAX_COOLDOWN_USERS
 } = require("../core/runtime/middleware/cooldown");
 
-test("cooldown blocks repeat use and allows use after expiration", () => {
+test("Rust cooldown blocks repeat use and allows use after expiration", t => {
   const cooldowns = new Map();
   assert.equal(consumeCooldown({
     cooldowns, commandName: "ping", userId: "u1", cooldownMs: 1000, now: 100
@@ -18,9 +19,10 @@ test("cooldown blocks repeat use and allows use after expiration", () => {
   assert.equal(consumeCooldown({
     cooldowns, commandName: "ping", userId: "u1", cooldownMs: 1000, now: 1100
   }), 0);
+  assert.equal(cooldowns.size, 0, "JS Map is only an adapter identity; Rust owns live state");
 });
 
-test("expired cooldown users are removed", () => {
+test("legacy prune helper remains available for external Map maintenance", () => {
   const commandCooldowns = new Map([
     ["expired", 100],
     ["active", 950]
@@ -30,16 +32,35 @@ test("expired cooldown users are removed", () => {
   assert.equal(commandCooldowns.has("active"), true);
 });
 
-test("cooldown map never grows beyond its configured user limit", () => {
+test("Rust cooldown manager never exceeds its configured user limit", t => {
+  const diagnostics = require("../core/runtime/middleware/cooldown").getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust cooldown manager is unavailable");
+    return;
+  }
   const cooldowns = new Map();
   for (let index = 0; index < MAX_COOLDOWN_USERS + 25; index++) {
     consumeCooldown({
       cooldowns,
       commandName: "limited",
-      userId: `user-${index}`,
+      userId: "user-" + index,
       cooldownMs: 60000,
       now: 1000
     });
   }
-  assert.ok(cooldowns.get("limited").size <= MAX_COOLDOWN_USERS);
+  assert.equal(getCommandCooldownSize(cooldowns, "limited"), MAX_COOLDOWN_USERS);
+  assert.equal(consumeCooldown({
+    cooldowns,
+    commandName: "limited",
+    userId: "user-25",
+    cooldownMs: 60000,
+    now: 1001
+  }), 59999);
+  assert.equal(consumeCooldown({
+    cooldowns,
+    commandName: "limited",
+    userId: "user-24",
+    cooldownMs: 60000,
+    now: 1001
+  }), 0);
 });
