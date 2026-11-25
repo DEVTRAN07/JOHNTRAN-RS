@@ -1,0 +1,20 @@
+[package]
+name = "john-tran"
+version = "1.2.0"
+edition = "2021"
+
+[[bin]]
+name = "bridge"
+path = "src/bin/bridge.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "signal", "sync", "time", "net", "io-util", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+axum = "0.7"
+jt-zalo = { path = "../../crates/jt-zalo" }
+jt-config = { path = "../../crates/jt-config" }
+jt-router = { path = "../../crates/jt-router" }
+jt-store = { path = "../../crates/jt-store" }

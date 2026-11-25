@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: john-tran-bot
+    env: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: TZ
+        value: Asia/Ho_Chi_Minh
+      # Điền SUPABASE_URL + SUPABASE_SERVICE_KEY trong dashboard Render
+      # để bot lưu dữ liệu bền vững; không có thì bot dùng JSON store.
+    disk:
+      name: bot-data
+      mountPath: /opt/render/project/src
+      sizeGB: 1

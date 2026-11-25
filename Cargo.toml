@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+  "apps/john-tran",
+  "crates/jt-zalo",
+  "crates/jt-config",
+  "crates/jt-router",
+  "crates/jt-store",
+  "crates/jt-cache",
+  "crates/jt-music",
+  "crates/jt-media",
+  "crates/jt-canvas",
+  "crates/jt-commands",
+  "crates/jt-anti",
+  "crates/jt-games",
+]
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true

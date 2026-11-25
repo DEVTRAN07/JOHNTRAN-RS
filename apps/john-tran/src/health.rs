@@ -1,0 +1,99 @@
+// Health server tối thiểu cho Render/Koyeb: mở port ngay khi khởi động,
+// trước cả login, để platform không kill container vì không mở port.
+//   GET /health -> {"status":"ok","service":"john-tran","version":"1.2.0"}
+//   GET /        -> trang trạng thái đơn giản
+//   GET /qr     -> ảnh qr.png nếu có (để quét QR khi deploy cloud)
+// Không dùng axum để john-tran nhẹ; chỉ dùng tokio TcpListener.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+pub struct HealthState {
+    pub logged_in: AtomicBool,
+    pub login_message: tokio::sync::RwLock<String>,
+    pub qr_path: std::path::PathBuf,
+}
+
+impl HealthState {
+    pub fn new(qr_path: std::path::PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            logged_in: AtomicBool::new(false),
+            login_message: tokio::sync::RwLock::new("Đang khởi động...".to_string()),
+            qr_path,
+        })
+    }
+}
+
+pub async fn start(port: u16, state: Arc<HealthState>) {
+    let addr = format!("0.0.0.0:{port}");
+    let listener = match TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[health] không bind được {addr}: {e}");
+            return;
+        }
+    };
+    println!("[health] listening on {addr}");
+    loop {
+        let (mut socket, _) = match listener.accept().await {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let n = match socket.read(&mut buf).await {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .split('?')
+                .next()
+                .unwrap_or("/")
+                .to_string();
+            let (status, content_type, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                "/health" => {
+                    let logged_in = state.logged_in.load(Ordering::SeqCst);
+                    let msg = state.login_message.read().await.clone();
+                    let json = serde_json::json!({
+                        "status": if logged_in { "ok" } else { "starting" },
+                        "service": "john-tran",
+                        "version": "1.2.0",
+                        "logged_in": logged_in,
+                        "login_message": msg,
+                    });
+                    ("200 OK", "application/json", json.to_string().into_bytes())
+                }
+                "/qr" => match tokio::fs::read(&state.qr_path).await {
+                    Ok(bytes) => ("200 OK", "image/png", bytes),
+                    Err(_) => (
+                        "404 Not Found",
+                        "text/plain",
+                        b"QR chua co - bot dang cho login hoac da login xong".to_vec(),
+                    ),
+                },
+                _ => {
+                    let logged_in = state.logged_in.load(Ordering::SeqCst);
+                    let msg = state.login_message.read().await.clone();
+                    let html = format!(
+                        "<html><body><h1>JOHN TRAN BOT v1.2.0 (Rust)</h1><p>logged_in: {logged_in}</p><p>{msg}</p><p><a href=\"/health\">/health</a> | <a href=\"/qr\">/qr</a></p></body></html>"
+                    );
+                    ("200 OK", "text/html", html.into_bytes())
+                }
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        });
+    }
+}

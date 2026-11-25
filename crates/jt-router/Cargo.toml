@@ -1,0 +1,17 @@
+[package]
+name = "jt-router"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
+jt-config = { path = "../jt-config" }
+jt-music = { path = "../jt-music" }
+jt-store = { path = "../jt-store" }
+jt-commands = { path = "../jt-commands" }
+jt-canvas = { path = "../jt-canvas" }
+jt-zalo = { path = "../jt-zalo" }
+jt-anti = { path = "../jt-anti" }

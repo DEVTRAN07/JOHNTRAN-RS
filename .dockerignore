@@ -1,0 +1,8 @@
+.git
+target
+cookie.json
+account.json
+data/
+qr.png
+*.log
+.env
