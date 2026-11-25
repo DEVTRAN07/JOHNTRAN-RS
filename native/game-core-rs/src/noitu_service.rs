@@ -356,6 +356,127 @@ impl NoituServiceStore {
                     "token": number_field(session, "soloTurnToken", 0)
                 }))
             }
+            "solo_prepare_submission" => {
+                let expected_token = number_field(&payload, "token", -1);
+                let now = number_field(&payload, "now", 0);
+                let Some(mut session) = self.sessions.get(&thread_id).cloned() else {
+                    return Ok(json!({
+                        "ok": false, "current": false, "expired": false,
+                        "remainingMs": 0, "processing": false, "claimed": false,
+                        "code": "NO_GAME"
+                    }));
+                };
+                if session.get("status").and_then(Value::as_str) != Some("active")
+                    || session.get("mode").and_then(Value::as_str) != Some("solo_bot")
+                {
+                    return Ok(failure("NOT_SOLO_GAME", Some(&session)));
+                }
+
+                let current = number_field(&session, "soloTurnToken", 0) == expected_token
+                    && expected_token >= 0;
+                if !current {
+                    return Ok(json!({
+                        "ok": false, "current": false, "expired": false,
+                        "remainingMs": 0, "processing": false, "claimed": false,
+                        "code": "STALE_TURN"
+                    }));
+                }
+
+                let already_processing = session.get("processing").and_then(Value::as_bool).unwrap_or(false);
+                if already_processing {
+                    return Ok(json!({
+                        "ok": false, "current": true, "expired": false,
+                        "remainingMs": 0, "processing": true, "claimed": false,
+                        "code": "PROCESSING"
+                    }));
+                }
+
+                let deadline = session.get("soloTurnEndsAt").and_then(Value::as_i64)
+                    .or_else(|| payload.get("legacyEndsAt").and_then(Value::as_i64));
+                let remaining_ms = deadline
+                    .map(|deadline| deadline.saturating_sub(now).max(0))
+                    .unwrap_or(i64::MAX);
+                let expired = deadline.is_some() && remaining_ms == 0;
+                if expired {
+                    return Ok(json!({
+                        "ok": false, "current": true, "expired": true,
+                        "remainingMs": 0, "processing": false, "claimed": false,
+                        "code": "TURN_EXPIRED"
+                    }));
+                }
+
+                let uid = text_field(&payload, "uid", "");
+                let turn_uid = text_field(&session, "turnUid", "");
+                if uid.is_empty() || uid != turn_uid {
+                    return Ok(json!({
+                        "ok": false, "current": true, "expired": false,
+                        "remainingMs": remaining_ms, "processing": false, "claimed": false,
+                        "code": "NOT_TURN"
+                    }));
+                }
+
+                let raw_value = text_field(&payload, "value", "");
+                let Some(phrase) = super::parse_phrase_inner(&raw_value) else {
+                    return Ok(json!({
+                        "ok": false, "current": true, "expired": false,
+                        "remainingMs": remaining_ms, "processing": false, "claimed": false,
+                        "code": "INVALID_PHRASE"
+                    }));
+                };
+                let expected = session.get("currentPhrase")
+                    .and_then(|value| value.get("last"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if phrase.first != expected {
+                    return Ok(json!({
+                        "ok": false, "current": true, "expired": false,
+                        "remainingMs": remaining_ms, "processing": false, "claimed": false,
+                        "code": "WRONG_LINK", "expected": expected
+                    }));
+                }
+
+                let duplicate = session.get("used")
+                    .and_then(Value::as_array)
+                    .map(|values| values.iter().any(|value| {
+                        value.as_str() == Some(phrase.normalized.as_str())
+                    }))
+                    .unwrap_or(false);
+                if duplicate {
+                    return Ok(json!({
+                        "ok": false, "current": true, "expired": false,
+                        "remainingMs": remaining_ms, "processing": false, "claimed": false,
+                        "code": "DUPLICATE"
+                    }));
+                }
+
+                let wrong_attempts = number_field(&session, "soloWrongAttempts", 0)
+                    .max(number_field(&payload, "legacyWrongAttempts", 0));
+                session["processing"] = json!(true);
+                session["soloWrongAttempts"] = json!(wrong_attempts);
+                if session.get("soloTurnEndsAt").and_then(Value::as_i64).is_none() {
+                    if let Some(deadline) = payload.get("legacyEndsAt").and_then(Value::as_i64) {
+                        session["soloTurnEndsAt"] = json!(deadline);
+                    }
+                }
+                self.save(session.clone());
+                Ok(json!({
+                    "ok": true,
+                    "current": true,
+                    "expired": false,
+                    "remainingMs": remaining_ms,
+                    "processing": true,
+                    "claimed": true,
+                    "token": expected_token,
+                    "phrase": {
+                        "display": phrase.display,
+                        "normalized": phrase.normalized,
+                        "first": phrase.first,
+                        "last": phrase.last,
+                        "syllables": phrase.syllables
+                    },
+                    "session": session
+                }))
+            }
             "solo_claim_turn" => {
                 let expected_token = number_field(&payload, "token", -1);
                 let now = number_field(&payload, "now", 0);
@@ -869,6 +990,98 @@ mod tests {
         assert_eq!(expired["remainingMs"], 0);
         assert_eq!(expired["claimed"], false);
         assert_eq!(expired["processing"], false);
+    }
+
+    #[test]
+    fn solo_prepare_submission_validates_and_claims_under_one_state_transition() {
+        let mut store = NoituServiceStore::default();
+        let created = execute(&mut store, "solo_create", json!({
+            "threadId": "solo-prepare",
+            "ownerId": "human-1",
+            "ownerName": "Human",
+            "botUid": "johntran-ai:solo-prepare",
+            "randomValue": 0.0,
+            "now": 100
+        }));
+        assert_eq!(created["ok"], true);
+
+        let turn = execute(&mut store, "solo_begin_turn", json!({
+            "threadId": "solo-prepare", "now": 1_000, "durationMs": 60_000
+        }));
+        assert_eq!(turn["token"], 1);
+
+        let invalid = execute(&mut store, "solo_prepare_submission", json!({
+            "threadId": "solo-prepare", "uid": "human-1", "token": 1,
+            "value": "sinh", "now": 1_001
+        }));
+        assert_eq!(invalid["code"], "INVALID_PHRASE");
+        assert_eq!(invalid["current"], true);
+        assert_eq!(invalid["claimed"], false);
+
+        let wrong_uid = execute(&mut store, "solo_prepare_submission", json!({
+            "threadId": "solo-prepare", "uid": "other-user", "token": 1,
+            "value": "sinh viên", "now": 1_001
+        }));
+        assert_eq!(wrong_uid["code"], "NOT_TURN");
+
+        let wrong_link = execute(&mut store, "solo_prepare_submission", json!({
+            "threadId": "solo-prepare", "uid": "human-1", "token": 1,
+            "value": "hoa hồng", "now": 1_001
+        }));
+        assert_eq!(wrong_link["code"], "WRONG_LINK");
+        assert_eq!(wrong_link["expected"], "sinh");
+
+        let mut session = execute(&mut store, "get", json!({"threadId":"solo-prepare"}));
+        session["used"] = json!(["hoc sinh", "sinh vien"]);
+        execute(&mut store, "replace", json!({
+            "threadId": "solo-prepare", "session": session
+        }));
+        let duplicate = execute(&mut store, "solo_prepare_submission", json!({
+            "threadId": "solo-prepare", "uid": "human-1", "token": 1,
+            "value": "sinh viên", "now": 1_001
+        }));
+        assert_eq!(duplicate["code"], "DUPLICATE");
+
+        let mut session = execute(&mut store, "get", json!({"threadId":"solo-prepare"}));
+        session["used"] = json!(["hoc sinh"]);
+        execute(&mut store, "replace", json!({
+            "threadId": "solo-prepare", "session": session
+        }));
+        let valid = execute(&mut store, "solo_prepare_submission", json!({
+            "threadId": "solo-prepare", "uid": "human-1", "token": 1,
+            "value": "sinh viên", "now": 1_001
+        }));
+        assert_eq!(valid["ok"], true);
+        assert_eq!(valid["claimed"], true);
+        assert_eq!(valid["processing"], true);
+        assert_eq!(valid["phrase"]["display"], "sinh viên");
+        assert_eq!(valid["phrase"]["normalized"], "sinh vien");
+
+        let duplicate_claim = execute(&mut store, "solo_prepare_submission", json!({
+            "threadId": "solo-prepare", "uid": "human-1", "token": 1,
+            "value": "sinh viên", "now": 1_002
+        }));
+        assert_eq!(duplicate_claim["code"], "PROCESSING");
+        assert_eq!(duplicate_claim["claimed"], false);
+
+        let next_turn = execute(&mut store, "solo_begin_turn", json!({
+            "threadId": "solo-prepare", "now": 2_000, "durationMs": 10_000
+        }));
+        assert_eq!(next_turn["token"], 2);
+        let stale = execute(&mut store, "solo_prepare_submission", json!({
+            "threadId": "solo-prepare", "uid": "human-1", "token": 1,
+            "value": "sinh viên", "now": 2_001
+        }));
+        assert_eq!(stale["code"], "STALE_TURN");
+        assert_eq!(stale["current"], false);
+
+        let expired = execute(&mut store, "solo_prepare_submission", json!({
+            "threadId": "solo-prepare", "uid": "human-1", "token": 2,
+            "value": "sinh viên", "now": 12_000
+        }));
+        assert_eq!(expired["code"], "TURN_EXPIRED");
+        assert_eq!(expired["expired"], true);
+        assert_eq!(expired["claimed"], false);
     }
 
     #[test]

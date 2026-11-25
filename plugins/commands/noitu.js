@@ -734,42 +734,32 @@ async function handleSoloBotText({ api, event, Users, session }) {
   }
 
   const submittedAt = Date.now();
-  const phrase = noituEngine.parsePhrase(content);
-  if (!phrase) {
-    const turnState = game.checkSoloTurn(threadId, session.soloTurnToken, submittedAt);
-    if (turnState.current && turnState.expired) {
-      await finishSoloTimeout(api, event, session);
-      return true;
-    }
-    if (!turnState.current || turnState.processing) return true;
+  // Parse, validate turn/deadline, check duplicate/link, and claim under one Rust lock.
+  const prepared = game.prepareSoloSubmission(
+    threadId, uid, session.soloTurnToken, content, submittedAt
+  );
+  if (prepared.current && prepared.expired) {
+    await finishSoloTimeout(api, event, session);
+    return true;
+  }
+  if (!prepared.current || prepared.processing) return true;
+  if (prepared.code === "NOT_TURN") return true;
+  if (prepared.code === "INVALID_PHRASE") {
     if (!session.invalidPhraseNoticeSent) {
       session.invalidPhraseNoticeSent = true;
       await send(api, event, "💬 Hãy trả lời bằng một cụm từ tiếng Việt gồm 2–4 tiếng. Các cụm từ phải có nghĩa.");
     }
     return true;
   }
-
-  const expected = session.currentPhrase?.last;
-  if (phrase.first !== expected || session.used?.has(phrase.normalized)) {
-    const turnState = game.checkSoloTurn(threadId, session.soloTurnToken, submittedAt);
-    if (turnState.current && turnState.expired) {
-      await finishSoloTimeout(api, event, session);
-      return true;
-    }
-    if (!turnState.current || turnState.processing) return true;
-    if (phrase.first !== expected) {
-      return registerSoloMistake(api, event, session,
-        "Cụm từ phải bắt đầu bằng tiếng **" + expected + "**.");
-    }
+  if (prepared.code === "WRONG_LINK") {
+    return registerSoloMistake(api, event, session,
+      "Cụm từ phải bắt đầu bằng tiếng **" + prepared.expected + "**.");
+  }
+  if (prepared.code === "DUPLICATE") {
     return registerSoloMistake(api, event, session, "Cụm từ này đã được dùng rồi.");
   }
-
-  const turnState = game.claimSoloTurn(threadId, session.soloTurnToken, submittedAt);
-  if (turnState.current && turnState.expired) {
-    await finishSoloTimeout(api, event, session);
-    return true;
-  }
-  if (!turnState.claimed) return true;
+  if (!prepared.claimed || !prepared.phrase) return true;
+  const phrase = prepared.phrase;
 
   try {
     const meaning = await noituBotAI.getPhraseMeaning(phrase.display, { timeoutMs: 700 });

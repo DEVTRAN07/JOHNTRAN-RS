@@ -171,6 +171,63 @@ test("Rust Nối Từ claims a Solo turn atomically and rejects duplicate claims
 });
 
 
+
+test("Rust Nối Từ validates and atomically claims a Solo phrase in one service operation", t => {
+  const diagnostics = game.getNativeDiagnostics?.();
+  if (!diagnostics?.active) {
+    t.skip("Rust Nối Từ service addon is not built or has been explicitly disabled");
+    return;
+  }
+  const threadId = "noitu-solo-prepare-" + Date.now();
+  const created = game.createSoloSession(threadId, "human", "Human", { random: () => 0, now: 100 });
+  assert.equal(created.ok, true);
+  const turn = game.beginSoloTurn(threadId, 1_000, 60_000);
+  assert.equal(turn.token, 1);
+
+  const invalid = game.prepareSoloSubmission(threadId, "human", turn.token, "sinh", 1_001);
+  assert.equal(invalid.code, "INVALID_PHRASE");
+  assert.equal(invalid.current, true);
+  assert.equal(invalid.claimed, false);
+
+  const wrongUid = game.prepareSoloSubmission(threadId, "other", turn.token, "sinh viên", 1_001);
+  assert.equal(wrongUid.code, "NOT_TURN");
+
+  const wrongLink = game.prepareSoloSubmission(threadId, "human", turn.token, "hoa hồng", 1_001);
+  assert.equal(wrongLink.code, "WRONG_LINK");
+  assert.equal(wrongLink.expected, "sinh");
+
+  const session = game.get(threadId);
+  const nextUsed = new Set(session.used);
+  nextUsed.add("sinh vien");
+  game.update(threadId, { used: nextUsed });
+  const duplicate = game.prepareSoloSubmission(threadId, "human", turn.token, "sinh viên", 1_001);
+  assert.equal(duplicate.code, "DUPLICATE");
+
+  const restoredUsed = new Set(game.get(threadId).used);
+  restoredUsed.delete("sinh vien");
+  game.update(threadId, { used: restoredUsed });
+  const valid = game.prepareSoloSubmission(threadId, "human", turn.token, "sinh viên", 1_001);
+  assert.equal(valid.claimed, true);
+  assert.equal(valid.processing, true);
+  assert.equal(valid.phrase.normalized, "sinh vien");
+  assert.equal(game.get(threadId).processing, true);
+
+  const racing = game.prepareSoloSubmission(threadId, "human", turn.token, "sinh viên", 1_002);
+  assert.equal(racing.code, "PROCESSING");
+  assert.equal(racing.claimed, false);
+
+  const nextTurn = game.beginSoloTurn(threadId, 2_000, 10_000);
+  assert.equal(nextTurn.token, 2);
+  const stale = game.prepareSoloSubmission(threadId, "human", turn.token, "sinh viên", 2_001);
+  assert.equal(stale.code, "STALE_TURN");
+  const expired = game.prepareSoloSubmission(threadId, "human", nextTurn.token, "sinh viên", 12_000);
+  assert.equal(expired.expired, true);
+  assert.equal(expired.claimed, false);
+
+  game.stop(threadId);
+});
+
+
 test("Rust Nối Từ service creates the complete Solo session and rejects duplicate starts", t => {
   const diagnostics = game.getNativeDiagnostics?.();
   if (!diagnostics?.active) {

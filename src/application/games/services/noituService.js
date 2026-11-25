@@ -251,6 +251,30 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return response;
   }
 
+  function prepareSoloSubmission(threadId, uid, token, value, now = Date.now()) {
+    const key = String(threadId);
+    const session = get(key);
+    const legacyWrongAttempts = session?.soloWrongAttempts != null &&
+      Number.isFinite(Number(session.soloWrongAttempts))
+      ? Number(session.soloWrongAttempts)
+      : undefined;
+    const legacyEndsAt = session?.soloTurnEndsAt != null &&
+      Number.isFinite(Number(session.soloTurnEndsAt))
+      ? Number(session.soloTurnEndsAt)
+      : undefined;
+    const response = invoke("solo_prepare_submission", {
+      threadId: key,
+      uid: String(uid || ""),
+      token: Number(token),
+      value: String(value || ""),
+      now: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
+      ...(legacyWrongAttempts !== undefined ? { legacyWrongAttempts } : {}),
+      ...(legacyEndsAt !== undefined ? { legacyEndsAt } : {})
+    });
+    if (response?.session) applySession(key, response.session);
+    return response;
+  }
+
   function setSoloProcessing(threadId, processing) {
     const key = String(threadId);
     const session = get(key);
@@ -332,7 +356,7 @@ if (nativeCore.getNoituServiceDiagnostics().active) {
     return nativeCore.getNoituServiceDiagnostics();
   }
 
-  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, claimSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, addScoreToProfile, resetLeaderboardProfile, sessions, getNativeDiagnostics };
+  module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, prepareSoloSubmission, claimSoloTurn, setSoloProcessing, registerSoloMistake, rankLeaderboard, addScoreToProfile, resetLeaderboardProfile, sessions, getNativeDiagnostics };
 } else {
 "use strict";
 
@@ -486,15 +510,55 @@ function checkSoloTurn(threadId, token, now = Date.now()) {
   const session = get(threadId);
   const current = Boolean(session && session.status === "active" && session.mode === "solo_bot" &&
     Number(session.soloTurnToken) === Number(token));
-  const remainingMs = current ? Math.max(0, Number(session.soloTurnEndsAt || 0) - Number(now)) : 0;
+  const currentTime = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const hasDeadline = session?.soloTurnEndsAt != null &&
+    Number.isFinite(Number(session.soloTurnEndsAt));
+  const remainingMs = current
+    ? hasDeadline ? Math.max(0, Number(session.soloTurnEndsAt) - currentTime) : Number.MAX_SAFE_INTEGER
+    : 0;
   return {
     ok: true,
     current,
-    expired: current && remainingMs === 0,
+    expired: current && hasDeadline && remainingMs === 0,
     remainingMs,
     processing: current && Boolean(session.processing),
     token: current ? Number(session.soloTurnToken) : Number(session?.soloTurnToken || 0)
   };
+}
+function claimSoloTurn(threadId, token, now = Date.now()) {
+  const session = get(threadId);
+  const state = checkSoloTurn(threadId, token, now);
+  const claimed = state.current && !state.expired && !state.processing;
+  if (claimed) session.processing = true;
+  return {
+    ok: claimed,
+    ...state,
+    processing: state.current && (state.processing || claimed),
+    claimed,
+    session: claimed ? session : null
+  };
+}
+function prepareSoloSubmission(threadId, uid, token, value, now = Date.now()) {
+  const session = get(threadId);
+  const state = checkSoloTurn(threadId, token, now);
+  if (!state.current || state.processing || state.expired) {
+    return {
+      ...state,
+      ok: false,
+      claimed: false,
+      code: !state.current ? "STALE_TURN" : state.expired ? "TURN_EXPIRED" : "PROCESSING"
+    };
+  }
+  if (String(uid || "") !== String(session.turnUid || "")) {
+    return { ...state, ok: false, claimed: false, code: "NOT_TURN" };
+  }
+  const phrase = engine.parsePhrase(value);
+  if (!phrase) return { ...state, ok: false, claimed: false, code: "INVALID_PHRASE" };
+  const expected = String(session.currentPhrase?.last || "");
+  if (phrase.first !== expected) return { ...state, ok: false, claimed: false, code: "WRONG_LINK", expected };
+  if (session.used?.has(phrase.normalized)) return { ...state, ok: false, claimed: false, code: "DUPLICATE" };
+  session.processing = true;
+  return { ...state, ok: true, claimed: true, processing: true, phrase, session };
 }
 function setSoloProcessing(threadId, processing) {
   const session = get(threadId);
@@ -519,6 +583,6 @@ function registerSoloMistake(threadId, maxWrong = 3) {
     session
   };
 }
-module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, claimSoloTurn, setSoloProcessing, registerSoloMistake, sessions };
+module.exports = { get, start, createSoloSession, join, leave, play, pass, stop, update, beginSoloTurn, beginSoloTurnWithSchedule, getSoloTurnDeadlines, getSoloExpiryDecision, checkSoloTurn, prepareSoloSubmission, claimSoloTurn, setSoloProcessing, registerSoloMistake, sessions };
 
 }
