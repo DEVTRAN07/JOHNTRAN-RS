@@ -71,21 +71,6 @@ pub(crate) fn parse_phrase_inner(value: &str) -> Option<ParsedNoituPhrase> {
     })
 }
 
-#[napi]
-pub fn noitu_normalize_syllable(value: String) -> String {
-    normalize_syllable_inner(&value)
-}
-
-#[napi]
-pub fn noitu_normalize_phrase(value: String) -> String {
-    normalize_phrase_inner(&value)
-}
-
-#[napi]
-pub fn noitu_parse_phrase(value: String) -> Option<ParsedNoituPhrase> {
-    parse_phrase_inner(&value)
-}
-
 #[cfg(test)]
 mod noitu_tests {
     use super::*;
