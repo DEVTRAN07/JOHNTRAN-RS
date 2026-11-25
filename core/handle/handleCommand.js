@@ -24,7 +24,7 @@ const { commandLimiter } = require("../runtime/rateLimiter");
 const { evaluateCommandGateForUser, checkGroupPermissions } = require("../runtime/middleware/permissions");
 const { consumeCooldown } = require("../runtime/middleware/cooldown");
 const { dispatchCommand } = require("../runtime/dispatcher");
-const { canRunCommandInGroup, isCommandDisabled } = require("../runtime/groupBotState");
+const { canRunCommandInGroup, isCommandDisabled, canRunSensitiveCommandInGroup } = require("../runtime/groupBotState");
 const { TRIT } = require("../runtime/trit");
 
 // These built-in plugins were checked and none consume the legacy userData
@@ -169,8 +169,9 @@ async function runCommandPipeline(messageText, event = null, api = null, threadI
   // đã đăng ký làm admin group qua Panel. Ngăn trường hợp uidFrom bị giả mạo
   // (spoof) thành ID admin từ nhóm lẻ / tin riêng (đã chặn riêng ở trên).
   if (role === 2 && config.admin?.require_admin_group_for_sensitive) {
+    // File access remains async JS I/O; Rust owns the allow-list membership decision.
     const adminGroups = await readAdminGroups();
-    const isAdminGroup = Array.isArray(adminGroups) && adminGroups.includes(String(threadId));
+    const isAdminGroup = canRunSensitiveCommandInGroup(true, adminGroups, threadId);
     if (!isAdminGroup) {
       return wrappedApi.sendMessage({
         msg: "🚫 Lệnh này chỉ được dùng trong nhóm quản trị (admin group) đã đăng ký qua Panel."

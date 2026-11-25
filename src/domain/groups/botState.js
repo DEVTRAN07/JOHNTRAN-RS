@@ -99,6 +99,21 @@ function isCommandDisabled(threadInfo, commandName) {
   return value;
 }
 
+function canRunSensitiveCommandInGroup(requiresRegisteredAdminGroup, registeredAdminGroups, threadId) {
+  const registered = Array.isArray(registeredAdminGroups)
+    ? registeredAdminGroups.filter(value => typeof value === "string")
+    : [];
+  const value = requireRust("group_sensitive_command_admission", [
+    requiresRegisteredAdminGroup === true,
+    registered,
+    String(threadId)
+  ]);
+  if (typeof value !== "boolean") {
+    throw new TypeError("Rust group_sensitive_command_admission must return a boolean");
+  }
+  return value;
+}
+
 function resolveModerationSkips({
   isGroupThread = false,
   threadData = null,
@@ -201,6 +216,7 @@ module.exports = {
   resolveMessageAdmission,
   canRunCommandInGroup,
   isCommandDisabled,
+  canRunSensitiveCommandInGroup,
   resolveModerationSkips,
   resolveGameMessageRoutes,
   attachGroupBotState,

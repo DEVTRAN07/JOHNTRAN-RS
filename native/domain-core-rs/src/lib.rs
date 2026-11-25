@@ -948,6 +948,28 @@ pub fn group_is_command_disabled(
     group_is_command_disabled_inner(&disabled_commands, &command_name)
 }
 
+fn group_sensitive_command_admission_inner(
+    requires_registered_admin_group: bool,
+    registered_admin_groups: &[String],
+    thread_id: &str,
+) -> bool {
+    !requires_registered_admin_group ||
+        registered_admin_groups.iter().any(|group_id| group_id == thread_id)
+}
+
+#[napi]
+pub fn group_sensitive_command_admission(
+    requires_registered_admin_group: bool,
+    registered_admin_groups: Vec<String>,
+    thread_id: String,
+) -> bool {
+    group_sensitive_command_admission_inner(
+        requires_registered_admin_group,
+        &registered_admin_groups,
+        &thread_id,
+    )
+}
+
 fn group_game_message_routes_inner(
     has_thread_id: bool,
     is_group_thread: bool,
@@ -1471,6 +1493,17 @@ mod tests {
         assert!(!is_allowed_control_message_inner("/menu on", "/"));
         assert!(!is_allowed_control_message_inner("/bot\u{0085}on", "/"));
         assert!(!is_allowed_control_message_inner("/bot on", ""));
+    }
+
+    #[test]
+    fn sensitive_command_policy_requires_an_exact_registered_group_match() {
+        let registered = vec!["admin-group".to_string(), "secondary".to_string()];
+        assert!(group_sensitive_command_admission_inner(false, &[], "ordinary"));
+        assert!(group_sensitive_command_admission_inner(true, &registered, "admin-group"));
+        assert!(group_sensitive_command_admission_inner(true, &registered, "secondary"));
+        assert!(!group_sensitive_command_admission_inner(true, &registered, "ADMIN-GROUP"));
+        assert!(!group_sensitive_command_admission_inner(true, &registered, "unknown"));
+        assert!(!group_sensitive_command_admission_inner(true, &[], "admin-group"));
     }
 
     #[test]

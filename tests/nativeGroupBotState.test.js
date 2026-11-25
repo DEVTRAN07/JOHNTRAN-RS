@@ -103,6 +103,17 @@ test("Rust combined message admission owns both OFF and control exception decisi
   );
 });
 
+test("Rust decides the registered admin-group gate for sensitive commands", t => {
+  if (!requireGroupRust(t)) return;
+  const registered = ["admin-group", "secondary"];
+  assert.equal(groupPolicy.canRunSensitiveCommandInGroup(false, [], "ordinary"), true);
+  assert.equal(groupPolicy.canRunSensitiveCommandInGroup(true, registered, "admin-group"), true);
+  assert.equal(groupPolicy.canRunSensitiveCommandInGroup(true, registered, "secondary"), true);
+  assert.equal(groupPolicy.canRunSensitiveCommandInGroup(true, registered, "ADMIN-GROUP"), false);
+  assert.equal(groupPolicy.canRunSensitiveCommandInGroup(true, registered, "unknown"), false);
+  assert.equal(groupPolicy.canRunSensitiveCommandInGroup(true, null, "admin-group"), false);
+});
+
 test("Rust owns exact per-group disabled-command membership and the /bot exception", t => {
   if (!requireGroupRust(t)) return;
   const record = {
