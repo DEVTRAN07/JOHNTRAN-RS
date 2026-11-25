@@ -3,6 +3,7 @@
 const { ThreadType } = require("zalo-client");
 const stats = require("../../core/stats");
 const { extractMentions } = require("../../core/mentions");
+const nativeCore = require("../../native");
 
 module.exports.config = {
   name: "id",
@@ -17,15 +18,60 @@ module.exports.config = {
   dependencies: {}
 };
 
-function mentionRows(event) {
-  const mentions = Array.isArray(event?.mentions) && event.mentions.length
+function getMentions(event) {
+  return Array.isArray(event?.mentions) && event.mentions.length
     ? event.mentions
     : extractMentions(event?.data);
-  return (mentions || []).map((mention) => {
-    const uid = String(mention.uid || mention.userId || "");
-    const name = mention.displayName || mention.name || mention.dName || "";
-    return uid ? `👤 ${name ? name + " — " : ""}${uid}` : null;
-  }).filter(Boolean);
+}
+
+function commandPlan(input) {
+  const native = nativeCore.tryCommandCoreOperation?.("id_command_plan", input);
+  if (native?.used && native.value && typeof native.value === "object") {
+    return native.value;
+  }
+
+  // Compatibility fallback for environments without the Rust addon.
+  if (input.mode === "box") {
+    if (!input.isGroup) return { action: "error", message: "Lệnh này chỉ sử dụng trong nhóm." };
+    return {
+      action: "text",
+      message: "🆔 THÔNG TIN NHÓM\nTên: " + (input.groupName || "Nhóm hiện tại") +
+        "\nID nhóm: " + String(input.threadId || "")
+    };
+  }
+  if (input.mode === "mentions") {
+    const rows = (input.mentions || []).map(mention => {
+      const uid = String(mention?.uid || mention?.userId || "");
+      const name = mention?.displayName || mention?.name || mention?.dName || "";
+      return uid ? "👤 " + (name ? name + " — " : "") + uid : null;
+    }).filter(Boolean);
+    return rows.length ? { action: "text", message: ["🆔 DANH SÁCH ID", ...rows].join("\n") } : { action: "continue" };
+  }
+  if (input.mode === "phone_result") {
+    if (!input.userId) return {
+      action: "error",
+      message: "Không tìm thấy người dùng với số điện thoại \"" + input.phoneNumber + "\"."
+    };
+    return {
+      action: "send_card",
+      userId: String(input.userId),
+      phoneNumber: input.phoneNumber,
+      message: "Đã tìm thấy người dùng\nSĐT: " + input.phoneNumber + "\nID: " + input.userId
+    };
+  }
+  if (!input.args?.length) {
+    return {
+      action: "text",
+      message: "🆔 THÔNG TIN TÀI KHOẢN\nTên: " + (input.senderName || "Người dùng") +
+        "\nID: " + (input.senderId || "Không xác định")
+    };
+  }
+  return { action: "lookup_phone", phoneNumber: String(input.args[0]) };
+}
+
+function mentionRows(event) {
+  const result = commandPlan({ mode: "mentions", mentions: getMentions(event) });
+  return result.action === "text" ? result.message.split("\n").slice(1) : [];
 }
 
 module.exports.run = async ({ args = [], event, api, reply }) => {
@@ -33,7 +79,8 @@ module.exports.run = async ({ args = [], event, api, reply }) => {
 
   if (args[0]?.toLowerCase() === "box") {
     if (type !== ThreadType.Group) {
-      return reply.error("Lệnh này chỉ sử dụng trong nhóm.");
+      const result = commandPlan({ mode: "box", isGroup: false, threadId });
+      return reply.error(result.message);
     }
 
     const cached = stats.getCachedGroupInfo(threadId);
@@ -42,42 +89,49 @@ module.exports.run = async ({ args = [], event, api, reply }) => {
       void stats.warmGroupInfo(api, threadId).catch(() => {});
     }
 
-    return reply.text([
-      "🆔 THÔNG TIN NHÓM",
-      `Tên: ${group?.name || "Nhóm hiện tại"}`,
-      `ID nhóm: ${threadId}`
-    ].join("\n"));
+    const result = commandPlan({
+      mode: "box",
+      isGroup: true,
+      threadId,
+      groupName: group?.name || ""
+    });
+    return result.action === "text" ? reply.text(result.message) : reply.error(result.message);
   }
 
-  const names = mentionRows(event);
-  if (names.length) {
-    return reply.text(["🆔 DANH SÁCH ID", ...names].join("\n"));
-  }
+  const mentionResult = commandPlan({
+    mode: "mentions",
+    mentions: getMentions(event)
+  });
+  if (mentionResult.action === "text") return reply.text(mentionResult.message);
 
-  if (args.length === 0) {
-    const senderId = String(data.uidFrom || "");
-    const name = String(data.dName || data.senderName || "Người dùng");
-    return reply.text([
-      "🆔 THÔNG TIN TÀI KHOẢN",
-      `Tên: ${name}`,
-      `ID: ${senderId || "Không xác định"}`
-    ].join("\n"));
-  }
+  const result = commandPlan({
+    mode: "default",
+    args,
+    senderId: String(data.uidFrom || ""),
+    senderName: String(data.dName || data.senderName || "Người dùng")
+  });
+  if (result.action === "text") return reply.text(result.message);
+  if (result.action !== "lookup_phone") return reply.error(result.message || "Không thể xử lý lệnh ID.");
 
-  const phoneNumber = args[0];
+  const phoneNumber = result.phoneNumber;
   try {
     const userInfo = await api.findUser(phoneNumber);
-    if (!userInfo?.uid) {
-      return reply.error(`Không tìm thấy người dùng với số điện thoại "${phoneNumber}".`);
-    }
+    const phoneResult = commandPlan({
+      mode: "phone_result",
+      phoneNumber,
+      userId: userInfo?.uid == null ? "" : String(userInfo.uid)
+    });
 
-    const targetId = String(userInfo.uid);
-    await reply.success(`Đã tìm thấy người dùng\nSĐT: ${phoneNumber}\nID: ${targetId}`);
-    return api.sendCard({ userId: targetId, phoneNumber }, threadId, type);
+    if (phoneResult.action === "error") return reply.error(phoneResult.message);
+    await reply.success(phoneResult.message);
+    return api.sendCard({
+      userId: phoneResult.userId,
+      phoneNumber: phoneResult.phoneNumber
+    }, threadId, type);
   } catch (error) {
-    console.error(`Lỗi khi tìm SĐT ${phoneNumber}:`, error);
+    console.error("Lỗi khi tìm SĐT " + phoneNumber + ":", error);
     return reply.error("Có lỗi xảy ra khi tìm kiếm số điện thoại.");
   }
 };
 
-module.exports._test = { mentionRows };
+module.exports._test = { mentionRows, commandPlan };
