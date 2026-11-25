@@ -33,24 +33,23 @@ function fakeClock() {
   };
 }
 
-test("application bootstrap enables Rust game timer worker by default but honors opt-outs", () => {
+test("bootstrap cannot disable Rust game timer state; only the wake backend is configurable", () => {
   const defaultEnvironment = {};
   assert.equal(enableRustGameTimerRuntime(defaultEnvironment), true);
+  assert.equal(defaultEnvironment.JT_RUST_GAME_TIMERS, "1");
   assert.equal(defaultEnvironment.JT_RUST_GAME_TIMER_RUNTIME, "1");
 
-  const explicitNode = { JT_RUST_GAME_TIMER_RUNTIME: "0" };
-  assert.equal(enableRustGameTimerRuntime(explicitNode), false);
-  assert.equal(explicitNode.JT_RUST_GAME_TIMER_RUNTIME, "0");
-
-  const nativeDisabled = { JT_RUST_GAME_TIMERS: "0" };
-  assert.equal(enableRustGameTimerRuntime(nativeDisabled), false);
-  assert.equal(nativeDisabled.JT_RUST_GAME_TIMER_RUNTIME, undefined);
-
-  const explicitlyEnabled = {
-    JT_RUST_GAME_TIMERS: "1",
-    JT_RUST_GAME_TIMER_RUNTIME: "1"
+  const explicitNodeWake = {
+    JT_RUST_GAME_TIMERS: "0",
+    JT_RUST_GAME_TIMER_RUNTIME: "0"
   };
+  assert.equal(enableRustGameTimerRuntime(explicitNodeWake), true);
+  assert.equal(explicitNodeWake.JT_RUST_GAME_TIMERS, "1");
+  assert.equal(explicitNodeWake.JT_RUST_GAME_TIMER_RUNTIME, "0");
+
+  const explicitlyEnabled = {};
   assert.equal(enableRustGameTimerRuntime(explicitlyEnabled), true);
+  assert.equal(explicitlyEnabled.JT_RUST_GAME_TIMER_RUNTIME, "1");
 });
 
 test("Caro timer adapter dispatches only Rust-confirmed due callbacks", t => {
@@ -253,24 +252,11 @@ test("shared game timer adapter batches multiple deadlines and cancellations", t
   }
 });
 
-test("Caro timer adapter retains the Node fallback when the Rust scheduler is unavailable", () => {
-  const clock = fakeClock();
-  const calls = [];
-  const scheduler = createGameTimerScheduler({}, {
-    now: clock.now,
-    setTimeout: clock.setTimeout,
-    clearTimeout: clock.clearTimeout
-  });
-  assert.equal(scheduler.nativeEnabled, false);
-  assert.equal(scheduler.schedule("fallback", 11_500, () => calls.push("fallback")), true);
-  const handle = scheduler.timers.get("fallback");
-  assert.equal(handle.delay, 1500);
-  assert.equal(scheduler.stats().armed, 1);
-  clock.setNow(11_500);
-  handle.callback();
-  assert.deepEqual(calls, ["fallback"]);
-  assert.equal(scheduler.stats().active, 0);
-  scheduler.clear();
+test("game timer adapter refuses to start without the Rust scheduler", () => {
+  assert.throws(
+    () => createGameTimerScheduler({}, {}),
+    /Rust game timer scheduler is required/
+  );
 });
 
 const samGame = require("../src/application/games/services/samService");
