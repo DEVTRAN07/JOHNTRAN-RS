@@ -858,6 +858,17 @@ mod tests {
     }
 
     #[test]
+    fn danh_sach_admin_bo_chuoi_rong() {
+        // config.yml ship sẵn `- ""` trong admin_bot/support_bot:
+        // chuỗi rỗng phải bị lọc, không lọt vào danh sách.
+        let cfg = load_from_str(
+            "admin_bot:\n  - \"111\"\n  - \"\"\n  - \"222\"\nsupport_bot:\n  - \"\"\n",
+        );
+        assert_eq!(cfg.admin_bot, vec!["111", "222"]);
+        assert!(cfg.support_bot.is_empty());
+    }
+
+    #[test]
     fn section_lists_and_scalars() {
         let cfg = load_from_str(
             "admin_bot:\n  - \"111\"\n  - \"222\"\nprivacy:\n  allowed_hosts:\n    - example.com\n    - api.example.com\npanel:\n  token: secret\n  allowed_origins:\n    - https://a.example\nservices:\n  facebook_access_token: tok123\nmusic:\n  max_results: 10\n",

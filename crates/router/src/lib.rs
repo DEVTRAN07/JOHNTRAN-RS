@@ -16,7 +16,7 @@
 //   autokick, autodown, autosend — chạy qua AutoStep/EventStep, job
 //   spam/sticker chạy nền 1 job/nhóm (port core/serialJob.js).
 // - Lệnh tự có trong router: menu, id, upt, stats, help.
-// - Chống spam như JS: tối đa 12 lệnh / 10 giây / user.
+// - Chống spam như JS: tối đa 12 lệnh / 10 giây / user / nhóm.
 // - Thoát process (restart exit 2, update exit 3): router KHÔNG exit ngay
 //   trong handle_command vì listen.rs gửi Reply sau đó — router hẹn
 //   thoát sau 1.5s (schedule_exit) để tin nhắn kịp gửi đi như JS.
@@ -52,7 +52,7 @@ pub struct Router {
     anti_observer: Mutex<anti_observe::GroupObserver>,
     music: Mutex<MusicEngine>,
     pending_music: Mutex<HashMap<String, Pending>>,
-    spam: Mutex<HashMap<String, Vec<Instant>>>,
+    spam: Mutex<HashMap<(String, String), Vec<Instant>>>,
     started_at: Instant,
     /// ZaloBot đã login — main gắn bằng set_bot() sau khi login xong.
     /// None cho tới lúc đó; lệnh cần API Zalo trả text lỗi rõ ràng.
@@ -293,17 +293,25 @@ impl Router {
     }
 
     fn is_admin(cfg: &Config, uid: &str) -> bool {
-        cfg.admin_bot.iter().any(|x| x == uid)
+        // uid rỗng không bao giờ là admin: config.yml ship sẵn "" trong
+        // admin_bot và tin thiếu uidFrom fallback "" — so sánh bằng
+        // thuần sẽ cho "" lọt qua is_admin.
+        !uid.is_empty() && cfg.admin_bot.iter().any(|x| x == uid)
     }
 
     fn is_support(cfg: &Config, uid: &str) -> bool {
-        Self::is_admin(cfg, uid) || cfg.support_bot.iter().any(|x| x == uid)
+        !uid.is_empty()
+            && (Self::is_admin(cfg, uid)
+                || cfg.support_bot.iter().any(|x| x == uid))
     }
 
-    async fn check_spam(&self, uid: &str) -> bool {
+    async fn check_spam(&self, uid: &str, thread_id: &str) -> bool {
         let now = Instant::now();
         let mut map = self.spam.lock().await;
-        let hist = map.entry(uid.to_string()).or_default();
+        // Key theo (uid, nhóm): spam ở nhóm A không chặn lệnh ở nhóm B.
+        let hist = map
+            .entry((uid.to_string(), thread_id.to_string()))
+            .or_default();
         hist.retain(|t| now.duration_since(*t) <= SPAM_WINDOW);
         hist.push(now);
         hist.len() <= SPAM_MAX
@@ -366,7 +374,7 @@ impl Router {
                 return Reply::None;
             }
         }
-        if !self.check_spam(uid_from).await {
+        if !self.check_spam(uid_from, thread_id).await {
             return Reply::Text(
                 "⚠️ Bạn gửi lệnh quá nhanh, chờ 10 giây rồi thử lại.".to_string(),
             );
@@ -463,10 +471,23 @@ impl Router {
             "status" | "tinhtrang" | "system" => {
                 // Như status.js: chat riêng luôn bật; nhóm chỉ bật khi
                 // bot_enabled=true trong ThreadData (mặc định tắt).
-                // Tên nhóm: router không có nguồn tên nhóm (không có
-                // ZaloBot / cache group info) nên dùng tên mặc định như JS.
+                // Tên nhóm: tra thật qua get_group_info như
+                // handle_bot_status; không lấy được thì fallback
+                // "Nhóm hiện tại" như trước.
                 let group_name = if is_group {
-                    "Nhóm hiện tại".to_string()
+                    let mut name = "Nhóm hiện tại".to_string();
+                    if let Some(bot) = &bot {
+                        if let Ok(resp) =
+                            bot.get_group_info(vec![thread_id.to_string()]).await
+                        {
+                            let real =
+                                commands::syscmds::extract_group_name(&resp, thread_id);
+                            if !real.is_empty() {
+                                name = real;
+                            }
+                        }
+                    }
+                    name
                 } else {
                     "Tin nhắn riêng".to_string()
                 };
@@ -652,6 +673,76 @@ impl Router {
                     .await,
                 )
             }
+            // /theme — chọn ảnh nền Canvas (themecmd::run_theme).
+            "theme" => cmd_reply_to_reply(commands::themecmd::run_theme(&ctx).await),
+            // /welcome — xem / bật tắt chào mừng (syscmds::run_welcome).
+            "welcome" => {
+                cmd_reply_to_reply(commands::syscmds::run_welcome(&ctx).await)
+            }
+            // /topchat — bảng xếp hạng nhắn nhiều nhất hôm nay: đếm từ
+            // ThreadData (topchat_counts/topchat_date), tra tên/avatar
+            // thật cho top 10 qua get_user_info (rỗng thì dùng UID).
+            "topchat" => {
+                let mut counts: commands::syscmds::TopchatCounts =
+                    std::collections::HashMap::new();
+                let mut counts_date = String::new();
+                if let Some(td) = thread_data.as_ref() {
+                    counts_date = td.topchat_date.clone().unwrap_or_default();
+                    if let Some(map) = &td.topchat_counts {
+                        for (uid, count) in map {
+                            counts.insert(
+                                uid.clone(),
+                                commands::syscmds::TopchatMember {
+                                    uid: uid.clone(),
+                                    name: uid.clone(),
+                                    avatar: String::new(),
+                                    count: *count,
+                                },
+                            );
+                        }
+                    }
+                }
+                if !counts.is_empty() {
+                    if let Some(bot) = &bot {
+                        let mut top: Vec<&commands::syscmds::TopchatMember> =
+                            counts.values().collect();
+                        top.sort_by(|a, b| b.count.cmp(&a.count));
+                        let uids: Vec<&str> = top
+                            .iter()
+                            .take(10)
+                            .map(|m| m.uid.as_str())
+                            .collect();
+                        if let Ok(raw) = bot.get_user_info(&uids).await {
+                            for member in counts.values_mut() {
+                                if let Some(u) = commands::syscmds::pick_user_profile(
+                                    &raw, &member.uid,
+                                ) {
+                                    if !u.name.is_empty() {
+                                        member.name = u.name;
+                                    }
+                                    member.avatar = u.avatar_url;
+                                }
+                            }
+                        }
+                    }
+                }
+                let state = commands::syscmds::TopchatState {
+                    counts,
+                    counts_date,
+                    ..Default::default()
+                };
+                cmd_reply_to_reply(commands::syscmds::run_topchat(&ctx, &state).await)
+            }
+            // /jobs — trạng thái hàng đợi tác vụ (snapshot hiện chỉ có
+            // uptime thật; queue/worker/cache chưa có nguồn trong Rust
+            // nên để mặc định như JS khi queue trống).
+            "jobs" => {
+                let snapshot = commands::syscmds::JobsSnapshot {
+                    uptime_minutes: self.started_at.elapsed().as_secs() / 60,
+                    ..Default::default()
+                };
+                cmd_reply_to_reply(commands::syscmds::run_jobs(&ctx, &snapshot).await)
+            }
             // /admin quản lý danh sách admin/support (plugins/commands/admin.js).
             // Không args → thẻ hướng dẫn (RenderAdminHelpCard), đúng JS.
             "admin" => {
@@ -704,9 +795,6 @@ impl Router {
                     .await
             }
             "bot" => {
-                if !Self::is_admin(&cfg, uid_from) {
-                    return Reply::Text(ROLE_DENIED.to_string());
-                }
                 let data = self
                     .thread_store
                     .get_data(thread_id)
@@ -714,6 +802,21 @@ impl Router {
                     .unwrap_or_default();
                 let currently =
                     commands::admin::is_group_bot_enabled(data.bot_enabled);
+                // Nhóm đang OFF: /bot status của người thường im lặng
+                // hoàn toàn (không trả ROLE_DENIED) — đúng quy tắc user
+                // "OFF thì im lặng HOÀN TOÀN". Riêng /bot on của người
+                // thường vẫn giữ câu báo không có quyền như trước.
+                let first_arg = args.first().map(|s| s.as_str()).unwrap_or("");
+                if is_group
+                    && !currently
+                    && !Self::is_admin(&cfg, uid_from)
+                    && first_arg == "status"
+                {
+                    return Reply::None;
+                }
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
                 let step = commands::admin::bot_step(
                     is_group,
                     thread_id,
@@ -2697,7 +2800,13 @@ fn _dedup_hint(_: &HashSet<String>) {}
 
 /// Hẹn thoát process sau 1.5s — đủ để listen.rs gửi reply trước.
 /// Dùng cho restart (exit 2) và update (exit 3).
+/// Chỉ hẹn 1 lần: gõ /restart 2 lần không tạo 2 timer chồng nhau.
+static EXIT_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
 fn schedule_exit(code: i32) {
+    if EXIT_SCHEDULED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         std::process::exit(code);
@@ -3326,12 +3435,87 @@ mod tests {
         assert!(is_none(
             &router.handle_command("g1", true, "u1", "/upt", &fields).await
         ));
+        // …/bot status của người thường khi nhóm đang tắt cũng im lặng
+        // hoàn toàn (không trả câu từ chối quyền)…
+        assert!(is_none(
+            &router
+                .handle_command("g1", true, "u1", "/bot status", &fields)
+                .await
+        ));
         // …nhưng /bot status của admin vẫn lọt (trả thẻ hoặc text dự phòng).
         assert!(!is_none(
             &router
                 .handle_command("g1", true, "admin1", "/bot status", &fields)
                 .await
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// uid rỗng không bao giờ là admin/support, kể cả khi config.yml
+    /// ship sẵn "" trong admin_bot/support_bot.
+    #[test]
+    fn uid_rong_khong_phai_admin_support() {
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["".to_string(), "admin1".to_string()];
+        cfg.support_bot = vec!["".to_string()];
+        assert!(!Router::is_admin(&cfg, ""));
+        assert!(!Router::is_support(&cfg, ""));
+        assert!(Router::is_admin(&cfg, "admin1"));
+        assert!(!Router::is_support(&cfg, "nguoi-la"));
+    }
+
+    /// Chống spam theo (uid, nhóm): spam ở nhóm A không chặn lệnh ở nhóm B.
+    #[tokio::test]
+    async fn spam_tinh_rieng_theo_nhom() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-spam-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        for _ in 0..12 {
+            assert!(router.check_spam("u1", "g1").await);
+        }
+        assert!(!router.check_spam("u1", "g1").await);
+        // Cùng user, nhóm khác vẫn được chạy.
+        assert!(router.check_spam("u1", "g2").await);
+        // User khác, cùng nhóm vẫn được chạy.
+        assert!(router.check_spam("u2", "g1").await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 4 lệnh theme/welcome/topchat/jobs phải vào được dispatch (không
+    /// còn "Lệnh không tồn tại!") — alias cũng vậy.
+    #[tokio::test]
+    async fn bon_lenh_theme_welcome_topchat_jobs_vao_dispatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-4cmd-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi cờ bật");
+        let fields = commands::EventFields::default();
+        let is_unknown = |r: &Reply| {
+            matches!(r, Reply::Text(t) if t.contains("Lệnh không tồn tại"))
+        };
+        for cmd in [
+            "/theme", "/welcome", "/topchat", "/jobs", "/wel", "/topmsg", "/queue",
+            "/menutheme",
+        ] {
+            let r = router.handle_command("g1", true, "u1", cmd, &fields).await;
+            assert!(!is_unknown(&r), "{cmd} vẫn rớt khỏi dispatch");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
