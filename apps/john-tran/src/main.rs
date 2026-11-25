@@ -18,12 +18,333 @@ use zalo::ZaloBot;
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// --- Banner + log khởi động, chuẩn JS (utils/logger.js + printBanner) ---
+// Màu ANSI khớp mã hex của JS: warn #FFD700, error #FF0000,
+// info/mặc định #00BFFF, debug #888888. Dùng truecolor cho khớp hẳn.
+const C_RESET: &str = "\x1b[0m";
+const C_CYAN_BRIGHT: &str = "\x1b[1;96m"; // chalk.cyanBright
+const C_GREEN: &str = "\x1b[32m";
+const C_WHITE: &str = "\x1b[37m";
+const C_GRAY: &str = "\x1b[90m"; // chalk.gray
+const C_UNDERLINE: &str = "\x1b[4m";
+const C_WARN: &str = "\x1b[1;38;2;255;215;0m"; // #FFD700
+const C_ERROR: &str = "\x1b[1;38;2;255;0;0m"; // #FF0000
+const C_INFO: &str = "\x1b[1;38;2;0;191;255m"; // #00BFFF
+const C_DEBUG: &str = "\x1b[1;38;2;136;136;136m"; // #888888
+
+/// `[HH:mm:ss]` múi Asia/Ho_Chi_Minh (UTC+7, không có DST) — khớp JS (luxon).
+/// Chỉ dùng std, không cần chrono (Việt Nam luôn UTC+7).
+fn hcm_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let local = secs + 7 * 3600;
+    format!("[{:02}:{:02}:{:02}]", (local / 3600) % 24, (local / 60) % 60, local % 60)
+}
+
+/// Thay giá trị ngay sau `pat` bằng `***`, dừng ở ký tự phân cách
+/// (`&`, khoảng trắng, `"`, `'`). Dùng cho `?token=...`, `&imei=...`.
+fn mask_value_after(s: &str, pat: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find(pat) {
+        let after = &rest[idx + pat.len()..];
+        let end = after
+            .find(|c: char| c == '&' || c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(after.len());
+        out.push_str(&rest[..idx]);
+        out.push_str(pat);
+        out.push_str("***");
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `KEY=value` / `KEY: value` (khoảng trắng quanh dấu tùy ý) -> `KEY=***`.
+/// Chỉ nhận khi sau key đúng là `=`/`:` để không che chữ thường.
+fn mask_env_value(s: &str, key: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find(key) {
+        let mut pos = idx + key.len();
+        let bytes = rest.as_bytes();
+        while pos < bytes.len() && (bytes[pos] as char).is_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && (bytes[pos] == b'=' || bytes[pos] == b':') {
+            pos += 1;
+            while pos < bytes.len() && (bytes[pos] as char).is_whitespace() {
+                pos += 1;
+            }
+            let mut end = pos;
+            while end < bytes.len() {
+                let c = bytes[end] as char;
+                if c.is_whitespace() || c == ',' || c == ';' || c == '"' || c == '\'' {
+                    break;
+                }
+                end += 1;
+            }
+            out.push_str(&rest[..idx]);
+            out.push_str(key);
+            out.push_str("=***");
+            rest = &rest[end..];
+        } else {
+            out.push_str(&rest[..idx + key.len()]);
+            rest = &rest[idx + key.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `cookie: ...` / `authorization = ...` (không phân biệt hoa thường)
+/// -> che tới cuối dòng (hoặc dấu phẩy), khớp JS.
+fn mask_header_value(s: &str, key: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(idx) = lower.find(key) else {
+            break;
+        };
+        let mut pos = idx + key.len();
+        let bytes = rest.as_bytes();
+        while pos < bytes.len() && (bytes[pos] as char).is_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && (bytes[pos] == b':' || bytes[pos] == b'=') {
+            pos += 1;
+            while pos < bytes.len() && (bytes[pos] as char).is_whitespace() {
+                pos += 1;
+            }
+            let mut end = pos;
+            while end < bytes.len() && bytes[end] != b',' && bytes[end] != b'\n' && bytes[end] != b'\r'
+            {
+                end += 1;
+            }
+            out.push_str(&rest[..idx]);
+            out.push_str(&rest[idx..idx + key.len()]);
+            out.push_str(": ***");
+            rest = &rest[end..];
+        } else {
+            out.push_str(&rest[..idx + key.len()]);
+            rest = &rest[idx + key.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `Bearer <token>` (không phân biệt hoa thường) -> `Bearer ***`.
+fn mask_bearer(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(idx) = lower.find("bearer ") else {
+            break;
+        };
+        let start = idx + "bearer ".len();
+        let after = &rest[start..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(after.len());
+        out.push_str(&rest[..start]);
+        out.push_str("***");
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Google API key `AIza...` (20+ ký tự) -> `***`, khớp JS.
+fn mask_google_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find("AIza") {
+        let after = &rest[idx + 4..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(after.len());
+        if end >= 20 {
+            out.push_str(&rest[..idx]);
+            out.push_str("***");
+            rest = &after[end..];
+        } else {
+            out.push_str(&rest[..idx + 4]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Che bí mật trước khi in log, khớp JS `redact()` (utils/logger.js):
+/// token/cookie/imei trong URL, `Authorization: ...`, `Bearer ...`,
+/// `AIza...`, và các biến nhạy cảm dạng `KEY=value`.
+fn redact(input: &str) -> String {
+    let mut out = input.to_string();
+    // 1. Tham số nhạy cảm trong URL: ?key=... / &key=... -> key=***
+    const QUERY_KEYS: [&str; 13] = [
+        "st", "e", "sig", "sign", "token", "key", "apiKey", "api_key", "secret",
+        "password", "client_secret", "access_token", "imei",
+    ];
+    for key in QUERY_KEYS {
+        for sep in ['?', '&'] {
+            let pat = format!("{sep}{key}=");
+            out = mask_value_after(&out, &pat);
+        }
+    }
+    // 2. Biến nhạy cảm dạng KEY=value / KEY: value
+    const ENV_KEYS: [&str; 7] = [
+        "SUPABASE_SERVICE_KEY",
+        "JT_BRIDGE_TOKEN",
+        "JT_PANEL__TOKEN",
+        "API_KEY",
+        "SECRET_KEY",
+        "ACCESS_TOKEN",
+        "REFRESH_TOKEN",
+    ];
+    for key in ENV_KEYS {
+        out = mask_env_value(&out, key);
+    }
+    // 3. Cookie / Authorization: ... -> che tới cuối dòng
+    for key in ["cookie", "set-cookie", "authorization"] {
+        out = mask_header_value(&out, key);
+    }
+    // 4. Bearer <token> -> Bearer ***
+    out = mask_bearer(&out);
+    // 5. Google API key AIza... -> ***
+    out = mask_google_key(&out);
+    out
+}
+
+/// Logger khởi động, khớp JS `log()` (utils/logger.js):
+/// `[HH:mm:ss] » message`, màu theo cấp, redact bí mật trước khi in.
+/// Chỉ in debug khi config `logging_level: debug` hoặc `DEBUG=1`.
+struct StartupLog {
+    debug: bool,
+}
+
+impl StartupLog {
+    fn new(debug: bool) -> Self {
+        Self { debug }
+    }
+
+    fn info(&self, msg: &str) {
+        println!("{C_INFO}{} » {}{C_RESET}", hcm_timestamp(), redact(msg));
+    }
+
+    fn warn(&self, msg: &str) {
+        println!("{C_WARN}{} » {}{C_RESET}", hcm_timestamp(), redact(msg));
+    }
+
+    fn error(&self, msg: &str) {
+        eprintln!("{C_ERROR}{} » {}{C_RESET}", hcm_timestamp(), redact(msg));
+    }
+
+    fn debug(&self, msg: &str) {
+        if self.debug {
+            println!("{C_DEBUG}{} » [DEBUG] {}{C_RESET}", hcm_timestamp(), redact(msg));
+        }
+    }
+}
 
 fn banner() {
-    println!("╔══════════════════════════════════╗");
-    println!("║  JOHN TRAN BOT  v1.2.0  (Rust)   ║");
-    println!("╚══════════════════════════════════╝");
+    // Chữ ASCII "JOHN TRAN" y hệt JS printBanner (chalk.cyanBright).
+    println!("{C_CYAN_BRIGHT}");
+    println!("     ██╗ ██████╗ ██╗  ██╗███╗   ██╗    ████████╗██████╗  █████╗ ███╗   ██╗");
+    println!("     ██║██╔═══██╗██║  ██║████╗  ██║    ╚══██╔══╝██╔══██╗██╔══██╗████╗  ██║");
+    println!("     ██║██║   ██║███████║██╔██╗ ██║       ██║   ██████╔╝███████║██╔██╗ ██║");
+    println!("██   ██║██║   ██║██╔══██║██║╚██╗██║       ██║   ██╔══██╗██╔══██║██║╚██╗██║");
+    println!("╚█████╔╝╚██████╔╝██║  ██║██║ ╚████║       ██║   ██║  ██║██║  ██║██║ ╚████║");
+    println!(" ╚════╝  ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝       ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═══╝{C_RESET}");
+    println!("{C_GRAY}═══════════════════════════════════════════════════════════════════{C_RESET}");
+    println!("» {C_GREEN}Version: {C_RESET}{C_WHITE}{}{C_RESET}", env!("CARGO_PKG_VERSION"));
+    println!("» {C_GREEN}Author : {C_RESET}{C_WHITE}John Tran{C_RESET}");
+    println!("» {C_GREEN}Github : {C_RESET}{C_UNDERLINE}https://github.com/DEVTRAN07/JOHNTRAN{C_RESET}");
+    println!("{C_GRAY}═══════════════════════════════════════════════════════════════════{C_RESET}");
+    println!();
+}
+
+/// Lấy `version = "x.y.z"` trong khối `[package]` của một Cargo.toml.
+fn parse_package_version(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_package = t == "[package]";
+            continue;
+        }
+        if in_package && t.starts_with("version") {
+            let Some(eq) = t.find('=') else {
+                continue;
+            };
+            let after = t[eq + 1..].trim();
+            let after = after.strip_prefix('"').unwrap_or(after);
+            let end = after.find('"').unwrap_or(after.len());
+            let v = &after[..end];
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// So sánh semver `a.b.c` — chỉ dùng để biết bản remote có mới hơn không
+/// (tránh warn nhầm khi bản local mới hơn remote, vd trước lúc push).
+fn version_newer(remote: &str, current: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let (r, c) = (parse(remote), parse(current));
+    let n = r.len().max(c.len());
+    for i in 0..n {
+        let (rv, cv) = (r.get(i).copied().unwrap_or(0), c.get(i).copied().unwrap_or(0));
+        if rv != cv {
+            return rv > cv;
+        }
+    }
+    false
+}
+
+/// Kiểm tra version mới như JS printBanner, nhưng ở repo Rust thì đọc
+/// `apps/john-tran/Cargo.toml` trên nhánh main của JOHNTRAN-JS.
+/// Chạy nền sau banner, timeout 10s, lỗi/mất mạng thì im lặng —
+/// không bao giờ làm crash bot hay chậm khởi động.
+async fn check_new_version() {
+    let current = env!("CARGO_PKG_VERSION");
+    let url = "https://raw.githubusercontent.com/DEVTRAN07/JOHNTRAN-JS/main/apps/john-tran/Cargo.toml";
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    else {
+        return;
+    };
+    let Ok(resp) = client.get(url).send().await else {
+        return;
+    };
+    let Ok(text) = resp.text().await else {
+        return;
+    };
+    let Some(remote) = parse_package_version(&text) else {
+        return;
+    };
+    if version_newer(&remote, current) {
+        // Đúng format warn của JS: "New version: X".
+        println!(
+            "{C_WARN}{} » New version: {remote} (đang dùng {current}) — git pull để cập nhật{C_RESET}",
+            hcm_timestamp()
+        );
+    }
 }
 
 fn bridge_bin() -> PathBuf {
@@ -34,7 +355,7 @@ fn bridge_bin() -> PathBuf {
         .join("bridge")
 }
 
-fn make_store() -> Arc<Store> {
+fn make_store(log: &StartupLog) -> Arc<Store> {
     let supabase_url = std::env::var("SUPABASE_URL").unwrap_or_default();
     let supabase_key = std::env::var("SUPABASE_SERVICE_KEY")
         .or_else(|_| std::env::var("SUPABASE_ANON_KEY"))
@@ -46,23 +367,27 @@ fn make_store() -> Arc<Store> {
             .map(|v| v.to_lowercase() == "true")
             .unwrap_or(false);
     if !force_json && !supabase_url.is_empty() && !supabase_key.is_empty() {
-        println!("[db] Database: Supabase");
+        log.info("[db] Database: Supabase");
         return Arc::new(Store::new_supabase(&supabase_url, &supabase_key));
     }
     let db_file = std::env::var("JT_DB_FILE").unwrap_or_else(|_| "data/store.json".to_string());
-    println!("[db] Database: JSON store ({db_file})");
+    log.info(&format!("[db] Database: JSON store ({db_file})"));
     Arc::new(Store::new_json(&db_file))
 }
 
-async fn login_with_retry(cfg: &Config, health_state: &Arc<HealthState>) -> Result<ZaloBot, String> {
+async fn login_with_retry(
+    cfg: &Config,
+    health_state: &Arc<HealthState>,
+    log: &StartupLog,
+) -> Result<ZaloBot, String> {
     // Thử cookie trước như JS cũ.
     match ZaloBot::login_cookie(&cfg.account_file).await {
         Ok(bot) => {
-            println!("[zalo] Đã đăng nhập bằng cookie, uid={}", bot.uid);
+            log.info(&format!("[zalo] Đã đăng nhập bằng cookie, uid={}", bot.uid));
             return Ok(bot);
         }
         Err(e) => {
-            println!("[zalo] Login bằng cookie thất bại: {e}, chuyển sang QR...");
+            log.warn(&format!("[zalo] Login bằng cookie thất bại: {e}, chuyển sang QR..."));
         }
     }
     if !cfg.login_qrcode {
@@ -79,11 +404,11 @@ async fn login_with_retry(cfg: &Config, health_state: &Arc<HealthState>) -> Resu
         match ZaloBot::login_qr(&cfg.user_agent, &cfg.account_file, Some(&cfg.qrcode_path)).await
         {
             Ok(bot) => {
-                println!("[zalo] Đã đăng nhập bằng QR, uid={}", bot.uid);
+                log.info(&format!("[zalo] Đã đăng nhập bằng QR, uid={}", bot.uid));
                 return Ok(bot);
             }
             Err(e) => {
-                println!("[zalo] QR lần {attempts} thất bại: {e}");
+                log.warn(&format!("[zalo] QR lần {attempts} thất bại: {e}"));
                 if attempts >= 8 {
                     return Err(format!("QR thất bại quá 8 lần: {e}"));
                 }
@@ -98,14 +423,45 @@ async fn login_with_retry(cfg: &Config, health_state: &Arc<HealthState>) -> Resu
 async fn main() {
     tracing_subscriber::fmt::init();
     banner();
+    // Kiểm tra version mới ở nền (như JS) — lỗi/mất mạng thì im lặng.
+    tokio::spawn(check_new_version());
 
     let config_path = std::env::var("JT_CONFIG").unwrap_or_else(|_| "config.yml".to_string());
     let cfg = config::load(&config_path);
-    println!("[config] prefix={} name={} admin={} support={}",
-        cfg.prefix, cfg.name_bot, cfg.admin_bot.len(), cfg.support_bot.len());
+    // Debug chỉ in khi logging_level: debug hoặc DEBUG=1 — khớp JS.
+    let log = StartupLog::new(
+        cfg.logging_level.eq_ignore_ascii_case("debug")
+            || std::env::var("DEBUG").map(|v| v == "1").unwrap_or(false),
+    );
+    log.info(&format!(
+        "[config] prefix={} name={} admin={} support={} self_cmd={}",
+        cfg.prefix,
+        cfg.name_bot,
+        cfg.admin_bot.len(),
+        cfg.support_bot.len(),
+        cfg.allow_self_command
+    ));
     for (i, id) in cfg.admin_bot.iter().enumerate() {
-        println!("[config]  ID ADMIN {}: {}", i + 1, if id.is_empty() { "Trống" } else { id });
+        log.info(&format!(
+            "[config]  ID ADMIN {}: {}",
+            i + 1,
+            if id.is_empty() { "Trống" } else { id }
+        ));
     }
+    // Chi tiết hơn JS: JS không in số lệnh đã nạp. Số nhóm lấy từ đúng
+    // bảng menu (/menu dùng collect_menu_groups) — 10 nhóm, 64 lệnh.
+    let command_total = commands::admin::COMMAND_REGISTRY.len();
+    let group_total = commands::admin::collect_menu_groups(true, true).len();
+    log.info(&format!(
+        "[boot] Đã nạp {command_total} lệnh trong {group_total} nhóm · Rust {} · prefix {}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.prefix
+    ));
+    log.debug(&format!(
+        "[boot] config={config_path} · logging_level={} · account_file={}",
+        cfg.logging_level,
+        cfg.account_file.display()
+    ));
 
     // Health server trước login.
     let port: u16 = std::env::var("PORT")
@@ -114,16 +470,20 @@ async fn main() {
         .unwrap_or(8000);
     let health_state = HealthState::new(cfg.qrcode_path.clone());
     let health_handle = tokio::spawn(health::start(port, health_state.clone()));
+    // Chi tiết hơn JS: panel có URL mở trực tiếp (JS không in dòng này).
+    log.info(&format!(
+        "[panel] Panel quản lý: http://localhost:{port}/panel · Health: http://localhost:{port}/health"
+    ));
 
     // Bridge (canvas/image/media) nếu có binary cùng thư mục.
     let mut bridge = if bridge_bin().exists() {
         match tokio::process::Command::new(bridge_bin()).spawn() {
             Ok(child) => {
-                println!("[rust] bridge đã chạy");
+                log.info("[rust] bridge đã chạy");
                 Some(child)
             }
             Err(e) => {
-                println!("[rust] không chạy được bridge: {e}");
+                log.warn(&format!("[rust] không chạy được bridge: {e}"));
                 None
             }
         }
@@ -131,7 +491,7 @@ async fn main() {
         None
     };
 
-    let store = make_store();
+    let store = make_store(&log);
     // Panel quản lý bot (crates/panel): chung cổng health ($PORT),
     // route /panel + /panel/api/*. Token lấy từ config.yml (panel.token).
     let panel_state = panel::PanelState::new(
@@ -146,15 +506,17 @@ async fn main() {
     health_state.set_panel(panel_state.clone()).await;
     // Supabase: đợi sync xong mới xử lý tin (best-effort, như JS cũ).
     if let Err(e) = store.sync().await {
-        println!("[db] Chưa đồng bộ được database: {e} (vẫn chạy tiếp với mirror/cache)");
+        log.warn(&format!(
+            "[db] Chưa đồng bộ được database: {e} (vẫn chạy tiếp với mirror/cache)"
+        ));
     }
     let router = Arc::new(Router::new(cfg.clone(), store.clone()));
 
     // Login (cookie -> QR).
-    let bot = match login_with_retry(&cfg, &health_state).await {
+    let bot = match login_with_retry(&cfg, &health_state, &log).await {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("[zalo] Lỗi đăng nhập: {e}");
+            log.error(&format!("[zalo] Lỗi đăng nhập: {e}"));
             let mut msg = health_state.login_message.write().await;
             *msg = format!("Đăng nhập thất bại: {e}");
             health_handle.abort();
@@ -182,7 +544,7 @@ async fn main() {
         let mut msg = health_state.login_message.write().await;
         *msg = "Đã đăng nhập, đang lắng nghe tin nhắn".to_string();
     }
-    println!("[zalo] Đã đăng nhập thành công, uid={}", bot.uid);
+    log.info(&format!("[zalo] Đã đăng nhập thành công, uid={}", bot.uid));
 
     // Báo cáo kết quả /update từ lần chạy trước (nếu supervisor đã
     // ghi data/update-result.json): gửi về đúng nhóm rồi xóa file.
@@ -194,7 +556,7 @@ async fn main() {
             .send_message(&report.thread_id, &report.text, report.thread_type == 1)
             .await
         {
-            println!("[update] Không gửi được báo cáo cập nhật: {e}");
+            log.warn(&format!("[update] Không gửi được báo cáo cập nhật: {e}"));
         }
     }
 
@@ -209,6 +571,71 @@ async fn main() {
         let _ = b.kill().await;
         let _ = b.wait().await;
     }
-    println!("[rust] Shutdown complete");
+    log.info("[rust] Shutdown complete");
     exit(2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_format() {
+        let ts = hcm_timestamp();
+        assert_eq!(ts.len(), 10, "timestamp phải là [HH:mm:ss], got {ts}");
+        assert!(ts.starts_with('[') && ts.ends_with(']'));
+        assert_eq!(&ts[3..4], ":");
+        assert_eq!(&ts[6..7], ":");
+    }
+
+    #[test]
+    fn redact_secrets() {
+        // Tham số nhạy cảm trong URL -> che, tham số thường giữ nguyên.
+        assert_eq!(
+            redact("https://x.test/?token=abc123&ok=1"),
+            "https://x.test/?token=***&ok=1"
+        );
+        assert_eq!(
+            redact("https://x.test/?imei=1234567890&ok=1"),
+            "https://x.test/?imei=***&ok=1"
+        );
+        // Authorization / Bearer -> che tới cuối dòng.
+        assert_eq!(
+            redact("Authorization: Bearer abc.def.ghi"),
+            "Authorization: ***"
+        );
+        // Google API key AIza... -> che.
+        assert_eq!(
+            redact("key=AIzaSyAbcdefghij1234567890"),
+            "key=***"
+        );
+        // Văn bản thường không bị đụng.
+        assert_eq!(redact("hello world"), "hello world");
+        assert_eq!(
+            redact("[zalo] Đã đăng nhập bằng cookie, uid=123"),
+            "[zalo] Đã đăng nhập bằng cookie, uid=123"
+        );
+    }
+
+    #[test]
+    fn version_newer_cases() {
+        assert!(version_newer("4.0.1", "4.0.0"));
+        assert!(version_newer("5.0.0", "4.0.0"));
+        assert!(!version_newer("4.0.0", "4.0.0"));
+        // Remote cũ hơn local thì không warn.
+        assert!(!version_newer("1.2.0", "4.0.0"));
+        assert!(!version_newer("3.9.9", "4.0.0"));
+    }
+
+    #[test]
+    fn parse_version() {
+        let toml = "[package]\nname = \"john-tran\"\nversion = \"4.0.0\"\n";
+        assert_eq!(parse_package_version(toml).as_deref(), Some("4.0.0"));
+        // version ở section khác thì không lấy.
+        assert_eq!(
+            parse_package_version("[dependencies]\nversion = \"9.9.9\"\n"),
+            None
+        );
+        assert_eq!(parse_package_version(""), None);
+    }
 }
