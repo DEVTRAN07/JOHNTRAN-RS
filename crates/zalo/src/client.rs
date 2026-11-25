@@ -93,10 +93,9 @@ use zalo_rs::api::undo::UndoPayload;
 use zalo_rs::api::upload_attachment::{
     AttachmentSource, UploadAttachmentResponse, UploadAttachmentType,
 };
-use zalo_rs::api::{ListenOptions, ListenResponse};
 use zalo_rs::context::ContextBase;
 use zalo_rs::models::r#enum::ThreadType;
-use zalo_rs::ws::ListenerEvent;
+use zalo_rs::ws::{Listener, ListenerEvent};
 use zalo_rs::ZaloApi;
 
 pub use zalo_rs::api::{
@@ -110,6 +109,19 @@ pub use zalo_rs::ws::ListenerEvent as ZaloEvent;
 pub struct ZaloBot {
     pub(crate) api: ZaloApi,
     pub uid: String,
+    /// Giữ `Listener` của upstream sống suốt vòng đời bot.
+    ///
+    /// Upstream `zalo-rs` (`ws/mod.rs`): `Listener` giữ `stop_tx`; khi
+    /// `Listener` bị drop thì kênh stop đóng, nhánh stop trong
+    /// `connect_and_run` (`_ = stop_rx.recv()`) bắt cả `None` nên trả
+    /// `Ok(true)` → phát `Disconnected { code: 1000, reason: "stopped" }`
+    /// ngay sau khi nối. `ZaloApi::listen()` tạo `Listener` cục bộ rồi
+    /// drop ngay khi trả `rx` nên bot cũ cứ nối → ngắt → nối lại 5s
+    /// một lần, không tin nào tới được router. Vì vậy `listen()` phải
+    /// giữ `Listener` lại đây và chỉ `stop()` khi shutdown thật
+    /// (xem `stop_listen`). `pub(crate)` như `api` vì `login.rs` tạo
+    /// `ZaloBot` ở module khác.
+    pub(crate) listener: std::sync::Mutex<Option<Listener>>,
 }
 
 fn thread_type_u8(is_group: bool) -> u8 {
@@ -666,15 +678,29 @@ impl ZaloBot {
 
     /// Mở WebSocket listen, trả receiver cho caller tự xử lý event.
     /// JS cũ tự reconnect/backfill/watchdog — caller (apps/john-tran/src/listen.rs) làm phần đó.
+    ///
+    /// GIỮ `Listener` trong `self.listener`: dùng `create_listener()`
+    /// thay cho `api.listen()` — `api.listen()` tạo `Listener` cục bộ
+    /// rồi drop ngay khi trả `rx`, mà drop `Listener` là đóng kênh stop
+    /// → `Disconnected { code: 1000, reason: "stopped" }` ngay sau khi
+    /// nối (xem comment ở field `listener`). Listener cũ được thay khi
+    /// reconnect — task của nó đã kết thúc lúc vòng listen trước rớt
+    /// nên drop `stop_tx` lúc này chỉ là dọn dẹp.
     pub async fn listen(&self) -> Result<mpsc::UnboundedReceiver<ListenerEvent>, String> {
-        let resp: ListenResponse = self
-            .api
-            .listen(Some(ListenOptions {
-                retry_on_close: true,
-            }))
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(resp.rx)
+        let mut listener = self.api.create_listener().with_retry_on_close(true);
+        let rx = listener.start().map_err(|e| e.to_string())?;
+        *self.listener.lock().unwrap() = Some(listener);
+        Ok(rx)
+    }
+
+    /// Dừng listener đang giữ — chỉ gọi khi shutdown thật (SIGINT/SIGTERM
+    /// hoặc thoát sau 3 lần fail). Sau khi gọi, `listen()` mở lại
+    /// listener mới bình thường.
+    pub async fn stop_listen(&self) {
+        let listener = self.listener.lock().unwrap().take();
+        if let Some(mut l) = listener {
+            l.stop().await;
+        }
     }
 
     pub async fn send_message(
