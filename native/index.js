@@ -971,7 +971,7 @@ function trySamCalculateSettlement(room, now = Date.now()) {
 }
 
 function trySamFinishRoom(room, winnerUid, reason = "normal", now = Date.now()) {
-  if (process.env.JT_RUST_SAM_SETTLEMENT === "0" || !gameCoreNative.ok) {
+  if (!gameCoreNative.ok) {
     return { used: false, value: null };
   }
   const fn = gameCoreNative.mod.sam_finish_room || gameCoreNative.mod.samFinishRoom;
@@ -1193,7 +1193,7 @@ function getNoituAiDiagnostics() {
 }
 
 function tryNoituSessionOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_NOITU_ENGINE === "0" || !gameCoreNative.ok) {
+  if (!gameCoreNative.ok) {
     return { used: false, value: null };
   }
   const run = gameCoreNative.mod.noitu_session_operation ||

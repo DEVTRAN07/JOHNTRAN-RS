@@ -268,7 +268,7 @@ function whiteHandHighCard(hand, type) {
 
 function whiteHandCompareCards(hand, type) {
   const result = requireRust("tlmn_white_hand_compare_cards", [
-    Array.isArray(hand) ? hand : [],
+    toNativeCards(hand),
     String(type || "")
   ]);
   if (!Array.isArray(result)) throw new TypeError("Rust Tiến Lên white_hand_compare_cards không hợp lệ");
