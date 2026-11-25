@@ -61,6 +61,29 @@ shape, locale-based sorting and the Zalo-facing command/card layer are unchanged
 Rust unit tests, Node parity tests and a CI smoke test cover the single-command,
 batch and summary paths.
 
+## Command migration batch
+
+The command-facing migration now includes these Rust-owned domain operations in
+\`native/command-core-rs\`:
+
+| Command area | Rust-owned logic | Remaining JavaScript boundary |
+| --- | --- | --- |
+| \`/audit\` | nested config lookup, required/optional checks, ready/blocked summary | reads the loaded command registry |
+| \`/id\` | group/self/mention result selection, reply text, phone lookup result decision | Zalo group info, \`findUser\`, card/message sending |
+| \`/getlink\` | media priority, link kind, response composition | optional HTTP HEAD and Zalo message sending |
+| media-reply shared parser | quote attachment parsing, URL extraction, WebP, sticker/GIF classification | passing the SDK quote object into Rust |
+| 22 dedicated Anti toggles | group/admin validation decisions, bot-role gate, AI-key gate, status and persisted state patch | Zalo role lookup, storage write, existing Canvas notice |
+
+The shared media parser is used by \`/getlink\`, \`/getvd\`, \`/getvoice\`, and the
+sticker command flow. The Anti feature commands all use the single Rust planner
+through \`src/application/moderation/antiToggle.js\`; their configuration metadata
+and external effects remain compatible with the existing plugins.
+
+This is a partial command migration, not a claim that all command handlers are
+already Rust. Media download/FFmpeg work, profile lookup, Zalo API calls,
+Canvas rendering, music providers, moderation event side effects, and many
+other command workflows still need separate domain ports and replay tests.
+
 ## Migration loop
 
 1. Read the `rust-anything analyze` report and classify each unit by ownership,
