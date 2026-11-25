@@ -1062,42 +1062,50 @@ function getSamSettlementDiagnostics() {
 let textStyleLastError = null;
 
 
-let commandAuditLastError = null;
+let commandCoreLastError = null;
 
-function tryCommandAuditOperation(operation, payload = {}) {
-  if (process.env.JT_RUST_COMMAND_AUDIT === "0" || !commandParserNative.ok) {
-    return { used: false, value: null };
-  }
+function tryCommandCoreOperation(operation, payload = {}) {
+  if (!commandParserNative.ok) return { used: false, value: null };
   const run = commandParserNative.mod.command_audit_operation ||
     commandParserNative.mod.commandAuditOperation;
   if (typeof run !== "function") {
-    commandAuditLastError = "Rust command audit export is missing";
+    commandCoreLastError = "Rust command-core export is missing: " + operation;
     return { used: false, value: null };
   }
   try {
     const raw = run(String(operation || ""), JSON.stringify(payload ?? {}));
     const value = JSON.parse(String(raw));
-    commandAuditLastError = null;
+    commandCoreLastError = null;
     return { used: true, value };
   } catch (error) {
-    commandAuditLastError = String(error?.stack || error?.message || error);
+    commandCoreLastError = String(error?.stack || error?.message || error);
     return { used: false, value: null };
   }
 }
 
-function getCommandAuditDiagnostics() {
+function tryCommandAuditOperation(operation, payload = {}) {
+  if (process.env.JT_RUST_COMMAND_AUDIT === "0") return { used: false, value: null };
+  return tryCommandCoreOperation(operation, payload);
+}
+
+function getCommandCoreDiagnostics() {
   const run = commandParserNative.ok
     ? commandParserNative.mod.command_audit_operation ||
       commandParserNative.mod.commandAuditOperation
     : null;
-  const enabled = process.env.JT_RUST_COMMAND_AUDIT !== "0";
   return {
     loaded: commandParserNative.ok,
-    enabled,
-    active: enabled && typeof run === "function",
-    lastError: commandAuditLastError,
+    enabled: true,
+    active: typeof run === "function",
+    lastError: commandCoreLastError,
     loadError: commandParserNative.ok ? null : String(commandParserNative.err?.message || commandParserNative.err)
   };
+}
+
+function getCommandAuditDiagnostics() {
+  const diagnostics = getCommandCoreDiagnostics();
+  return { ...diagnostics, enabled: process.env.JT_RUST_COMMAND_AUDIT !== "0",
+    active: process.env.JT_RUST_COMMAND_AUDIT !== "0" && diagnostics.active };
 }
 
 function parseCommandFallback(messageText, prefix) {
@@ -1626,6 +1634,8 @@ const nativeApi = {
   getCommandParserDiagnostics,
   tryCommandAuditOperation,
   getCommandAuditDiagnostics,
+  tryCommandCoreOperation,
+  getCommandCoreDiagnostics,
   tryCaroCheckWinner,
   tryCaroEvaluateMove,
   tryCaroChooseAiMove,
