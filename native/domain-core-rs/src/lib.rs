@@ -4162,7 +4162,6 @@ impl NativeEventRegistryManager {
                     types.iter().any(|candidate| candidate == &event_type)
                 })
             })
-            .filter(|entry| !entry.ignore_command_messages)
             .map(|entry| entry.owner)
             .collect();
 
