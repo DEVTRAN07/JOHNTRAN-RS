@@ -281,6 +281,21 @@ impl Router {
         *self.config_path.lock().await = path;
     }
 
+    /// Đồng bộ lại observer anti trong RAM cho 1 nhóm sau khi panel
+    /// (hoặc ai đó) ghi thẳng store.set_data mà không qua
+    /// Router::save_observation_settings — panel gọi method này sau khi
+    /// toggle để GroupObserver.groups cập nhật ngay, không đợi restart.
+    /// Đọc lại state hiện tại từ store rồi ghi lại y nguyên qua
+    /// save_observation_settings (vừa cập nhật observer vừa giữ
+    /// nguyên mọi key thô nhờ set_data merge).
+    pub async fn refresh_observation(
+        &self,
+        thread_id: &str,
+    ) -> Result<(), store::StoreError> {
+        let data = self.thread_store.get_data(thread_id).await?;
+        self.save_observation_settings(thread_id, &data).await
+    }
+
     /// Config đang có hiệu lực: bản /reloadconfig (nếu có) ưu tiên hơn
     /// config lúc khởi động. Lưu ý listen.rs vẫn đọc `router.config`
     /// trực tiếp (config lúc khởi động) cho prefix/allow ở vòng ngoài —
@@ -1256,10 +1271,10 @@ impl Router {
     /// Đọc record thread dạng JSON thô (để đọc/ghi các key mà ThreadData
     /// chưa có field: `auto_kick`, `autodown`, `auto_send`,
     /// `auto_send_hour`). Thiếu record hoặc parse lỗi → object rỗng.
-    /// LƯU Ý: `ThreadStore::set_data` serialize lại ThreadData nên sẽ
-    /// LÀM MẤT các key thô này nếu gọi sau — muốn bền thì phải thêm field
-    /// vào ThreadData (store, việc sau); hiện tại các lệnh ghi cờ thô
-    /// xong không gọi set_data đè lên cùng thread trong cùng lượt.
+    /// LƯU Ý: `ThreadStore::set_data` (store::threads) merge các field
+    /// đã serialize lên JSON cũ nên không còn làm mất các key thô này
+    /// khi ghi đè — các lệnh ghi cờ thô xong vẫn an toàn dù sau đó có
+    /// lệnh khác gọi set_data cùng thread.
     async fn raw_thread_json(&self, thread_id: &str) -> serde_json::Value {
         match self.thread_store.store.get(thread_id).await {
             Ok(Some(s)) => serde_json::from_str(&s)
@@ -2398,9 +2413,12 @@ impl Router {
             }
             AdminStep::RenderBotGroupsCard => self.handle_bot_status(cfg).await,
             AdminStep::RequestUpdateThenExit { ack_text, code } => {
-                let bot_name =
-                    std::env::var("JT_BOT_NAME").unwrap_or_else(|_| "main".to_string());
-                match write_update_request(&bot_name, thread_id, is_group) {
+                // Tên bot phải khớp đúng 1 chuẩn: cfg.name_bot — main.rs
+                // đọc báo cáo update-result.json cũng bằng cfg.name_bot
+                // (update_report.rs so sánh botName, khác là bỏ qua).
+                // Trước đây router ghi env JT_BOT_NAME hoặc "main" nên
+                // báo cáo không bao giờ khớp và không được gửi về nhóm.
+                match write_update_request(&cfg.name_bot, thread_id, is_group) {
                     Ok(()) => {
                         *self.update_requested.lock().await = true;
                         schedule_exit(code);
@@ -3009,6 +3027,25 @@ fn schedule_cleanup(path: PathBuf) {
     });
 }
 
+/// Thư mục repo tuyệt đối — cùng quy tắc supervisor dùng
+/// (JT_REPO_DIR, rồi thư mục làm việc hiện tại; tương đối thì tính từ
+/// cwd). Dùng cho mọi đường dẫn file mà tiến trình khác phải đọc
+/// (update-request/result) để bot chạy từ thư mục khác repo vẫn thấy
+/// nhau. main.rs cũng dùng hàm này khi đọc báo cáo cập nhật.
+pub fn repo_dir() -> PathBuf {
+    let from_env = std::env::var("JT_REPO_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match from_env {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => cwd.join(p),
+        None => cwd,
+    }
+}
+
 /// Ghi data/update-request.json cho giám sát đọc (port từ
 /// core/runtime/updateReport.js writeUpdateRequest): ghi qua file tạm
 /// rồi rename (atomic). id dạng jt-<millis>-<pid>.
@@ -3024,8 +3061,10 @@ fn write_update_request(bot_name: &str, thread_id: &str, is_group: bool) -> Resu
         "threadType": if is_group { 1 } else { 0 },
         "createdAt": millis,
     });
-    let dir = std::path::Path::new("data");
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // Đường dẫn tuyệt đối theo repo_dir() — ghi tương đối "data/..."
+    // thì chạy bot từ thư mục khác repo supervisor sẽ không thấy file.
+    let dir = repo_dir().join("data");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".update-request.{}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(&req).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, format!("{text}\n")).map_err(|e| e.to_string())?;
@@ -3516,6 +3555,72 @@ mod tests {
             let r = router.handle_command("g1", true, "u1", cmd, &fields).await;
             assert!(!is_unknown(&r), "{cmd} vẫn rớt khỏi dispatch");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// /update ghi request đúng tên bot trong config (cfg.name_bot) và
+    /// theo đường dẫn tuyệt đối của repo — để main.rs đọc báo cáo
+    /// update-result.json khớp botName và supervisor thấy file.
+    #[test]
+    fn write_update_request_dung_ten_bot_va_duong_dan_tuyet_doi() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-updreq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(dir.join("data"));
+        std::env::set_var("JT_REPO_DIR", dir.to_str().unwrap());
+        write_update_request("ᴶᴼᴴᴺ ᵀᴿᴬᴺ", "g1", true).unwrap();
+        std::env::remove_var("JT_REPO_DIR");
+        let text =
+            std::fs::read_to_string(dir.join("data").join("update-request.json"))
+                .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v.get("botName").and_then(|x| x.as_str()), Some("ᴶᴼᴴᴺ ᵀᴿᴬᴺ"));
+        assert_eq!(v.get("threadId").and_then(|x| x.as_str()), Some("g1"));
+        assert_eq!(v.get("threadType").and_then(|x| x.as_i64()), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Panel ghi thẳng store.set_data: observer trong RAM không cập
+    /// nhật cho tới khi gọi refresh_observation — sau đó anti_link
+    /// phải bắt được link trong nhóm đó.
+    #[tokio::test]
+    async fn refresh_observation_dong_bo_observer_sau_khi_panel_ghi() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-refresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        data.anti_link = Some(true);
+        // Ghi thẳng store như panel làm (không qua router).
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .unwrap();
+        let message = |group: &str| {
+            serde_json::json!({"threadId": group, "data": {
+                "uidFrom": "sender", "msgType": "chat.text", "content": "https://example.org/private"
+            }})
+        };
+        // Chưa refresh: observer chưa biết nhóm.
+        assert!(router
+            .observe_group_message("g1", &message("g1"), "bot", 1)
+            .await
+            .is_none());
+        router.refresh_observation("g1").await.unwrap();
+        assert_eq!(
+            router
+                .observe_group_message("g1", &message("g1"), "bot", 2)
+                .await
+                .as_deref(),
+            Some("anti_link")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

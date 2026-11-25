@@ -552,7 +552,10 @@ async fn main() {
     // ghi data/update-result.json): gửi về đúng nhóm rồi xóa file.
     // Best-effort — gửi lỗi thì chỉ log, không làm hỏng boot.
     // Gọi TRƯỚC listen::serve để báo cáo gửi ngay khi bot lên.
-    let repo_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // repo_dir() (JT_REPO_DIR rồi cwd, tuyệt đối) — cùng chuẩn với
+    // router::write_update_request, để bot chạy từ thư mục khác repo
+    // vẫn đọc được file supervisor ghi.
+    let repo_dir = router::repo_dir();
     if let Some(report) = update_report::read_pending_update_report(&repo_dir, &cfg.name_bot) {
         if let Err(e) = bot
             .send_message(&report.thread_id, &report.text, report.thread_type == 1)
