@@ -1,0 +1,3 @@
+# Keep third-party vendored runtime code out of the app-owned Rust migration map.
+# The vendored Zalo SDK remains unchanged and is integrated through its existing JS adapter.
+/vendor/
