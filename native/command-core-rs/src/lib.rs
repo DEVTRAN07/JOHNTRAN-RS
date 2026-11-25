@@ -189,6 +189,278 @@ fn audit_summarize(list: &[Value]) -> Value {
     })
 }
 
+
+fn command_js_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Number(value)) => value.as_f64().map(|number| number != 0.0).unwrap_or(true),
+        Some(Value::String(value)) => !value.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn command_is_http_url(value: &str) -> bool {
+    value.get(..7).map(|prefix| prefix.eq_ignore_ascii_case("http://")).unwrap_or(false)
+        || value.get(..8).map(|prefix| prefix.eq_ignore_ascii_case("https://")).unwrap_or(false)
+}
+
+fn command_pick_url(value: &Value, keys: &[&str], depth: usize) -> Option<String> {
+    if depth > 64 { return None; }
+    let object = value.as_object()?;
+    for key in keys {
+        let Some(candidate) = object.get(*key) else { continue; };
+        if let Some(text) = candidate.as_str() {
+            if command_is_http_url(text) { return Some(text.to_string()); }
+        } else if candidate.is_object() {
+            if let Some(found) = command_pick_url(candidate, keys, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn command_js_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
+        Value::String(value) => {
+            let value = value.trim();
+            if value.is_empty() { Some(0.0) } else { value.parse::<f64>().ok() }
+        }
+        Value::Array(values) if values.is_empty() => Some(0.0),
+        Value::Array(values) if values.len() == 1 => {
+            command_js_number(&Value::String(command_js_string(&values[0])))
+        }
+        _ => None,
+    }
+}
+
+fn command_js_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::String(value) => value.clone(),
+        Value::Array(values) => values.iter().map(|value| {
+            if value.is_null() { String::new() } else { command_js_string(value) }
+        }).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".to_string(),
+    }
+}
+
+fn command_pick_num(value: &Value, keys: &[&str]) -> Option<f64> {
+    let object = value.as_object()?;
+    for key in keys {
+        let Some(candidate) = object.get(*key) else { continue; };
+        if candidate.is_null() || candidate.as_str() == Some("") { continue; }
+        return command_js_number(candidate);
+    }
+    None
+}
+
+fn command_merge_quote_payload(payload: &Value) -> Option<Value> {
+    let quote = payload.get("quote")?;
+    if !command_js_truthy(Some(quote)) { return None; }
+
+    let mut merged = serde_json::Map::new();
+    if let Some(attach) = quote.get("attach") {
+        let parsed_attach = match attach {
+            Value::String(raw) => serde_json::from_str::<Value>(raw).ok(),
+            Value::Object(_) => Some(attach.clone()),
+            _ => None,
+        };
+        if let Some(Value::Object(values)) = parsed_attach {
+            merged.extend(values);
+        }
+    }
+    if let Some(Value::Object(content)) = quote.get("content") {
+        for (key, value) in content {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Some(Value::Object(merged))
+}
+
+fn media_reply_parse_inner(payload: &Value) -> Value {
+    let Some(merged) = command_merge_quote_payload(payload) else {
+        return Value::Null;
+    };
+
+    let video = command_pick_url(&merged, &["playUrl", "videoUrl", "videoUrlV2", "mp4Url", "src", "url", "href"], 0);
+    let image = command_pick_url(&merged, &["photoUrl", "imageUrl", "normalUrl", "oriUrl", "hdUrl", "thumbUrl", "thumb", "url", "href"], 0);
+    let file = command_pick_url(&merged, &["fileUrl", "normalUrl", "file", "href", "url"], 0);
+    let thumb = command_pick_url(&merged, &["thumbUrl", "thumbnailUrl", "thumb", "previewUrl"], 0);
+
+    let mut webp_url = None;
+    if let Some(webp) = merged.get("webp") {
+        match webp {
+            Value::String(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    let candidate = if let Some(text) = parsed.as_str() {
+                        Some(text.to_string())
+                    } else {
+                        parsed.get("url").and_then(Value::as_str).map(str::to_string)
+                    };
+                    if let Some(candidate) = candidate.filter(|candidate| command_is_http_url(candidate)) {
+                        webp_url = Some(candidate);
+                    }
+                } else if command_is_http_url(trimmed) {
+                    webp_url = Some(trimmed.to_string());
+                }
+            }
+            Value::Object(object) => {
+                if let Some(candidate) = object.get("url").and_then(Value::as_str) {
+                    if command_is_http_url(candidate) {
+                        webp_url = Some(candidate.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let sticker_id = command_pick_num(&merged, &["stickerId", "id", "sId"]);
+    let category_id = command_pick_num(&merged, &["cateId", "cate", "catId"]);
+    let sticker_type = command_pick_num(&merged, &["stickerType", "stype", "type"]).unwrap_or(0.0);
+    let has_sticker = sticker_id.is_some() && category_id.map(|value| value > 0.0).unwrap_or(false);
+
+    let content = payload.get("quote").and_then(|quote| quote.get("content"));
+    let quote = payload.get("quote");
+    let text_value = quote.and_then(|value| value.get("msg"))
+        .filter(|value| command_js_truthy(Some(value)))
+        .or_else(|| content.and_then(|value| value.get("title")).filter(|value| command_js_truthy(Some(value))))
+        .or_else(|| quote.and_then(|value| value.get("fromD")).filter(|value| command_js_truthy(Some(value))));
+    let text_value = text_value.map(command_js_string).unwrap_or_default().trim().to_string();
+
+    let ext = command_pick_url(&merged, &["ext", "fileExt", "extension"], 0);
+    let gif_from_ext = ext.as_deref().map(|value| value.to_ascii_lowercase().contains("gif")).unwrap_or(false);
+    let gif_from_media = [&video, &image, &file].iter().any(|value| {
+        value.as_deref().map(|url| {
+            let path = url.split('?').next().unwrap_or(url);
+            path.to_ascii_lowercase().ends_with(".gif")
+        }).unwrap_or(false)
+    });
+
+    let sticker = if has_sticker {
+        json!({
+            "id": sticker_id.unwrap_or(0.0),
+            "cateId": category_id.unwrap_or(0.0),
+            "type": sticker_type
+        })
+    } else {
+        Value::Null
+    };
+
+    json!({
+        "video": video,
+        "image": image,
+        "file": file,
+        "thumb": thumb,
+        "webpUrl": webp_url,
+        "sticker": sticker,
+        "isSticker": has_sticker,
+        "isGif": gif_from_ext || gif_from_media,
+        "text": text_value,
+        "ext": ext
+    })
+}
+
+fn getlink_command_plan(input: &Value) -> Value {
+    let media = input.get("media");
+    if !media.map(|value| !value.is_null()).unwrap_or(false) {
+        return json!({
+            "action": "error",
+            "message": "❌ Hãy reply tin nhắn cần lấy link rồi gõ /getlink"
+        });
+    }
+
+    let video = media.and_then(|value| value.get("video")).and_then(Value::as_str);
+    let image = media.and_then(|value| value.get("image")).and_then(Value::as_str);
+    let file = media.and_then(|value| value.get("file")).and_then(Value::as_str);
+    let selected = video.or(image).or(file);
+    let Some(url) = selected else {
+        return json!({
+            "action": "error",
+            "message": "❌ Tin được reply không chứa file.\nHãy reply đúng tin ảnh/video/GIF/sticker rồi gõ lại lệnh."
+        });
+    };
+
+    let kind = if video.is_some() { "🎬 Video" } else if image.is_some() { "🖼️ Ảnh" } else { "📎 File" };
+    let note = if input.get("linkAlive").and_then(Value::as_bool).unwrap_or(false) { "✅ Link sống" } else { "" };
+    json!({
+        "action": "send",
+        "url": url,
+        "kind": kind,
+        "message": format!("🔗 {kind}\n━━━━━━━━━━\n{url}\n━━━━━━━━━━\n{note}")
+    })
+}
+
+fn id_command_plan(input: &Value) -> Value {
+    let mode = input.get("mode").and_then(Value::as_str).unwrap_or("default");
+    let thread_id = input.get("threadId").map(command_js_string).unwrap_or_default();
+    match mode {
+        "box" => {
+            if input.get("isGroup").and_then(Value::as_bool) != Some(true) {
+                return json!({"action":"error","message":"Lệnh này chỉ sử dụng trong nhóm."});
+            }
+            let name = input.get("groupName").and_then(Value::as_str)
+                .filter(|value| !value.is_empty()).unwrap_or("Nhóm hiện tại");
+            json!({"action":"text","message":format!("🆔 THÔNG TIN NHÓM\nTên: {name}\nID nhóm: {thread_id}")})
+        }
+        "mentions" => {
+            let mut rows = Vec::new();
+            if let Some(mentions) = input.get("mentions").and_then(Value::as_array) {
+                for mention in mentions {
+                    let uid = mention.get("uid").or_else(|| mention.get("userId"))
+                        .filter(|value| command_js_truthy(Some(value)))
+                        .map(command_js_string).unwrap_or_default();
+                    if uid.is_empty() { continue; }
+                    let name = ["displayName", "name", "dName"].iter()
+                        .find_map(|key| mention.get(*key).filter(|value| command_js_truthy(Some(value))).map(command_js_string))
+                        .unwrap_or_default();
+                    rows.push(if name.is_empty() { format!("👤 {uid}") } else { format!("👤 {name} — {uid}") });
+                }
+            }
+            if !rows.is_empty() {
+                let mut lines = vec!["🆔 DANH SÁCH ID".to_string()];
+                lines.extend(rows);
+                return json!({"action":"text","message":lines.join("\n")});
+            }
+            json!({"action":"continue"})
+        }
+        "default" => {
+            let args = input.get("args").and_then(Value::as_array).cloned().unwrap_or_default();
+            if args.is_empty() {
+                let sender_id = input.get("senderId").and_then(Value::as_str).unwrap_or("");
+                let name = input.get("senderName").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or("Người dùng");
+                return json!({
+                    "action":"text",
+                    "message":format!("🆔 THÔNG TIN TÀI KHOẢN\nTên: {name}\nID: {}", if sender_id.is_empty() { "Không xác định" } else { sender_id })
+                });
+            }
+            let phone = args.first().map(command_js_string).unwrap_or_default();
+            json!({"action":"lookup_phone","phoneNumber":phone})
+        }
+        "phone_result" => {
+            let phone = input.get("phoneNumber").and_then(Value::as_str).unwrap_or("");
+            let user_id = input.get("userId").and_then(Value::as_str).unwrap_or("");
+            if user_id.is_empty() {
+                return json!({"action":"error","message":format!("Không tìm thấy người dùng với số điện thoại \"{phone}\".")});
+            }
+            json!({
+                "action":"send_card",
+                "userId":user_id,
+                "phoneNumber":phone,
+                "message":format!("Đã tìm thấy người dùng\nSĐT: {phone}\nID: {user_id}")
+            })
+        }
+        _ => json!({"action":"error","message":"Không xác định được thao tác lệnh ID."})
+    }
+}
+
 /// Batch configuration audit. One N-API crossing handles every loaded command,
 /// keeping the JavaScript layer as a thin adapter and preserving its public shape.
 #[napi]
@@ -208,6 +480,9 @@ pub fn command_audit_operation(operation: String, payload: String) -> Result<Str
             let list = input.as_array().map(Vec::as_slice).unwrap_or(&[]);
             audit_summarize(list)
         }
+        "media_reply_parse_quote" => media_reply_parse_inner(&input),
+        "getlink_command_plan" => getlink_command_plan(&input),
+        "id_command_plan" => id_command_plan(&input),
         _ => return Err(napi::Error::from_reason(format!("unsupported command audit operation: {operation}"))),
     };
 
