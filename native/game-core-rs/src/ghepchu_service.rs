@@ -231,8 +231,13 @@ fn suggestion_prefixes_json() -> Value {
 }
 
 fn select_suggestion_prefixes(payload: &Value) -> Result<Value, String> {
+    // Preserve source order while eliminating duplicate prefixes before shuffle.
+    let mut seen = HashSet::with_capacity(SUGGESTION_PREFIXES.len());
     let mut prefixes: Vec<String> = SUGGESTION_PREFIXES.iter()
-        .map(|prefix| (*prefix).to_string())
+        .filter_map(|prefix| {
+            let value = (*prefix).to_string();
+            if seen.insert(value.clone()) { Some(value) } else { None }
+        })
         .collect();
     let samples = payload.get("samples").and_then(Value::as_array);
     let mut sample_index = 0usize;
