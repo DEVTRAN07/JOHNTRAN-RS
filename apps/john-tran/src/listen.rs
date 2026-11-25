@@ -206,6 +206,34 @@ fn is_self_message(raw: &serde_json::Value, sender: &str, bot: &str) -> bool {
             .into_iter().flatten().any(|v| v.as_bool() == Some(true))
 }
 
+/// Tóm tắt 1 dòng shape của event (keys top-level + có groupMsgs không)
+/// để log khi parse rớt — chỉ dùng cho chẩn đoán, không in nội dung tin.
+fn event_keys_summary(event: &ListenerEvent) -> String {
+    let raw = match event {
+        ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
+        _ => return "event không phải tin nhắn".to_string(),
+    };
+    let mut keys: Vec<&str> = raw
+        .as_object()
+        .map(|o| o.keys().map(|k| k.as_str()).collect())
+        .unwrap_or_default();
+    keys.truncate(8);
+    let batch = match raw
+        .get("groupMsgs")
+        .or_else(|| raw.pointer("/data/groupMsgs"))
+    {
+        Some(v) if v.is_array() => {
+            format!("groupMsgs[{}]", v.as_array().map(|a| a.len()).unwrap_or(0))
+        }
+        Some(v) => format!(
+            "groupMsgs={}",
+            if v.is_null() { "null" } else { "không phải mảng" }
+        ),
+        None => "không có groupMsgs".to_string(),
+    };
+    format!("keys=[{}] {batch}", keys.join(","))
+}
+
 /// Chu kỳ flush đếm topchat (ms) — khớp JS `DEFAULT_FLUSH_DELAY_MS`
 /// trong `plugins/events/topchatCounter.js` (2.5s, env
 /// `JT_TOPCHAT_FLUSH_MS` ghi đè, kẹp 100–10000ms).
@@ -356,20 +384,39 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                         | ListenerEvent::GroupMessage(_)) => {
                             got_event = true;
                             let received = Instant::now();
-                            for event in expand_group_messages(message, &bot.uid) {
+                            let expanded = expand_group_messages(message, &bot.uid);
+                            if expanded.is_empty() {
+                                // Frame tới nhưng không tách được tin nào —
+                                // log 1 dòng để chẩn đoán (vd /bot on không
+                                // phản hồi), không đếm vào panel.
+                                println!("[listen] event tới nhưng không tách được tin nào");
+                            }
+                            for event in expanded {
                                 let Some((thread_id, uid_from, text, is_group, cli_msg_id)) =
-                                    parse_message_event(&event) else { continue };
+                                    parse_message_event(&event) else {
+                                    // Parse rớt = shape frame lạ — in keys để
+                                    // biết dạng frame nào đang tới.
+                                    println!(
+                                        "[listen] bỏ qua event không parse được: {}",
+                                        event_keys_summary(&event)
+                                    );
+                                    continue;
+                                };
                                 let raw = match &event {
                                     ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
                                     _ => continue,
                                 };
                                 let is_self = is_self_message(raw, &uid_from, &bot.uid);
                                 if is_self && !cfg.zalo_client_config.self_listen {
+                                    println!(
+                                        "[listen] bỏ qua tin self (self_listen=false) từ {uid_from} trong nhóm {thread_id}"
+                                    );
                                     continue;
                                 }
                                 if let Some(id) = message_id(raw, &uid_from, cli_msg_id) {
                                     let key = (is_group, thread_id.clone(), id);
                                     if !processed.insert(key.clone()) {
+                                        tracing::debug!(target: "listen", thread = %thread_id, "bỏ qua tin trùng (dedup)");
                                         continue;
                                     }
                                     insertion_order.push_back(key);

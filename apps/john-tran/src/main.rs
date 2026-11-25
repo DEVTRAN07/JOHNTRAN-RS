@@ -435,12 +435,13 @@ async fn main() {
             || std::env::var("DEBUG").map(|v| v == "1").unwrap_or(false),
     );
     log.info(&format!(
-        "[config] prefix={} name={} admin={} support={} self_cmd={}",
+        "[config] prefix={} name={} admin={} support={} self_cmd={} self_listen={}",
         cfg.prefix,
         cfg.name_bot,
         cfg.admin_bot.len(),
         cfg.support_bot.len(),
-        cfg.allow_self_command
+        cfg.allow_self_command,
+        cfg.zalo_client_config.self_listen
     ));
     for (i, id) in cfg.admin_bot.iter().enumerate() {
         log.info(&format!(

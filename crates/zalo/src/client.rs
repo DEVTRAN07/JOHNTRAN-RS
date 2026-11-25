@@ -1327,20 +1327,29 @@ impl ZaloBot {
 /// SDK trả nguyên frame 521; mỗi phần tử `groupMsgs` có nhóm riêng ở `idTo`.
 pub fn expand_group_messages(event: ListenerEvent, bot_id: &str) -> Vec<ListenerEvent> {
     let ListenerEvent::GroupMessage(mut raw) = event else { return vec![event] };
-    let batch = if raw.get("groupMsgs").is_some() {
-        raw.get_mut("groupMsgs")
-    } else {
-        raw.pointer_mut("/data/groupMsgs")
-    };
-    let rows = match batch {
-        Some(Value::Array(rows)) => std::mem::take(rows),
-        Some(_) => return vec![],
-        None => {
-            if raw.get("idTo").is_none() || raw.get("threadId").is_some() {
-                return vec![ListenerEvent::GroupMessage(raw)];
-            }
-            vec![raw]
+    // Batch 521: groupMsgs là mảng — ở top-level hoặc lồng dưới data.
+    // groupMsgs có nhưng KHÔNG phải mảng (vd null) thì không phải batch:
+    // xử lý như 1 tin đơn bên dưới, KHÔNG vứt cả event (trước đây trả
+    // vec![] làm tin nhóm "biến mất" lặng lẽ, panel đếm 0).
+    let has_batch = matches!(
+        raw.get("groupMsgs")
+            .or_else(|| raw.pointer("/data/groupMsgs")),
+        Some(Value::Array(_))
+    );
+    let rows: Vec<Value> = if has_batch {
+        let batch = if raw.get("groupMsgs").is_some() {
+            raw.get_mut("groupMsgs")
+        } else {
+            raw.pointer_mut("/data/groupMsgs")
+        };
+        match batch {
+            Some(Value::Array(rows)) => std::mem::take(rows),
+            _ => vec![],
         }
+    } else if raw.get("idTo").is_none() || raw.get("threadId").is_some() {
+        return vec![ListenerEvent::GroupMessage(raw)];
+    } else {
+        vec![raw]
     };
     fn id(value: &Value) -> Option<String> {
         match value {
@@ -1377,26 +1386,38 @@ pub fn parse_message_event(event: &ListenerEvent) -> Option<(String, String, Str
         _ => return None,
     };
     let (v, is_group) = value;
+    // ID Zalo có thể là chuỗi hoặc số (u64) tùy frame — nhận cả hai.
+    fn id_str(x: &Value) -> Option<String> {
+        match x {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Number(n) if n.is_u64() => Some(n.to_string()),
+            _ => None,
+        }
+    }
     // Payload có thể là { threadId, data: { content, uidFrom, cliMsgId, ... } }
     // hoặc phẳng hơn; thử cả hai dạng.
+    // Nhóm: id nhóm nằm ở `idTo` (zca-js GroupMessage: threadId = data.idTo).
+    // Tin nhóm không qua expand (frame đơn/mixed, chỉ có idTo mà không có
+    // threadId) trước đây rớt ở đây vì parse chỉ tìm threadId.
     let thread_id = v
         .get("threadId")
-        .and_then(|x| x.as_str())
-        .or_else(|| v.get("thread_id").and_then(|x| x.as_str()))
+        .and_then(id_str)
+        .or_else(|| v.get("thread_id").and_then(id_str))
         .or_else(|| {
             v.get("data")
                 .and_then(|d| d.get("threadId"))
-                .and_then(|x| x.as_str())
+                .and_then(id_str)
         })
-        .unwrap_or("")
-        .to_string();
+        .or_else(|| v.get("idTo").and_then(id_str))
+        .or_else(|| v.get("data").and_then(|d| d.get("idTo")).and_then(id_str))
+        .unwrap_or_default();
     let data = v.get("data").unwrap_or(v);
     let uid_from = data
         .get("uidFrom")
-        .and_then(|x| x.as_str())
-        .or_else(|| data.get("uid_from").and_then(|x| x.as_str()))
-        .unwrap_or("")
-        .to_string();
+        .and_then(id_str)
+        .or_else(|| data.get("uid_from").and_then(id_str))
+        .or_else(|| v.get("uidFrom").and_then(id_str))
+        .unwrap_or_default();
     let content = data.get("content");
     let text = match content {
         Some(Value::String(s)) => s.clone(),
@@ -1407,10 +1428,7 @@ pub fn parse_message_event(event: &ListenerEvent) -> Option<(String, String, Str
             .to_string(),
         _ => String::new(),
     };
-    let cli_msg_id = data
-        .get("cliMsgId")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
+    let cli_msg_id = data.get("cliMsgId").and_then(id_str);
     if thread_id.is_empty() {
         return None;
     }
@@ -2051,5 +2069,75 @@ mod tests {
         assert!(!is_zalo_media_url("https://zdn.vn.evil.com/a.jpg"));
         assert!(!is_zalo_media_url("ftp://cdn.zdn.vn/a.jpg"));
         assert!(!is_zalo_media_url(""));
+    }
+
+    // Hồi quy: tin nhóm của chính acc bot (uidFrom "0") trong frame 521
+    // batch lồng dưới data phải đi qua expand + parse đầy đủ (đây là
+    // đường tin /bot on thật đi qua khi user gõ lệnh bằng acc bot).
+    #[test]
+    fn group_self_message_in_nested_batch_parses() {
+        let batch = ListenerEvent::GroupMessage(serde_json::json!({"data": {"groupMsgs": [
+            {"idTo": "group-1", "uidFrom": "0", "content": "/bot on", "cliMsgId": "7", "msgId": "9"}
+        ]}}));
+        let expanded = expand_group_messages(batch, "bot-uid");
+        assert_eq!(expanded.len(), 1);
+        let (thread, sender, text, is_group, cli) =
+            parse_message_event(&expanded[0]).expect("tin self batch phải parse được");
+        assert_eq!(thread, "group-1");
+        assert_eq!(sender, "bot-uid");
+        assert_eq!(text, "/bot on");
+        assert!(is_group);
+        assert_eq!(cli.as_deref(), Some("7"));
+    }
+
+    // Hồi quy: frame nhóm đơn/mixed chỉ có idTo (không có threadId) vẫn
+    // phải parse được — zca-js GroupMessage lấy threadId = data.idTo.
+    // Trước đây parse chỉ tìm threadId nên tin dạng này rớt lặng lẽ.
+    #[test]
+    fn group_single_message_with_only_id_to_parses() {
+        let single = ListenerEvent::GroupMessage(serde_json::json!({"data": {
+            "idTo": "group-2", "uidFrom": "0", "content": "/bot on"
+        }}));
+        let expanded = expand_group_messages(single, "bot-uid");
+        assert_eq!(expanded.len(), 1);
+        let (thread, sender, text, is_group, _) =
+            parse_message_event(&expanded[0]).expect("tin đơn có idTo phải parse được");
+        assert_eq!(thread, "group-2");
+        assert_eq!(sender, "0");
+        assert_eq!(text, "/bot on");
+        assert!(is_group);
+    }
+
+    // Hồi quy: groupMsgs có nhưng không phải mảng (vd null) thì frame
+    // không bị vứt cả — expand trả lại event gốc để parse xử lý tiếp.
+    #[test]
+    fn group_msgs_non_array_falls_through_instead_of_dropping() {
+        let event = ListenerEvent::GroupMessage(serde_json::json!({
+            "threadId": "group-3",
+            "data": {"groupMsgs": null, "uidFrom": "user-1", "content": "hi"}
+        }));
+        let expanded = expand_group_messages(event, "bot-uid");
+        assert_eq!(expanded.len(), 1);
+        let (thread, sender, text, is_group, _) =
+            parse_message_event(&expanded[0]).expect("tin sau groupMsgs null phải parse được");
+        assert_eq!(thread, "group-3");
+        assert_eq!(sender, "user-1");
+        assert_eq!(text, "hi");
+        assert!(is_group);
+    }
+
+    // Hồi quy: id nhóm / người gửi dạng số (u64) cũng parse được.
+    #[test]
+    fn group_message_numeric_ids_parse() {
+        let event = ListenerEvent::GroupMessage(serde_json::json!({
+            "threadId": 123456789012345678u64,
+            "data": {"uidFrom": 418669971689260834u64, "content": "/bot on"}
+        }));
+        let (thread, sender, text, is_group, _) =
+            parse_message_event(&event).expect("id dạng số phải parse được");
+        assert_eq!(thread, "123456789012345678");
+        assert_eq!(sender, "418669971689260834");
+        assert_eq!(text, "/bot on");
+        assert!(is_group);
     }
 }
