@@ -48,6 +48,6 @@ test("Nối Từ text operations are provided by Rust", t => {
   ]);
   assert.equal(engine.normalizePhrase(phrases[0]), "vien chuc");
   assert.equal(engine.parsePhrase("ĐIỆN-thoại").normalized, "dien thoai");
-  assert.equal(engine.parsePhrase("sinh").normalized, undefined);
+  assert.equal(engine.parsePhrase("sinh"), null);
   assert.equal(engine.parsePhrase("猫 猫"), null);
 });

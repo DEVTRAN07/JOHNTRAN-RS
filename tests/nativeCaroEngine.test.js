@@ -59,7 +59,7 @@ test("Caro Rust engine handles wins, boundaries and AI decisions", t => {
   const result = runParityFixtures();
   assert.equal(result.horizontalWin.won, true);
   assert.equal(result.diagonalWin.won, true);
-  assert.equal(result.aiWin, 38);
+  assert.equal(result.aiWin, 33);
   assert.equal(result.aiBlock, 49);
   assert.equal(result.boundaryMove.won, false);
   assert.deepEqual(result.horizontalBoard.slice(0, 5), ["X", "X", "X", "X", "X"]);

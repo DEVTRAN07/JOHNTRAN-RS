@@ -75,7 +75,7 @@ function toNativeCard(card) {
 }
 
 function toNativeCards(cards) {
-  return (toNativeCards(cards)).map(toNativeCard);
+  return (Array.isArray(cards) ? cards : []).map(toNativeCard);
 }
 
 function toNativeCombo(combo) {
@@ -226,7 +226,7 @@ function validatePlay(hand, inputCards, currentCombo = null, options = {}) {
 
 function tryChooseAiMove(hand, currentCombo = null, passed = false, quick = false) {
   const value = requireRust("tlmn_choose_ai_move", [
-    Array.isArray(hand) ? hand : [],
+    toNativeCards(hand),
     toNativeCombo(currentCombo),
     Boolean(passed),
     Boolean(quick)
@@ -247,7 +247,7 @@ function tryChooseAiMove(hand, currentCombo = null, passed = false, quick = fals
 
 function removeCards(hand, playedCards) {
   const cards = requireRust("tlmn_remove_cards", [
-    Array.isArray(hand) ? hand : [],
+    toNativeCards(hand),
     toNativeCards(playedCards)
   ]);
   if (!Array.isArray(cards)) throw new TypeError("Rust Tiến Lên remove_cards không hợp lệ");
@@ -255,13 +255,13 @@ function removeCards(hand, playedCards) {
 }
 
 function detectWhiteHand(hand) {
-  const result = requireRust("tlmn_detect_white_hand", [Array.isArray(hand) ? hand : []]);
+  const result = requireRust("tlmn_detect_white_hand", [toNativeCards(hand)]);
   return result == null ? null : String(result);
 }
 
 function whiteHandHighCard(hand, type) {
   return requireRust("tlmn_white_hand_high_card", [
-    Array.isArray(hand) ? hand : [],
+    toNativeCards(hand),
     String(type || "")
   ]);
 }
@@ -295,7 +295,7 @@ function cardLabel(card) {
 }
 
 function formatCards(cards) {
-  return String(requireRust("tlmn_format_cards", [Array.isArray(cards) ? cards : []]));
+  return String(requireRust("tlmn_format_cards", [toNativeCards(cards)]));
 }
 
 module.exports = {
