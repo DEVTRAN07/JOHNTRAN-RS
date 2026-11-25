@@ -438,6 +438,13 @@ fn shuffle_puzzle_letters_once(
         sample_index += 1;
     }
 
+    // A deterministic injected random source can repeatedly produce the
+    // identity permutation. Rotate in Rust so the puzzle never reveals
+    // the answer's original letter order.
+    if shuffled.len() > 1 && shuffled == letters {
+        shuffled.rotate_left(1);
+    }
+
     Ok(shuffled)
 }
 
@@ -1048,6 +1055,18 @@ mod tests {
 
     #[test]
     fn shuffles_puzzle_letters_with_javascript_supplied_random_samples() {
+        let original = vec!["T", "r", "í", "T", "u", "ệ"];
+        let identity_samples = vec![json!(1.0); original.len() - 1];
+        let forced = shuffle_puzzle_letters_once(
+            &original.iter().map(|value| value.to_string()).collect::<Vec<_>>(),
+            Some(&identity_samples)
+        ).unwrap();
+        assert_ne!(forced, original.iter().map(|value| value.to_string()).collect::<Vec<_>>());
+        let mut forced_sorted = forced.clone();
+        forced_sorted.sort();
+        let mut expected_sorted = original.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        expected_sorted.sort();
+        assert_eq!(forced_sorted, expected_sorted);
         let mut store = GhepchuServiceStore::default();
         let result = store.execute("shuffle_once", json!({
             "letters":["T", "r", "í", "T", "u", "ệ"],
