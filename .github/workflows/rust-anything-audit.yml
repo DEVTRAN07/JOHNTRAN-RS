@@ -1,0 +1,63 @@
+name: Rust Anything Migration Audit
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".ignore"
+      - "core/**"
+      - "plugins/**"
+      - "utils/**"
+      - "native/**"
+      - "rust/**"
+      - "scripts/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/rust-anything-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-anything-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Map app-owned JS units
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pinned rust-anything
+        run: npm install --global rust-anything@4.1.0
+
+      - name: Verify CLI
+        run: rust-anything --version
+
+      - name: Analyze the existing application
+        shell: bash
+        run: |
+          set -o pipefail
+          rust-anything analyze . --whole-app --json | tee rust-anything-analysis.json
+          test -s rust-anything-analysis.json
+
+      - name: Upload migration map
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-anything-analysis-${{ github.sha }}
+          path: rust-anything-analysis.json
+          if-no-files-found: warn
+          retention-days: 14
