@@ -5,7 +5,7 @@ const nativeCore = require("../native");
 function pickUrl(obj, keys) {
   for (const key of keys) {
     const value = obj?.[key];
-    if (typeof value === "string" && /^https?:\\/\\//i.test(value)) return value;
+    if (typeof value === "string" && /^https?:\/\//i.test(value)) return value;
     if (value && typeof value === "object") {
       const inner = pickUrl(value, keys);
       if (inner) return inner;
@@ -48,12 +48,12 @@ function parseQuoteFallback(event) {
     try {
       const parsed = JSON.parse(rawWebp);
       const candidate = typeof parsed === "string" ? parsed : parsed?.url;
-      if (typeof candidate === "string" && /^https?:\\/\\//i.test(candidate)) webpUrl = candidate;
+      if (typeof candidate === "string" && /^https?:\/\//i.test(candidate)) webpUrl = candidate;
     } catch {
-      if (/^https?:\\/\\//i.test(rawWebp)) webpUrl = rawWebp;
+      if (/^https?:\/\//i.test(rawWebp)) webpUrl = rawWebp;
     }
   } else if (webp && typeof webp === "object" && typeof webp.url === "string" &&
-      /^https?:\\/\\//i.test(webp.url)) {
+      /^https?:\/\//i.test(webp.url)) {
     webpUrl = webp.url;
   }
 
@@ -68,7 +68,7 @@ function parseQuoteFallback(event) {
     sticker: hasSticker ? { id: stickerId, cateId, type: stickerType || 0 } : null,
     isSticker: hasSticker,
     isGif: /gif/i.test(String(pickUrl(merged, ["ext", "fileExt", "extension"]) || "")) ||
-      /\\.gif(\\?|$)/i.test(String(video || image || file || "")),
+      /\.gif(\?|$)/i.test(String(video || image || file || "")),
     text,
     ext: pickUrl(merged, ["ext", "fileExt", "extension"]) || null
   };
@@ -97,7 +97,7 @@ function parseQuote(event) {
 
 function hint(kind) {
   const names = { video: "video", image: "ảnh", gif: "GIF", sticker: "sticker", file: "file" };
-  return "❌ Tin được reply không chứa " + (names[kind] || "media") + ".\\n" +
+  return "❌ Tin được reply không chứa " + (names[kind] || "media") + ".\n" +
          "Hãy reply đúng tin ảnh/video/GIF/sticker rồi gõ lại lệnh.";
 }
 
