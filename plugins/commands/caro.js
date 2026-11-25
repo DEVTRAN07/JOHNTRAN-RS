@@ -10,6 +10,27 @@ const { sendStyledRawMessage } = require("../../core/message");
 const { extractPlainText, safePrimitiveString } = require("../../core/runtime/plainText");
 const { runThreadQueue } = require("../../src/application/events/threadQueue");
 
+function shouldQueueIncoming(context = {}) {
+  const { event, isSelf } = context;
+  const selfMessage = isSelf === true || event?.isSelf === true;
+  if (selfMessage && global.config?.allow_self_command !== true) return false;
+
+  const content = extractPlainText(event?.data?.content);
+  if (!content || content.startsWith(safeCommandPrefix("/"))) return false;
+
+  const lower = content.toLocaleLowerCase("vi-VN");
+  const threadId = safePrimitiveString(event?.threadId);
+  const uid = safePrimitiveString(event?.data?.uidFrom);
+  if (!threadId || !uid) return false;
+
+  if (lower === "join caro" || ["lose", "leave", "stop"].includes(lower)) return true;
+  if (parseCellChoice(lower) !== null) return true;
+
+  const mode = parseModeChoice(lower);
+  const explicitChoice = /^(?:ch[oọ]n\\s*)[12]$/u.test(lower);
+  return Boolean(mode && (hasPendingModeSelection(threadId, uid) || explicitChoice));
+}
+
 function runCaroAction(context, operation) {
   const threadId = safePrimitiveString(context?.event?.threadId);
   if (!threadId || typeof operation !== "function") {
@@ -943,13 +964,15 @@ module.exports.run = context => runCaroAction(
   () => runCommand(context || {})
 );
 
-module.exports.handleIncoming = context => runCaroAction(
-  context,
-  () => handleIncoming(context || {})
-);
+module.exports.handleIncoming = context => {
+  const safeContext = context || {};
+  if (!shouldQueueIncoming(safeContext)) return false;
+  return runCaroAction(safeContext, () => handleIncoming(safeContext));
+};
 
 module.exports._test = {
   runCaroAction,
+  shouldQueueIncoming,
   normalizeCaro,
   renderBoard,
   boardCaption,

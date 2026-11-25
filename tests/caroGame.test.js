@@ -721,6 +721,34 @@ test("Caro ordinary chat skips the Rust session lookup", async () => {
   }
 });
 
+test("Caro event queue prefilter skips ordinary chat and preserves game controls", async () => {
+  const threadId = "caro-event-queue-prefilter";
+  const base = {
+    isSelf: false,
+    Threads: {},
+    event: {
+      type: 1,
+      threadId,
+      data: { uidFrom: "player-1", content: "chào cả nhóm" }
+    }
+  };
+
+  assert.equal(caroCommand._test.shouldQueueIncoming(base), false);
+  assert.equal(caroCommand._test.shouldQueueIncoming({
+    ...base,
+    event: { ...base.event, data: { ...base.event.data, content: "join caro" } }
+  }), true);
+  assert.equal(caroCommand._test.shouldQueueIncoming({
+    ...base,
+    event: { ...base.event, data: { ...base.event.data, content: "leave" } }
+  }), true);
+  assert.equal(caroCommand._test.shouldQueueIncoming({
+    ...base,
+    event: { ...base.event, data: { ...base.event.data, content: "001" } }
+  }), true);
+  assert.equal(await caroCommand.handleIncoming(base), false);
+});
+
 test("Caro safely ignores non-text object message payloads", async () => {
   const content = Object.create(null);
   const context = {

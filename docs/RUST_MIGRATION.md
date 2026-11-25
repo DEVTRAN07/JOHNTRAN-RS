@@ -471,3 +471,10 @@ Regression test giả lập nhóm không có session và xác nhận `caro.isPla
 `plugins/commands/caro.js` trước đây gọi `game.get(threadId)` cho mọi tin nhắn văn bản không phải lệnh trong nhóm, rồi mới kiểm tra nội dung có phải số ô 001–256 hay không. Nay parse cú pháp ô trước và chỉ đọc session Rust khi tin nhắn thực sự có dạng một nước đi; các tin nhắn chat thông thường thoát mà không phát sinh N-API/JSON serialization. `join caro`, `lose/leave/stop` và luồng chọn chế độ 1/2 vẫn giữ nguyên thứ tự xử lý.
 
 Regression test theo dõi số lần gọi `game.get` và khóa kỳ vọng bằng 0 cho tin nhắn văn bản thông thường. Các test hiện có tiếp tục bao phủ structured payload, malformed UID, lệnh điều khiển và lựa chọn chế độ.
+
+
+## Cập nhật 25-11-2026 — Caro bỏ hàng đợi nhóm cho chat không liên quan
+
+Ngoài việc bỏ Rust session lookup cho văn bản thường, `plugins/commands/caro.js` nay có `shouldQueueIncoming` kiểm tra payload, prefix, self-message, cú pháp ô bàn cờ và các lệnh điều khiển trước khi lấy per-thread FIFO lock. Tin nhắn chat không liên quan không đi vào hàng đợi Caro. Các input có thể là nước đi/chọn mode và `join caro/lose/leave/stop` vẫn đi qua FIFO như trước để giữ thứ tự thao tác trong cùng nhóm.
+
+Regression test khóa cả fast filter lẫn danh sách input vẫn phải vào queue. Đây là giảm queue contention trên nhóm đông chat; không đổi thứ tự xử lý của thao tác game hợp lệ.
