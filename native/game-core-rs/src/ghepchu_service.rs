@@ -169,7 +169,13 @@ fn text(value: &Value, key: &str) -> String {
 }
 
 fn integer(value: &Value, key: &str, fallback: i64) -> i64 {
-    value.get(key).and_then(Value::as_i64).unwrap_or(fallback)
+    value.get(key)
+        .and_then(|item| item.as_i64().or_else(|| {
+            item.as_f64()
+                .filter(|number| number.is_finite())
+                .map(|number| number.floor() as i64)
+        }))
+        .unwrap_or(fallback)
 }
 
 fn js_truthy(value: &Value) -> bool {
@@ -881,6 +887,37 @@ mod tests {
             "sessionToken": token,
             "now": now
         })).unwrap()
+    }
+
+    #[test]
+    fn javascript_millisecond_float_timestamps_keep_the_round_deadline() {
+        let now = 1_795_568_682_521_i64;
+        let mut store = GhepchuServiceStore::default();
+        let reserved = store.execute("reserve_start", json!({
+            "threadId": "ghep-float-clock",
+            "playerId": "p1",
+            "playerName": "Player",
+            "sessionToken": "ghep-float-token",
+            "now": now as f64
+        })).unwrap();
+
+        assert_eq!(reserved["ok"], true);
+        assert_eq!(reserved["session"]["startedAt"], now);
+        assert_eq!(reserved["session"]["endsAt"], now + 90_000);
+
+        let active = store.execute("activate", json!({
+            "threadId": "ghep-float-clock",
+            "sessionToken": "ghep-float-token",
+            "puzzle": puzzle("trí tuệ"),
+            "now": now as f64
+        })).unwrap();
+        assert_eq!(active["session"]["status"], "active");
+
+        let busy = store.execute("is_busy", json!({
+            "threadId": "ghep-float-clock",
+            "now": now as f64
+        })).unwrap();
+        assert_eq!(busy, true);
     }
 
     #[test]
