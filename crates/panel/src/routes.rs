@@ -239,6 +239,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trang_chat_co_khung_rieng_tung_nguoi() {
+        let st = state_for_test("");
+        let r = handle_request("GET", "/panel", "", None, &[], &st)
+            .await
+            .unwrap();
+        let html = String::from_utf8(r.body).unwrap();
+        // Mỗi tin là 1 khung riêng: bot lệch phải nền Aurora, người khác lệch trái.
+        assert!(html.contains("msg-self"), "thiếu khung tin của bot");
+        assert!(html.contains("msg-other"), "thiếu khung tin của người khác");
+        assert!(html.contains("msg-head"), "thiếu đầu khung (tên + giờ)");
+    }
+
+    #[tokio::test]
     async fn api_lenh_tra_du_64() {
         let st = state_for_test("");
         let r = handle_request("GET", "/panel/api/commands", "", None, &[], &st)

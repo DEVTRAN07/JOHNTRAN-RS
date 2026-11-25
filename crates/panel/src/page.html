@@ -103,9 +103,16 @@ pre.log{background:#0a0f14;border:1px solid var(--line);border-radius:10px;paddi
 .thread-item.active{border-color:rgba(98,220,255,.45);background:var(--accent-dim)}
 .thread-item b{font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .thread-item small{font-size:10px;color:var(--muted-2)}
-.msg-list{display:grid;gap:8px;max-height:420px;overflow:auto;padding:4px}
-.msg{padding:9px 12px;border-radius:10px;background:rgba(255,255,255,.04);font-size:12px;line-height:1.6;word-break:break-word}
-.msg small{display:block;font-size:9px;color:var(--muted-2);margin-bottom:3px}
+.msg-list{display:flex;flex-direction:column;gap:10px;max-height:420px;overflow:auto;padding:6px}
+.msg{max-width:78%;padding:10px 13px;border-radius:14px;border:1px solid var(--line);background:var(--surface-2);font-size:12px;line-height:1.6;word-break:break-word;box-shadow:0 2px 10px rgba(0,0,0,.18)}
+.msg-head{display:flex;align-items:center;gap:6px;font-size:10px;color:var(--muted);margin-bottom:5px}
+.msg-head .who{font-weight:750;color:#d5d8dd}
+.msg-head .dot{width:7px;height:7px;border-radius:50%;background:var(--blue);flex-shrink:0}
+.msg-head time{color:var(--muted-2);font-variant-numeric:tabular-nums}
+.msg-other{align-self:flex-start;border-bottom-left-radius:4px}
+.msg-self{align-self:flex-end;border-bottom-right-radius:4px;background:linear-gradient(145deg,rgba(98,220,255,.16),rgba(98,220,255,.06));border-color:rgba(98,220,255,.45)}
+.msg-self .who{color:var(--accent-hi)}
+.msg-self .dot{background:var(--accent);box-shadow:0 0 8px rgba(98,220,255,.6)}
 .composer{display:flex;gap:8px;margin-top:12px}
 .composer input{flex:1;height:38px;border-radius:9px;border:1px solid var(--line-strong);background:rgba(255,255,255,.03);padding:0 12px;font-size:12px}
 .filter-row{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap}
@@ -169,6 +176,7 @@ table.cmd code{color:var(--accent-hi)}
   .metric-grid{grid-template-columns:repeat(2,1fr)}
   .overview-bottom{grid-template-columns:1fr}
   .chat-workspace{grid-template-columns:1fr}
+  .msg{max-width:88%}
   .bot-row{grid-template-columns:1fr}
 }
 </style>
@@ -361,6 +369,7 @@ $("#tokenSave").addEventListener("click", () => {
 async function loadOverview(){
   try{
     const s = await api("/panel/api/status");
+    if (s.uid) botUid = s.uid;
     const sys = await api("/panel/api/system");
     const logs = await api("/panel/api/logs?lines=30");
     setConn(true, s.logged_in ? "Đã đăng nhập" : "Đang chờ đăng nhập");
@@ -392,7 +401,12 @@ $("#reloadLogs").addEventListener("click", async () => {
 });
 
 // ── Zalo Chat ──
-let chatThreads = [], activeThread = null;
+let chatThreads = [], activeThread = null, botUid = "";
+async function loadBotUid(){
+  if (botUid) return botUid;
+  try{ const s = await api("/panel/api/status"); botUid = s.uid || ""; }catch(e){}
+  return botUid;
+}
 async function loadThreads(){
   try{
     const d = await api("/panel/api/groups");
@@ -417,11 +431,14 @@ async function openThread(id){
   $("#activeThreadSub").textContent = id + " · " + ((g && g.bot_enabled) ? "Bot đang bật" : "Bot đang tắt");
   renderThreads();
   try{
+    await loadBotUid();
     const d = await api("/panel/api/threads/" + encodeURIComponent(id) + "/messages?limit=80");
     const msgs = d.messages || [];
-    $("#messageList").innerHTML = msgs.length ? msgs.map(m =>
-      '<div class="msg"><small>' + new Date(m.at_secs * 1000).toLocaleString("vi-VN") + ' · ' + esc(m.uid_from) + '</small>' + esc(m.text) + '</div>'
-    ).join("") : '<div class="empty-state">Chưa có tin nhắn nào từ lúc bot chạy.</div>';
+    $("#messageList").innerHTML = msgs.length ? msgs.map(m => {
+      const self = botUid !== "" && m.uid_from === botUid;
+      const who = self ? "Bot · JOHNTRAN" : ("UID " + m.uid_from);
+      return '<div class="msg ' + (self ? "msg-self" : "msg-other") + '"><div class="msg-head"><span class="dot"></span><span class="who">' + esc(who) + '</span><time>' + new Date(m.at_secs * 1000).toLocaleString("vi-VN") + '</time></div>' + esc(m.text) + '</div>';
+    }).join("") : '<div class="empty-state">Chưa có tin nhắn nào từ lúc bot chạy.</div>';
     $("#messageList").scrollTop = $("#messageList").scrollHeight;
   }catch(e){ $("#messageList").innerHTML = '<div class="empty-state">Không tải được tin nhắn: ' + esc(e.message) + '</div>'; }
 }
