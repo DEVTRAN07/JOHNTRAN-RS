@@ -106,6 +106,12 @@ pub struct PanelState {
     bot: Mutex<Option<Arc<zalo::ZaloBot>>>,
     uid: Mutex<Option<String>>,
     group_names: Mutex<HashMap<String, (String, Instant)>>,
+    /// Hook đồng bộ lại observer anti của router sau khi panel ghi
+    /// toggle (lỗi 2.2): panel không phụ thuộc crate router (tránh vòng
+    /// phụ thuộc panel ↔ router) nên main đăng ký hook này — hook nhận
+    /// thread_id và tự gọi `Router::refresh_observation`. Chưa đăng ký
+    /// (vd trong test) thì toggle chỉ ghi store như trước.
+    refresh_hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 /// Một nhóm: thread id, tên (nếu tra được), bot bật/tắt, số cờ anti đang bật.
@@ -145,7 +151,15 @@ impl PanelState {
             bot: Mutex::new(None),
             uid: Mutex::new(None),
             group_names: Mutex::new(HashMap::new()),
+            refresh_hook: Mutex::new(None),
         })
+    }
+
+    /// Đăng ký hook chạy sau mỗi lần panel ghi toggle anti (main gọi
+    /// 1 lần sau khi tạo router, với hook gọi
+    /// `Router::refresh_observation`).
+    pub fn set_refresh_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        *self.refresh_hook.lock().unwrap() = Some(hook);
     }
 
     /// Tin nhắn đã qua dedup (listen.rs gọi 1 lần/tin).
@@ -401,7 +415,10 @@ impl PanelState {
     }
 
     /// Bật/tắt 1 cờ anti của nhóm — ghi thẳng vào ThreadData như lệnh
-    /// toggle (`/antilink on`), router đọc lại ngay lần sau.
+    /// toggle (`/antilink on`), rồi gọi hook `refresh_hook` (main đăng
+    /// ký: `Router::refresh_observation`) để observer anti trong RAM
+    /// của router cập nhật ngay, không đợi tin tiếp theo hay restart.
+    /// Chưa có hook thì chỉ ghi store như trước.
     pub async fn set_anti(&self, thread_id: &str, key: &str, enabled: bool) -> Result<Value, String> {
         if !anti::ALL_KEYS.contains(&key) {
             return Err(format!("Không có tính năng anti '{key}'"));
@@ -417,6 +434,11 @@ impl PanelState {
             "[panel] anti {key} {} cho nhóm {thread_id}",
             if enabled { "BẬT" } else { "TẮT" }
         ));
+        // Gọi hook ngoài lock để hook (spawn task refresh của router)
+        // không bị kẹt sau Mutex này.
+        if let Some(hook) = self.refresh_hook.lock().unwrap().clone() {
+            hook(thread_id);
+        }
         Ok(json!({ "ok": true, "thread_id": thread_id, "key": key, "enabled": enabled }))
     }
 
@@ -808,6 +830,25 @@ mod tests {
         st.set_bot_enabled("123456", true).await.unwrap();
         let data = store::threads::get_data(&st.store, "123456").await.unwrap();
         assert_eq!(data.bot_enabled, Some(true));
+        cleanup(&path);
+    }
+
+    /// Lỗi 2.2 (phía panel): toggle anti xong phải gọi hook refresh để
+    /// router đồng bộ observer ngay; key lạ lỗi thì hook không chạy.
+    #[tokio::test]
+    async fn anti_toggle_goi_hook_refresh() {
+        let (st, path) = state_for_test("toggle-hook");
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = seen.clone();
+        st.set_refresh_hook(Arc::new(move |thread_id: &str| {
+            seen_hook.lock().unwrap().push(thread_id.to_string());
+        }));
+        st.set_anti("123456", "anti_link", true).await.unwrap();
+        st.set_anti("123456", "anti_spam", false).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec!["123456", "123456"]);
+        // Key lạ: lỗi trước khi ghi store nên hook không chạy thêm.
+        assert!(st.set_anti("123456", "key_la", true).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 2);
         cleanup(&path);
     }
 

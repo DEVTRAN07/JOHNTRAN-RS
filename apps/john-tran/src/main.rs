@@ -513,6 +513,24 @@ async fn main() {
         ));
     }
     let router = Arc::new(Router::new(cfg.clone(), store.clone()));
+    // Lỗi 2.2 (phía panel): panel ghi toggle anti thẳng vào store nên
+    // observer anti trong RAM của router sẽ cũ nếu không refresh — nối
+    // panel vào Router::refresh_observation: mỗi lần panel ghi toggle
+    // xong, hook spawn task refresh cho đúng nhóm đó. Spawn thay vì
+    // await để không chặn response HTTP của panel; lỗi refresh chỉ log
+    // ra stderr (observer sẽ đồng bộ lại ở lần refresh sau).
+    {
+        let router_for_panel = router.clone();
+        panel_state.set_refresh_hook(Arc::new(move |thread_id: &str| {
+            let router = router_for_panel.clone();
+            let thread_id = thread_id.to_string();
+            tokio::spawn(async move {
+                if let Err(e) = router.refresh_observation(&thread_id).await {
+                    eprintln!("[panel] refresh_observation {thread_id} lỗi: {e}");
+                }
+            });
+        }));
+    }
 
     // Login (cookie -> QR).
     let bot = match login_with_retry(&cfg, &health_state, &log).await {
