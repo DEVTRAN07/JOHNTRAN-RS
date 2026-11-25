@@ -11,7 +11,8 @@ const { createCipherReadyGate, requestOldMessagesThen } = require("./topchat/his
 const { createReconnectFailureTracker } = require("./topchat/reconnectState");
 const {
   resolveMessageAdmission: resolveGroupMessageAdmission,
-  resolveModerationSkips: resolveGroupModerationSkips
+  resolveModerationSkips: resolveGroupModerationSkips,
+  resolveGameMessageRoutes
 } = require("./runtime/groupBotState");
 
 const Threads = require("./controller/controllerThreads");
@@ -258,52 +259,68 @@ async function dispatchGroupMessageBeforeGame({
 }
 
 async function dispatchActiveGameMessage({ api, event, Users, Threads, isSelf = false, threadData = null } = {}) {
-  // Keep Nối Từ available in any supported thread, but never send private chats
-  // through the group-only TLMN handler.
-  if (!event?.threadId || event?.type == null) return false;
   const selfMessage = isSelf === true || event?.isSelf === true;
-  if (selfMessage && global.config?.allow_self_command !== true) return false;
+  let noituCommand = null;
+  let hasActiveNoituSession = false;
 
-  // Active game handlers used to receive the raw SDK API, bypassing the shared
-  // sendMessage wrapper (random colors, recall and API latency instrumentation).
-  const gameApi = wrapForThread(api, event.threadId, event.type, "game", event);
-
-  // Preserve Nối Từ priority: a message consumed by it must not reach another game.
   try {
-    const noituCommand = require("../plugins/commands/noitu");
-    const hasActiveGame = typeof noituCommand?.hasActiveGameForThread === "function"
-      ? noituCommand.hasActiveGameForThread(event.threadId)
+    noituCommand = require("../plugins/commands/noitu");
+    hasActiveNoituSession = typeof noituCommand?.hasActiveGameForThread === "function"
+      ? noituCommand.hasActiveGameForThread(event?.threadId)
       : true;
-    if (hasActiveGame && typeof noituCommand?.handleEvent === "function") {
-      const consumed = await noituCommand.handleEvent({
-        api: gameApi, reply: gameApi?.__reply,
-        event, eventType: "message", isSelf: false, Users, Threads, threadData
-      });
-      if (consumed === true) return true;
-    }
   } catch (error) {
-    logger.log(`Lỗi xử lý tin nhắn game Nối Từ: ${error?.message || error}`, "error", {
+    logger.log(`Lỗi kiểm tra phiên Nối Từ: ${error?.message || error}`, "error", {
       source: "listener-active-game-noitu",
       groupId: event?.threadId
     });
   }
 
-  // TLMN receives plain-text card plays only in groups, before passive plugins.
-  if (event?.type !== ThreadType.Group) return false;
-  try {
-    const tlmnCommand = require("../plugins/commands/tlmn");
-    if (typeof tlmnCommand?.handleIncoming === "function") {
-      const consumed = await tlmnCommand.handleIncoming({
+  const routes = resolveGameMessageRoutes({
+    hasThreadId: Boolean(String(event?.threadId || "").trim()),
+    isGroupThread: event?.type === ThreadType.Group,
+    isSelfMessage: selfMessage,
+    allowSelfMessage: global.config?.allow_self_command === true,
+    hasActiveNoituSession
+  });
+  if (!routes.noitu && !routes.tlmn) return false;
+
+  // Keep the shared Zalo send adapter for game replies; Rust selects the
+  // eligible game routes and JavaScript only invokes the selected callbacks.
+  const gameApi = wrapForThread(api, event.threadId, event.type, "game", event);
+
+  // Preserve Noitu priority: a consumed word never reaches the card game.
+  if (routes.noitu && typeof noituCommand?.handleEvent === "function") {
+    try {
+      const consumed = await noituCommand.handleEvent({
         api: gameApi, reply: gameApi?.__reply,
-        event, eventType: "message", isSelf: selfMessage, Users, Threads
+        event, eventType: "message", isSelf: false, Users, Threads, threadData
       });
       if (consumed === true) return true;
+    } catch (error) {
+      logger.log(`Lỗi xử lý tin nhắn game Nối Từ: ${error?.message || error}`, "error", {
+        source: "listener-active-game-noitu",
+        groupId: event?.threadId
+      });
     }
-  } catch (error) {
-    logger.log(`Lỗi xử lý nước đánh Tiến Lên: ${error?.stack || error?.message || error}`, "error", {
-      source: "listener-active-game-tlmn",
-      groupId: event?.threadId
-    });
+  }
+
+  // Tiến Lên is routed only for group messages by the Rust decision.
+  if (routes.tlmn) {
+    try {
+      const tlmnCommand = require("../plugins/commands/tlmn");
+      if (typeof tlmnCommand?.handleIncoming === "function") {
+        const consumed = await tlmnCommand.handleIncoming({
+          api: gameApi, reply: gameApi?.__reply,
+          event, eventType: "message", isSelf: selfMessage, Users, Threads
+        });
+        if (consumed === true) return true;
+      }
+    } catch (error) {
+      logger.log(`Lỗi xử lý nước đánh Tiến Lên: ${error?.stack || error?.message || error}`, "error", {
+        source: "listener-active-game-tlmn",
+        groupId: event?.threadId
+      });
+    }
   }
 
   return false;

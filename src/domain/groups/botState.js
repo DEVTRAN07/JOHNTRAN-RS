@@ -119,6 +119,27 @@ function resolveModerationSkips({
   return { skipAnti: result[0], skipGuard: result[1] };
 }
 
+function resolveGameMessageRoutes({
+  hasThreadId = false,
+  isGroupThread = false,
+  isSelfMessage = false,
+  allowSelfMessage = false,
+  hasActiveNoituSession = false
+} = {}) {
+  const result = requireRust("group_game_message_routes", [
+    hasThreadId === true,
+    isGroupThread === true,
+    isSelfMessage === true,
+    allowSelfMessage === true,
+    hasActiveNoituSession === true
+  ]);
+  if (!Array.isArray(result) || result.length !== 2 ||
+      typeof result[0] !== "boolean" || typeof result[1] !== "boolean") {
+    throw new TypeError("Rust group_game_message_routes returned an invalid result tuple");
+  }
+  return { noitu: result[0], tlmn: result[1] };
+}
+
 function attachGroupBotState(groups, threadRecords) {
   const groupList = Array.isArray(groups) ? groups : [];
   const records = Array.isArray(threadRecords) ? threadRecords : [];
@@ -163,6 +184,7 @@ module.exports = {
   resolveMessageAdmission,
   canRunCommandInGroup,
   resolveModerationSkips,
+  resolveGameMessageRoutes,
   attachGroupBotState,
   getGroupBotStateSnapshot,
   getNativeDiagnostics: nativeCore.getGroupStateDiagnostics

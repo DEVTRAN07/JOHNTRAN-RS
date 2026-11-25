@@ -30,6 +30,7 @@ test("Rust group-state addon exposes every group policy operation", t => {
     "groupEnabledFlags",
     "groupStateSnapshot",
     "groupResolveModerationSkips",
+    "groupGameMessageRoutes",
     "groupClassifyBotRole"
   ]) {
     assert.ok(diagnostics.exports.includes(name) ||
@@ -143,6 +144,30 @@ test("Rust group-state helpers handle empty and malformed collections safely", t
   assert.deepEqual(groupPolicy.attachGroupBotState(null, records), []);
   assert.deepEqual(groupPolicy.attachGroupBotState(groups, null), [{ gid: "g1", name: "One", botEnabled: false }]);
   assert.deepEqual(groupPolicy.getGroupBotStateSnapshot(null), []);
+});
+
+test("Rust selects eligible game routes while preserving Nối Từ priority and TLMN group-only behavior", t => {
+  if (!requireGroupRust(t)) return;
+  assert.deepEqual(groupPolicy.resolveGameMessageRoutes({
+    hasThreadId: false, isGroupThread: true, isSelfMessage: false,
+    allowSelfMessage: true, hasActiveNoituSession: true
+  }), { noitu: false, tlmn: false });
+  assert.deepEqual(groupPolicy.resolveGameMessageRoutes({
+    hasThreadId: true, isGroupThread: true, isSelfMessage: true,
+    allowSelfMessage: false, hasActiveNoituSession: true
+  }), { noitu: false, tlmn: false });
+  assert.deepEqual(groupPolicy.resolveGameMessageRoutes({
+    hasThreadId: true, isGroupThread: false, isSelfMessage: false,
+    allowSelfMessage: false, hasActiveNoituSession: true
+  }), { noitu: true, tlmn: false });
+  assert.deepEqual(groupPolicy.resolveGameMessageRoutes({
+    hasThreadId: true, isGroupThread: true, isSelfMessage: false,
+    allowSelfMessage: false, hasActiveNoituSession: true
+  }), { noitu: true, tlmn: true });
+  assert.deepEqual(groupPolicy.resolveGameMessageRoutes({
+    hasThreadId: true, isGroupThread: true, isSelfMessage: false,
+    allowSelfMessage: false, hasActiveNoituSession: false
+  }), { noitu: false, tlmn: true });
 });
 
 test("bot group-key classifier continues to distinguish owner, deputy, member and unknown", () => {

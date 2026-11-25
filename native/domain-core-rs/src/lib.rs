@@ -934,6 +934,37 @@ pub fn group_can_run_command(
     bot_enabled || is_allowed_control_inner(&command_name, &first_arg)
 }
 
+fn group_game_message_routes_inner(
+    has_thread_id: bool,
+    is_group_thread: bool,
+    is_self_message: bool,
+    allow_self_message: bool,
+    has_active_noitu_session: bool,
+) -> Vec<bool> {
+    if !has_thread_id || (is_self_message && !allow_self_message) {
+        return vec![false, false];
+    }
+    vec![has_active_noitu_session, is_group_thread]
+}
+
+#[napi]
+pub fn group_game_message_routes(
+    has_thread_id: bool,
+    is_group_thread: bool,
+    is_self_message: bool,
+    allow_self_message: bool,
+    has_active_noitu_session: bool,
+) -> Vec<bool> {
+    group_game_message_routes_inner(
+        has_thread_id,
+        is_group_thread,
+        is_self_message,
+        allow_self_message,
+        has_active_noitu_session,
+    )
+}
+
+
 /// One Rust decision for skipping disabled Anti/Guard handlers using a trusted
 /// group settings snapshot. The JS layer passes only booleans from the snapshot.
 #[napi]
@@ -1439,6 +1470,15 @@ mod tests {
             vec![false, true],
             "missing Anti rule metadata must not skip Anti"
         );
+    }
+
+    #[test]
+    fn game_message_router_preserves_noitu_priority_and_group_only_tlmn() {
+        assert_eq!(group_game_message_routes_inner(false, true, false, true, true), vec![false, false]);
+        assert_eq!(group_game_message_routes_inner(true, true, true, false, true), vec![false, false]);
+        assert_eq!(group_game_message_routes_inner(true, false, false, false, true), vec![true, false]);
+        assert_eq!(group_game_message_routes_inner(true, true, false, false, true), vec![true, true]);
+        assert_eq!(group_game_message_routes_inner(true, true, false, false, false), vec![false, true]);
     }
 
     #[test]
