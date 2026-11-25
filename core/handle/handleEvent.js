@@ -8,7 +8,10 @@ const Users = require("../runtime/services/userService");
 const Threads = require("../runtime/services/threadService");
 const { dispatchEvent } = require("../runtime/eventRegistry");
 const { createEventContext } = require("../runtime/eventContext");
-const { isEnabled: isGroupBotEnabled } = require("../runtime/groupBotState");
+const {
+  isEnabled: isGroupBotEnabled,
+  resolveGameMessageRoutes
+} = require("../runtime/groupBotState");
 
 function isGroupEventPayload(eventType, eventData) {
   return eventData?.type === ThreadType.Group ||
@@ -38,22 +41,33 @@ async function handleEvent(eventType, eventData, api, isSelf = false, dispatchOp
   // Active mini-games get first refusal on plain-text answers. Only a user
   // enrolled in the matching session can consume a message; unrelated group
   // conversations continue through the regular event plugins unchanged.
-  const allowSelfGameMessages = global.config?.allow_self_command === true;
-  if (!dispatchOptions.skipGameConsumers &&
-      eventType === "message" && ((!isSelf && !eventData?.isSelf) || allowSelfGameMessages)) {
-    // Load the game consumer directly. Do not rely on command-registry timing:
-    // the listener may receive plain text immediately after a command reload.
+  if (!dispatchOptions.skipGameConsumers && eventType === "message") {
+    // Runtime session lookup stays in JS, but Rust owns eligibility and the
+    // Noitu/TLMN route decision used by both listener and safety-net dispatch.
+    let noituCommand = null;
+    let hasActiveNoituSession = false;
     try {
-      const noituCommand = require("../../plugins/commands/noitu");
-      const hasActiveGame = typeof noituCommand?.hasActiveGameForThread === "function"
+      noituCommand = require("../../plugins/commands/noitu");
+      hasActiveNoituSession = typeof noituCommand?.hasActiveGameForThread === "function"
         ? noituCommand.hasActiveGameForThread(eventData?.threadId)
         : true;
-      // The listener also performs this in-memory check before dispatch. Keep
-      // the safety-net path equally cheap for command-originated events.
-      if (hasActiveGame && typeof noituCommand?.handleEvent === "function") {
-        // This early game consumer runs before the regular event dispatcher.
-        // Wrap it through the same adapter so every auto-recalled game reply
-        // receives its clock reaction just like normal commands and events.
+    } catch (error) {
+      logger.log("Lỗi kiểm tra phiên Nối Từ: " + (error?.message || error), "error", {
+        source: "game-message-consumer",
+        groupId: eventData?.threadId
+      });
+    }
+
+    const routes = resolveGameMessageRoutes({
+      hasThreadId: Boolean(String(eventData?.threadId || "").trim()) && eventData?.type != null,
+      isGroupThread: isGroupEvent,
+      isSelfMessage: isSelf === true || eventData?.isSelf === true,
+      allowSelfMessage: global.config?.allow_self_command === true,
+      hasActiveNoituSession
+    });
+
+    if (routes.noitu && typeof noituCommand?.handleEvent === "function") {
+      try {
         const gameApi = wrapForEvent(api, eventData, "noitu-active-game", eventData?.type);
         const consumed = await noituCommand.handleEvent({
           api: gameApi,
@@ -67,12 +81,12 @@ async function handleEvent(eventType, eventData, api, isSelf = false, dispatchOp
         if (consumed === true) {
           return { consumed: true, eventModules: 0, commandModules: 0 };
         }
+      } catch (error) {
+        logger.log("Lỗi xử lý câu trả lời game: " + (error?.message || error), "error", {
+          source: "game-message-consumer",
+          groupId: eventData?.threadId
+        });
       }
-    } catch (error) {
-      logger.log("Lỗi xử lý câu trả lời game: " + (error?.message || error), "error", {
-        source: "game-message-consumer",
-        groupId: eventData?.threadId
-      });
     }
   }
 

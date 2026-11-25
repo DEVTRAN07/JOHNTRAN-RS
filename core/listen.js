@@ -276,7 +276,7 @@ async function dispatchActiveGameMessage({ api, event, Users, Threads, isSelf = 
   }
 
   const routes = resolveGameMessageRoutes({
-    hasThreadId: Boolean(String(event?.threadId || "").trim()),
+    hasThreadId: Boolean(String(event?.threadId || "").trim()) && event?.type != null,
     isGroupThread: event?.type === ThreadType.Group,
     isSelfMessage: selfMessage,
     allowSelfMessage: global.config?.allow_self_command === true,
