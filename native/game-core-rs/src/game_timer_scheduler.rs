@@ -13,10 +13,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MAX_TIMER_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const TIMER_HEAP_COMPACT_SLACK: usize = 64;
 
-use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+
+
+
 
 type GameTimerWakeCallback = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
 
