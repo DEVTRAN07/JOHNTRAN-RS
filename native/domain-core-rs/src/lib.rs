@@ -936,6 +936,18 @@ pub fn group_can_run_command(
     bot_enabled || is_allowed_control_inner(&command_name, &first_arg)
 }
 
+fn group_is_command_disabled_inner(disabled_commands: &[String], command_name: &str) -> bool {
+    command_name != "bot" && disabled_commands.iter().any(|disabled| disabled == command_name)
+}
+
+#[napi]
+pub fn group_is_command_disabled(
+    disabled_commands: Vec<String>,
+    command_name: String,
+) -> bool {
+    group_is_command_disabled_inner(&disabled_commands, &command_name)
+}
+
 fn group_game_message_routes_inner(
     has_thread_id: bool,
     is_group_thread: bool,
@@ -1459,6 +1471,17 @@ mod tests {
         assert!(!is_allowed_control_message_inner("/menu on", "/"));
         assert!(!is_allowed_control_message_inner("/bot\u{0085}on", "/"));
         assert!(!is_allowed_control_message_inner("/bot on", ""));
+    }
+
+    #[test]
+    fn command_disabled_policy_preserves_exact_membership_and_bot_exception() {
+        let disabled = vec!["stk".to_string(), "menu".to_string(), "bot".to_string()];
+        assert!(group_is_command_disabled_inner(&disabled, "stk"));
+        assert!(group_is_command_disabled_inner(&disabled, "menu"));
+        assert!(!group_is_command_disabled_inner(&disabled, "STK"));
+        assert!(!group_is_command_disabled_inner(&disabled, "scl"));
+        assert!(!group_is_command_disabled_inner(&disabled, "bot"));
+        assert!(!group_is_command_disabled_inner(&[], "stk"));
     }
 
     #[test]

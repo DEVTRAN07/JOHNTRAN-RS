@@ -103,6 +103,21 @@ test("Rust combined message admission owns both OFF and control exception decisi
   );
 });
 
+test("Rust owns exact per-group disabled-command membership and the /bot exception", t => {
+  if (!requireGroupRust(t)) return;
+  const record = {
+    data: { disabled_commands: ["stk", "menu", "bot", 12, null] }
+  };
+  assert.equal(groupPolicy.isCommandDisabled(record, "stk"), true);
+  assert.equal(groupPolicy.isCommandDisabled(record, "menu"), true);
+  assert.equal(groupPolicy.isCommandDisabled(record, "STK"), false);
+  assert.equal(groupPolicy.isCommandDisabled(record, "scl"), false);
+  assert.equal(groupPolicy.isCommandDisabled(record, "bot"), false,
+    "/bot must remain available for group control even if its name appears in disabled_commands");
+  assert.equal(groupPolicy.isCommandDisabled({ data: { disabled_commands: [] } }, "stk"), false);
+  assert.equal(groupPolicy.isCommandDisabled({ data: { disabled_commands: "stk" } }, "stk"), false);
+});
+
 test("Rust command gate admits only enabled groups and /bot on|status while OFF", t => {
   if (!requireGroupRust(t)) return;
   assert.equal(groupPolicy.canRunCommandInGroup({ data: { bot_enabled: false } }, "bot", ["on"]), true);

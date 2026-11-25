@@ -712,6 +712,7 @@ function getGroupStateDiagnostics() {
     "group_is_allowed_control_message",
     "group_message_admission",
     "group_can_run_command",
+    "group_is_command_disabled",
     "group_game_message_routes",
     "group_enabled_flags",
     "group_state_snapshot",

@@ -82,6 +82,23 @@ function canRunCommandInGroup(threadInfo, commandName, args = []) {
   return value;
 }
 
+function isCommandDisabled(threadInfo, commandName) {
+  const data = threadInfo?.data && typeof threadInfo.data === "object"
+    ? threadInfo.data
+    : threadInfo;
+  const configured = Array.isArray(data?.disabled_commands)
+    ? data.disabled_commands.filter(value => typeof value === "string")
+    : [];
+  const value = requireRust("group_is_command_disabled", [
+    configured,
+    String(commandName || "")
+  ]);
+  if (typeof value !== "boolean") {
+    throw new TypeError("Rust group_is_command_disabled must return a boolean");
+  }
+  return value;
+}
+
 function resolveModerationSkips({
   isGroupThread = false,
   threadData = null,
@@ -183,6 +200,7 @@ module.exports = {
   isAllowedControlMessage,
   resolveMessageAdmission,
   canRunCommandInGroup,
+  isCommandDisabled,
   resolveModerationSkips,
   resolveGameMessageRoutes,
   attachGroupBotState,

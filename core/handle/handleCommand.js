@@ -24,7 +24,7 @@ const { commandLimiter } = require("../runtime/rateLimiter");
 const { evaluateCommandGateForUser, checkGroupPermissions } = require("../runtime/middleware/permissions");
 const { consumeCooldown } = require("../runtime/middleware/cooldown");
 const { dispatchCommand } = require("../runtime/dispatcher");
-const { canRunCommandInGroup } = require("../runtime/groupBotState");
+const { canRunCommandInGroup, isCommandDisabled } = require("../runtime/groupBotState");
 const { TRIT } = require("../runtime/trit");
 
 // These built-in plugins were checked and none consume the legacy userData
@@ -144,9 +144,8 @@ async function runCommandPipeline(messageText, event = null, api = null, threadI
     return;
   }
 
-  // Lệnh bị tắt trong nhóm này (quản lý từ panel)
-  const disabledCommands = threadInfo?.disabled_commands;
-  if (commandName !== "bot" && Array.isArray(disabledCommands) && disabledCommands.includes(commandName)) {
+  // Rust owns per-group command-disable membership; JS only sends the cached setting snapshot.
+  if (isCommandDisabled(threadInfo, commandName)) {
     trackPipelineStage("group-gate", stageStartedAt);
     if (wrappedApi && threadId && type) {
       await wrappedApi.sendMessage({ msg: `🚫 Lệnh '${commandName}' đã bị tắt trong nhóm này.` }, threadId, type);
