@@ -14,6 +14,13 @@ function requireRustListenerPolicy(operation, args = []) {
   return result.value;
 }
 
+function shouldAllowPrivateCommand(isPrivateMessage, allowPrivateCommand) {
+  return requireRustListenerPolicy(
+    "listener_should_allow_private_command",
+    [isPrivateMessage === true, allowPrivateCommand !== false]
+  );
+}
+
 function shouldExecuteMessageCommand(skipCommandExecution) {
   return requireRustListenerPolicy(
     "listener_should_execute_message_command",
@@ -94,6 +101,7 @@ function computeReconnectDelay(
 }
 
 module.exports = {
+  shouldAllowPrivateCommand,
   shouldExecuteMessageCommand,
   shouldProcessUndoEvent,
   shouldCacheIncomingMessage,

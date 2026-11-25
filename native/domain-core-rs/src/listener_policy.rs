@@ -53,6 +53,18 @@ pub fn listener_is_command_navigation(command_name: String, content: String, pre
     is_command_nav_inner(&command_name, &content, &prefix)
 }
 
+fn should_allow_private_command_inner(is_private_message: bool, allow_private_command: bool) -> bool {
+    !is_private_message || allow_private_command
+}
+
+#[napi]
+pub fn listener_should_allow_private_command(
+    is_private_message: bool,
+    allow_private_command: bool,
+) -> bool {
+    should_allow_private_command_inner(is_private_message, allow_private_command)
+}
+
 fn should_execute_message_command_inner(skip_command_execution: bool) -> bool {
     !skip_command_execution
 }
@@ -207,6 +219,14 @@ mod tests {
         assert!(is_navigation_inner("menu", "/menu\u{00A0}2", "/"));
         assert!(is_navigation_inner("menu", "menu next", "/"));
         assert!(!is_navigation_inner("menu", "/menu\u{0085}next", "/"));
+    }
+
+    #[test]
+    fn private_command_policy_only_blocks_private_messages_when_explicitly_false() {
+        assert!(should_allow_private_command_inner(false, false));
+        assert!(should_allow_private_command_inner(false, true));
+        assert!(!should_allow_private_command_inner(true, false));
+        assert!(should_allow_private_command_inner(true, true));
     }
 
     #[test]

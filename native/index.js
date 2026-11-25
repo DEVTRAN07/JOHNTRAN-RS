@@ -344,6 +344,7 @@ function tryListenerPolicyOperation(operation, args = []) {
 
 function getListenerPolicyDiagnostics() {
   const required = [
+    "listener_should_allow_private_command",
     "listener_should_execute_message_command",
     "listener_should_process_undo_event",
     "listener_should_cache_incoming_message",

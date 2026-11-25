@@ -25,6 +25,7 @@ const { evaluateCommandGateForUser, checkGroupPermissions } = require("../runtim
 const { consumeCooldown } = require("../runtime/middleware/cooldown");
 const { dispatchCommand } = require("../runtime/dispatcher");
 const { canRunCommandInGroup, isCommandDisabled, canRunSensitiveCommandInGroup } = require("../runtime/groupBotState");
+const listenerPolicy = require("../runtime/listenerPolicy");
 const { TRIT } = require("../runtime/trit");
 
 // These built-in plugins were checked and none consume the legacy userData
@@ -61,7 +62,10 @@ async function runCommandPipeline(messageText, event = null, api = null, threadI
   const UIDUsage = event?.data?.uidFrom;
   let stageStartedAt = performance.now();
 
-  if (type == ThreadType.User && config.allow_private_command === false) {
+  if (!listenerPolicy.shouldAllowPrivateCommand(
+    type == ThreadType.User,
+    config.allow_private_command !== false
+  )) {
     return;
   }
 

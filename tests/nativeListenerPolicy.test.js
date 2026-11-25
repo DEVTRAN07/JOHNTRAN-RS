@@ -35,6 +35,16 @@ test("Rust listener policy exports every command/event admission decision", t =>
   }
 });
 
+test("Rust decides whether private-message commands are allowed", t => {
+  if (!requireRust(t)) return;
+  assert.equal(listenerPolicy.shouldAllowPrivateCommand(false, false), true);
+  assert.equal(listenerPolicy.shouldAllowPrivateCommand(false, true), true);
+  assert.equal(listenerPolicy.shouldAllowPrivateCommand(true, false), false);
+  assert.equal(listenerPolicy.shouldAllowPrivateCommand(true, true), true);
+  assert.equal(listenerPolicy.shouldAllowPrivateCommand(true, undefined), true,
+    "missing configuration remains allowed, matching the strict-false legacy check");
+});
+
 test("Rust decides whether a received message may enter command execution", t => {
   if (!requireRust(t)) return;
   assert.equal(listenerPolicy.shouldExecuteMessageCommand(false), true);
