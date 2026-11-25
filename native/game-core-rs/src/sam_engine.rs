@@ -1,6 +1,7 @@
 // Sâm domain engine: card parsing, combination rules, validation, deck and play-text parsing.
 // Public N-API adapters and shared card/result types remain at the crate boundary in lib.rs.
 use serde_json::{json, Value};
+use unicode_normalization::UnicodeNormalization;
 use std::collections::HashSet;
 use crate::{is_js_whitespace, SamCard, SamCombo, SamValidationResult};
 
@@ -575,7 +576,7 @@ pub(crate) fn sam_deal_cards_inner(player_ids: &[String], random_values: &[f64])
         return Err("Sâm cần từ 2 đến 4 người chơi riêng biệt.".to_string());
     }
 
-    let deck = sam_shuffle_deck_with_samples(sam_create_deck(), random_values);
+    let deck = sam_shuffle_deck_with_samples(crate::sam_create_deck(), random_values);
     let dealt_count = player_ids.len() * 10;
     let mut hands: Vec<Vec<SamCard>> = vec![Vec::with_capacity(10); player_ids.len()];
     for index in 0..dealt_count {
