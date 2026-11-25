@@ -31,7 +31,8 @@ function createTlmnRustAdapter(legacy, nativeCore) {
         ? Array.from(room.passed, String)
         : Array.isArray(room.passed) ? room.passed.map(String) : []
     };
-    return JSON.parse(JSON.stringify(wire));
+    // N-API marshals this plain object directly; only normalize Set -> array.
+    return wire;
   }
 
   function cacheRoom(room) {
@@ -130,7 +131,7 @@ function createTlmnRustAdapter(legacy, nativeCore) {
     const fingerprint = stableJson(wireRoom);
     if (syncedRoomFingerprints.get(room) === fingerprint) return room;
     invoke("replace", { threadId: key, room: wireRoom });
-    syncedRoomFingerprints.set(room, stableJson(toWireRoom(room)));
+    syncedRoomFingerprints.set(room, fingerprint);
     return room;
   }
 

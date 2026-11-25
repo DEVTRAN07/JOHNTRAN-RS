@@ -49,7 +49,8 @@ function toWireRoom(room) {
       ? Array.from(room.passed, String)
       : Array.isArray(room.passed) ? room.passed.map(String) : []
   };
-  return JSON.parse(JSON.stringify(wire));
+  // N-API marshals this plain object directly; only normalize Set -> array.
+  return wire;
 }
 
 function cacheRoom(room) {
