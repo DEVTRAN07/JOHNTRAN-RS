@@ -16,7 +16,9 @@
 //      phase sau bổ sung); 3 lần fail liên tiếp → thoát mã 2 (main exit 2).
 //   6. Mọi tin đến: router xử lý lệnh → gửi lại qua zalo.
 //   7. Nhóm mặc định TẮT bot: chỉ nhóm nào đã `/bot on` mới xử lý lệnh
-//      — cờ này chưa có trong ThreadData nên chưa kiểm tra ở đây (phase sau).
+//      — chốt nằm trong router (handle_command/handle_plain_message đọc
+//      ThreadData.bot_enabled, chỉ /bot on và /bot status lọt khi OFF);
+//      listen chỉ lọc tin riêng (allow_private_command=false) + tin self.
 
 use commands::metrics::{merge_topchat_counts, TopchatPending};
 use commands::syscmds::vietnam_date_key_now;

@@ -320,22 +320,17 @@ impl Router {
         // Config đang có hiệu lực (bản /reloadconfig nếu có).
         let cfg = self.effective_config().await;
         let prefix = cfg.prefix.clone();
+        // Dữ liệu nhóm — đọc 1 lần, dùng chung cho prefix riêng, chốt
+        // bật/tắt bot và kiểm tra lệnh bị tắt/chỉ admin bên dưới.
+        let thread_data = self.thread_store.get_data(thread_id).await.ok();
         // Prefix riêng của nhóm (lưu trong storage) nếu có.
-        let thread_prefix = self
-            .thread_store
-            .get_data(thread_id)
-            .await
-            .ok()
-            .and_then(|d| d.prefix)
+        let thread_prefix = thread_data
+            .as_ref()
+            .and_then(|d| d.prefix.clone())
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| prefix.clone());
         if !text.starts_with(&thread_prefix) {
             return Reply::None;
-        }
-        if !self.check_spam(uid_from).await {
-            return Reply::Text(
-                "⚠️ Bạn gửi lệnh quá nhanh, chờ 10 giây rồi thử lại.".to_string(),
-            );
         }
         let rest = text[thread_prefix.len()..].trim().to_string();
         if rest.is_empty() {
@@ -349,9 +344,33 @@ impl Router {
         let args: Vec<String> = parts.map(|s| s.to_string()).collect();
         let args_str = args.join(" ");
 
+        // Chốt bật/tắt bot (JS: nhóm mặc định TẮT — bot_enabled=false).
+        // Nhóm chưa bật thì im lặng HOÀN TOÀN: không trả lệnh, không cảnh
+        // báo spam, không chạy event/anti. Chỉ `/bot on` và `/bot status`
+        // lọt qua (để admin bật bot / xem danh sách nhóm đang bật); nhánh
+        // "bot" bên dưới vẫn kiểm tra role admin bot (role 2). Đặt trước
+        // check_spam để cảnh báo spam cũng không lọt ra khi bot đang tắt.
+        // Chat riêng không qua chốt này (JS: riêng luôn bật; tin riêng đã
+        // bị bỏ qua ở listen.rs khi allow_private_command=false).
+        if is_group
+            && !commands::admin::is_group_bot_enabled(
+                thread_data.as_ref().and_then(|d| d.bot_enabled),
+            )
+        {
+            let first_arg = args.first().map(|s| s.as_str()).unwrap_or("");
+            if !(cmd == "bot" && matches!(first_arg, "on" | "status")) {
+                return Reply::None;
+            }
+        }
+        if !self.check_spam(uid_from).await {
+            return Reply::Text(
+                "⚠️ Bạn gửi lệnh quá nhanh, chờ 10 giây rồi thử lại.".to_string(),
+            );
+        }
+
         // Kiểm tra lệnh bị tắt trong nhóm / chỉ admin.
-        if let Ok(td) = self.thread_store.get_data(thread_id).await {
-            if let Some(disabled) = td.disabled_commands {
+        if let Some(td) = thread_data.as_ref() {
+            if let Some(disabled) = &td.disabled_commands {
                 if disabled.iter().any(|c| c == &cmd) {
                     return Reply::Text(format!("🚫 Lệnh '{cmd}' đã bị tắt trong nhóm này."));
                 }
@@ -944,6 +963,22 @@ impl Router {
         text: &str,
         event_fields: &commands::EventFields,
     ) -> Reply {
+        // Chốt bật/tắt bot (JS: nhóm mặc định TẮT): nhóm chưa bật thì tin
+        // thường không chạy điều hướng nhạc / nước đi game — im lặng.
+        // (JSON store cache cả file trong RAM nên get_data ở đây rẻ sau
+        // lần đọc đầu; Supabase thì 1 GET như đường lệnh vẫn làm.)
+        if is_group {
+            let enabled = self
+                .thread_store
+                .get_data(thread_id)
+                .await
+                .ok()
+                .and_then(|d| d.bot_enabled)
+                .unwrap_or(false);
+            if !enabled {
+                return Reply::None;
+            }
+        }
         // 1) Điều hướng nhạc không prefix — giữ nguyên hành vi cũ.
         let nav = self.handle_nav(thread_id, text).await;
         if !matches!(nav, Reply::None) {
@@ -3227,5 +3262,132 @@ mod tests {
         assert_eq!(resolve_alias("menu"), "menu");
         assert_eq!(resolve_alias(""), "");
         assert_eq!(resolve_alias("lenhkhongco"), "lenhkhongco");
+    }
+
+    /// Chốt bật/tắt bot (JS: nhóm mặc định TẮT): nhóm chưa có cờ
+    /// bot_enabled thì mọi lệnh đều im lặng, chỉ /bot on và /bot status
+    /// lọt qua; /bot on chỉ admin bot (role 2) mới bật được.
+    #[tokio::test]
+    async fn gate_bot_off_nhom_chua_bat_chi_bot_on_status_lot() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-gate-cmd-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        let router = Router::new(cfg, store);
+        let fields = commands::EventFields::default();
+        let is_none = |r: &Reply| matches!(r, Reply::None);
+
+        // Nhóm chưa có cờ bot_enabled → OFF như JS.
+        assert!(is_none(
+            &router.handle_command("g1", true, "u1", "/upt", &fields).await
+        ));
+        // /status (thẻ hệ thống) cũng im — chỉ /bot status mới lọt.
+        assert!(is_none(
+            &router
+                .handle_command("g1", true, "u1", "/status", &fields)
+                .await
+        ));
+        // /bot on của người thường: lọt qua chốt nhưng bị chặn role 2.
+        let r = router
+            .handle_command("g1", true, "u1", "/bot on", &fields)
+            .await;
+        assert!(matches!(r, Reply::Text(t) if t.contains("không có quyền")));
+        // /bot off khi đang tắt: không phải on/status → im lặng.
+        assert!(is_none(
+            &router
+                .handle_command("g1", true, "admin1", "/bot off", &fields)
+                .await
+        ));
+        // /bot on của admin: bật bot.
+        let r = router
+            .handle_command("g1", true, "admin1", "/bot on", &fields)
+            .await;
+        assert!(matches!(r, Reply::Text(_)));
+        // Đã bật thì /upt trả lời bình thường.
+        assert!(!is_none(
+            &router.handle_command("g1", true, "u1", "/upt", &fields).await
+        ));
+        // /bot off của admin: tắt lại.
+        let r = router
+            .handle_command("g1", true, "admin1", "/bot off", &fields)
+            .await;
+        assert!(matches!(r, Reply::Text(_)));
+        // Tắt rồi thì /upt lại im lặng…
+        assert!(is_none(
+            &router.handle_command("g1", true, "u1", "/upt", &fields).await
+        ));
+        // …nhưng /bot status của admin vẫn lọt (trả thẻ hoặc text dự phòng).
+        assert!(!is_none(
+            &router
+                .handle_command("g1", true, "admin1", "/bot status", &fields)
+                .await
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Chốt bật/tắt bot cho tin thường: nhóm đang tắt thì nước đi game
+    /// cũng im lặng; bật lại thì nước đi chạy như thường.
+    #[tokio::test]
+    async fn gate_bot_off_tin_thuong_khong_chay_game() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-gate-plain-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        let router = Router::new(cfg, store);
+        let fields = commands::EventFields::default();
+        let tid = format!("gate-caro-{}", std::process::id());
+        // Bật bot rồi mở ván Caro solo.
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data(&tid, &data)
+            .await
+            .expect("ghi cờ bật");
+        let r = router
+            .handle_command(&tid, true, "u1", "/caro solo", &fields)
+            .await;
+        assert!(
+            !matches!(r, Reply::None),
+            "mở ván Caro solo phải trả lời, got None"
+        );
+        // Tắt bot → nước đi "5" im lặng.
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(false);
+        router
+            .thread_store
+            .set_data(&tid, &data)
+            .await
+            .expect("ghi cờ tắt");
+        let r = router
+            .handle_plain_message(&tid, true, "u1", "5", &fields)
+            .await;
+        assert!(matches!(r, Reply::None));
+        // Bật lại → nước đi được xử lý.
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data(&tid, &data)
+            .await
+            .expect("ghi cờ bật lại");
+        let r = router
+            .handle_plain_message(&tid, true, "u1", "5", &fields)
+            .await;
+        assert!(
+            !matches!(r, Reply::None),
+            "bật lại rồi nước đi Caro phải được xử lý"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
