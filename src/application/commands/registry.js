@@ -10,13 +10,14 @@ function buildIndex(commands) {
 
   const ownerIndexes = new Map();
   const owners = [];
-  for (const [, command] of commands) {
+  for (const [commandKey, command] of commands) {
     let owner = ownerIndexes.get(command);
     if (owner === undefined) {
       owner = owners.length;
       ownerIndexes.set(command, owner);
-      owners.push({ command, aliases: [] });
+      owners.push({ command, names: [], aliases: [] });
     }
+    owners[owner].names.push(typeof commandKey === "string" ? commandKey : null);
     const aliases = command?.config?.aliases;
     if (Array.isArray(aliases)) {
       owners[owner].aliases.push(...aliases.map(alias =>
@@ -27,6 +28,7 @@ function buildIndex(commands) {
 
   const payload = owners.map((owner, index) => ({
     owner: index,
+    names: owner.names,
     aliases: owner.aliases
   }));
   const result = nativeCore.tryCommandRegistryOperation(
@@ -46,12 +48,22 @@ function buildIndex(commands) {
   catch (error) {
     throw new Error("Rust command registry returned invalid JSON: " + error.message);
   }
-  if (!Array.isArray(parsed?.aliases) || !Array.isArray(parsed?.conflicts)) {
+  if (!Array.isArray(parsed?.directNames) ||
+      !Array.isArray(parsed?.aliases) ||
+      !Array.isArray(parsed?.conflicts)) {
     throw new TypeError("Rust command registry returned an invalid index schema");
   }
 
+  const directNames = new Map();
   const aliases = new Map();
   const conflicts = new Map();
+  for (const item of parsed.directNames) {
+    const owner = Number(item?.owner);
+    if (typeof item?.name === "string" &&
+        Number.isInteger(owner) && owner >= 0 && owner < owners.length) {
+      directNames.set(item.name, owners[owner].command);
+    }
+  }
   for (const item of parsed.aliases) {
     const owner = Number(item?.owner);
     if (typeof item?.alias === "string" &&
@@ -70,7 +82,7 @@ function buildIndex(commands) {
     }
   }
 
-  const index = { aliases, conflicts, size: commands.size };
+  const index = { directNames, aliases, conflicts, size: commands.size };
   indexes.set(commands, index);
   return index;
 }
@@ -88,10 +100,11 @@ function getIndex(commands) {
 function resolve(commands, name) {
   if (!(commands instanceof Map) || !name) return null;
   const key = String(name).toLowerCase();
-  const direct = commands.get(key);
-  if (direct) return direct;
-
   const index = getIndex(commands);
+
+  // Rust resolves the exact command-map key first, then unambiguous aliases.
+  const direct = index.directNames.get(key);
+  if (direct) return direct;
   if (index.conflicts.has(key)) return null;
   return index.aliases.get(key) || null;
 }

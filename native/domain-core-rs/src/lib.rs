@@ -1070,9 +1070,11 @@ struct CommandAliasRecord {
 
 fn command_registry_index_inner(input: &Value) -> Value {
     let Some(commands) = input.as_array() else {
-        return json!({ "aliases": [], "conflicts": [] });
+        return json!({ "directNames": [], "aliases": [], "conflicts": [] });
     };
 
+    let mut direct_names: Vec<Value> = Vec::new();
+    let mut seen_direct_names: HashSet<String> = HashSet::new();
     let mut records: Vec<CommandAliasRecord> = Vec::new();
     let mut record_indexes: HashMap<String, usize> = HashMap::new();
     let mut conflict_order: Vec<usize> = Vec::new();
@@ -1081,10 +1083,21 @@ fn command_registry_index_inner(input: &Value) -> Value {
         let Some(owner) = command.get("owner").and_then(Value::as_u64).map(|value| value as usize) else {
             continue;
         };
+
+        // Exact map keys preserve spelling and are not whitespace normalized.
+        if let Some(names) = command.get("names").and_then(Value::as_array) {
+            for name_value in names {
+                let Some(name) = name_value.as_str() else { continue; };
+                if name.is_empty() || !seen_direct_names.insert(name.to_string()) {
+                    continue;
+                }
+                direct_names.push(json!({ "name": name, "owner": owner }));
+            }
+        }
+
         let Some(aliases) = command.get("aliases").and_then(Value::as_array) else {
             continue;
         };
-
         for alias_value in aliases {
             let Some(alias) = alias_value.as_str() else { continue; };
             let key = trim_js(alias).to_lowercase();
@@ -1116,7 +1129,11 @@ fn command_registry_index_inner(input: &Value) -> Value {
         Some(json!({ "alias": record.alias, "owners": record.owners }))
     }).collect();
 
-    json!({ "aliases": aliases, "conflicts": conflicts })
+    json!({
+        "directNames": direct_names,
+        "aliases": aliases,
+        "conflicts": conflicts
+    })
 }
 
 #[napi]
@@ -1279,6 +1296,25 @@ pub fn event_registry_plan_dispatch(input_json: String) -> napi::Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_registry_indexes_exact_keys_separately_from_normalized_aliases() {
+        let input = json!([
+            {"owner":0,"names":["menu","menu-copy"],"aliases":["help"]},
+            {"owner":1,"names":["help"],"aliases":["menu"]}
+        ]);
+        let result = command_registry_index_inner(&input);
+        assert_eq!(result["directNames"], json!([
+            {"name":"menu","owner":0},
+            {"name":"menu-copy","owner":0},
+            {"name":"help","owner":1}
+        ]));
+        assert_eq!(result["aliases"], json!([
+            {"alias":"help","owner":0},
+            {"alias":"menu","owner":1}
+        ]));
+        assert_eq!(result["conflicts"], json!([]));
+    }
 
     #[test]
     fn command_alias_index_normalizes_aliases_and_tracks_conflict_insertion_order() {

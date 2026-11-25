@@ -3,11 +3,26 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const registry = require("../core/runtime/commandRegistry");
 
-test("direct names take precedence over aliases", () => {
-  const aliasTarget = { config: { aliases: ["help"] } };
-  const directTarget = { config: { aliases: [] } };
+test("Rust direct-name index takes precedence over aliases", () => {
+  const aliasTarget = { config: { name: "menu", aliases: ["help"] } };
+  const directTarget = { config: { name: "help", aliases: [] } };
   const commands = new Map([["menu", aliasTarget], ["help", directTarget]]);
+  const index = registry.buildIndex(commands);
+  assert.deepEqual([...index.directNames.entries()], [
+    ["menu", aliasTarget],
+    ["help", directTarget]
+  ]);
   assert.equal(registry.resolve(commands, "help"), directTarget);
+  assert.equal(registry.resolve(commands, "HELP"), directTarget);
+});
+
+test("Rust direct-name index preserves exact Map key casing", () => {
+  const command = { config: { name: "upper", aliases: [] } };
+  const commands = new Map([["UPPER", command]]);
+  const index = registry.buildIndex(commands);
+  assert.equal(index.directNames.get("UPPER"), command);
+  assert.equal(registry.resolve(commands, "UPPER"), null,
+    "resolve lowercases input before exact Map-key lookup, matching the existing contract");
 });
 
 test("invalidation refreshes aliases after hot reload", () => {
