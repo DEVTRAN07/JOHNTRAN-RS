@@ -1,12 +1,14 @@
-// Kiểm tra lệnh còn thiếu API key / endpoint / config nào.
-// Mỗi lệnh khai báo config.requires = [{ key: "services.media_downloader_url", label: "Endpoint", optional: true }]
-// key là đường dẫn trong config (vd "services.media_downloader_url").
+"use strict";
 
-function getPathValue(config, keyPath) {
+const nativeCore = require("../../native");
+
+// Legacy implementation remains a guarded compatibility fallback for systems
+// where the optional N-API addon has not been built yet.
+function getPathValueFallback(config, keyPath) {
   return keyPath.split(".").reduce((obj, key) => (obj == null ? undefined : obj[key]), config);
 }
 
-function isMissing(value) {
+function isMissingFallback(value) {
   if (value === undefined || value === null) return true;
   if (typeof value === "string") return value.trim() === "";
   if (Array.isArray(value)) return value.length === 0;
@@ -14,15 +16,15 @@ function isMissing(value) {
   return false;
 }
 
-function commandStatus(name, pluginConfig) {
+function commandStatusFallback(name, pluginConfig = {}, config = global.config || {}) {
   const requires = Array.isArray(pluginConfig.requires) ? pluginConfig.requires : [];
   const missing = [];
   const optional = [];
 
   for (const req of requires) {
     if (!req?.key) continue;
-    const value = getPathValue(global.config, req.key);
-    if (isMissing(value)) {
+    const value = getPathValueFallback(config, req.key);
+    if (isMissingFallback(value)) {
       (req.optional ? optional : missing).push(req.label || req.key);
     }
   }
@@ -39,23 +41,72 @@ function commandStatus(name, pluginConfig) {
   };
 }
 
+function commandStatus(name, pluginConfig = {}) {
+  const config = global.config || {};
+  const result = nativeCore.tryCommandAuditOperation?.("command_status", {
+    name,
+    pluginConfig: pluginConfig || {},
+    config
+  });
+  if (result?.used && result.value && typeof result.value === "object" &&
+      typeof result.value.ready === "boolean") {
+    return result.value;
+  }
+  return commandStatusFallback(name, pluginConfig || {}, config);
+}
+
 function getAllCommandStatus() {
   const config = global.config || {};
-  const commands = (global.client?.commands) || new Map();
-  const list = [];
-  for (const [key, plugin] of commands) {
-    list.push(Object.assign(commandStatus(key, plugin.config || {}), { config: undefined }));
-  }
+  const commands = global.client?.commands || new Map();
+  const entries = Array.from(commands, ([name, plugin]) => ({
+    name,
+    config: plugin?.config || {}
+  }));
+
+  const nativeResult = nativeCore.tryCommandAuditOperation?.("build_statuses", {
+    config,
+    commands: entries
+  });
+  const list = nativeResult?.used && Array.isArray(nativeResult.value)
+    ? nativeResult.value
+    : entries.map(command => commandStatusFallback(command.name, command.config, config));
+
+  // Keep the old compatibility shape: config is intentionally undefined and
+  // therefore omitted by JSON serialization, but remains readable as a key.
+  for (const item of list) item.config = undefined;
   return list.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function summarize(list) {
+function summarizeFallback(list) {
   return {
     total: list.length,
-    ready: list.filter((c) => c.ready).length,
-    blocked: list.filter((c) => !c.ready).length,
-    blockedList: list.filter((c) => !c.ready).map((c) => ({ name: c.name, missing: c.missing }))
+    ready: list.filter((command) => command.ready).length,
+    blocked: list.filter((command) => !command.ready).length,
+    blockedList: list.filter((command) => !command.ready)
+      .map((command) => ({ name: command.name, missing: command.missing }))
   };
 }
 
-module.exports = { getAllCommandStatus, summarize, commandStatus };
+function summarize(list) {
+  const rows = Array.isArray(list) ? list : [];
+  const result = nativeCore.tryCommandAuditOperation?.("summarize", rows);
+  if (result?.used && result.value && typeof result.value === "object" &&
+      Number.isInteger(result.value.total) &&
+      Array.isArray(result.value.blockedList)) {
+    return result.value;
+  }
+  return summarizeFallback(rows);
+}
+
+module.exports = {
+  getAllCommandStatus,
+  summarize,
+  commandStatus,
+  getNativeDiagnostics: nativeCore.getCommandAuditDiagnostics,
+  __test: {
+    getPathValueFallback,
+    isMissingFallback,
+    commandStatusFallback,
+    summarizeFallback
+  }
+};
