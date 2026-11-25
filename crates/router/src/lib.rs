@@ -27,7 +27,7 @@ mod anti_observe;
 
 use config::Config;
 use music::command::{parse_args, MusicAction};
-use music::models::{pick_prompt, track_card, track_header};
+use music::models::{now_playing_card, pick_prompt, track_card, track_header};
 use music::{MusicEngine, Pending};
 use zalo::{SendMention, ZaloBot};
 use rand::seq::SliceRandom;
@@ -458,11 +458,31 @@ impl Router {
                 let sender_name = sender_name.unwrap_or_default();
                 match commands::syscmds::run_id(&ctx, &ctx.mentions, &sender_name).await {
                     commands::syscmds::IdOutcome::Text(t) => Reply::Text(t),
-                    // JS gửi contact card qua api.sendCard — zalo chưa
-                    // có wrapper sendCard nên gửi phần text của thẻ
-                    // (đúng nội dung JS, chỉ thiếu cái thẻ bấm được).
-                    commands::syscmds::IdOutcome::SendContactCard { message, .. } => {
-                        Reply::Text(message)
+                    // JS gửi text `message` rồi gọi api.sendCard — nay
+                    // zalo đã có wrapper send_card nên gửi thẻ thật
+                    // (thẻ đi trước, text đi sau; cả hai đều tới nhóm).
+                    // Không có bot hoặc gửi lỗi thì fallback text như cũ.
+                    commands::syscmds::IdOutcome::SendContactCard {
+                        user_id,
+                        phone,
+                        message,
+                    } => {
+                        let phone_opt =
+                            if phone.trim().is_empty() { None } else { Some(phone.as_str()) };
+                        match &bot {
+                            Some(bot) => {
+                                match bot
+                                    .send_card(&user_id, phone_opt, thread_id, is_group)
+                                    .await
+                                {
+                                    Ok(_) => Reply::Text(message),
+                                    Err(e) => Reply::Text(format!(
+                                        "{message}\n❌ Không gửi được thẻ liên hệ: {e}"
+                                    )),
+                                }
+                            }
+                            None => Reply::Text(message),
+                        }
                     }
                 }
             }
@@ -1029,39 +1049,81 @@ impl Router {
         if !is_number && !is_word {
             return Reply::None;
         }
-        let mut pending = self.pending_music.lock().await;
-        let Some(p) = pending.get_mut(thread_id) else {
-            return Reply::None;
-        };
         let action = parse_args(&[nav.clone()]);
         match action {
             MusicAction::Pick(idx) => {
-                if idx == 0 || idx > p.tracks.len() {
-                    return Reply::Text(format!(
-                        "⚠️ Chọn số từ 1 đến {}.",
-                        p.tracks.len()
-                    ));
+                // Lấy track rồi thả khóa pending TRƯỚC khi resolve/tải
+                // (tránh giữ 2 khóa music + pending cùng lúc).
+                let picked = {
+                    let mut pending = self.pending_music.lock().await;
+                    let Some(p) = pending.get_mut(thread_id) else {
+                        return Reply::None;
+                    };
+                    if idx == 0 || idx > p.tracks.len() {
+                        return Reply::Text(format!(
+                            "⚠️ Chọn số từ 1 đến {}.",
+                            p.tracks.len()
+                        ));
+                    }
+                    let track = p.tracks[idx - 1].clone();
+                    let total = p.tracks.len();
+                    pending.remove(thread_id);
+                    (track, total)
+                };
+                let (track, total) = picked;
+                let link = track.source_url.clone().unwrap_or_default();
+                // Tải audio thật qua engine (resolve stream URL rồi
+                // download_to_file, như luồng /noi gửi file voice) thay
+                // vì chỉ in link như trước.
+                let mut engine = self.music.lock().await;
+                let stream = engine.resolve("scl", &track).await;
+                let downloaded = match stream {
+                    Ok(url) => {
+                        engine
+                            .download_to_file(&url, "mp3", &link, None)
+                            .await
+                            .map(PathBuf::from)
+                    }
+                    Err(e) => Err(e),
+                };
+                match downloaded {
+                    Ok(path) => {
+                        // Như /noi: dọn file mp3 tạm sau 60s.
+                        schedule_cleanup(path.clone());
+                        Reply::Attachment {
+                            text: format!(
+                                "{}\n({}/{})",
+                                now_playing_card(&track),
+                                idx,
+                                total
+                            ),
+                            file: path,
+                        }
+                    }
+                    Err(e) => Reply::Text(format!(
+                        "❌ Không tải được bài \"{title}\": {e}\nLink: {link}",
+                        title = track.title,
+                    )),
                 }
-                let track = p.tracks[idx - 1].clone();
-                let total = p.tracks.len();
-                pending.remove(thread_id);
-                Reply::Text(format!(
-                    "🎵 Đã chọn:\n{}\n\nLink: {}",
-                    track_card(&track, idx - 1, total),
-                    track.source_url.clone().unwrap_or_default()
-                ))
             }
-            MusicAction::Next => {
-                p.page += 1;
-                Reply::Text(format!("➡️ Trang nhạc {}", p.page))
-            }
-            MusicAction::Prev => {
-                if p.page > 1 {
+            MusicAction::Next | MusicAction::Prev => {
+                let mut pending = self.pending_music.lock().await;
+                let Some(p) = pending.get_mut(thread_id) else {
+                    return Reply::None;
+                };
+                // Kẹp trang trong [1, ceil(tracks/10)] rồi render lại
+                // danh sách bài của trang đó (trước đây chỉ tăng/giảm
+                // số trang rồi trả text, không hiện lại bài nào).
+                let total_pages = p.tracks.len().div_ceil(10).max(1) as i64;
+                if matches!(action, MusicAction::Next) {
+                    p.page = (p.page + 1).min(total_pages);
+                } else if p.page > 1 {
                     p.page -= 1;
                 }
-                Reply::Text(format!("⬅️ Trang nhạc {}", p.page))
+                Reply::Text(render_music_page(p))
             }
             MusicAction::Close => {
+                let mut pending = self.pending_music.lock().await;
                 pending.remove(thread_id);
                 Reply::Text("👋 Đã đóng kết quả nhạc.".to_string())
             }
@@ -2877,6 +2939,27 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
     }
 }
 
+/// Render lại danh sách nhạc của 1 trang (10 bài/trang) cho next/prev:
+/// header + số trang + các thẻ bài của trang đó + hướng dẫn chọn số.
+/// Số thứ tự hiển thị là số toàn cục (trang 2 bắt đầu từ 11) để gõ số
+/// chọn bài khớp với Pick.
+fn render_music_page(p: &Pending) -> String {
+    let total = p.tracks.len();
+    let total_pages = total.div_ceil(10).max(1);
+    let page = p.page.clamp(1, total_pages as i64);
+    let start = ((page - 1) as usize) * 10;
+    let end = (start + 10).min(total);
+    let mut text = track_header(&p.query, &p.tracks, "SoundCloud");
+    text.push_str(&format!("\n📄 Trang {page}/{total_pages}"));
+    for (i, t) in p.tracks[start..end].iter().enumerate() {
+        text.push('\n');
+        text.push_str(&track_card(t, start + i, total));
+    }
+    text.push('\n');
+    text.push_str(&pick_prompt());
+    text
+}
+
 /// 10 nhóm menu + số lệnh — đúng menu thật của JS (ảnh mẫu của user,
 /// tổng 64 lệnh; nhóm Test 0 lệnh nên không đưa vào). Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
@@ -3487,6 +3570,65 @@ mod tests {
                 .handle_command("g1", true, "admin1", "/bot status", &fields)
                 .await
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// next/prev render lại danh sách bài theo trang và kẹp trang trong
+    /// [1, ceil(tracks/10)] — không chỉ trả text số trang.
+    #[tokio::test]
+    async fn nav_next_prev_render_lai_danh_sach_va_kep_trang() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-nav-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let tracks: Vec<music::Track> = (1..=12)
+            .map(|i| music::Track {
+                id: format!("t{i}"),
+                title: format!("Bài {i}"),
+                artist: "Ca sĩ".to_string(),
+                duration: 180,
+                thumbnail: None,
+                source: "SoundCloud".to_string(),
+                source_url: Some(format!("https://example.com/{i}")),
+                plays: 0,
+                likes: 0,
+                preview_url: None,
+            })
+            .collect();
+        router.pending_music.lock().await.insert(
+            "g1".to_string(),
+            Pending {
+                provider_name: "scl".to_string(),
+                tracks,
+                query: "test".to_string(),
+                page: 1,
+                quality: None,
+            },
+        );
+        let text_of = |r: Reply| match r {
+            Reply::Text(t) => t,
+            _ => panic!("nav phải trả Text"),
+        };
+        // Trang 2: hiện bài 11-12, số toàn cục.
+        let t = text_of(router.handle_nav("g1", "next").await);
+        assert!(t.contains("Trang 2/2"), "kẹp/hiển thị trang sai: {t}");
+        assert!(t.contains("Bài 11") && t.contains("Bài 12"));
+        assert!(!t.contains("Bài 1\n"));
+        // next nữa vẫn kẹp ở trang 2.
+        let t = text_of(router.handle_nav("g1", "next").await);
+        assert!(t.contains("Trang 2/2"), "trang phải kẹp ở 2: {t}");
+        // prev về trang 1: hiện bài 1-10.
+        let t = text_of(router.handle_nav("g1", "prev").await);
+        assert!(t.contains("Trang 1/2"), "phải về trang 1: {t}");
+        assert!(t.contains("Bài 1") && t.contains("Bài 10"));
+        assert!(!t.contains("Bài 11"));
+        // Chọn số ngoài khoảng vẫn báo khoảng đúng.
+        let t = text_of(router.handle_nav("g1", "99").await);
+        assert!(t.contains("Chọn số từ 1 đến 12"), "sai khoảng chọn: {t}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
