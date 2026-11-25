@@ -555,6 +555,84 @@ mod tests {
     }
 
     #[test]
+    fn media_reply_parser_extracts_urls_and_webp_sticker_payload() {
+        let url = "https://files.zdn.vn/stickers/direct.webp?token=abc";
+        let payload = json!({
+            "quote": {
+                "attach": json!({"webp": url, "videoUrl": "https://cdn.example/video.mp4"}).to_string(),
+                "content": {"title":"sticker reply"},
+                "msg":"quoted sticker"
+            }
+        });
+        let parsed = media_reply_parse_inner(&payload);
+        assert_eq!(parsed["webpUrl"], url);
+        assert_eq!(parsed["video"], "https://cdn.example/video.mp4");
+        assert_eq!(parsed["text"], "quoted sticker");
+        assert_eq!(parsed["isSticker"], false);
+    }
+
+    #[test]
+    fn media_reply_parser_accepts_nested_webp_json_and_ignores_invalid_webp() {
+        let url = "https://files.zdn.vn/stickers/object.webp";
+        let payload = json!({
+            "quote": {
+                "attach": {
+                    "webp": json!({"url":url}).to_string(),
+                    "photoUrl": "https://cdn.example/photo.png"
+                }
+            }
+        });
+        let parsed = media_reply_parse_inner(&payload);
+        assert_eq!(parsed["webpUrl"], url);
+        assert_eq!(parsed["image"], "https://cdn.example/photo.png");
+
+        let invalid = json!({
+            "quote": {
+                "attach": {"webp":"not-json-or-url","photoUrl":"https://cdn.example/fallback.png"}
+            }
+        });
+        let parsed_invalid = media_reply_parse_inner(&invalid);
+        assert!(parsed_invalid["webpUrl"].is_null());
+        assert_eq!(parsed_invalid["image"], "https://cdn.example/fallback.png");
+    }
+
+    #[test]
+    fn getlink_plan_prefers_video_then_image_then_file() {
+        let plan = getlink_command_plan(&json!({
+            "media": {
+                "video":"https://cdn.example/video.mp4",
+                "image":"https://cdn.example/photo.png",
+                "file":"https://cdn.example/file.zip"
+            },
+            "linkAlive":true
+        }));
+        assert_eq!(plan["action"], "send");
+        assert_eq!(plan["kind"], "🎬 Video");
+        assert_eq!(plan["url"], "https://cdn.example/video.mp4");
+        assert!(plan["message"].as_str().unwrap_or_default().contains("✅ Link sống"));
+    }
+
+    #[test]
+    fn id_command_plan_handles_mentions_and_phone_lookup_results() {
+        let mentions = id_command_plan(&json!({
+            "mode":"mentions",
+            "mentions":[
+                {"uid":"u1","displayName":"Quang"},
+                {"userId":"u2","name":"Lan"},
+                {"name":"No UID"}
+            ]
+        }));
+        assert_eq!(mentions["action"], "text");
+        assert_eq!(mentions["message"], "🆔 DANH SÁCH ID\n👤 Quang — u1\n👤 Lan — u2");
+
+        let phone = id_command_plan(&json!({
+            "mode":"phone_result","phoneNumber":"0900000000","userId":"123456"
+        }));
+        assert_eq!(phone["action"], "send_card");
+        assert_eq!(phone["userId"], "123456");
+    }
+
+    #[test]
     fn parses_command_and_arguments_like_legacy_pipeline() {
         let parsed = parse_command_inner("/SCL   Sơn Tùng --format=aac", "/");
         assert!(parsed.matched);
