@@ -240,7 +240,10 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     'outer: loop {
         let mut rx = match bot.listen().await {
             Ok(rx) => {
-                consecutive_failures = 0;
+                // LƯU Ý: KHÔNG reset consecutive_failures ở đây — nối thành
+                // công rồi ngắt ngay (chưa event nào) vẫn tính là 1 failure
+                // (xem cuối vòng lặp). Reset sớm làm dao động 0→1→0→1 mãi,
+                // không bao giờ đủ 3 để thoát cho supervisor restart.
                 rx
             }
             Err(e) => {
@@ -255,6 +258,11 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                 continue 'outer;
             }
         };
+        // Mốc để tính "kết nối đã sống thật": nhận được event thật
+        // (không tính Connected/Disconnected) hoặc sống > 5s thì mới
+        // reset số lần fail — xem cuối vòng lặp.
+        let connected_at = Instant::now();
+        let mut got_event = false;
         println!("[listen] Đang lắng nghe tin nhắn...");
         loop {
             tokio::select! {
@@ -311,6 +319,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                             panel.push_log(&format!("[listen] Lỗi: {msg}"));
                         }
                         ListenerEvent::Message(_) | ListenerEvent::GroupMessage(_) => {
+                            got_event = true;
                             let received = Instant::now();
                             // Payload thô để rút mentions/quote (1 lần, tại đây).
                             // Router nhận qua handle_command rồi dựng CmdCtx
@@ -365,8 +374,11 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     continue;
                                 }
                                 // Tin self chỉ chạy khi bật allow_self_command.
+                                // (Acc bot cũng là acc user dùng — config.yml
+                                // đang bật true nên tin self vẫn chạy lệnh.)
                                 let is_self = uid_from == bot.uid;
                                 if is_self && !cfg.allow_self_command {
+                                    println!("[listen] bỏ qua tin của chính bot (allow_self_command=false)");
                                     continue;
                                 }
                                 let text_trim = text.trim().to_string();
@@ -398,6 +410,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                             }
                         }
                         ListenerEvent::OldMessages(v) => {
+                            got_event = true;
                             // Backfill: chỉ log, không thực thi lại lệnh cũ.
                             println!("[listen] old_messages: {}", v.to_string().chars().take(200).collect::<String>());
                         }
@@ -406,8 +419,14 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                 }
             }
         }
-        // Rớt khỏi vòng listen trong -> reconnect sau delay.
-        consecutive_failures += 1;
+        // Rớt khỏi vòng listen trong -> reconnect sau delay. Chỉ reset
+        // số lần fail khi đã nhận event thật hoặc kết nối sống > 5s;
+        // "nối xong ngắt ngay" vẫn tính là 1 failure.
+        if got_event || connected_at.elapsed() > Duration::from_secs(5) {
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures += 1;
+        }
         if consecutive_failures >= 3 {
             println!("[listen] Thất bại 3 lần liên tiếp, thoát để supervisor restart");
             break 'outer;
@@ -416,6 +435,9 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
         println!("[listen] Kết nối lại sau {delay}ms...");
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
+    // Dừng listener đang giữ — chỉ gọi khi shutdown thật (vòng lặp đã
+    // thoát do SIGINT/SIGTERM hoặc 3 lần fail liên tiếp).
+    bot.stop_listen().await;
 }
 
 #[cfg(test)]

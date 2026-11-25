@@ -102,7 +102,11 @@ impl ZaloBot {
             .await
             .map_err(|e| e.to_string())?;
         let uid = api.uid().to_string();
-        Ok(Self { api, uid })
+        Ok(Self {
+            api,
+            uid,
+            listener: std::sync::Mutex::new(None),
+        })
     }
 
     /// Login bằng QR: hiện QR (lưu file qr.png nếu có qr_path), chờ quét,
