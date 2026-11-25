@@ -13,46 +13,15 @@ concurrency:
 jobs:
   architecture:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 30
+    env:
+      JT_CANVAS_DISABLE_REMOTE_BACKGROUNDS: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-      - run: npm ci
+      - uses: dtolnay/rust-toolchain@stable
       - name: Verify domain, schema, adapters and dispatchers
-        env:
-          JT_JSON_WRITER_WORKER: "0"
+        run: cargo test -p router -p commands -p store -p anti -p games -p music -p zalo
+      - name: Verify cache client with its worker process
         run: |
-          node --test --test-force-exit \
-            tests/domainState.test.js \
-            tests/userPolicyDomain.test.js \
-            tests/requesterGreeting.test.js \
-            tests/anti-toggle.test.js \
-            tests/antiFeatureCommands.test.js \
-            tests/storageSchema.test.js \
-            tests/architectureCompatibility.test.js \
-            tests/runtimeDispatcher.test.js \
-            tests/runtimeEventRegistry.test.js \
-            tests/databaseDurability.test.js \
-            tests/caroGame.test.js \
-            tests/noituEngine.test.js \
-            tests/ghepchuService.test.js \
-            tests/noituQuickGame.test.js \
-            tests/noituRoomGame.test.js \
-            tests/noituCommand.test.js \
-            tests/runtimeIntegration.test.js \
-            tests/samGame.test.js \
-            tests/tlmnGame.test.js \
-            tests/musicFfmpegPath.test.js \
-            tests/musicCommandAck.test.js \
-            tests/musicQuality.test.js \
-            tests/musicUi.test.js \
-            tests/soundcloudClientId.test.js \
-            tests/soundcloudDiscovery.test.js \
-            tests/soundcloudOfficialApi.test.js
-      - name: Verify JSON writer in isolated worker process
-        env:
-          JT_JSON_WRITER_WORKER: "1"
-        run: timeout 90s node --test --test-force-exit tests/jsonStoreWorker.test.js
+          cargo build -p cache --bin message-cache
+          cargo test -p cache

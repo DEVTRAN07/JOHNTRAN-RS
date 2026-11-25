@@ -43,5 +43,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Check Rust workspace
         run: cargo check --workspace
+      - name: Build worker for cache client tests
+        run: cargo build -p cache --bin message-cache
       - name: Test Rust workspace
         run: cargo test --workspace
