@@ -1,16 +1,25 @@
 //! Supervisor cho bot JOHNTRAN-JS (thuần Rust).
 //!
 //! Chạy `john-tran` làm tiến trình con và giám sát mã thoát của nó:
-//! - exit **2** → khởi động lại bot ngay (lệnh `/restart`, listen loop
+//! - exit **2** → khởi động lại bot (lệnh `/restart`, listen loop
 //!   fail sau 3 lần — xem `apps/john-tran/src/main.rs`).
 //! - exit **3** → bot vừa ghi `data/update-request.json` (lệnh `/update`):
 //!   supervisor chạy `git pull` (+ `cargo build --release` nếu code đổi,
 //!   vì Rust là binary biên dịch — không build thì bot khởi động lại
 //!   vẫn chạy code cũ), ghi kết quả vào `data/update-result.json` đúng
 //!   shape JS `completeUpdate` (`core/runtime/updateReport.js`), rồi
-//!   khởi động lại bot.
+//!   khởi động lại bot. Kết quả `success` chỉ được ghi SAU KHI build
+//!   xong; build thất bại thì ghi `failed` để nhóm không nhận tin
+//!   "cập nhật thành công" trong khi bot vẫn chạy binary cũ.
+//! - bot chết vì panic (exit **101**, 134, 137, 139) hoặc bị kill bởi
+//!   signal (không có exit code) → khởi động lại, có backoff (xem
+//!   `RestartBackoff`): bot không tự nằm im, cũng không restart
+//!   liên tục vô hạn khi chết ngay sau khi lên.
 //! - exit khác (0, 1, ...) → supervisor thoát theo cùng mã, log lý do.
-//! - bot bị kill bởi signal → log rồi supervisor thoát 1.
+//!
+//! Khi bot chết ngay sau khi lên (< 5s), mỗi lần restart liên tiếp
+//! chờ lâu hơn: 5s → 10s → 20s → 40s → tối đa 60s; bot sống ≥ 5s
+//! thì đếm lại từ đầu.
 //!
 //! Supervisor KHÔNG tự gửi tin Zalo — kênh báo cáo duy nhất là file
 //! `data/update-result.json`. Bot đọc file này khi khởi động lại và báo
@@ -195,7 +204,9 @@ fn last_chars(s: &str, max_chars: usize) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitAction {
-    /// Khởi động lại bot ngay (exit 2: /restart, listen loop fail).
+    /// Khởi động lại bot (exit 2: /restart, listen loop fail; hoặc
+    /// panic/signal — xem `decide_after_exit`). Có backoff khi bot
+    /// chết ngay sau khi lên (xem `RestartBackoff`).
     Restart,
     /// Cập nhật: git pull (+ build lại nếu code đổi) rồi khởi động lại.
     Update,
@@ -204,13 +215,76 @@ pub enum ExitAction {
 }
 
 /// Ánh xạ mã thoát của bot sang hành động của supervisor.
+///
+/// - 2 → Restart, 3 → Update, 0 và các mã khác → Exit theo mã đó.
+/// - Panic / chết vì signal thường gặp → Restart (có backoff), để
+///   bot tự lên lại thay vì nằm im chờ người khởi động tay:
+///   101 = panic Rust, 134 = SIGABRT, 137 = SIGKILL (OOM-kill),
+///   139 = SIGSEGV; không có exit code = bị kill bởi signal.
 pub fn decide_after_exit(status: &ExitStatus) -> ExitAction {
     match status.code() {
         Some(2) => ExitAction::Restart,
         Some(3) => ExitAction::Update,
+        Some(101) | Some(134) | Some(137) | Some(139) => ExitAction::Restart,
         Some(code) => ExitAction::Exit(code),
-        // Bị kill bởi signal (không có exit code) → thoát 1.
-        None => ExitAction::Exit(1),
+        // Bị kill bởi signal (không có exit code) → khởi động lại
+        // (có backoff), không thoát supervisor theo.
+        None => ExitAction::Restart,
+    }
+}
+
+/// Backoff cho vòng restart: bot chết ngay sau khi lên (< 5s) thì
+/// mỗi lần restart liên tiếp chờ lâu hơn — 5s, 10s, 20s, 40s, rồi
+/// tối đa 60s — tránh vòng lặp restart tức thì spam log/CPU khi
+/// config/account hỏng. Bot sống ≥ 5s thì đếm lại từ đầu.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RestartBackoff {
+    consecutive_quick: u32,
+}
+
+/// Bot được coi là "chết ngay sau khi lên" nếu sống dưới ngưỡng này.
+pub const QUICK_DEATH_THRESHOLD: Duration = Duration::from_secs(5);
+/// Thời gian chờ đầu tiên sau 1 lần chết nhanh.
+pub const BACKOFF_BASE: Duration = Duration::from_secs(5);
+/// Thời gian chờ tối đa giữa 2 lần restart.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Thời gian chờ sau lần chết nhanh thứ `n` (n ≥ 1): 5s, 10s, 20s,
+/// 40s, rồi giữ ở 60s.
+pub fn backoff_delay(n: u32) -> Duration {
+    if n == 0 {
+        return Duration::ZERO;
+    }
+    let shift = (n - 1).min(4);
+    let secs = BACKOFF_BASE.as_secs() << shift;
+    Duration::from_secs(secs.min(BACKOFF_MAX.as_secs()))
+}
+
+impl RestartBackoff {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Số lần chết nhanh liên tiếp hiện tại.
+    pub fn consecutive_quick(&self) -> u32 {
+        self.consecutive_quick
+    }
+
+    /// Đặt lại đếm (bot đã sống lâu / đã cập nhật xong).
+    pub fn reset(&mut self) {
+        self.consecutive_quick = 0;
+    }
+
+    /// Tính thời gian chờ trước lần restart tiếp theo dựa trên thời
+    /// gian sống `lived` của lần chạy vừa rồi. Trả `None` nếu bot
+    /// sống đủ lâu (≥ 5s) — khi đó đếm lại từ đầu và restart ngay.
+    pub fn next_delay(&mut self, lived: Duration) -> Option<Duration> {
+        if lived >= QUICK_DEATH_THRESHOLD {
+            self.consecutive_quick = 0;
+            return None;
+        }
+        self.consecutive_quick = self.consecutive_quick.saturating_add(1);
+        Some(backoff_delay(self.consecutive_quick))
     }
 }
 
@@ -414,8 +488,13 @@ fn write_result_for(repo_dir: &Path, request: &Option<UpdateRequest>, outcome: &
 }
 
 /// Xử lý 1 lần thoát code 3: đọc request, git pull, đếm file đổi,
-/// ghi result. Pull thất bại → result failed, bot vẫn khởi động lại
-/// bằng code cũ để tự báo lỗi về nhóm.
+/// build lại nếu code đổi, rồi mới ghi result. Pull thất bại →
+/// result failed, bot vẫn khởi động lại bằng code cũ để tự báo lỗi
+/// về nhóm. Build thất bại → result failed (updated=false,
+/// new_sha=old_sha) để nhóm không nhận tin "cập nhật thành công"
+/// trong khi bot vẫn chạy binary cũ — chỉ ghi success khi build
+/// đã xong (hoặc không cần build: không đổi code / binary ngoài
+/// target/).
 pub async fn do_update(cfg: &SupervisorConfig) -> UpdateOutcome {
     let request = read_update_request(&cfg.repo_dir);
     match &request {
@@ -461,6 +540,32 @@ pub async fn do_update(cfg: &SupervisorConfig) -> UpdateOutcome {
     } else {
         0
     };
+    // Code đổi + binary do cargo build trong repo → build TRƯỚC khi
+    // ghi result success: build hỏng thì result phải là failed.
+    if updated && bot_is_cargo_built(cfg) {
+        log_line("code đã đổi — build lại bot (cargo build --release -p john-tran)...");
+        if let Err(e) = rebuild_bot(cfg).await {
+            log_line(&format!(
+                "build thất bại: {e} — khởi động lại bằng binary cũ, bot sẽ báo lỗi về nhóm"
+            ));
+            let outcome = UpdateOutcome {
+                status: "failed",
+                updated: false,
+                old_sha: old_sha.clone(),
+                // Bot vẫn chạy commit cũ nên new_sha giữ old_sha
+                // (format báo lỗi của bot hiển thị new_sha là
+                // "phiên bản đang chạy").
+                new_sha: old_sha,
+                changed_files,
+                error: e,
+            };
+            write_result_for(&cfg.repo_dir, &request, &outcome);
+            return outcome;
+        }
+        log_line("build xong — khởi động lại bot bằng binary mới");
+    } else if updated {
+        log_line("bot chạy bằng binary ngoài target/ — bỏ qua bước build, khởi động lại bằng binary cũ (cần build tay nếu muốn dùng code mới)");
+    }
     let outcome = UpdateOutcome {
         status: "success",
         updated,
@@ -591,8 +696,14 @@ pub enum Iteration {
 
 /// Chạy 1 lượt bot rồi xử lý mã thoát của nó. `shutdown` được task tín
 /// hiệu trong `run()` đặt thành true khi nhận Ctrl-C/SIGTERM — khi đó
-/// supervisor kill bot và thoát 130 thay vì khởi động lại.
-pub async fn run_iteration(cfg: &SupervisorConfig, shutdown: &AtomicBool) -> Iteration {
+/// supervisor kill bot và thoát 130 thay vì khởi động lại. `backoff`
+/// giữ đếm số lần bot chết nhanh liên tiếp qua các lượt (để restart
+/// có chờ tăng dần thay vì lặp ngay).
+pub async fn run_iteration(
+    cfg: &SupervisorConfig,
+    shutdown: &AtomicBool,
+    backoff: &mut RestartBackoff,
+) -> Iteration {
     let mut cmd = Command::new(&cfg.bot_bin);
     cmd.args(&cfg.bot_args)
         .current_dir(&cfg.repo_dir)
@@ -641,31 +752,39 @@ pub async fn run_iteration(cfg: &SupervisorConfig, shutdown: &AtomicBool) -> Ite
     ));
     match decide_after_exit(&status) {
         ExitAction::Restart => {
-            if lived < Duration::from_secs(5) {
-                log_line("cảnh báo: bot thoát rất nhanh sau khi khởi động — nếu lặp lại, kiểm tra config/account (supervisor vẫn khởi động lại theo đúng luồng exit 2)");
+            // Bot chết nhanh liên tiếp → chờ tăng dần trước khi
+            // restart (5s → 60s); bot sống ≥ 5s thì restart ngay
+            // và đếm lại từ đầu.
+            if let Some(delay) = backoff.next_delay(lived) {
+                log_line(&format!(
+                    "cảnh báo: bot thoát rất nhanh sau khi khởi động ({:.1}s, lần {} liên tiếp) — chờ {:?} trước khi khởi động lại, kiểm tra config/account nếu lặp lại",
+                    lived.as_secs_f64(),
+                    backoff.consecutive_quick(),
+                    delay
+                ));
+                tokio::time::sleep(delay).await;
             }
             Iteration::Continue
         }
         ExitAction::Update => {
+            // Build đã chạy trong do_update (chỉ ghi success khi
+            // build xong); ở đây chỉ log rồi khởi động lại.
+            backoff.reset();
             let outcome = do_update(cfg).await;
             if outcome.status == "success" && outcome.updated {
-                if bot_is_cargo_built(cfg) {
-                    log_line("code đã đổi — build lại bot (cargo build --release -p john-tran)...");
-                    match rebuild_bot(cfg).await {
-                        Ok(_) => log_line("build xong — khởi động lại bot bằng binary mới"),
-                        Err(e) => log_line(&format!(
-                            "build thất bại: {e} — khởi động lại bằng binary cũ, bot sẽ báo lỗi về nhóm"
-                        )),
-                    }
-                } else {
-                    log_line("bot chạy bằng binary ngoài target/ — bỏ qua bước build, khởi động lại bằng binary cũ (cần build tay nếu muốn dùng code mới)");
-                }
+                log_line("khởi động lại bot bằng binary mới");
             } else if outcome.status == "success" {
                 log_line("đã ở bản mới nhất — khởi động lại bot");
+            } else {
+                log_line(&format!(
+                    "cập nhật thất bại: {} — khởi động lại bằng binary cũ, bot sẽ báo lỗi về nhóm",
+                    outcome.error
+                ));
             }
             Iteration::Continue
         }
         ExitAction::Exit(code) => {
+            backoff.reset();
             log_line(&format!("supervisor thoát theo bot (code {code})"));
             Iteration::Exit(code)
         }
@@ -710,8 +829,9 @@ pub async fn run(cfg: &SupervisorConfig) -> i32 {
         "john-tran-supervisor khởi động — repo {:?}, bot {:?}, pull timeout {:?}, build timeout {:?}",
         cfg.repo_dir, cfg.bot_bin, cfg.pull_timeout, cfg.build_timeout
     ));
+    let mut backoff = RestartBackoff::new();
     loop {
-        match run_iteration(cfg, &shutdown).await {
+        match run_iteration(cfg, &shutdown, &mut backoff).await {
             Iteration::Continue => {}
             Iteration::Exit(code) => return code,
         }
@@ -824,6 +944,26 @@ exit 0
         path
     }
 
+    /// Script cargo giả luôn build thất bại (exit 1, in lỗi ra stderr).
+    fn write_fake_cargo_failing(dir: &Path) -> PathBuf {
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{dir}/cargo_calls"
+echo "error: could not compile john-tran" >&2
+exit 1
+"#,
+            dir = dir.display()
+        );
+        let path = dir.join("fake-cargo-fail");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
     fn test_cfg(repo: &Path, bot: &str, bot_args: &[&str], git: &str, cargo: &str) -> SupervisorConfig {
         SupervisorConfig {
             repo_dir: repo.to_path_buf(),
@@ -866,6 +1006,11 @@ exit 0
             (2, ExitAction::Restart),
             (3, ExitAction::Update),
             (42, ExitAction::Exit(42)),
+            // Panic / chết vì signal → restart (có backoff).
+            (101, ExitAction::Restart),
+            (134, ExitAction::Restart),
+            (137, ExitAction::Restart),
+            (139, ExitAction::Restart),
         ] {
             let status = std::process::Command::new("sh")
                 .arg("-c")
@@ -875,15 +1020,48 @@ exit 0
             assert_eq!(decide_after_exit(&status), want, "code {code}");
             assert!(describe_status(&status).contains(&format!("exit code {code}")));
         }
-        // Bị kill bởi signal → không có exit code → Exit(1).
+        // Bị kill bởi signal → không có exit code → Restart (có
+        // backoff), supervisor không thoát theo.
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg("kill -TERM $$")
             .status()
             .unwrap();
         assert!(status.code().is_none());
-        assert_eq!(decide_after_exit(&status), ExitAction::Exit(1));
+        assert_eq!(decide_after_exit(&status), ExitAction::Restart);
         assert!(describe_status(&status).contains("signal 15"));
+    }
+
+    #[test]
+    fn backoff_delay_tang_dan_va_gioi_han_60s() {
+        assert_eq!(backoff_delay(0), Duration::ZERO);
+        assert_eq!(backoff_delay(1), Duration::from_secs(5));
+        assert_eq!(backoff_delay(2), Duration::from_secs(10));
+        assert_eq!(backoff_delay(3), Duration::from_secs(20));
+        assert_eq!(backoff_delay(4), Duration::from_secs(40));
+        assert_eq!(backoff_delay(5), Duration::from_secs(60));
+        assert_eq!(backoff_delay(10), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn restart_backoff_dem_lai_khi_bot_song_lau() {
+        let mut b = RestartBackoff::new();
+        assert_eq!(
+            b.next_delay(Duration::from_millis(100)),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            b.next_delay(Duration::from_millis(100)),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(b.consecutive_quick(), 2);
+        // Bot sống ≥ 5s → restart ngay, đếm lại từ đầu.
+        assert_eq!(b.next_delay(Duration::from_secs(6)), None);
+        assert_eq!(b.consecutive_quick(), 0);
+        assert_eq!(
+            b.next_delay(Duration::from_millis(100)),
+            Some(Duration::from_secs(5))
+        );
     }
 
     #[test]
@@ -1021,21 +1199,69 @@ exit 0
     }
 
     #[tokio::test]
+    async fn do_update_build_fail_ghi_failed_khong_bao_success() {
+        // Lỗi 1: pull có code mới nhưng cargo build hỏng → result
+        // phải là failed (updated=false), không được success.
+        let dir = test_dir("build-fail");
+        write_request(&dir, "req-4");
+        let old = "1111111111111111111111111111111111111111";
+        let new = "2222222222222222222222222222222222222222";
+        let git = write_fake_git(&dir, old, new, "src/main.rs\n", false);
+        let cargo = write_fake_cargo_failing(&dir);
+        let bin_dir = dir.join("target/release");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let cfg = test_cfg(
+            &dir,
+            bin_dir.join("john-tran").to_str().unwrap(),
+            &[],
+            git.to_str().unwrap(),
+            cargo.to_str().unwrap(),
+        );
+        assert!(bot_is_cargo_built(&cfg));
+        let out = do_update(&cfg).await;
+        assert_eq!(out.status, "failed");
+        assert!(!out.updated);
+        assert_eq!(out.new_sha, old, "bot vẫn chạy commit cũ");
+        assert!(out.error.contains("cargo build thất bại"));
+        let res: UpdateResult =
+            serde_json::from_str(&std::fs::read_to_string(result_path(&dir)).unwrap()).unwrap();
+        assert_eq!(res.status, "failed");
+        assert!(!res.updated);
+        assert!(!res.error.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn run_iteration_exit_2_restart_exit_0_1_thoat_theo() {
         let dir = test_dir("iter-codes");
         let shutdown = never_shutdown();
         let cfg = test_cfg(&dir, "sh", &["-c", "exit 2"], "git", "cargo");
-        assert_eq!(run_iteration(&cfg, &shutdown).await, Iteration::Continue);
+        assert_eq!(run_iteration(&cfg, &shutdown, &mut RestartBackoff::new()).await, Iteration::Continue);
 
         let cfg = test_cfg(&dir, "sh", &["-c", "exit 0"], "git", "cargo");
-        assert_eq!(run_iteration(&cfg, &shutdown).await, Iteration::Exit(0));
+        assert_eq!(run_iteration(&cfg, &shutdown, &mut RestartBackoff::new()).await, Iteration::Exit(0));
 
         let cfg = test_cfg(&dir, "sh", &["-c", "exit 1"], "git", "cargo");
-        assert_eq!(run_iteration(&cfg, &shutdown).await, Iteration::Exit(1));
+        assert_eq!(run_iteration(&cfg, &shutdown, &mut RestartBackoff::new()).await, Iteration::Exit(1));
 
         // Không khởi động được bot → Exit(1).
         let cfg = test_cfg(&dir, "/khong/co/binary/nay", &[], "git", "cargo");
-        assert_eq!(run_iteration(&cfg, &shutdown).await, Iteration::Exit(1));
+        assert_eq!(run_iteration(&cfg, &shutdown, &mut RestartBackoff::new()).await, Iteration::Exit(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_iteration_exit_101_panic_thi_restart() {
+        // Lỗi 3: bot panic (101) → supervisor khởi động lại thay vì
+        // thoát theo. Bot chết nhanh nên có backoff 5s (test này
+        // mất ~5s).
+        let dir = test_dir("iter-panic");
+        let shutdown = never_shutdown();
+        let cfg = test_cfg(&dir, "sh", &["-c", "exit 101"], "git", "cargo");
+        assert_eq!(
+            run_iteration(&cfg, &shutdown, &mut RestartBackoff::new()).await,
+            Iteration::Continue
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1053,7 +1279,7 @@ exit 0
             git.to_str().unwrap(),
             "cargo",
         );
-        assert_eq!(run_iteration(&cfg, &shutdown).await, Iteration::Continue);
+        assert_eq!(run_iteration(&cfg, &shutdown, &mut RestartBackoff::new()).await, Iteration::Continue);
         // Result success, updated=false (không đổi SHA) → không build.
         let res: UpdateResult =
             serde_json::from_str(&std::fs::read_to_string(result_path(&dir)).unwrap()).unwrap();
@@ -1090,7 +1316,7 @@ exit 0
             cargo.to_str().unwrap(),
         );
         assert!(bot_is_cargo_built(&cfg));
-        assert_eq!(run_iteration(&cfg, &shutdown).await, Iteration::Continue);
+        assert_eq!(run_iteration(&cfg, &shutdown, &mut RestartBackoff::new()).await, Iteration::Continue);
         let calls = std::fs::read_to_string(dir.join("cargo_calls")).unwrap();
         assert!(
             calls.contains("build --release -p john-tran"),
