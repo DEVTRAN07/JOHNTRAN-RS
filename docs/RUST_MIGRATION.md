@@ -464,3 +464,10 @@ Regression test đếm operation: cache sạch có 0 lần `get/replace/is_busy`
 `plugins/events/noitu.js` trước đây gọi `caro.isPlaying(threadId)` trước khi kiểm tra session Nối Từ. Vì handler nhận mọi tin nhắn thường trong nhóm, điều này tạo một Rust/N-API call không cần thiết cho cả nhóm không chơi Nối Từ. Nay kiểm tra `game.get(threadId)` từ session cache trước; chỉ khi có session và đúng người đang tới lượt mới hỏi Caro để giữ nguyên ưu tiên của Caro.
 
 Regression test giả lập nhóm không có session và xác nhận `caro.isPlaying` không bị gọi. Test hiện có vẫn khóa trường hợp Caro đang active thì không chiếm input của Nối Từ. Thay đổi này giảm native call trên đường event idle, không đổi rule phân quyền/lượt hoặc message response.
+
+
+## Cập nhật 25-11-2026 — Caro lọc cú pháp nước đi trước khi đọc session Rust
+
+`plugins/commands/caro.js` trước đây gọi `game.get(threadId)` cho mọi tin nhắn văn bản không phải lệnh trong nhóm, rồi mới kiểm tra nội dung có phải số ô 001–256 hay không. Nay parse cú pháp ô trước và chỉ đọc session Rust khi tin nhắn thực sự có dạng một nước đi; các tin nhắn chat thông thường thoát mà không phát sinh N-API/JSON serialization. `join caro`, `lose/leave/stop` và luồng chọn chế độ 1/2 vẫn giữ nguyên thứ tự xử lý.
+
+Regression test theo dõi số lần gọi `game.get` và khóa kỳ vọng bằng 0 cho tin nhắn văn bản thông thường. Các test hiện có tiếp tục bao phủ structured payload, malformed UID, lệnh điều khiển và lựa chọn chế độ.

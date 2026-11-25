@@ -676,13 +676,17 @@ async function handleIncoming(context = {}) {
   if (lower === "join caro") return joinRoom(context);
   if (["lose", "leave", "stop"].includes(lower)) return handleSpecial(context, lower);
 
-  const session = game.get(threadId);
   const cell = parseCellChoice(lower);
-  if (session?.status === "active" && cell !== null) {
-    if (!await isGameEnabled(Threads, threadId)) {
-      return send(context.api, event, "🚫 Game Caro đã được Admin tắt trong nhóm này.");
+  if (cell !== null) {
+    // The Rust session lookup is only needed for syntactically valid board
+    // coordinates. Ordinary chat should leave this event without N-API work.
+    const session = game.get(threadId);
+    if (session?.status === "active") {
+      if (!await isGameEnabled(Threads, threadId)) {
+        return send(context.api, event, "🚫 Game Caro đã được Admin tắt trong nhóm này.");
+      }
+      return handleMove(context, String(cell));
     }
-    return handleMove(context, String(cell));
   }
 
   // Outside an active game, only treat a number as a mode choice when this

@@ -695,6 +695,32 @@ test("Caro leaving a waiting PvP lobby replaces the old board card", async () =>
 });
 
 
+test("Caro ordinary chat skips the Rust session lookup", async () => {
+  const originalGet = game.get;
+  let getCalls = 0;
+  game.get = function (...args) {
+    getCalls += 1;
+    return originalGet.apply(this, args);
+  };
+
+  try {
+    const result = await caroCommand.handleIncoming({
+      isSelf: false,
+      Threads: {},
+      event: {
+        type: 1,
+        threadId: "caro-ordinary-chat-prefilter",
+        data: { uidFrom: "player-1", content: "chào mọi người" }
+      }
+    });
+    assert.equal(result, false);
+    assert.equal(getCalls, 0,
+      "non-coordinate messages must exit before the Rust session lookup");
+  } finally {
+    game.get = originalGet;
+  }
+});
+
 test("Caro safely ignores non-text object message payloads", async () => {
   const content = Object.create(null);
   const context = {
