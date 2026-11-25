@@ -70,7 +70,9 @@ async fn flush_topchat_drained(
 
 /// Chạy vòng listen cho tới khi cần thoát (SIGINT/SIGTERM hoặc
 /// 3 lần fail liên tiếp). Caller (main) dọn dẹp rồi exit(2) như cũ.
-pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
+/// `panel` nhận số liệu tin/lệnh/lỗi + tin gần đây + log cho panel
+/// (chỉ đếm trong bộ nhớ, không chặn đường trả lời).
+pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::PanelState>) {
     let cfg = router.config.clone();
     let mut consecutive_failures = 0u32;
     let mut last_event = Instant::now();
@@ -143,13 +145,20 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                     }
                     last_event = Instant::now();
                     match &event {
-                        ListenerEvent::Connected => println!("[listen] WebSocket connected"),
+                        ListenerEvent::Connected => {
+                            println!("[listen] WebSocket connected");
+                            panel.push_log("[listen] WebSocket connected");
+                        }
                         ListenerEvent::Disconnected { code, reason } => {
                             println!("[listen] WebSocket disconnected {code}: {reason}");
+                            panel.push_log(&format!(
+                                "[listen] WebSocket disconnected {code}: {reason}"
+                            ));
                             break;
                         }
                         ListenerEvent::Error(msg) => {
                             println!("[listen] Lỗi: {msg}");
+                            panel.push_log(&format!("[listen] Lỗi: {msg}"));
                         }
                         ListenerEvent::Message(_) | ListenerEvent::GroupMessage(_) => {
                             // Payload thô để rút mentions/quote (1 lần, tại đây).
@@ -175,6 +184,13 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                             processed.remove(&first);
                                         }
                                     }
+                                }
+                                // Đếm cho panel: mọi tin đã qua dedup
+                                // (kể cả tin riêng/tin self bị bỏ qua ở
+                                // dưới — panel đếm "tin đã nhận").
+                                panel.note_message();
+                                if !text.trim().is_empty() {
+                                    panel.note_recent(&thread_id, is_group, &uid_from, &text);
                                 }
                                 // Đếm topchat (realtime): mỗi tin nhắn nhóm đã
                                 // qua dedup tăng đếm cho người gửi — kể cả tin
@@ -213,10 +229,20 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                     Some(v) => commands::parse_event_fields(v, &text),
                                     None => EventFields::default(),
                                 };
-                                // 1) Lệnh có prefix.
+                                // 1) Lệnh có prefix (đo độ trễ cho panel).
                                 let prefix = cfg.prefix.clone();
                                 let reply = if text_trim.starts_with(&prefix) {
-                                    router.handle_command(&thread_id, is_group, &uid_from, &text_trim, &event_fields).await
+                                    let started = Instant::now();
+                                    let r = router.handle_command(&thread_id, is_group, &uid_from, &text_trim, &event_fields).await;
+                                    let name = text_trim
+                                        .strip_prefix(prefix.as_str())
+                                        .unwrap_or("")
+                                        .split_whitespace()
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    panel.note_command(&name, started.elapsed().as_secs_f64() * 1000.0);
+                                    r
                                 } else {
                                     // 2) Tin nhắn thường: điều hướng nhạc (số / next / prev /
                                     // out) rồi nước đi game (Caro/Nối Từ/Sâm/Tiến Lên) khi
@@ -236,15 +262,20 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>) {
                                     Reply::Text(msg) => {
                                         if let Err(e) = bot.send_message(&thread_id, &msg, is_group).await {
                                             println!("[send] lỗi: {e}");
+                                            panel.note_send_error();
                                         }
                                     }
                                     Reply::Attachment { text, file } => {
                                         if !text.is_empty() {
-                                            let _ = bot.send_message(&thread_id, &text, is_group).await;
+                                            if let Err(e) = bot.send_message(&thread_id, &text, is_group).await {
+                                                println!("[send] lỗi: {e}");
+                                                panel.note_send_error();
+                                            }
                                         }
                                         let path = file.to_string_lossy().to_string();
                                         if let Err(e) = bot.send_attachment(&thread_id, &path, is_group).await {
                                             println!("[send] gửi file lỗi: {e}");
+                                            panel.note_send_error();
                                         }
                                     }
                                 }
