@@ -1251,22 +1251,32 @@ fn event_registry_index_inner(input: &Value) -> Value {
     })
 }
 
-fn event_registry_is_self_undo_inner(
+fn event_registry_classify_event_inner(
     event_type: &str,
+    is_group_thread_type: bool,
+    event_data_is_group: bool,
     is_self_message: bool,
     event_data_is_self: bool,
-) -> bool {
-    event_type == "undo" && (is_self_message || event_data_is_self)
+) -> Vec<bool> {
+    let is_group_event = is_group_thread_type ||
+        event_data_is_group ||
+        event_type == "group_event";
+    let only_anti = event_type == "undo" && (is_self_message || event_data_is_self);
+    vec![is_group_event, only_anti]
 }
 
 #[napi]
-pub fn event_registry_is_self_undo(
+pub fn event_registry_classify_event(
     event_type: String,
+    is_group_thread_type: bool,
+    event_data_is_group: bool,
     is_self_message: bool,
     event_data_is_self: bool,
-) -> bool {
-    event_registry_is_self_undo_inner(
+) -> Vec<bool> {
+    event_registry_classify_event_inner(
         &event_type,
+        is_group_thread_type,
+        event_data_is_group,
         is_self_message,
         event_data_is_self,
     )
@@ -4396,12 +4406,13 @@ mod native_event_registry_manager_tests {
     }
 
     #[test]
-    fn self_undo_classifier_uses_both_sdk_and_event_payload_flags() {
-        assert!(event_registry_is_self_undo_inner("undo", true, false));
-        assert!(event_registry_is_self_undo_inner("undo", false, true));
-        assert!(event_registry_is_self_undo_inner("undo", true, true));
-        assert!(!event_registry_is_self_undo_inner("undo", false, false));
-        assert!(!event_registry_is_self_undo_inner("message", true, false));
+    fn event_classifier_combines_group_and_self_undo_flags() {
+        assert_eq!(event_registry_classify_event_inner("group_event", false, false, false, false), vec![true, false]);
+        assert_eq!(event_registry_classify_event_inner("message", true, false, false, false), vec![true, false]);
+        assert_eq!(event_registry_classify_event_inner("message", false, true, false, false), vec![true, false]);
+        assert_eq!(event_registry_classify_event_inner("undo", false, false, true, false), vec![false, true]);
+        assert_eq!(event_registry_classify_event_inner("undo", false, false, false, true), vec![false, true]);
+        assert_eq!(event_registry_classify_event_inner("undo", false, false, false, false), vec![false, false]);
     }
 
     #[test]

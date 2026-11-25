@@ -9,18 +9,31 @@ const {
   dispatchEvent
 } = require("../core/runtime/eventRegistry");
 
-test("Rust classifies self-undo from event type and both self flags", t => {
-  const diagnostics = require("../src/application/events/registry").getNativeDiagnostics();
-  if (!diagnostics.loaded) {
-    t.skip("Rust event registry addon is not built");
+test("Rust classifies group events and Anti-only self-undo in one result", t => {
+  const registry = require("../src/application/events/registry");
+  const diagnostics = registry.getNativeDiagnostics();
+  if (!diagnostics.active) {
+    t.skip("Rust event registry classifier is not built");
     return;
   }
-  const registry = require("../src/application/events/registry");
-  assert.equal(registry.isSelfUndoEvent("undo", true, false), true);
-  assert.equal(registry.isSelfUndoEvent("undo", false, true), true);
-  assert.equal(registry.isSelfUndoEvent("undo", true, true), true);
-  assert.equal(registry.isSelfUndoEvent("undo", false, false), false);
-  assert.equal(registry.isSelfUndoEvent("message", true, false), false);
+  assert.deepEqual(registry.classifyEvent({
+    eventType: "group_event"
+  }), { isGroupEvent: true, onlyAnti: false });
+  assert.deepEqual(registry.classifyEvent({
+    eventType: "message", isGroupThreadType: true
+  }), { isGroupEvent: true, onlyAnti: false });
+  assert.deepEqual(registry.classifyEvent({
+    eventType: "message", eventDataIsGroup: true
+  }), { isGroupEvent: true, onlyAnti: false });
+  assert.deepEqual(registry.classifyEvent({
+    eventType: "undo", isSelfMessage: true
+  }), { isGroupEvent: false, onlyAnti: true });
+  assert.deepEqual(registry.classifyEvent({
+    eventType: "undo", eventDataIsSelf: true
+  }), { isGroupEvent: false, onlyAnti: true });
+  assert.deepEqual(registry.classifyEvent({
+    eventType: "undo"
+  }), { isGroupEvent: false, onlyAnti: false });
 });
 
 test("event registry indexes event subscriptions and command event handlers", () => {

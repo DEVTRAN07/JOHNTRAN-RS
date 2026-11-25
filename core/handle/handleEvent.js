@@ -6,35 +6,37 @@ const metrics = require("../metrics");
 
 const Users = require("../runtime/services/userService");
 const Threads = require("../runtime/services/threadService");
-const { dispatchEvent, isSelfUndoEvent } = require("../runtime/eventRegistry");
+const { dispatchEvent, classifyEvent } = require("../runtime/eventRegistry");
 const { createEventContext } = require("../runtime/eventContext");
 const {
   isEnabled: isGroupBotEnabled,
   resolveGameMessageRoutes
 } = require("../runtime/groupBotState");
 
-function isGroupEventPayload(eventType, eventData) {
-  return eventData?.type === ThreadType.Group ||
-    eventData?.isGroup === true ||
-    eventType === "group_event";
+function classifyEventPayload(eventType, eventData, isSelf = false) {
+  return classifyEvent({
+    eventType,
+    isGroupThreadType: eventData?.type === ThreadType.Group,
+    eventDataIsGroup: eventData?.isGroup === true,
+    isSelfMessage: isSelf === true,
+    eventDataIsSelf: eventData?.isSelf === true
+  });
 }
 
-function getDispatchSources(eventType, eventData, isSelf, events, commands) {
-  return {
-    events,
-    commands,
-    onlyAnti: isSelfUndoEvent(
-      eventType,
-      isSelf === true,
-      eventData?.isSelf === true
-    )
-  };
+function isGroupEventPayload(eventType, eventData) {
+  return classifyEventPayload(eventType, eventData, false).isGroupEvent;
+}
+
+function getDispatchSources(eventType, eventData, isSelf, events, commands, classification = null) {
+  const resolved = classification || classifyEventPayload(eventType, eventData, isSelf);
+  return { events, commands, onlyAnti: resolved.onlyAnti };
 }
 
 async function handleEvent(eventType, eventData, api, isSelf = false, dispatchOptions = {}) {
   // Safety net: suppress every event source when this group has disabled the bot.
   // Use the synchronous hot cache so the event path never waits for a database round-trip.
-  const isGroupEvent = isGroupEventPayload(eventType, eventData);
+  const eventClassification = classifyEventPayload(eventType, eventData, isSelf);
+  const isGroupEvent = eventClassification.isGroupEvent;
   if (isGroupEvent && eventData?.threadId) {
     const thread = dispatchOptions.threadData || Threads.getCachedData?.(eventData.threadId);
     // Fail closed: an uncached/missing setting remains OFF until /bot on.
@@ -94,7 +96,12 @@ async function handleEvent(eventType, eventData, api, isSelf = false, dispatchOp
   }
 
   const sources = getDispatchSources(
-    eventType, eventData, isSelf, global.client?.events, global.client?.commands
+    eventType,
+    eventData,
+    isSelf,
+    global.client?.events,
+    global.client?.commands,
+    eventClassification
   );
   return dispatchEvent({
     events: sources.events,

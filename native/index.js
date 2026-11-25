@@ -154,6 +154,9 @@ function getEventRegistryDiagnostics() {
   const builder = domainCoreNative.ok
     ? domainCoreNative.mod.event_registry_build_index || domainCoreNative.mod.eventRegistryBuildIndex
     : null;
+  const classifier = domainCoreNative.ok
+    ? domainCoreNative.mod.event_registry_classify_event || domainCoreNative.mod.eventRegistryClassifyEvent
+    : null;
   const manager = domainCoreNative.ok
     ? domainCoreNative.mod.NativeEventRegistryManager
     : null;
@@ -161,7 +164,7 @@ function getEventRegistryDiagnostics() {
   return {
     loaded: domainCoreNative.ok,
     enabled,
-    active: enabled && typeof builder === "function",
+    active: enabled && typeof builder === "function" && typeof classifier === "function",
     persistentManagerLoaded: typeof manager === "function",
     persistentManagerActive: enabled && typeof manager === "function",
     exports: domainCoreNative.ok ? Object.keys(domainCoreNative.mod || {}) : [],

@@ -133,23 +133,34 @@ function invalidateEventRegistry(events) {
   }
 }
 
-function isSelfUndoEvent(eventType, isSelfMessage, eventDataIsSelf) {
+function classifyEvent({
+  eventType,
+  isGroupThreadType = false,
+  eventDataIsGroup = false,
+  isSelfMessage = false,
+  eventDataIsSelf = false
+} = {}) {
   const result = nativeCore.tryEventRegistryOperation(
-    "event_registry_is_self_undo",
+    "event_registry_classify_event",
     [
       String(eventType || ""),
+      isGroupThreadType === true,
+      eventDataIsGroup === true,
       isSelfMessage === true,
       eventDataIsSelf === true
     ]
   );
-  if (!result?.used || typeof result.value !== "boolean") {
+  if (!result?.used || !Array.isArray(result.value) ||
+      result.value.length < 2 ||
+      typeof result.value[0] !== "boolean" ||
+      typeof result.value[1] !== "boolean") {
     const status = nativeCore.getEventRegistryDiagnostics?.() || {};
     throw new Error(
-      "Rust event registry self-undo policy is required: " +
+      "Rust event registry classification is required: " +
       (status.lastError || status.loadError || "native event registry is unavailable")
     );
   }
-  return result.value;
+  return { isGroupEvent: result.value[0], onlyAnti: result.value[1] };
 }
 
 function dispatchEvent({
@@ -212,6 +223,6 @@ module.exports = {
   getEventRegistry,
   invalidateEventRegistry,
   dispatchEvent,
-  isSelfUndoEvent,
+  classifyEvent,
   getNativeDiagnostics: nativeCore.getEventRegistryDiagnostics
 };
