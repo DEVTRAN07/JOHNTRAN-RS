@@ -1,5 +1,38 @@
 # CHANGELOG
 
+## [Chưa phát hành] — Dọn dẹp repo, bỏ tiền tố `jt-`, viết lại tài liệu
+
+### Removed
+- Xóa 701 file không dùng nữa: `app/` (TypeScript), `core/` (catalog STK
+  đã nhúng vào code), `plugins/`, `src/` (200 ảnh khung STK ~203 MB, tải
+  từ raw GitHub lúc chạy), `native/` (workspace N-API cũ, logic đã port
+  sang crate mới), `vendor/` (SDK Zalo bản JS), `reference-images/`,
+  `.kilo/`, `deploy/`, `render.yaml` (đã bỏ Render), `tsconfig.json`,
+  `ARCHITECTURE_COMPLETE.md` và 14 file `.md` cũ trong `docs/`
+  (kiến trúc V5/V6/V7, lộ trình migration, tài liệu game `/tutien`
+  chưa từng có trong 64 lệnh).
+- Xóa 42 file `.md` không cần thiết (xem `DELETE-LIST.md` trong bản nháp
+  dọn dẹp); chỉ giữ 10 file `.md` thật sự cần.
+
+### Changed
+- Bỏ tiền tố `jt-` khỏi tên crate: `crates/jt-commands` → `crates/commands`,
+  `jt-router` → `router`, `jt-zalo` → `zalo`, `jt-games` → `games`,
+  `jt-canvas` → `canvas`, `jt-music` → `music`, `jt-media` → `media`,
+  `jt-anti` → `anti`, `jt-cache` → `cache`, `jt-store` → `store`,
+  `jt-config` → `config`. Binary `jt-message-cache` → `message-cache`.
+  Không trùng tên với dependency `zalo-rs` upstream.
+- `docs/DATA_MODEL_V5.md` đổi tên thành `docs/DATA_MODEL.md`.
+- `Dockerfile`: bỏ nhắc Render, bỏ tên binary đã xóa khỏi danh sách copy.
+
+### Docs
+- Viết lại `README.md` và `docs/ARCHITECTURE.md` cho dễ hiểu: câu ngắn,
+  mỗi crate 1–2 dòng, sơ đồ luồng có hiệu ứng chạy (`docs/flow.html`),
+  chi tiết kỹ thuật dồn xuống mục tham khảo ở cuối file.
+- Viết lại `docs/AUTO-UPDATE.md` (theo supervisor Rust),
+  `docs/SUPABASE_SETUP.md` (bỏ `npm`/Render/Panel),
+  `docs/DATA_MODEL.md`, `docs/STK-DECORATIONS-API.md` (bỏ nhắc Render).
+
+
 ## [4.0.0] — 2026-11-11
 
 ### Security
