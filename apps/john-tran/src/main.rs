@@ -1,5 +1,5 @@
 // Entry point thuần Rust — không spawn Node nữa.
-//   config.yml -> login cookie, fail thì QR (tối đa 8 lần như JS cũ)
+//   config.toml -> login cookie, fail thì QR (tối đa 8 lần như JS cũ)
 //   -> sync Supabase (best-effort) -> listen WebSocket qua zalo
 //   -> router Rust xử lý lệnh -> gửi lại qua Zalo API.
 // Health server mở trước login để Render/Koyeb thấy port ngay.
@@ -427,7 +427,7 @@ async fn main() {
     // Kiểm tra version mới ở nền (như JS) — lỗi/mất mạng thì im lặng.
     tokio::spawn(check_new_version());
 
-    let config_path = std::env::var("JT_CONFIG").unwrap_or_else(|_| "config.yml".to_string());
+    let config_path = std::env::var("JT_CONFIG").unwrap_or_else(|_| "config.toml".to_string());
     let cfg = config::load(&config_path);
     // Debug chỉ in khi logging_level: debug hoặc DEBUG=1 — khớp JS.
     let log = StartupLog::new(
@@ -495,7 +495,7 @@ async fn main() {
 
     let store = make_store(&log);
     // Panel quản lý bot (crates/panel): chung cổng health ($PORT),
-    // route /panel + /panel/api/*. Token lấy từ config.yml (panel.token).
+    // route /panel + /panel/api/*. Token lấy từ config.toml (panel.token).
     let panel_state = panel::PanelState::new(
         store.clone(),
         cfg.panel.token.clone(),
@@ -549,7 +549,7 @@ async fn main() {
     let bot = Arc::new(bot);
     // Gắn bot đã login vào router để các lệnh cần API Zalo (adduser,
     // /bot status, anti, spam, delmsg...) hoạt động; đồng thời cho
-    // router biết đường dẫn config.yml (JT_CONFIG) để /reloadconfig
+    // router biết đường dẫn config.toml (JT_CONFIG) để /reloadconfig
     // đọc đúng file.
     router.set_bot(bot.clone()).await;
     router.set_config_path(config_path).await;

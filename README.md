@@ -43,7 +43,7 @@ Zalo gửi tin nhắn đến → Bot nhận tin → Hiểu lệnh → Chạy l�
 3. Lệnh chạy xong, bot gửi kết quả về đúng nhóm đó.
 
 Quyền có 3 mức: `0` là mọi người, `1` là hỗ trợ bot, `2` là quản trị bot.
-Đổi quyền trong `config.yml` (`admin_bot`, `support_bot`).
+Đổi quyền trong `config.toml` (`admin_bot`, `support_bot`).
 
 ## 64 lệnh theo nhóm
 
@@ -87,7 +87,7 @@ Một workspace Cargo duy nhất. Mỗi phần là một crate riêng:
 | `crates/zalo/` | Nói chuyện với Zalo: gửi tin, gửi ảnh, xóa tin, kick người. |
 | `crates/router/` | Hiểu lệnh: tách tên lệnh, kiểm tra quyền, chống spam. |
 | `crates/commands/` | 64 lệnh: mỗi lệnh là một hàm nhỏ. |
-| `crates/config/` | Đọc file `config.yml` và biến môi trường. |
+| `crates/config/` | Đọc file `config.toml` và biến môi trường. |
 | `crates/store/` | Lưu dữ liệu: file JSON trên máy, hoặc Supabase nếu có cấu hình. |
 | `crates/cache/` | Nhớ tin nhắn vừa qua (để `/delmsg` và chống thu hồi tìm lại được). |
 | `crates/music/` | Tìm và tải nhạc SoundCloud; lời bài hát. |
@@ -100,7 +100,7 @@ Sơ đồ chi tiết xem `docs/ARCHITECTURE.md`.
 
 ## Cấu hình
 
-File `config.yml` ở gốc repo. Những mục hay sửa nhất:
+File `config.toml` ở gốc repo. Những mục hay sửa nhất:
 
 ```yaml
 prefix: "/"                 # ký tự bắt đầu lệnh
@@ -158,8 +158,8 @@ Khi nào xong sẽ báo sau.
 |---|---|
 | Quét QR rồi mà bot không vào | Xóa `account.json` + `cookie.json`, chạy lại để quét QR mới. Kiểm tra Zalo trên điện thoại còn đăng nhập không. |
 | Bot không trả lời trong nhóm | Nhóm đang tắt bot. Quản trị gõ `/bot on` trong nhóm đó. Bot chỉ làm việc trong nhóm khi `allow_private_command: false`. |
-| Lệnh báo "chưa có quyền" | Lệnh đó cần quyền 1 hoặc 2. Thêm ID vào `support_bot` / `admin_bot` trong `config.yml` rồi `/reloadconfig`. |
-| `/scl` tìm không ra nhạc | Kiểm tra mạng và `privacy.allowed_hosts` trong `config.yml` có `soundcloud.com` không. |
+| Lệnh báo "chưa có quyền" | Lệnh đó cần quyền 1 hoặc 2. Thêm ID vào `support_bot` / `admin_bot` trong `config.toml` rồi `/reloadconfig`. |
+| `/scl` tìm không ra nhạc | Kiểm tra mạng và `privacy.allowed_hosts` trong `config.toml` có `soundcloud.com` không. |
 | Build lỗi `libwebp` trên Mac | Cài Xcode Command Line Tools: `xcode-select --install`. |
 | `/theme` báo không tải được ảnh | Kiểm tra mạng tới `thoitietmiennam.edu.vn`. Thiếu ảnh thì bot tự vẽ nền gradient thay thế. |
 | Bot tắt sau khi chạy một lúc | Xem log trên màn hình chạy bot. Thoát mã 2 là supervisor sẽ tự chạy lại; thoát mã 3 là đang tự cập nhật. |

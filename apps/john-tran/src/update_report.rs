@@ -298,7 +298,7 @@ pub fn read_pending_update_report(repo_dir: &Path, bot_name: &str) -> Option<Pen
 //                  println!("[update] Không gửi được báo cáo cập nhật: {e}");
 //              }
 //          }
-//      `cfg.name_bot` là tên bot trong config.yml; trống thì hàm tự
+//      `cfg.name_bot` là tên bot trong config.toml; trống thì hàm tự
 //      dùng "main" như JS. `thread_type == 1` = nhóm, `== 0` = riêng.
 //      Gọi TRƯỚC `listen::serve(...)` để báo cáo gửi ngay khi bot lên,
 //      không đợi tin nhắn đầu tiên.

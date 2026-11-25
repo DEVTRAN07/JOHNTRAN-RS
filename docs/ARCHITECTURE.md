@@ -86,7 +86,7 @@ Còn lại chạy thẳng trong code.
 | `crates/zalo/` | Nói chuyện với Zalo: gửi tin, gửi ảnh, xóa tin, kick người. |
 | `crates/router/` | Hiểu lệnh: tách tên lệnh, kiểm tra quyền, chống spam. |
 | `crates/commands/` | 64 lệnh (xem bảng ở trên). |
-| `crates/config/` | Đọc file `config.yml` và biến môi trường. |
+| `crates/config/` | Đọc file `config.toml` và biến môi trường. |
 | `crates/store/` | Lưu dữ liệu: file JSON trên máy, hoặc Supabase nếu có cấu hình. |
 | `crates/cache/` | Nhớ tin nhắn vừa qua (để `/delmsg` và chống thu hồi tìm lại được). |
 | `crates/music/` | Tìm và tải nhạc SoundCloud; lời bài hát. |
@@ -127,8 +127,8 @@ Tools, Anti, Group, Admin, Bot, Special — đủ 64 lệnh.
 |---|---|---|
 | Bot không trả lời trong nhóm | Nhóm đang tắt bot | Quản trị gõ `/bot on` trong nhóm đó. |
 | Quét QR rồi mà không vào | Cookie cũ hỏng | Xóa `account.json` + `cookie.json`, chạy lại để quét QR mới. |
-| Lệnh báo "chưa có quyền" | Thiếu quyền 1 hoặc 2 | Thêm ID vào `support_bot` / `admin_bot` trong `config.yml`, rồi `/reloadconfig`. |
-| `/scl` tìm không ra nhạc | Mạng hoặc host bị chặn | Kiểm tra `privacy.allowed_hosts` trong `config.yml` có `soundcloud.com` không. |
+| Lệnh báo "chưa có quyền" | Thiếu quyền 1 hoặc 2 | Thêm ID vào `support_bot` / `admin_bot` trong `config.toml`, rồi `/reloadconfig`. |
+| `/scl` tìm không ra nhạc | Mạng hoặc host bị chặn | Kiểm tra `privacy.allowed_hosts` trong `config.toml` có `soundcloud.com` không. |
 | Build lỗi `libwebp` trên Mac | Thiếu công cụ Xcode | Chạy `xcode-select --install`. |
 | `/theme` báo không tải được ảnh | Mạng tới host ảnh lỗi | Kiểm tra mạng. Thiếu ảnh thì bot tự vẽ nền gradient thay thế. |
 
@@ -158,7 +158,7 @@ JOHNTRAN-JS/
 │                             #   exit 3 → git pull + build lại + restart)
 ├── crates/
 │   ├── zalo/                 # wrapper Zalo (login cookie/QR, client API)
-│   ├── config/               # load config.yml + env JT_<SECTION>__<KEY>
+│   ├── config/               # load config.toml + env JT_<SECTION>__<KEY>
 │   ├── router/               # lib.rs 3233 dòng: alias, role, cooldown, spam guard
 │   ├── store/                # Store + ThreadData + Supabase PostgREST + JSON mirror
 │   ├── cache/                # worker message-cache (stdin/stdout JSON) + client lib
@@ -175,7 +175,7 @@ JOHNTRAN-JS/
 ├── docs/                     # ARCHITECTURE.md, flow.html + doc theo tính năng
 ├── supabase/schema.sql       # 5 bảng: bot_threads, bot_users, bot_metrics,
 │                             #   bot_stats, bot_media_cache
-├── config.yml                # cấu hình bot (xem README.md)
+├── config.toml               # cấu hình bot (xem README.md)
 ├── Cargo.toml                # workspace 13 thành viên, resolver 2
 ├── Cargo.lock                # pin zalo-rs d2ba2818 (DEVTRAN07/Zalo-rs)
 └── Dockerfile                # build Docker đa tầng (rust:1-bookworm → debian slim)

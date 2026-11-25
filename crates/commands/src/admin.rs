@@ -66,7 +66,7 @@ pub enum AdminStep {
     /// Gọi ZaloApi::add_user_to_group(uid, thread_id) rồi gọi tiếp
     /// [`adduser_on_add_result`] / [`adduser_on_add_error`].
     AddUserToGroup { uid: String },
-    /// Tải lại config.yml (config::load) rồi gửi text.
+    /// Tải lại file config (config::load) rồi gửi text.
     ReloadConfigThenReply { config_path: String, text: String },
     /// Thu thập danh sách nhóm đang bật (ZaloApi::get_all_groups +
     /// danh sách ThreadData + group info) rồi vẽ thẻ Canvas "bot-groups"
@@ -106,7 +106,7 @@ pub enum AdminStep {
     /// canvas::render_png(&spec); lỗi thì gửi text từ
     /// [`events_hosts_text`].
     RenderEventsHostsCard { spec: Value },
-    /// Cập nhật mảng admin_bot / support_bot trong config.yml rồi gửi
+    /// Cập nhật mảng admin_bot / support_bot trong file config rồi gửi
     /// thẻ "admin" qua canvas. Router: ghi mảng mới bằng
     /// [`update_config_array_text`] (port y hệt utils/config.js),
     /// reload config, lấy tên hiển thị của `changed` qua getUserInfo
@@ -514,7 +514,7 @@ pub const RELOADCONFIG_NAME: &str = "reloadconfig";
 pub const RELOADCONFIG_ALIASES: &[&str] = &["reset", "reboot"];
 pub const RELOADCONFIG_ROLE: u8 = 2;
 
-/// JS: `reloadConfig()` (đọc lại config.yml vào global.config +
+/// JS: `reloadConfig()` (đọc lại config.toml vào global.config +
 /// global.users) rồi gửi "Tải lại config thành công".
 /// Router: gọi config::load(config_path), swap config đang dùng,
 /// rồi gửi text. Lưu ý: config::load hiện không bao giờ lỗi (đọc lỗi
@@ -699,9 +699,9 @@ mod tests {
 
     #[test]
     fn reloadconfig_tra_dung_text() {
-        match reloadconfig("config.yml") {
+        match reloadconfig("config.toml") {
             AdminStep::ReloadConfigThenReply { config_path, text } => {
-                assert_eq!(config_path, "config.yml");
+                assert_eq!(config_path, "config.toml");
                 assert_eq!(text, "Tải lại config thành công");
             }
             other => panic!("sai bước: {other:?}"),
@@ -2001,7 +2001,7 @@ pub enum AdminList {
 }
 
 impl AdminList {
-    /// Key mảng trong config.yml.
+    /// Key mảng trong file config.
     pub fn key(&self) -> &'static str {
         match self {
             AdminList::Admin => "admin_bot",
@@ -2052,11 +2052,66 @@ pub fn parse_admin_targets(mention_uids: &[String], args: &[String]) -> Vec<Stri
         .collect()
 }
 
-/// Viết lại mảng trong config.yml — port y hệt updateConfigArray trong
-/// utils/config.js: tìm dòng `key:` đầu tiên, thay các dòng `- "..."`
-/// ngay sau nó bằng mảng mới (giữ nguyên indent, giữ nguyên phần còn
-/// lại của file). Router ghi kết quả xuống config.yml rồi reload config.
-pub fn update_config_array_text(yaml: &str, key: &str, new_array: &[String]) -> String {
+/// Thay mảng TOML `key = [...]` (một dòng hoặc trải nhiều dòng) bằng
+/// mảng mới một dòng. Trả None nếu trong text không có dòng `key = [`
+/// (khi đó caller dùng nhánh YAML). UID chỉ gồm chữ số nên việc tìm
+/// `]` kết thúc mảng theo dòng là đủ.
+fn replace_toml_array(text: &str, key: &str, new_array: &[String]) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut lines = text.lines().peekable();
+    let mut replaced = false;
+    while let Some(line) = lines.next() {
+        if !replaced {
+            let trimmed = line.trim_start();
+            // Khớp đúng "key =" (không khớp "key_extra =" nhờ dấu "=").
+            let after_eq = trimmed
+                .strip_prefix(&format!("{key} ="))
+                .or_else(|| trimmed.strip_prefix(&format!("{key}=")))
+                .map(|s| s.trim());
+            if let Some(rest) = after_eq {
+                if rest.starts_with('[') {
+                    let indent: String =
+                        line.chars().take_while(|c| c.is_whitespace()).collect();
+                    let items: Vec<String> =
+                        new_array.iter().map(|s| format!("\"{s}\"")).collect();
+                    out.push(format!("{indent}{key} = [{}]", items.join(", ")));
+                    // Bỏ các dòng còn lại của mảng cũ (tới dòng chứa ']').
+                    if !rest.contains(']') {
+                        while let Some(next) = lines.next() {
+                            if next.contains(']') {
+                                break;
+                            }
+                        }
+                    }
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    if !replaced {
+        return None;
+    }
+    let mut result = out.join("\n");
+    if text.ends_with('\n') {
+        result.push('\n');
+    }
+    Some(result)
+}
+
+/// Viết lại mảng trong file config — port y hệt updateConfigArray trong
+/// utils/config.js, mở rộng cho cả hai định dạng:
+/// - TOML: tìm dòng `key = [...]` (mảng có thể trải nhiều dòng), thay
+///   bằng mảng mới một dòng `key = ["a", "b"]`.
+/// - YAML: tìm dòng `key:` đầu tiên, thay các dòng `- "..."` ngay sau
+///   nó bằng mảng mới (giữ nguyên indent, giữ nguyên phần còn lại
+///   của file). Router ghi kết quả xuống file config rồi reload config.
+pub fn update_config_array_text(text: &str, key: &str, new_array: &[String]) -> String {
+    if let Some(out) = replace_toml_array(text, key, new_array) {
+        return out;
+    }
+    let yaml = text;
     let mut out: Vec<String> = Vec::new();
     let mut lines = yaml.lines().peekable();
     let mut replaced = false;
@@ -2984,6 +3039,31 @@ mod cmd_events_admin_tests {
         assert_eq!(
             update_config_array_text(yaml, "khong_co", &["1".to_string()]),
             yaml
+        );
+    }
+
+    #[test]
+    fn update_config_array_text_toml() {
+        let toml = "name_bot = \"BOT\"\nadmin_bot = [\n  \"111\",\n  \"222\",\n]\nsupport_bot = [\"333\"]\n";
+        let out = update_config_array_text(toml, "admin_bot", &["111".to_string()]);
+        assert!(out.contains("admin_bot = [\"111\"]"));
+        assert!(!out.contains("\"222\""));
+        assert!(out.contains("support_bot = [\"333\"]"));
+        assert!(out.ends_with('\n'));
+        // Mảng một dòng + mảng rỗng.
+        let out2 = update_config_array_text(
+            "admin_bot = [\"111\", \"222\"]\n",
+            "admin_bot",
+            &["999".to_string()],
+        );
+        assert!(out2.contains("admin_bot = [\"999\"]"));
+        let out3 = update_config_array_text(toml, "support_bot", &[]);
+        assert!(out3.contains("support_bot = []"));
+        assert!(!out3.contains("\"333\""));
+        // Key không có → file nguyên vẹn.
+        assert_eq!(
+            update_config_array_text(toml, "khong_co", &["1".to_string()]),
+            toml
         );
     }
 

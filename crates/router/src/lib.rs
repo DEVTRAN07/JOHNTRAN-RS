@@ -62,8 +62,8 @@ pub struct Router {
     bot: Mutex<Option<Arc<ZaloBot>>>,
     /// HTTP client dùng chung cho lyric/noi (LRCLIB, Google TTS).
     http: reqwest::Client,
-    /// Đường dẫn config.yml để /reloadconfig đọc lại (mặc định
-    /// "config.yml"; main có thể đổi qua set_config_path theo JT_CONFIG).
+    /// Đường dẫn config.toml để /reloadconfig đọc lại (mặc định
+    /// "config.toml"; main có thể đổi qua set_config_path theo JT_CONFIG).
     config_path: Mutex<String>,
     /// Cờ chống /update chạy chồng (JS: biến `requested` trong update.js).
     update_requested: Mutex<bool>,
@@ -261,7 +261,7 @@ impl Router {
             started_at: Instant::now(),
             bot: Mutex::new(None),
             http: reqwest::Client::new(),
-            config_path: Mutex::new("config.yml".to_string()),
+            config_path: Mutex::new("config.toml".to_string()),
             update_requested: Mutex::new(false),
             config_override: RwLock::new(None),
             spam_jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -278,7 +278,7 @@ impl Router {
         *self.bot.lock().await = Some(bot);
     }
 
-    /// Đổi đường dẫn config.yml cho /reloadconfig (mặc định "config.yml";
+    /// Đổi đường dẫn config.toml cho /reloadconfig (mặc định "config.toml";
     /// main nên gọi với giá trị JT_CONFIG nếu có).
     pub async fn set_config_path(&self, path: String) {
         *self.config_path.lock().await = path;
@@ -311,7 +311,7 @@ impl Router {
     }
 
     fn is_admin(cfg: &Config, uid: &str) -> bool {
-        // uid rỗng không bao giờ là admin: config.yml ship sẵn "" trong
+        // uid rỗng không bao giờ là admin: config.toml ship sẵn "" trong
         // admin_bot và tin thiếu uidFrom fallback "" — so sánh bằng
         // thuần sẽ cho "" lọt qua is_admin.
         !uid.is_empty() && cfg.admin_bot.iter().any(|x| x == uid)
@@ -2585,10 +2585,10 @@ impl Router {
                 changed,
                 action,
             } => {
-                // Ghi mảng mới vào config.yml (port updateConfigArray của
+                // Ghi mảng mới vào file config (port updateConfigArray của
                 // utils/config.js) rồi reload để có hiệu lực ngay.
                 let path = self.config_path.lock().await.clone();
-                let yaml = match std::fs::read_to_string(&path) {
+                let text = match std::fs::read_to_string(&path) {
                     Ok(y) => y,
                     Err(e) => {
                         return Reply::Text(format!(
@@ -2597,7 +2597,7 @@ impl Router {
                     }
                 };
                 let new_text =
-                    commands::admin::update_config_array_text(&yaml, key, &updated);
+                    commands::admin::update_config_array_text(&text, key, &updated);
                 if let Err(e) = std::fs::write(&path, &new_text) {
                     return Reply::Text(format!(
                         "❌ Không ghi được config {path}: {e}."
@@ -3648,7 +3648,7 @@ mod tests {
         assert!(matches!(r, Reply::Attachment { .. }));
     }
 
-    /// uid rỗng không bao giờ là admin/support, kể cả khi config.yml
+    /// uid rỗng không bao giờ là admin/support, kể cả khi config.toml
     /// ship sẵn "" trong admin_bot/support_bot.
     #[test]
     fn uid_rong_khong_phai_admin_support() {

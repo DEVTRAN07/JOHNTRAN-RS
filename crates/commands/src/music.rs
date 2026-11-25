@@ -269,7 +269,7 @@ pub const NOI_COOLDOWN_SECS: u64 = 5;
 /// Tối đa 900 ký tự như bản JS.
 pub const NOI_MAX_CHARS: usize = 900;
 
-pub const TTS_OFF_MESSAGE: &str = "Tính năng đọc giọng nói đang tắt. Admin bật trong config.yml → ai.tts_enabled: true.";
+pub const TTS_OFF_MESSAGE: &str = "Tính năng đọc giọng nói đang tắt. Admin bật trong config.toml → ai.tts_enabled: true.";
 
 const TTS_URL: &str = "https://translate.google.com/translate_tts";
 const TTS_CHUNK: usize = 180;
