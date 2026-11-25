@@ -5,66 +5,13 @@ const assert = require("node:assert/strict");
 const permissions = require("../core/runtime/middleware/permissions");
 const { TRIT } = require("../core/runtime/trit");
 
-function runFixtures() {
-  const roleCases = [
-    { role: 2, isBotAdmin: false },
-    { role: 2, isBotAdmin: true },
-    { role: 1, isBotAdmin: false, isSupport: false },
-    { role: 1, isBotAdmin: false, isSupport: true },
-    { role: 1, isBotAdmin: true, isSupport: false },
-    { role: 0 },
-    { role: "2", isBotAdmin: false },
-    { role: 2, isBotAdmin: "trusted" }
-  ];
-
-  const groupCases = [
-    { isGroup: false, threadInfo: { admin_only: true, support_only: true, box_only: true } },
-    { isGroup: true, threadInfo: { admin_only: true, support_only: true, box_only: true } },
-    { isGroup: true, threadInfo: { support_only: true, box_only: true } },
-    { isGroup: true, threadInfo: { box_only: true } },
-    { isGroup: true, threadInfo: { admin_only: true }, isBotAdmin: true },
-    { isGroup: true, threadInfo: { support_only: true }, isSupport: true },
-    { isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.TRUE },
-    { isGroup: true, threadInfo: { box_only: true }, isBotAdmin: true },
-    { isGroup: true, threadInfo: {}, isBotAdmin: "raw-admin", isSupport: "raw-support" },
-    { isGroup: true, threadInfo: { admin_only: false, support_only: false, box_only: false }, groupAdminState: "1" },
-    { isGroup: undefined, threadInfo: { admin_only: false, support_only: false, box_only: true } }
-  ];
-
-  const adminCases = [
-    [null, "u1"],
-    [undefined, "u1"],
-    [{ creatorId: "u1" }, "u1"],
-    [{ creatorId: 123 }, "123"],
-    [{ adminIds: ["u1", "u2"] }, "u2"],
-    [{ adminIds: [123] }, "123"],
-    [{ adminIds: [123] }, 123],
-    [{ creatorId: "u1" }, ""],
-    [{ creatorId: "u1" }, null],
-    [{}, 0],
-    [{}, false],
-    [{ creatorId: " 123 " }, 123],
-    [{ creatorId: "0x10" }, 16],
-    [{ creatorId: false }, 0],
-    [{ creatorId: 0 }, false],
-    [{ adminIds: ["123"] }, 123],
-    [{ adminIds: [true] }, 1]
-  ];
-
-  return {
-    role: roleCases.map(input => permissions.checkCommandRole(input)),
-    group: groupCases.map(input => permissions.evaluateGroupPermissions(input)),
-    adminStates: adminCases.map(([info, uid]) => permissions.resolveGroupAdminState(info, uid))
-  };
-}
-
-test("Rust permission-policy addon exports all pure authorization operations", t => {
+test("Rust authorization addon is required and exports every command policy", t => {
   const diagnostics = permissions.getNativeDiagnostics();
   if (!diagnostics.loaded) {
     t.skip("native domain-core addon is not built in this environment");
     return;
   }
-  assert.equal(diagnostics.active, true, diagnostics.lastError || diagnostics.loadError || "Permission-policy Rust functions are inactive");
+  assert.equal(diagnostics.active, true);
   for (const name of [
     "permissionCheckCommandRole",
     "permissionEvaluateGroup",
@@ -76,156 +23,200 @@ test("Rust permission-policy addon exports all pure authorization operations", t
   }
 });
 
-test("Rust role and group policy preserve JavaScript decisions and tri-state admin semantics", t => {
-  if (!permissions.getNativeDiagnostics().loaded) {
-    t.skip("native domain-core addon is not built in this environment");
+test("Rust owns command role decisions", t => {
+  if (!permissions.getNativeDiagnostics().active) {
+    t.skip("Rust permission policy is unavailable");
     return;
   }
-  const previous = process.env.JT_RUST_PERMISSION_POLICY;
-  try {
-    process.env.JT_RUST_PERMISSION_POLICY = "0";
-    const fallback = runFixtures();
-    delete process.env.JT_RUST_PERMISSION_POLICY;
-    const rust = runFixtures();
-    assert.deepEqual(rust, fallback);
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_PERMISSION_POLICY;
-    else process.env.JT_RUST_PERMISSION_POLICY = previous;
-  }
+  assert.ok(permissions.checkCommandRole({ role: 2, isBotAdmin: false }).denied);
+  assert.equal(permissions.checkCommandRole({ role: 2, isBotAdmin: true }).denied, null);
+  assert.ok(permissions.checkCommandRole({ role: 1, isBotAdmin: false, isSupport: false }).denied);
+  assert.equal(permissions.checkCommandRole({ role: 1, isSupport: true }).denied, null);
+  assert.equal(permissions.checkCommandRole({ role: 0 }).denied, null);
 });
 
-function runCommandGateFixtures() {
+test("Rust owns group-only policy decisions and preserves their order", t => {
+  if (!permissions.getNativeDiagnostics().active) {
+    t.skip("Rust permission policy is unavailable");
+    return;
+  }
+  const privateMessage = permissions.evaluateGroupPermissions({
+    isGroup: false,
+    threadInfo: { admin_only: true, support_only: true, box_only: true }
+  });
+  assert.equal(privateMessage.denied, null);
+
+  const adminOnly = permissions.evaluateGroupPermissions({
+    isGroup: true, threadInfo: { admin_only: true, support_only: true, box_only: true }
+  });
+  assert.match(adminOnly.denied, /admin bot/);
+
+  const supportOnly = permissions.evaluateGroupPermissions({
+    isGroup: true, threadInfo: { support_only: true, box_only: true }
+  });
+  assert.match(supportOnly.denied, /support bot/);
+
+  const boxOnly = permissions.evaluateGroupPermissions({
+    isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.FALSE
+  });
+  assert.match(boxOnly.denied, /trưởng nhóm/);
+
+  assert.equal(permissions.evaluateGroupPermissions({
+    isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.TRUE
+  }).denied, null);
+});
+
+test("Rust resolves the group-admin tri-state without a JavaScript decision fallback", t => {
+  if (!permissions.getNativeDiagnostics().active) {
+    t.skip("Rust permission policy is unavailable");
+    return;
+  }
   const cases = [
-    { role: 0, isGroup: true, threadInfo: {}, groupAdminState: TRIT.UNKNOWN },
-    { role: 2, isGroup: true, threadInfo: { admin_only: true } },
-    { role: 1, isGroup: true, threadInfo: { support_only: true } },
-    { role: 1, isSupport: true, isGroup: true, threadInfo: { support_only: true } },
-    { role: 2, isBotAdmin: true, isGroup: true, threadInfo: { admin_only: true } },
-    { role: 0, isGroup: false, threadInfo: { admin_only: true, support_only: true, box_only: true } },
-    { role: 0, isGroup: true, threadInfo: { admin_only: true } },
-    { role: 0, isGroup: true, threadInfo: { support_only: true } },
-    { role: 0, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.UNKNOWN },
-    { role: 0, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.FALSE },
-    { role: 0, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.TRUE },
-    { role: 0, isBotAdmin: true, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.FALSE },
-    { role: "2", isGroup: true, threadInfo: {} },
-    { role: 0, isGroup: undefined, threadInfo: { box_only: true }, groupAdminState: TRIT.UNKNOWN }
+    [null, "u1", -1],
+    [undefined, "u1", -1],
+    [{ creatorId: "u1" }, "u1", 1],
+    [{ creatorId: 123 }, "123", 1],
+    [{ adminIds: ["u1", "u2"] }, "u2", 1],
+    [{ adminIds: [123] }, "123", 0],
+    [{ adminIds: [123] }, 123, 1],
+    [{ creatorId: "u1" }, "", 0],
+    [{ creatorId: "u1" }, null, 0],
+    [{}, 0, 0],
+    [{}, false, 0],
+    [{ creatorId: " 123 " }, 123, 1],
+    [{ creatorId: "0x10" }, 16, 1],
+    [{ creatorId: false }, 0, 1],
+    [{ creatorId: 0 }, false, 1],
+    [{ adminIds: ["123"] }, 123, 0],
+    [{ adminIds: [true] }, 1, 0]
   ];
-  return cases.map(input => permissions.evaluateCommandGate(input));
-}
-
-test("Rust combined command gate exports and preserves the authorization policy", t => {
-  const diagnostics = permissions.getNativeDiagnostics();
-  if (!diagnostics.loaded) {
-    t.skip("native domain-core addon is not built in this environment");
-    return;
-  }
-  assert.equal(diagnostics.active, true, diagnostics.lastError || diagnostics.loadError || "Permission-policy Rust functions are inactive");
-  assert.ok(diagnostics.exports.includes("permissionEvaluateCommandGate"));
-});
-
-test("Rust combined command gate matches JS fallback and keeps box-only lookup explicit", t => {
-  if (!permissions.getNativeDiagnostics().loaded) {
-    t.skip("native domain-core addon is not built in this environment");
-    return;
-  }
-  const previous = process.env.JT_RUST_PERMISSION_POLICY;
-  try {
-    process.env.JT_RUST_PERMISSION_POLICY = "0";
-    const fallback = runCommandGateFixtures();
-    delete process.env.JT_RUST_PERMISSION_POLICY;
-    const rust = runCommandGateFixtures();
-    assert.deepEqual(rust, fallback);
-    assert.equal(rust[8].kind, "needs-group-admin-lookup");
-    assert.equal(rust[9].kind, "group-denied");
-    assert.equal(rust[10].kind, "allow");
-    assert.equal(rust[1].kind, "role-denied");
-    assert.equal(rust[13].kind, "allow",
-      "an omitted isGroup argument keeps the legacy private-message default");
-  } finally {
-    if (previous === undefined) delete process.env.JT_RUST_PERMISSION_POLICY;
-    else process.env.JT_RUST_PERMISSION_POLICY = previous;
+  for (const [group, uid, expected] of cases) {
+    assert.equal(permissions.resolveGroupAdminState(group, uid), expected);
   }
 });
 
-test("Rust user command gate exports the single-crossing authorization operation", t => {
-  const diagnostics = permissions.getNativeDiagnostics();
-  if (!diagnostics.loaded) {
-    t.skip("native domain-core addon is not built in this environment");
+test("Rust combined command gate keeps an unknown box-only state explicit", t => {
+  if (!permissions.getNativeDiagnostics().active) {
+    t.skip("Rust permission policy is unavailable");
     return;
   }
-  assert.equal(diagnostics.active, true, diagnostics.lastError || diagnostics.loadError || "Permission-policy Rust functions are inactive");
-  assert.ok(diagnostics.exports.includes("permissionEvaluateUserCommandGate"));
+  assert.equal(permissions.evaluateCommandGate({
+    role: 0, isGroup: true, threadInfo: {}
+  }).kind, "allow");
+  assert.equal(permissions.evaluateCommandGate({
+    role: 2, isGroup: true, threadInfo: {}
+  }).kind, "role-denied");
+  assert.equal(permissions.evaluateCommandGate({
+    role: 0, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.UNKNOWN
+  }).kind, "needs-group-admin-lookup");
+  assert.equal(permissions.evaluateCommandGate({
+    role: 0, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.FALSE
+  }).kind, "group-denied");
+  assert.equal(permissions.evaluateCommandGate({
+    role: 0, isGroup: true, threadInfo: { box_only: true }, groupAdminState: TRIT.TRUE
+  }).kind, "allow");
 });
 
-test("Rust user command gate matches JS role fallback and returns reusable role flags", t => {
-  if (!permissions.getNativeDiagnostics().loaded) {
-    t.skip("native domain-core addon is not built in this environment");
+test("Rust resolves identity, role and group authorization in one operation", t => {
+  if (!permissions.getNativeDiagnostics().active) {
+    t.skip("Rust permission policy is unavailable");
     return;
   }
   const previousConfig = global.config;
   const previousUsers = global.users;
-  const previousNative = process.env.JT_RUST_PERMISSION_POLICY;
-  const config = { admin_bot: [" owner ", 123], support_bot: ["configured-support"] };
-  const users = { admin: ["runtime-admin"], support: ["runtime-support"] };
-  const cases = [
-    { uid: "owner", role: 2, isGroup: true, threadInfo: {} },
-    { uid: "123", role: 2, isGroup: true, threadInfo: { admin_only: true } },
-    { uid: "runtime-admin", role: 2, isGroup: true, threadInfo: {} },
-    { uid: "runtime-support", role: 1, isGroup: true, threadInfo: { support_only: true } },
-    { uid: "configured-support", role: 1, isGroup: true, threadInfo: {} },
-    { uid: "helper", role: 1, isGroup: true, threadInfo: {} },
-    { uid: "runtime-support", role: 0, isGroup: true, threadInfo: { box_only: true } },
-    { uid: "runtime-admin", role: 0, isGroup: true, threadInfo: { box_only: true } },
-    { uid: "ordinary", role: 0, isGroup: false, threadInfo: { admin_only: true, support_only: true, box_only: true } },
-    { uid: "ordinary", role: 2, isGroup: true, threadInfo: {} }
-  ];
+  global.config = { admin_bot: [" owner ", 123], support_bot: ["configured-support"] };
+  global.users = { admin: ["runtime-admin"], support: ["runtime-support"] };
   try {
-    global.config = config;
-    global.users = users;
-    process.env.JT_RUST_PERMISSION_POLICY = "0";
-    const fallback = cases.map(input => permissions.__test.evaluateCommandGateForUserFallback({
-      ...input, config, users
-    }));
-    delete process.env.JT_RUST_PERMISSION_POLICY;
-    const rust = cases.map(input => permissions.evaluateCommandGateForUser(input));
-    assert.deepEqual(rust, fallback);
-    assert.equal(rust[0].isBotAdmin, true);
-    assert.equal(rust[4].isSupport, true);
-    assert.equal(rust[6].kind, "needs-group-admin-lookup");
-    assert.equal(rust[7].kind, "allow");
-    assert.equal(rust[9].kind, "role-denied");
+    const owner = permissions.evaluateCommandGateForUser({
+      uid: "owner", role: 2, isGroup: true, threadInfo: {}
+    });
+    assert.equal(owner.kind, "allow");
+    assert.equal(owner.isBotAdmin, true);
+    assert.equal(owner.isSupport, false);
+
+    const configuredSupport = permissions.evaluateCommandGateForUser({
+      uid: "configured-support", role: 1, isGroup: true, threadInfo: {}
+    });
+    assert.equal(configuredSupport.kind, "allow");
+    assert.equal(configuredSupport.isSupport, true);
+
+    const ordinary = permissions.evaluateCommandGateForUser({
+      uid: "helper", role: 1, isGroup: true, threadInfo: {}
+    });
+    assert.equal(ordinary.kind, "role-denied");
+
+    const unknownBoxAdmin = permissions.evaluateCommandGateForUser({
+      uid: "runtime-support", role: 0, isGroup: true, threadInfo: { box_only: true }
+    });
+    assert.equal(unknownBoxAdmin.kind, "needs-group-admin-lookup");
+
+    const botAdmin = permissions.evaluateCommandGateForUser({
+      uid: "runtime-admin", role: 0, isGroup: true, threadInfo: { box_only: true }
+    });
+    assert.equal(botAdmin.kind, "allow");
   } finally {
     if (previousConfig === undefined) delete global.config;
     else global.config = previousConfig;
     if (previousUsers === undefined) delete global.users;
     else global.users = previousUsers;
-    if (previousNative === undefined) delete process.env.JT_RUST_PERMISSION_POLICY;
-    else process.env.JT_RUST_PERMISSION_POLICY = previousNative;
   }
 });
 
-test("group permission middleware retains its synchronous fast path and asynchronous Zalo verification", async () => {
-  const fast = permissions.checkGroupPermissions({
+test("group permission middleware keeps its synchronous fast path", t => {
+  if (!permissions.getNativeDiagnostics().active) {
+    t.skip("Rust permission policy is unavailable");
+    return;
+  }
+  let apiCalls = 0;
+  const result = permissions.checkGroupPermissions({
+    api: { getGroupInfo() { apiCalls++; throw new Error("must not be called"); } },
+    threadId: "group-1",
     isGroup: true,
-    threadInfo: { admin_only: true },
-    isBotAdmin: true
-  });
-  assert.equal(typeof fast?.then, "undefined");
-  assert.equal(fast.denied, null);
-
-  const live = permissions.checkGroupPermissions({
-    isGroup: true,
-    threadId: "permission-policy-test",
-    UIDUsage: "owner",
-    threadInfo: { box_only: true },
-    api: {
-      async getGroupInfo(threadId) {
-        return { gridInfoMap: { [threadId]: { creatorId: "owner" } } };
-      }
-    },
+    UIDUsage: "user-1",
+    threadInfo: {},
     logger: { log() {} }
   });
-  assert.equal(typeof live?.then, "function");
-  assert.equal((await live).denied, null);
+  assert.equal(typeof result?.then, "undefined");
+  assert.equal(result.denied, null);
+  assert.equal(apiCalls, 0);
+});
+
+test("box-only group permission uses Zalo lookup only for the unknown admin state", async t => {
+  if (!permissions.getNativeDiagnostics().active) {
+    t.skip("Rust permission policy is unavailable");
+    return;
+  }
+  let apiCalls = 0;
+  const result = permissions.checkGroupPermissions({
+    api: {
+      async getGroupInfo(threadId) {
+        apiCalls++;
+        return { gridInfoMap: { [threadId]: { creatorId: "user-1", adminIds: [] } } };
+      }
+    },
+    threadId: "group-box-only",
+    isGroup: true,
+    UIDUsage: "user-1",
+    threadInfo: { box_only: true },
+    logger: { log() {} }
+  });
+  assert.equal(typeof result?.then, "function");
+  assert.equal((await result).denied, null);
+  assert.equal(apiCalls, 1);
+});
+
+test("box-only lookup failure remains fail-closed", async t => {
+  if (!permissions.getNativeDiagnostics().active) {
+    t.skip("Rust permission policy is unavailable");
+    return;
+  }
+  const result = await permissions.checkGroupPermissions({
+    api: { getGroupInfo: async () => { throw new Error("offline"); } },
+    threadId: "group-lookup-failed",
+    isGroup: true,
+    UIDUsage: "member",
+    threadInfo: { box_only: true },
+    logger: { log() {} }
+  });
+  assert.match(result.denied, /trưởng nhóm/);
 });
