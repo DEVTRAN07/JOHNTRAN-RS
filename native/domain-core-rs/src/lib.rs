@@ -1251,6 +1251,27 @@ fn event_registry_index_inner(input: &Value) -> Value {
     })
 }
 
+fn event_registry_is_self_undo_inner(
+    event_type: &str,
+    is_self_message: bool,
+    event_data_is_self: bool,
+) -> bool {
+    event_type == "undo" && (is_self_message || event_data_is_self)
+}
+
+#[napi]
+pub fn event_registry_is_self_undo(
+    event_type: String,
+    is_self_message: bool,
+    event_data_is_self: bool,
+) -> bool {
+    event_registry_is_self_undo_inner(
+        &event_type,
+        is_self_message,
+        event_data_is_self,
+    )
+}
+
 #[napi]
 pub fn event_registry_build_index(input_json: String) -> napi::Result<String> {
     let input: Value = serde_json::from_str(&input_json)
@@ -4372,6 +4393,15 @@ mod native_event_registry_manager_tests {
         );
         assert_eq!(plan.events, vec![0, 1, 2, 3, 3]);
         assert_eq!(plan.commands, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn self_undo_classifier_uses_both_sdk_and_event_payload_flags() {
+        assert!(event_registry_is_self_undo_inner("undo", true, false));
+        assert!(event_registry_is_self_undo_inner("undo", false, true));
+        assert!(event_registry_is_self_undo_inner("undo", true, true));
+        assert!(!event_registry_is_self_undo_inner("undo", false, false));
+        assert!(!event_registry_is_self_undo_inner("message", true, false));
     }
 
     #[test]

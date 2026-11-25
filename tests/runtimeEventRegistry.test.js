@@ -9,6 +9,20 @@ const {
   dispatchEvent
 } = require("../core/runtime/eventRegistry");
 
+test("Rust classifies self-undo from event type and both self flags", t => {
+  const diagnostics = require("../src/application/events/registry").getNativeDiagnostics();
+  if (!diagnostics.loaded) {
+    t.skip("Rust event registry addon is not built");
+    return;
+  }
+  const registry = require("../src/application/events/registry");
+  assert.equal(registry.isSelfUndoEvent("undo", true, false), true);
+  assert.equal(registry.isSelfUndoEvent("undo", false, true), true);
+  assert.equal(registry.isSelfUndoEvent("undo", true, true), true);
+  assert.equal(registry.isSelfUndoEvent("undo", false, false), false);
+  assert.equal(registry.isSelfUndoEvent("message", true, false), false);
+});
+
 test("event registry indexes event subscriptions and command event handlers", () => {
   const events = new Map([
     ["join", { config: { event_type: ["group_event", "message"] }, run() {} }],

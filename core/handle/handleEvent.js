@@ -6,7 +6,7 @@ const metrics = require("../metrics");
 
 const Users = require("../runtime/services/userService");
 const Threads = require("../runtime/services/threadService");
-const { dispatchEvent } = require("../runtime/eventRegistry");
+const { dispatchEvent, isSelfUndoEvent } = require("../runtime/eventRegistry");
 const { createEventContext } = require("../runtime/eventContext");
 const {
   isEnabled: isGroupBotEnabled,
@@ -23,8 +23,11 @@ function getDispatchSources(eventType, eventData, isSelf, events, commands) {
   return {
     events,
     commands,
-    onlyAnti: eventType === "undo" &&
-      (isSelf === true || eventData?.isSelf === true)
+    onlyAnti: isSelfUndoEvent(
+      eventType,
+      isSelf === true,
+      eventData?.isSelf === true
+    )
   };
 }
 

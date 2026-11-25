@@ -133,6 +133,25 @@ function invalidateEventRegistry(events) {
   }
 }
 
+function isSelfUndoEvent(eventType, isSelfMessage, eventDataIsSelf) {
+  const result = nativeCore.tryEventRegistryOperation(
+    "event_registry_is_self_undo",
+    [
+      String(eventType || ""),
+      isSelfMessage === true,
+      eventDataIsSelf === true
+    ]
+  );
+  if (!result?.used || typeof result.value !== "boolean") {
+    const status = nativeCore.getEventRegistryDiagnostics?.() || {};
+    throw new Error(
+      "Rust event registry self-undo policy is required: " +
+      (status.lastError || status.loadError || "native event registry is unavailable")
+    );
+  }
+  return result.value;
+}
+
 function dispatchEvent({
   events,
   commands,
@@ -193,5 +212,6 @@ module.exports = {
   getEventRegistry,
   invalidateEventRegistry,
   dispatchEvent,
+  isSelfUndoEvent,
   getNativeDiagnostics: nativeCore.getEventRegistryDiagnostics
 };
