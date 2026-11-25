@@ -218,6 +218,21 @@ fn event_keys_summary(event: &ListenerEvent) -> String {
         .map(|o| o.keys().map(|k| k.as_str()).collect())
         .unwrap_or_default();
     keys.truncate(8);
+    // Khung mã hóa chưa giải mã được (vd {encrypt, data, ...}) chỉ có
+    // keys thì không đủ chẩn đoán — ghi thêm giá trị encrypt + kiểu/độ
+    // dài của data để biết nó rớt ở bước giải mã nào (xem Zalo-rs
+    // decode_event_data: thiếu key, sai độ dài key, base64, AES, zlib).
+    let encrypt = match raw.get("encrypt") {
+        Some(v) if v.is_i64() => format!("{}", v.as_i64().unwrap()),
+        Some(v) => format!("kiểu {}", if v.is_string() { "string" } else { "khác" }),
+        None => "không có".to_string(),
+    };
+    let data_info = match raw.get("data") {
+        Some(serde_json::Value::String(s)) => format!("string:{}", s.len()),
+        Some(serde_json::Value::Object(_)) => "object".to_string(),
+        Some(_) => "kiểu khác".to_string(),
+        None => "không có".to_string(),
+    };
     let batch = match raw
         .get("groupMsgs")
         .or_else(|| raw.pointer("/data/groupMsgs"))
@@ -231,7 +246,7 @@ fn event_keys_summary(event: &ListenerEvent) -> String {
         ),
         None => "không có groupMsgs".to_string(),
     };
-    format!("keys=[{}] {batch}", keys.join(","))
+    format!("keys=[{}] encrypt={encrypt} data={data_info} {batch}", keys.join(","))
 }
 
 /// Chu kỳ flush đếm topchat (ms) — khớp JS `DEFAULT_FLUSH_DELAY_MS`

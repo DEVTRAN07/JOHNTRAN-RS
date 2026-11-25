@@ -2126,6 +2126,29 @@ mod tests {
         assert!(is_group);
     }
 
+    // Hồi quy: khung tin nhóm mã hóa (wire frame {encrypt, data,
+    // error_message, error_code}) sau khi WS layer giải mã (Zalo-rs
+    // decode_event_data) phải parse ra đúng tin — đây chính là dạng khung
+    // làm /bot on rớt lặng ở bản 7331df4: frame thô không có groupMsgs,
+    // chỉ payload đã giải mã mới có. Payload giải mã có dạng
+    // {data: {groupMsgs: [...]}} (như zca-js đọc .data.groupMsgs).
+    #[test]
+    fn encrypted_group_frame_after_decode_parses_to_bot_on() {
+        let decoded = ListenerEvent::GroupMessage(serde_json::json!({"data": {"groupMsgs": [
+            {"idTo": 123456789012345678u64, "uidFrom": 418669971689260834u64,
+             "content": "/bot on", "cliMsgId": 7u64, "msgId": 9u64}
+        ]}}));
+        let expanded = expand_group_messages(decoded, "418669971689260834");
+        assert_eq!(expanded.len(), 1);
+        let (thread, sender, text, is_group, cli) =
+            parse_message_event(&expanded[0]).expect("tin nhóm đã giải mã phải parse được");
+        assert_eq!(thread, "123456789012345678");
+        assert_eq!(sender, "418669971689260834");
+        assert_eq!(text, "/bot on");
+        assert!(is_group);
+        assert_eq!(cli.as_deref(), Some("7"));
+    }
+
     // Hồi quy: id nhóm / người gửi dạng số (u64) cũng parse được.
     #[test]
     fn group_message_numeric_ids_parse() {
