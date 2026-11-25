@@ -42,6 +42,11 @@ use tokio::sync::{Mutex, RwLock};
 pub enum Reply {
     Text(String),
     Attachment { text: String, file: PathBuf },
+    AttachmentWithMentions {
+        text: String,
+        file: PathBuf,
+        mentions: Vec<SendMention>,
+    },
     /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
     /// (+ upload_voice_url), không gửi như file đính kèm như trước.
     Voice { text: String, file: PathBuf },
@@ -445,16 +450,43 @@ impl Router {
 
         match cmd.as_str() {
             "menu" | "help" => {
+                let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                if let Some(target) = args.first() {
+                    if let Some(reply) = render_folder_menu(target, uid_from, &name, &cfg) {
+                        return reply;
+                    }
+                }
                 // Menu mới: lưới 10 thẻ danh mục kính mờ Aurora
                 // (core/canvas/menu.js) — nhóm + tổng 64 lệnh lấy từ
                 // menu thật của JS (ảnh mẫu của user 2026-11-25).
-                let (name_opt, avatar) = self.requester_profile(uid_from).await;
-                let name = name_opt.unwrap_or_else(|| uid_from.to_string());
                 let groups = menu_groups();
-                cmd_reply_to_reply(
+                match cmd_reply_to_reply(
                     commands::syscmds::run_menu(&ctx, Some(&groups), 64, &name, &avatar)
                         .await,
-                )
+                ) {
+                    Reply::Attachment { text, file } if !name.is_empty() => {
+                        let tag = format!("@{name}");
+                        Reply::AttachmentWithMentions {
+                            text,
+                            file,
+                            mentions: vec![SendMention {
+                                uid: uid_from.to_string(),
+                                pos: 0,
+                                len: tag.encode_utf16().count() as i64,
+                            }],
+                        }
+                    }
+                    other => other,
+                }
+            }
+            "info" | "public" | "utility" | "game" | "tools" | "manager" | "group"
+            | "hidden" | "special" | "test" | "mybot" => {
+                let (name_opt, _) = self.requester_profile(uid_from).await;
+                let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                render_folder_menu(&cmd, uid_from, &name, &cfg).unwrap_or_else(|| {
+                    Reply::Text("⚠️ Không có lệnh nào trong thư mục này.".to_string())
+                })
             }
             "id" => {
                 let (sender_name, _) = self.requester_profile(uid_from).await;
@@ -499,13 +531,19 @@ impl Router {
                     cfg.name_bot
                 ))
             }
-            "stats" => Reply::Text(format!(
-                "📊 {}\n⏱️ Uptime: {}s\n👑 Admin: {}\n🛠️ Support: {}",
-                cfg.name_bot,
-                self.started_at.elapsed().as_secs(),
-                cfg.admin_bot.len(),
-                cfg.support_bot.len()
-            )),
+            "stats" => {
+                let snap = commands::syscmds::StatsSnapshot {
+                    uptime_minutes: self.started_at.elapsed().as_secs() / 60,
+                    ..Default::default()
+                };
+                cmd_reply_to_reply(commands::syscmds::run_stats(&ctx, &snap).await)
+            }
+            "welcome" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                cmd_reply_to_reply(commands::syscmds::run_welcome(&ctx).await)
+            }
             "status" | "tinhtrang" | "system" => {
                 // Như status.js: chat riêng luôn bật; nhóm chỉ bật khi
                 // bot_enabled=true trong ThreadData (mặc định tắt).
@@ -659,16 +697,27 @@ impl Router {
                     Err(e) => Reply::Text(format!("❌ getavt lỗi: {e}")),
                 }
             }
-            "getvd" | "getvoice" | "vdgirl" => {
-                if args.is_empty() {
-                    return Reply::Text(format!("Dùng: /{cmd} <link video>"));
-                }
-                match run_binary(&cmd, &vec![args_str.clone()]).await {
-                    Ok(v) => reply_from_json(&cmd, &v),
-                    Err(e) => Reply::Text(format!("❌ {cmd} lỗi: {e}")),
-                }
-            }
-            "girl" | "hon" => {
+            "getvd" => media_outcome_to_reply(
+                commands::media::getvd_run(&self.http, ctx.quoted.as_ref()).await,
+            ),
+            "getvoice" => media_outcome_to_reply(
+                commands::media::getvoice_run(&self.http, ctx.quoted.as_ref()).await,
+            ),
+            "vdgirl" => media_outcome_to_reply(
+                commands::media::vdgirl_run(
+                    &self.http,
+                    &commands::media::MediaAssets::embedded(),
+                )
+                .await,
+            ),
+            "girl" => media_outcome_to_reply(
+                commands::media::girl_run(
+                    &self.http,
+                    &commands::media::MediaAssets::embedded(),
+                )
+                .await,
+            ),
+            "hon" => {
                 match run_binary(&cmd, &[]).await {
                     Ok(v) => reply_from_json(&cmd, &v),
                     Err(e) => Reply::Text(format!("❌ {cmd} lỗi: {e}")),
@@ -686,15 +735,9 @@ impl Router {
                     Err(e) => Reply::Text(format!("❌ adc lỗi: {e}")),
                 }
             }
-            "getlink" => {
-                if args.is_empty() {
-                    return Reply::Text("Dùng: /getlink <text chứa link>".to_string());
-                }
-                match run_binary("getlink", &vec![args_str.clone()]).await {
-                    Ok(v) => reply_from_json("getlink", &v),
-                    Err(e) => Reply::Text(format!("❌ getlink lỗi: {e}")),
-                }
-            }
+            "getlink" => media_outcome_to_reply(
+                commands::media::getlink_run(&self.http, ctx.quoted.as_ref()).await,
+            ),
             "card" => {
                 // Thẻ hồ sơ Kenne400k (plugins/commands/card.js):
                 // chọn uid theo thứ tự mention → arg số → reply → mình,
@@ -714,9 +757,6 @@ impl Router {
             // /theme — chọn ảnh nền Canvas (themecmd::run_theme).
             "theme" => cmd_reply_to_reply(commands::themecmd::run_theme(&ctx).await),
             // /welcome — xem / bật tắt chào mừng (syscmds::run_welcome).
-            "welcome" => {
-                cmd_reply_to_reply(commands::syscmds::run_welcome(&ctx).await)
-            }
             // /topchat — bảng xếp hạng nhắn nhiều nhất hôm nay: đếm từ
             // ThreadData (topchat_counts/topchat_date), tra tên/avatar
             // thật cho top 10 qua get_user_info (rỗng thì dùng UID).
@@ -988,6 +1028,17 @@ impl Router {
             // /stk — role 0 (plugins/commands/stk.js → core/stk/command.js).
             "stk" => {
                 let step = commands::autocmds::stk_plan(&args, &cfg.prefix);
+                if let commands::autocmds::AutoStep::ProcessStk { decoration_id } = step {
+                    return self
+                        .process_stk(
+                            thread_id,
+                            is_group,
+                            uid_from,
+                            ctx.quoted.as_ref(),
+                            decoration_id,
+                        )
+                        .await;
+                }
                 self.apply_auto_step(thread_id, is_group, step, &cfg).await
             }
             // /delmsg — role 0 (plugins/commands/delmsg.js).
@@ -1560,15 +1611,156 @@ impl Router {
                     return self.send_stk_menu(text, &menu_url, &cfg.prefix).await;
                 }
                 AutoStep::ProcessStk { decoration_id } => {
-                    // Service ghép khung Discord (core/stkDiscordService.js,
-                    // 1135 dòng, dùng canvas + sendCustomStickerUrl) chưa
-                    // được port — không bịa ảnh, báo rõ để user biết.
-                    return Reply::Text(format!(
-                        "❌ Chưa hỗ trợ tạo khung Discord #{decoration_id} trên bản Rust — service ghép ảnh chưa được port. Dùng /stk để xem menu 200 khung."
-                    ));
+                    return self
+                        .process_stk(thread_id, is_group, "", None, decoration_id)
+                        .await;
                 }
             }
         }
+    }
+
+    /// Ghép khung Discord vào ảnh/sticker được reply (hoặc avatar người gửi)
+    /// rồi upload & gửi custom sticker WebP lên Zalo (/stk <1-200>).
+    async fn process_stk(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        quoted: Option<&commands::QuotedMedia>,
+        decoration_id: u32,
+    ) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
+        };
+        let Some(frame_url) = commands::autocmds::stk_frame_url(decoration_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy khung #{decoration_id}."));
+        };
+
+        let mut source_url = quoted
+            .and_then(|q| {
+                q.webp_url
+                    .as_deref()
+                    .or(q.image.as_deref())
+                    .or(q.thumb.as_deref())
+                    .or(q.file.as_deref())
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if source_url.is_none() && !uid_from.is_empty() {
+            let (_, avatar) = self.requester_profile(uid_from).await;
+            if !avatar.trim().is_empty() {
+                source_url = Some(avatar);
+            }
+        }
+
+        let Some(source_url) = source_url else {
+            return Reply::Text(
+                "❌ Không tìm thấy ảnh hoặc avatar để ghép khung. Hãy reply vào ảnh/sticker rồi gõ /stk <1-200>."
+                    .to_string(),
+            );
+        };
+
+        let source_bytes = if zalo::is_zalo_media_url(&source_url) {
+            match bot.fetch_zalo_media(&source_url).await {
+                Ok((bytes, _)) => bytes,
+                Err(e) => return Reply::Text(format!("❌ Tải ảnh gốc lỗi: {e}")),
+            }
+        } else {
+            match self
+                .http
+                .get(&source_url)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(b) => b.to_vec(),
+                    Err(e) => return Reply::Text(format!("❌ Đọc ảnh gốc lỗi: {e}")),
+                },
+                Ok(resp) => {
+                    return Reply::Text(format!("❌ Tải ảnh gốc lỗi HTTP {}.", resp.status()))
+                }
+                Err(e) => return Reply::Text(format!("❌ Tải ảnh gốc lỗi: {e}")),
+            }
+        };
+
+        let frame_bytes = match self
+            .http
+            .get(&frame_url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(b) => b.to_vec(),
+                Err(e) => return Reply::Text(format!("❌ Đọc khung #{decoration_id} lỗi: {e}")),
+            },
+            Ok(resp) => {
+                return Reply::Text(format!(
+                    "❌ Tải khung #{decoration_id} lỗi HTTP {}.",
+                    resp.status()
+                ))
+            }
+            Err(e) => return Reply::Text(format!("❌ Tải khung #{decoration_id} lỗi: {e}")),
+        };
+
+        let composited = match tokio::task::spawn_blocking(move || {
+            media::sticker_composite::compose_static_sticker_profiles(
+                &source_bytes,
+                &frame_bytes,
+                &media::sticker_composite::ComposeOptions::default(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                return Reply::Text(format!("❌ Ghép khung #{decoration_id} lỗi: {e}"))
+            }
+            Err(e) => {
+                return Reply::Text(format!("❌ Lỗi xử lý ảnh khung #{decoration_id}: {e}"))
+            }
+        };
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("jt-stk-{decoration_id}-{ts}.webp"));
+        if let Err(e) = std::fs::write(&path, &composited.bytes) {
+            return Reply::Text(format!("❌ Ghi file sticker lỗi: {e}"));
+        }
+        schedule_cleanup(path.clone());
+
+        let path_str = path.to_string_lossy().to_string();
+        let uploaded = match bot
+            .upload_sticker_image(&path_str, thread_id, is_group)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Reply::Text(format!("❌ Upload sticker lỗi: {e}")),
+        };
+        let Some(cdn_url) = zalo::pick_sticker_cdn_url(&uploaded) else {
+            return Reply::Text("❌ Server không trả về URL sticker sau khi upload.".to_string());
+        };
+        let sticker_url = zalo::build_sticker_url(&cdn_url, true);
+        if let Err(e) = bot
+            .send_custom_sticker_url(
+                &sticker_url,
+                None,
+                thread_id,
+                is_group,
+                None,
+                composited.width as i64,
+                composited.height as i64,
+                0,
+            )
+            .await
+        {
+            return Reply::Text(format!("❌ Gửi sticker lỗi: {e}"));
+        }
+        Reply::None
     }
 
     /// Dừng job spam đang chạy của nhóm (JS: /spam off).
@@ -2923,6 +3115,116 @@ fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply 
     }
 }
 
+/// Vẽ thẻ thư mục (`menu-folder`) kèm danh sách text các lệnh trong nhóm
+/// và tag người gọi ở đầu caption (dùng cho `/game`, `/info`, ... hoặc `/menu <nhóm>`).
+fn render_folder_menu(
+    slug_or_name: &str,
+    uid_from: &str,
+    requester_name: &str,
+    cfg: &Config,
+) -> Option<Reply> {
+    let key = commands::syscmds::resolve_menu_slug(slug_or_name);
+    let is_admin = Router::is_admin(cfg, uid_from);
+    let is_support = Router::is_support(cfg, uid_from);
+    let groups = commands::admin::collect_menu_groups(is_admin, is_support);
+    let found = groups.into_iter().find(|g| {
+        commands::syscmds::resolve_menu_slug(g.group.slug) == key
+            || commands::syscmds::resolve_menu_slug(g.group.name) == key
+    })?;
+
+    let prefix = &cfg.prefix;
+    let display_name = if requester_name.trim().is_empty() {
+        uid_from
+    } else {
+        requester_name.trim()
+    };
+    let tag = format!("@{display_name}");
+    let mut lines = vec![
+        tag.clone(),
+        format!(
+            "{} DANH SÁCH {} ({} lệnh)",
+            found.group.icon,
+            found.group.name.to_uppercase(),
+            found.count
+        ),
+        String::new(),
+    ];
+    for c in &found.commands {
+        lines.push(format!("➜ {}{} — {}", prefix, c.name, c.description));
+    }
+    let text = lines.join("\n");
+
+    let cmd_items: Vec<serde_json::Value> = found
+        .commands
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": format!("{}{}", prefix, c.name),
+                "usage": format!("{}{}", prefix, c.usage),
+            })
+        })
+        .collect();
+    let spec = serde_json::json!({
+        "type": "menu-folder",
+        "title": format!("Chi tiết chức năng: {}", found.group.name),
+        "subtitle": found.group.description,
+        "commands": cmd_items,
+        "footer": format!("{} lệnh • Gõ {}menu để quay lại", found.count, prefix),
+    });
+
+    let mentions = vec![SendMention {
+        uid: uid_from.to_string(),
+        pos: 0,
+        len: tag.encode_utf16().count() as i64,
+    }];
+
+    match canvas::render_png(&spec) {
+        Ok(png) => {
+            let path = std::env::temp_dir().join(format!(
+                "jt-folder-{}-{}.png",
+                found.group.slug,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            match std::fs::write(&path, &png) {
+                Ok(()) => {
+                    schedule_cleanup(path.clone());
+                    Some(Reply::AttachmentWithMentions {
+                        text,
+                        file: path,
+                        mentions,
+                    })
+                }
+                Err(_) => Some(Reply::Text(text)),
+            }
+        }
+        Err(_) => Some(Reply::Text(text)),
+    }
+}
+
+/// Chuyển `MediaOutcome` của commands::media sang `Reply` của router.
+fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
+    match out {
+        commands::media::MediaOutcome::Text(t) => Reply::Text(t),
+        commands::media::MediaOutcome::File { text, path, .. } => {
+            schedule_cleanup(path.clone());
+            Reply::Attachment { text, file: path }
+        }
+        commands::media::MediaOutcome::Voice { path } => {
+            schedule_cleanup(path.clone());
+            Reply::Attachment {
+                text: String::new(),
+                file: path,
+            }
+        }
+        commands::media::MediaOutcome::Card { spec } => {
+            render_card_or_fallback(&spec, "Không thể tạo thẻ Canvas.".to_string())
+        }
+    }
+}
+
 /// Chuyển CmdReply của commands sang Reply của router (dùng cho
 /// /menu, /card — các lệnh trả CmdReply trực tiếp).
 fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
@@ -3841,5 +4143,32 @@ mod tests {
             "bật lại rồi nước đi Caro phải được xử lý"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn folder_menu_game_renders_card_with_command_list() {
+        let cfg = Config::default();
+        let reply =
+            render_folder_menu("game", "u1", "Tester", &cfg).expect("game folder must exist");
+        match reply {
+            Reply::AttachmentWithMentions {
+                text,
+                file,
+                mentions,
+            } => {
+                assert!(text.starts_with("@Tester\n"));
+                assert!(text.contains("/caro"));
+                assert!(text.contains("/noitu"));
+                assert!(text.contains("/sam"));
+                assert!(text.contains("/tlmn"));
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].uid, "u1");
+                assert_eq!(mentions[0].pos, 0);
+                assert_eq!(mentions[0].len, 7);
+                assert!(file.exists());
+                let _ = std::fs::remove_file(file);
+            }
+            _ => panic!("expected Reply::AttachmentWithMentions"),
+        }
     }
 }

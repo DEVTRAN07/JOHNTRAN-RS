@@ -1988,6 +1988,7 @@ dependencies = [
  "commands",
  "config",
  "games",
+ "media",
  "music",
  "rand 0.8.8",
  "reqwest",

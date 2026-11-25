@@ -28,6 +28,7 @@ pub struct DeviceMetrics {
     pub process_count: u64,
 }
 
+#[allow(dead_code)]
 fn parse_meminfo_kb(meminfo: &str, key: &str) -> u64 {
     meminfo
         .lines()

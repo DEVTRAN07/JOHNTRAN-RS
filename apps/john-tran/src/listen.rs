@@ -112,18 +112,31 @@ async fn send_reply(bot: &ZaloBot, panel: &panel::PanelState, job: &Job, reply: 
             }
         }
         Reply::Attachment { text, file } => {
-            if !text.is_empty() {
-                if let Err(e) = bot
-                    .send_message(&job.thread_id, &text, job.is_group)
-                    .await
-                {
-                    println!("[send] lỗi: {e}");
-                    panel.note_send_error();
-                }
-            }
+            // File + caption đi cùng trong 1 tin nhắn (như Zalo JS),
+            // không tách text riêng rồi mới gửi file.
             let path = file.to_string_lossy().to_string();
             if let Err(e) = bot
-                .send_attachment(&job.thread_id, &path, job.is_group)
+                .send_attachment_with_caption(&job.thread_id, &path, &text, &[], job.is_group)
+                .await
+            {
+                println!("[send] gửi file lỗi: {e}");
+                panel.note_send_error();
+            }
+        }
+        Reply::AttachmentWithMentions {
+            text,
+            file,
+            mentions,
+        } => {
+            let path = file.to_string_lossy().to_string();
+            if let Err(e) = bot
+                .send_attachment_with_caption(
+                    &job.thread_id,
+                    &path,
+                    &text,
+                    &mentions,
+                    job.is_group,
+                )
                 .await
             {
                 println!("[send] gửi file lỗi: {e}");
@@ -2157,8 +2170,16 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                         | ListenerEvent::GroupMessage(_)) => {
                             got_event = true;
                             let received = Instant::now();
+                            let is_empty_batch = match &message {
+                                ListenerEvent::GroupMessage(v) => v
+                                    .get("groupMsgs")
+                                    .or_else(|| v.pointer("/data/groupMsgs"))
+                                    .and_then(|g| g.as_array())
+                                    .is_some_and(|a| a.is_empty()),
+                                _ => false,
+                            };
                             let expanded = expand_group_messages(message, &bot.uid);
-                            if expanded.is_empty() {
+                            if expanded.is_empty() && !is_empty_batch {
                                 // Frame tới nhưng không tách được tin nào —
                                 // log 1 dòng để chẩn đoán (vd /bot on không
                                 // phản hồi), không đếm vào panel.

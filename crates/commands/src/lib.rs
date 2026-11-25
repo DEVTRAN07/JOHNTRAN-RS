@@ -474,6 +474,17 @@ pub fn parse_mentions(event: &Value, text: &str) -> Vec<Mention> {
     let Some(source) = source else {
         return Vec::new();
     };
+    let source_owned;
+    let source = match source {
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(parsed) => {
+                source_owned = parsed;
+                &source_owned
+            }
+            Err(_) => return Vec::new(),
+        },
+        other => other,
+    };
     let mut out: Vec<Mention> = Vec::new();
     match source {
         Value::Array(items) => {

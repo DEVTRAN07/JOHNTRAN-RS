@@ -215,7 +215,18 @@ fn sticker_payload(id: i64, cate_id: i64, sticker_type: i64) -> SendStickerPaylo
 /// cho chat riêng) nên wrapper cũng serialize thành chuỗi, không
 /// gửi mảng trần.
 fn mention_info_value(mentions: &[SendMention]) -> Value {
-    Value::String(serde_json::to_string(mentions).unwrap_or_else(|_| "[]".to_string()))
+    let wire: Vec<Value> = mentions
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "uid": m.uid,
+                "pos": m.pos,
+                "len": m.len,
+                "type": if m.uid == "-1" { 1 } else { 0 },
+            })
+        })
+        .collect();
+    Value::String(serde_json::to_string(&wire).unwrap_or_else(|_| "[]".to_string()))
 }
 
 /// Dựng `SendVoiceOptions` upstream cho `send_voice`.
@@ -604,7 +615,7 @@ fn custom_sticker_params(
 /// `ZALO_MEDIA_HOST_RE` (core/stickerService.js): host là hoặc
 /// kết thúc bằng zdn.vn|dlfl.vn|zadn.vn|zaloapp.com|zalo.me|
 /// zalo.ai. Hàm thuần.
-fn is_zalo_media_url(url: &str) -> bool {
+pub fn is_zalo_media_url(url: &str) -> bool {
     let rest = match url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
         Some(r) => r,
         None => return false,
@@ -723,11 +734,30 @@ impl ZaloBot {
         file: &str,
         is_group: bool,
     ) -> Result<i64, String> {
+        self.send_attachment_with_caption(thread_id, file, "", &[], is_group)
+            .await
+    }
+
+    /// Gửi file đính kèm kèm caption và danh sách mention (nếu là 1 ảnh
+    /// jpg/jpeg/png/webp thì caption + mentionInfo đi cùng ảnh trong 1 tin
+    /// nhắn duy nhất như Zalo JS).
+    pub async fn send_attachment_with_caption(
+        &self,
+        thread_id: &str,
+        file: &str,
+        caption: &str,
+        mentions: &[SendMention],
+        is_group: bool,
+    ) -> Result<i64, String> {
         let opts = SendMessageOptions {
-            message: String::new(),
+            message: caption.to_string(),
             thread_id: thread_id.to_string(),
             thread_type: thread_type(is_group),
-            mention_info: None,
+            mention_info: if mentions.is_empty() {
+                None
+            } else {
+                Some(mention_info_value(mentions))
+            },
             quote_msg_id: None,
             quote_owner_id: None,
             quote_cli_id: None,
