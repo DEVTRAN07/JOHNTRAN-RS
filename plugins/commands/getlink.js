@@ -1,6 +1,7 @@
-// /getlink — Lấy link từ tin nhắn được reply
-//   reply tin có link/ảnh/video/file rồi gõ /getlink
+"use strict";
+
 const { parseQuote, hint } = require("../../core/mediaReply");
+const nativeCore = require("../../native");
 
 module.exports.config = {
   name: "getlink",
@@ -15,33 +16,56 @@ module.exports.config = {
   dependencies: {}
 };
 
-module.exports.run = async function ({ api, event }) {
-  const { threadId, type } = event;
-
-  const media = parseQuote(event);
-  if (!media) {
-    return api.sendMessage({
-      plain: true,
-      msg: "❌ Hãy reply tin nhắn cần lấy link rồi gõ /getlink"
-    }, threadId, type);
+function buildPlan(media, linkAlive = false) {
+  const result = nativeCore.tryCommandCoreOperation?.("getlink_command_plan", {
+    media: media || null,
+    linkAlive: linkAlive === true
+  });
+  if (result?.used && result.value && typeof result.value === "object") {
+    return result.value;
   }
 
-  // Ưu tiên link video, rồi ảnh, rồi file
+  if (!media) {
+    return {
+      action: "error",
+      message: "❌ Hãy reply tin nhắn cần lấy link rồi gõ /getlink"
+    };
+  }
+
   const url = media.video || media.image || media.file;
-  if (!url) return api.sendMessage({ plain: true, msg: hint("file") }, threadId, type);
-
+  if (!url) return { action: "error", message: hint("file") };
   const kind = media.video ? "🎬 Video" : media.image ? "🖼️ Ảnh" : "📎 File";
+  const note = linkAlive ? "✅ Link sống" : "";
+  return {
+    action: "send",
+    url,
+    kind,
+    message: "🔗 " + kind + "\n━━━━━━━━━━\n" + url + "\n━━━━━━━━━━\n" + note
+  };
+}
 
-  // Thử HEAD để biết link còn sống (chỉ ghi chú, không bắt buộc)
-  let note = "";
+module.exports.run = async function ({ api, event }) {
+  const { threadId, type } = event;
+  const media = parseQuote(event);
+  let plan = buildPlan(media, false);
+
+  if (plan.action !== "send" || !plan.url) {
+    return api.sendMessage({ plain: true, msg: plan.message }, threadId, type);
+  }
+
+  // The network probe remains in the I/O adapter; the selection and reply
+  // composition are owned by the Rust command core.
+  let linkAlive = false;
   try {
     const http = require("../../core/http");
-    const head = await http.request(url, { method: "HEAD", timeout: 12000 });
-    if (head?.status === 200) note = "✅ Link sống";
-  } catch { /* bỏ qua */ }
+    const head = await http.request(plan.url, { method: "HEAD", timeout: 12000 });
+    linkAlive = head?.status === 200;
+  } catch {
+    // A HEAD failure is informational and must not suppress the link itself.
+  }
 
-  return api.sendMessage({
-    plain: true,
-    msg: `🔗 ${kind}\n━━━━━━━━━━\n${url}\n━━━━━━━━━━\n${note}`
-  }, threadId, type);
+  plan = buildPlan(media, linkAlive);
+  return api.sendMessage({ plain: true, msg: plan.message }, threadId, type);
 };
+
+module.exports._test = { buildPlan };
