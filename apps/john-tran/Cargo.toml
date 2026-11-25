@@ -1,6 +1,6 @@
 [package]
 name = "john-tran"
-version = "1.2.0"
+version = "4.0.0"
 edition = "2021"
 
 [[bin]]
@@ -11,6 +11,7 @@ path = "src/bin/bridge.rs"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "signal", "sync", "time", "net", "io-util", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 axum = "0.7"
