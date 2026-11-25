@@ -44,6 +44,23 @@ and message sending remain behind the existing JS integration until each behavio
 has an isolated contract and safe replay fixture. `canvas-rs` is not a reason to
 change the active Canvas renderer.
 
+## First migrated unit from the audit
+
+The first app-owned unit ported using this workflow is \`core/commands/audit.js\`.
+Its deterministic configuration checks now execute in
+\`native/command-core-rs\` through one batched N-API operation:
+
+- nested dotted-path lookup;
+- missing-value and optional-requirement classification;
+- legacy defaults for category, description, role and usage;
+- ready/blocked report aggregation.
+
+The JavaScript file remains the public adapter and retains a guarded fallback for
+installations where the native addon has not yet been built. The command result
+shape, locale-based sorting and the Zalo-facing command/card layer are unchanged.
+Rust unit tests, Node parity tests and a CI smoke test cover the single-command,
+batch and summary paths.
+
 ## Migration loop
 
 1. Read the `rust-anything analyze` report and classify each unit by ownership,
