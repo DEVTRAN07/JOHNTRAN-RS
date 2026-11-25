@@ -1251,9 +1251,12 @@ dependencies = [
 name = "john-tran"
 version = "4.0.0"
 dependencies = [
+ "anti",
  "axum",
+ "cache",
  "commands",
  "config",
+ "media",
  "panel",
  "reqwest",
  "router",

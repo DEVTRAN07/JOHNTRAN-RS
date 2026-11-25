@@ -1,11 +1,7 @@
 // Vòng listen — tách từ main.rs cũ sang file riêng theo sơ đồ §3.2.
-// (Giữ nguyên logic cũ, chỉ dời code; chưa thêm ghi cache /
-// schedulePanelIncomingRecord — các hook đó là phase sau.
-// Đếm topchat realtime ĐÃ móc vào đây: tin nhóm đã qua dedup tăng
-// đếm trong bộ nhớ, flush gộp mỗi 2.5s — xem TopchatPending trong
-// commands::metrics.)
 //   1. Mở WebSocket listen, nhận ListenerEvent.
-//   2. Dedup theo msgId; chỉ dùng cliMsgId khi thiếu ID máy chủ.
+//   2. Dedup theo msgId (cap 5000 + hết hạn 30 phút); chỉ dùng cliMsgId
+//      khi thiếu ID máy chủ.
 //   3. Replay old_messages: chỉ log, không thực thi lại lệnh cũ
 //      (bản cũ cũng chỉ log; lọc theo timestamp là phase sau).
 //   4. Watchdog: nếu quá 30 phút không có event thì cảnh báo
@@ -19,17 +15,81 @@
 //      — chốt nằm trong router (handle_command/handle_plain_message đọc
 //      ThreadData.bot_enabled, chỉ /bot on và /bot status lọt khi OFF);
 //      listen chỉ lọc tin riêng (allow_private_command=false) + tin self.
+//   8. Anti (mức 1): tin nhóm đã qua dedup chạy pipeline thật
+//      plan_anti_event (xóa/kick/cảnh cáo/khôi phục) thay vì chỉ ghi cờ
+//      observe; state bền theo nhóm (store key anti_state:<thread_id>).
+//   9. Sự kiện không lệnh: join/leave (welcome/bye + anti-join),
+//      thu hồi (anti-recall), reaction, autodown link, autokick.
+//  10. Cache tin nhắn: mọi tin đã qua dedup được upsert vào worker
+//      message-cache (file data/message_cache.json, cùng file /delmsg
+//      tra cứu) + map trong bộ nhớ cho anti-recall.
+//  11. Lệnh phân loại bằng prefix riêng của nhóm (cache 60s), không
+//      dùng prefix toàn cục lúc khởi động; lệnh chạy trong task con để
+//      1 lệnh binary chậm không chặn các lệnh khác cùng nhóm.
 
+use anti::handle::{
+    render_join_notice, render_nude_notice, render_reaction_notice, render_violation_notice,
+    DeleteReport, KickReport, NoticeMention,
+};
+use cache::MessageCacheClient;
+use commands::autodown_event::{
+    autodown_handle_event, cleanup_temp_dir, AutodownEventCtx, AutodownEventState, AutodownStep,
+};
+use commands::eventcmds::{
+    autokick_event_action, autokick_kick_failed_text, autokick_kick_text, autokick_warn_text,
+    AutoKickConfig, AutoKickEventAction,
+};
 use commands::metrics::{merge_topchat_counts, TopchatPending};
-use commands::syscmds::vietnam_date_key_now;
+use commands::syscmds::{make_personal_message, vietnam_date_key_now};
 use commands::EventFields;
+use media::cache::MediaCache;
 use router::{Reply, Router};
-use zalo::{expand_group_messages, parse_message_event, ZaloBot, ZaloEvent as ListenerEvent};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
+use zalo::{
+    expand_group_messages, parse_message_event, parse_recall_event, SendMention, ZaloBot,
+    ZaloEvent as ListenerEvent,
+};
+
+/// Dedup: nhớ tối đa 5000 tin (nhóm đông, tin cũ bị đẩy khỏi cap 1000 cũ
+/// sẽ thực thi lại lệnh khi Zalo gửi lại).
+const DEDUP_CAP: usize = 5000;
+/// Dedup: entry hết hạn sau 30 phút (Zalo gửi lại tin cũ hơn thì coi như mới).
+const DEDUP_TTL: Duration = Duration::from_secs(30 * 60);
+/// Worker nhóm im lặng bao lâu thì dọn (đóng worker, xóa khỏi map).
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Chu kỳ kiểm tra dọn worker idle.
+const WORKER_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// TTL cache thiết lập nhóm (prefix/cờ anti/autokick/autodown/welcome).
+const SETTINGS_TTL: Duration = Duration::from_secs(60);
+/// TTL cache thông tin nhóm (role bot + adminIds) từ get_group_info.
+const GROUP_INFO_TTL: Duration = Duration::from_secs(5 * 60);
+/// Số tin gốc giữ trong bộ nhớ cho anti-recall (tra theo cliMsgId).
+const RECENT_CAP: usize = 5000;
+/// Chu kỳ flush snapshot cache tin nhắn ra đĩa (để /delmsg tra được).
+const CACHE_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+/// Ghi log lỗi cache tối đa 1 lần/phút (tránh spam khi binary thiếu).
+const CACHE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn value_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
 
 struct Job {
     thread_id: String,
@@ -40,38 +100,191 @@ struct Job {
     received: Instant,
 }
 
+/// Gửi 1 Reply của router về đúng nhóm (dùng chung cho đường lệnh chạy
+/// trong task con và đường tin thường chạy nối tiếp trong worker).
+async fn send_reply(bot: &ZaloBot, panel: &panel::PanelState, job: &Job, reply: Reply) {
+    match reply {
+        Reply::None => {}
+        Reply::Text(msg) => {
+            if let Err(e) = bot.send_message(&job.thread_id, &msg, job.is_group).await {
+                println!("[send] lỗi: {e}");
+                panel.note_send_error();
+            }
+        }
+        Reply::Attachment { text, file } => {
+            if !text.is_empty() {
+                if let Err(e) = bot
+                    .send_message(&job.thread_id, &text, job.is_group)
+                    .await
+                {
+                    println!("[send] lỗi: {e}");
+                    panel.note_send_error();
+                }
+            }
+            let path = file.to_string_lossy().to_string();
+            if let Err(e) = bot
+                .send_attachment(&job.thread_id, &path, job.is_group)
+                .await
+            {
+                println!("[send] gửi file lỗi: {e}");
+                panel.note_send_error();
+            }
+        }
+        Reply::Voice { text, file } => {
+            // Voice note: text gửi trước như Attachment, file .aac đi qua
+            // upload + send_voice (không gửi như file đính kèm).
+            send_voice_file(
+                bot,
+                panel,
+                &job.thread_id,
+                job.is_group,
+                &text,
+                &file.to_string_lossy(),
+            )
+            .await;
+        }
+    }
+
+    let ms = job.received.elapsed().as_millis() as u64;
+    if ms > 1000 {
+        tracing::warn!(
+            target: "latency",
+            thread = %job.thread_id,
+            is_group = job.is_group,
+            ms,
+            "Phản hồi chậm"
+        );
+    } else {
+        tracing::debug!(
+            target: "latency",
+            thread = %job.thread_id,
+            is_group = job.is_group,
+            ms,
+            "Phản hồi"
+        );
+    }
+}
+
+/// Gửi voice note: upload file .aac rồi gửi bằng send_voice (wrapper đã
+/// có trong crates/zalo). Được gọi từ arm `Reply::Voice` của `send_reply`
+/// (router map `CmdReply::Voice` về `Reply::Voice`).
+async fn send_voice_file(
+    bot: &ZaloBot,
+    panel: &panel::PanelState,
+    thread_id: &str,
+    is_group: bool,
+    text: &str,
+    aac_path: &str,
+) {
+    if !text.is_empty() {
+        if let Err(e) = bot.send_message(thread_id, text, is_group).await {
+            println!("[send] lỗi: {e}");
+            panel.note_send_error();
+        }
+    }
+    match bot.upload_voice_url(aac_path, thread_id, is_group).await {
+        Ok(voice_url) => {
+            if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
+                println!("[send] gửi voice lỗi: {e}");
+                panel.note_send_error();
+            }
+        }
+        Err(e) => {
+            println!("[send] upload voice lỗi: {e}");
+            panel.note_send_error();
+        }
+    }
+}
+
+/// Text có vẻ bắt đầu bằng prefix lệnh không (ký tự đầu là dấu, không phải
+/// chữ/số/khoảng trắng)? Dùng làm lưới an toàn khi prefix cache lỗi thời:
+/// tin thường trả None mà text mở đầu bằng dấu thì thử lại đường lệnh.
+fn looks_like_prefixed(text: &str) -> bool {
+    matches!(text.chars().next(), Some(c) if !c.is_alphanumeric() && !c.is_whitespace())
+}
+
 fn spawn_thread_worker(
     router: Arc<Router>,
     bot: Arc<ZaloBot>,
     panel: Arc<panel::PanelState>,
-    prefix: String,
+    thread_id: String,
+    settings: Arc<SettingsCache>,
+    fallback_prefix: String,
 ) -> mpsc::UnboundedSender<Job> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
     tokio::spawn(async move {
+        // Prefix riêng của nhóm (SettingsCache refresh tối đa 60s/lần).
+        // Không dùng prefix toàn cục lúc khởi động nữa: nhóm đổi prefix
+        // riêng hoặc /reloadconfig đổi prefix toàn cục đều có hiệu lực
+        // mà không cần restart bot.
+        let mut prefix = settings
+            .get(&router, &thread_id)
+            .await
+            .prefix
+            .clone();
+        if prefix.is_empty() {
+            prefix = fallback_prefix.clone();
+        }
+        let mut prefix_loaded_at = Instant::now();
         while let Some(job) = rx.recv().await {
-            let reply = if job.text_trim.starts_with(&prefix) {
-                let started = Instant::now();
-                let reply = router
-                    .handle_command(
-                        &job.thread_id,
-                        job.is_group,
-                        &job.uid_from,
-                        &job.text_trim,
-                        &job.event_fields,
-                    )
-                    .await;
-                let name = job
-                    .text_trim
-                    .strip_prefix(prefix.as_str())
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                panel.note_command(&name, started.elapsed().as_secs_f64() * 1000.0);
-                reply
+            if prefix_loaded_at.elapsed() > SETTINGS_TTL {
+                let fresh = settings.get(&router, &thread_id).await.prefix;
+                if !fresh.is_empty() {
+                    prefix = fresh;
+                }
+                prefix_loaded_at = Instant::now();
+            }
+            if job.text_trim.starts_with(&prefix) {
+                // Lệnh chạy trong task con: 1 lệnh binary chậm (30s) không
+                // chặn các lệnh/tin khác cùng nhóm. Thứ tự trả lời giữa
+                // các lệnh có thể đảo khi 1 lệnh chậm — chấp nhận được
+                // (game/nav vẫn giữ thứ tự vì chạy nối tiếp dưới đây).
+                let router2 = router.clone();
+                let bot2 = bot.clone();
+                let panel2 = panel.clone();
+                let prefix2 = prefix.clone();
+                tokio::spawn(async move {
+                    let started = Instant::now();
+                    let reply = router2
+                        .handle_command(
+                            &job.thread_id,
+                            job.is_group,
+                            &job.uid_from,
+                            &job.text_trim,
+                            &job.event_fields,
+                        )
+                        .await;
+                    let name = job
+                        .text_trim
+                        .strip_prefix(prefix2.as_str())
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    panel2.note_command(&name, started.elapsed().as_secs_f64() * 1000.0);
+                    // Lưới an toàn: prefix vừa đổi mà cache chưa kịp
+                    // refresh → handle_command trả None, thử đường tin
+                    // thường (nav/game) thay vì im lặng.
+                    let reply = if matches!(reply, Reply::None) {
+                        router2
+                            .handle_plain_message(
+                                &job.thread_id,
+                                job.is_group,
+                                &job.uid_from,
+                                &job.text_trim,
+                                &job.event_fields,
+                            )
+                            .await
+                    } else {
+                        reply
+                    };
+                    send_reply(&bot2, &panel2, &job, reply).await;
+                });
             } else {
-                router
+                // Tin thường chạy nối tiếp trong worker: giữ thứ tự cho
+                // game (Caro/Nối Từ/Sâm/Tiến Lên) và điều hướng nhạc.
+                let reply = router
                     .handle_plain_message(
                         &job.thread_id,
                         job.is_group,
@@ -79,58 +292,26 @@ fn spawn_thread_worker(
                         &job.text_trim,
                         &job.event_fields,
                     )
-                    .await
-            };
-
-            // NOTE (voice): Reply hiện chỉ có Text / Attachment / None.
-            // Khi router worker thêm Reply::Voice (map từ CmdReply::Voice)
-            // thì thêm arm gọi bot.send_voice.
-            match reply {
-                Reply::None => {}
-                Reply::Text(msg) => {
-                    if let Err(e) = bot.send_message(&job.thread_id, &msg, job.is_group).await {
-                        println!("[send] lỗi: {e}");
-                        panel.note_send_error();
-                    }
-                }
-                Reply::Attachment { text, file } => {
-                    if !text.is_empty() {
-                        if let Err(e) = bot
-                            .send_message(&job.thread_id, &text, job.is_group)
-                            .await
-                        {
-                            println!("[send] lỗi: {e}");
-                            panel.note_send_error();
-                        }
-                    }
-                    let path = file.to_string_lossy().to_string();
-                    if let Err(e) = bot
-                        .send_attachment(&job.thread_id, &path, job.is_group)
+                    .await;
+                // Lưới an toàn: prefix riêng/toàn cục vừa đổi → tin có
+                // prefix mới bị phân loại nhầm sang đường thường; thử lại
+                // đường lệnh khi text mở đầu bằng ký tự prefix.
+                let reply = if matches!(reply, Reply::None)
+                    && looks_like_prefixed(&job.text_trim)
+                {
+                    router
+                        .handle_command(
+                            &job.thread_id,
+                            job.is_group,
+                            &job.uid_from,
+                            &job.text_trim,
+                            &job.event_fields,
+                        )
                         .await
-                    {
-                        println!("[send] gửi file lỗi: {e}");
-                        panel.note_send_error();
-                    }
-                }
-            }
-
-            let ms = job.received.elapsed().as_millis() as u64;
-            if ms > 1000 {
-                tracing::warn!(
-                    target: "latency",
-                    thread = %job.thread_id,
-                    is_group = job.is_group,
-                    ms,
-                    "Phản hồi chậm"
-                );
-            } else {
-                tracing::debug!(
-                    target: "latency",
-                    thread = %job.thread_id,
-                    is_group = job.is_group,
-                    ms,
-                    "Phản hồi"
-                );
+                } else {
+                    reply
+                };
+                send_reply(&bot, &panel, &job, reply).await;
             }
         }
     });
@@ -167,16 +348,50 @@ fn enqueue_on_thread<J>(
 
 fn enqueue_job(
     workers: &mut HashMap<String, mpsc::UnboundedSender<Job>>,
+    last_seen: &mut HashMap<String, Instant>,
     job: Job,
     router: &Arc<Router>,
     bot: &Arc<ZaloBot>,
     panel: &Arc<panel::PanelState>,
-    prefix: &str,
+    settings: &Arc<SettingsCache>,
+    fallback_prefix: &str,
 ) {
     let thread_id = job.thread_id.clone();
-    enqueue_on_thread(workers, thread_id, job, || {
-        spawn_thread_worker(router.clone(), bot.clone(), panel.clone(), prefix.to_string())
+    last_seen.insert(thread_id.clone(), Instant::now());
+    let settings = settings.clone();
+    let fallback_prefix = fallback_prefix.to_string();
+    enqueue_on_thread(workers, thread_id.clone(), job, || {
+        spawn_thread_worker(
+            router.clone(),
+            bot.clone(),
+            panel.clone(),
+            thread_id.clone(),
+            settings.clone(),
+            fallback_prefix.clone(),
+        )
     });
+}
+
+/// Dọn worker của nhóm đã im lặng quá hạn: xóa khỏi map (drop Sender →
+/// kênh đóng → task worker kết thúc sau khi xử lý hết job đang chờ).
+fn prune_idle_workers(
+    workers: &mut HashMap<String, mpsc::UnboundedSender<Job>>,
+    last_seen: &mut HashMap<String, Instant>,
+    now: Instant,
+) -> usize {
+    let idle: Vec<String> = last_seen
+        .iter()
+        .filter(|(_, at)| now.duration_since(**at) > WORKER_IDLE_TIMEOUT)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut removed = 0;
+    for id in idle {
+        if workers.remove(&id).is_some() {
+            removed += 1;
+        }
+        last_seen.remove(&id);
+    }
+    removed
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -204,6 +419,50 @@ fn is_self_message(raw: &serde_json::Value, sender: &str, bot: &str) -> bool {
     sender == bot || sender == "0"
         || [raw.get("isSelf"), raw.pointer("/data/isSelf")]
             .into_iter().flatten().any(|v| v.as_bool() == Some(true))
+}
+
+/// Dedup có giới hạn + hết hạn theo thời gian: nhớ tối đa [`DEDUP_CAP`]
+/// tin, entry cũ hơn [`DEDUP_TTL`] tự hết hạn (Zalo gửi lại tin cũ hơn
+/// thì coi như mới — cửa sổ 30 phút đủ cho các lần gửi lại do mạng).
+struct DedupCache {
+    seen: HashMap<(bool, String, MessageId), Instant>,
+    order: VecDeque<((bool, String, MessageId), Instant)>,
+}
+
+impl DedupCache {
+    fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Ghi nhận 1 tin. Trả `true` nếu là tin mới, `false` nếu trùng.
+    fn insert(&mut self, key: (bool, String, MessageId), now: Instant) -> bool {
+        self.prune(now);
+        if self.seen.contains_key(&key) {
+            return false;
+        }
+        self.seen.insert(key.clone(), now);
+        self.order.push_back((key, now));
+        if self.order.len() > DEDUP_CAP {
+            if let Some((old, _)) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((_, at)) = self.order.front() {
+            if now.duration_since(*at) > DEDUP_TTL {
+                let (old, _) = self.order.pop_front().unwrap();
+                self.seen.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 /// Tóm tắt 1 dòng shape của event (keys top-level + có groupMsgs không)
@@ -289,10 +548,1413 @@ async fn flush_topchat_drained(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Thiết lập nhóm (cache 60s) — prefix riêng, cờ anti, autokick, autodown,
+// welcome/bye, bot_enabled. Đọc 1 lần rồi dùng chung cho phân loại lệnh,
+// anti, autodown, autokick, welcome — thay cho việc mỗi đường tự đọc
+// store (JSON store cache RAM nên rẻ, Supabase thì đỡ 1 GET/tin).
+// ---------------------------------------------------------------------------
+
+/// Thiết lập của 1 nhóm đã rút gọn cho vòng listen.
+#[derive(Clone)]
+struct GroupSettings {
+    /// Prefix hiệu lực: prefix riêng của nhóm, fallback prefix toàn cục.
+    prefix: String,
+    bot_enabled: bool,
+    flags: anti::AntiFlags,
+    auto_kick: AutoKickConfig,
+    autodown_enabled: bool,
+    welcome: bool,
+    bye: bool,
+}
+
+impl Default for GroupSettings {
+    fn default() -> Self {
+        Self {
+            prefix: "/".to_string(),
+            bot_enabled: false,
+            flags: anti::AntiFlags::default(),
+            auto_kick: AutoKickConfig::default(),
+            autodown_enabled: false,
+            welcome: false,
+            bye: false,
+        }
+    }
+}
+
+/// Đọc cờ anti trong ThreadData theo key (21 key trong anti::ALL_KEYS) —
+/// bản sao của `anti_flag` trong router (hàm đó không public).
+fn anti_flag(data: &store::ThreadData, key: &str) -> bool {
+    match key {
+        "anti_card" => data.anti_card.unwrap_or(false),
+        "anti_doodle" => data.anti_doodle.unwrap_or(false),
+        "anti_file" => data.anti_file.unwrap_or(false),
+        "anti_gif" => data.anti_gif.unwrap_or(false),
+        "anti_danger_link" => data.anti_danger_link.unwrap_or(false),
+        "anti_join" => data.anti_join.unwrap_or(false),
+        "anti_link" => data.anti_link.unwrap_or(false),
+        "anti_location" => data.anti_location.unwrap_or(false),
+        "anti_nude" => data.anti_nude.unwrap_or(false),
+        "anti_other" => data.anti_other.unwrap_or(false),
+        "anti_photo" => data.anti_photo.unwrap_or(false),
+        "anti_qr" => data.anti_qr.unwrap_or(false),
+        "anti_reaction" => data.anti_reaction.unwrap_or(false),
+        "anti_spam" => data.anti_spam.unwrap_or(false),
+        "anti_undo" => data.anti_undo.unwrap_or(false),
+        "anti_sticker" => data.anti_sticker.unwrap_or(false),
+        "anti_sticker_spam" => data.anti_sticker_spam.unwrap_or(false),
+        "anti_taghide" => data.anti_taghide.unwrap_or(false),
+        "anti_video" => data.anti_video.unwrap_or(false),
+        "anti_voice" => data.anti_voice.unwrap_or(false),
+        "anti_word" => data.anti_word.unwrap_or(false),
+        _ => data
+            .anti_flags
+            .as_ref()
+            .and_then(|m| m.get(key).copied())
+            .unwrap_or(false),
+    }
+}
+
+async fn load_group_settings(
+    router: &Router,
+    thread_id: &str,
+    global_prefix: &str,
+) -> GroupSettings {
+    let data = router.thread_store.get_data(thread_id).await.ok();
+    let raw: Value = router
+        .thread_store
+        .store
+        .get(thread_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(Value::Null);
+    let mut settings = GroupSettings::default();
+    settings.prefix = global_prefix.to_string();
+    if let Some(d) = data.as_ref() {
+        if let Some(p) = d.prefix.clone().filter(|p| !p.is_empty()) {
+            settings.prefix = p;
+        }
+        settings.bot_enabled = d.bot_enabled.unwrap_or(false);
+        for key in anti::ALL_KEYS {
+            settings.flags.set(key, anti_flag(d, key));
+        }
+        settings.welcome =
+            d.event_welcome.unwrap_or(false) || d.welcome.unwrap_or(false);
+        settings.bye = d.event_bye.unwrap_or(false);
+    }
+    settings.auto_kick = AutoKickConfig::from_thread_json(&raw);
+    settings.autodown_enabled = match raw.get("autodown") {
+        Some(Value::Bool(b)) => *b,
+        Some(o) => o
+            .get("enabled")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        None => false,
+    };
+    settings
+}
+
+struct SettingsCache {
+    map: Mutex<HashMap<String, (GroupSettings, Instant)>>,
+    global_prefix: String,
+}
+
+impl SettingsCache {
+    fn new(global_prefix: String) -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+            global_prefix,
+        }
+    }
+
+    async fn get(&self, router: &Router, thread_id: &str) -> GroupSettings {
+        {
+            let map = self.map.lock().unwrap();
+            if let Some((s, at)) = map.get(thread_id) {
+                if at.elapsed() < SETTINGS_TTL {
+                    return s.clone();
+                }
+            }
+        }
+        let fresh = load_group_settings(router, thread_id, &self.global_prefix).await;
+        self.map
+            .lock()
+            .unwrap()
+            .insert(thread_id.to_string(), (fresh.clone(), Instant::now()));
+        fresh
+    }
+}
+
+/// Ghi 1 key vào record thread (merge vào JSON cũ, giữ nguyên các key
+/// khác) — bản sao của `set_raw_thread_key` trong router (hàm đó private).
+async fn save_raw_thread_key(
+    router: &Router,
+    thread_id: &str,
+    key: &str,
+    value: Value,
+) -> Result<(), String> {
+    let raw = router
+        .thread_store
+        .store
+        .get(thread_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut v: Value = raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Object(Default::default()));
+    let Some(obj) = v.as_object_mut() else {
+        return Err("dữ liệu nhóm không phải object".to_string());
+    };
+    obj.insert(key.to_string(), value);
+    let text = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+    router
+        .thread_store
+        .store
+        .set(thread_id, &text)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Anti runtime — state bền theo nhóm + cửa sổ tốc độ + echo/recall dùng
+// chung cho cả tiến trình listen (thay cho MessageObserver chỉ-ghi-cờ
+// của router: observer đó giữ rates/badwords riêng và không bao giờ thi
+// hành gì).
+// ---------------------------------------------------------------------------
+
+struct AntiRuntimeInner {
+    states: HashMap<String, anti::AntiState>,
+    rates: anti::AntiRates,
+    echo: anti::AntiSelfEcho,
+    recall: anti::IntentionalRecall,
+    /// Role bot trong nhóm (cache theo get_group_info).
+    roles: HashMap<String, (anti::BotRole, Instant)>,
+    /// Kết quả get_group_info đã bóc gridInfoMap (cache để khỏi gọi lại
+    /// mỗi tin: dùng chung cho role bot + kiểm tra QTV nhóm).
+    group_info: HashMap<String, (Value, Instant)>,
+}
+
+struct AntiRuntime {
+    inner: tokio::sync::Mutex<AntiRuntimeInner>,
+    badwords: Vec<String>,
+}
+
+impl AntiRuntime {
+    fn new() -> Self {
+        Self {
+            inner: tokio::sync::Mutex::new(AntiRuntimeInner {
+                states: HashMap::new(),
+                rates: anti::AntiRates::default(),
+                echo: anti::AntiSelfEcho::default(),
+                recall: anti::IntentionalRecall::default(),
+                roles: HashMap::new(),
+                group_info: HashMap::new(),
+            }),
+            badwords: anti::handle::load_badwords_file("assets/spam/badwords.txt"),
+        }
+    }
+
+    /// Chạy 1 lần pipeline với state/rates/echo/recall của nhóm (giữ lock
+    /// runtime chỉ trong lúc chạy logic thuần — không giữ qua await mạng).
+    async fn with_input<O>(
+        &self,
+        thread_id: &str,
+        event_type: anti::AntiEventType,
+        event: &Value,
+        is_group: bool,
+        flags: &anti::AntiFlags,
+        bot_role: anti::BotRole,
+        bot_id: &str,
+        allow_self_anti: bool,
+        cached_undo: Option<&Value>,
+        now_ms: u64,
+        f: impl FnOnce(anti::AntiInput<'_>) -> O,
+    ) -> O {
+        let mut guard = self.inner.lock().await;
+        let AntiRuntimeInner {
+            states,
+            rates,
+            echo,
+            recall,
+            ..
+        } = &mut *guard;
+        let state = states.entry(thread_id.to_string()).or_default();
+        f(anti::AntiInput {
+            event_type,
+            event,
+            is_group,
+            flags,
+            state,
+            rates,
+            echo,
+            recall,
+            bot_role,
+            bot_own_id: bot_id,
+            allow_self_anti,
+            cached_undo,
+            badwords: &self.badwords,
+            now_ms,
+        })
+    }
+}
+
+/// Nạp state Anti của nhóm từ store vào bộ nhớ (lần đầu gặp nhóm).
+/// Key store `anti_state:<thread_id>` (xem anti::state).
+async fn ensure_anti_state(rt: &AntiRuntime, router: &Router, thread_id: &str) {
+    if rt.inner.lock().await.states.contains_key(thread_id) {
+        return;
+    }
+    let loaded = match router
+        .thread_store
+        .store
+        .get(&anti::anti_state_key(thread_id))
+        .await
+    {
+        Ok(Some(s)) => anti::from_json_str(&s),
+        _ => anti::AntiState::default(),
+    };
+    rt.inner
+        .lock()
+        .await
+        .states
+        .insert(thread_id.to_string(), loaded);
+}
+
+async fn save_anti_state(
+    rt: &AntiRuntime,
+    router: &Router,
+    thread_id: &str,
+) -> Result<(), String> {
+    let json = {
+        let guard = rt.inner.lock().await;
+        match guard.states.get(thread_id) {
+            Some(state) => anti::to_json_string(state),
+            None => return Ok(()),
+        }
+    };
+    router
+        .thread_store
+        .store
+        .set(&anti::anti_state_key(thread_id), &json)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Đọc gridInfoMap[gid] từ kết quả get_group_info của zalo (bản sao của
+/// `group_info_of` trong router).
+fn group_info_of(value: &Value, gid: &str) -> Option<Value> {
+    value.get("gridInfoMap")?.get(gid).cloned()
+}
+
+/// Vai trò của tài khoản bot trong nhóm — bản sao của `bot_role_of` trong
+/// router (port core/runtime/botGroupKey.js classifyBotGroupRole).
+fn bot_role_of(info: Option<&Value>, bot_uid: &str) -> anti::BotRole {
+    let Some(info) = info else {
+        return anti::BotRole::Unknown;
+    };
+    let creator = info
+        .get("creatorId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let admins = info.get("adminIds").and_then(|v| v.as_array());
+    if !creator.is_empty() && creator == bot_uid {
+        return anti::BotRole::Owner;
+    }
+    if let Some(list) = admins {
+        if list.iter().any(|x| x.as_str() == Some(bot_uid)) {
+            return anti::BotRole::Deputy;
+        }
+    }
+    if !creator.is_empty() && admins.is_some() {
+        return anti::BotRole::Member;
+    }
+    anti::BotRole::Unknown
+}
+
+/// Thông tin nhóm đã cache (5 phút); lỗi thì trả None (caller fail-closed:
+/// không xác minh được role thì pipeline tự bỏ qua bước cần QTV).
+async fn cached_group_info(
+    rt: &AntiRuntime,
+    bot: &ZaloBot,
+    thread_id: &str,
+) -> Option<Value> {
+    {
+        let guard = rt.inner.lock().await;
+        if let Some((v, at)) = guard.group_info.get(thread_id) {
+            if at.elapsed() < GROUP_INFO_TTL {
+                return Some(v.clone());
+            }
+        }
+    }
+    let info = bot
+        .get_group_info(vec![thread_id.to_string()])
+        .await
+        .ok()
+        .and_then(|v| group_info_of(&v, thread_id));
+    let mut guard = rt.inner.lock().await;
+    match &info {
+        Some(v) => {
+            guard
+                .group_info
+                .insert(thread_id.to_string(), (v.clone(), Instant::now()));
+        }
+        None => {
+            guard.group_info.remove(thread_id);
+        }
+    }
+    info
+}
+
+async fn resolve_bot_role(rt: &AntiRuntime, bot: &ZaloBot, thread_id: &str) -> anti::BotRole {
+    {
+        let guard = rt.inner.lock().await;
+        if let Some((role, at)) = guard.roles.get(thread_id) {
+            if at.elapsed() < GROUP_INFO_TTL {
+                return *role;
+            }
+        }
+    }
+    let role = match cached_group_info(rt, bot, thread_id).await {
+        Some(info) => bot_role_of(Some(&info), &bot.uid),
+        None => anti::BotRole::Unknown,
+    };
+    rt.inner
+        .lock()
+        .await
+        .roles
+        .insert(thread_id.to_string(), (role, Instant::now()));
+    role
+}
+
+fn to_send_mentions(mentions: &[NoticeMention]) -> Vec<SendMention> {
+    mentions
+        .iter()
+        .map(|m| SendMention {
+            uid: m.uid.clone(),
+            pos: m.pos as i64,
+            len: m.len as i64,
+        })
+        .collect()
+}
+
+/// Ghi nhớ echo key của tin Anti vừa gửi để khi tin đó dội về qua
+/// self_listen thì pipeline không xử lý lại chính tin của mình.
+async fn remember_echo(rt: &AntiRuntime, thread_id: &str, text: &str, now_ms: u64) {
+    let mut guard = rt.inner.lock().await;
+    guard
+        .echo
+        .remember(thread_id, &serde_json::json!({"content": text}), now_ms);
+}
+
+/// Tải 1 URL về file tạm (cho khôi phục ảnh/file đã thu hồi). Trả đường
+/// dẫn file tạm; caller gửi xong thì xóa.
+async fn download_to_temp(url: &str, hint: &str) -> Result<PathBuf, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("không tạo được HTTP client: {e}"))?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("không tải được {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("tải {url} trả HTTP {}", resp.status().as_u16()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("không đọc được {url}: {e}"))?;
+    if bytes.len() > 50_000_000 {
+        return Err(format!("file {url} quá lớn ({} bytes)", bytes.len()));
+    }
+    let safe_hint: String = hint
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .take(40)
+        .collect();
+    let path = std::env::temp_dir().join(format!(
+        "jt-restore-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        if safe_hint.is_empty() { "file" } else { &safe_hint }
+    ));
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| format!("không ghi được file tạm {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+enum CollectedNotice {
+    Violation(anti::handle::ViolationNoticeData),
+    Nude(anti::handle::NudeNoticeData),
+    Join(anti::handle::JoinNoticeData),
+    Reaction(anti::handle::ReactionNoticeData),
+}
+
+/// Thi hành các [`anti::AntiAction`] theo đúng thứ tự pipeline trả về:
+/// xóa/kick trước (gom report), áp dụng bước dọn state chỉ khi kick ngay
+/// trước đó thành công, rồi mới lưu state + render/gửi notice (notice cần
+/// biết kết quả xóa/kick + lỗi lưu state).
+async fn execute_anti_actions(
+    rt: &AntiRuntime,
+    router: &Router,
+    bot: &ZaloBot,
+    thread_id: &str,
+    actions: Vec<anti::AntiAction>,
+    plan_state_changed: bool,
+    now_ms: u64,
+) -> HashSet<String> {
+    let mut delete = DeleteReport::default();
+    let mut kick = KickReport::default();
+    let mut kicked: HashSet<String> = HashSet::new();
+    let mut last_kick_ok = false;
+    let mut clear_changed = false;
+    let mut notices: Vec<CollectedNotice> = Vec::new();
+    for action in actions {
+        match action {
+            anti::AntiAction::DeleteMessage {
+                thread_id: tid,
+                target,
+                bot_authored,
+            } => {
+                if target.cli_msg_id.is_empty() && target.msg_id.is_empty() {
+                    delete.attempted += 1;
+                    if delete.first_error.is_none() {
+                        delete.first_error = Some("thiếu id tin nhắn để xóa".to_string());
+                    }
+                    continue;
+                }
+                delete.attempted += 1;
+                let res = if bot_authored {
+                    // Tin do bot gửi phải dùng endpoint undo (delete
+                    // upstream từ chối trường hợp này).
+                    bot.undo_message(&tid, &target.cli_msg_id, &target.msg_id, true)
+                        .await
+                        .map(|_| ())
+                } else {
+                    bot.delete_message(
+                        &tid,
+                        &target.cli_msg_id,
+                        &target.msg_id,
+                        &target.uid_from,
+                        true,
+                    )
+                    .await
+                    .map(|_| ())
+                };
+                match res {
+                    Ok(()) => {
+                        delete.deleted += 1;
+                        if bot_authored {
+                            // Đăng ký thu hồi chủ động để anti-recall
+                            // không khôi phục lại chính tin bot vừa thu hồi.
+                            let mut guard = rt.inner.lock().await;
+                            guard
+                                .recall
+                                .remember(&tid, &target.cli_msg_id, now_ms);
+                        }
+                    }
+                    Err(e) => {
+                        if delete.first_error.is_none() {
+                            delete.first_error = Some(e);
+                        }
+                    }
+                }
+            }
+            anti::AntiAction::KickMember {
+                thread_id: tid,
+                user_id,
+            } => {
+                kick.attempted = true;
+                match bot
+                    .remove_user_from_group(vec![user_id.clone()], &tid)
+                    .await
+                {
+                    Ok(resp) if resp.error_members.is_empty() => {
+                        kick.succeeded = true;
+                        last_kick_ok = true;
+                        kicked.insert(user_id.clone());
+                    }
+                    Ok(resp) => {
+                        kick.succeeded = false;
+                        last_kick_ok = false;
+                        kick.error = Some(format!(
+                            "kick lỗi: {}",
+                            resp.error_members.join(", ")
+                        ));
+                    }
+                    Err(e) => {
+                        kick.succeeded = false;
+                        last_kick_ok = false;
+                        kick.error = Some(e);
+                    }
+                }
+            }
+            anti::AntiAction::ClearWarning {
+                warnings_key,
+                user_id,
+            } => {
+                // Chỉ dọn counter khi kick ngay trước đó thành công
+                // (kick lỗi thì giữ counter = 3 để thử lại lần sau).
+                if last_kick_ok {
+                    let mut guard = rt.inner.lock().await;
+                    if let Some(state) = guard.states.get_mut(thread_id) {
+                        anti::clear_warning(state, &warnings_key, &user_id);
+                        clear_changed = true;
+                    }
+                }
+            }
+            anti::AntiAction::ClearJoinRecord { user_id } => {
+                if last_kick_ok {
+                    let mut guard = rt.inner.lock().await;
+                    if let Some(state) = guard.states.get_mut(thread_id) {
+                        anti::clear_join(state, &user_id);
+                        clear_changed = true;
+                    }
+                }
+            }
+            anti::AntiAction::SendText {
+                thread_id: tid,
+                text,
+                mentions,
+            } => {
+                if let Err(e) = bot
+                    .send_message_with_mentions(&tid, &text, &to_send_mentions(&mentions), true)
+                    .await
+                {
+                    println!("[anti] gửi text lỗi: {e}");
+                }
+            }
+            anti::AntiAction::SendViolationNotice { data, .. } => {
+                notices.push(CollectedNotice::Violation(data));
+            }
+            anti::AntiAction::SendNudeNotice { data, .. } => {
+                notices.push(CollectedNotice::Nude(data));
+            }
+            anti::AntiAction::SendJoinNotice { data, .. } => {
+                notices.push(CollectedNotice::Join(data));
+            }
+            anti::AntiAction::SendReactionNotice { data, .. } => {
+                notices.push(CollectedNotice::Reaction(data));
+            }
+            anti::AntiAction::SendRestoreText {
+                thread_id: tid,
+                text,
+            } => match bot.send_message(&tid, &text, true).await {
+                Ok(_) => remember_echo(rt, &tid, &text, now_ms).await,
+                Err(e) => println!("[anti-recall] gửi text khôi phục lỗi: {e}"),
+            },
+            anti::AntiAction::SendRestorePhoto {
+                thread_id: tid,
+                text: _,
+                image_url,
+            } => match download_to_temp(&image_url, "photo").await {
+                Ok(path) => {
+                    let p = path.to_string_lossy().to_string();
+                    if let Err(e) = bot.send_attachment(&tid, &p, true).await {
+                        println!("[anti-recall] gửi ảnh khôi phục lỗi: {e}");
+                    }
+                    let _ = tokio::fs::remove_file(&path).await;
+                }
+                Err(e) => println!("[anti-recall] tải ảnh khôi phục lỗi: {e}"),
+            },
+            anti::AntiAction::SendRestoreVideo {
+                thread_id: tid,
+                video_url,
+                thumbnail_url,
+                duration,
+                width,
+                height,
+            } => {
+                if let Err(e) = bot
+                    .send_video(
+                        &video_url,
+                        thumbnail_url.as_deref().unwrap_or(""),
+                        None,
+                        duration as i64,
+                        width as i64,
+                        height as i64,
+                        &tid,
+                        true,
+                    )
+                    .await
+                {
+                    println!("[anti-recall] gửi video khôi phục lỗi: {e}");
+                }
+            }
+            anti::AntiAction::SendRestoreSticker {
+                thread_id: tid,
+                sticker_id,
+                cate_id,
+                sticker_type,
+            } => {
+                let sid = sticker_id.parse::<i64>().unwrap_or(0);
+                if let Err(e) = bot
+                    .send_sticker(sid, cate_id, sticker_type, &tid, true)
+                    .await
+                {
+                    println!("[anti-recall] gửi sticker khôi phục lỗi: {e}");
+                }
+            }
+            anti::AntiAction::SendRestoreVoice {
+                thread_id: tid,
+                voice_url,
+            } => {
+                if let Err(e) = bot.send_voice(&tid, &voice_url, None, true).await {
+                    println!("[anti-recall] gửi voice khôi phục lỗi: {e}");
+                }
+            }
+            anti::AntiAction::SendRestoreLink {
+                thread_id: tid,
+                text,
+                link,
+            } => {
+                if let Err(e) = bot.send_link(Some(text.as_str()), &link, &tid, true).await {
+                    println!("[anti-recall] gửi link khôi phục lỗi: {e}");
+                }
+            }
+            anti::AntiAction::SendRestoreCard {
+                thread_id: tid,
+                user_id,
+            } => {
+                if let Err(e) = bot.send_card(&user_id, None, &tid, true).await {
+                    println!("[anti-recall] gửi danh thiếp khôi phục lỗi: {e}");
+                }
+            }
+            anti::AntiAction::SendRestoreFile {
+                thread_id: tid,
+                text: _,
+                file_url,
+                file_name_hint,
+            } => match download_to_temp(&file_url, &file_name_hint).await {
+                Ok(path) => {
+                    let p = path.to_string_lossy().to_string();
+                    if let Err(e) = bot.send_attachment(&tid, &p, true).await {
+                        println!("[anti-recall] gửi file khôi phục lỗi: {e}");
+                    }
+                    let _ = tokio::fs::remove_file(&path).await;
+                }
+                Err(e) => println!("[anti-recall] tải file khôi phục lỗi: {e}"),
+            },
+        }
+    }
+    // Lưu state TRƯỚC khi gửi notice (đúng JS: counter lưu trước khi báo).
+    // Lỗi lưu được đưa vào notice để người dùng biết bot chưa kick vì
+    // chưa lưu được cảnh cáo.
+    let persist_error = if plan_state_changed || clear_changed {
+        save_anti_state(rt, router, thread_id).await.err()
+    } else {
+        None
+    };
+    if let Some(e) = &persist_error {
+        println!("[anti] lưu state nhóm {thread_id} lỗi: {e}");
+    }
+    for notice in notices {
+        match notice {
+            CollectedNotice::Violation(mut data) => {
+                data.persist_error = persist_error.clone();
+                let (text, mentions) = render_violation_notice(&data, &delete, &kick);
+                if let Err(e) = bot
+                    .send_message_with_mentions(
+                        thread_id,
+                        &text,
+                        &to_send_mentions(&mentions),
+                        true,
+                    )
+                    .await
+                {
+                    println!("[anti] gửi notice vi phạm lỗi: {e}");
+                } else {
+                    remember_echo(rt, thread_id, &text, now_ms).await;
+                }
+            }
+            CollectedNotice::Nude(mut data) => {
+                data.persist_error = persist_error.clone();
+                data.cleanup_error = persist_error.clone();
+                let (text, mentions) = render_nude_notice(&data, &delete, &kick);
+                if let Err(e) = bot
+                    .send_message_with_mentions(
+                        thread_id,
+                        &text,
+                        &to_send_mentions(&mentions),
+                        true,
+                    )
+                    .await
+                {
+                    println!("[anti] gửi notice nude lỗi: {e}");
+                } else {
+                    remember_echo(rt, thread_id, &text, now_ms).await;
+                }
+            }
+            CollectedNotice::Join(data) => {
+                let text = render_join_notice(&data, &kick);
+                if text.is_empty() {
+                    continue;
+                }
+                if let Err(e) = bot.send_message(thread_id, &text, true).await {
+                    println!("[anti] gửi notice join lỗi: {e}");
+                } else {
+                    remember_echo(rt, thread_id, &text, now_ms).await;
+                }
+            }
+            CollectedNotice::Reaction(data) => {
+                let (text, mentions) = render_reaction_notice(&data, &kick);
+                if text.is_empty() {
+                    continue;
+                }
+                if let Err(e) = bot
+                    .send_message_with_mentions(
+                        thread_id,
+                        &text,
+                        &to_send_mentions(&mentions),
+                        true,
+                    )
+                    .await
+                {
+                    println!("[anti] gửi notice reaction lỗi: {e}");
+                } else {
+                    remember_echo(rt, thread_id, &text, now_ms).await;
+                }
+            }
+        }
+    }
+    kicked
+}
+
+enum AntiContinuation {
+    Url(anti::PendingUrlScan),
+    Ai(anti::PendingAiCheck),
+    Qr(anti::PendingQrDecode),
+}
+
+/// Chạy pipeline Anti thật cho 1 sự kiện (tin nhắn / reaction / join /
+/// undo): plan → các bước tiếp tục (quét URL bằng Zalo scanURL, kiểm duyệt
+/// ảnh bằng OpenAI Moderations, giải mã QR) → thi hành actions.
+/// Chỉ gọi khi nhóm đã bật bot; cờ liên quan tắt hết thì trả ngay.
+#[allow(clippy::too_many_arguments)]
+async fn enforce_anti(
+    rt: &AntiRuntime,
+    router: &Router,
+    bot: &ZaloBot,
+    thread_id: &str,
+    event_type: anti::AntiEventType,
+    event: Value,
+    flags: &anti::AntiFlags,
+    allow_self_anti: bool,
+    cached_undo: Option<Value>,
+    now_ms: u64,
+) -> HashSet<String> {
+    if !flags.any_relevant(event_type) {
+        return HashSet::new();
+    }
+    let bot_role = resolve_bot_role(rt, bot, thread_id).await;
+    ensure_anti_state(rt, router, thread_id).await;
+    let mut outcome = rt
+        .with_input(
+            thread_id,
+            event_type,
+            &event,
+            true,
+            flags,
+            bot_role,
+            &bot.uid,
+            allow_self_anti,
+            cached_undo.as_ref(),
+            now_ms,
+            anti::plan_anti_event,
+        )
+        .await;
+    // Vòng tiếp tục: plan có thể dừng ở bước cần dịch vụ ngoài (tối đa 4
+    // vòng; bước nào lỗi thì đi tiếp như JS khi AI/QR lỗi — không chặn
+    // các bước sau).
+    for _ in 0..4 {
+        let cont = match &outcome {
+            anti::AntiOutcome::NeedUrlScan(p) => Some(AntiContinuation::Url(p.clone())),
+            anti::AntiOutcome::NeedAiCheck(p) => Some(AntiContinuation::Ai(p.clone())),
+            anti::AntiOutcome::NeedQrDecode(p) => Some(AntiContinuation::Qr(p.clone())),
+            _ => None,
+        };
+        let Some(cont) = cont else {
+            break;
+        };
+        outcome = match cont {
+            AntiContinuation::Url(pending) => {
+                let mut unsafe_url: Option<String> = None;
+                for url in &pending.urls {
+                    match bot.scan_url(url).await {
+                        Ok(resp) => {
+                            if anti::url_scan::scan_result_is_unsafe(&resp) {
+                                unsafe_url = Some(url.clone());
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            println!(
+                                "[anti] scanURL lỗi cho {url}: {e} — coi như an toàn để pipeline tiếp tục"
+                            );
+                        }
+                    }
+                }
+                rt.with_input(
+                    thread_id,
+                    event_type,
+                    &event,
+                    true,
+                    flags,
+                    bot_role,
+                    &bot.uid,
+                    allow_self_anti,
+                    cached_undo.as_ref(),
+                    now_ms,
+                    |input| anti::apply_url_scan(input, pending, unsafe_url),
+                )
+                .await
+            }
+            AntiContinuation::Ai(pending) => {
+                let (explicit, score) = match anti::AiCheckConfig::from_env() {
+                    Ok(ai_cfg) => match anti::moderate_image_url(&pending.image_url, &ai_cfg)
+                        .await
+                    {
+                        Ok(v) => (v.explicit, v.score),
+                        Err(e) => {
+                            println!(
+                                "[anti] kiểm duyệt ảnh lỗi: {e} — coi như không vi phạm để pipeline tiếp tục"
+                            );
+                            (false, 0.0)
+                        }
+                    },
+                    // Không có key AI: như JS khi AI lỗi — đi tiếp.
+                    Err(_) => (false, 0.0),
+                };
+                rt.with_input(
+                    thread_id,
+                    event_type,
+                    &event,
+                    true,
+                    flags,
+                    bot_role,
+                    &bot.uid,
+                    allow_self_anti,
+                    cached_undo.as_ref(),
+                    now_ms,
+                    |input| anti::apply_ai_verdict(input, pending, explicit, score),
+                )
+                .await
+            }
+            AntiContinuation::Qr(pending) => {
+                let found = anti::image_contains_qr(
+                    &pending.image_url,
+                    &anti::QrScanConfig::default(),
+                )
+                .await
+                .unwrap_or(false);
+                rt.with_input(
+                    thread_id,
+                    event_type,
+                    &event,
+                    true,
+                    flags,
+                    bot_role,
+                    &bot.uid,
+                    allow_self_anti,
+                    cached_undo.as_ref(),
+                    now_ms,
+                    |input| anti::apply_qr_verdict(input, pending, found),
+                )
+                .await
+            }
+        };
+    }
+    match outcome {
+        anti::AntiOutcome::Ignore { state_changed, .. } => {
+            if state_changed {
+                if let Err(e) = save_anti_state(rt, router, thread_id).await {
+                    println!("[anti] lưu state nhóm {thread_id} lỗi: {e}");
+                }
+            }
+            HashSet::new()
+        }
+        anti::AntiOutcome::Actions {
+            actions,
+            state_changed,
+        } => {
+            execute_anti_actions(rt, router, bot, thread_id, actions, state_changed, now_ms)
+                .await
+        }
+        anti::AntiOutcome::Observed { rule } => {
+            tracing::info!(target: "anti", group = %thread_id, %rule, "Tin nhắn khớp quy tắc Anti (observe)");
+            HashSet::new()
+        }
+        anti::AntiOutcome::NeedUrlScan(_)
+        | anti::AntiOutcome::NeedAiCheck(_)
+        | anti::AntiOutcome::NeedQrDecode(_) => {
+            println!(
+                "[anti] pipeline nhóm {thread_id} còn dở dang sau nhiều vòng tiếp tục — bỏ qua"
+            );
+            HashSet::new()
+        }
+    }
+}
+
+/// Tin gốc giữ trong bộ nhớ cho anti-recall: tra theo (nhóm, cliMsgId),
+/// giới hạn [`RECENT_CAP`] tin (FIFO).
+struct RecentMap {
+    map: HashMap<(String, String), Value>,
+    order: VecDeque<(String, String)>,
+}
+
+impl RecentMap {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, thread_id: &str, cli_msg_id: &str, value: Value) {
+        let key = (thread_id.to_string(), cli_msg_id.to_string());
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, value);
+        while self.order.len() > RECENT_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+    }
+
+    fn get(&self, thread_id: &str, cli_msg_id: &str) -> Option<&Value> {
+        self.map
+            .get(&(thread_id.to_string(), cli_msg_id.to_string()))
+    }
+}
+
+/// Sự kiện nhóm join/leave: event có `data.updateMembers` (mảng) và
+/// `type` là "join"/"leave" (ở top-level hoặc trong data, như shape mà
+/// pipeline anti-join dùng: `{threadId, type: "join", data:
+/// {updateMembers: [{id, dName}]}}`). Trả (thread_id, kind, members).
+fn parse_group_event(raw: &Value) -> Option<(String, String, Vec<(String, String)>)> {
+    let data = raw.get("data").unwrap_or(raw);
+    let members = data.get("updateMembers")?.as_array()?;
+    if members.is_empty() {
+        return None;
+    }
+    let kind = raw
+        .get("type")
+        .and_then(|v| v.as_str())
+        .or_else(|| data.get("type").and_then(|v| v.as_str()))
+        .unwrap_or("join")
+        .to_ascii_lowercase();
+    if kind != "join" && kind != "leave" {
+        return None;
+    }
+    let thread_id = raw
+        .get("threadId")
+        .and_then(value_to_string)
+        .or_else(|| data.get("threadId").and_then(value_to_string))
+        .or_else(|| data.get("idTo").and_then(value_to_string))?;
+    let members = members
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(value_to_string)?;
+            let name = m
+                .get("dName")
+                .and_then(|v| v.as_str())
+                .or_else(|| m.get("name").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            Some((id, name))
+        })
+        .collect::<Vec<_>>();
+    if members.is_empty() {
+        return None;
+    }
+    Some((thread_id, kind, members))
+}
+
+/// Xử lý 1 sự kiện join/leave: anti-join trước (kick khi tái tham gia
+/// nhiều lần), rồi chào/tạm biệt từng thành viên (trừ bot và người vừa
+/// bị anti-join kick).
+#[allow(clippy::too_many_arguments)]
+async fn handle_group_event(
+    rt: &AntiRuntime,
+    router: &Router,
+    bot: &ZaloBot,
+    thread_id: &str,
+    kind: &str,
+    members: &[(String, String)],
+    settings: GroupSettings,
+    allow_self_anti: bool,
+    now_ms: u64,
+) {
+    if !settings.bot_enabled {
+        return;
+    }
+    let mut kicked: HashSet<String> = HashSet::new();
+    if kind == "join" {
+        let event = serde_json::json!({
+            "threadId": thread_id,
+            "type": "join",
+            "data": { "updateMembers": members.iter().map(|(id, name)| serde_json::json!({"id": id, "dName": name})).collect::<Vec<_>>() },
+        });
+        let kicked_now = enforce_anti(
+            rt,
+            router,
+            bot,
+            thread_id,
+            anti::AntiEventType::GroupJoin,
+            event,
+            &settings.flags,
+            allow_self_anti,
+            None,
+            now_ms,
+        )
+        .await;
+        kicked.extend(kicked_now);
+    }
+    let goodbye = kind == "leave";
+    let enabled = if goodbye { settings.bye } else { settings.welcome };
+    if !enabled {
+        return;
+    }
+    for (uid, name) in members {
+        if uid.is_empty() || uid == &bot.uid || kicked.contains(uid) {
+            continue;
+        }
+        let (text, mention) = make_personal_message(uid, name, goodbye);
+        let mentions: Vec<SendMention> = match &mention {
+            Some((pos, u)) => vec![SendMention {
+                uid: u.clone(),
+                pos: *pos as i64,
+                len: 2,
+            }],
+            None => vec![],
+        };
+        if let Err(e) = bot
+            .send_message_with_mentions(thread_id, &text, &mentions, true)
+            .await
+        {
+            println!(
+                "[welcome] gửi {} lỗi: {e}",
+                if goodbye { "bye" } else { "welcome" }
+            );
+        }
+    }
+}
+
+/// Xử lý 1 lần thu hồi tin nhắn: tra tin gốc trong map bộ nhớ rồi chạy
+/// pipeline anti-undo (khôi phục nội dung nếu anti_undo đang bật).
+async fn handle_recall(
+    rt: &AntiRuntime,
+    router: &Router,
+    bot: &ZaloBot,
+    recent: &Arc<Mutex<RecentMap>>,
+    recall: zalo::RecallInfo,
+    settings: GroupSettings,
+    allow_self_anti: bool,
+    now_ms: u64,
+) {
+    if !settings.bot_enabled || !settings.flags.anti_undo {
+        return;
+    }
+    let Some(cli) = recall.cli_msg_id.clone() else {
+        return;
+    };
+    let cached = recent
+        .lock()
+        .unwrap()
+        .get(&recall.thread_id, &cli)
+        .cloned();
+    let event = serde_json::json!({
+        "threadId": recall.thread_id,
+        "isSelf": recall.uid_from == bot.uid,
+        "data": {
+            "uidFrom": recall.uid_from,
+            "content": {"cliMsgId": cli, "msgId": recall.msg_id.clone().unwrap_or_default()},
+            "ts": now_ms,
+        },
+    });
+    enforce_anti(
+        rt,
+        router,
+        bot,
+        &recall.thread_id,
+        anti::AntiEventType::Undo,
+        event,
+        &settings.flags,
+        allow_self_anti,
+        cached,
+        now_ms,
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Autodown — pipeline tải link trong tin thường (state sống xuyên suốt
+// tiến trình, như doc của AutodownEventState).
+// ---------------------------------------------------------------------------
+
+struct AutodownHandle {
+    state: tokio::sync::Mutex<AutodownEventState>,
+    http: reqwest::Client,
+    media_cache: Arc<MediaCache>,
+    allowed_hosts: Vec<String>,
+    tiktok_api_url: String,
+    facebook_cookies: String,
+}
+
+fn cmd_autodown_config(cfg: &config::AutodownConfig) -> commands::autocmds::AutodownConfig {
+    commands::autocmds::AutodownConfig {
+        enabled: cfg.enabled,
+        rate_limit_max: cfg.rate_limit_max,
+        rate_limit_window_ms: cfg.rate_limit_window_ms,
+        circuit_fail_threshold: cfg.circuit_fail_threshold,
+        circuit_cooldown_ms: cfg.circuit_cooldown_ms,
+        url_dedup_ttl_ms: cfg.url_dedup_ttl_ms,
+        cache_ttl_ms: cfg.cache_ttl_ms,
+        max_concurrent_downloads: cfg.max_concurrent_downloads,
+        max_video_mb: cfg.max_video_mb,
+    }
+}
+
+async fn run_autodown(
+    handle: &AutodownHandle,
+    bot: &ZaloBot,
+    thread_id: &str,
+    text: &str,
+    prefix: &str,
+) {
+    let steps = {
+        let mut state = handle.state.lock().await;
+        let ctx = AutodownEventCtx {
+            http: &handle.http,
+            media_cache: &handle.media_cache,
+            allowed_hosts: &handle.allowed_hosts,
+            tiktok_api_url: &handle.tiktok_api_url,
+            facebook_cookies: &handle.facebook_cookies,
+            prefix,
+        };
+        autodown_handle_event(&mut state, &ctx, text, thread_id, true, true).await
+    };
+    for step in steps {
+        match step {
+            AutodownStep::Ignore => {}
+            AutodownStep::Reply(text) => {
+                if let Err(e) = bot.send_message(thread_id, &text, true).await {
+                    println!("[autodown] gửi lỗi: {e}");
+                }
+            }
+            AutodownStep::SendMedia {
+                text,
+                file,
+                temp_dir,
+            } => {
+                if !text.is_empty() {
+                    if let Err(e) = bot.send_message(thread_id, &text, true).await {
+                        println!("[autodown] gửi caption lỗi: {e}");
+                    }
+                }
+                let path = file.to_string_lossy().to_string();
+                if let Err(e) = bot.send_attachment(thread_id, &path, true).await {
+                    println!("[autodown] gửi media lỗi: {e}");
+                }
+                cleanup_temp_dir(&temp_dir);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Autokick — kiểm tra từ cấm cho tin thường.
+// ---------------------------------------------------------------------------
+
+fn autokick_persist_value(
+    config: &AutoKickConfig,
+    violations: &HashMap<String, u32>,
+) -> Value {
+    let mut cfg = config.clone();
+    cfg.violations = violations.clone();
+    cfg.to_value()
+}
+
+async fn run_autokick(
+    router: &Router,
+    bot: &ZaloBot,
+    thread_id: &str,
+    uid_from: &str,
+    display_name: &str,
+    config: AutoKickConfig,
+    action: AutoKickEventAction,
+) {
+    match action {
+        AutoKickEventAction::NoAction => {}
+        AutoKickEventAction::Warn {
+            word,
+            warnings,
+            violations,
+        } => {
+            let text = autokick_warn_text(display_name, &word, warnings);
+            if let Err(e) = bot.send_message(thread_id, &text, true).await {
+                println!("[autokick] gửi cảnh cáo lỗi: {e}");
+            }
+            if let Err(e) = save_raw_thread_key(
+                router,
+                thread_id,
+                "auto_kick",
+                autokick_persist_value(&config, &violations),
+            )
+            .await
+            {
+                println!("[autokick] lưu violations lỗi: {e}");
+            }
+        }
+        AutoKickEventAction::Kick { word, violations } => {
+            match bot
+                .remove_user_from_group(vec![uid_from.to_string()], thread_id)
+                .await
+            {
+                Ok(resp) if resp.error_members.is_empty() => {
+                    let text = autokick_kick_text(display_name, &word);
+                    if let Err(e) = bot.send_message(thread_id, &text, true).await {
+                        println!("[autokick] gửi thông báo kick lỗi: {e}");
+                    }
+                }
+                Ok(resp) => {
+                    let text = autokick_kick_failed_text(
+                        display_name,
+                        &format!("kick lỗi: {}", resp.error_members.join(", ")),
+                    );
+                    if let Err(e) = bot.send_message(thread_id, &text, true).await {
+                        println!("[autokick] gửi thông báo kick lỗi: {e}");
+                    }
+                }
+                Err(e) => {
+                    let text = autokick_kick_failed_text(display_name, &e);
+                    if let Err(e) = bot.send_message(thread_id, &text, true).await {
+                        println!("[autokick] gửi thông báo kick lỗi: {e}");
+                    }
+                }
+            }
+            if let Err(e) = save_raw_thread_key(
+                router,
+                thread_id,
+                "auto_kick",
+                autokick_persist_value(&config, &violations),
+            )
+            .await
+            {
+                println!("[autokick] lưu violations lỗi: {e}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache tin nhắn — worker message-cache (binary riêng) + map bộ nhớ.
+// ---------------------------------------------------------------------------
+
+/// Đường dẫn binary message-cache: env JT_MESSAGE_CACHE_BIN → cạnh binary
+/// john-tran (Docker build copy kèm, xem Dockerfile) → tên trên PATH
+/// (cargo build --workspace cũng đặt ở target/<profile>/message-cache).
+/// Trả (đường dẫn, có tồn tại cạnh binary không) để log rõ khi thiếu.
+fn resolve_message_cache_bin() -> PathBuf {
+    if let Ok(v) = std::env::var("JT_MESSAGE_CACHE_BIN") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v.trim());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join("message-cache");
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from("message-cache")
+}
+
+/// Giá trị upsert cho 1 tin: event đã expand (đủ msgId/cliMsgId/uidFrom/
+/// threadId/timestamp để query của /delmsg lọc được). Key duy nhất theo
+/// (nhóm, cliMsgId/msgId). Tin không có id nào thì bỏ qua (không tra cứu
+/// được cũng không xóa được).
+fn cache_value_for(
+    event: &ListenerEvent,
+    thread_id: &str,
+    now_ms: i64,
+) -> Option<(String, Value)> {
+    let raw = match event {
+        ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
+        _ => return None,
+    };
+    let data = raw.get("data")?;
+    if !data.is_object() {
+        return None;
+    }
+    let cli = data.get("cliMsgId").and_then(value_to_string);
+    let msg = data.get("msgId").and_then(value_to_string);
+    let key_id = cli.as_ref().or(msg.as_ref())?;
+    let mut value = raw.clone();
+    // Query của /delmsg lọc theo cửa sổ [since, now] — tin không có
+    // timestamp sẽ có timestamp_ms = 0 và bị loại, nên bù timestamp lúc
+    // nhận khi frame không mang theo.
+    if value.pointer("/data/timestamp").is_none() && value.pointer("/data/ts").is_none() {
+        value["data"]["timestamp"] = serde_json::json!(now_ms);
+    }
+    Some((format!("{thread_id}:{key_id}"), value))
+}
+
+/// Giá trị tin gốc cho anti-recall (cached_undo): data của tin + threadId
+/// (shape mà undo_flow đọc: threadId/uidFrom/dName/msgType/content/
+/// timestamp ở top-level).
+fn cached_undo_value(raw: &Value, thread_id: &str, now_ms: i64) -> Option<Value> {
+    let data = raw.get("data")?;
+    if !data.is_object() {
+        return None;
+    }
+    let mut cached = data.clone();
+    cached["threadId"] = serde_json::json!(thread_id);
+    if cached.get("timestamp").is_none() && cached.get("ts").is_none() {
+        cached["timestamp"] = serde_json::json!(now_ms);
+    }
+    Some(cached)
+}
+
+// ---------------------------------------------------------------------------
+// Vòng listen chính
+// ---------------------------------------------------------------------------
+
+/// Tên hiển thị của người gửi (cho autokick) — lấy từ data.dName /
+/// displayName / senderName, fallback uid.
+fn display_name_of(raw: &Value, uid_from: &str) -> String {
+    let data = raw.get("data").unwrap_or(raw);
+    data.get("dName")
+        .or_else(|| data.get("displayName"))
+        .or_else(|| data.get("senderName"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(uid_from)
+        .to_string()
+}
+
 /// Chạy vòng listen cho tới khi cần thoát (SIGINT/SIGTERM hoặc
 /// 3 lần fail liên tiếp). Caller (main) dọn dẹp rồi exit(2) như cũ.
 /// `panel` nhận số liệu tin/lệnh/lỗi + tin gần đây + log cho panel
 /// (chỉ đếm trong bộ nhớ, không chặn đường trả lời).
+///
+/// Nối dây các pipeline mới (audit batch listen):
+/// - dedup 5000 tin / 30 phút (1.1), worker theo nhóm + prefix riêng
+///   cache 60s (1.4), pipeline anti thật (1.5), cache tin nhắn cho
+///   /delmsg + anti-recall (2.3), autodown (2.6-phần listen), autokick
+///   (2.12), join/leave/recall (3.1/3.2/3.3).
+/// Anti/autodown/autokick/recall/join chạy trong task con (spawn) để
+/// vòng nhận event không bị chặn bởi gọi mạng (scan URL, kiểm duyệt
+/// AI, tải file); state dùng chung qua Arc + Mutex trong AntiRuntime.
 pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::PanelState>) {
     let cfg = router.config.clone();
     if router.load_observation_settings().await.is_err() {
@@ -301,8 +1963,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     let audit_clock = Instant::now();
     let mut consecutive_failures = 0u32;
     let mut last_event = Instant::now();
-    let mut processed = HashSet::new();
-    let mut insertion_order = VecDeque::new();
+    let mut dedup = DedupCache::new();
     // Đếm topchat trong bộ nhớ (port phần "pending" của JS
     // topchatCounter): tin nhóm đã qua dedup chỉ cộng vào RAM, tick
     // dưới đây flush gộp vào ThreadStore — KHÔNG ghi store theo từng
@@ -311,8 +1972,29 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     let topchat_pending: Arc<Mutex<TopchatPending>> =
         Arc::new(Mutex::new(TopchatPending::new()));
     let mut workers: HashMap<String, mpsc::UnboundedSender<Job>> = HashMap::new();
-    let mut flush_tick =
-        tokio::time::interval(Duration::from_millis(topchat_flush_ms()));
+    let mut last_seen: HashMap<String, Instant> = HashMap::new();
+    let settings = Arc::new(SettingsCache::new(cfg.prefix.clone()));
+    let anti_rt = Arc::new(AntiRuntime::new());
+    let recent: Arc<Mutex<RecentMap>> = Arc::new(Mutex::new(RecentMap::new()));
+    let cache_client: Arc<Mutex<MessageCacheClient>> = Arc::new(Mutex::new(
+        MessageCacheClient::new(resolve_message_cache_bin(), "data/message_cache.json"),
+    ));
+    let mut cache_pending: Vec<(String, Value)> = Vec::new();
+    let last_cache_error: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let autodown = Arc::new(AutodownHandle {
+        state: tokio::sync::Mutex::new(AutodownEventState::new(cmd_autodown_config(
+            &cfg.autodown,
+        ))),
+        http: reqwest::Client::new(),
+        media_cache: Arc::new(MediaCache::new(MediaCache::default_root())),
+        allowed_hosts: cfg.privacy.allowed_hosts.clone(),
+        tiktok_api_url: cfg.services.tiktok_api_url.clone(),
+        facebook_cookies: cfg.media.facebook_cookies.clone(),
+    });
+    let allow_self_anti = cfg.allow_self_anti;
+    let mut flush_tick = tokio::time::interval(Duration::from_millis(topchat_flush_ms()));
+    let mut cache_flush_tick = tokio::time::interval(CACHE_FLUSH_INTERVAL);
+    let mut cleanup_tick = tokio::time::interval(WORKER_CLEANUP_INTERVAL);
 
     'outer: loop {
         let mut rx = match bot.listen().await {
@@ -368,6 +2050,40 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                         });
                     }
                 }
+                _ = cache_flush_tick.tick() => {
+                    // 2.3: đẩy batch tin chờ vào worker message-cache
+                    // rồi flush snapshot ra đĩa — chạy trong
+                    // spawn_blocking vì client IPC là blocking; lỗi
+                    // log tối đa 1 lần/phút.
+                    if !cache_pending.is_empty() {
+                        let batch = std::mem::take(&mut cache_pending);
+                        let client2 = cache_client.clone();
+                        let last_err2 = last_cache_error.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let mut client = client2.lock().unwrap();
+                            let res = client
+                                .upsert(&batch)
+                                .and_then(|()| client.flush().map(|_| ()));
+                            if let Err(e) = res {
+                                let mut slot = last_err2.lock().unwrap();
+                                let now = Instant::now();
+                                let due = slot
+                                    .map(|at| now.duration_since(at) >= CACHE_ERROR_LOG_INTERVAL)
+                                    .unwrap_or(true);
+                                if due {
+                                    println!("[cache] upsert/flush tin nhắn lỗi: {e}");
+                                    *slot = Some(now);
+                                }
+                            }
+                        });
+                    }
+                }
+                _ = cleanup_tick.tick() => {
+                    let removed = prune_idle_workers(&mut workers, &mut last_seen, Instant::now());
+                    if removed > 0 {
+                        println!("[listen] dọn {removed} worker nhóm im lặng");
+                    }
+                }
                 event = rx.recv() => {
                     let Some(event) = event else {
                         println!("[listen] WebSocket đóng, kết nối lại...");
@@ -395,6 +2111,48 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                             println!("[listen] Lỗi: {msg}");
                             panel.push_log(&format!("[listen] Lỗi: {msg}"));
                         }
+                        ListenerEvent::Reaction(v) => {
+                            got_event = true;
+                            // 1.5 (anti-reaction): event reaction mang
+                            // threadId ở top-level hoặc trong data —
+                            // trích best-effort; thiếu thì bỏ qua.
+                            if let Some(tid) = v
+                                .get("threadId")
+                                .and_then(value_to_string)
+                                .or_else(|| v.pointer("/data/threadId").and_then(value_to_string))
+                            {
+                                let rt2 = anti_rt.clone();
+                                let router2 = router.clone();
+                                let bot2 = bot.clone();
+                                let settings2 = settings.clone();
+                                let mut event_value = v.clone();
+                                if event_value.is_object()
+                                    && event_value.get("threadId").is_none()
+                                {
+                                    event_value["threadId"] =
+                                        serde_json::json!(tid.clone());
+                                }
+                                tokio::spawn(async move {
+                                    let gs = settings2.get(&router2, &tid).await;
+                                    if !gs.bot_enabled || !gs.flags.anti_reaction {
+                                        return;
+                                    }
+                                    enforce_anti(
+                                        &rt2,
+                                        &router2,
+                                        &bot2,
+                                        &tid,
+                                        anti::AntiEventType::Reaction,
+                                        event_value,
+                                        &gs.flags,
+                                        allow_self_anti,
+                                        None,
+                                        now_ms(),
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
                         message @ (ListenerEvent::Message(_)
                         | ListenerEvent::GroupMessage(_)) => {
                             got_event = true;
@@ -407,6 +2165,63 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                 println!("[listen] event tới nhưng không tách được tin nào");
                             }
                             for event in expanded {
+                                // 3.3 (recall): event thu hồi không phải
+                                // tin mới — parse_message_event trả None
+                                // cho dạng này nên kiểm tra TRƯỚC khi
+                                // parse tin thường.
+                                if let Some(recall) = parse_recall_event(&event) {
+                                    let rt2 = anti_rt.clone();
+                                    let router2 = router.clone();
+                                    let bot2 = bot.clone();
+                                    let recent2 = recent.clone();
+                                    let settings2 = settings.clone();
+                                    let thread_id = recall.thread_id.clone();
+                                    tokio::spawn(async move {
+                                        let gs =
+                                            settings2.get(&router2, &thread_id).await;
+                                        handle_recall(
+                                            &rt2,
+                                            &router2,
+                                            &bot2,
+                                            &recent2,
+                                            recall,
+                                            gs,
+                                            allow_self_anti,
+                                            now_ms(),
+                                        )
+                                        .await;
+                                    });
+                                    continue;
+                                }
+                                let raw = match &event {
+                                    ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
+                                    _ => continue,
+                                };
+                                // 3.1 (join/leave): event cập nhật thành
+                                // viên cũng không phải tin nhắn — kiểm
+                                // tra trước khi parse tin thường.
+                                if let Some((gid, kind, members)) = parse_group_event(raw) {
+                                    let rt2 = anti_rt.clone();
+                                    let router2 = router.clone();
+                                    let bot2 = bot.clone();
+                                    let settings2 = settings.clone();
+                                    tokio::spawn(async move {
+                                        let gs = settings2.get(&router2, &gid).await;
+                                        handle_group_event(
+                                            &rt2,
+                                            &router2,
+                                            &bot2,
+                                            &gid,
+                                            &kind,
+                                            &members,
+                                            gs,
+                                            allow_self_anti,
+                                            now_ms(),
+                                        )
+                                        .await;
+                                    });
+                                    continue;
+                                }
                                 let Some((thread_id, uid_from, text, is_group, cli_msg_id)) =
                                     parse_message_event(&event) else {
                                     // Parse rớt = shape frame lạ — in keys để
@@ -428,15 +2243,31 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     );
                                     continue;
                                 }
-                                if let Some(id) = message_id(raw, &uid_from, cli_msg_id) {
-                                    let key = (is_group, thread_id.clone(), id);
-                                    if !processed.insert(key.clone()) {
+                                // 1.1 (dedup 5000 tin / 30 phút).
+                                if let Some(id) = message_id(raw, &uid_from, cli_msg_id.clone()) {
+                                    if !dedup.insert((is_group, thread_id.clone(), id), Instant::now()) {
                                         tracing::debug!(target: "listen", thread = %thread_id, "bỏ qua tin trùng (dedup)");
                                         continue;
                                     }
-                                    insertion_order.push_back(key);
-                                    if insertion_order.len() > 1000 {
-                                        processed.remove(&insertion_order.pop_front().unwrap());
+                                }
+                                // 2.3 (cache tin nhắn): upsert vào worker
+                                // message-cache (flush gộp mỗi 30s) +
+                                // map bộ nhớ cho anti-recall.
+                                let now_ms_now = now_ms();
+                                if let Some((key, value)) =
+                                    cache_value_for(&event, &thread_id, now_ms_now as i64)
+                                {
+                                    cache_pending.push((key, value));
+                                }
+                                if is_group {
+                                    if let Some(cli) = &cli_msg_id {
+                                        if let Some(cached) = cached_undo_value(
+                                            raw,
+                                            &thread_id,
+                                            now_ms_now as i64,
+                                        ) {
+                                            recent.lock().unwrap().insert(&thread_id, cli, cached);
+                                        }
                                     }
                                 }
                                 // Đếm cho panel: mọi tin đã qua dedup
@@ -470,6 +2301,44 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         tracing::info!(target: "anti", mode = "observe", group = %thread_id, %rule, "Tin nhắn khớp quy tắc Anti");
                                     }
                                 }
+                                // Thiết lập nhóm (cache 60s) — dùng chung
+                                // cho anti, autodown, autokick; nhóm chưa
+                                // bật bot thì các pipeline đó tự bỏ qua.
+                                let group_settings = if is_group {
+                                    Some(settings.get(&router, &thread_id).await)
+                                } else {
+                                    None
+                                };
+                                // 1.5 (pipeline anti thật): chạy trong
+                                // task con để vòng nhận event không chờ
+                                // scan URL / kiểm duyệt AI / giải mã QR.
+                                if is_group {
+                                    if let Some(gs) = &group_settings {
+                                        if gs.bot_enabled {
+                                            let rt2 = anti_rt.clone();
+                                            let router2 = router.clone();
+                                            let bot2 = bot.clone();
+                                            let event2 = raw.clone();
+                                            let flags2 = gs.flags.clone();
+                                            let tid2 = thread_id.clone();
+                                            tokio::spawn(async move {
+                                                enforce_anti(
+                                                    &rt2,
+                                                    &router2,
+                                                    &bot2,
+                                                    &tid2,
+                                                    anti::AntiEventType::Message,
+                                                    event2,
+                                                    &flags2,
+                                                    allow_self_anti,
+                                                    None,
+                                                    now_ms(),
+                                                )
+                                                .await;
+                                            });
+                                        }
+                                    }
+                                }
                                 // Bỏ qua chat riêng nếu tắt.
                                 if !is_group && !cfg.allow_private_command {
                                     continue;
@@ -483,12 +2352,56 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                 if text_trim.is_empty() {
                                     continue;
                                 }
+                                // 2.6 (autodown) + 2.12 (autokick): chỉ
+                                // tin thường trong nhóm đã bật bot; chạy
+                                // trong task con (autodown tải file).
+                                if is_group {
+                                    if let Some(gs) = &group_settings {
+                                        if gs.bot_enabled {
+                                            if gs.autodown_enabled {
+                                                let ad2 = autodown.clone();
+                                                let bot2 = bot.clone();
+                                                let tid2 = thread_id.clone();
+                                                let text2 = text_trim.clone();
+                                                let prefix2 = gs.prefix.clone();
+                                                tokio::spawn(async move {
+                                                    run_autodown(&ad2, &bot2, &tid2, &text2, &prefix2).await;
+                                                });
+                                            }
+                                            if gs.auto_kick.enabled {
+                                                let action = autokick_event_action(
+                                                    &gs.auto_kick,
+                                                    &uid_from,
+                                                    &text_trim,
+                                                );
+                                                if !matches!(action, AutoKickEventAction::NoAction)
+                                                {
+                                                    let router2 = router.clone();
+                                                    let bot2 = bot.clone();
+                                                    let tid2 = thread_id.clone();
+                                                    let uid2 = uid_from.clone();
+                                                    let name2 =
+                                                        display_name_of(raw, &uid_from);
+                                                    let cfg2 = gs.auto_kick.clone();
+                                                    tokio::spawn(async move {
+                                                        run_autokick(
+                                                            &router2, &bot2, &tid2, &uid2,
+                                                            &name2, cfg2, action,
+                                                        )
+                                                        .await;
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 // Rút mentions / quote / quoted_uid 1 lần từ
                                 // event thô (parseQuote + extractMentions của
                                 // JS: commands::parse_event_fields).
                                 let event_fields: EventFields = commands::parse_event_fields(raw, &text);
                                 enqueue_job(
                                     &mut workers,
+                                    &mut last_seen,
                                     Job {
                                         thread_id,
                                         is_group,
@@ -500,6 +2413,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     &router,
                                     &bot,
                                     &panel,
+                                    &settings,
                                     &cfg.prefix,
                                 );
                             }
@@ -530,10 +2444,22 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
         println!("[listen] Kết nối lại sau {delay}ms...");
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
+    // Flush nốt tin nhắn chờ vào cache trước khi dừng (best-effort).
+    if !cache_pending.is_empty() {
+        let batch = std::mem::take(&mut cache_pending);
+        let client2 = cache_client.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut client = client2.lock().unwrap();
+            let _ = client.upsert(&batch);
+            let _ = client.flush();
+        })
+        .await;
+    }
     // Dừng listener đang giữ — chỉ gọi khi shutdown thật (vòng lặp đã
     // thoát do SIGINT/SIGTERM hoặc 3 lần fail liên tiếp).
     bot.stop_listen().await;
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,6 +2487,139 @@ mod tests {
             (!is_self_message(&raw, &sender, "bot")).then_some(sender)
         }).collect();
         assert_eq!(senders, ["user"]);
+    }
+
+    #[test]
+    fn dedup_rejects_replay_within_ttl() {
+        let mut cache = DedupCache::new();
+        let now = Instant::now();
+        let key = (
+            true,
+            "g1".to_string(),
+            MessageId::Server("m1".to_string()),
+        );
+        assert!(cache.insert(key.clone(), now));
+        assert!(!cache.insert(key.clone(), now));
+        // Tin khác nhóm / khác id vẫn là tin mới.
+        assert!(cache.insert(
+            (true, "g2".to_string(), MessageId::Server("m1".to_string())),
+            now
+        ));
+    }
+
+    #[test]
+    fn dedup_evicts_oldest_after_cap() {
+        let mut cache = DedupCache::new();
+        let now = Instant::now();
+        for i in 0..DEDUP_CAP {
+            assert!(cache.insert(
+                (true, "g1".to_string(), MessageId::Server(format!("m{i}"))),
+                now
+            ));
+        }
+        // Vượt cap: tin cũ nhất bị đẩy ra, gửi lại thì coi như mới.
+        assert!(cache.insert(
+            (true, "g1".to_string(), MessageId::Server("m-new".to_string())),
+            now
+        ));
+        assert!(cache.insert(
+            (true, "g1".to_string(), MessageId::Server("m0".to_string())),
+            now
+        ));
+    }
+
+    #[test]
+    fn dedup_expires_after_ttl() {
+        let mut cache = DedupCache::new();
+        let now = Instant::now();
+        let key = (
+            false,
+            "dm".to_string(),
+            MessageId::Server("m1".to_string()),
+        );
+        assert!(cache.insert(key.clone(), now));
+        assert!(!cache.insert(key.clone(), now));
+        // Quá 30 phút: entry hết hạn, tin gửi lại coi như mới.
+        assert!(cache.insert(key, now + DEDUP_TTL + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn parse_group_event_join_and_leave() {
+        let raw = json!({
+            "threadId": "g1",
+            "type": "join",
+            "data": { "updateMembers": [
+                {"id": "u1", "dName": "An"},
+                {"id": "u2", "dName": "Bình"},
+            ]},
+        });
+        let (tid, kind, members) = parse_group_event(&raw).unwrap();
+        assert_eq!(tid, "g1");
+        assert_eq!(kind, "join");
+        assert_eq!(
+            members,
+            vec![
+                ("u1".to_string(), "An".to_string()),
+                ("u2".to_string(), "Bình".to_string()),
+            ]
+        );
+        let raw = json!({
+            "threadId": "g1",
+            "type": "leave",
+            "data": { "updateMembers": [{"id": "u1", "dName": "An"}] },
+        });
+        let (_, kind, _) = parse_group_event(&raw).unwrap();
+        assert_eq!(kind, "leave");
+        // Tin thường không có updateMembers thì không phải event nhóm.
+        assert!(parse_group_event(&json!({"data": {"content": "hello"}})).is_none());
+        // updateMembers rỗng thì bỏ.
+        assert!(parse_group_event(
+            &json!({"threadId": "g1", "type": "join", "data": {"updateMembers": []}})
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn cache_value_for_uses_cli_id_and_backfills_timestamp() {
+        let event = ListenerEvent::GroupMessage(json!({
+            "threadId": "g1",
+            "data": {"cliMsgId": "c1", "msgId": "m1", "uidFrom": "u1"},
+        }));
+        let (key, value) = cache_value_for(&event, "g1", 1_700_000_000_000).unwrap();
+        assert_eq!(key, "g1:c1");
+        // Frame không mang timestamp thì bù lúc nhận (để /delmsg lọc được).
+        assert_eq!(value["data"]["timestamp"], json!(1_700_000_000_000i64));
+        // Tin không có id nào thì bỏ qua (không tra cứu được).
+        let event = ListenerEvent::GroupMessage(json!({
+            "threadId": "g1",
+            "data": {"uidFrom": "u1"},
+        }));
+        assert!(cache_value_for(&event, "g1", 1_700_000_000_000).is_none());
+    }
+
+    #[test]
+    fn cached_undo_value_carries_thread_and_timestamp() {
+        let raw = json!({
+            "threadId": "g1",
+            "data": {
+                "uidFrom": "u1",
+                "msgType": "text",
+                "content": {"title": "hello"},
+            },
+        });
+        let cached = cached_undo_value(&raw, "g1", 1_700_000_000_000).unwrap();
+        assert_eq!(cached["threadId"], "g1");
+        assert_eq!(cached["timestamp"], json!(1_700_000_000_000i64));
+        assert_eq!(cached["uidFrom"], "u1");
+    }
+
+    #[test]
+    fn looks_like_prefixed_cases() {
+        assert!(looks_like_prefixed("/menu"));
+        assert!(looks_like_prefixed("!help"));
+        assert!(!looks_like_prefixed("hello"));
+        assert!(!looks_like_prefixed(""));
+        assert!(!looks_like_prefixed("  /menu"));
     }
 
     struct TestJob {
