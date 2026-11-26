@@ -75,6 +75,12 @@ const RECENT_CAP: usize = 5000;
 const CACHE_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 /// Ghi log lỗi cache tối đa 1 lần/phút (tránh spam khi binary thiếu).
 const CACHE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Timeout gửi file đính kèm (ảnh/video/sticker/lưới nhạc...): upload
+/// video phải chờ event WS `file_done` của Zalo (tối đa 120s trong
+/// upstream) nên 30s cũ cắt ngang giữa chừng — caption đã hiện trên
+/// Zalo mà file chưa tới, nhóm nhìn như bot im lặng (/vdgirl).
+/// 150s đủ cover 120s chờ `file_done` + thời gian upload.
+const ATTACH_SEND_TIMEOUT: Duration = Duration::from_secs(150);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -106,11 +112,42 @@ struct Job {
     dequeued_at: Instant,
 }
 
+/// Báo lỗi gửi file về nhóm (best-effort, 30s) thay vì chỉ ghi log:
+/// caption có thể đã hiện trên Zalo trước khi upload rớt (tin nhắn
+/// được tạo rồi mới upload file) nên nhóm cần một câu giải thích,
+/// không thì nhìn như bot im lặng. Bản thân câu báo lỗi mà lỗi
+/// cũng chỉ ghi log, không đệ quy báo nữa.
+async fn report_attach_failure(
+    bot: &ZaloBot,
+    panel: &panel::PanelState,
+    job: &Job,
+    detail: &str,
+) {
+    let msg = format!("❌ Không gửi được file đính kèm: {detail}");
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        bot.send_message_track(&job.thread_id, &msg, job.is_group),
+    )
+    .await;
+    match r {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            println!("[send] báo lỗi gửi file cũng thất bại: {e}");
+            panel.note_send_error();
+        }
+        Err(_) => {
+            println!("[send] báo lỗi gửi file cũng thất bại: quá 30 giây");
+            panel.note_send_error();
+        }
+    }
+}
+
 /// Gửi 1 Reply của router về đúng nhóm (dùng chung cho đường lệnh chạy
 /// trong task con và đường tin thường chạy nối tiếp trong worker).
 /// Trả về (gửi_ok, id đã gửi): id để hẹn tự thu hồi tin bot (tính năng
 /// nhánh) — dùng bản `_track` để lấy (msg_id, cli_msg_id).
-/// Mỗi lần gửi qua API Zalo chặn 30s: kết nối Zalo treo thì task này
+/// Mỗi lần gửi qua API Zalo chặn 30s (file đính kèm chặn 150s —
+/// xem ATTACH_SEND_TIMEOUT): kết nối Zalo treo thì task này
 /// vẫn thoát (báo lỗi) thay vì kẹt worker nhóm vô hạn.
 async fn send_reply(
     bot: &ZaloBot,
@@ -171,7 +208,7 @@ async fn send_reply(
             // không tách text riêng rồi mới gửi file.
             let path = file.to_string_lossy().to_string();
             let r = tokio::time::timeout(
-                Duration::from_secs(30),
+                ATTACH_SEND_TIMEOUT,
                 bot.send_attachment_with_caption_track(
                     &job.thread_id,
                     &path,
@@ -186,11 +223,19 @@ async fn send_reply(
                 Ok(Err(e)) => {
                     println!("[send] gửi file lỗi: {e}");
                     panel.note_send_error();
+                    report_attach_failure(bot, panel, job, &e).await;
                     (false, None)
                 }
                 Err(_) => {
-                    println!("[send] gửi file lỗi: quá 30 giây");
+                    println!("[send] gửi file lỗi: quá 150 giây");
                     panel.note_send_error();
+                    report_attach_failure(
+                        bot,
+                        panel,
+                        job,
+                        "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
+                    )
+                    .await;
                     (false, None)
                 }
             }
@@ -202,7 +247,7 @@ async fn send_reply(
         } => {
             let path = file.to_string_lossy().to_string();
             let r = tokio::time::timeout(
-                Duration::from_secs(30),
+                ATTACH_SEND_TIMEOUT,
                 bot.send_attachment_with_caption_track(
                     &job.thread_id,
                     &path,
@@ -217,11 +262,19 @@ async fn send_reply(
                 Ok(Err(e)) => {
                     println!("[send] gửi file lỗi: {e}");
                     panel.note_send_error();
+                    report_attach_failure(bot, panel, job, &e).await;
                     (false, None)
                 }
                 Err(_) => {
-                    println!("[send] gửi file lỗi: quá 30 giây");
+                    println!("[send] gửi file lỗi: quá 150 giây");
                     panel.note_send_error();
+                    report_attach_failure(
+                        bot,
+                        panel,
+                        job,
+                        "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
+                    )
+                    .await;
                     (false, None)
                 }
             }

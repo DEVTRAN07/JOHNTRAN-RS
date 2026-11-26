@@ -4375,9 +4375,13 @@ fn is_stk_not_found_error(err: &str) -> bool {
         || lower.contains("het han")
 }
 
+/// Xóa file tạm sau 180s — PHẢI dài hơn ATTACH_SEND_TIMEOUT (150s,
+/// listen.rs): file đính kèm vẫn có thể đang upload/chờ event
+/// `file_done` của Zalo thì timer 60s cũ xóa mất file giữa chừng
+/// (video /vdgirl: caption đã hiện mà video chưa tới).
 fn schedule_cleanup(path: PathBuf) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(180)).await;
         let _ = std::fs::remove_file(&path);
     });
 }

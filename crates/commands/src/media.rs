@@ -956,18 +956,26 @@ pub async fn vdgirl_run(http: &reqwest::Client, assets: &MediaAssets) -> MediaOu
     for i in 0..attempts {
         let url = assets.vdgirl_urls[(start + i) % assets.vdgirl_urls.len()].clone();
         let client = http.clone();
-        set.spawn(async move { try_vdgirl_source(&client, &url).await });
+        set.spawn(async move {
+            let r = try_vdgirl_source(&client, &url).await;
+            (url, r)
+        });
     }
     let mut last_err: Option<String> = None;
     let mut downloaded: Option<Vec<u8>> = None;
     while let Some(res) = set.join_next().await {
         match res {
-            Ok(Ok(bytes)) => {
+            Ok((_, Ok(bytes))) => {
                 downloaded = Some(bytes);
                 set.abort_all();
                 break;
             }
-            Ok(Err(e)) => last_err = Some(e),
+            // Ghi rõ từng nguồn fail vì sao (URL + lý do) để lần sau
+            // soi log là ra ngay, thay vì chỉ giữ lỗi cuối cùng.
+            Ok((url, Err(e))) => {
+                println!("[vdgirl] nguồn {url} lỗi: {e}");
+                last_err = Some(e);
+            }
             Err(_) => {}
         }
     }
@@ -986,7 +994,26 @@ pub async fn vdgirl_run(http: &reqwest::Client, assets: &MediaAssets) -> MediaOu
     }
     let path = temp_file("vdgirl", "mp4");
     match std::fs::write(&path, &bytes) {
-        Ok(()) => MediaOutcome::file("🎥 Video ngẫu nhiên", path),
+        Ok(()) => {
+            // Kiểm tra file tạm còn sống + đủ byte trước khi trả về:
+            // đường gửi đọc file sau nên file rỗng/mất sẽ thành lỗi
+            // im lặng ở khâu gửi.
+            match std::fs::metadata(&path) {
+                Ok(md) if md.len() == bytes.len() as u64 => {
+                    println!("[vdgirl] đã ghi {} ({size_mb:.1}MB)", path.display());
+                    MediaOutcome::file("🎥 Video ngẫu nhiên", path)
+                }
+                Ok(md) => MediaOutcome::text(format!(
+                    "❌ Không thể tải/gửi video: file tạm ghi thiếu ({} / {} byte).",
+                    md.len(),
+                    bytes.len()
+                )),
+                Err(e) => MediaOutcome::text(format!(
+                    "❌ Không thể tải/gửi video: không đọc được file tạm: {}",
+                    e.to_string().chars().take(120).collect::<String>()
+                )),
+            }
+        }
         Err(e) => MediaOutcome::text(format!(
             "❌ Không thể tải/gửi video: {}",
             e.to_string().chars().take(180).collect::<String>()
@@ -1560,6 +1587,23 @@ mod tests {
         buf[4..8].copy_from_slice(b"ftyp");
         assert!(is_video(&buf, "application/octet-stream"));
         assert!(!is_video(&[0u8; 10], "text/html"));
+    }
+
+    #[test]
+    fn temp_file_vdgirl_duy_nhat_va_dung_duoi() {
+        // Hồi quy /vdgirl: đường dẫn file tạm phải duy nhất mỗi lần
+        // gọi, đúng đuôi mp4, nằm trong thư mục tạm của hệ thống —
+        // để đường gửi (Attachment) đọc được file đã tải về.
+        let a = temp_file("vdgirl", "mp4");
+        let b = temp_file("vdgirl", "mp4");
+        assert_ne!(a, b);
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("mp4"));
+        assert!(a.starts_with(std::env::temp_dir()));
+        assert!(a
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("jt_vdgirl_"))
+            .unwrap_or(false));
     }
 
     #[test]
