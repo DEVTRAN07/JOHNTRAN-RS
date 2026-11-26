@@ -100,6 +100,26 @@ fn write_png_temp(prefix: &str, thread_id: &str, png: &[u8]) -> Result<PathBuf, 
     Ok(path)
 }
 
+/// Render PNG + ghi file tạm trên blocking pool thay vì trên executor
+/// async: `canvas::render_png` decode ảnh nền + resize + encode PNG
+/// đồng bộ (vài trăm ms với canvas 1280px). Mọi lệnh vẽ thẻ
+/// (/menu, /stats, /topchat, /jobs, /card, /welcome) đều qua đây để
+/// 1 lần render không làm chậm các task khác trên cùng worker thread.
+pub(crate) async fn render_png_temp(
+    prefix: &str,
+    thread_id: &str,
+    spec: serde_json::Value,
+) -> Result<PathBuf, String> {
+    let prefix = prefix.to_string();
+    let thread_id = thread_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let png = canvas::render_png(&spec)?;
+        write_png_temp(&prefix, &thread_id, &png)
+    })
+    .await
+    .map_err(|e| format!("render task lỗi: {e}"))?
+}
+
 fn str_field(v: &Value, keys: &[&str]) -> String {
     for k in keys {
         if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
@@ -571,20 +591,15 @@ pub async fn run_menu(
         groups,
         total_commands,
     );
-    match canvas::render_png(&spec) {
-        Ok(png) => match write_png_temp("menu", ctx.thread_id, &png) {
-            Ok(path) => CmdReply::Attachment {
-                text: caption,
-                file: path,
-            },
-            Err(e) => CmdReply::Text(format!(
-                "⚠️ Không thể tạo menu dạng Card. Vui lòng thử lại. ({})",
-                e
-            )),
+    match render_png_temp("menu", ctx.thread_id, spec).await {
+        Ok(path) => CmdReply::Attachment {
+            text: caption,
+            file: path,
         },
-        Err(_) => CmdReply::Text(
-            "⚠️ Không thể tạo menu dạng Card. Vui lòng thử lại.".to_string(),
-        ),
+        Err(e) => CmdReply::Text(format!(
+            "⚠️ Không thể tạo menu dạng Card. Vui lòng thử lại. ({})",
+            e
+        )),
     }
 }
 
@@ -865,13 +880,10 @@ pub fn stats_spec(s: &StatsSnapshot) -> Value {
 /// `catch` của JS).
 pub async fn run_stats(ctx: &CmdCtx<'_>, snapshot: &StatsSnapshot) -> CmdReply {
     let spec = stats_spec(snapshot);
-    match canvas::render_png(&spec) {
-        Ok(png) => match write_png_temp("stats", ctx.thread_id, &png) {
-            Ok(path) => CmdReply::Attachment {
-                text: String::new(),
-                file: path,
-            },
-            Err(_) => CmdReply::Text(build_stats_text(snapshot)),
+    match render_png_temp("stats", ctx.thread_id, spec).await {
+        Ok(path) => CmdReply::Attachment {
+            text: String::new(),
+            file: path,
         },
         Err(_) => CmdReply::Text(build_stats_text(snapshot)),
     }
@@ -1115,13 +1127,10 @@ pub async fn run_topchat(ctx: &CmdCtx<'_>, state: &TopchatState) -> CmdReply {
             0,
             Some(&message),
         );
-        return match canvas::render_png(&spec) {
-            Ok(png) => match write_png_temp("topchat", ctx.thread_id, &png) {
-                Ok(path) => CmdReply::Attachment {
-                    text: String::new(),
-                    file: path,
-                },
-                Err(_) => CmdReply::Text(message),
+        return match render_png_temp("topchat", ctx.thread_id, spec).await {
+            Ok(path) => CmdReply::Attachment {
+                text: String::new(),
+                file: path,
             },
             Err(_) => CmdReply::Text(message),
         };
@@ -1137,13 +1146,10 @@ pub async fn run_topchat(ctx: &CmdCtx<'_>, state: &TopchatState) -> CmdReply {
         total_messages,
         None,
     );
-    match canvas::render_png(&spec) {
-        Ok(png) => match write_png_temp("topchat", ctx.thread_id, &png) {
-            Ok(path) => CmdReply::Attachment {
-                text: String::new(),
-                file: path,
-            },
-            Err(_) => CmdReply::Text(topchat_text_fallback(&today, total_messages, &ranking)),
+    match render_png_temp("topchat", ctx.thread_id, spec).await {
+        Ok(path) => CmdReply::Attachment {
+            text: String::new(),
+            file: path,
         },
         Err(_) => CmdReply::Text(topchat_text_fallback(&today, total_messages, &ranking)),
     }
@@ -1407,13 +1413,10 @@ pub fn read_process_memory_mb() -> (f64, f64) {
 /// `catch` của JS).
 pub async fn run_jobs(ctx: &CmdCtx<'_>, snapshot: &JobsSnapshot) -> CmdReply {
     let spec = jobs_spec(snapshot);
-    match canvas::render_png(&spec) {
-        Ok(png) => match write_png_temp("jobs", ctx.thread_id, &png) {
-            Ok(path) => CmdReply::Attachment {
-                text: String::new(),
-                file: path,
-            },
-            Err(_) => CmdReply::Text(build_jobs_text(snapshot)),
+    match render_png_temp("jobs", ctx.thread_id, spec).await {
+        Ok(path) => CmdReply::Attachment {
+            text: String::new(),
+            file: path,
         },
         Err(_) => CmdReply::Text(build_jobs_text(snapshot)),
     }
@@ -1627,6 +1630,7 @@ pub async fn run_card(
     let Some(user) = user else {
         return CmdReply::Text(format!("Không đọc được hồ sơ của {}.", uid));
     };
+
     let mut spec = card_spec(&user);
     if user.avatar_url.starts_with("http://") || user.avatar_url.starts_with("https://") {
         let avt_path = std::env::temp_dir().join(format!("jt-avt-{uid}.img"));
@@ -1657,13 +1661,11 @@ pub async fn run_card(
             spec["avatarPath"] = json!(avt_path.to_string_lossy().to_string());
         }
     }
-    match canvas::render_png(&spec) {
-        Ok(png) => match write_png_temp("card", ctx.thread_id, &png) {
-            Ok(path) => CmdReply::Attachment {
-                text: String::new(),
-                file: path,
-            },
-            Err(e) => CmdReply::Text(format!("Tạo thẻ thất bại: {}", e)),
+    match render_png_temp("card", ctx.thread_id, spec).await {
+        Ok(path) => CmdReply::Attachment {
+            text: String::new(),
+            file: path,
+
         },
         Err(e) => CmdReply::Text(format!("Tạo thẻ thất bại: {}", e)),
     }
@@ -1796,13 +1798,10 @@ async fn render_welcome_or_text(
     spec: &Value,
     caption: Option<String>,
 ) -> CmdReply {
-    match canvas::render_png(spec) {
-        Ok(png) => match write_png_temp("welcome", ctx.thread_id, &png) {
-            Ok(path) => CmdReply::Attachment {
-                text: caption.unwrap_or_default(),
-                file: path,
-            },
-            Err(e) => render_welcome_error(caption, &e),
+    match render_png_temp("welcome", ctx.thread_id, spec.clone()).await {
+        Ok(path) => CmdReply::Attachment {
+            text: caption.unwrap_or_default(),
+            file: path,
         },
         Err(e) => render_welcome_error(caption, &e),
     }

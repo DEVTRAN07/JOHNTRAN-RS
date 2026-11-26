@@ -437,11 +437,48 @@ fn draw_avatar(pm: &mut Pixmap, fonts: &Fonts, cx: f32, cy: f32, d: f32, name: &
     }
 }
 
+/// Cache ảnh đã decode theo (đường dẫn, mtime, kích thước file): mỗi
+/// /menu, /status... trước đây đọc + decode lại ảnh nền JPEG 1280px
+/// (vài chục–vài trăm ms) trong khi ảnh nền hiếm khi đổi. Key gồm
+/// mtime + len nên file nền bị thay (vd /theme tải ảnh mới đè lên)
+/// sẽ tự miss cache. Tối đa 6 ảnh (~mỗi ảnh nền 1280×900 ≈ 4.6MB);
+/// đầy thì xóa hết để đơn giản (ảnh nền chỉ có 3 + avatar lẻ).
+static IMAGE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::SystemTime, u64, std::sync::Arc<image::RgbaImage>)>>,
+> = std::sync::OnceLock::new();
+
+fn image_cache(
+) -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (std::time::SystemTime, u64, std::sync::Arc<image::RgbaImage>)>,
+> {
+    IMAGE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Đọc ảnh local (JPEG/PNG) thành RgbaImage. None nếu đọc lỗi.
 fn load_local_image(path: &str) -> Result<image::RgbaImage, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let mtime = meta.modified().map_err(|e| e.to_string())?;
+    let len = meta.len();
+    if let Ok(cache) = image_cache().lock() {
+        if let Some((cached_mtime, cached_len, img)) = cache.get(path) {
+            if *cached_mtime == mtime && *cached_len == len {
+                return Ok((**img).clone());
+            }
+        }
+    }
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let img = image::load_from_memory(&data).map_err(|e| e.to_string())?;
-    Ok(img.to_rgba8())
+    let rgba = img.to_rgba8();
+    if let Ok(mut cache) = image_cache().lock() {
+        if cache.len() >= 6 {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_string(),
+            (mtime, len, std::sync::Arc::new(rgba.clone())),
+        );
+    }
+    Ok(rgba)
 }
 
 /// Vẽ ảnh local vừa khung (cover crop): resize rồi blend có cắt bo góc/tròn.

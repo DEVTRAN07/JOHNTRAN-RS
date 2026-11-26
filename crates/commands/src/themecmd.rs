@@ -419,22 +419,11 @@ pub async fn run_theme(ctx: &CmdCtx<'_>) -> CmdReply {
     }
 
     let spec = theme_spec(&current, &notice);
-    match canvas::render_png(&spec) {
-        Ok(png) => {
-            let path = std::env::temp_dir().join(format!(
-                "jt-theme-{}.png",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            ));
-            match std::fs::write(&path, &png) {
-                Ok(()) => {
-                    cleanup_later(path.clone());
-                    CmdReply::Attachment { text: notice, file: path }
-                }
-                Err(e) => CmdReply::Text(fallback_text(&notice, &current, &e.to_string())),
-            }
+    // Render trên blocking pool (không chặn executor async).
+    match super::syscmds::render_png_temp("theme", ctx.thread_id, spec).await {
+        Ok(path) => {
+            cleanup_later(path.clone());
+            CmdReply::Attachment { text: notice, file: path }
         }
         Err(e) => CmdReply::Text(fallback_text(&notice, &current, &e)),
     }

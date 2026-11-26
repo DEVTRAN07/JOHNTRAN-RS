@@ -145,7 +145,7 @@ async fn main() {
         }
     };
 
-    let client = reqwest::Client::new();
+    let client = media::http_client::timed_client(15);
     let result = fetch_oembed(&client, &fb_url).await;
 
     match result {

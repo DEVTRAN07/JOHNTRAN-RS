@@ -101,53 +101,95 @@ struct Job {
     msg_id: Option<String>,
     cli_msg_id: Option<String>,
     received: Instant,
+    /// Lúc worker nhóm lấy job ra khỏi hàng đợi — để tách ms chờ hàng
+    /// đợi (queue_ms) khỏi ms chạy lệnh + gửi trong log latency.
+    dequeued_at: Instant,
 }
 
 /// Gửi 1 Reply của router về đúng nhóm (dùng chung cho đường lệnh chạy
 /// trong task con và đường tin thường chạy nối tiếp trong worker).
 /// Trả về (gửi_ok, id đã gửi): id để hẹn tự thu hồi tin bot (tính năng
 /// nhánh) — dùng bản `_track` để lấy (msg_id, cli_msg_id).
+/// Mỗi lần gửi qua API Zalo chặn 30s: kết nối Zalo treo thì task này
+/// vẫn thoát (báo lỗi) thay vì kẹt worker nhóm vô hạn.
 async fn send_reply(
     bot: &ZaloBot,
     panel: &panel::PanelState,
     job: &Job,
     reply: Reply,
 ) -> (bool, Option<(i64, i64)>) {
+    let send_started = Instant::now();
     let (send_ok, sent_ids) = match reply {
         Reply::None => (true, None),
-        Reply::Text(msg) => match bot
-            .send_message_track(&job.thread_id, &msg, job.is_group)
-            .await
-        {
-            Ok(ids) => (true, Some(ids)),
-            Err(e) => {
-                println!("[send] lỗi: {e}");
-                panel.note_send_error();
-                (false, None)
+        Reply::Text(msg) => {
+            let r = tokio::time::timeout(
+                Duration::from_secs(30),
+                bot.send_message_track(&job.thread_id, &msg, job.is_group),
+            )
+            .await;
+            match r {
+                Ok(Ok(ids)) => (true, Some(ids)),
+                Ok(Err(e)) => {
+                    println!("[send] lỗi: {e}");
+                    panel.note_send_error();
+                    (false, None)
+                }
+                Err(_) => {
+                    println!("[send] lỗi: gửi text quá 30 giây");
+                    panel.note_send_error();
+                    (false, None)
+                }
             }
-        },
-        Reply::TextWithMentions { text, mentions } => match bot
-            .send_message_with_mentions_track(&job.thread_id, &text, &mentions, job.is_group)
-            .await
-        {
-            Ok(ids) => (true, Some(ids)),
-            Err(e) => {
-                println!("[send] lỗi: {e}");
-                panel.note_send_error();
-                (false, None)
+        }
+        Reply::TextWithMentions { text, mentions } => {
+            let r = tokio::time::timeout(
+                Duration::from_secs(30),
+                bot.send_message_with_mentions_track(
+                    &job.thread_id,
+                    &text,
+                    &mentions,
+                    job.is_group,
+                ),
+            )
+            .await;
+            match r {
+                Ok(Ok(ids)) => (true, Some(ids)),
+                Ok(Err(e)) => {
+                    println!("[send] lỗi: {e}");
+                    panel.note_send_error();
+                    (false, None)
+                }
+                Err(_) => {
+                    println!("[send] lỗi: gửi text quá 30 giây");
+                    panel.note_send_error();
+                    (false, None)
+                }
             }
-        },
+        }
         Reply::Attachment { text, file } => {
             // File + caption đi cùng trong 1 tin nhắn (như Zalo JS),
             // không tách text riêng rồi mới gửi file.
             let path = file.to_string_lossy().to_string();
-            match bot
-                .send_attachment_with_caption_track(&job.thread_id, &path, &text, &[], job.is_group)
-                .await
-            {
-                Ok(ids) => (true, Some(ids)),
-                Err(e) => {
+            let r = tokio::time::timeout(
+                Duration::from_secs(30),
+                bot.send_attachment_with_caption_track(
+                    &job.thread_id,
+                    &path,
+                    &text,
+                    &[],
+                    job.is_group,
+                ),
+            )
+            .await;
+            match r {
+                Ok(Ok(ids)) => (true, Some(ids)),
+                Ok(Err(e)) => {
                     println!("[send] gửi file lỗi: {e}");
+                    panel.note_send_error();
+                    (false, None)
+                }
+                Err(_) => {
+                    println!("[send] gửi file lỗi: quá 30 giây");
                     panel.note_send_error();
                     (false, None)
                 }
@@ -159,19 +201,26 @@ async fn send_reply(
             mentions,
         } => {
             let path = file.to_string_lossy().to_string();
-            match bot
-                .send_attachment_with_caption_track(
+            let r = tokio::time::timeout(
+                Duration::from_secs(30),
+                bot.send_attachment_with_caption_track(
                     &job.thread_id,
                     &path,
                     &text,
                     &mentions,
                     job.is_group,
-                )
-                .await
-            {
-                Ok(ids) => (true, Some(ids)),
-                Err(e) => {
+                ),
+            )
+            .await;
+            match r {
+                Ok(Ok(ids)) => (true, Some(ids)),
+                Ok(Err(e)) => {
                     println!("[send] gửi file lỗi: {e}");
+                    panel.note_send_error();
+                    (false, None)
+                }
+                Err(_) => {
+                    println!("[send] gửi file lỗi: quá 30 giây");
                     panel.note_send_error();
                     (false, None)
                 }
@@ -192,14 +241,30 @@ async fn send_reply(
             (ok, None)
         }
     };
-
+    // Tách latency thành 3 phần để lần sau soi được đúng khâu chậm:
+    // queue_ms (chờ hàng đợi worker nhóm) + handle_ms (chạy lệnh, đã có
+    // log [slow] riêng của router) + send_ms (gửi qua API Zalo).
     let ms = job.received.elapsed().as_millis() as u64;
+    let queue_ms = job
+        .dequeued_at
+        .duration_since(job.received)
+        .as_millis() as u64;
+    let send_ms = send_started.elapsed().as_millis() as u64;
+    let cmd = job
+        .text_trim
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
     if ms > 1000 {
         tracing::warn!(
             target: "latency",
             thread = %job.thread_id,
             is_group = job.is_group,
             ms,
+            queue_ms,
+            send_ms,
+            cmd = %cmd,
             "Phản hồi chậm"
         );
     } else {
@@ -208,6 +273,9 @@ async fn send_reply(
             thread = %job.thread_id,
             is_group = job.is_group,
             ms,
+            queue_ms,
+            send_ms,
+            cmd = %cmd,
             "Phản hồi"
         );
     }
@@ -227,23 +295,56 @@ async fn send_voice_file(
     aac_path: &str,
 ) -> bool {
     if !text.is_empty() {
-        if let Err(e) = bot.send_message(thread_id, text, is_group).await {
-            println!("[send] lỗi: {e}");
-            panel.note_send_error();
-        }
-    }
-    match bot.upload_voice_url(aac_path, thread_id, is_group).await {
-        Ok(voice_url) => {
-            if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
-                println!("[send] gửi voice lỗi: {e}");
+        let r = tokio::time::timeout(
+            Duration::from_secs(30),
+            bot.send_message(thread_id, text, is_group),
+        )
+        .await;
+        match r {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                println!("[send] lỗi: {e}");
                 panel.note_send_error();
-                false
-            } else {
-                true
+            }
+            Err(_) => {
+                println!("[send] lỗi: gửi text voice quá 30 giây");
+                panel.note_send_error();
             }
         }
-        Err(e) => {
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(60),
+        bot.upload_voice_url(aac_path, thread_id, is_group),
+    )
+    .await
+    {
+        Ok(Ok(voice_url)) => {
+            let r = tokio::time::timeout(
+                Duration::from_secs(30),
+                bot.send_voice(thread_id, &voice_url, None, is_group),
+            )
+            .await;
+            match r {
+                Ok(Ok(_)) => true,
+                Ok(Err(e)) => {
+                    println!("[send] gửi voice lỗi: {e}");
+                    panel.note_send_error();
+                    false
+                }
+                Err(_) => {
+                    println!("[send] gửi voice lỗi: quá 30 giây");
+                    panel.note_send_error();
+                    false
+                }
+            }
+        }
+        Ok(Err(e)) => {
             println!("[send] upload voice lỗi: {e}");
+            panel.note_send_error();
+            false
+        }
+        Err(_) => {
+            println!("[send] upload voice lỗi: quá 60 giây");
             panel.note_send_error();
             false
         }
@@ -355,6 +456,19 @@ fn fire_reaction(
     });
 }
 
+/// Text có phải điều hướng nhạc không prefix (số chọn bài / next / prev /
+/// out...) — khớp điều kiện `handle_nav` của router: số thuần hoặc 1
+/// trong các từ nav.
+fn is_music_nav(text: &str) -> bool {
+    let nav = text.trim().to_lowercase();
+    (!nav.is_empty() && nav.chars().all(|c| c.is_ascii_digit()))
+        || matches!(
+            nav.as_str(),
+            "next" | "prev" | "previous" | "back" | "out" | "exit" | "close"
+        )
+
+}
+
 fn spawn_thread_worker(
     router: Arc<Router>,
     bot: Arc<ZaloBot>,
@@ -378,7 +492,9 @@ fn spawn_thread_worker(
             prefix = fallback_prefix.clone();
         }
         let mut prefix_loaded_at = Instant::now();
-        while let Some(job) = rx.recv().await {
+        while let Some(mut job) = rx.recv().await {
+            // Ghi dấu lúc lấy ra khỏi hàng đợi (log latency tách queue_ms).
+            job.dequeued_at = Instant::now();
             if prefix_loaded_at.elapsed() > SETTINGS_TTL {
                 let fresh = settings.get(&router, &thread_id).await.prefix;
                 if !fresh.is_empty() {
@@ -525,6 +641,31 @@ fn spawn_thread_worker(
                         &job.thread_id,
                         job.is_group,
                     );
+                });
+            } else if is_music_nav(&job.text_trim)
+                && router.has_pending_music(&job.thread_id).await
+            {
+                // Chọn nhạc (gõ số sau /scl): resolve + tải/convert có
+                // thể mất tới ~90s. Trước đây tin thường chạy nối tiếp
+                // trong worker nên 1 lần chọn nhạc chặn toàn bộ hàng đợi
+                // của nhóm (mọi lệnh sau đều chờ — đúng mẫu WARN 11s).
+                // Chỉ spawn khi đang có pending nhạc: khi đó text số/chữ
+                // nav chắc chắn là Pick (handle_nav ưu tiên trước game),
+                // còn nước đi game vẫn chạy nối tiếp giữ thứ tự.
+                let router2 = router.clone();
+                let bot2 = bot.clone();
+                let panel2 = panel.clone();
+                tokio::spawn(async move {
+                    let reply = router2
+                        .handle_plain_message(
+                            &job.thread_id,
+                            job.is_group,
+                            &job.uid_from,
+                            &job.text_trim,
+                            &job.event_fields,
+                        )
+                        .await;
+                    send_reply(&bot2, &panel2, &job, reply).await;
                 });
             } else {
                 // Tin thường chạy nối tiếp trong worker: giữ thứ tự cho
@@ -2731,6 +2872,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         msg_id: raw_msg_id,
                                         cli_msg_id,
                                         received,
+                                        dequeued_at: received,
                                     },
                                     &router,
                                     &bot,

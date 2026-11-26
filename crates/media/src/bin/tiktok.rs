@@ -62,7 +62,7 @@ async fn fetch_tiktok(input_url: &str) -> Result<Output, TikTokError> {
     let encoded: String = form_urlencoded::byte_serialize(input_url.as_bytes()).collect();
     let api_url = format!("https://www.tikwm.com/api/?url={}&hd=1", encoded);
 
-    let client = reqwest::Client::new();
+    let client = media::http_client::timed_client(10);
     let resp = client
         .get(&api_url)
         .header("User-Agent", "Mozilla/5.0")

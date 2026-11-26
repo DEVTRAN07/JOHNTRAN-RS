@@ -20,7 +20,7 @@ fn host_of(url: &str) -> String {
 }
 
 async fn download(url: &str, dest: &PathBuf) -> Result<(), String> {
-    let client = reqwest::Client::new();
+    let client = media::http_client::timed_client(15);
     let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) if e.is_connect() || e.is_request() => {
@@ -29,7 +29,7 @@ async fn download(url: &str, dest: &PathBuf) -> Result<(), String> {
             let mut ok = None;
             for ip in ["1.1.1.1", "8.8.8.8"] {
                 let addr = format!("{}:443", ip).parse().unwrap();
-                let c = reqwest::Client::builder().resolve(&host, addr).build().map_err(|e| e.to_string())?;
+                let c = reqwest::Client::builder().resolve(&host, addr).timeout(std::time::Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
                 match c.get(url).send().await {
                     Ok(r) => { ok = Some(r); break; }
                     Err(e2) => last = e2,

@@ -50,6 +50,7 @@ fn extract_id(url: &str) -> (String, String) {
 async fn run_get(url: &str) {
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0")
+        .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -80,6 +81,7 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, Strin
 async fn run_upload(code: &str) {
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0")
+        .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 

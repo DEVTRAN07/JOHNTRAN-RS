@@ -22,7 +22,7 @@ struct ProbeStream { width: Option<u32>, height: Option<u32> }
 struct Probe { format: Option<ProbeFormat>, streams: Option<Vec<ProbeStream>> }
 
 async fn download(url: &str, dest: &PathBuf) -> Result<()> {
-    let client = reqwest::Client::new();
+    let client = media::http_client::timed_client(15);
     let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) if e.is_connect() => {
@@ -30,7 +30,7 @@ async fn download(url: &str, dest: &PathBuf) -> Result<()> {
             let mut last = e;
             let mut ok = None;
             for ip in ips {
-                let c = reqwest::Client::builder().resolve("files.catbox.moe", format!("{}:443", ip).parse().unwrap()).build().unwrap();
+                let c = reqwest::Client::builder().resolve("files.catbox.moe", format!("{}:443", ip).parse().unwrap()).timeout(std::time::Duration::from_secs(15)).build().unwrap();
                 match c.get(url).send().await {
                     Ok(r) => { ok = Some(r); break; }
                     Err(e2) => last = e2,

@@ -75,7 +75,7 @@ async fn main() {
     let url = args[1].clone();
     let out_path = std::env::temp_dir().join("avt.png");
 
-    let client = reqwest::Client::new();
+    let client = media::http_client::timed_client(15);
     let result = async {
         let bytes = download(&client, &url).await?;
         let (width, height) = normalize_png(&bytes, &out_path)?;

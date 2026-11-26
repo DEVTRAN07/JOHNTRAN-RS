@@ -255,17 +255,21 @@ pub fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// GET trả (bytes, content-type, status). Timeout riêng từng lệnh (JS: 10-180s).
+/// `max_bytes` > 0 thì đọc body theo chunk và lỗi sớm ngay khi vượt cap —
+/// trước đây `resp.bytes()` nạp toàn bộ body vào RAM rồi mới kiểm tra
+/// kích thước (video 2GB có thể OOM/treo phút trước khi báo lỗi).
 async fn http_get(
     http: &reqwest::Client,
     url: &str,
     timeout_secs: u64,
     headers: &[(&str, &str)],
+    max_bytes: u64,
 ) -> Result<(Vec<u8>, String, u16), String> {
     let mut req = http.get(url).timeout(Duration::from_secs(timeout_secs));
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let mut resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     let ct = resp
         .headers()
@@ -273,15 +277,25 @@ async fn http_get(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if max_bytes > 0 && (bytes.len() as u64 + chunk.len() as u64) > max_bytes {
+            return Err(format!(
+                "nội dung quá lớn (>{}MB)",
+                max_bytes / 1_048_576
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     Ok((bytes, ct, status))
 }
 
 /// HEAD probe — JS getlink: link sống khi status == 200, lỗi thì coi như chết.
+/// Timeout 5s (trước 12s): probe chậm không được chặn reply /getlink.
 async fn head_alive(http: &reqwest::Client, url: &str) -> bool {
     let r = http
         .head(url)
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(5))
         .send()
         .await;
     matches!(r, Ok(resp) if resp.status().as_u16() == 200)
@@ -424,7 +438,7 @@ pub async fn getavt_fetch(http: &reqwest::Client, profile: Option<UserProfile>) 
             if avatar.is_empty() { "trống" } else { &avatar }
         ));
     }
-    match http_get(http, &avatar, 30, &[]).await {
+    match http_get(http, &avatar, 30, &[], 10 * 1024 * 1024).await {
         Ok((bytes, _, status)) if status >= 200 && status < 300 && !bytes.is_empty() => {
             let ext = detect_image_ext(&bytes).unwrap_or("jpg");
             let path = temp_file("avt", ext);
@@ -516,7 +530,7 @@ pub async fn getvd_run(http: &reqwest::Client, quote: Option<&QuotedMedia>) -> M
         return MediaOutcome::text(hint("video"));
     };
     let ext = ext_from_url(video_url, "mp4");
-    match http_get(http, video_url, 180, &[]).await {
+    match http_get(http, video_url, 180, &[], 100 * 1024 * 1024).await {
         Ok((bytes, _, status)) if status >= 200 && status < 300 => {
             let size_mb = bytes.len() as f64 / 1_048_576.0;
             if size_mb > 100.0 {
@@ -582,33 +596,24 @@ fn video_has_audio(video_path: &Path) -> Result<bool, String> {
         .any(|s| s.codec_type.as_deref() == Some("audio")))
 }
 
-/// Trích MP3 (libmp3lame) rồi chuyển sang AAC 128k — đúng 2 bước của JS.
-/// Chạy blocking (ffmpeg đồng bộ) nên caller phải gọi trong spawn_blocking.
+/// Trích AAC 128k thẳng từ video (1 pass ffmpeg) — trước đây 2 pass
+/// (MP4→MP3 rồi MP3→AAC) qua file MP3 trung gian, tốn ~40% thời gian
+/// convert thêm. Chạy blocking (ffmpeg đồng bộ) nên caller phải gọi
+/// trong spawn_blocking.
 fn extract_aac(video_path: &Path, tmp_dir: &Path) -> Result<PathBuf, String> {
-    let mp3_path = tmp_dir.join("out.mp3");
     let aac_path = tmp_dir.join("out.aac");
     let st = std::process::Command::new(ffmpeg_bin())
         .args(["-y", "-i"])
         .arg(video_path)
-        .args(["-vn", "-acodec", "libmp3lame", "-q:a", "2"])
-        .arg(&mp3_path)
+        .args(["-vn", "-acodec", "aac", "-b:a", "128k"])
+        .arg(&aac_path)
         .status()
         .map_err(|_| FFMPEG_MISSING.to_string())?;
     if !st.success() {
         return Err("Không trích được audio (ffmpeg lỗi)".to_string());
     }
-    if std::fs::metadata(&mp3_path).map(|m| m.len()).unwrap_or(0) == 0 {
+    if std::fs::metadata(&aac_path).map(|m| m.len()).unwrap_or(0) == 0 {
         return Err("Không trích được audio (buffer rỗng)".to_string());
-    }
-    let st = std::process::Command::new(ffmpeg_bin())
-        .args(["-y", "-i"])
-        .arg(&mp3_path)
-        .args(["-acodec", "aac", "-b:a", "128k"])
-        .arg(&aac_path)
-        .status()
-        .map_err(|_| FFMPEG_MISSING.to_string())?;
-    if !st.success() {
-        return Err("Không chuyển được MP3 sang AAC".to_string());
     }
     Ok(aac_path)
 }
@@ -623,7 +628,7 @@ pub async fn getvoice_run(http: &reqwest::Client, quote: Option<&QuotedMedia>) -
         return MediaOutcome::text(hint("video"));
     };
     // 1) Tải video (timeout 120s như JS).
-    let bytes = match http_get(http, video_url, 120, &[]).await {
+    let bytes = match http_get(http, video_url, 120, &[], 100 * 1024 * 1024).await {
         Ok((b, _, status)) if status >= 200 && status < 300 => b,
         Ok((_, _, status)) => {
             return MediaOutcome::text(format!("❌ Trích audio thất bại: HTTP {status}"));
@@ -741,50 +746,60 @@ fn girl_cache_put(url: &str, bytes: Vec<u8>, ext: &'static str) {
     }
 }
 
+/// Thử 1 nguồn ảnh girl (cache trước, rồi tải) — dùng cho race song song.
+async fn try_girl_source(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<(Vec<u8>, &'static str), String> {
+    if let Some(cached) = girl_cache_get(url) {
+        return Ok(cached);
+    }
+    let (bytes, _, status) = http_get(
+        http,
+        url,
+        10,
+        &[
+            ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+            ("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+        ],
+        10 * 1024 * 1024,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Nguồn ảnh trả HTTP {status}"));
+    }
+    let ext = detect_image_ext(&bytes)
+        .ok_or_else(|| "Nguồn không trả về ảnh JPEG, PNG hoặc WebP hợp lệ".to_string())?;
+    girl_cache_put(url, bytes.clone(), ext);
+    Ok((bytes, ext))
+}
+
 /// Chạy trọn lệnh girl: chọn ngẫu nhiên, thử tối đa 4 nguồn (như JS).
+/// 4 nguồn chạy SONG SONG, lấy cái thành công đầu tiên (trước đây thử
+/// tuần tự 10s/nguồn → worst 40s; nay worst ~10s, thường 0.3–2s).
 pub async fn girl_run(http: &reqwest::Client, assets: &MediaAssets) -> MediaOutcome {
     if assets.girl_urls.is_empty() {
         return MediaOutcome::text("❌ Hiện chưa có ảnh để gửi.");
     }
     let start = rand::Rng::gen_range(&mut rand::thread_rng(), 0..assets.girl_urls.len());
     let attempts = 4usize.min(assets.girl_urls.len());
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..attempts {
+        let url = assets.girl_urls[(start + i) % assets.girl_urls.len()].clone();
+        let client = http.clone();
+        set.spawn(async move { try_girl_source(&client, &url).await });
+    }
     let mut last_err: Option<String> = None;
     let mut selected: Option<(Vec<u8>, &'static str)> = None;
-    for i in 0..attempts {
-        let url = &assets.girl_urls[(start + i) % assets.girl_urls.len()];
-        if let Some(cached) = girl_cache_get(url) {
-            selected = Some(cached);
-            break;
-        }
-        match http_get(
-            http,
-            url,
-            10,
-            &[
-                ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
-                ("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
-            ],
-        )
-        .await
-        {
-            Ok((bytes, _, status)) if (200..300).contains(&status) => {
-                match detect_image_ext(&bytes) {
-                    Some(ext) => {
-                        girl_cache_put(url, bytes.clone(), ext);
-                        selected = Some((bytes, ext));
-                        break;
-                    }
-                    None => {
-                        last_err = Some(
-                            "Nguồn không trả về ảnh JPEG, PNG hoặc WebP hợp lệ".to_string(),
-                        );
-                    }
-                }
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(found)) => {
+                selected = Some(found);
+                set.abort_all();
+                break;
             }
-            Ok((_, _, status)) => {
-                last_err = Some(format!("Nguồn ảnh trả HTTP {status}"));
-            }
-            Err(e) => last_err = Some(e),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {}
         }
     }
     let Some((bytes, ext)) = selected else {
@@ -848,6 +863,7 @@ where
             ("Referer", "https://imgur.com/"),
             ("Accept", "image/*,*/*;q=0.8"),
         ],
+        10 * 1024 * 1024,
     )
     .await
     {
@@ -873,48 +889,59 @@ where
 // vdgirl — Video ngẫu nhiên (JS: plugins/commands/vdgirl.js)
 // ---------------------------------------------------------------------------
 
+/// Thử 1 nguồn video vdgirl — dùng cho race song song.
+async fn try_vdgirl_source(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    let (bytes, ct, status) = http_get(
+        http,
+        url,
+        15,
+        &[
+            ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+            ("Referer", "https://files.catbox.moe/"),
+            ("Accept", "video/mp4,video/*;q=0.9,application/octet-stream;q=0.8,*/*;q=0.5"),
+        ],
+        100 * 1024 * 1024,
+    )
+    .await?;
+    if status >= 400 {
+        return Err(format!("Nguồn video trả HTTP {status}"));
+    }
+    if !is_video(&bytes, &ct) {
+        return Err(format!(
+            "Nguồn không trả về video hợp lệ ({})",
+            if ct.is_empty() { "không rõ định dạng" } else { &ct }
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Chạy trọn lệnh vdgirl: chọn ngẫu nhiên, thử tối đa 3 nguồn (như JS).
+/// 3 nguồn chạy SONG SONG, lấy cái thành công đầu tiên (trước đây thử
+/// tuần tự 15s/nguồn → worst 45s; nay worst ~15s). Cap 100MB lỗi sớm
+/// ngay khi đang tải thay vì kiểm tra sau khi tải xong.
 pub async fn vdgirl_run(http: &reqwest::Client, assets: &MediaAssets) -> MediaOutcome {
     if assets.vdgirl_urls.is_empty() {
         return MediaOutcome::text("❌ Chưa có nguồn video.");
     }
     let start = rand::Rng::gen_range(&mut rand::thread_rng(), 0..assets.vdgirl_urls.len());
     let attempts = 3usize.min(assets.vdgirl_urls.len());
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..attempts {
+        let url = assets.vdgirl_urls[(start + i) % assets.vdgirl_urls.len()].clone();
+        let client = http.clone();
+        set.spawn(async move { try_vdgirl_source(&client, &url).await });
+    }
     let mut last_err: Option<String> = None;
     let mut downloaded: Option<Vec<u8>> = None;
-    for i in 0..attempts {
-        let url = &assets.vdgirl_urls[(start + i) % assets.vdgirl_urls.len()];
-        match http_get(
-            http,
-            url,
-            15,
-            &[
-                ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
-                ("Referer", "https://files.catbox.moe/"),
-                ("Accept", "video/mp4,video/*;q=0.9,application/octet-stream;q=0.8,*/*;q=0.5"),
-            ],
-        )
-        .await
-        {
-            Ok((bytes, ct, status)) if status < 400 => {
-                if !is_video(&bytes, &ct) {
-                    last_err = Some(format!(
-                        "Nguồn không trả về video hợp lệ ({})",
-                        if ct.is_empty() {
-                            "không rõ định dạng"
-                        } else {
-                            &ct
-                        }
-                    ));
-                    continue;
-                }
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(bytes)) => {
                 downloaded = Some(bytes);
+                set.abort_all();
                 break;
             }
-            Ok((_, _, status)) => {
-                last_err = Some(format!("Nguồn video trả HTTP {status}"));
-            }
-            Err(e) => last_err = Some(e),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {}
         }
     }
     let Some(bytes) = downloaded else {
@@ -1053,6 +1080,8 @@ fn fb_url_for(target: &str) -> String {
 }
 
 /// Lấy oEmbed của Facebook, fallback noembed — như binary infofb cũ.
+/// 2 endpoint chạy SONG SONG, lấy cái thành công đầu tiên (trước đây
+/// fb 20s rồi mới noembed 20s → worst 40s; nay worst ~20s).
 async fn fetch_oembed(http: &reqwest::Client, fb_url: &str) -> Result<OEmbed, String> {
     let encoded = percent_encode(fb_url);
     let fb_endpoint = format!("https://www.facebook.com/plugins/oembed?url={encoded}");
@@ -1072,10 +1101,8 @@ async fn fetch_oembed(http: &reqwest::Client, fb_url: &str) -> Result<OEmbed, St
             Err(e) => Err(e.to_string()),
         }
     };
-    match try_fetch(fb_endpoint).await {
-        Ok(o) => Ok(o),
-        Err(_) => try_fetch(noembed_endpoint).await,
-    }
+    let (fb_res, noembed_res) = tokio::join!(try_fetch(fb_endpoint), try_fetch(noembed_endpoint));
+    fb_res.or(noembed_res)
 }
 
 /// Spec JSON cho thẻ infofb — cùng rows như JS (giới tính/sinh nhật/địa điểm
@@ -1290,7 +1317,7 @@ fn html_unescape(s: &str) -> String {
 
 /// Tải file từ URL về đường dẫn đích (Google Drive) — port JS downloadFile.
 async fn adc_download_file(http: &reqwest::Client, url: &str, dest: &Path) -> Result<(), String> {
-    let (bytes, _, status) = http_get(http, url, 60, &[]).await?;
+    let (bytes, _, status) = http_get(http, url, 60, &[], 50 * 1024 * 1024).await?;
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
@@ -1334,7 +1361,7 @@ pub async fn adc_run(
             };
         }
         if url.contains("buildtool") || url.contains("tinyurl.com") {
-            return match http_get(env.http, &url, 30, &[("User-Agent", "Mozilla/5.0")]).await {
+            return match http_get(env.http, &url, 30, &[("User-Agent", "Mozilla/5.0")], 5 * 1024 * 1024).await {
                 Ok((bytes, _, _)) => {
                     let html = String::from_utf8_lossy(&bytes).to_string();
                     match adc_extract_code_block(&html) {

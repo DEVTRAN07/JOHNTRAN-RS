@@ -33,7 +33,7 @@ async fn run() -> Result<(String, String), String> {
         .map_err(|e| format!("failed to parse girl.json: {e}"))?;
     if urls.is_empty() { return Err("girl.json is empty".to_string()); }
     let url = urls.choose(&mut rand::thread_rng()).cloned().ok_or_else(|| "failed to pick url".to_string())?;
-    let client = reqwest::Client::builder().user_agent("Mozilla/5.0").build().map_err(|e| format!("failed to build client: {e}"))?;
+    let client = reqwest::Client::builder().user_agent("Mozilla/5.0").timeout(std::time::Duration::from_secs(10)).build().map_err(|e| format!("failed to build client: {e}"))?;
     let resp = client.get(&url)
         .header("Referer", "https://imgur.com/")
         .header("Accept", "image/*,*/*;q=0.8")

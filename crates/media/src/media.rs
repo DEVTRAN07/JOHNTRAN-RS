@@ -5,7 +5,36 @@
 // đường trả lời (xem docs/ARCHITECTURE.md mục Hiệu năng).
 
 use serde::Deserialize;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Chạy 1 lệnh ffmpeg/ffprobe với timeout: spawn + poll `try_wait`,
+/// quá hạn thì kill rồi báo lỗi. Trước đây `.output()` đợi vô hạn —
+/// input hỏng làm ffmpeg treo thì caller treo theo.
+fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ffmpeg spawn: {e}"))?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait().map_err(|e| format!("ffmpeg wait: {e}"))? {
+            Some(_) => break,
+            None => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("ffmpeg timeout sau {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("ffmpeg wait: {e}"))
+}
 
 #[derive(Deserialize)]
 pub struct Spec {
@@ -32,15 +61,14 @@ pub fn run(spec: &Spec) -> Result<String, String> {
         "convert_framed" => {
             let frame = std::path::PathBuf::from(std::env::current_dir().unwrap_or_default()).join("khung-stk/hoa-anh-dao.png");
             let frame_str = frame.to_string_lossy().to_string();
-            let out = Command::new(&ffmpeg)
+            let out = run_with_timeout(Command::new(&ffmpeg)
                 .args(["-y", "-i", &spec.input, "-i", &frame_str])
                 .args(["-filter_complex",
                     "[0:v]fps=15,scale=360:360:force_original_aspect_ratio=increase:flags=lanczos,crop=360:360,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*if(lte(hypot(X-179.5,Y-179.5),180),1,0)'[circle];\
                      [1:v]scale=480:480:flags=lanczos,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*if(gt(hypot(X-239.5,Y-239.5),180),1,0)'[frame];\
                      [frame][circle]overlay=60:60:shortest=1,scale=480:480:flags=lanczos,format=rgba[framed]"])
-                .args(["-map", "[framed]", "-vcodec", "libwebp", "-loop", "0", "-q:v", "65", &spec.output])
-                .output()
-                .map_err(|e| format!("ffmpeg spawn: {e}"))?;
+                .args(["-map", "[framed]", "-vcodec", "libwebp", "-loop", "0", "-q:v", "65", &spec.output]),
+                Duration::from_secs(120))?;
             if out.status.success() {
                 Ok(format!(r#"{{"ok":true,"path":"{}"}}"#, spec.output))
             } else {
@@ -48,14 +76,13 @@ pub fn run(spec: &Spec) -> Result<String, String> {
             }
         }
         "convert_static" => {
-            let out = Command::new(&ffmpeg)
+            let out = run_with_timeout(Command::new(&ffmpeg)
                 .args(["-y", "-loop", "1", "-i", &spec.input, "-t", "2.5"])
                 .args(["-filter_complex",
                     "scale=480:480:force_original_aspect_ratio=increase:flags=lanczos,crop=480:480[content];\
                      [content]geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*if(lte(hypot(X-239.5,Y-239.5),240),1,0)'"])
-                .args(["-vcodec", "libwebp", "-loop", "0", &spec.output])
-                .output()
-                .map_err(|e| format!("ffmpeg spawn: {e}"))?;
+                .args(["-vcodec", "libwebp", "-loop", "0", &spec.output]),
+                Duration::from_secs(120))?;
             if out.status.success() {
                 Ok(format!(r#"{{"ok":true,"path":"{}"}}"#, spec.output))
             } else {
@@ -63,10 +90,9 @@ pub fn run(spec: &Spec) -> Result<String, String> {
             }
         }
         "probe" => {
-            let out = Command::new("ffprobe")
-                .args(["-v", "json", "-show_format", "-show_streams", &spec.input])
-                .output()
-                .map_err(|e| format!("ffprobe spawn: {e}"))?;
+            let out = run_with_timeout(Command::new("ffprobe")
+                .args(["-v", "json", "-show_format", "-show_streams", &spec.input]),
+                Duration::from_secs(30))?;
             if out.status.success() {
                 Ok(String::from_utf8_lossy(&out.stdout).to_string())
             } else {
@@ -74,10 +100,9 @@ pub fn run(spec: &Spec) -> Result<String, String> {
             }
         }
         "thumbnail" => {
-            let out = Command::new(&ffmpeg)
-                .args(["-y", "-i", &spec.input, "-ss", &format!("{}", spec.time), "-vframes", "1", &spec.output])
-                .output()
-                .map_err(|e| format!("ffmpeg spawn: {e}"))?;
+            let out = run_with_timeout(Command::new(&ffmpeg)
+                .args(["-y", "-i", &spec.input, "-ss", &format!("{}", spec.time), "-vframes", "1", &spec.output]),
+                Duration::from_secs(30))?;
             if out.status.success() {
                 Ok(format!(r#"{{"ok":true,"path":"{}"}}"#, spec.output))
             } else {

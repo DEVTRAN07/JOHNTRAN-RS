@@ -294,55 +294,69 @@ pub fn cleanup_temp_dir(dir: &Path) {
 
 /// Port JS `getVideoInfo`: thử lần lượt từng endpoint cho tới khi có kết
 /// quả. Lỗi từng endpoint được gom lại như JS (`errors.join(" | ")`,
-/// cắt 180 ký tự ở thông báo cuối).
+/// cắt 180 ký tự ở thông báo cuối). Các endpoint chạy SONG SONG, lấy
+/// cái thành công đầu tiên (trước đây tuần tự 45s/base → worst 135s;
+/// nay worst ~45s).
 pub async fn fetch_video_info(
     http: &reqwest::Client,
     url: &str,
     api_bases: &[String],
 ) -> Result<TikTokInfo, String> {
-    let mut errors: Vec<String> = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
     for base in api_bases {
-        let endpoint = format!(
-            "{base}/?url={}&hd=1",
-            encode_component(url)
-        );
-        let attempt = async {
-            let resp = http
-                .get(&endpoint)
-                .header("User-Agent", TIKTOK_UA)
-                .header("Accept", "application/json")
-                .timeout(INFO_TIMEOUT)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(format!("HTTP {status}"));
+        let client = http.clone();
+        let base = base.clone();
+        let url = url.to_string();
+        set.spawn(async move {
+            let endpoint = format!("{base}/?url={}&hd=1", encode_component(&url));
+            let attempt = async {
+                let resp = client
+                    .get(&endpoint)
+                    .header("User-Agent", TIKTOK_UA)
+                    .header("Accept", "application/json")
+                    .timeout(INFO_TIMEOUT)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(format!("HTTP {status}"));
+                }
+                // `.json()` cần feature `json` mà commands không bật
+                // (chỉ rustls-tls + gzip) nên đọc text rồi parse tay — như
+                // autocmds.rs đã làm; không dựa vào feature unification.
+                let text = resp.text().await.map_err(|e| e.to_string())?;
+                let body: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                let code_ok = matches!(
+                    body.get("code").and_then(|c| c.as_i64()),
+                    Some(0) | Some(200)
+                );
+                match (code_ok, body.get("data")) {
+                    (true, Some(data)) if !data.is_null() => normalize_video_data(data),
+                    _ => Err(body
+                        .get("msg")
+                        .and_then(|m| m.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("không có dữ liệu")
+                        .to_string()),
+                }
+            };
+            match attempt.await {
+                Ok(info) => Ok(info),
+                // JS: normalize lỗi cũng chỉ là lỗi của endpoint đó.
+                Err(e) => Err(format!("{base}: {e}")),
             }
-            // `.json()` cần feature `json` mà commands không bật
-            // (chỉ rustls-tls + gzip) nên đọc text rồi parse tay — như
-            // autocmds.rs đã làm; không dựa vào feature unification.
-            let text = resp.text().await.map_err(|e| e.to_string())?;
-            let body: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-            let code_ok = matches!(
-                body.get("code").and_then(|c| c.as_i64()),
-                Some(0) | Some(200)
-            );
-            match (code_ok, body.get("data")) {
-                (true, Some(data)) if !data.is_null() => normalize_video_data(data),
-                _ => Err(body
-                    .get("msg")
-                    .and_then(|m| m.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("không có dữ liệu")
-                    .to_string()),
+        });
+    }
+    let mut errors: Vec<String> = Vec::new();
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(info)) => {
+                set.abort_all();
+                return Ok(info);
             }
-        };
-        match attempt.await {
-            Ok(info) => return Ok(info),
-            // JS: normalize lỗi cũng chỉ là lỗi của endpoint đó → thử
-            // endpoint tiếp theo, không dừng cả chuỗi.
-            Err(e) => errors.push(format!("{base}: {e}")),
+            Ok(Err(e)) => errors.push(e),
+            Err(_) => {}
         }
     }
     Err(format!(
@@ -353,16 +367,19 @@ pub async fn fetch_video_info(
 
 /// Tải 1 URL thành bytes, thử lại `retries` lần khi lỗi (tổng
 /// `retries + 1` lần gọi — JS: retries 1). Trả lỗi của lần thử cuối.
+/// `max_bytes` > 0 thì đọc theo chunk và lỗi sớm khi vượt cap (trước
+/// đây `resp.bytes()` nạp toàn bộ body rồi mới biết quá lớn).
 async fn download_bytes(
     http: &reqwest::Client,
     url: &str,
     timeout: Duration,
     retries: usize,
+    max_bytes: u64,
 ) -> Result<Vec<u8>, String> {
     let mut last_err = String::new();
     for _ in 0..=retries {
         let attempt = async {
-            let resp = http
+            let mut resp = http
                 .get(url)
                 .timeout(timeout)
                 .send()
@@ -372,10 +389,17 @@ async fn download_bytes(
             if !status.is_success() {
                 return Err(format!("HTTP {status}"));
             }
-            resp.bytes().await.map_err(|e| e.to_string())
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                if max_bytes > 0 && (bytes.len() as u64 + chunk.len() as u64) > max_bytes {
+                    return Err(format!("nội dung quá lớn (>{}MB)", max_bytes / 1_048_576));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
         };
         match attempt.await {
-            Ok(bytes) => return Ok(bytes.to_vec()),
+            Ok(bytes) => return Ok(bytes),
             Err(e) => last_err = e,
         }
     }
@@ -450,52 +474,54 @@ async fn run_inner(
     let bases = api_chain(api_url);
     let info = fetch_video_info(http, url, &bases).await?;
 
-    // ---- VIDEO ---- (JS: tải rỗng → throw "Video tải về rỗng".)
-    // Trước khi tải thì tra cache (khớp JS `cachedMedia`): trúng thì
-    // dùng bytes cache (caption "(cache)"), trượt thì tải rồi lưu cache.
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut has_video = false;
-    let mut video_cached = false;
-    if !info.video_url.is_empty() {
-        let bytes = match cache
+    // VIDEO + NHẠC tải SONG SONG (trước đây tải video xong mới tải nhạc
+    // → tổng = video + nhạc; nay tổng ≈ max(video, nhạc)). Giữ đúng ngữ
+    // nghĩa lỗi cũ: lỗi tải video → Err chung; nhạc rỗng thì bỏ qua lặng.
+    let video_fut = async {
+        if info.video_url.is_empty() {
+            return Ok::<Option<(Vec<u8>, bool)>, String>(None);
+        }
+        let (bytes, cached) = match cache
             .lookup(&info.video_url)
             .and_then(|p| std::fs::read(p).ok())
         {
-            Some(b) if !b.is_empty() => {
-                video_cached = true;
-                b
-            }
+            Some(b) if !b.is_empty() => (b, true),
             _ => {
-                let b = download_bytes(http, &info.video_url, VIDEO_TIMEOUT, DOWNLOAD_RETRIES)
-                    .await?;
+                let b = download_bytes(
+                    http,
+                    &info.video_url,
+                    VIDEO_TIMEOUT,
+                    DOWNLOAD_RETRIES,
+                    200 * 1024 * 1024,
+                )
+                .await?;
                 if b.is_empty() {
                     return Err("Video tải về rỗng".to_string());
                 }
                 cache.store(&info.video_url, &b, "video/mp4");
-                b
+                (b, false)
             }
         };
-        let path = dir.join("video.mp4");
-        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-        files.push(path);
-        has_video = true;
-    }
-
-    // ---- NHẠC ---- (JS: lỗi tải nhạc cũng rơi vào catch chung, nhưng
-    // tải về rỗng thì bỏ qua lặng lẽ — musicResult giữ null.)
-    // Nhạc cũng qua cache như video; caption nhạc JS không đổi theo
-    // cache nên không cần cờ cached ở đây.
-    let mut has_music = false;
-    if !info.music_url.is_empty() {
+        Ok(Some((bytes, cached)))
+    };
+    let music_fut = async {
+        if info.music_url.is_empty() {
+            return Ok::<Option<Vec<u8>>, String>(None);
+        }
         let bytes = match cache
             .lookup(&info.music_url)
             .and_then(|p| std::fs::read(p).ok())
         {
             Some(b) if !b.is_empty() => b,
             _ => {
-                let b =
-                    download_bytes(http, &info.music_url, MUSIC_TIMEOUT, DOWNLOAD_RETRIES)
-                        .await?;
+                let b = download_bytes(
+                    http,
+                    &info.music_url,
+                    MUSIC_TIMEOUT,
+                    DOWNLOAD_RETRIES,
+                    50 * 1024 * 1024,
+                )
+                .await?;
                 if !b.is_empty() {
                     let ext = audio_extension_from_url(&info.music_url);
                     cache.store(&info.music_url, &b, &format!("audio/{ext}"));
@@ -503,6 +529,21 @@ async fn run_inner(
                 b
             }
         };
+        Ok(Some(bytes))
+    };
+    let (video_res, music_res) = tokio::join!(video_fut, music_fut);
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut has_video = false;
+    let mut video_cached = false;
+    if let Some((bytes, cached)) = video_res? {
+        let path = dir.join("video.mp4");
+        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        files.push(path);
+        has_video = true;
+        video_cached = cached;
+    }
+    let mut has_music = false;
+    if let Some(bytes) = music_res? {
         if !bytes.is_empty() {
             let ext = audio_extension_from_url(&info.music_url);
             let path = dir.join(format!("audio.{ext}"));
@@ -888,5 +929,69 @@ mod tests {
             ),
             _ => panic!("link không http(s) phải trả text lỗi"),
         }
+    }
+
+    /// Server nội bộ trả 1 response sau `delay_ms` (cho test race).
+    fn serve_once_delayed(body: String, delay_ms: u64) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        addr
+    }
+
+    /// Race endpoint: 1 base chậm 2s + 1 base trả ngay — fetch phải trả
+    /// về trong < 1s nhờ lấy kết quả của base nhanh (trước đây thử tuần
+    /// tự: base chậm 2s chặn base nhanh).
+    #[tokio::test]
+    async fn fetch_video_info_race_lay_endpoint_nhanh_nhat() {
+        let body = json!({"code": 0, "data": {
+            "play": "https://cdn/p.mp4",
+            "title": "Clip race",
+            "author": {"nickname": "Test"},
+            "duration": 5
+        }})
+        .to_string();
+        let slow = serve_once_delayed(body.clone(), 2000);
+        let fast = serve_once_delayed(body, 0);
+        let start = std::time::Instant::now();
+        let info = fetch_video_info(
+            &client(),
+            "https://www.tiktok.com/@u/video/1",
+            &[format!("http://{slow}"), format!("http://{fast}")],
+        )
+        .await
+        .expect("phải fetch được từ endpoint nhanh");
+        assert_eq!(info.title, "Clip race");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "race endpoint mất {:?}, phải < 1s",
+            start.elapsed()
+        );
+    }
+
+    /// Download cap: body 100KB với cap 1KB phải lỗi sớm "quá lớn"
+    /// thay vì tải hết rồi mới biết.
+    #[tokio::test]
+    async fn download_bytes_vuot_cap_loi_som() {
+        let body = "x".repeat(100 * 1024);
+        let addr = serve_once(body);
+        let url = format!("http://{addr}/big.bin");
+        let err = download_bytes(&client(), &url, Duration::from_secs(10), 0, 1024)
+            .await
+            .unwrap_err();
+        assert!(err.contains("quá lớn"), "lỗi cap phải ghi 'quá lớn': {err}");
     }
 }

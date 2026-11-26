@@ -4,10 +4,18 @@
 // hai bản này chưa hợp nhất — phase sau gộp khi làm music in-process.
 
 use reqwest::Client;
+use std::time::Duration;
 
-pub struct DoHResolver {
-    pub ip: String,
-    pub host: String,
+/// Client reqwest có timeout + pool tái dùng cho các binary media:
+/// trước đây mỗi binary `Client::new()` không timeout — API treo thì
+/// lệnh treo tới khi `run_binary` (30s) cứu, lãng phí cả cửa sổ.
+pub fn timed_client(timeout_secs: u64) -> Client {
+    Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(5))
+        .gzip(true)
+        .build()
+        .unwrap_or_else(|_| Client::new())
 }
 
 pub struct HttpError {
@@ -22,26 +30,21 @@ pub struct Response {
 
 pub struct HttpClient {
     allowed_hosts: Vec<String>,
-    doh_resolvers: Vec<DoHResolver>,
+    client: Client,
 }
 
 impl HttpClient {
     pub fn new(allowed_hosts: Vec<String>) -> Self {
-        let resolvers = vec![
-            DoHResolver { ip: "1.1.1.1".into(), host: "cloudflare-dns.com".into() },
-            DoHResolver { ip: "1.0.0.1".into(), host: "cloudflare-dns.com".into() },
-            DoHResolver { ip: "8.8.8.8".into(), host: "dns.google".into() },
-            DoHResolver { ip: "8.8.4.4".into(), host: "dns.google".into() },
-        ];
-        Self { allowed_hosts, doh_resolvers: resolvers }
+        Self {
+            allowed_hosts,
+            // Build 1 lần, tái dùng pool/TLS + timeout 30s (trước đây
+            // `request()` build client mới mỗi lần gọi, không timeout).
+            client: timed_client(30),
+        }
     }
 
     pub fn allowed_hosts(&self) -> &[String] {
         &self.allowed_hosts
-    }
-
-    pub fn doh_resolvers(&self) -> &[DoHResolver] {
-        &self.doh_resolvers
     }
 
     pub fn host_allowed(&self, url: &str) -> bool {
@@ -52,7 +55,7 @@ impl HttpClient {
 
     pub async fn request(&self, url: &str, method: &str, headers: Option<serde_json::Value>, body: Option<String>) -> Result<Response, HttpError> {
         if !self.host_allowed(url) { return Err(HttpError { message: format!("host not allowed: {url}") }); }
-        let client = Client::builder().gzip(true).build().map_err(|e| HttpError { message: e.to_string() })?;
+        let client = &self.client;
         let m = method.to_uppercase();
         let mut req = client.request(m.parse().unwrap_or(reqwest::Method::GET), url);
         if let Some(h) = headers { if let Some(obj) = h.as_object() { for (k, v) in obj { if let Some(s) = v.as_str() { req = req.header(k, s); } } } }

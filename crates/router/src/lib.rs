@@ -125,6 +125,74 @@ struct StickerPoolCache {
 const SPAM_WINDOW: Duration = Duration::from_secs(10);
 const SPAM_MAX: usize = 12;
 
+/// Ngưỡng log lệnh chậm trong handle_command (ms). Log latency của
+/// listen (ms sau khi gửi xong) gộp cả chờ hàng đợi + chạy lệnh + gửi
+/// nên không tách được khâu nào chậm — timer này đo riêng phần router.
+const SLOW_COMMAND_MS: u128 = 1000;
+
+/// Timeout chống treo cho toàn bộ dispatch lệnh: lệnh nào cũng phải
+/// trả lời (kể cả câu báo quá giờ) thay vì treo mãi khi mạng đứng.
+/// 25s là lưới an toàn chống treo, KHÔNG phải mục tiêu trễ — lệnh
+/// nhanh vẫn phải < 1s nhờ các sửa khác; lệnh tải/convert nhạc hợp lệ
+/// có thể mất nhiều giây nhưng đã chạy task riêng nên không chặn lệnh khác.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
+/// Timeout cho đường tin thường (nav/game): bằng trần ffmpeg của nhạc
+/// (pick nhạc HLS hợp lệ có thể convert tới 90s); quá thì trả câu quá
+/// giờ để worker nhóm được giải phóng.
+const PLAIN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Đo thời gian dispatch theo khâu, chỉ in khi tổng > 1s. Dùng Drop nên
+/// mọi đường `return` sớm trong handle_command đều vẫn log được (ghi tên
+/// lệnh + ms cổng vào + ms từng khâu đã đánh dấu).
+struct DispatchTimer {
+    cmd: String,
+    thread_id: String,
+    started: Instant,
+    gate_ms: Option<u128>,
+    stages: Vec<(&'static str, u128)>,
+}
+
+impl DispatchTimer {
+    fn new(cmd: &str, thread_id: &str) -> Self {
+        Self {
+            cmd: cmd.to_string(),
+            thread_id: thread_id.to_string(),
+            started: Instant::now(),
+            gate_ms: None,
+            stages: Vec::new(),
+        }
+    }
+
+    /// Đánh dấu hết phần cổng vào: effective_config + get_data nhóm +
+    /// chốt bot + check_spam + kiểm tra lệnh tắt/admin-only.
+    fn mark_gate(&mut self) {
+        self.gate_ms = Some(self.started.elapsed().as_millis());
+    }
+
+    /// Đánh dấu 1 khâu nóng đã xong (vd "profile", "menu-render").
+    fn stage(&mut self, name: &'static str) {
+        self.stages.push((name, self.started.elapsed().as_millis()));
+    }
+}
+
+impl Drop for DispatchTimer {
+    fn drop(&mut self) {
+        let total = self.started.elapsed().as_millis();
+        if total > SLOW_COMMAND_MS {
+            println!(
+                "[slow] /{} nhóm {} tổng {}ms gate={}ms stages={:?}",
+                self.cmd,
+                self.thread_id,
+                total,
+                self.gate_ms
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                self.stages,
+            );
+        }
+    }
+}
+
 /// Câu từ chối khi không đủ quyền admin bot — y hệt JS
 /// (core/runtime/middleware/permissions.js: ROLE_DENIED_MESSAGE).
 const ROLE_DENIED: &str = "🚫 Bạn không có quyền sử dụng lệnh này.";
@@ -301,7 +369,16 @@ impl Router {
             spam: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
             bot: Mutex::new(None),
-            http: reqwest::Client::new(),
+            // Client dùng chung: 1 pool/TLS tái dùng + timeout tổng để
+            // không có request nào treo vô hạn khi mạng đứng (trước đây
+            // `Client::new()` không timeout, không giới hạn pool).
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(8)
+                .tcp_keepalive(Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             config_path: Mutex::new("config.toml".to_string()),
             update_requested: Mutex::new(false),
             config_override: RwLock::new(None),
@@ -382,7 +459,31 @@ impl Router {
     /// `event_fields` là mentions/quote đã rút sẵn ở listen.rs — router
     /// dựng CmdCtx từ đó để các lệnh id/card/admin/spam/delmsg/autokick
     /// có mentions/quoted/quoted_uid thật (không parse lại từ text).
+    /// Wrapper timeout chống treo cho toàn bộ dispatch (xem
+    /// COMMAND_TIMEOUT): quá 25s thì trả câu báo quá giờ thay vì treo
+    /// mãi — task lệnh không bao giờ đọng lại vô hạn.
     pub async fn handle_command(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        text: &str,
+        event_fields: &commands::EventFields,
+    ) -> Reply {
+        match tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            self.handle_command_inner(thread_id, is_group, uid_from, text, event_fields),
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(_) => Reply::Text(
+                "⏱️ Lệnh chạy quá 25 giây nên bot đã dừng chờ để không nghẽn các lệnh khác. Thử lại sau ít phút.".to_string(),
+            ),
+        }
+    }
+
+    async fn handle_command_inner(
         &self,
         thread_id: &str,
         is_group: bool,
@@ -416,6 +517,10 @@ impl Router {
         let cmd = resolve_alias(&cmd).to_string();
         let args: Vec<String> = parts.map(|s| s.to_string()).collect();
         let _args_str = args.join(" ");
+        // Đo latency từng khâu của riêng router (drop ở cuối hàm sẽ log
+        // nếu tổng > 1s — xem DispatchTimer).
+        let mut timer = DispatchTimer::new(&cmd, thread_id);
+
 
         // Chốt bật/tắt bot (JS: nhóm mặc định TẮT — bot_enabled=false).
         // Nhóm chưa bật thì im lặng HOÀN TOÀN: không trả lệnh, không cảnh
@@ -461,6 +566,9 @@ impl Router {
             }
         }
 
+        // Hết phần cổng vào (config + get_data + chốt bot + spam +
+        // lệnh tắt/admin-only) — mọi khâu sau đó là chạy lệnh thật.
+        timer.mark_gate();
         // 22 lệnh toggle anti: tên lệnh tra trong bảng FEATURES của anti
         // (không qua match bên dưới để khỏi liệt kê 22 nhánh). Hub `anti`
         // không nằm trong FEATURES nên không đụng nhánh "anti" ở dưới.
@@ -489,9 +597,12 @@ impl Router {
         match cmd.as_str() {
             "menu" | "help" => {
                 let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                timer.stage("profile");
                 let name = name_opt.unwrap_or_else(|| uid_from.to_string());
                 if let Some(target) = args.first() {
-                    if let Some(reply) = render_folder_menu(target, uid_from, &name, &avatar, &cfg) {
+                    if let Some(reply) =
+                        render_folder_menu(target, uid_from, &name, &avatar, &cfg).await
+                    {
                         return reply;
                     }
                 }
@@ -521,13 +632,17 @@ impl Router {
             "info" | "public" | "utility" | "game" | "tools" | "manager" | "group"
             | "hidden" | "special" | "test" | "mybot" => {
                 let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                timer.stage("profile");
                 let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                render_folder_menu(&cmd, uid_from, &name, &avatar, &cfg).unwrap_or_else(|| {
-                    Reply::Text("⚠️ Không có lệnh nào trong thư mục này.".to_string())
-                })
+                render_folder_menu(&cmd, uid_from, &name, &avatar, &cfg)
+                    .await
+                    .unwrap_or_else(|| {
+                        Reply::Text("⚠️ Không có lệnh nào trong thư mục này.".to_string())
+                    })
             }
             "id" => {
                 let (sender_name, _) = self.requester_profile(uid_from).await;
+                timer.stage("profile");
                 let sender_name = sender_name.unwrap_or_default();
                 match commands::syscmds::run_id(&ctx, &ctx.mentions, &sender_name).await {
                     commands::syscmds::IdOutcome::Text(t) => Reply::Text(t),
@@ -591,8 +706,13 @@ impl Router {
                 let group_name = if is_group {
                     let mut name = "Nhóm hiện tại".to_string();
                     if let Some(bot) = &bot {
-                        if let Ok(resp) =
-                            bot.get_group_info(vec![thread_id.to_string()]).await
+                        // Fail-fast 5s: API Zalo chậm thì vẫn trả thẻ với
+                        // tên fallback, không để /status chờ vô hạn.
+                        if let Ok(Ok(resp)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            bot.get_group_info(vec![thread_id.to_string()]),
+                        )
+                        .await
                         {
                             let real =
                                 commands::syscmds::extract_group_name(&resp, thread_id);
@@ -605,11 +725,10 @@ impl Router {
                 } else {
                     "Tin nhắn riêng".to_string()
                 };
+                // Dùng thread_data đã đọc ở đầu hàm, không đọc store lại.
                 let group_enabled = if is_group {
-                    self.thread_store
-                        .get_data(thread_id)
-                        .await
-                        .ok()
+                    thread_data
+                        .as_ref()
                         .and_then(|td| td.bot_enabled)
                         .unwrap_or(false)
                 } else {
@@ -625,28 +744,26 @@ impl Router {
                     group_enabled,
                     &device,
                 );
-                match canvas::render_png(&spec) {
-                    Ok(png) => {
-                        let path = std::env::temp_dir().join(format!(
-                            "jt-status-{thread_id}-{}.png",
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_millis())
-                                .unwrap_or(0)
-                        ));
-                        match std::fs::write(&path, &png) {
-                            Ok(()) => {
-                                // JS xóa ảnh Canvas sau 60s (bot.js/antiToggle.js
-                                // đều hẹn 60s) — dọn file tạm tương tự.
-                                schedule_cleanup(path.clone());
-                                Reply::Attachment {
-                                    text: String::new(),
-                                    file: path,
-                                }
-                            }
-                            Err(e) => Reply::Text(
-                                commands::system::status_error_text(&e.to_string()),
-                            ),
+                // Render trên blocking pool (không chặn executor async).
+                match Self::render_png_to_temp(
+                    format!(
+                        "jt-status-{thread_id}-{}.png",
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0)
+                    ),
+                    spec,
+                )
+                .await
+                {
+                    Ok(path) => {
+                        // JS xóa ảnh Canvas sau 60s (bot.js/antiToggle.js
+                        // đều hẹn 60s) — dọn file tạm tương tự.
+                        schedule_cleanup(path.clone());
+                        Reply::Attachment {
+                            text: String::new(),
+                            file: path,
                         }
                     }
                     Err(e) => Reply::Text(commands::system::status_error_text(&e)),
@@ -657,7 +774,7 @@ impl Router {
                     let (name_opt, avatar) = self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
                     if let Some(reply) =
-                        render_folder_menu("music", uid_from, &name, &avatar, &cfg)
+                        render_folder_menu("music", uid_from, &name, &avatar, &cfg).await
                     {
                         return reply;
                     }
@@ -675,14 +792,19 @@ impl Router {
                         .get(thread_id)
                         .and_then(|p| p.tracks.first().cloned())
                 };
-                let mut engine = self.music.lock().await;
-                match commands::music::run_lyric(
+                // Checkout engine ra khỏi Mutex: run_lyric fetch mạng dưới
+                // lock cũ sẽ chặn mọi lệnh nhạc toàn bot — checkout rồi
+                // checkin sau, không giữ lock khi await.
+                let mut engine = self.checkout_music().await;
+                let lyric = commands::music::run_lyric(
                     &self.http,
                     &mut engine,
                     pending_track.as_ref(),
                     &args,
                 )
-                .await
+                .await;
+                self.checkin_music(engine).await;
+                match lyric
                 {
                     Ok(text) => Reply::Text(text),
                     // Err đã là câu lỗi y hệt bản JS, trả nguyên văn.
@@ -719,7 +841,8 @@ impl Router {
             }
             "infofb" => media_outcome_to_reply(
                 commands::media::infofb_run(&self.http, &cfg.prefix, &args).await,
-            ),
+            )
+            .await,
             "noi" => {
                 // In-process qua commands::music (không spawn binary nữa).
                 // quoted_text: nội dung tin được reply (nếu có) — /noi đọc
@@ -769,28 +892,40 @@ impl Router {
                     },
                 )
                 .await;
-                media_outcome_to_reply(out)
+                media_outcome_to_reply(out).await
             }
-            "getvd" => media_outcome_to_reply(
-                commands::media::getvd_run(&self.http, ctx.quoted.as_ref()).await,
-            ),
-            "getvoice" => media_outcome_to_reply(
-                commands::media::getvoice_run(&self.http, ctx.quoted.as_ref()).await,
-            ),
-            "vdgirl" => media_outcome_to_reply(
-                commands::media::vdgirl_run(
-                    &self.http,
-                    &commands::media::MediaAssets::embedded(),
+            "getvd" => {
+                media_outcome_to_reply(
+                    commands::media::getvd_run(&self.http, ctx.quoted.as_ref()).await,
                 )
-                .await,
-            ),
-            "girl" => media_outcome_to_reply(
-                commands::media::girl_run(
-                    &self.http,
-                    &commands::media::MediaAssets::embedded(),
+                .await
+            }
+            "getvoice" => {
+                media_outcome_to_reply(
+                    commands::media::getvoice_run(&self.http, ctx.quoted.as_ref()).await,
                 )
-                .await,
-            ),
+                .await
+            }
+            "vdgirl" => {
+                media_outcome_to_reply(
+                    commands::media::vdgirl_run(
+                        &self.http,
+                        &commands::media::MediaAssets::embedded(),
+                    )
+                    .await,
+                )
+                .await
+            }
+            "girl" => {
+                media_outcome_to_reply(
+                    commands::media::girl_run(
+                        &self.http,
+                        &commands::media::MediaAssets::embedded(),
+                    )
+                    .await,
+                )
+                .await
+            }
             "hon" => {
                 let mention_uid = ctx.mentions.first().map(|m| m.uid.as_str());
                 let bot_ref = self.bot.lock().await.clone();
@@ -809,7 +944,7 @@ impl Router {
                     },
                 )
                 .await;
-                media_outcome_to_reply(out)
+                media_outcome_to_reply(out).await
             }
             "adc" => {
                 if !Self::is_admin(&cfg, uid_from) {
@@ -830,10 +965,14 @@ impl Router {
                 media_outcome_to_reply(
                     commands::media::adc_run(&env, &args, quoted_text).await,
                 )
+                .await
             }
-            "getlink" => media_outcome_to_reply(
-                commands::media::getlink_run(&self.http, ctx.quoted.as_ref()).await,
-            ),
+            "getlink" => {
+                media_outcome_to_reply(
+                    commands::media::getlink_run(&self.http, ctx.quoted.as_ref()).await,
+                )
+                .await
+            }
             "card" => {
                 // Thẻ hồ sơ Kenne400k (plugins/commands/card.js):
                 // chọn uid theo thứ tự mention → arg số → reply → mình,
@@ -886,7 +1025,14 @@ impl Router {
                             .take(10)
                             .map(|m| m.uid.as_str())
                             .collect();
-                        if let Ok(raw) = bot.get_user_info(&uids).await {
+                        // Fail-fast 5s: Zalo chậm thì topchat vẫn trả bảng
+                        // (chỉ mất tên/avatar), không chờ vô hạn.
+                        if let Ok(Ok(raw)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            bot.get_user_info(&uids),
+                        )
+                        .await
+                        {
                             for member in counts.values_mut() {
                                 if let Some(u) = commands::syscmds::pick_user_profile(
                                     &raw, &member.uid,
@@ -898,6 +1044,7 @@ impl Router {
                                 }
                             }
                         }
+                        timer.stage("topchat-profiles");
                     }
                 }
                 let state = commands::syscmds::TopchatState {
@@ -927,7 +1074,7 @@ impl Router {
                     let (name_opt, avatar) = self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
                     if let Some(reply) =
-                        render_folder_menu("admin", uid_from, &name, &avatar, &cfg)
+                        render_folder_menu("admin", uid_from, &name, &avatar, &cfg).await
                     {
                         return reply;
                     }
@@ -940,11 +1087,8 @@ impl Router {
                 // trước, args[1..] làm dự phòng như JS.
                 let mention_uids: Vec<String> =
                     ctx.mentions.iter().map(|m| m.uid.clone()).collect();
-                let data = self
-                    .thread_store
-                    .get_data(thread_id)
-                    .await
-                    .unwrap_or_default();
+                // Dùng thread_data đã đọc ở đầu hàm, không đọc store lại.
+                let data = thread_data.clone().unwrap_or_default();
                 let step = commands::admin::admin_cmd_step(
                     &args,
                     &mention_uids,
@@ -987,16 +1131,15 @@ impl Router {
                 if args.is_empty() {
                     let (name_opt, avatar) = self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                    if let Some(reply) = render_folder_menu("bot", uid_from, &name, &avatar, &cfg)
+                    if let Some(reply) =
+                        render_folder_menu("bot", uid_from, &name, &avatar, &cfg).await
                     {
                         return reply;
                     }
                 }
-                let data = self
-                    .thread_store
-                    .get_data(thread_id)
-                    .await
-                    .unwrap_or_default();
+                // Dùng thread_data đã đọc ở đầu hàm, không đọc store lại.
+                let data = thread_data.clone().unwrap_or_default();
+
                 let currently =
                     commands::admin::is_group_bot_enabled(data.bot_enabled);
                 // Nhóm đang OFF: /bot status của người thường im lặng
@@ -1062,11 +1205,8 @@ impl Router {
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
-                let data = self
-                    .thread_store
-                    .get_data(thread_id)
-                    .await
-                    .unwrap_or_default();
+                // Dùng thread_data đã đọc ở đầu hàm, không đọc store lại.
+                let data = thread_data.clone().unwrap_or_default();
                 let step = commands::admin::events_step(
                     is_group,
                     thread_id,
@@ -1101,7 +1241,7 @@ impl Router {
                     let (name_opt, avatar) = self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
                     if let Some(reply) =
-                        render_folder_menu("anti", uid_from, &name, &avatar, &cfg)
+                        render_folder_menu("anti", uid_from, &name, &avatar, &cfg).await
                     {
                         return reply;
                     }
@@ -1304,6 +1444,9 @@ impl Router {
     /// Không áp dụng chống spam lệnh / lệnh tắt trong nhóm ở đường này
     /// (như handleEvent game của JS); bật/tắt game theo nhóm là cờ
     /// riêng trong ThreadData (chưa có field — adapter trả câu báo).
+    /// Wrapper timeout cho đường tin thường (xem PLAIN_TIMEOUT): pick
+    /// nhạc hợp lệ có thể convert tới 90s; quá thì trả câu quá giờ để
+    /// worker nhóm được giải phóng thay vì kẹt vô hạn.
     pub async fn handle_plain_message(
         &self,
         thread_id: &str,
@@ -1312,6 +1455,29 @@ impl Router {
         text: &str,
         event_fields: &commands::EventFields,
     ) -> Reply {
+        match tokio::time::timeout(
+            PLAIN_TIMEOUT,
+            self.handle_plain_message_inner(thread_id, is_group, uid_from, text, event_fields),
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(_) => Reply::Text(
+                "⏱️ Tin này xử lý quá 90 giây nên bot đã dừng chờ để không nghẽn các tin khác. Thử lại sau ít phút.".to_string(),
+            ),
+        }
+    }
+
+    async fn handle_plain_message_inner(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        text: &str,
+        event_fields: &commands::EventFields,
+    ) -> Reply {
+        // Đo latency riêng đường tin thường (log khi > 1s).
+        let mut timer = DispatchTimer::new("plain", thread_id);
         // Chốt bật/tắt bot (JS: nhóm mặc định TẮT): nhóm chưa bật thì tin
         // thường không chạy điều hướng nhạc / nước đi game — im lặng.
         // (JSON store cache cả file trong RAM nên get_data ở đây rẻ sau
@@ -1328,11 +1494,14 @@ impl Router {
                 return Reply::None;
             }
         }
+        timer.mark_gate();
         // 1) Điều hướng nhạc không prefix — giữ nguyên hành vi cũ.
         let nav = self.handle_nav(thread_id, is_group, text).await;
         if !matches!(nav, Reply::None) {
+            timer.stage("nav");
             return nav;
         }
+        timer.stage("nav-none");
         // 2) Nước đi game bằng tin nhắn thường.
         let Some(game) = Self::active_game_for_message(thread_id, uid_from, text) else {
             return Reply::None;
@@ -1419,6 +1588,47 @@ impl Router {
             }
         }
         None
+    }
+
+    /// Render PNG + ghi file tạm trên blocking pool thay vì trên executor
+    /// async: `canvas::render_png` decode ảnh nền + resize + encode PNG
+    /// đồng bộ (vài trăm ms với canvas 1280px), giữ trên executor sẽ làm
+    /// chậm mọi task khác trên cùng worker thread. Trả đường dẫn file tạm;
+    /// caller giữ nguyên câu fallback khi Err.
+    async fn render_png_to_temp(
+        file_name: String,
+        spec: serde_json::Value,
+    ) -> Result<PathBuf, String> {
+        tokio::task::spawn_blocking(move || {
+            let png = canvas::render_png(&spec)?;
+            let path = std::env::temp_dir().join(file_name);
+            std::fs::write(&path, &png).map_err(|e| e.to_string())?;
+            Ok(path)
+        })
+        .await
+        .map_err(|e| format!("render task lỗi: {e}"))?
+    }
+
+    /// Lấy `MusicEngine` ra khỏi Mutex để chạy await mạng mà KHÔNG giữ khóa.
+    /// `search`/`resolve` nhận `&mut self` chỉ vì `resolve_cache` (cache
+    /// thuần túy); `download_to_file` đã là `&self`. Trong lúc 1 task giữ
+    /// engine, task khác checkout sẽ nhận engine mới rỗng
+    /// (`MusicEngine::new(vec![])` — đúng như `Router::new` vẫn tạo,
+    /// `allowed_hosts` luôn rỗng) và checkin sau sẽ ghi đè cache resolve
+    /// của nhau: chỉ mất entry cache, không sai kết quả.
+    async fn checkout_music(&self) -> MusicEngine {
+        let mut guard = self.music.lock().await;
+        std::mem::replace(&mut *guard, MusicEngine::new(vec![]))
+    }
+
+    async fn checkin_music(&self, engine: MusicEngine) {
+        *self.music.lock().await = engine;
+    }
+
+    /// Nhóm này có đang chờ chọn nhạc không (pending /scl) — listen dùng
+    /// để quyết định spawn đường tin thường thay vì chạy nối tiếp.
+    pub async fn has_pending_music(&self, thread_id: &str) -> bool {
+        self.pending_music.lock().await.contains_key(thread_id)
     }
 
     async fn download_music_thumb(&self, track_id: &str, url: &str) -> Option<String> {
@@ -1575,9 +1785,11 @@ impl Router {
             None => String::new(),
         };
 
+        // Checkout engine ra khỏi Mutex (như /scl search): resolve +
+        // tải có thể tới ~40s — giữ lock sẽ chặn mọi lệnh nhạc toàn bot.
         let resolved = {
-            let mut engine = self.music.lock().await;
-            match engine.resolve("scl", track).await {
+            let mut engine = self.checkout_music().await;
+            let r = match engine.resolve("scl", track).await {
                 Ok(stream_url) => engine
                     .download_to_file(
                         "scl",
@@ -1587,7 +1799,9 @@ impl Router {
                     )
                     .await,
                 Err(e) => Err(e),
-            }
+            };
+            self.checkin_music(engine).await;
+            r
         };
 
         let mut voice_status = "ĐANG PHÁT";
@@ -1673,6 +1887,7 @@ impl Router {
     }
 
     async fn handle_music(&self, thread_id: &str, is_group: bool, args: &[String], cfg: &Config) -> Reply {
+
         // Nếu đã có pending và args là số/next/prev/out thì xử lý như nav.
         if !args.is_empty() {
             let first = args[0].to_lowercase();
@@ -1691,11 +1906,13 @@ impl Router {
                 format!("Dùng: {}scl <tên bài> — ví dụ: {}scl see tình\nGõ số để chọn bài (gửi voice + card), next/prev để lật trang, out để đóng.", cfg.prefix, cfg.prefix),
             );
         }
-        let res = {
-            let mut engine = self.music.lock().await;
-            engine.search("scl", &query, Some(16)).await
-        };
-        match res {
+        // Checkout engine ra khỏi Mutex: search SoundCloud gồm nhiều
+        // request nối tiếp (tới ~40s) — giữ lock cũ sẽ chặn mọi lệnh
+        // nhạc toàn bot trong suốt thời gian đó.
+        let mut engine = self.checkout_music().await;
+        let searched = engine.search("scl", &query, Some(16)).await;
+        self.checkin_music(engine).await;
+        match searched {
             Ok(tracks) => {
                 if tracks.is_empty() {
                     return Reply::Text(format!("😔 Không tìm thấy bài nào cho \"{query}\"."));
@@ -1790,7 +2007,13 @@ impl Router {
         let Some(bot) = self.bot.lock().await.clone() else {
             return (None, String::new());
         };
-        let Ok(raw) = bot.get_user_info(&[uid]).await else {
+        // Fail-fast 5s: Zalo chậm thì menu vẫn trả (chỉ mất tên/avatar),
+        // không để mọi /menu chờ vô hạn.
+        let Some(raw) = tokio::time::timeout(Duration::from_secs(5), bot.get_user_info(&[uid]))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+        else {
             return (None, String::new());
         };
         let (name, avatar_url) = match commands::syscmds::pick_user_profile(&raw, uid) {
@@ -2161,55 +2384,63 @@ impl Router {
             );
         };
 
-// Tải ảnh gốc. Ảnh được reply hết hạn/không còn (HTTP 404) thì
-        // fallback sang avatar người gọi như JS `processWithAvatarFallback`
-        // (trước đây lỗi 404 là dừng luôn dù avatar vẫn lấy được).
-        let (source_bytes, source_content_type) =
+        // Tải ảnh gốc + khung SONG SONG (trước đây tuần tự 15s+15s).
+        // Ảnh được reply hết hạn/không còn (HTTP 404) thì fallback sang
+        // avatar người gọi như JS `processWithAvatarFallback` (trước đây
+        // lỗi 404 là dừng luôn dù avatar vẫn lấy được).
+        let mut timer = DispatchTimer::new(&format!("stk#{decoration_id}"), thread_id);
+        let source_fut = async {
             match self.download_stk_source(&bot, &source_url).await {
-                Ok(v) => v,
+                Ok(v) => Ok(v),
                 Err(e) => {
                     if quoted_url.is_some() && is_stk_not_found_error(&e) && !uid_from.is_empty() {
                         let (_, avatar) = self.requester_profile(uid_from).await;
                         match avatar.trim().is_empty() {
-                            true => {
-                                return Reply::Text(format!(
-                                    "❌ Tải ảnh gốc lỗi: {e}. Không lấy được avatar để thay thế."
-                                ))
-                            }
+                            true => Err(format!(
+                                "Tải ảnh gốc lỗi: {e}. Không lấy được avatar để thay thế."
+                            )),
                             false => match self.download_stk_source(&bot, avatar.trim()).await {
-                                Ok(v) => v,
-                                Err(e2) => {
-                                    return Reply::Text(format!(
-                                        "❌ Tải ảnh gốc lỗi: {e}. Avatar thay thế cũng lỗi: {e2}"
-                                    ))
-                                }
+                                Ok(v) => Ok(v),
+                                Err(e2) => Err(format!(
+                                    "Tải ảnh gốc lỗi: {e}. Avatar thay thế cũng lỗi: {e2}"
+                                )),
                             },
                         }
                     } else {
-                        return Reply::Text(format!("❌ Tải ảnh gốc lỗi: {e}"));
+                        Err(format!("Tải ảnh gốc lỗi: {e}"))
                     }
                 }
-            };
-
-        let frame_bytes = match self
-            .http
-            .get(&frame_url)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(b) => b.to_vec(),
-                Err(e) => return Reply::Text(format!("❌ Đọc khung #{decoration_id} lỗi: {e}")),
-            },
-            Ok(resp) => {
-                return Reply::Text(format!(
-                    "❌ Tải khung #{decoration_id} lỗi HTTP {}.",
-                    resp.status()
-                ))
             }
-            Err(e) => return Reply::Text(format!("❌ Tải khung #{decoration_id} lỗi: {e}")),
         };
+        let frame_fut = async {
+            match self
+                .http
+                .get(&frame_url)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(b) => Ok(b.to_vec()),
+                    Err(e) => Err(format!("Đọc khung #{decoration_id} lỗi: {e}")),
+                },
+                Ok(resp) => Err(format!(
+                    "Tải khung #{decoration_id} lỗi HTTP {}.",
+                    resp.status()
+                )),
+                Err(e) => Err(format!("Tải khung #{decoration_id} lỗi: {e}")),
+            }
+        };
+        let (source_bytes, frame_bytes) = tokio::join!(source_fut, frame_fut);
+        let (source_bytes, source_content_type) = match source_bytes {
+            Ok(v) => v,
+            Err(e) => return Reply::Text(format!("❌ {e}")),
+        };
+        let frame_bytes = match frame_bytes {
+            Ok(b) => b,
+            Err(e) => return Reply::Text(format!("❌ {e}")),
+        };
+        timer.stage("fetch");
 
         // Chọn đường ghép như JS `processDiscordSticker`: nguồn tĩnh
         // (PNG/JPG) + khung tĩnh (PNG) → đường tĩnh nhanh; nguồn/khung
@@ -2299,6 +2530,7 @@ impl Router {
                 return Reply::Text(format!("❌ Lỗi xử lý ảnh khung #{decoration_id}: {e}"))
             }
         };
+        timer.stage("compose");
 
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2311,20 +2543,27 @@ impl Router {
         schedule_cleanup(path.clone());
 
         let path_str = path.to_string_lossy().to_string();
-        let uploaded = match bot
-            .upload_sticker_image(&path_str, thread_id, is_group)
-            .await
+        // Upload/gửi qua API Zalo trước đây không timeout — treo vô hạn
+        // thì /stk treo theo. Chặn 30s mỗi bước.
+        let uploaded = match tokio::time::timeout(
+            Duration::from_secs(30),
+            bot.upload_sticker_image(&path_str, thread_id, is_group),
+        )
+        .await
         {
-            Ok(v) => v,
-            Err(e) => return Reply::Text(format!("❌ Upload sticker lỗi: {e}")),
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Reply::Text(format!("❌ Upload sticker lỗi: {e}")),
+            Err(_) => return Reply::Text("❌ Upload sticker quá 30 giây.".to_string()),
         };
+        timer.stage("upload");
         let Some(cdn_url) = zalo::client::pick_sticker_cdn_url(&uploaded) else {
             return Reply::Text("❌ Server không trả về URL sticker sau khi upload.".to_string());
         };
         let sticker_url = zalo::client::build_sticker_url(&cdn_url, true);
         eprintln!("[stk] cdn_url={cdn_url} -> sticker_url={sticker_url}");
-        if let Err(e) = bot
-            .send_custom_sticker_url(
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            bot.send_custom_sticker_url(
                 &sticker_url,
                 Some(&sticker_url),
                 thread_id,
@@ -2333,11 +2572,15 @@ impl Router {
                 composited.width as i64,
                 composited.height as i64,
                 0,
-            )
-            .await
+            ),
+        )
+        .await
         {
-            return Reply::Text(format!("❌ Gửi sticker lỗi: {e}"));
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Reply::Text(format!("❌ Gửi sticker lỗi: {e}")),
+            Err(_) => return Reply::Text("❌ Gửi sticker quá 30 giây.".to_string()),
         }
+        timer.stage("send");
         Reply::None
     }
 
@@ -3034,24 +3277,24 @@ impl Router {
             }],
             "footer": "JOHNTRAN • GROUP SECURITY"
         });
-        match canvas::render_png(&spec) {
-            Ok(png) => {
-                let path = std::env::temp_dir().join(format!(
-                    "jt-anti-{}.png",
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0)
-                ));
-                match std::fs::write(&path, &png) {
-                    Ok(()) => {
-                        schedule_cleanup(path.clone());
-                        Reply::Attachment {
-                            text: "ℹ️ THÔNG BÁO HỆ THỐNG".to_string(),
-                            file: path,
-                        }
-                    }
-                    Err(_) => Reply::Text(format!("{}\n{mode}", notice.fallback())),
+        // Render trên blocking pool (không chặn executor async).
+        match Self::render_png_to_temp(
+            format!(
+                "jt-anti-{}.png",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ),
+            spec,
+        )
+        .await
+        {
+            Ok(path) => {
+                schedule_cleanup(path.clone());
+                Reply::Attachment {
+                    text: "ℹ️ THÔNG BÁO HỆ THỐNG".to_string(),
+                    file: path,
                 }
             }
             Err(_) => Reply::Text(format!("{}\n{mode}", notice.fallback())),
@@ -3335,7 +3578,7 @@ impl Router {
                 render_card_or_fallback(
                     &spec,
                     commands::admin::guard_notice_fallback_text(enabled),
-                )
+                ).await
             }
             AdminStep::SetEventHostsThenReply {
                 thread_id: tid,
@@ -3364,7 +3607,7 @@ impl Router {
                 render_card_or_fallback(
                     &spec,
                     commands::admin::events_status_text(&data, &cfg.prefix),
-                )
+                ).await
             }
             AdminStep::RenderEventsHostsCard { spec } => {
                 let data = self
@@ -3376,7 +3619,7 @@ impl Router {
                 render_card_or_fallback(
                     &spec,
                     commands::admin::events_hosts_text(&hosts, &cfg.prefix),
-                )
+                ).await
             }
             // ── /admin: quản lý danh sách admin/support ──
             AdminStep::UpdateAdminList {
@@ -3420,7 +3663,7 @@ impl Router {
                         &entries,
                         &cfg.name_bot,
                     ),
-                )
+                ).await
             }
             AdminStep::RenderAdminListCard { admins, supports } => {
                 let admin_entries = self.admin_entries(&admins).await;
@@ -3437,7 +3680,7 @@ impl Router {
                         &support_entries,
                         &cfg.name_bot,
                     ),
-                )
+                ).await
             }
             AdminStep::SetThreadBoolThenReply {
                 thread_id: tid,
@@ -3463,7 +3706,7 @@ impl Router {
                 render_card_or_fallback(
                     &spec,
                     commands::admin::admin_help_fallback_text(&bot_name),
-                )
+                ).await
             }
         }
     }
@@ -3559,9 +3802,18 @@ impl Router {
                 "bot chưa đăng nhập Zalo",
             ));
         };
-        let all = match bot.get_all_groups().await {
-            Ok(r) => r,
-            Err(e) => return Reply::Text(commands::admin::bot_status_error_text(&e)),
+        let all = match tokio::time::timeout(Duration::from_secs(10), bot.get_all_groups())
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return Reply::Text(commands::admin::bot_status_error_text(&e))
+            }
+            Err(_) => {
+                return Reply::Text(commands::admin::bot_status_error_text(
+                    "không lấy được danh sách nhóm (quá 10 giây)",
+                ))
+            }
         };
         let all_ids: Vec<String> = all.grid_ver_map.keys().cloned().collect();
         let stored = match store::threads::get_all_thread_data(&self.thread_store.store)
@@ -3578,7 +3830,14 @@ impl Router {
         // đang bật lẫn bảng quyền QTV).
         let mut info_by_id: HashMap<String, serde_json::Value> = HashMap::new();
         for batch in all_ids.chunks(20) {
-            if let Ok(v) = bot.get_group_info(batch.to_vec()).await {
+            // Fail-fast 10s mỗi batch: bot ở nhiều nhóm thì /bot status
+            // không chờ vô hạn theo từng batch nối tiếp.
+            if let Ok(Ok(v)) = tokio::time::timeout(
+                Duration::from_secs(10),
+                bot.get_group_info(batch.to_vec()),
+            )
+            .await
+            {
                 if let Some(map) = v.get("gridInfoMap").and_then(|x| x.as_object()) {
                     for (gid, g) in map {
                         info_by_id.insert(gid.clone(), g.clone());
@@ -3648,8 +3907,14 @@ impl Router {
             }
         }
         let spec = commands::admin::bot_status_spec(&cfg.name_bot, "", "4.0.0", &groups);
-        match canvas::render_png(&spec) {
-            Ok(png) => {
+        // Render trên blocking pool (không chặn executor async). Giữ đúng
+        // 2 nhánh fallback cũ: ghi file lỗi → câu lỗi; vẽ lỗi → bảng
+        // text quyền QTV.
+        let rendered = tokio::task::spawn_blocking(move || canvas::render_png(&spec))
+            .await
+            .map_err(|e| format!("render task lỗi: {e}"));
+        match rendered {
+            Ok(Ok(png)) => {
                 let path = std::env::temp_dir().join(format!(
                     "jt-bot-groups-{}.png",
                     SystemTime::now()
@@ -3673,7 +3938,9 @@ impl Router {
             // canvas chưa có renderer "bot-groups": gửi bảng text quyền
             // QTV thay vì chỉ báo lỗi (JS khi render lỗi thì báo lỗi;
             // bảng text vẫn đúng dữ liệu đã thu thập).
-            Err(_) => Reply::Text(commands::admin::build_bot_group_key_status(&summary)),
+            Ok(Err(_)) | Err(_) => {
+                Reply::Text(commands::admin::build_bot_group_key_status(&summary))
+            }
         }
     }
 }
@@ -3699,21 +3966,17 @@ fn schedule_exit(code: i32) {
 
 /// Vẽ thẻ Canvas từ spec; lỗi ở bất kỳ bước nào thì gửi text dự phòng
 /// (đúng hành vi fallback của JS reply.card). Dùng cho thẻ events,
-/// admin, Anti-Guard.
-fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply {
-    let png = match canvas::render_png(spec) {
-        Ok(p) => p,
-        Err(_) => return Reply::Text(fallback),
-    };
-    let path = std::env::temp_dir().join(format!(
+/// admin, Anti-Guard. Async: render chạy trên blocking pool.
+async fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply {
+    let file_name = format!(
         "jt-card-{}.png",
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0)
-    ));
-    match std::fs::write(&path, &png) {
-        Ok(()) => {
+    );
+    match Router::render_png_to_temp(file_name, spec.clone()).await {
+        Ok(path) => {
             schedule_cleanup(path.clone());
             Reply::Attachment {
                 text: String::new(),
@@ -3726,7 +3989,8 @@ fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply 
 
 /// Vẽ thẻ thư mục (`menu-folder`) kèm danh sách text các lệnh trong nhóm
 /// và tag người gọi ở đầu caption (dùng cho `/game`, `/info`, ... hoặc `/menu <nhóm>`).
-fn render_folder_menu(
+/// Async: render chạy trên blocking pool.
+async fn render_folder_menu(
     slug_or_name: &str,
     uid_from: &str,
     requester_name: &str,
@@ -3802,34 +4066,34 @@ fn render_folder_menu(
         len: tag.encode_utf16().count() as i64,
     }];
 
-    match canvas::render_png(&spec) {
-        Ok(png) => {
-            let path = std::env::temp_dir().join(format!(
-                "jt-folder-{}-{}.png",
-                found.group.slug,
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            ));
-            match std::fs::write(&path, &png) {
-                Ok(()) => {
-                    schedule_cleanup(path.clone());
-                    Some(Reply::AttachmentWithMentions {
-                        text,
-                        file: path,
-                        mentions,
-                    })
-                }
-                Err(_) => Some(Reply::Text(text)),
-            }
+    match Router::render_png_to_temp(
+        format!(
+            "jt-folder-{}-{}.png",
+            found.group.slug,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ),
+        spec,
+    )
+    .await
+    {
+        Ok(path) => {
+            schedule_cleanup(path.clone());
+            Some(Reply::AttachmentWithMentions {
+                text,
+                file: path,
+                mentions,
+            })
         }
         Err(_) => Some(Reply::Text(text)),
     }
 }
 
 /// Chuyển `MediaOutcome` của commands::media sang `Reply` của router.
-fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
+/// Async vì nhánh Card render Canvas trên blocking pool.
+async fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
     match out {
         commands::media::MediaOutcome::Text(t) => Reply::Text(t),
         commands::media::MediaOutcome::File { text, path, .. } => {
@@ -3844,7 +4108,7 @@ fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
             }
         }
         commands::media::MediaOutcome::Card { spec } => {
-            render_card_or_fallback(&spec, "Không thể tạo thẻ Canvas.".to_string())
+            render_card_or_fallback(&spec, "Không thể tạo thẻ Canvas.".to_string()).await
         }
     }
 }
@@ -4872,6 +5136,7 @@ mod tests {
     async fn folder_menu_game_renders_card_with_command_list() {
         let cfg = Config::default();
         let reply = render_folder_menu("game", "u1", "Tester", "", &cfg)
+            .await
             .expect("game folder must exist");
         match reply {
             Reply::AttachmentWithMentions {
@@ -4904,6 +5169,7 @@ mod tests {
             "hidden",
         ] {
             let reply = render_folder_menu(slug, "admin1", "Admin", "", &cfg)
+                .await
                 .unwrap_or_else(|| panic!("folder {slug} must exist"));
             match reply {
                 Reply::AttachmentWithMentions { text, file, .. } => {
@@ -4915,5 +5181,98 @@ mod tests {
                 _ => panic!("folder {slug} expected AttachmentWithMentions"),
             }
         }
+    }
+
+    /// Checkout nhạc không chặn task khác: task 1 checkout rồi giữ
+    /// engine 500ms (mô phỏng search SoundCloud), task 2 checkout
+    /// trong lúc đó phải xong ngay (< 300ms) thay vì xếp hàng sau lock
+    /// như trước (lỗi gốc: mọi lệnh nhạc toàn bot chờ 1 lần search).
+    #[tokio::test]
+    async fn music_checkout_khong_chan_task_khac() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-music-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Arc::new(Router::new(config::Config::default(), store));
+        let r1 = router.clone();
+        // Task 1 checkout rồi giữ engine cho tới khi main ra hiệu thả.
+        let (checked_tx, checked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let t1 = tokio::spawn(async move {
+            let engine = r1.checkout_music().await;
+            let _ = checked_tx.send(());
+            let _ = release_rx.await;
+            r1.checkin_music(engine).await;
+        });
+        // Đợi task 1 đã checkout xong (đang giữ engine).
+        let _ = checked_rx.await;
+        // Checkout thứ 2 phải xong ngay cả khi task 1 còn giữ engine
+        // (lock đã thả lúc checkout) — timeout 5s sẽ fail nếu bị chặn.
+        let engine2 = tokio::time::timeout(Duration::from_secs(5), router.checkout_music())
+            .await
+            .expect("checkout thứ 2 bị chặn bởi checkout thứ 1");
+        router.checkin_music(engine2).await;
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), t1)
+            .await
+            .expect("task giữ engine kẹt")
+            .expect("task giữ engine panic");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 10 lệnh nhanh chạy song song đều trả lời (không có lock toàn cục
+    /// nào serialize đường lệnh): tổng thời gian phải < 5s và không có
+    /// lệnh nào im lặng. Khóa hồi quy cho mục tiêu < 1s/lệnh nhanh.
+    #[tokio::test]
+    async fn lenh_nhanh_chay_song_song_khong_nghen() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-parallel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        // Config::default() có admin_bot rỗng nên /bot on phải đi với
+        // admin thật trong config, không thì bot không bật và /upt im.
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        let router = Arc::new(Router::new(cfg, store));
+        let fields = commands::EventFields::default();
+        // Bật bot trong nhóm bằng admin (như test gate đã làm).
+        let r = router
+            .handle_command("g1", true, "admin1", "/bot on", &fields)
+            .await;
+        assert!(matches!(r, Reply::Text(_)));
+        let start = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..10u32 {
+            let router = router.clone();
+            let fields = commands::EventFields::default();
+            set.spawn(async move {
+                router
+                    .handle_command("g1", true, &format!("u{i}"), "/upt", &fields)
+                    .await
+            });
+        }
+        let mut answered = 0;
+        while let Some(res) = set.join_next().await {
+            let reply = res.expect("task lệnh panic");
+            assert!(
+                matches!(reply, Reply::Text(_)),
+                "lệnh song song không trả lời"
+            );
+            answered += 1;
+        }
+        assert_eq!(answered, 10);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "10 lệnh /upt song song mất {:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
     }
 }

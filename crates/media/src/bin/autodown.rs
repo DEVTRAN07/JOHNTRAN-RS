@@ -104,7 +104,7 @@ async fn fetch_noembed(client: &reqwest::Client, url: &str, platform: &str) -> R
 async fn main() {
     let args: Vec<String> = env::args().collect();
     let text = args.get(1).cloned().unwrap_or_default();
-    let client = reqwest::Client::new();
+    let client = media::http_client::timed_client(15);
 
     let url = match extract_url(&text) {
         Some(u) => u,

@@ -33,7 +33,7 @@ async fn main() {
     let url = urls[rand::thread_rng().gen_range(0..urls.len())].clone();
     let out_path = PathBuf::from("/tmp/hon.gif");
 
-    let client = reqwest::Client::new();
+    let client = media::http_client::timed_client(10);
     let result = async {
         let resp = client
             .get(&url)

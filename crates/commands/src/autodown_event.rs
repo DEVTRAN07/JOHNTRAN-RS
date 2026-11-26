@@ -930,16 +930,19 @@ async fn fetch_json(
 
 /// Tải 1 URL thành bytes + content-type, thử lại 1 lần (như
 /// `download_bytes` của tiktok.rs). Trả lỗi của lần thử cuối.
+/// `max_bytes` > 0 thì đọc theo chunk và lỗi sớm khi vượt cap (trước
+/// đây tải xong mới kiểm tra `max_video_mb` ở caller).
 async fn download_bytes(
     http: &reqwest::Client,
     url: &str,
     headers: &[(&str, String)],
     timeout: Duration,
+    max_bytes: u64,
 ) -> Result<(Vec<u8>, String), String> {
     let mut last_err = String::new();
     for _ in 0..=FETCH_RETRIES {
         let attempt = async {
-            let resp = http
+            let mut resp = http
                 .get(url)
                 .headers(headers_of(headers))
                 .timeout(timeout)
@@ -956,8 +959,14 @@ async fn download_bytes(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-            Ok((bytes.to_vec(), ct))
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                if max_bytes > 0 && (bytes.len() as u64 + chunk.len() as u64) > max_bytes {
+                    return Err(format!("nội dung quá lớn (>{}MB)", max_bytes / 1_048_576));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok((bytes, ct))
         };
         match attempt.await {
             Ok(out) => return Ok(out),
@@ -989,6 +998,8 @@ fn page_headers() -> Vec<(&'static str, String)> {
 /// param; mỗi bản thử lần lượt từng base tikwm (để biết base nào
 /// thành công — JS ghi `source: base`). Lỗi gom lại như JS
 /// (`TikTok extraction failed (...)`, cắt 220 ký tự).
+/// Mọi cặp (candidate, base) chạy SONG SONG, lấy cái thành công đầu
+/// tiên (trước đây tuần tự: 2 candidate × N base × 45s).
 async fn extract_tiktok(
     http: &reqwest::Client,
     url: &str,
@@ -1000,25 +1011,39 @@ async fn extract_tiktok(
     if cleaned != candidates[0] {
         candidates.push(cleaned);
     }
-    let mut errors: Vec<String> = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
     for candidate in &candidates {
         for base in &bases {
-            match fetch_video_info(http, candidate, std::slice::from_ref(base)).await {
-                Ok(info) => {
-                    return Ok(MediaInfo {
-                        platform: Platform::TikTok,
-                        source: base.clone(),
-                        title: info.title,
-                        author: info.author,
-                        duration: info.duration,
-                        thumbnail: info.thumbnail,
-                        video_url: info.video_url,
-                        audio_url: info.music_url,
-                        page_url: candidate.clone(),
-                    });
+            let client = http.clone();
+            let candidate = candidate.clone();
+            let base = base.clone();
+            set.spawn(async move {
+                match fetch_video_info(&client, &candidate, std::slice::from_ref(&base)).await {
+                    Ok(info) => Ok((candidate, base, info)),
+                    Err(e) => Err(e),
                 }
-                Err(e) => errors.push(e),
+            });
+        }
+    }
+    let mut errors: Vec<String> = Vec::new();
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok((candidate, base, info))) => {
+                set.abort_all();
+                return Ok(MediaInfo {
+                    platform: Platform::TikTok,
+                    source: base,
+                    title: info.title,
+                    author: info.author,
+                    duration: info.duration,
+                    thumbnail: info.thumbnail,
+                    video_url: info.video_url,
+                    audio_url: info.music_url,
+                    page_url: candidate,
+                });
             }
+            Ok(Err(e)) => errors.push(e),
+            Err(_) => {}
         }
     }
     Err(format!(
@@ -1090,17 +1115,23 @@ async fn extract_youtube(
         "https://www.youtube.com/oembed?url={}&format=json",
         encode_component(url)
     );
-    if let Ok(o) = fetch_json(http, &oembed_url, &[], OEMBED_TIMEOUT).await {
+    // oembed + noembed chạy SONG SONG (trước đây tuần tự 20s+20s):
+    // lấy oembed trước, không có thì lấy noembed.
+    let noembed_url = format!(
+        "https://noembed.com/embed?url={}",
+        encode_component(url)
+    );
+    let (oembed_res, noembed_res) = tokio::join!(
+        fetch_json(http, &oembed_url, &[], OEMBED_TIMEOUT),
+        fetch_json(http, &noembed_url, &[], OEMBED_TIMEOUT)
+    );
+    if let Ok(o) = oembed_res {
         title = as_trimmed_str(o.get("title")).if_empty(title);
         author = as_trimmed_str(o.get("author_name")).if_empty(author);
         thumbnail = as_trimmed_str(o.get("thumbnail_url"));
     }
     if title == "YouTube video" {
-        let noembed_url = format!(
-            "https://noembed.com/embed?url={}",
-            encode_component(url)
-        );
-        if let Ok(n) = fetch_json(http, &noembed_url, &[], OEMBED_TIMEOUT).await {
+        if let Ok(n) = noembed_res {
             title = as_trimmed_str(n.get("title")).if_empty(title);
             author = as_trimmed_str(n.get("author_name")).if_empty(author);
             if thumbnail.is_empty() {
@@ -1346,8 +1377,14 @@ async fn download_and_send_inner(
                     },
                 ),
             ];
-            let (b, ct) =
-                download_bytes(ctx.http, media_url, &headers, DOWNLOAD_TIMEOUT).await?;
+            let (b, ct) = download_bytes(
+                ctx.http,
+                media_url,
+                &headers,
+                DOWNLOAD_TIMEOUT,
+                (state.config.max_video_mb.max(1) as u64) * 1_048_576,
+            )
+            .await?;
             if b.is_empty() {
                 return Err("empty media".to_string());
             }
