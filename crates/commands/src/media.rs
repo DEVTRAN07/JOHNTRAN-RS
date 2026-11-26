@@ -618,6 +618,33 @@ fn extract_aac(video_path: &Path, tmp_dir: &Path) -> Result<PathBuf, String> {
     Ok(aac_path)
 }
 
+/// Chuyển file MP3 thành AAC (voice note Zalo) bằng ffmpeg, đồng bộ.
+/// Chạy blocking (ffmpeg đồng bộ) nên caller phải gọi trong spawn_blocking
+/// (như `extract_aac` trên). File AAC nằm cạnh MP3, cùng tên gốc
+/// (`<tên>.aac`); lỗi ffmpeg / thiếu file trả đúng câu lỗi để caller in.
+/// Port bước convert của JS `utils/media.js::processAudio` (mp3 → aac
+/// 128k) mà luồng nhạc `/scl` dùng trước khi upload voice.
+pub fn mp3_to_aac(mp3_path: &Path) -> Result<PathBuf, String> {
+    if !mp3_path.exists() {
+        return Err("Không tìm thấy file MP3 để chuyển sang AAC".to_string());
+    }
+    let aac_path = mp3_path.with_extension("aac");
+    let st = std::process::Command::new(ffmpeg_bin())
+        .args(["-y", "-i"])
+        .arg(mp3_path)
+        .args(["-acodec", "aac", "-b:a", "128k"])
+        .arg(&aac_path)
+        .status()
+        .map_err(|_| FFMPEG_MISSING.to_string())?;
+    if !st.success() {
+        return Err("Không chuyển được MP3 sang AAC".to_string());
+    }
+    if std::fs::metadata(&aac_path).map(|m| m.len()).unwrap_or(0) == 0 {
+        return Err("Không chuyển được MP3 sang AAC (file rỗng)".to_string());
+    }
+    Ok(aac_path)
+}
+
 /// Chạy trọn lệnh getvoice: tải video → kiểm tra có tiếng → trích AAC.
 /// Trả `Voice{path}` — router/listen cần đường gửi voice (xem đầu file).
 pub async fn getvoice_run(http: &reqwest::Client, quote: Option<&QuotedMedia>) -> MediaOutcome {
@@ -1596,5 +1623,75 @@ mod tests {
         assert_eq!(p.display_name, "Bình");
         let v: Value = serde_json::json!({"foo": 1});
         assert!(parse_user_profile("123", &v).is_none());
+    }
+
+    /// mp3_to_aac (/scl voice): mp3 mẫu → file .aac không rỗng, đúng
+    /// codec AAC (ffprobe); file thiếu → lỗi rõ ràng.
+    /// Cần ffmpeg/ffprobe hệ thống; thiếu thì test bỏ qua có ghi chú.
+    #[test]
+    fn mp3_to_aac_doi_mp3_mau_thanh_aac() {
+        if std::process::Command::new(ffmpeg_bin())
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("SKIP mp3_to_aac: không có ffmpeg trong sandbox");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "jt-mp3-to-aac-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mp3_path = dir.join("sample.mp3");
+        let st = std::process::Command::new(ffmpeg_bin())
+            .args([
+                "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-acodec", "libmp3lame", "-q:a", "2",
+            ])
+            .arg(&mp3_path)
+            .status()
+            .expect("chạy ffmpeg tạo mp3 mẫu");
+        assert!(st.success(), "không tạo được mp3 mẫu");
+        assert!(
+            std::fs::metadata(&mp3_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "mp3 mẫu rỗng"
+        );
+        let aac_path = mp3_to_aac(&mp3_path).expect("mp3_to_aac phải đổi được");
+        assert_eq!(aac_path, mp3_path.with_extension("aac"));
+        let len = std::fs::metadata(&aac_path).map(|m| m.len()).unwrap_or(0);
+        assert!(len > 0, "file AAC rỗng");
+        // ADTS header (0xFFF + layer) + ffprobe xác nhận codec aac.
+        let head = std::fs::read(&aac_path).unwrap();
+        assert!(head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xF0) == 0xF0,
+            "AAC phải bắt đầu bằng ADTS sync");
+        let probe = std::process::Command::new(ffprobe_bin())
+            .args([
+                "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=codec_name", "-of",
+                "csv=p=0",
+            ])
+            .arg(&aac_path)
+            .output()
+            .expect("chạy ffprobe");
+        assert_eq!(
+            String::from_utf8_lossy(&probe.stdout).trim(),
+            "aac",
+            "codec phải là aac"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp3_to_aac_file_thieu_bao_loi_ro() {
+        let missing = std::env::temp_dir().join(format!(
+            "jt-mp3-missing-{}-khong-co.mp3",
+            std::process::id()
+        ));
+        let err = mp3_to_aac(&missing).expect_err("file thiếu phải lỗi");
+        assert!(
+            err.contains("Không tìm thấy file MP3"),
+            "lỗi phải rõ ràng: {err}"
+        );
     }
 }

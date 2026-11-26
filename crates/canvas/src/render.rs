@@ -5358,6 +5358,44 @@ mod tests {
         assert_eq!(png_size(&png), (750, 570));
     }
 
+    /// now-playing với thumbnailPath: file ảnh local thật → vẽ cover
+    /// (vẫn 750x570); file không tồn tại → vẽ cover fallback, không lỗi.
+    #[test]
+    fn now_playing_thumbnail_path_hop_le_va_loi() {
+        // Dùng 1 PNG do chính renderer vẽ làm "ảnh bìa tải về".
+        let cover = dispatch(&json!({
+            "type": "music-nowplaying",
+            "title": "Cover", "artist": "a", "duration": "0:01"
+        }))
+        .expect("png mẫu");
+        let dir = std::env::temp_dir().join(format!(
+            "jt-canvas-thumb-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let thumb = dir.join("cover.png");
+        std::fs::write(&thumb, &cover).expect("ghi ảnh mẫu");
+        let spec = json!({
+            "type": "music-nowplaying",
+            "title": "Chạy Ngay Đi",
+            "artist": "Sơn Tùng M-TP",
+            "duration": "4:12",
+            "thumbnailPath": thumb.to_string_lossy()
+        });
+        let png = dispatch(&spec).expect("now-playing có thumbnail thật");
+        assert_eq!(png_size(&png), (750, 570));
+        let spec_bad = json!({
+            "type": "music-nowplaying",
+            "title": "Chạy Ngay Đi",
+            "artist": "Sơn Tùng M-TP",
+            "duration": "4:12",
+            "thumbnailPath": dir.join("khong-co.png").to_string_lossy()
+        });
+        let png = dispatch(&spec_bad).expect("now-playing thumbnail lỗi phải fallback");
+        assert_eq!(png_size(&png), (750, 570));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn welcome_banner_renders_750x220() {
         let spec = json!({

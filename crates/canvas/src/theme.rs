@@ -664,7 +664,12 @@ fn theme_dir_candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     if let Ok(d) = std::env::var("JT_THEME_DIR") {
         if !d.is_empty() {
+            // Override tường minh (test cô lập thư mục theme): chỉ tìm
+            // trong đó, không rơi sang theme/ của repo — nếu không ảnh
+            // thật trong repo sẽ làm hỏng test "miss" khi thư mục rỗng.
+            // Production không đặt biến này nên đường tìm mặc định giữ nguyên.
             out.push(PathBuf::from(d));
+            return out;
         }
     }
     let mut push_up = |start: &Path| {
@@ -717,8 +722,24 @@ fn photo_cache() -> &'static Mutex<HashMap<String, Option<Arc<RgbaImage>>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Xóa 1 ảnh khỏi cache — gọi sau khi ảnh vừa được tải/lưu thành
+/// công lên đĩa (download_background) để lần render sau thấy ảnh mới.
+/// Trước đây cache giữ cả `None` vĩnh viễn nên bot đang chạy không bao
+/// giờ thấy ảnh mới cho tới khi restart.
+pub fn invalidate_theme_photo_cache(id: &str) {
+    let Some(bg) = BACKGROUNDS.iter().find(|b| b.id == id) else {
+        return;
+    };
+    if let Ok(mut cache) = photo_cache().lock() {
+        cache.remove(bg.file);
+    }
+}
+
 /// Tải + giải mã 1 ảnh nền từ đĩa (cache theo id; ảnh hỏng/thiếu → None).
 /// Không tải qua mạng ở đây — ảnh do JS prepare() / bot tải sẵn vào theme/.
+/// CHỈ cache khi tải được ảnh thật (`Some`): cache `None` sẽ "nhiễm độc"
+/// — lần /theme đầu ảnh chưa có thì miss, download xong file đã nằm trên
+/// đĩa nhưng mọi render sau vẫn trả None từ cache cho tới khi restart bot.
 pub fn load_theme_photo(id: &str) -> Option<Arc<RgbaImage>> {
     let bg = BACKGROUNDS.iter().find(|b| b.id == id)?;
     {
@@ -730,8 +751,10 @@ pub fn load_theme_photo(id: &str) -> Option<Arc<RgbaImage>> {
     let loaded = find_theme_file(bg.file)
         .and_then(|p| image::open(&p).ok())
         .map(|img| Arc::new(img.to_rgba8()));
-    if let Ok(mut cache) = photo_cache().lock() {
-        cache.insert(bg.file.to_string(), loaded.clone());
+    if let Some(img) = &loaded {
+        if let Ok(mut cache) = photo_cache().lock() {
+            cache.insert(bg.file.to_string(), Some(img.clone()));
+        }
     }
     loaded
 }
@@ -1465,4 +1488,54 @@ pub fn format_duration(secs: i64) -> String {
 
 pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>, String> {
     pm.encode_png().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Cache ảnh theme không được "nhiễm độc" bởi lần miss: lần đầu
+    /// chưa có file → None, sau khi file xuất hiện (download xong hoặc
+    /// git pull 3 JPG) thì load lại phải thấy ảnh mà không cần restart bot.
+    #[test]
+    fn load_theme_photo_miss_roi_hit_khong_can_restart() {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "jt-theme-cache-test-{}-{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục test");
+        let prev = std::env::var("JT_THEME_DIR").ok();
+        std::env::set_var("JT_THEME_DIR", dir.to_str().unwrap());
+        // Dọn cache từ test khác (nếu có) để miss đầu là thật.
+        invalidate_theme_photo_cache("1");
+        assert!(load_theme_photo("1").is_none(), "chưa có file thì miss");
+        // File xuất hiện sau (download_background lưu xong / git pull).
+        // JPEG không encode được Rgba8 → dùng Rgb8.
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]));
+        img.save(dir.join("hinh-nen-gai-xinh-sexy-27.jpg"))
+            .expect("ghi jpg test");
+        let hit = load_theme_photo("1");
+        assert!(
+            hit.is_some(),
+            "file đã có thì load lại phải thấy ảnh, không cần restart"
+        );
+        // invalidate xóa hit đã cache: xóa file rồi invalidate → miss lại.
+        let _ = std::fs::remove_file(dir.join("hinh-nen-gai-xinh-sexy-27.jpg"));
+        invalidate_theme_photo_cache("1");
+        assert!(
+            load_theme_photo("1").is_none(),
+            "invalidate xong phải miss lại"
+        );
+        match prev {
+            Some(v) => std::env::set_var("JT_THEME_DIR", v),
+            None => std::env::remove_var("JT_THEME_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

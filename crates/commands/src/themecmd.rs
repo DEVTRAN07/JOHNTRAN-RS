@@ -312,7 +312,13 @@ pub async fn download_background(id: &str, dir: &Path) -> Result<PathBuf, String
                 Ok(())
             })();
             match save {
-                Ok(()) => Ok(file_path),
+                Ok(()) => {
+                    // Ảnh vừa lên đĩa: xóa cache theme (nếu lần render
+                    // trước đã miss) để lần render sau thấy ảnh ngay,
+                    // không cần restart bot.
+                    canvas::theme::invalidate_theme_photo_cache(bg.id);
+                    Ok(file_path)
+                }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp_path);
                     // Đối tác đã có file (ghi đồng thời): dùng file đó.
@@ -358,6 +364,7 @@ async fn download_background_for(bg: &ThemeBackground, dir: &Path) -> Result<Pat
         let _ = std::fs::remove_file(&tmp_path);
         return Err("Không thể lưu ảnh nền".to_string());
     }
+    canvas::theme::invalidate_theme_photo_cache(bg.id);
     Ok(file_path)
 }
 
@@ -406,16 +413,30 @@ pub async fn run_theme(ctx: &CmdCtx<'_>) -> CmdReply {
             }
         };
 
-    // Ảnh thiếu trên đĩa → tải nền (không chờ), lần sau có ảnh thật.
+    // Ảnh thiếu trên đĩa → tải rồi CHỜ tối đa ~2s (như JS prepare()
+    // chờ tối đa 2200ms) rồi mới render gallery lần đầu, để lần /theme
+    // đầu đã có thể thấy ảnh thật thay vì gradient chờ. Hết 2s mà chưa
+    // xong thì render luôn (gradient), download nền vẫn chạy tiếp và
+    // lần sau có ảnh nhờ invalidate cache — lệnh không bao giờ bị chặn
+    // quá 2s vì ảnh.
+    let mut handles = Vec::new();
     for bg in &current.backgrounds {
         let path = dir.join(bg.file);
         if !path.is_file() {
             let dir_clone = dir.clone();
             let id = bg.id.to_string();
-            tokio::spawn(async move {
+            handles.push(tokio::spawn(async move {
                 let _ = download_background(&id, &dir_clone).await;
-            });
+            }));
         }
+    }
+    if !handles.is_empty() {
+        let wait = async {
+            for h in handles {
+                let _ = h.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(2000), wait).await;
     }
 
     let spec = theme_spec(&current, &notice);

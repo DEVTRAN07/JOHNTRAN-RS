@@ -27,7 +27,7 @@ mod anti_observe;
 
 use config::Config;
 use music::command::{parse_args, MusicAction};
-use music::models::{pick_prompt, track_card, track_header};
+use music::models::{format_duration, now_playing_card, pick_prompt, track_card, track_header};
 use music::{MusicEngine, Pending};
 use zalo::{SendMention, ZaloBot};
 use rand::seq::SliceRandom;
@@ -64,6 +64,10 @@ pub struct Router {
     anti_observer: Mutex<anti_observe::GroupObserver>,
     music: Mutex<MusicEngine>,
     pending_music: Mutex<HashMap<String, Pending>>,
+    /// Khóa đang phát nhạc theo nhóm (JS: `sendingLock` trong
+    /// `core/music/command.js`, key `{threadId}:scl`): chỉ 1 bài
+    /// /scl được phát mỗi nhóm tại 1 thời điểm.
+    sending_music: Mutex<HashSet<String>>,
     spam: Mutex<HashMap<(String, String), Vec<Instant>>>,
     started_at: Instant,
     /// ZaloBot đã login — main gắn bằng set_bot() sau khi login xong.
@@ -366,6 +370,7 @@ impl Router {
             anti_observer: Mutex::new(anti_observe::GroupObserver::new()),
             music: Mutex::new(MusicEngine::new(vec![])),
             pending_music: Mutex::new(HashMap::new()),
+            sending_music: Mutex::new(HashSet::new()),
             spam: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
             bot: Mutex::new(None),
@@ -1364,6 +1369,12 @@ impl Router {
     }
 
     /// Điều hướng không cần prefix: số / next / prev / out cho nhạc đang chờ.
+    /// Chọn số theo JS `core/music/command.js` (`runMusic` + `sendTrack`):
+    /// số là số thứ tự TOÀN CỤC trong danh sách (track_card in số toàn
+    /// cục, 8 bài/trang — giữ nguyên phân trang của main); ack
+    /// "⏳ Đã nhận lựa chọn..." trước, tải mp3 → convert AAC → gửi
+    /// VOICE message rồi mới gửi thẻ now-playing (không gửi file mp3
+    /// đính kèm); 1 nhóm chỉ phát 1 bài/lần (`sendingLock`).
     pub async fn handle_nav(&self, thread_id: &str, is_group: bool, text: &str) -> Reply {
         let nav = text.trim().to_lowercase();
         let is_number = !nav.is_empty() && nav.chars().all(|c| c.is_ascii_digit());
@@ -1372,7 +1383,7 @@ impl Router {
             return Reply::None;
         }
         enum NavAction {
-            Pick(music::Track),
+            Pick(music::Track, usize, usize),
             Page { query: String, tracks: Vec<music::Track>, page: i64 },
             OutOfRange(usize),
             Closed,
@@ -1390,8 +1401,9 @@ impl Router {
                         NavAction::OutOfRange(p.tracks.len())
                     } else {
                         let track = p.tracks[idx - 1].clone();
+                        let total = p.tracks.len();
                         pending.remove(thread_id);
-                        NavAction::Pick(track)
+                        NavAction::Pick(track, idx, total)
                     }
                 }
                 MusicAction::Next => {
@@ -1430,9 +1442,184 @@ impl Router {
             NavAction::Page { query, tracks, page } => {
                 self.render_music_grid_reply(thread_id, &query, &tracks, page, &cfg.prefix).await
             }
-            NavAction::Pick(track) => {
-                self.send_track_as_voice_and_card(thread_id, is_group, &track).await
+            NavAction::Pick(track, idx, total) => {
+                // sendingLock (JS): 1 nhóm chỉ phát 1 bài/lần.
+                let lock_key = format!("{thread_id}:scl");
+                {
+                    let mut sending = self.sending_music.lock().await;
+                    if !sending.insert(lock_key.clone()) {
+                        return Reply::Text(
+                            "Đang phát bài khác, vui lòng chờ hoặc dùng `out`".to_string(),
+                        );
+                    }
+                }
+                let reply = self
+                    .send_picked_track(thread_id, is_group, &track, idx, total)
+                    .await;
+                self.sending_music.lock().await.remove(&lock_key);
+                reply
             }
+        }
+    }
+
+    /// Phát 1 bài đã chọn: ack → tải mp3 → convert AAC → gửi voice →
+    /// thẻ now-playing (JS `sendTrack` trong `core/music/command.js`).
+    /// Voice là kết quả chính; thẻ chỉ trang trí nên gửi sau voice.
+    /// Lỗi ở bước nào thì trả đúng câu lỗi đó về nhóm (không im lặng).
+    /// Khác Wave 2: khóa `music` chỉ giữ lúc resolve — download chạy
+    /// qua `soundcloud::download_to_file` với client HTTP riêng của
+    /// router nên không giữ khóa suốt lúc tải (khỏi nghẽn nhóm khác).
+    async fn send_picked_track(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        track: &music::Track,
+        idx: usize,
+        total: usize,
+    ) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text(
+                "❌ Chưa đăng nhập Zalo nên không phát được nhạc.".to_string(),
+            );
+        };
+        let title_short: String = track.title.chars().take(100).collect();
+        // Ack trước khi tải/chuyển đổi (chọn bài có thể mất nhiều giây).
+        if let Err(e) = bot
+            .send_message(
+                thread_id,
+                &format!(
+                    "⏳ Đã nhận lựa chọn \"{title_short}\" trên SoundCloud. Bot đang chuẩn bị âm thanh..."
+                ),
+                is_group,
+            )
+            .await
+        {
+            println!("[music] gửi ack chọn bài lỗi: {e}");
+        }
+        let link = track.source_url.clone().unwrap_or_default();
+        // Resolve stream URL dưới khóa music rồi THẢ khóa trước khi tải
+        // (download_to_file không chạm state engine — chỉ cần client HTTP).
+        let stream_url = {
+            let mut engine = self.music.lock().await;
+            engine.resolve("scl", track).await
+        };
+        let downloaded = match stream_url {
+            Ok(url) => music::soundcloud::download_to_file(&self.http, &url, "mp3", &link, None)
+                .await
+                .map(PathBuf::from),
+            Err(e) => Err(e),
+        };
+        let mp3_path = match downloaded {
+            Ok(p) => p,
+            Err(e) => {
+                return Reply::Text(format!(
+                    "❌ Không tải được bài \"{title}\": {e}\nLink: {link}",
+                    title = track.title,
+                ));
+            }
+        };
+        // Convert MP3 → AAC bằng ffmpeg (blocking, tối đa 180s như JS
+        // `processAudio`).
+        let mp3_for_convert = mp3_path.clone();
+        let converted = tokio::time::timeout(
+            Duration::from_secs(180),
+            tokio::task::spawn_blocking(move || {
+                commands::media::mp3_to_aac(&mp3_for_convert)
+            }),
+        )
+        .await;
+        let aac_path = match converted {
+            Ok(Ok(Ok(p))) => p,
+            Ok(Ok(Err(e))) => {
+                schedule_cleanup(mp3_path);
+                return Reply::Text(format!(
+                    "❌ Không phát được bài \"{title}\": {e}",
+                    title = track.title,
+                ));
+            }
+            Ok(Err(e)) => {
+                schedule_cleanup(mp3_path);
+                return Reply::Text(format!(
+                    "❌ Không phát được bài \"{title}\": chuyển AAC lỗi: {e}",
+                    title = track.title,
+                ));
+            }
+            Err(_) => {
+                schedule_cleanup(mp3_path);
+                return Reply::Text(format!(
+                    "❌ Không phát được bài \"{title}\": chuyển AAC quá thời gian",
+                    title = track.title,
+                ));
+            }
+        };
+        schedule_cleanup(mp3_path.clone());
+        schedule_cleanup(aac_path.clone());
+        // Upload AAC rồi gửi voice (không gửi file mp3 đính kèm).
+        match bot
+            .upload_voice_url(&aac_path.to_string_lossy(), thread_id, is_group)
+            .await
+        {
+            Ok(voice_url) => {
+                if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
+                    return Reply::Text(format!(
+                        "❌ Không gửi được voice bài \"{title}\": {e}",
+                        title = track.title,
+                    ));
+                }
+            }
+            Err(e) => {
+                return Reply::Text(format!(
+                    "❌ Không tải được voice bài \"{title}\": {e}",
+                    title = track.title,
+                ));
+            }
+        }
+        // Thẻ now-playing SAU voice; render lỗi thì trả text. Ảnh bìa
+        // tải trước khi render — lỗi/timeout thì bỏ qua, renderer tự
+        // vẽ cover fallback; lỗi ảnh không được làm hỏng voice đã gửi.
+        let thumb_path = match &track.thumbnail {
+            Some(url) => download_thumbnail(&self.http, url).await,
+            None => None,
+        };
+        let card_text = format!(
+            "{}\n({}/{})",
+            now_playing_card(track),
+            idx,
+            total
+        );
+        let mut spec = serde_json::json!({
+            "type": "music-nowplaying",
+            "title": track.title,
+            "artist": track.artist,
+            "duration": music::models::format_duration(track.duration),
+        });
+        if let Some(thumb) = &thumb_path {
+            spec["thumbnailPath"] = serde_json::json!(thumb.to_string_lossy());
+        }
+        match canvas::render_png(&spec) {
+            Ok(png) => {
+                let path = std::env::temp_dir().join(format!(
+                    "jt-nowplaying-{thread_id}-{}.png",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                ));
+                match std::fs::write(&path, &png) {
+                    Ok(()) => {
+                        schedule_cleanup(path.clone());
+                        if let Some(thumb) = thumb_path {
+                            schedule_cleanup(thumb);
+                        }
+                        Reply::Attachment {
+                            text: card_text,
+                            file: path,
+                        }
+                    }
+                    Err(_) => Reply::Text(card_text),
+                }
+            }
+            Err(_) => Reply::Text(card_text),
         }
     }
 
@@ -1631,36 +1818,6 @@ impl Router {
         self.pending_music.lock().await.contains_key(thread_id)
     }
 
-    async fn download_music_thumb(&self, track_id: &str, url: &str) -> Option<String> {
-        if url.trim().is_empty() {
-            return None;
-        }
-        let safe_id: String = track_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let path = std::env::temp_dir().join(format!("jt-mthumb-{safe_id}.jpg"));
-        if path.exists() {
-            return Some(path.to_string_lossy().to_string());
-        }
-        let resp = tokio::time::timeout(
-            Duration::from_millis(1500),
-            self.http.get(url).send(),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.is_empty() {
-            return None;
-        }
-        std::fs::write(&path, &bytes).ok()?;
-        Some(path.to_string_lossy().to_string())
-    }
-
     async fn render_music_grid_reply(
         &self,
         thread_id: &str,
@@ -1774,118 +1931,6 @@ impl Router {
         Reply::Text(text)
     }
 
-    async fn send_track_as_voice_and_card(
-        &self,
-        thread_id: &str,
-        is_group: bool,
-        track: &music::Track,
-    ) -> Reply {
-        let thumb_path = match &track.thumbnail {
-            Some(u) => self.download_music_thumb(&track.id, u).await.unwrap_or_default(),
-            None => String::new(),
-        };
-
-        // Checkout engine ra khỏi Mutex (như /scl search): resolve +
-        // tải có thể tới ~40s — giữ lock sẽ chặn mọi lệnh nhạc toàn bot.
-        let resolved = {
-            let mut engine = self.checkout_music().await;
-            let r = match engine.resolve("scl", track).await {
-                Ok(stream_url) => engine
-                    .download_to_file(
-                        "scl",
-                        &stream_url,
-                        "mp3",
-                        None,
-                    )
-                    .await,
-                Err(e) => Err(e),
-            };
-            self.checkin_music(engine).await;
-            r
-        };
-
-        let mut voice_status = "ĐANG PHÁT";
-        let mut voice_err: Option<String> = None;
-        match resolved {
-            Ok(audio_path) => {
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let aac_path = std::env::temp_dir().join(format!("jt-scl-voice-{ts}.aac"));
-                let aac_str = aac_path.to_string_lossy().to_string();
-                let conv = tokio::time::timeout(
-                    Duration::from_secs(45),
-                    tokio::process::Command::new("ffmpeg")
-                        .args(["-nostdin", "-y", "-i", &audio_path, "-vn", "-c:a", "aac", "-b:a", "128k", &aac_str])
-                        .output(),
-                )
-                .await;
-                let _ = std::fs::remove_file(&audio_path);
-                match conv {
-                    Ok(Ok(out)) if out.status.success() && aac_path.exists() => {
-                        if let Some(bot) = self.bot.lock().await.clone() {
-                            match bot.upload_voice_url(&aac_str, thread_id, is_group).await {
-                                Ok(voice_url) => {
-                                    if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
-                                        voice_err = Some(format!("Gửi voice lỗi: {e}"));
-                                    }
-                                }
-                                Err(e) => {
-                                    voice_err = Some(format!("Upload voice lỗi: {e}"));
-                                }
-                            }
-                        } else {
-                            voice_err = Some("Bot chưa đăng nhập Zalo.".to_string());
-                        }
-                        let _ = std::fs::remove_file(&aac_path);
-                    }
-                    Ok(Ok(_)) => {
-                        voice_err = Some("FFmpeg chuyển đổi voice thất bại.".to_string());
-                    }
-                    Ok(Err(e)) => {
-                        voice_err = Some(format!("Không chạy được FFmpeg: {e}"));
-                    }
-                    Err(_) => {
-                        voice_err = Some("FFmpeg timeout khi chuyển đổi voice.".to_string());
-                    }
-                }
-            }
-            Err(e) => {
-                voice_err = Some(format!("Tải nhạc lỗi: {e}"));
-            }
-        }
-        if voice_err.is_some() {
-            voice_status = "KHÔNG GỬI ĐƯỢC VOICE";
-        }
-
-        let spec = serde_json::json!({
-            "type": "music-nowplaying",
-            "theme": "Aurora Cyber",
-            "title": track.title,
-            "artist": track.artist,
-            "duration": format_duration_sec(track.duration),
-            "thumbnailPath": thumb_path,
-            "status": format!("{} • {} lượt nghe", voice_status, format_plays_short(track.plays)),
-        });
-        let caption = match voice_err {
-            Some(err) => format!("🎵 {} — {}\n⚠️ {err}", track.title, track.artist),
-            None => format!("🎵 Đang phát: {} — {}", track.title, track.artist),
-        };
-        if let Ok(png) = canvas::render_png(&spec) {
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!("jt-nowplaying-{thread_id}-{ts}.png"));
-            if std::fs::write(&path, &png).is_ok() {
-                schedule_cleanup(path.clone());
-                return Reply::Attachment { text: caption, file: path };
-            }
-        }
-        Reply::Text(caption)
-    }
-
     async fn handle_music(&self, thread_id: &str, is_group: bool, args: &[String], cfg: &Config) -> Reply {
 
         // Nếu đã có pending và args là số/next/prev/out thì xử lý như nav.
@@ -1990,6 +2035,52 @@ impl Router {
                 },
             );
         }
+    }
+
+    /// Spec cho renderer `music-grid` (canvas::render_search_grid):
+    /// 9 bài đầu trang 1, mỗi bài có title/artist/duration/views +
+    /// `thumbnailPath` (file local đã tải; thiếu thì renderer vẽ cover
+    /// fallback). Thuần túy, test được không cần mạng.
+    fn search_grid_spec(
+        query: &str,
+        tracks: &[music::Track],
+        thumbs: &[Option<PathBuf>],
+        page: i64,
+        total_pages: i64,
+    ) -> serde_json::Value {
+        let items: Vec<serde_json::Value> = tracks
+            .iter()
+            .take(9)
+            .enumerate()
+            .map(|(i, t)| {
+                let mut item = serde_json::json!({
+                    "title": t.title,
+                    "artist": t.artist,
+                    "duration": if t.duration > 0 {
+                        format_duration(t.duration)
+                    } else {
+                        String::new()
+                    },
+                    "views": if t.plays > 0 {
+                        format!("{} lượt nghe", t.plays)
+                    } else {
+                        String::new()
+                    },
+                });
+                if let Some(Some(p)) = thumbs.get(i) {
+                    item["thumbnailPath"] = serde_json::json!(p.to_string_lossy());
+                }
+                item
+            })
+            .collect();
+        serde_json::json!({
+            "type": "music-grid",
+            "query": query,
+            "source": "SoundCloud",
+            "page": page,
+            "totalPages": total_pages,
+            "tracks": items,
+        })
     }
 
     /// Tên + avatar của người gửi (cho /menu, /id) qua get_user_info.
@@ -4291,6 +4382,57 @@ fn schedule_cleanup(path: PathBuf) {
     });
 }
 
+/// Tải ảnh bìa SoundCloud (`Track.thumbnail`) về file temp để renderer
+/// now-playing vẽ cover thật — port `fetchThumb` của JS (GET buffer,
+/// timeout 10s, 1 retry, lỗi → null). Trả `None` khi tải lỗi/timeout/
+/// ảnh rỗng — caller bỏ qua, canvas tự vẽ cover fallback. Không bao
+/// giờ trả Err: lỗi ảnh không được làm hỏng voice đã gửi trước đó.
+async fn download_thumbnail(http: &reqwest::Client, url: &str) -> Option<PathBuf> {
+    if url.trim().is_empty() {
+        return None;
+    }
+    let ext = {
+        let lower = url.trim().to_lowercase();
+        let path_part = lower.split(['?', '#']).next().unwrap_or("");
+        if path_part.ends_with(".png") {
+            "png"
+        } else if path_part.ends_with(".webp") {
+            "webp"
+        } else {
+            "jpg"
+        }
+    };
+    for _ in 0..2 {
+        let resp = http
+            .get(url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => match r.bytes().await {
+                Ok(bytes) if !bytes.is_empty() => {
+                    let path = std::env::temp_dir().join(format!(
+                        "jt-scl-thumb-{}-{}.{}",
+                        std::process::id(),
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0),
+                        ext
+                    ));
+                    if std::fs::write(&path, &bytes).is_ok() {
+                        return Some(path);
+                    }
+                    return None;
+                }
+                _ => return None,
+            },
+            _ => continue,
+        }
+    }
+    None
+}
+
 /// Thư mục repo tuyệt đối — cùng quy tắc supervisor dùng
 /// (JT_REPO_DIR, rồi thư mục làm việc hiện tại; tương đối thì tính từ
 /// cwd). Dùng cho mọi đường dẫn file mà tiến trình khác phải đọc
@@ -4907,6 +5049,197 @@ mod tests {
         };
         assert!(t.contains("Chọn số từ 1 đến 12"), "sai khoảng chọn: {t}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scl_test_track(i: i64) -> music::Track {
+        music::Track {
+            id: format!("t{i}"),
+            title: format!("Bài {i}"),
+            artist: "Ca sĩ".to_string(),
+            duration: 180,
+            thumbnail: None,
+            source: "SoundCloud".to_string(),
+            source_url: Some(format!("https://example.com/{i}")),
+            plays: 0,
+            likes: 0,
+            preview_url: None,
+        }
+    }
+
+    async fn scl_test_router_with_pending(thread_id: &str) -> Router {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-scl-{}-{}",
+            std::process::id(),
+            thread_id
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        router
+            .pending_music
+            .lock()
+            .await
+            .insert(
+                thread_id.to_string(),
+                Pending {
+                    provider_name: "scl".to_string(),
+                    tracks: vec![scl_test_track(1), scl_test_track(2)],
+                    query: "test".to_string(),
+                    page: 1,
+                    quality: None,
+                },
+            );
+        router
+    }
+
+    /// Pick khi chưa login bot: báo lỗi rõ ràng, KHÔNG trả Attachment
+    /// mp3 như main cũ (voice chỉ gửi được khi có bot đã login).
+    #[tokio::test]
+    async fn pick_khong_bot_bao_loi_chu_khong_gui_attachment_mp3() {
+        let router = scl_test_router_with_pending("g1").await;
+        let r = router.handle_nav("g1", true, "1").await;
+        match r {
+            Reply::Text(t) => assert!(
+                t.contains("Chưa đăng nhập Zalo"),
+                "phải báo chưa login: {t}"
+            ),
+            Reply::Attachment { .. } => {
+                panic!("Pick không bot không được trả Attachment mp3 như main cũ")
+            }
+            _ => panic!("Pick không bot phải trả Text lỗi"),
+        }
+    }
+
+    /// sendingLock: nhóm đang phát bài khác thì Pick báo bận (không
+    /// chạy tiếp pipeline tải/convert).
+    #[tokio::test]
+    async fn pick_bi_sending_lock_chan() {
+        let router = scl_test_router_with_pending("g1").await;
+        router
+            .sending_music
+            .lock()
+            .await
+            .insert("g1:scl".to_string());
+        let r = router.handle_nav("g1", true, "1").await;
+        match r {
+            Reply::Text(t) => assert!(
+                t.contains("Đang phát bài khác"),
+                "phải báo đang phát bài khác: {t}"
+            ),
+            _ => panic!("Pick khi lock bận phải trả Text"),
+        }
+    }
+
+    /// download_thumbnail: URL lỗi / rỗng → None (canvas vẽ fallback,
+    /// không làm hỏng voice); URL trả 500 rồi 200 → retry 1 lần và
+    /// tải được file ảnh về temp.
+    #[tokio::test]
+    async fn download_thumbnail_url_loi_tra_none() {
+        let http = reqwest::Client::new();
+        assert!(download_thumbnail(&http, "").await.is_none());
+        assert!(download_thumbnail(&http, "   ").await.is_none());
+        // Port 9 (discard) không có gì nghe → refused ngay, không treo.
+        assert!(
+            download_thumbnail(&http, "http://127.0.0.1:9/x.jpg")
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn download_thumbnail_retry_500_roi_200() {
+        let png = canvas::render_png(&serde_json::json!({
+            "type": "music-nowplaying",
+            "title": "t", "artist": "a", "duration": "0:01"
+        }))
+        .expect("render png mẫu làm ảnh bìa");
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+        let addr = listener.local_addr().expect("addr");
+        let body = png.clone();
+        std::thread::spawn(move || {
+            // Lần 1 trả 500, lần 2 trả 200 + ảnh.
+            for attempt in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                use std::io::Read;
+                let _ = stream.read(&mut buf);
+                use std::io::Write;
+                if attempt == 0 {
+                    let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else {
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = stream.write_all(&body);
+                }
+                let _ = stream.flush();
+            }
+        });
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/cover.png");
+        let got = download_thumbnail(&http, &url).await;
+        let path = got.expect("retry 1 lần rồi phải tải được ảnh");
+        assert!(path.to_string_lossy().ends_with(".png"));
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        assert!(len > 0, "file ảnh tải về rỗng");
+        assert_eq!(
+            std::fs::read(&path).expect("đọc ảnh"),
+            png,
+            "nội dung ảnh phải đúng bytes server trả"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Lưới /scl: spec builder lấy đúng 9 bài đầu, kèm thumbnailPath
+    /// khi có ảnh, bỏ qua khi thiếu (renderer vẽ cover fallback); và
+    /// render_png với spec đó phải ra PNG thật (không fallback text).
+    #[test]
+    fn search_grid_spec_9_bai_va_render_png() {
+        let tracks: Vec<music::Track> = (1..=12)
+            .map(|i| music::Track {
+                id: format!("t{i}"),
+                title: format!("Bài {i}"),
+                artist: "Ca sĩ".to_string(),
+                duration: 200,
+                thumbnail: None,
+                source: "SoundCloud".to_string(),
+                source_url: None,
+                plays: 1234,
+                likes: 0,
+                preview_url: None,
+            })
+            .collect();
+        let thumbs: Vec<Option<PathBuf>> =
+            vec![None, Some(PathBuf::from("/tmp/khong-co.jpg"))]
+                .into_iter()
+                .chain(std::iter::repeat_with(|| None))
+                .take(12)
+                .collect();
+        let spec = Router::search_grid_spec("see tình", &tracks, &thumbs, 1, 2);
+        assert_eq!(spec["type"], "music-grid");
+        assert_eq!(spec["query"], "see tình");
+        assert_eq!(spec["tracks"].as_array().unwrap().len(), 9, "chỉ 9 bài đầu");
+        assert_eq!(spec["tracks"][0]["duration"], "3:20");
+        assert_eq!(spec["tracks"][0]["views"], "1234 lượt nghe");
+        assert!(
+            spec["tracks"][0].get("thumbnailPath").is_none(),
+            "thiếu ảnh thì không có thumbnailPath"
+        );
+        assert_eq!(
+            spec["tracks"][1]["thumbnailPath"], "/tmp/khong-co.jpg",
+            "có ảnh thì kèm đường dẫn (file hỏng vẫn vẽ fallback)"
+        );
+        let png = canvas::render_png(&spec).expect("render lưới phải ra PNG");
+        assert!(!png.is_empty(), "PNG lưới rỗng");
+        assert_eq!(&png[1..4], b"PNG", "phải là PNG thật");
     }
 
     /// CmdReply::Voice map sang Reply::Voice (không còn gửi voice

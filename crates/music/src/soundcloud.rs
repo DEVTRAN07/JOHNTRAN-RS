@@ -16,6 +16,12 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 static CACHED_CLIENT_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static NEGATIVE_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
+/// Đường dẫn ffmpeg — tôn trọng `FFMPEG_PATH` như `commands::media`
+/// (máy user có thể đặt ffmpeg-static / brew ffmpeg ngoài PATH).
+fn ffmpeg_bin() -> String {
+    std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_string())
+}
+
 fn cached_client_id() -> Option<String> {
     let lock = CACHED_CLIENT_ID.get_or_init(|| Mutex::new(None));
     lock.lock().ok()?.clone()
@@ -734,7 +740,7 @@ pub async fn download_to_file(
     if is_hls {
         // HLS cần ffmpeg để chuyển thành mp3, như bản JS dùng ffmpeg-static/system ffmpeg.
         let bitrate = if quality == Some(320) { "320k" } else { "128k" };
-        let ffmpeg_check = tokio::process::Command::new("ffmpeg")
+        let ffmpeg_check = tokio::process::Command::new(ffmpeg_bin())
             .arg("-version")
             .output()
             .await;
@@ -745,7 +751,7 @@ pub async fn download_to_file(
         }
         let run = tokio::time::timeout(
             Duration::from_secs(90),
-            tokio::process::Command::new("ffmpeg")
+            tokio::process::Command::new(ffmpeg_bin())
                 .args([
                     "-nostdin",
                     "-y",
@@ -827,4 +833,23 @@ pub async fn download_to_file(
         MusicError::NetworkError(format!("Ghi file lỗi: {e}"))
     })?;
     Ok(path_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ffmpeg_bin tôn trọng FFMPEG_PATH (như commands::media), mặc
+    /// định là "ffmpeg" — HLS và mp3_to_aac dùng chung một đường dẫn.
+    #[test]
+    fn ffmpeg_bin_ton_trong_ffmpeg_path() {
+        let prev = std::env::var("FFMPEG_PATH").ok();
+        std::env::set_var("FFMPEG_PATH", "/opt/ffmpeg-static/ffmpeg");
+        assert_eq!(ffmpeg_bin(), "/opt/ffmpeg-static/ffmpeg");
+        match prev {
+            Some(v) => std::env::set_var("FFMPEG_PATH", v),
+            None => std::env::remove_var("FFMPEG_PATH"),
+        }
+        assert_eq!(ffmpeg_bin(), "ffmpeg");
+    }
 }
