@@ -339,6 +339,7 @@ pub fn bot_status_spec(
 ) -> Value {
     json!({
         "type": "bot-groups",
+        "theme": "Aurora Cyber",
         "botName": bot_name,
         "botAvatar": bot_avatar,
         "groups": groups
@@ -1827,6 +1828,7 @@ pub fn events_status_text(data: &ThreadData, prefix: &str) -> String {
 pub fn events_status_spec(data: &ThreadData, prefix: &str) -> Value {
     json!({
         "type": "events",
+        "theme": "Aurora Cyber",
         "mode": "status",
         "prefix": prefix,
         "events": EVENT_FIELDS.iter().map(|f| json!({
@@ -1855,6 +1857,7 @@ pub fn events_hosts_text(hosts: &[String], prefix: &str) -> String {
 pub fn events_hosts_spec(hosts: &[String], prefix: &str) -> Value {
     json!({
         "type": "events",
+        "theme": "Aurora Cyber",
         "mode": "hosts",
         "hosts": hosts,
         "prefix": prefix,

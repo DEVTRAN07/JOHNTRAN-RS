@@ -520,10 +520,20 @@ pub fn menu_spec(
             })
         })
         .collect();
+    let avatar_path = if !requester_avatar_url.is_empty()
+        && !requester_avatar_url.starts_with("http://")
+        && !requester_avatar_url.starts_with("https://")
+    {
+        requester_avatar_url
+    } else {
+        ""
+    };
     json!({
         "type": "menu",
+        "theme": "Aurora Cyber",
         "requesterName": requester_name,
         "requesterAvatarUrl": requester_avatar_url,
+        "requesterAvatarPath": avatar_path,
         "botVersion": bot_version,
         "prefix": prefix,
         "page": 1,
@@ -818,6 +828,7 @@ fn latency_json(l: &Option<LatencyStat>) -> Value {
 pub fn stats_spec(s: &StatsSnapshot) -> Value {
     json!({
         "type": "stats",
+        "theme": "Aurora Cyber",
         "daily": {
             "day": s.daily.day,
             "commands": s.daily.commands,
@@ -1067,6 +1078,7 @@ pub fn topchat_spec(
 ) -> Value {
     json!({
         "type": "topchat",
+        "theme": "Aurora Cyber",
         "title": title,
         "subtitle": subtitle,
         "ranking": ranking.iter().map(|m| json!({
@@ -1339,6 +1351,7 @@ fn lane_json(name: &str, lane: &LaneStat) -> Value {
 pub fn jobs_spec(s: &JobsSnapshot) -> Value {
     json!({
         "type": "jobs",
+        "theme": "Aurora Cyber",
         "global": lane_json("global", &s.global),
         "lanes": s.lanes.iter().map(|(n, l)| lane_json(n, l)).collect::<Vec<_>>(),
         "workers": s.workers.iter().map(|w| json!({
@@ -1583,6 +1596,7 @@ pub fn card_spec(user: &CardUser) -> Value {
     ];
     json!({
         "type": "profile_card",
+        "theme": "Aurora Cyber",
         "name": user.name,
         "avatarUrl": user.avatar_url,
         "rows": rows,
@@ -1613,7 +1627,36 @@ pub async fn run_card(
     let Some(user) = user else {
         return CmdReply::Text(format!("Không đọc được hồ sơ của {}.", uid));
     };
-    let spec = card_spec(&user);
+    let mut spec = card_spec(&user);
+    if user.avatar_url.starts_with("http://") || user.avatar_url.starts_with("https://") {
+        let avt_path = std::env::temp_dir().join(format!("jt-avt-{uid}.img"));
+        let need_download = !avt_path.exists()
+            || std::fs::metadata(&avt_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|e| e > std::time::Duration::from_secs(15 * 60))
+                .unwrap_or(true);
+        if need_download {
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_millis(1500))
+                .build()
+            {
+                if let Ok(resp) = client.get(&user.avatar_url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if !bytes.is_empty() {
+                                let _ = std::fs::write(&avt_path, &bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if avt_path.exists() {
+            spec["avatarPath"] = json!(avt_path.to_string_lossy().to_string());
+        }
+    }
     match canvas::render_png(&spec) {
         Ok(png) => match write_png_temp("card", ctx.thread_id, &png) {
             Ok(path) => CmdReply::Attachment {

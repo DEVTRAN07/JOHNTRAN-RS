@@ -116,6 +116,7 @@ pub fn status_spec(
 ) -> Value {
     json!({
         "type": "status",
+        "theme": "Aurora Cyber",
         "botName": bot_name,
         "botAvatar": bot_avatar,
         "version": version,

@@ -138,6 +138,10 @@ impl SupabaseClient {
         }
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     pub fn mirror(&self) -> &DashMap<String, String> {
         &self.mirror
     }

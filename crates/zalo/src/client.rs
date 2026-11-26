@@ -40,7 +40,7 @@
 //     gọi được qua API này (JS thử cả chuỗi lẫn số, Rust chỉ có số).
 //   ZaloApi::send_card(options: SendCardOptions { user_id (userId),
 //     phone_number (phoneNumber)?, ttl? }, thread_id, thread_type)
-//     -> SendCardResponse { msg_id: i64 }. JS: api.sendCard(
+//     -> SendCardResponse { msg_id: serde_json::Value }. JS: api.sendCard(
 //     {userId, phoneNumber}, threadId, type) — /id (SendContactCard)
 //     và anti-recall khôi phục danh thiếp (chat.recommended user).
 //   ZaloApi::send_video(options: SendVideoOptions { msg?, video_url
@@ -478,6 +478,7 @@ fn sticker_upload_params(
 /// photo_original/upload?type=11|2&params=<AES đã encode URL>`.
 /// `file_base` là `service_url("file", "/api")` (host file từ
 /// service map, đúng `resolveUploadHost` của JS). Hàm thuần.
+#[allow(dead_code)]
 fn sticker_upload_url(file_base: &str, is_group: bool, encrypted_params: &str) -> String {
     let path = if is_group {
         "group/photo_original/upload"
@@ -714,18 +715,50 @@ impl ZaloBot {
         }
     }
 
+    /// Lấy ID của My Documents (Cloud của tôi / Truyền File) từ session Zalo.
+    pub fn send2me_id(&self) -> Option<String> {
+        let client = self.api.api_client();
+        client
+            .ctx()
+            .login_info
+            .extra
+            .get("send2me_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+    }
+
     pub async fn send_message(
         &self,
         thread_id: &str,
         msg: &str,
         is_group: bool,
     ) -> Result<i64, String> {
+        let (msg_id, _) = self.send_message_track(thread_id, msg, is_group).await?;
+        Ok(msg_id)
+    }
+
+    /// Gửi tin nhắn văn bản và trả về `(msg_id, cli_msg_id)` để có thể thu hồi sau.
+    /// Lưu ý: cli_msg_id hiện luôn là 0 vì upstream chưa trả clientId
+    /// (xem TODO ở thân hàm) — auto-recall tạm thời không hẹn được.
+    pub async fn send_message_track(
+        &self,
+        thread_id: &str,
+        msg: &str,
+        is_group: bool,
+    ) -> Result<(i64, i64), String> {
         let resp = self
             .api
             .send_message(msg, thread_id, thread_type_u8(is_group))
             .await
             .map_err(|e| e.to_string())?;
-        Ok(resp.msg_id)
+        // TODO(upstream): SendMessageResponse của zalo-rs (pin d3b2cda)
+        // chỉ có msg_id, KHÔNG trả cli_msg_id (clientId do upstream tự
+        // sinh trong send_message/send_message_options và không trả ra).
+        // Tạm trả 0 để biên dịch; auto-recall không hẹn được khi
+        // cli_msg_id <= 0 (schedule_auto_recall bỏ qua) cho tới khi
+        // upstream trả cli_msg_id và bot bump pin.
+        Ok((resp.msg_id, 0))
     }
 
     pub async fn send_attachment(
@@ -749,6 +782,24 @@ impl ZaloBot {
         mentions: &[SendMention],
         is_group: bool,
     ) -> Result<i64, String> {
+        let (msg_id, _) = self
+            .send_attachment_with_caption_track(thread_id, file, caption, mentions, is_group)
+            .await?;
+        Ok(msg_id)
+    }
+
+    /// Giống `send_attachment_with_caption` nhưng trả `(msg_id, cli_msg_id)` để
+    /// hỗ trợ tự thu hồi sau TTL.
+    /// Lưu ý: cli_msg_id hiện luôn là 0 vì upstream chưa trả clientId
+    /// (xem TODO ở thân hàm) — auto-recall tạm thời không hẹn được.
+    pub async fn send_attachment_with_caption_track(
+        &self,
+        thread_id: &str,
+        file: &str,
+        caption: &str,
+        mentions: &[SendMention],
+        is_group: bool,
+    ) -> Result<(i64, i64), String> {
         let opts = SendMessageOptions {
             message: caption.to_string(),
             thread_id: thread_id.to_string(),
@@ -777,19 +828,37 @@ impl ZaloBot {
             .send_message_options(opts)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(resp.msg_id)
+        // TODO(upstream): SendMessageResponse của zalo-rs (pin d3b2cda)
+        // chỉ có msg_id, KHÔNG trả cli_msg_id (clientId do upstream tự
+        // sinh trong send_message/send_message_options và không trả ra).
+        // Tạm trả 0 để biên dịch; auto-recall không hẹn được khi
+        // cli_msg_id <= 0 (schedule_auto_recall bỏ qua) cho tới khi
+        // upstream trả cli_msg_id và bot bump pin.
+        Ok((resp.msg_id, 0))
     }
 
     pub async fn get_group_info(
         &self,
         group_ids: Vec<String>,
     ) -> Result<serde_json::Value, String> {
-        let resp = self
-            .api
-            .get_group_info(group_ids)
-            .await
+        let client = self.api.api_client();
+        let base_url = client
+            .service_url("group", "/api/group/getmg-v2")
             .map_err(|e| e.to_string())?;
-        serde_json::to_value(resp).map_err(|e| e.to_string())
+        let url = client
+            .make_url(&base_url, &[("nretry", "0".to_string())], true)
+            .map_err(|e| e.to_string())?;
+        let mut grid_ver_map = serde_json::Map::new();
+        for id in group_ids {
+            grid_ver_map.insert(id, Value::from(0));
+        }
+        let params = serde_json::json!({
+            "gridVerMap": Value::Object(grid_ver_map).to_string(),
+        });
+        client
+            .post_encrypted::<Value>(&url, &params)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn get_user_info(&self, uids: &[&str]) -> Result<serde_json::Value, String> {
@@ -949,6 +1018,19 @@ impl ZaloBot {
         mentions: &[SendMention],
         is_group: bool,
     ) -> Result<i64, String> {
+        let (msg_id, _) = self
+            .send_message_with_mentions_track(thread_id, msg, mentions, is_group)
+            .await?;
+        Ok(msg_id)
+    }
+
+    pub async fn send_message_with_mentions_track(
+        &self,
+        thread_id: &str,
+        msg: &str,
+        mentions: &[SendMention],
+        is_group: bool,
+    ) -> Result<(i64, i64), String> {
         let opts = SendMessageOptions {
             message: msg.to_string(),
             thread_id: thread_id.to_string(),
@@ -977,7 +1059,13 @@ impl ZaloBot {
             .send_message_options(opts)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(resp.msg_id)
+        // TODO(upstream): SendMessageResponse của zalo-rs (pin d3b2cda)
+        // chỉ có msg_id, KHÔNG trả cli_msg_id (clientId do upstream tự
+        // sinh trong send_message/send_message_options và không trả ra).
+        // Tạm trả 0 để biên dịch; auto-recall không hẹn được khi
+        // cli_msg_id <= 0 (schedule_auto_recall bỏ qua) cho tới khi
+        // upstream trả cli_msg_id và bot bump pin.
+        Ok((resp.msg_id, 0))
     }
 
     /// Lấy chi tiết một category sticker (danh sách sticker kèm
@@ -1074,7 +1162,7 @@ impl ZaloBot {
     /// `api.sendCard({userId, phoneNumber}, threadId, type)`) và
     /// anti-recall khôi phục danh thiếp (chat.recommended user).
     /// `phone_number` là None khi chỉ có userId (nhánh anti).
-    /// Trả `SendCardResponse { msg_id: i64 }`. Lỗi upstream trả
+    /// Trả `SendCardResponse { msg_id: serde_json::Value }`. Lỗi upstream trả
     /// nguyên văn, không nuốt.
     pub async fn send_card(
         &self,
@@ -1212,7 +1300,20 @@ impl ZaloBot {
         let file_base = client
             .service_url("file", "/api")
             .map_err(|e| e.to_string())?;
-        let url = sticker_upload_url(&file_base, is_group, &encrypted);
+        let upload_path = format!(
+            "{}/{}/{}",
+            file_base.trim_end_matches('/'),
+            if is_group { "group" } else { "message" },
+            "photo_original/upload"
+        );
+        let type_param = if is_group { "11" } else { "2" };
+        let url = client
+            .make_url(
+                &upload_path,
+                &[("type", type_param.to_string()), ("params", encrypted)],
+                true,
+            )
+            .map_err(|e| e.to_string())?;
         let base = session_base(client);
         let http = zalo_rs::http::get_http(&base)
             .await
@@ -1249,7 +1350,15 @@ impl ZaloBot {
             return Err(format!("Upload failed with status {status}"));
         }
         let body = resp.bytes().await.map_err(|e| e.to_string())?;
-        sticker_upload_response_value(&body)
+        let parsed = sticker_upload_response_value(&body)?;
+        if let Some(enc) = parsed.get("data").and_then(|v| v.as_str()) {
+            if let Some(decoded) = zalo_rs::crypto::decode_aes(&client.ctx().secret_key, enc) {
+                if let Ok(inner) = serde_json::from_str::<Value>(&decoded) {
+                    return Ok(inner.get("data").cloned().unwrap_or(inner));
+                }
+            }
+        }
+        Ok(parsed)
     }
 
     /// Gửi sticker tùy chỉnh bằng URL CDN — nửa còn lại của luồng
@@ -1949,10 +2058,12 @@ mod tests {
 
     #[test]
     fn send_card_response_roundtrip() {
+        // Upstream zalo-rs (pin d3b2cda) đổi msg_id sang serde_json::Value
+        // vì Zalo có khi trả msgId dạng chuỗi, không còn là i64.
         let ok: SendCardResponse = serde_json::from_str(r#"{"msgId": 42}"#).unwrap();
-        assert_eq!(ok.msg_id, 42);
+        assert_eq!(ok.msg_id, Value::from(42));
         let missing: SendCardResponse = serde_json::from_str(r#"{}"#).unwrap();
-        assert_eq!(missing.msg_id, 0);
+        assert!(missing.msg_id.is_null());
         // Re-export mới dùng được từ client::* và crate root.
         let _: crate::client::SendCardResponse =
             serde_json::from_str(r#"{"msgId": 1}"#).unwrap();

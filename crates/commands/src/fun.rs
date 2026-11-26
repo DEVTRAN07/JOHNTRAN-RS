@@ -272,10 +272,22 @@ fn spawn_tlmn_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
     });
 }
 
-/// Gửi bài riêng cho 1 người chơi (Zalo DM). Trả false khi không gửi được.
+/// Gửi bài riêng cho 1 người chơi (Zalo DM; nếu là tài khoản bot thì gửi vào Cloud của tôi / My Document).
 async fn send_private_hand(ctx: &CmdCtx<'_>, uid: &str, msg: &str) -> bool {
     let Some(bot) = ctx.bot else { return false };
-    bot.send_message(uid, msg, false).await.is_ok()
+    let is_bot = uid == "0" || uid.is_empty() || uid == bot.uid;
+    let target = if is_bot {
+        bot.send2me_id().unwrap_or_else(|| bot.uid.clone())
+    } else {
+        uid.to_string()
+    };
+    match bot.send_message(&target, msg, false).await {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("[game] send_private_hand uid={target} lỗi: {e}");
+            false
+        }
+    }
 }
 
 // ── Caro ────────────────────────────────────────────────────
@@ -361,6 +373,33 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
     let mut g = lock_recover(games());
     let out = handler.handle_command(&mut g.caro, &mut *stats, input);
     caro_apply_effects(&mut g.caro, &out.effects, ctx.thread_id);
+    if out.replies.is_empty() {
+        // JS `return false` — lệnh không làm gì thì không gửi gì.
+        return CmdReply::None;
+    }
+    let board_reply = out.replies.iter().find_map(|r| match r {
+        caro_cmd::CaroReply::Board { session, .. } => {
+            let spec = caro_cmd::caro_canvas_spec(session);
+            let caption = r.caption_text();
+            Some((spec, caption))
+        }
+        _ => None,
+    });
+    if let Some((spec, caption)) = board_reply {
+        if let Ok(png) = canvas::render_png(&spec) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!("jt-caro-{}-{ts}.png", ctx.thread_id));
+            if std::fs::write(&path, &png).is_ok() {
+                return CmdReply::Attachment {
+                    text: caption,
+                    file: path,
+                };
+            }
+        }
+    }
     let joined = out
         .replies
         .iter()
@@ -506,6 +545,31 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
     if msg.is_empty() {
         // JS `return false` — lệnh không làm gì thì không gửi gì.
         return CmdReply::None;
+    }
+    let is_help = ctx.args.is_empty()
+        || ctx
+            .args
+            .first()
+            .map(|a| a.as_str())
+            .is_some_and(|a| a == "help" || a == "guide");
+    if is_help {
+        let spec = serde_json::json!({
+            "type": "noitu-guide",
+            "theme": "Aurora Cyber",
+        });
+        if let Ok(png) = canvas::render_png(&spec) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!("jt-noitu-guide-{ts}.png"));
+            if std::fs::write(&path, &png).is_ok() {
+                return CmdReply::Attachment {
+                    text: msg.clone(),
+                    file: path,
+                };
+            }
+        }
     }
     text(msg)
 }
@@ -839,7 +903,14 @@ mod tests {
     #[tokio::test]
     async fn noitu_help_khi_khong_co_args() {
         let ctx = ctx_for_test("t-nt-help", "u1", vec![], false);
-        let t = reply_text(noitu(&ctx).await);
+        // Help nối từ trả kèm thẻ hướng dẫn (canvas) — nội dung help
+        // nằm ở caption của ảnh, giữ nguyên tiêu đề NỐI TỪ.
+        let t = match noitu(&ctx).await {
+            CmdReply::Text(t) => t,
+            CmdReply::Attachment { text, .. } => text,
+            CmdReply::None => panic!("mong đợi help, nhận None"),
+            CmdReply::Voice { .. } => panic!("mong đợi help, nhận Voice"),
+        };
         assert!(t.contains("NỐI TỪ"), "help phải có tiêu đề Nối Từ: {t}");
     }
 

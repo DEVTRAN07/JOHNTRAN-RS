@@ -109,21 +109,28 @@ fn extract_from_pos(text: &str, start: usize) -> Option<String> {
     None
 }
 
-pub fn extract_client_id(text: &str) -> Option<String> {
+pub fn extract_all_client_ids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
     if text.is_empty() {
-        return None;
+        return out;
     }
     for needle in ["client_id", "clientId"] {
         let mut search_from = 0;
         while let Some(pos) = text[search_from..].find(needle) {
             let abs = search_from + pos;
             if let Some(id) = extract_from_pos(text, abs + needle.len()) {
-                return Some(id);
+                if !out.contains(&id) {
+                    out.push(id);
+                }
             }
             search_from = abs + needle.len();
         }
     }
-    None
+    out
+}
+
+pub fn extract_client_id(text: &str) -> Option<String> {
+    extract_all_client_ids(text).into_iter().next()
 }
 
 fn script_urls_from_html(html: &str) -> Vec<String> {
@@ -167,23 +174,37 @@ fn script_urls_from_html(html: &str) -> Vec<String> {
             break;
         }
     }
-    // Dedup, ưu tiên sndcdn trước.
+    // Dedup, ưu tiên sndcdn /assets/ trước (bundle chính chứa client_id).
     let mut seen: Vec<String> = Vec::new();
     for u in urls {
         if !seen.contains(&u) {
             seen.push(u);
         }
     }
-    seen.sort_by_key(|u| if u.contains("sndcdn") { 0 } else { 1 });
+    seen.sort_by_key(|u| {
+        if u.contains("sndcdn.com/assets/") {
+            0
+        } else if u.contains("sndcdn") {
+            1
+        } else {
+            2
+        }
+    });
     seen
 }
 
-async fn discover_client_id(client: &reqwest::Client) -> Result<String, MusicError> {
+async fn discover_client_id_candidates(client: &reqwest::Client) -> Result<Vec<String>, MusicError> {
+    let mut candidates: Vec<String> = Vec::new();
     if let Some(id) = configured_client_id() {
-        return Ok(id);
+        candidates.push(id);
     }
     if let Some(id) = cached_client_id() {
-        return Ok(id);
+        if !candidates.contains(&id) {
+            candidates.push(id);
+        }
+    }
+    if !candidates.is_empty() {
+        return Ok(candidates);
     }
     if is_negative() {
         return Err(MusicError::NotAvailable(
@@ -212,17 +233,18 @@ async fn discover_client_id(client: &reqwest::Client) -> Result<String, MusicErr
         MusicError::NetworkError(format!("Không đọc được trang chủ SoundCloud: {e}"))
     })?;
 
-    if let Some(id) = extract_client_id(&html) {
-        set_cached_client_id(&id);
-        return Ok(id);
+    for id in extract_all_client_ids(&html) {
+        if !candidates.contains(&id) {
+            candidates.push(id);
+        }
     }
 
     let script_urls = script_urls_from_html(&html);
-    for url in script_urls.iter().take(25) {
+    for url in script_urls.iter().take(15) {
         let Ok(resp) = client
             .get(url)
             .header("User-Agent", UA)
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(5))
             .send()
             .await
         else {
@@ -231,9 +253,13 @@ async fn discover_client_id(client: &reqwest::Client) -> Result<String, MusicErr
         let Ok(js) = resp.text().await else {
             continue;
         };
-        if let Some(id) = extract_client_id(&js).or_else(|| extract_client_id(url)) {
-            set_cached_client_id(&id);
-            return Ok(id);
+        for id in extract_all_client_ids(&js)
+            .into_iter()
+            .chain(extract_all_client_ids(url))
+        {
+            if !candidates.contains(&id) {
+                candidates.push(id);
+            }
         }
     }
 
@@ -246,17 +272,28 @@ async fn discover_client_id(client: &reqwest::Client) -> Result<String, MusicErr
         .await
     {
         if let Ok(js) = resp.text().await {
-            if let Some(id) = extract_client_id(&js) {
-                set_cached_client_id(&id);
-                return Ok(id);
+            for id in extract_all_client_ids(&js) {
+                if !candidates.contains(&id) {
+                    candidates.push(id);
+                }
             }
         }
     }
 
-    set_negative();
-    Err(MusicError::NotAvailable(
-        "Không tìm thấy client_id của SoundCloud (trang web đã thay đổi cấu trúc). Thử đặt SOUNDCLOUD_CLIENT_ID trong env.".to_string(),
-    ))
+    if candidates.is_empty() {
+        set_negative();
+        return Err(MusicError::NotAvailable(
+            "Không tìm thấy client_id của SoundCloud (trang web đã thay đổi cấu trúc). Thử đặt SOUNDCLOUD_CLIENT_ID trong env.".to_string(),
+        ));
+    }
+    Ok(candidates)
+}
+
+async fn discover_client_id(client: &reqwest::Client) -> Result<String, MusicError> {
+    let candidates = discover_client_id_candidates(client).await?;
+    let first = candidates[0].clone();
+    set_cached_client_id(&first);
+    Ok(first)
 }
 
 async fn api_get(
@@ -264,9 +301,30 @@ async fn api_get(
     path: &str,
     params: &[(&str, String)],
 ) -> Result<Value, MusicError> {
-    // Thử tối đa 2 lần: lần 2 sau khi clear cache khi gặp 401/403.
-    for attempt in 0..2 {
-        let client_id = discover_client_id(client).await?;
+    let mut tried: Vec<String> = Vec::new();
+    let mut candidates = discover_client_id_candidates(client).await?;
+    let mut refreshed = false;
+
+    loop {
+        let next_id = candidates
+            .iter()
+            .find(|id| !tried.contains(id))
+            .cloned();
+        let client_id = match next_id {
+            Some(id) => id,
+            None if !refreshed => {
+                refreshed = true;
+                clear_cached_client_id();
+                candidates = discover_client_id_candidates(client).await?;
+                match candidates.iter().find(|id| !tried.contains(id)).cloned() {
+                    Some(id) => id,
+                    None => break,
+                }
+            }
+            None => break,
+        };
+        tried.push(client_id.clone());
+
         let mut url = format!("{API_BASE}{path}?");
         let mut first = true;
         for (k, v) in params {
@@ -296,7 +354,7 @@ async fn api_get(
         })?;
         let data: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
 
-        if (status == 401 || status == 403) && attempt == 0 {
+        if status == 401 || status == 403 {
             clear_cached_client_id();
             continue;
         }
@@ -319,7 +377,7 @@ async fn api_get(
                         .map(|s| s.to_string())
                 })
                 .unwrap_or_else(|| format!("SoundCloud API lỗi {status}"));
-            if status == 401 || status == 403 || status == 429 {
+            if status == 429 {
                 return Err(MusicError::NotAvailable(msg));
             }
             return Err(MusicError::NetworkError(msg));
@@ -334,10 +392,11 @@ async fn api_get(
                 return Err(MusicError::NotAvailable(msg));
             }
         }
+        set_cached_client_id(&client_id);
         return Ok(data);
     }
     Err(MusicError::NotAvailable(
-        "Không lấy được dữ liệu SoundCloud sau khi thử lại.".to_string(),
+        "SoundCloud API trả về 401/403 (client_id không hợp lệ). Hãy đặt SOUNDCLOUD_CLIENT_ID trong env hoặc thử lại sau.".to_string(),
     ))
 }
 
@@ -540,43 +599,60 @@ async fn resolve_transcoding_url(
     transcoding_url: &str,
     client_id: &str,
 ) -> Result<String, MusicError> {
-    let url = format!(
-        "{}?client_id={}",
-        transcoding_url,
-        urlencoding(client_id)
-    );
-    let resp = client
-        .get(&url)
-        .header("User-Agent", UA)
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(|e| {
+    let mut id = client_id.to_string();
+    for attempt in 0..2 {
+        let sep = if transcoding_url.contains('?') { '&' } else { '?' };
+        let url = format!("{transcoding_url}{sep}client_id={}", urlencoding(&id));
+        let resp = client
+            .get(&url)
+            .header("User-Agent", UA)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| {
+                MusicError::NotAvailable(format!("Không lấy được link stream từ SoundCloud: {e}"))
+            })?;
+        let status = resp.status().as_u16();
+        if (status == 401 || status == 403) && attempt == 0 {
+            clear_cached_client_id();
+            if let Ok(fresh) = discover_client_id(client).await {
+                id = fresh;
+                continue;
+            }
+        }
+        if status >= 400 {
+            return Err(MusicError::NotAvailable(format!(
+                "Không lấy được link stream từ SoundCloud (HTTP {status})"
+            )));
+        }
+        let data: Value = resp.json().await.map_err(|e| {
             MusicError::NotAvailable(format!("Không lấy được link stream từ SoundCloud: {e}"))
         })?;
-    let data: Value = resp.json().await.map_err(|e| {
-        MusicError::NotAvailable(format!("Không lấy được link stream từ SoundCloud: {e}"))
-    })?;
-    data.get("url")
-        .and_then(|u| u.as_str())
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            MusicError::NotAvailable("Không lấy được link stream từ SoundCloud".to_string())
-        })
+        if let Some(u) = data
+            .get("url")
+            .and_then(|u| u.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(u);
+        }
+    }
+    Err(MusicError::NotAvailable(
+        "Không lấy được link stream từ SoundCloud".to_string(),
+    ))
 }
 
 pub async fn resolve(
     client: &reqwest::Client,
     track: &Track,
 ) -> Result<String, MusicError> {
-    let client_id = discover_client_id(client).await?;
     let data = api_get(
         client,
         &format!("/tracks/{}", urlencoding(&track.id)),
         &[],
     )
     .await?;
+    let client_id = discover_client_id(client).await?;
     let transcodings: Vec<Value> = data
         .get("media")
         .and_then(|m| m.get("transcodings"))

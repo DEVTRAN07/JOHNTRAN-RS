@@ -813,13 +813,13 @@ fn draw_chevron(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: &Rgba) {
     }
 }
 
-/// Thẻ folder: 1 danh mục — JS renderFolderCard.
-/// Spec: { title, subtitle, commands: [{name, usage}], footer? }.
+/// Thẻ folder: 1 danh mục — thiết kế glass card Aurora theo mẫu /game, /bot, /info...
+/// Spec: { title, subtitle, slug?, requesterName?, requesterAvatarPath?, count?, botVersion?, footer? }.
 fn render_folder_card(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let pal = aurora_palette();
     let w = WIDTH;
-    let h = (w as f32 * 540.0 / 1280.0).round() as u32;
+    let h = s(260.0) as u32;
     let mut pm = new_pixmap(w, h);
     paint_aurora_background_opts(
         &mut pm,
@@ -832,72 +832,192 @@ fn render_folder_card(spec: &Value) -> Pixmap {
             ..Default::default()
         },
     );
-    let pad = s(24.0);
+
+    let pad = s(22.0);
+    let card_x = pad;
+    let card_y = pad;
+    let card_w = w as f32 - 2.0 * pad;
+    let card_h = h as f32 - 2.0 * pad;
     let text = pal.ink;
     let muted = pal.mute;
     let accent = pal.accent;
-    let title = get_str(spec, "title").unwrap_or("DANH MỤC");
-    let subtitle = get_str(spec, "subtitle").unwrap_or("");
-    draw_text_shadowed(
+
+    // Glass panel chính
+    fill_rounded_rect(
+        &mut pm,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        s(18.0),
+        &Rgba::from_hex("#0a1b30", 0.58),
+    );
+    stroke_rounded_rect(
+        &mut pm,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        s(18.0),
+        &accent.a(0.32),
+        s(1.2),
+    );
+
+    let inner_x = card_x + s(24.0);
+    let slug = get_str(spec, "slug").unwrap_or("folder");
+    let raw_title = get_str(spec, "title").unwrap_or("Danh mục");
+    let heading = if raw_title.to_lowercase().starts_with("chi tiết") {
+        raw_title.to_string()
+    } else {
+        format!("Chi tiết chức năng: {raw_title}")
+    };
+    let subtitle = get_str(spec, "subtitle").unwrap_or("Danh sách lệnh khả dụng");
+
+    // Icon danh mục + Tiêu đề
+    let icon_cx = inner_x + s(18.0);
+    let icon_cy = card_y + s(38.0);
+    fill_rounded_rect(
+        &mut pm,
+        inner_x,
+        card_y + s(20.0),
+        s(36.0),
+        s(36.0),
+        s(10.0),
+        &accent.a(0.14),
+    );
+    crate::menu_icons::draw_category_icon(&mut pm, slug, icon_cx, icon_cy, s(22.0));
+
+    let title_max_w = card_w - s(165.0);
+    crate::theme::draw_text_fit(
         &mut pm,
         &fonts,
-        &title.to_uppercase(),
-        pad,
-        s(48.0),
-        s(22.0),
-        true,
-        &text,
+        "sans-bold",
+        &heading,
+        inner_x + s(48.0),
+        card_y + s(44.0),
+        19.0,
+        text,
+        "left",
+        title_max_w,
     );
-    if !subtitle.is_empty() {
-        draw_text(&mut pm, &fonts, subtitle, pad, s(70.0), s(11.0), false, &muted);
-    }
-    let cmds = get_arr(spec, "commands");
-    let mut y = s(96.0);
-    let row_h = s(30.0);
-    for c in cmds {
-        let name = get_str(c, "name").unwrap_or("");
-        let usage = get_str(c, "usage").unwrap_or("");
-        fill_rounded_rect(
-            &mut pm,
-            pad,
-            y,
-            w as f32 - 2.0 * pad,
-            row_h - s(6.0),
-            s(8.0),
-            &Rgba::from_hex("#0c2038", 0.66),
-        );
-        draw_text(&mut pm, &fonts, name, pad + s(12.0), y + s(16.0), s(12.0), true, &text);
-        if !usage.is_empty() {
-            let uw = measure_text(&fonts, usage, s(10.0), false);
-            draw_text(
-                &mut pm,
-                &fonts,
-                usage,
-                w as f32 - pad - s(12.0) - uw,
-                y + s(16.0),
-                s(10.0),
-                false,
-                &muted,
-            );
-        }
-        y += row_h;
-        if y > h as f32 - s(50.0) {
-            break;
-        }
-    }
-    let footer = get_str(spec, "footer").unwrap_or("");
-    if !footer.is_empty() {
-        draw_text(
-            &mut pm,
-            &fonts,
-            footer,
-            pad,
-            h as f32 - s(20.0),
-            s(9.0),
-            false,
-            &accent,
-        );
-    }
+
+    // Phụ đề
+    crate::theme::draw_text_fit(
+        &mut pm,
+        &fonts,
+        "sans",
+        subtitle,
+        inner_x,
+        card_y + s(84.0),
+        13.0,
+        muted,
+        "left",
+        card_w - s(125.0),
+    );
+
+    // Avatar người gọi bên phải + chấm online xanh
+    let req_name = get_str(spec, "requesterName").unwrap_or("Người dùng");
+    let avatar_path = get_str(spec, "requesterAvatarPath");
+    let av_size = s(68.0);
+    let av_cx = card_x + card_w - s(56.0);
+    let av_cy = card_y + s(78.0);
+    draw_avatar(&mut pm, &fonts, av_cx, av_cy, av_size, req_name, avatar_path);
+    fill_circle(
+        &mut pm,
+        av_cx + av_size * 0.34,
+        av_cy + av_size * 0.34,
+        s(6.5),
+        &Rgba::from_hex("#0a1b30", 1.0),
+    );
+    fill_circle(
+        &mut pm,
+        av_cx + av_size * 0.34,
+        av_cy + av_size * 0.34,
+        s(4.8),
+        &Rgba::from_hex("#3ddc97", 1.0),
+    );
+
+    // Pill hướng dẫn
+    let pill_y = card_y + s(112.0);
+    let pill_w = card_w - s(132.0);
+    let pill_h = s(36.0);
+    fill_rounded_rect(
+        &mut pm,
+        inner_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        s(10.0),
+        &Rgba::from_hex("#102744", 0.78),
+    );
+    stroke_rounded_rect(
+        &mut pm,
+        inner_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        s(10.0),
+        &accent.a(0.24),
+        s(1.0),
+    );
+    let badge_x = inner_x + s(18.0);
+    let badge_y = pill_y + pill_h / 2.0;
+    let pink = Rgba::from_hex("#ff6aa2", 1.0);
+    fill_circle(&mut pm, badge_x, badge_y, s(8.0), &pink.a(0.18));
+    draw_text(
+        &mut pm,
+        &fonts,
+        "i",
+        badge_x - s(2.0),
+        badge_y + s(4.0),
+        s(11.0),
+        true,
+        &pink,
+    );
+    let hint = format!("Gõ tên lệnh hoặc tag bot để thực thi chức năng {raw_title}");
+    crate::theme::draw_text_fit(
+        &mut pm,
+        &fonts,
+        "sans",
+        &hint,
+        inner_x + s(34.0),
+        pill_y + s(22.0),
+        11.0,
+        text.a(0.9),
+        "left",
+        pill_w - s(46.0),
+    );
+
+    // Footer trong glass card
+    let cmds_len = get_arr(spec, "commands").len();
+    let count = get_i64(spec, "count", cmds_len as i64);
+    let left_footer = format!("{count} LỆNH KHẢ DỤNG");
+    draw_text(
+        &mut pm,
+        &fonts,
+        &left_footer,
+        inner_x,
+        card_y + card_h - s(20.0),
+        s(10.0),
+        true,
+        &accent,
+    );
+    let version = get_str(spec, "botVersion").unwrap_or("4.0.0");
+    let right_footer = get_str(spec, "footer")
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("JOHNTRAN-JS · v{version}"));
+    let rw = measure_text(&fonts, &right_footer, s(10.0), false);
+    draw_text(
+        &mut pm,
+        &fonts,
+        &right_footer,
+        card_x + card_w - s(22.0) - rw,
+        card_y + card_h - s(20.0),
+        s(10.0),
+        false,
+        &muted,
+    );
     pm
 }
 
@@ -1569,7 +1689,7 @@ fn render_now_playing(spec: &Value) -> Pixmap {
     );
     let dur = get_str(spec, "duration").unwrap_or("");
     if !dur.is_empty() {
-        let pill = format!("⏱ {dur}");
+        let pill = format!("TIME  {dur}");
         let pw = measure_text(&fonts, &pill, s(11.0), true) + s(24.0);
         fill_rounded_rect(
             &mut pm,

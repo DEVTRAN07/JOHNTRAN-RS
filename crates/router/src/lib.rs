@@ -27,7 +27,7 @@ mod anti_observe;
 
 use config::Config;
 use music::command::{parse_args, MusicAction};
-use music::models::{now_playing_card, pick_prompt, track_card, track_header};
+use music::models::{pick_prompt, track_card, track_header};
 use music::{MusicEngine, Pending};
 use zalo::{SendMention, ZaloBot};
 use rand::seq::SliceRandom;
@@ -41,6 +41,10 @@ use tokio::sync::{Mutex, RwLock};
 
 pub enum Reply {
     Text(String),
+    TextWithMentions {
+        text: String,
+        mentions: Vec<SendMention>,
+    },
     Attachment { text: String, file: PathBuf },
     AttachmentWithMentions {
         text: String,
@@ -85,6 +89,19 @@ pub struct Router {
     sticker_pool: Mutex<Option<StickerPoolCache>>,
     /// URL GIF autosend (assets/autosend.json) — nạp lười 1 lần.
     autosend_gifs: Mutex<Option<Vec<String>>>,
+    /// Cache hồ sơ + đường dẫn avatar local của người dùng (TTL 15 phút)
+    /// để không gọi `get_user_info` + tải ảnh lặp lại mỗi lệnh (<1s).
+    user_cache: Mutex<HashMap<String, CachedProfile>>,
+    /// Cache thông tin nhóm (`gridInfoMap[gid]`, TTL 60 giây) để
+    /// `/anti`, `/delmsg` không phải gọi `get_group_info` mỗi lần (<1s).
+    group_info_cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
+}
+
+#[derive(Clone)]
+struct CachedProfile {
+    name: Option<String>,
+    avatar_local_or_url: String,
+    fetched_at: Instant,
 }
 
 /// Trạng thái 1 job spam/spamsticker đang chạy (port `job` trong
@@ -208,7 +225,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "getcode" | "upcode" => "adc",
         "autodl" => "autodown",
         "kick" | "tucam" => "autokick",
-        "cardinfo" | "userinfo" | "info" => "card",
+        "cardinfo" | "userinfo" => "card",
         "command" => "cmd",
         "event" | "sk" => "events",
         "avt" | "avatar" => "getavt",
@@ -238,6 +255,25 @@ fn resolve_alias(cmd: &str) -> &str {
         "vdgai" => "vdgirl",
         "wel" => "welcome",
         _ => cmd,
+    }
+}
+
+fn format_duration_sec(secs: i64) -> String {
+    if secs <= 0 {
+        return "0:00".to_string();
+    }
+    let m = secs / 60;
+    let s = secs % 60;
+    format!("{m}:{s:02}")
+}
+
+fn format_plays_short(plays: i64) -> String {
+    if plays >= 1_000_000 {
+        format!("{:.1}M", plays as f64 / 1_000_000.0)
+    } else if plays >= 1_000 {
+        format!("{:.1}K", plays as f64 / 1_000.0)
+    } else {
+        plays.to_string()
     }
 }
 
@@ -273,6 +309,8 @@ impl Router {
             sticker_jobs: Arc::new(Mutex::new(HashMap::new())),
             sticker_pool: Mutex::new(None),
             autosend_gifs: Mutex::new(None),
+            user_cache: Mutex::new(HashMap::new()),
+            group_info_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -377,7 +415,7 @@ impl Router {
         // lệnh bị tắt trong nhóm và quyền admin).
         let cmd = resolve_alias(&cmd).to_string();
         let args: Vec<String> = parts.map(|s| s.to_string()).collect();
-        let args_str = args.join(" ");
+        let _args_str = args.join(" ");
 
         // Chốt bật/tắt bot (JS: nhóm mặc định TẮT — bot_enabled=false).
         // Nhóm chưa bật thì im lặng HOÀN TOÀN: không trả lệnh, không cảnh
@@ -453,7 +491,7 @@ impl Router {
                 let (name_opt, avatar) = self.requester_profile(uid_from).await;
                 let name = name_opt.unwrap_or_else(|| uid_from.to_string());
                 if let Some(target) = args.first() {
-                    if let Some(reply) = render_folder_menu(target, uid_from, &name, &cfg) {
+                    if let Some(reply) = render_folder_menu(target, uid_from, &name, &avatar, &cfg) {
                         return reply;
                     }
                 }
@@ -482,9 +520,9 @@ impl Router {
             }
             "info" | "public" | "utility" | "game" | "tools" | "manager" | "group"
             | "hidden" | "special" | "test" | "mybot" => {
-                let (name_opt, _) = self.requester_profile(uid_from).await;
+                let (name_opt, avatar) = self.requester_profile(uid_from).await;
                 let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                render_folder_menu(&cmd, uid_from, &name, &cfg).unwrap_or_else(|| {
+                render_folder_menu(&cmd, uid_from, &name, &avatar, &cfg).unwrap_or_else(|| {
                     Reply::Text("⚠️ Không có lệnh nào trong thư mục này.".to_string())
                 })
             }
@@ -614,7 +652,18 @@ impl Router {
                     Err(e) => Reply::Text(commands::system::status_error_text(&e)),
                 }
             }
-            "scl" | "music" | "nhac" => self.handle_music(thread_id, &args).await,
+            "scl" | "music" | "nhac" => {
+                if cmd == "music" && args.is_empty() {
+                    let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                    let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                    if let Some(reply) =
+                        render_folder_menu("music", uid_from, &name, &avatar, &cfg)
+                    {
+                        return reply;
+                    }
+                }
+                self.handle_music(thread_id, is_group, &args, &cfg).await
+            }
             "lyric" => {
                 // In-process qua commands::music (không spawn binary nữa).
                 // Không nhập tên bài thì lấy bài SoundCloud vừa tìm gần nhất
@@ -641,23 +690,36 @@ impl Router {
                 }
             }
             "tiktok" => {
-                if args.is_empty() {
-                    return Reply::Text("Dùng: /tiktok <link TikTok>".to_string());
-                }
-                match run_binary("tiktok", &vec![args_str.clone()]).await {
-                    Ok(v) => reply_from_json("tiktok", &v),
-                    Err(e) => Reply::Text(format!("❌ tiktok lỗi: {e}")),
+                match commands::tiktok::run_tiktok(
+                    &self.http,
+                    &args,
+                    &cfg.services.tiktok_api_url,
+                )
+                .await
+                {
+                    commands::tiktok::TiktokOutcome::Text(t) => Reply::Text(t),
+                    commands::tiktok::TiktokOutcome::Media {
+                        text,
+                        mut files,
+                        temp_dir,
+                    } => {
+                        if let Some(file) = files.first().cloned() {
+                            for extra in files.drain(1..) {
+                                schedule_cleanup(extra);
+                            }
+                            schedule_cleanup(file.clone());
+                            let _ = temp_dir;
+                            Reply::Attachment { text, file }
+                        } else {
+                            commands::tiktok::cleanup_temp_dir(&temp_dir);
+                            Reply::Text(text)
+                        }
+                    }
                 }
             }
-            "infofb" => {
-                if args.is_empty() {
-                    return Reply::Text("Dùng: /infofb <tên/link Facebook>".to_string());
-                }
-                match run_binary("infofb", &vec![args_str.clone()]).await {
-                    Ok(v) => reply_from_json("infofb", &v),
-                    Err(e) => Reply::Text(format!("❌ infofb lỗi: {e}")),
-                }
-            }
+            "infofb" => media_outcome_to_reply(
+                commands::media::infofb_run(&self.http, &cfg.prefix, &args).await,
+            ),
             "noi" => {
                 // In-process qua commands::music (không spawn binary nữa).
                 // quoted_text: nội dung tin được reply (nếu có) — /noi đọc
@@ -689,13 +751,25 @@ impl Router {
                 }
             }
             "getavt" => {
-                if args.is_empty() {
-                    return Reply::Text("Dùng: /getavt <link avatar>".to_string());
-                }
-                match run_binary("getavt", &vec![args_str.clone()]).await {
-                    Ok(v) => reply_from_json("getavt", &v),
-                    Err(e) => Reply::Text(format!("❌ getavt lỗi: {e}")),
-                }
+                let mention_uid = ctx.mentions.first().map(|m| m.uid.as_str());
+                let bot_ref = self.bot.lock().await.clone();
+                let out = commands::media::getavt_run(
+                    &self.http,
+                    &args,
+                    uid_from,
+                    mention_uid,
+                    |u| {
+                        let uid = u.to_string();
+                        let b = bot_ref.clone();
+                        async move {
+                            let b = b?;
+                            let raw = b.get_user_info(&[uid.as_str()]).await.ok()?;
+                            commands::media::parse_user_profile(&uid, &raw)
+                        }
+                    },
+                )
+                .await;
+                media_outcome_to_reply(out)
             }
             "getvd" => media_outcome_to_reply(
                 commands::media::getvd_run(&self.http, ctx.quoted.as_ref()).await,
@@ -718,22 +792,44 @@ impl Router {
                 .await,
             ),
             "hon" => {
-                match run_binary(&cmd, &[]).await {
-                    Ok(v) => reply_from_json(&cmd, &v),
-                    Err(e) => Reply::Text(format!("❌ {cmd} lỗi: {e}")),
-                }
+                let mention_uid = ctx.mentions.first().map(|m| m.uid.as_str());
+                let bot_ref = self.bot.lock().await.clone();
+                let out = commands::media::hon_run(
+                    &self.http,
+                    &commands::media::MediaAssets::embedded(),
+                    mention_uid,
+                    |u| {
+                        let uid = u.to_string();
+                        let b = bot_ref.clone();
+                        async move {
+                            let b = b?;
+                            let raw = b.get_user_info(&[uid.as_str()]).await.ok()?;
+                            commands::media::parse_user_profile(&uid, &raw)
+                        }
+                    },
+                )
+                .await;
+                media_outcome_to_reply(out)
             }
             "adc" => {
-                if args.len() < 2 {
-                    return Reply::Text(
-                        "Dùng: /adc get <link pastebin/dpaste> | /adc upload <code>"
-                            .to_string(),
-                    );
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
                 }
-                match run_binary("adc", &args).await {
-                    Ok(v) => reply_from_json("adc", &v),
-                    Err(e) => Reply::Text(format!("❌ adc lỗi: {e}")),
-                }
+                let quoted_text = ctx
+                    .quoted
+                    .as_ref()
+                    .map(|q| q.text.as_str())
+                    .filter(|s| !s.is_empty());
+                let assets = commands::media::MediaAssets::embedded();
+                let env = commands::media::MediaEnv {
+                    http: &self.http,
+                    assets: &assets,
+                    dpaste_url: &cfg.services.dpaste_url,
+                    plugin_dir: std::path::Path::new("plugins/commands"),
+                };
+                media_outcome_to_reply(
+                    commands::media::adc_run(&env, &args, quoted_text).await,
+                )
             }
             "getlink" => media_outcome_to_reply(
                 commands::media::getlink_run(&self.http, ctx.quoted.as_ref()).await,
@@ -815,7 +911,10 @@ impl Router {
             // uptime thật; queue/worker/cache chưa có nguồn trong Rust
             // nên để mặc định như JS khi queue trống).
             "jobs" => {
+                let (rss_mb, data_mb) = commands::syscmds::read_process_memory_mb();
                 let snapshot = commands::syscmds::JobsSnapshot {
+                    memory_rss_mb: rss_mb,
+                    memory_heap_mb: data_mb,
                     uptime_minutes: self.started_at.elapsed().as_secs() / 60,
                     ..Default::default()
                 };
@@ -824,6 +923,15 @@ impl Router {
             // /admin quản lý danh sách admin/support (plugins/commands/admin.js).
             // Không args → thẻ hướng dẫn (RenderAdminHelpCard), đúng JS.
             "admin" => {
+                if args.is_empty() {
+                    let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                    let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                    if let Some(reply) =
+                        render_folder_menu("admin", uid_from, &name, &avatar, &cfg)
+                    {
+                        return reply;
+                    }
+                }
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
@@ -873,6 +981,17 @@ impl Router {
                     .await
             }
             "bot" => {
+                // Không args → thẻ thư mục BOT (như /admin). Không kiểm
+                // tra quyền ở đây: body dưới đã xử lý ROLE_DENIED và
+                // im lặng hoàn toàn khi nhóm OFF + /bot status.
+                if args.is_empty() {
+                    let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                    let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                    if let Some(reply) = render_folder_menu("bot", uid_from, &name, &avatar, &cfg)
+                    {
+                        return reply;
+                    }
+                }
                 let data = self
                     .thread_store
                     .get_data(thread_id)
@@ -976,8 +1095,17 @@ impl Router {
                 self.apply_admin_step(thread_id, is_group, step, &cfg)
                     .await
             }
-            // Hub anti: action link|undo|spam + on|off, không có thì menu.
+            // Hub anti: action link|undo|spam + on|off, không có args thì hiện thẻ thư mục Anti.
             "anti" => {
+                if args.is_empty() {
+                    let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                    let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                    if let Some(reply) =
+                        render_folder_menu("anti", uid_from, &name, &avatar, &cfg)
+                    {
+                        return reply;
+                    }
+                }
                 self.handle_anti_hub(thread_id, is_group, uid_from, &args, &cfg)
                     .await
             }
@@ -1096,92 +1224,75 @@ impl Router {
     }
 
     /// Điều hướng không cần prefix: số / next / prev / out cho nhạc đang chờ.
-    pub async fn handle_nav(&self, thread_id: &str, text: &str) -> Reply {
+    pub async fn handle_nav(&self, thread_id: &str, is_group: bool, text: &str) -> Reply {
         let nav = text.trim().to_lowercase();
         let is_number = !nav.is_empty() && nav.chars().all(|c| c.is_ascii_digit());
         let is_word = matches!(nav.as_str(), "next" | "prev" | "previous" | "back" | "out" | "exit" | "close");
         if !is_number && !is_word {
             return Reply::None;
         }
-        let action = parse_args(&[nav.clone()]);
-        match action {
-            MusicAction::Pick(idx) => {
-                // Lấy track rồi thả khóa pending TRƯỚC khi resolve/tải
-                // (tránh giữ 2 khóa music + pending cùng lúc).
-                let picked = {
-                    let mut pending = self.pending_music.lock().await;
-                    let Some(p) = pending.get_mut(thread_id) else {
-                        return Reply::None;
-                    };
+        enum NavAction {
+            Pick(music::Track),
+            Page { query: String, tracks: Vec<music::Track>, page: i64 },
+            OutOfRange(usize),
+            Closed,
+        }
+        let nav_action = {
+            let mut pending = self.pending_music.lock().await;
+            let Some(p) = pending.get_mut(thread_id) else {
+                return Reply::None;
+            };
+            let per_page = 8usize;
+            let total_pages = ((p.tracks.len() + per_page - 1) / per_page).max(1) as i64;
+            match parse_args(&[nav.clone()]) {
+                MusicAction::Pick(idx) => {
                     if idx == 0 || idx > p.tracks.len() {
-                        return Reply::Text(format!(
-                            "⚠️ Chọn số từ 1 đến {}.",
-                            p.tracks.len()
-                        ));
+                        NavAction::OutOfRange(p.tracks.len())
+                    } else {
+                        let track = p.tracks[idx - 1].clone();
+                        pending.remove(thread_id);
+                        NavAction::Pick(track)
                     }
-                    let track = p.tracks[idx - 1].clone();
-                    let total = p.tracks.len();
+                }
+                MusicAction::Next => {
+                    if p.page < total_pages {
+                        p.page += 1;
+                    }
+                    NavAction::Page {
+                        query: p.query.clone(),
+                        tracks: p.tracks.clone(),
+                        page: p.page,
+                    }
+                }
+                MusicAction::Prev => {
+                    if p.page > 1 {
+                        p.page -= 1;
+                    }
+                    NavAction::Page {
+                        query: p.query.clone(),
+                        tracks: p.tracks.clone(),
+                        page: p.page,
+                    }
+                }
+                MusicAction::Close => {
                     pending.remove(thread_id);
-                    (track, total)
-                };
-                let (track, total) = picked;
-                let link = track.source_url.clone().unwrap_or_default();
-                // Tải audio thật qua engine (resolve stream URL rồi
-                // download_to_file, như luồng /noi gửi file voice) thay
-                // vì chỉ in link như trước.
-                let mut engine = self.music.lock().await;
-                let stream = engine.resolve("scl", &track).await;
-                let downloaded = match stream {
-                    Ok(url) => {
-                        engine
-                            .download_to_file(&url, "mp3", &link, None)
-                            .await
-                            .map(PathBuf::from)
-                    }
-                    Err(e) => Err(e),
-                };
-                match downloaded {
-                    Ok(path) => {
-                        // Như /noi: dọn file mp3 tạm sau 60s.
-                        schedule_cleanup(path.clone());
-                        Reply::Attachment {
-                            text: format!(
-                                "{}\n({}/{})",
-                                now_playing_card(&track),
-                                idx,
-                                total
-                            ),
-                            file: path,
-                        }
-                    }
-                    Err(e) => Reply::Text(format!(
-                        "❌ Không tải được bài \"{title}\": {e}\nLink: {link}",
-                        title = track.title,
-                    )),
+                    NavAction::Closed
                 }
+                _ => return Reply::None,
             }
-            MusicAction::Next | MusicAction::Prev => {
-                let mut pending = self.pending_music.lock().await;
-                let Some(p) = pending.get_mut(thread_id) else {
-                    return Reply::None;
-                };
-                // Kẹp trang trong [1, ceil(tracks/10)] rồi render lại
-                // danh sách bài của trang đó (trước đây chỉ tăng/giảm
-                // số trang rồi trả text, không hiện lại bài nào).
-                let total_pages = p.tracks.len().div_ceil(10).max(1) as i64;
-                if matches!(action, MusicAction::Next) {
-                    p.page = (p.page + 1).min(total_pages);
-                } else if p.page > 1 {
-                    p.page -= 1;
-                }
-                Reply::Text(render_music_page(p))
+        };
+        let cfg = self.effective_config().await;
+        match nav_action {
+            NavAction::OutOfRange(len) => {
+                Reply::Text(format!("⚠️ Chọn số từ 1 đến {len}."))
             }
-            MusicAction::Close => {
-                let mut pending = self.pending_music.lock().await;
-                pending.remove(thread_id);
-                Reply::Text("👋 Đã đóng kết quả nhạc.".to_string())
+            NavAction::Closed => Reply::Text("👋 Đã đóng kết quả nhạc.".to_string()),
+            NavAction::Page { query, tracks, page } => {
+                self.render_music_grid_reply(thread_id, &query, &tracks, page, &cfg.prefix).await
             }
-            _ => Reply::None,
+            NavAction::Pick(track) => {
+                self.send_track_as_voice_and_card(thread_id, is_group, &track).await
+            }
         }
     }
 
@@ -1218,7 +1329,7 @@ impl Router {
             }
         }
         // 1) Điều hướng nhạc không prefix — giữ nguyên hành vi cũ.
-        let nav = self.handle_nav(thread_id, text).await;
+        let nav = self.handle_nav(thread_id, is_group, text).await;
         if !matches!(nav, Reply::None) {
             return nav;
         }
@@ -1310,7 +1421,258 @@ impl Router {
         None
     }
 
-    async fn handle_music(&self, thread_id: &str, args: &[String]) -> Reply {
+    async fn download_music_thumb(&self, track_id: &str, url: &str) -> Option<String> {
+        if url.trim().is_empty() {
+            return None;
+        }
+        let safe_id: String = track_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let path = std::env::temp_dir().join(format!("jt-mthumb-{safe_id}.jpg"));
+        if path.exists() {
+            return Some(path.to_string_lossy().to_string());
+        }
+        let resp = tokio::time::timeout(
+            Duration::from_millis(1500),
+            self.http.get(url).send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        std::fs::write(&path, &bytes).ok()?;
+        Some(path.to_string_lossy().to_string())
+    }
+
+    async fn render_music_grid_reply(
+        &self,
+        thread_id: &str,
+        query: &str,
+        tracks: &[music::Track],
+        page: i64,
+        prefix: &str,
+    ) -> Reply {
+        let per_page = 8usize;
+        let total_pages = ((tracks.len() + per_page - 1) / per_page).max(1) as i64;
+        let page = page.clamp(1, total_pages);
+        let start = (page as usize - 1) * per_page;
+        let end = (start + per_page).min(tracks.len());
+        let slice = &tracks[start..end];
+
+        let mut thumb_tasks = tokio::task::JoinSet::new();
+        for (i, t) in slice.iter().enumerate() {
+            let http = self.http.clone();
+            let id = t.id.clone();
+            let url = t.thumbnail.clone().unwrap_or_default();
+            thumb_tasks.spawn(async move {
+                if url.trim().is_empty() {
+                    return (i, None);
+                }
+                let safe_id: String = id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let path = std::env::temp_dir().join(format!("jt-mthumb-{safe_id}.jpg"));
+                if path.exists() {
+                    return (i, Some(path.to_string_lossy().to_string()));
+                }
+                let ok = match tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    http.get(&url).send(),
+                )
+                .await
+                {
+                    Ok(Ok(r)) if r.status().is_success() => r
+                        .bytes()
+                        .await
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .and_then(|b| std::fs::write(&path, &b).ok())
+                        .map(|_| path.to_string_lossy().to_string()),
+                    _ => None,
+                };
+                (i, ok)
+            });
+        }
+        let mut thumbs: Vec<Option<String>> = vec![None; slice.len()];
+        while let Some(res) = thumb_tasks.join_next().await {
+            if let Ok((i, path)) = res {
+                if i < thumbs.len() {
+                    thumbs[i] = path;
+                }
+            }
+        }
+
+        let items: Vec<serde_json::Value> = slice
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                serde_json::json!({
+                    "title": t.title,
+                    "artist": t.artist,
+                    "duration": format_duration_sec(t.duration),
+                    "views": format_plays_short(t.plays),
+                    "thumbnailPath": thumbs[i].as_deref().unwrap_or(""),
+                })
+            })
+            .collect();
+
+        let spec = serde_json::json!({
+            "type": "music-grid",
+            "theme": "Aurora Cyber",
+            "query": query,
+            "source": "SoundCloud",
+            "page": page,
+            "totalPages": total_pages,
+            "prefix": prefix,
+            "tracks": items,
+        });
+        match canvas::render_png(&spec) {
+            Ok(png) => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let path = std::env::temp_dir().join(format!("jt-music-grid-{thread_id}-{ts}.png"));
+                if std::fs::write(&path, &png).is_ok() {
+                    schedule_cleanup(path.clone());
+                    let caption = format!(
+                        "🎵 Kết quả: \"{query}\" (Trang {page}/{total_pages})\nNhắn số 1-{} để tải voice, next/prev để lật trang, out để đóng.",
+                        tracks.len()
+                    );
+                    return Reply::Attachment { text: caption, file: path };
+                }
+            }
+            Err(e) => eprintln!("[music] render music-grid lỗi: {e}"),
+        }
+
+        let total = tracks.len();
+        let mut text = track_header(query, tracks, "SoundCloud");
+        for (i, t) in tracks.iter().enumerate() {
+            text.push('\n');
+            text.push_str(&track_card(t, i, total));
+        }
+        text.push('\n');
+        text.push_str(&pick_prompt());
+        Reply::Text(text)
+    }
+
+    async fn send_track_as_voice_and_card(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        track: &music::Track,
+    ) -> Reply {
+        let thumb_path = match &track.thumbnail {
+            Some(u) => self.download_music_thumb(&track.id, u).await.unwrap_or_default(),
+            None => String::new(),
+        };
+
+        let resolved = {
+            let mut engine = self.music.lock().await;
+            match engine.resolve("scl", track).await {
+                Ok(stream_url) => engine
+                    .download_to_file(
+                        "scl",
+                        &stream_url,
+                        "mp3",
+                        None,
+                    )
+                    .await,
+                Err(e) => Err(e),
+            }
+        };
+
+        let mut voice_status = "ĐANG PHÁT";
+        let mut voice_err: Option<String> = None;
+        match resolved {
+            Ok(audio_path) => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let aac_path = std::env::temp_dir().join(format!("jt-scl-voice-{ts}.aac"));
+                let aac_str = aac_path.to_string_lossy().to_string();
+                let conv = tokio::time::timeout(
+                    Duration::from_secs(45),
+                    tokio::process::Command::new("ffmpeg")
+                        .args(["-nostdin", "-y", "-i", &audio_path, "-vn", "-c:a", "aac", "-b:a", "128k", &aac_str])
+                        .output(),
+                )
+                .await;
+                let _ = std::fs::remove_file(&audio_path);
+                match conv {
+                    Ok(Ok(out)) if out.status.success() && aac_path.exists() => {
+                        if let Some(bot) = self.bot.lock().await.clone() {
+                            match bot.upload_voice_url(&aac_str, thread_id, is_group).await {
+                                Ok(voice_url) => {
+                                    if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
+                                        voice_err = Some(format!("Gửi voice lỗi: {e}"));
+                                    }
+                                }
+                                Err(e) => {
+                                    voice_err = Some(format!("Upload voice lỗi: {e}"));
+                                }
+                            }
+                        } else {
+                            voice_err = Some("Bot chưa đăng nhập Zalo.".to_string());
+                        }
+                        let _ = std::fs::remove_file(&aac_path);
+                    }
+                    Ok(Ok(_)) => {
+                        voice_err = Some("FFmpeg chuyển đổi voice thất bại.".to_string());
+                    }
+                    Ok(Err(e)) => {
+                        voice_err = Some(format!("Không chạy được FFmpeg: {e}"));
+                    }
+                    Err(_) => {
+                        voice_err = Some("FFmpeg timeout khi chuyển đổi voice.".to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                voice_err = Some(format!("Tải nhạc lỗi: {e}"));
+            }
+        }
+        if voice_err.is_some() {
+            voice_status = "KHÔNG GỬI ĐƯỢC VOICE";
+        }
+
+        let spec = serde_json::json!({
+            "type": "music-nowplaying",
+            "theme": "Aurora Cyber",
+            "title": track.title,
+            "artist": track.artist,
+            "duration": format_duration_sec(track.duration),
+            "thumbnailPath": thumb_path,
+            "status": format!("{} • {} lượt nghe", voice_status, format_plays_short(track.plays)),
+        });
+        let caption = match voice_err {
+            Some(err) => format!("🎵 {} — {}\n⚠️ {err}", track.title, track.artist),
+            None => format!("🎵 Đang phát: {} — {}", track.title, track.artist),
+        };
+        if let Ok(png) = canvas::render_png(&spec) {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!("jt-nowplaying-{thread_id}-{ts}.png"));
+            if std::fs::write(&path, &png).is_ok() {
+                schedule_cleanup(path.clone());
+                return Reply::Attachment { text: caption, file: path };
+            }
+        }
+        Reply::Text(caption)
+    }
+
+    async fn handle_music(&self, thread_id: &str, is_group: bool, args: &[String], cfg: &Config) -> Reply {
         // Nếu đã có pending và args là số/next/prev/out thì xử lý như nav.
         if !args.is_empty() {
             let first = args[0].to_lowercase();
@@ -1320,18 +1682,20 @@ impl Router {
                     "next" | "prev" | "previous" | "back" | "out" | "exit" | "close"
                 );
             if is_nav {
-                return self.handle_nav(thread_id, &first).await;
+                return self.handle_nav(thread_id, is_group, &first).await;
             }
         }
         let query = args.join(" ");
         if query.is_empty() {
             return Reply::Text(
-                "Dùng: /scl <tên bài> — ví dụ: /scl see tình\nGõ số để chọn bài, next/prev để lật trang, out để đóng."
-                    .to_string(),
+                format!("Dùng: {}scl <tên bài> — ví dụ: {}scl see tình\nGõ số để chọn bài (gửi voice + card), next/prev để lật trang, out để đóng.", cfg.prefix, cfg.prefix),
             );
         }
-        let mut engine = self.music.lock().await;
-        match engine.search("scl", &query, Some(10)).await {
+        let res = {
+            let mut engine = self.music.lock().await;
+            engine.search("scl", &query, Some(16)).await
+        };
+        match res {
             Ok(tracks) => {
                 if tracks.is_empty() {
                     return Reply::Text(format!("😔 Không tìm thấy bài nào cho \"{query}\"."));
@@ -1347,17 +1711,67 @@ impl Router {
                     .lock()
                     .await
                     .insert(thread_id.to_string(), pending);
-                let total = tracks.len();
-                let mut text = track_header(&query, &tracks, "SoundCloud");
-                for (i, t) in tracks.iter().enumerate() {
-                    text.push('\n');
-                    text.push_str(&track_card(t, i, total));
-                }
-                text.push('\n');
-                text.push_str(&pick_prompt());
-                Reply::Text(text)
+                self.render_music_grid_reply(thread_id, &query, &tracks, 1, &cfg.prefix).await
             }
             Err(e) => Reply::Text(format!("❌ scl lỗi: {e}")),
+        }
+    }
+
+    pub async fn requester_name(&self, uid: &str) -> String {
+        {
+            let guard = self.user_cache.lock().await;
+            if let Some(cached) = guard.get(uid) {
+                if let Some(ref name) = cached.name {
+                    if !name.trim().is_empty() {
+                        return name.clone();
+                    }
+                }
+            }
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return uid.to_string();
+        };
+        if let Ok(Ok(raw)) = tokio::time::timeout(
+            Duration::from_millis(800),
+            bot.get_user_info(&[uid]),
+        )
+        .await
+        {
+            if let Some(u) = commands::syscmds::pick_user_profile(&raw, uid) {
+                if !u.name.trim().is_empty() {
+                    let mut guard = self.user_cache.lock().await;
+                    guard.insert(
+                        uid.to_string(),
+                        CachedProfile {
+                            name: Some(u.name.clone()),
+                            avatar_local_or_url: String::new(),
+                            fetched_at: Instant::now(),
+                        },
+                    );
+                    return u.name;
+                }
+            }
+        }
+        uid.to_string()
+    }
+
+    pub async fn seed_user_name(&self, uid: &str, name: &str) {
+        if uid.is_empty() || name.trim().is_empty() {
+            return;
+        }
+        let mut guard = self.user_cache.lock().await;
+        if let Some(cached) = guard.get_mut(uid) {
+            cached.name = Some(name.to_string());
+            cached.fetched_at = Instant::now();
+        } else {
+            guard.insert(
+                uid.to_string(),
+                CachedProfile {
+                    name: Some(name.to_string()),
+                    avatar_local_or_url: String::new(),
+                    fetched_at: Instant::now(),
+                },
+            );
         }
     }
 
@@ -1365,13 +1779,21 @@ impl Router {
     /// Không có bot hoặc tra cứu lỗi → (None, "") để caller tự fallback
     /// (menu dùng UID, /id dùng "Người dùng" như JS khi thiếu tên).
     async fn requester_profile(&self, uid: &str) -> (Option<String>, String) {
+        {
+            let guard = self.user_cache.lock().await;
+            if let Some(cached) = guard.get(uid) {
+                if cached.fetched_at.elapsed() < Duration::from_secs(15 * 60) {
+                    return (cached.name.clone(), cached.avatar_local_or_url.clone());
+                }
+            }
+        }
         let Some(bot) = self.bot.lock().await.clone() else {
             return (None, String::new());
         };
         let Ok(raw) = bot.get_user_info(&[uid]).await else {
             return (None, String::new());
         };
-        match commands::syscmds::pick_user_profile(&raw, uid) {
+        let (name, avatar_url) = match commands::syscmds::pick_user_profile(&raw, uid) {
             Some(u) => (
                 if u.name.is_empty() {
                     None
@@ -1381,7 +1803,45 @@ impl Router {
                 u.avatar_url,
             ),
             None => (None, String::new()),
+        };
+        let mut avatar_local_or_url = avatar_url.clone();
+        if avatar_url.starts_with("http://") || avatar_url.starts_with("https://") {
+            let avt_path = std::env::temp_dir().join(format!("jt-avt-{uid}.img"));
+            let need_download = !avt_path.exists()
+                || std::fs::metadata(&avt_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|e| e > Duration::from_secs(15 * 60))
+                    .unwrap_or(true);
+            if need_download {
+                if let Ok(Ok(resp)) = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    self.http.get(&avatar_url).send(),
+                )
+                .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if !bytes.is_empty() && std::fs::write(&avt_path, &bytes).is_ok() {
+                                avatar_local_or_url = avt_path.to_string_lossy().to_string();
+                            }
+                        }
+                    }
+                }
+            } else {
+                avatar_local_or_url = avt_path.to_string_lossy().to_string();
+            }
         }
+        self.user_cache.lock().await.insert(
+            uid.to_string(),
+            CachedProfile {
+                name: name.clone(),
+                avatar_local_or_url: avatar_local_or_url.clone(),
+                fetched_at: Instant::now(),
+            },
+        );
+        (name, avatar_local_or_url)
     }
 
     /// Đọc record thread dạng JSON thô (để đọc/ghi các key mà ThreadData
@@ -1661,7 +2121,16 @@ impl Router {
             );
         };
 
-        let source_bytes = if zalo::is_zalo_media_url(&source_url) {
+        let source_bytes = if !source_url.starts_with("http://")
+            && !source_url.starts_with("https://")
+            && std::path::Path::new(&source_url).exists()
+        {
+            match std::fs::read(&source_url) {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => return Reply::Text("❌ File ảnh gốc rỗng.".to_string()),
+                Err(e) => return Reply::Text(format!("❌ Đọc ảnh gốc lỗi: {e}")),
+            }
+        } else if zalo::client::is_zalo_media_url(&source_url) {
             match bot.fetch_zalo_media(&source_url).await {
                 Ok((bytes, _)) => bytes,
                 Err(e) => return Reply::Text(format!("❌ Tải ảnh gốc lỗi: {e}")),
@@ -1741,14 +2210,15 @@ impl Router {
             Ok(v) => v,
             Err(e) => return Reply::Text(format!("❌ Upload sticker lỗi: {e}")),
         };
-        let Some(cdn_url) = zalo::pick_sticker_cdn_url(&uploaded) else {
+        let Some(cdn_url) = zalo::client::pick_sticker_cdn_url(&uploaded) else {
             return Reply::Text("❌ Server không trả về URL sticker sau khi upload.".to_string());
         };
-        let sticker_url = zalo::build_sticker_url(&cdn_url, true);
+        let sticker_url = zalo::client::build_sticker_url(&cdn_url, true);
+        eprintln!("[stk] cdn_url={cdn_url} -> sticker_url={sticker_url}");
         if let Err(e) = bot
             .send_custom_sticker_url(
                 &sticker_url,
-                None,
+                Some(&sticker_url),
                 thread_id,
                 is_group,
                 None,
@@ -2401,17 +2871,36 @@ impl Router {
     }
 
     /// Lấy bot đã login + group info của nhóm (None nếu chưa login hoặc
-    /// gọi API lỗi). Dùng chung cho anti toggle/hub.
+    /// gọi API lỗi). Có cache 60s để tránh nghẽn API khi dùng /anti liên tục.
     async fn bot_and_group_info(
         &self,
         thread_id: &str,
     ) -> Option<(Arc<ZaloBot>, Option<serde_json::Value>)> {
         let bot = self.bot.lock().await.clone()?;
-        let info = bot
-            .get_group_info(vec![thread_id.to_string()])
-            .await
-            .ok()
-            .and_then(|v| group_info_of(&v, thread_id));
+        {
+            let guard = self.group_info_cache.lock().await;
+            if let Some((fetched_at, cached)) = guard.get(thread_id) {
+                if fetched_at.elapsed() < Duration::from_secs(60) {
+                    return Some((bot, Some(cached.clone())));
+                }
+            }
+        }
+        let info = match bot.get_group_info(vec![thread_id.to_string()]).await {
+            Ok(v) => {
+                let g = group_info_of(&v, thread_id);
+                if let Some(ref info_val) = g {
+                    self.group_info_cache
+                        .lock()
+                        .await
+                        .insert(thread_id.to_string(), (Instant::now(), info_val.clone()));
+                }
+                g
+            }
+            Err(e) => {
+                eprintln!("[zalo] get_group_info thread={thread_id} lỗi: {e}");
+                None
+            }
+        };
         Some((bot, info))
     }
 
@@ -2428,7 +2917,9 @@ impl Router {
             "type": "card",
             "title": "THÔNG BÁO HỆ THỐNG",
             "subtitle": notice.text(),
-            "theme": "success",
+            "theme": "Aurora Cyber",
+            "brand": "JOHNTRAN",
+            "chip": notice.chip(),
             "rows": [{
                 "label": "CẬP NHẬT BẢO VỆ NHÓM",
                 "lines": [notice.label, notice.status_line(), mode]
@@ -2504,7 +2995,10 @@ impl Router {
                     .to_string(),
             );
         };
-        let is_group_admin = group_admin_state(info.as_ref(), uid_from).unwrap_or(false);
+        // Nếu get_group_info trả None (API lỗi/timeout) nhưng người dùng
+        // là admin trong config → vẫn cho phép toggle (tránh false negative).
+        let is_group_admin = group_admin_state(info.as_ref(), uid_from)
+            .unwrap_or_else(|| Self::is_admin(cfg, uid_from) || Self::is_support(cfg, uid_from));
         let bot_role = bot_role_of(info.as_ref(), &bot.uid);
         let data = self
             .thread_store
@@ -2576,7 +3070,9 @@ impl Router {
                     .to_string(),
             );
         };
-        let is_group_admin = group_admin_state(info.as_ref(), uid_from).unwrap_or(false);
+        // Nếu get_group_info trả None → fallback admin config
+        let is_group_admin = group_admin_state(info.as_ref(), uid_from)
+            .unwrap_or_else(|| Self::is_admin(cfg, uid_from) || Self::is_support(cfg, uid_from));
         let bot_role = bot_role_of(info.as_ref(), &bot.uid);
         let data = self
             .thread_store
@@ -3126,6 +3622,7 @@ fn render_folder_menu(
     slug_or_name: &str,
     uid_from: &str,
     requester_name: &str,
+    requester_avatar: &str,
     cfg: &Config,
 ) -> Option<Reply> {
     let key = commands::syscmds::resolve_menu_slug(slug_or_name);
@@ -3169,10 +3666,24 @@ fn render_folder_menu(
             })
         })
         .collect();
+    let avatar_path = if !requester_avatar.is_empty()
+        && !requester_avatar.starts_with("http://")
+        && !requester_avatar.starts_with("https://")
+    {
+        requester_avatar
+    } else {
+        ""
+    };
     let spec = serde_json::json!({
         "type": "menu-folder",
-        "title": format!("Chi tiết chức năng: {}", found.group.name),
+        "slug": found.group.slug,
+        "title": found.group.name,
         "subtitle": found.group.description,
+        "theme": "Aurora Cyber",
+        "requesterName": display_name,
+        "requesterAvatarPath": avatar_path,
+        "count": found.count,
+        "botVersion": "4.0.0",
         "commands": cmd_items,
         "footer": format!("{} lệnh • Gõ {}menu để quay lại", found.count, prefix),
     });
@@ -3244,27 +3755,6 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
         commands::CmdReply::Voice { text, file } => Reply::Voice { text, file },
         commands::CmdReply::None => Reply::None,
     }
-}
-
-/// Render lại danh sách nhạc của 1 trang (10 bài/trang) cho next/prev:
-/// header + số trang + các thẻ bài của trang đó + hướng dẫn chọn số.
-/// Số thứ tự hiển thị là số toàn cục (trang 2 bắt đầu từ 11) để gõ số
-/// chọn bài khớp với Pick.
-fn render_music_page(p: &Pending) -> String {
-    let total = p.tracks.len();
-    let total_pages = total.div_ceil(10).max(1);
-    let page = p.page.clamp(1, total_pages as i64);
-    let start = ((page - 1) as usize) * 10;
-    let end = (start + 10).min(total);
-    let mut text = track_header(&p.query, &p.tracks, "SoundCloud");
-    text.push_str(&format!("\n📄 Trang {page}/{total_pages}"));
-    for (i, t) in p.tracks[start..end].iter().enumerate() {
-        text.push('\n');
-        text.push_str(&track_card(t, start + i, total));
-    }
-    text.push('\n');
-    text.push_str(&pick_prompt());
-    text
 }
 
 /// 10 nhóm menu + số lệnh — đúng menu thật của JS (ảnh mẫu của user,
@@ -3477,26 +3967,56 @@ fn group_info_of(value: &serde_json::Value, gid: &str) -> Option<serde_json::Val
     value.get("gridInfoMap")?.get(gid).cloned()
 }
 
+fn json_id_matches(v: &serde_json::Value, target: &str) -> bool {
+    if v.as_str() == Some(target) {
+        return true;
+    }
+    if let Some(n) = v.as_u64() {
+        return n.to_string() == target;
+    }
+    if let Some(n) = v.as_i64() {
+        return n.to_string() == target;
+    }
+    false
+}
+
+fn json_id_nonempty(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Number(_)) => true,
+        _ => false,
+    }
+}
+
 /// Trạng thái QTV box của một uid — port từ core/runtime/groupAdmin.js
-/// getGroupAdminState (đường fallback): creator hoặc trong adminIds →
+/// getGroupAdminState (đường fallback): creator hoặc trong adminIds/admins →
 /// true; cả hai đều có mà không khớp → false (thành viên thường);
 /// thiếu dữ liệu → None (không xác minh được; JS coi như không phải admin).
 fn group_admin_state(info: Option<&serde_json::Value>, uid: &str) -> Option<bool> {
     let info = info?;
-    let creator = info.get("creatorId").and_then(|v| v.as_str());
+    let creator = info.get("creatorId");
     let admins = info.get("adminIds").and_then(|v| v.as_array());
+    let admins_obj = info.get("admins").and_then(|v| v.as_array());
     if let Some(c) = creator {
-        if !c.is_empty() && c == uid {
+        if json_id_nonempty(Some(c)) && json_id_matches(c, uid) {
             return Some(true);
         }
     }
     if let Some(list) = admins {
-        if list.iter().any(|x| x.as_str() == Some(uid)) {
+        if list.iter().any(|x| json_id_matches(x, uid)) {
             return Some(true);
         }
     }
-    let creator_present = creator.map(|c| !c.is_empty()).unwrap_or(false);
-    if creator_present && admins.is_some() {
+    if let Some(list) = admins_obj {
+        if list.iter().any(|x| {
+            json_id_matches(x, uid)
+                || x.get("id").is_some_and(|id| json_id_matches(id, uid))
+                || x.get("uid").is_some_and(|id| json_id_matches(id, uid))
+        }) {
+            return Some(true);
+        }
+    }
+    if json_id_nonempty(creator) && (admins.is_some() || admins_obj.is_some()) {
         return Some(false);
     }
     None
@@ -3508,17 +4028,29 @@ fn bot_role_of(info: Option<&serde_json::Value>, bot_uid: &str) -> anti::BotRole
     let Some(info) = info else {
         return anti::BotRole::Unknown;
     };
-    let creator = info.get("creatorId").and_then(|v| v.as_str()).unwrap_or("");
+    let creator = info.get("creatorId");
     let admins = info.get("adminIds").and_then(|v| v.as_array());
-    if !creator.is_empty() && creator == bot_uid {
-        return anti::BotRole::Owner;
+    let admins_obj = info.get("admins").and_then(|v| v.as_array());
+    if let Some(c) = creator {
+        if json_id_nonempty(Some(c)) && json_id_matches(c, bot_uid) {
+            return anti::BotRole::Owner;
+        }
     }
     if let Some(list) = admins {
-        if list.iter().any(|x| x.as_str() == Some(bot_uid)) {
+        if list.iter().any(|x| json_id_matches(x, bot_uid)) {
             return anti::BotRole::Deputy;
         }
     }
-    if !creator.is_empty() && admins.is_some() {
+    if let Some(list) = admins_obj {
+        if list.iter().any(|x| {
+            json_id_matches(x, bot_uid)
+                || x.get("id").is_some_and(|id| json_id_matches(id, bot_uid))
+                || x.get("uid").is_some_and(|id| json_id_matches(id, bot_uid))
+        }) {
+            return anti::BotRole::Deputy;
+        }
+    }
+    if json_id_nonempty(creator) && (admins.is_some() || admins_obj.is_some()) {
         return anti::BotRole::Member;
     }
     anti::BotRole::Unknown
@@ -3828,7 +4360,7 @@ mod tests {
         assert_eq!(resolve_alias("tucam"), "autokick");
         assert_eq!(resolve_alias("cardinfo"), "card");
         assert_eq!(resolve_alias("userinfo"), "card");
-        assert_eq!(resolve_alias("info"), "card");
+        assert_eq!(resolve_alias("info"), "info");
         assert_eq!(resolve_alias("command"), "cmd");
         assert_eq!(resolve_alias("queue"), "jobs");
         assert_eq!(resolve_alias("jobstatus"), "jobs");
@@ -3921,7 +4453,9 @@ mod tests {
     }
 
     /// next/prev render lại danh sách bài theo trang và kẹp trang trong
-    /// [1, ceil(tracks/10)] — không chỉ trả text số trang.
+    /// [1, ceil(tracks/8)]: mỗi trang trả về thẻ lưới nhạc (canvas,
+    /// Attachment) với caption ghi số trang; chọn số ngoài khoảng vẫn
+    /// báo Text với khoảng đúng.
     #[tokio::test]
     async fn nav_next_prev_render_lai_danh_sach_va_kep_trang() {
         let dir = std::env::temp_dir().join(format!(
@@ -3956,25 +4490,37 @@ mod tests {
                 quality: None,
             },
         );
-        let text_of = |r: Reply| match r {
-            Reply::Text(t) => t,
-            _ => panic!("nav phải trả Text"),
+        // Một trang nhạc trả về thẻ lưới (Attachment, caption ghi số
+        // trang) — file PNG phải tồn tại và đúng là ảnh PNG.
+        let caption_of = |r: Reply| match r {
+            Reply::Attachment { text, file }
+            | Reply::AttachmentWithMentions { text, file, .. } => {
+                assert!(file.exists(), "thẻ lưới nhạc chưa ghi file: {}", file.display());
+                let bytes = std::fs::read(&file).expect("đọc file thẻ lưới");
+                assert!(
+                    bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
+                    "thẻ lưới nhạc phải là file PNG, nhận {} byte",
+                    bytes.len()
+                );
+                text
+            }
+            Reply::Text(t) => panic!("nav trang phải trả thẻ lưới (Attachment), nhận Text: {t}"),
+            _ => panic!("nav trang phải trả thẻ lưới (Attachment)"),
         };
-        // Trang 2: hiện bài 11-12, số toàn cục.
-        let t = text_of(router.handle_nav("g1", "next").await);
+        // Trang 2 (8 bài/trang, 12 bài → 2 trang).
+        let t = caption_of(router.handle_nav("g1", true, "next").await);
         assert!(t.contains("Trang 2/2"), "kẹp/hiển thị trang sai: {t}");
-        assert!(t.contains("Bài 11") && t.contains("Bài 12"));
-        assert!(!t.contains("Bài 1\n"));
         // next nữa vẫn kẹp ở trang 2.
-        let t = text_of(router.handle_nav("g1", "next").await);
+        let t = caption_of(router.handle_nav("g1", true, "next").await);
         assert!(t.contains("Trang 2/2"), "trang phải kẹp ở 2: {t}");
-        // prev về trang 1: hiện bài 1-10.
-        let t = text_of(router.handle_nav("g1", "prev").await);
+        // prev về trang 1.
+        let t = caption_of(router.handle_nav("g1", true, "prev").await);
         assert!(t.contains("Trang 1/2"), "phải về trang 1: {t}");
-        assert!(t.contains("Bài 1") && t.contains("Bài 10"));
-        assert!(!t.contains("Bài 11"));
-        // Chọn số ngoài khoảng vẫn báo khoảng đúng.
-        let t = text_of(router.handle_nav("g1", "99").await);
+        // Chọn số ngoài khoảng vẫn báo khoảng đúng (Text).
+        let t = match router.handle_nav("g1", true, "99").await {
+            Reply::Text(t) => t,
+            _ => panic!("chọn số ngoài khoảng phải trả Text"),
+        };
         assert!(t.contains("Chọn số từ 1 đến 12"), "sai khoảng chọn: {t}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4193,8 +4739,8 @@ mod tests {
     #[tokio::test]
     async fn folder_menu_game_renders_card_with_command_list() {
         let cfg = Config::default();
-        let reply =
-            render_folder_menu("game", "u1", "Tester", &cfg).expect("game folder must exist");
+        let reply = render_folder_menu("game", "u1", "Tester", "", &cfg)
+            .expect("game folder must exist");
         match reply {
             Reply::AttachmentWithMentions {
                 text,
@@ -4214,6 +4760,28 @@ mod tests {
                 let _ = std::fs::remove_file(file);
             }
             _ => panic!("expected Reply::AttachmentWithMentions"),
+        }
+    }
+
+    #[tokio::test]
+    async fn all_ten_menu_folders_render_card_and_text() {
+        let mut cfg = Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        for slug in [
+            "info", "public", "music", "game", "tools", "anti", "manager", "admin", "bot",
+            "hidden",
+        ] {
+            let reply = render_folder_menu(slug, "admin1", "Admin", "", &cfg)
+                .unwrap_or_else(|| panic!("folder {slug} must exist"));
+            match reply {
+                Reply::AttachmentWithMentions { text, file, .. } => {
+                    assert!(text.contains("DANH SÁCH"), "folder {slug} missing header");
+                    assert!(text.contains("➜ /"), "folder {slug} missing command lines");
+                    assert!(file.exists(), "folder {slug} missing png");
+                    let _ = std::fs::remove_file(file);
+                }
+                _ => panic!("folder {slug} expected AttachmentWithMentions"),
+            }
         }
     }
 }

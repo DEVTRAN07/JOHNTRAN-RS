@@ -1,12 +1,56 @@
-use crate::{Store, ThreadData, StoreError};
+use crate::{Store, StoreBackend, ThreadData, StoreError};
 use std::collections::HashMap;
-pub async fn get_data(store: &Store, thread_id: &str) -> Result<ThreadData, StoreError> {
-    match store.get(thread_id).await? {
-        Some(v) => serde_json::from_str(&v).map_err(StoreError::Json),
-        None => Ok(ThreadData::default()),
-    }
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+// Cache ThreadData 30s theo NGUỒN DỮ LIỆU + thread — KHÔNG key mỗi
+// thread_id: nhiều Store khác nhau (vd các test trong cùng process,
+// mỗi test một file store.json riêng) có thể cùng thread "g1" nhưng
+// dữ liệu khác nhau; key trần theo thread sẽ đọc chéo store (test
+// gate bot OFF đọc nhầm bot_enabled=true từ store của test khác).
+// Hai Store cùng backend (Router::new giữ mirror Store chung Arc
+// backend) có cùng source_id nên vẫn chung cache — đúng vì cùng dữ
+// liệu. Sản xuất chỉ có một store nên hành vi không đổi.
+static THREAD_CACHE: OnceLock<Mutex<HashMap<(String, String), (ThreadData, Instant)>>> =
+    OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<(String, String), (ThreadData, Instant)>> {
+    THREAD_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+fn cache_key(store: &Store, thread_id: &str) -> (String, String) {
+    let source = match &store.backend {
+        StoreBackend::Json(j) => format!("json:{}", j.path()),
+        StoreBackend::Supabase(c) => format!("supabase:{}", c.base_url()),
+    };
+    (source, thread_id.to_string())
+}
+
+pub async fn get_data(store: &Store, thread_id: &str) -> Result<ThreadData, StoreError> {
+    let key = cache_key(store, thread_id);
+    {
+        if let Ok(guard) = cache().lock() {
+            if let Some((data, instant)) = guard.get(&key) {
+                if instant.elapsed() < Duration::from_secs(30) {
+                    return Ok(data.clone());
+                }
+            }
+        }
+    }
+    let data = match store.get(thread_id).await? {
+        Some(v) => serde_json::from_str(&v).map_err(StoreError::Json)?,
+        None => ThreadData::default(),
+    };
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(key, (data.clone(), Instant::now()));
+    }
+    Ok(data)
+}
+
 pub async fn set_data(store: &Store, thread_id: &str, data: &ThreadData) -> Result<(), StoreError> {
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(cache_key(store, thread_id), (data.clone(), Instant::now()));
+    }
     // Ghi đè toàn bộ record bằng ThreadData đã serialize sẽ XÓA SẠCH các
     // key thô mà ThreadData không có field (`auto_kick`, `autodown`,
     // `auto_send`, `auto_send_hour` — xem ThreadData trong lib.rs): vd
@@ -32,6 +76,7 @@ pub async fn set_data(store: &Store, thread_id: &str, data: &ThreadData) -> Resu
     let v = serde_json::to_string(&merged).map_err(StoreError::Json)?;
     store.set(thread_id, &v).await
 }
+
 pub async fn get_all_thread_data(store: &Store) -> Result<HashMap<String, ThreadData>, StoreError> {
     let all = store.all().await?;
     let mut out = HashMap::new();

@@ -95,32 +95,62 @@ struct Job {
     thread_id: String,
     is_group: bool,
     uid_from: String,
+    sender_name: Option<String>,
     text_trim: String,
     event_fields: EventFields,
+    msg_id: Option<String>,
+    cli_msg_id: Option<String>,
     received: Instant,
 }
 
 /// Gửi 1 Reply của router về đúng nhóm (dùng chung cho đường lệnh chạy
 /// trong task con và đường tin thường chạy nối tiếp trong worker).
-async fn send_reply(bot: &ZaloBot, panel: &panel::PanelState, job: &Job, reply: Reply) {
-    match reply {
-        Reply::None => {}
-        Reply::Text(msg) => {
-            if let Err(e) = bot.send_message(&job.thread_id, &msg, job.is_group).await {
+/// Trả về (gửi_ok, id đã gửi): id để hẹn tự thu hồi tin bot (tính năng
+/// nhánh) — dùng bản `_track` để lấy (msg_id, cli_msg_id).
+async fn send_reply(
+    bot: &ZaloBot,
+    panel: &panel::PanelState,
+    job: &Job,
+    reply: Reply,
+) -> (bool, Option<(i64, i64)>) {
+    let (send_ok, sent_ids) = match reply {
+        Reply::None => (true, None),
+        Reply::Text(msg) => match bot
+            .send_message_track(&job.thread_id, &msg, job.is_group)
+            .await
+        {
+            Ok(ids) => (true, Some(ids)),
+            Err(e) => {
                 println!("[send] lỗi: {e}");
                 panel.note_send_error();
+                (false, None)
             }
-        }
+        },
+        Reply::TextWithMentions { text, mentions } => match bot
+            .send_message_with_mentions_track(&job.thread_id, &text, &mentions, job.is_group)
+            .await
+        {
+            Ok(ids) => (true, Some(ids)),
+            Err(e) => {
+                println!("[send] lỗi: {e}");
+                panel.note_send_error();
+                (false, None)
+            }
+        },
         Reply::Attachment { text, file } => {
             // File + caption đi cùng trong 1 tin nhắn (như Zalo JS),
             // không tách text riêng rồi mới gửi file.
             let path = file.to_string_lossy().to_string();
-            if let Err(e) = bot
-                .send_attachment_with_caption(&job.thread_id, &path, &text, &[], job.is_group)
+            match bot
+                .send_attachment_with_caption_track(&job.thread_id, &path, &text, &[], job.is_group)
                 .await
             {
-                println!("[send] gửi file lỗi: {e}");
-                panel.note_send_error();
+                Ok(ids) => (true, Some(ids)),
+                Err(e) => {
+                    println!("[send] gửi file lỗi: {e}");
+                    panel.note_send_error();
+                    (false, None)
+                }
             }
         }
         Reply::AttachmentWithMentions {
@@ -129,8 +159,8 @@ async fn send_reply(bot: &ZaloBot, panel: &panel::PanelState, job: &Job, reply: 
             mentions,
         } => {
             let path = file.to_string_lossy().to_string();
-            if let Err(e) = bot
-                .send_attachment_with_caption(
+            match bot
+                .send_attachment_with_caption_track(
                     &job.thread_id,
                     &path,
                     &text,
@@ -139,14 +169,18 @@ async fn send_reply(bot: &ZaloBot, panel: &panel::PanelState, job: &Job, reply: 
                 )
                 .await
             {
-                println!("[send] gửi file lỗi: {e}");
-                panel.note_send_error();
+                Ok(ids) => (true, Some(ids)),
+                Err(e) => {
+                    println!("[send] gửi file lỗi: {e}");
+                    panel.note_send_error();
+                    (false, None)
+                }
             }
         }
         Reply::Voice { text, file } => {
             // Voice note: text gửi trước như Attachment, file .aac đi qua
             // upload + send_voice (không gửi như file đính kèm).
-            send_voice_file(
+            let ok = send_voice_file(
                 bot,
                 panel,
                 &job.thread_id,
@@ -155,8 +189,9 @@ async fn send_reply(bot: &ZaloBot, panel: &panel::PanelState, job: &Job, reply: 
                 &file.to_string_lossy(),
             )
             .await;
+            (ok, None)
         }
-    }
+    };
 
     let ms = job.received.elapsed().as_millis() as u64;
     if ms > 1000 {
@@ -176,11 +211,13 @@ async fn send_reply(bot: &ZaloBot, panel: &panel::PanelState, job: &Job, reply: 
             "Phản hồi"
         );
     }
+    (send_ok, sent_ids)
 }
 
 /// Gửi voice note: upload file .aac rồi gửi bằng send_voice (wrapper đã
 /// có trong crates/zalo). Được gọi từ arm `Reply::Voice` của `send_reply`
-/// (router map `CmdReply::Voice` về `Reply::Voice`).
+/// (router map `CmdReply::Voice` về `Reply::Voice`). Trả true khi voice
+/// đã gửi xong.
 async fn send_voice_file(
     bot: &ZaloBot,
     panel: &panel::PanelState,
@@ -188,7 +225,7 @@ async fn send_voice_file(
     is_group: bool,
     text: &str,
     aac_path: &str,
-) {
+) -> bool {
     if !text.is_empty() {
         if let Err(e) = bot.send_message(thread_id, text, is_group).await {
             println!("[send] lỗi: {e}");
@@ -200,11 +237,15 @@ async fn send_voice_file(
             if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
                 println!("[send] gửi voice lỗi: {e}");
                 panel.note_send_error();
+                false
+            } else {
+                true
             }
         }
         Err(e) => {
             println!("[send] upload voice lỗi: {e}");
             panel.note_send_error();
+            false
         }
     }
 }
@@ -235,6 +276,83 @@ fn settings_changing_command(text: &str, prefix: &str) -> bool {
         return true;
     }
     anti::feature(&name).is_some()
+}
+
+fn auto_recall_secs() -> u64 {
+    std::env::var("JT_AUTO_RECALL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60)
+}
+
+fn schedule_auto_recall(
+    bot: &Arc<ZaloBot>,
+    thread_id: &str,
+    is_group: bool,
+    msg_id: i64,
+    cli_msg_id: i64,
+    cmd_msg_id: Option<String>,
+    cmd_cli_msg_id: Option<String>,
+) {
+    let secs = auto_recall_secs();
+    if secs == 0 || msg_id <= 0 || cli_msg_id <= 0 {
+        return;
+    }
+    let bot = bot.clone();
+    let thread_id = thread_id.to_string();
+    let msg_id = msg_id.to_string();
+    let cli_id = cli_msg_id.to_string();
+    tokio::spawn(async move {
+        if secs > 15 {
+            tokio::time::sleep(Duration::from_secs(secs - 10)).await;
+            fire_reaction(
+                &bot,
+                "⏰",
+                cmd_msg_id.as_deref(),
+                cmd_cli_msg_id.as_deref(),
+                &thread_id,
+                is_group,
+            );
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+        }
+        if let Err(e) = bot.undo_message(&thread_id, &cli_id, &msg_id, is_group).await {
+            tracing::debug!(target: "recall", thread = %thread_id, "auto-recall lỗi: {e}");
+        } else {
+            fire_reaction(
+                &bot,
+                "✅",
+                cmd_msg_id.as_deref(),
+                cmd_cli_msg_id.as_deref(),
+                &thread_id,
+                is_group,
+            );
+        }
+    });
+}
+
+fn fire_reaction(
+    bot: &Arc<ZaloBot>,
+    icon: &'static str,
+    msg_id: Option<&str>,
+    cli_msg_id: Option<&str>,
+    thread_id: &str,
+    is_group: bool,
+) {
+    let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) else {
+        return;
+    };
+    if mid.is_empty() || cid.is_empty() {
+        return;
+    }
+    let bot = bot.clone();
+    let mid = mid.to_string();
+    let cid = cid.to_string();
+    let tid = thread_id.to_string();
+    tokio::spawn(async move {
+        let _ = bot.add_reaction(icon, &mid, &cid, &tid, is_group).await;
+    });
 }
 
 fn spawn_thread_worker(
@@ -279,6 +397,15 @@ fn spawn_thread_worker(
                 let prefix2 = prefix.clone();
                 let settings2 = settings.clone();
                 tokio::spawn(async move {
+                    // 👀: báo đã nhận lệnh (tính năng nhánh).
+                    fire_reaction(
+                        &bot2,
+                        "👀",
+                        job.msg_id.as_deref(),
+                        job.cli_msg_id.as_deref(),
+                        &job.thread_id,
+                        job.is_group,
+                    );
                     let started = Instant::now();
                     let reply = router2
                         .handle_command(
@@ -321,7 +448,83 @@ fn spawn_thread_worker(
                     } else {
                         reply
                     };
-                    send_reply(&bot2, &panel2, &job, reply).await;
+                    // Gắn tag @tên người gọi cho mọi phản hồi lệnh trong
+                    // nhóm (tính năng nhánh).
+                    let reply = if job.is_group && !matches!(reply, Reply::None) {
+                        let display_name = if let Some(ref name) = job.sender_name {
+                            name.clone()
+                        } else {
+                            router2.requester_name(&job.uid_from).await
+                        };
+                        let tag = format!("@{display_name}");
+                        let mention = SendMention {
+                            uid: job.uid_from.clone(),
+                            pos: 0,
+                            len: tag.encode_utf16().count() as i64,
+                        };
+                        match reply {
+                            Reply::Text(msg)
+                                if !msg.trim().is_empty() && !msg.starts_with(&tag) =>
+                            {
+                                Reply::TextWithMentions {
+                                    text: format!("{tag}\n{msg}"),
+                                    mentions: vec![mention],
+                                }
+                            }
+                            Reply::Attachment { text, file } if !text.starts_with(&tag) => {
+                                let tagged = if text.trim().is_empty() {
+                                    tag
+                                } else {
+                                    format!("{tag}\n{text}")
+                                };
+                                Reply::AttachmentWithMentions {
+                                    text: tagged,
+                                    file,
+                                    mentions: vec![mention],
+                                }
+                            }
+                            other => other,
+                        }
+                    } else {
+                        reply
+                    };
+                    // Gửi qua send_reply (bản _track) để lấy id tin đã
+                    // gửi, rồi hẹn tự thu hồi (tính năng nhánh).
+                    let (send_ok, sent_ids) =
+                        send_reply(&bot2, &panel2, &job, reply).await;
+                    let armed_recall = if let Some((mid, cid)) = sent_ids {
+                        if auto_recall_secs() > 0 && mid > 0 && cid > 0 {
+                            schedule_auto_recall(
+                                &bot2,
+                                &job.thread_id,
+                                job.is_group,
+                                mid,
+                                cid,
+                                job.msg_id.clone(),
+                                job.cli_msg_id.clone(),
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let react = if !send_ok {
+                        "😢"
+                    } else if armed_recall {
+                        "⏳"
+                    } else {
+                        "✅"
+                    };
+                    fire_reaction(
+                        &bot2,
+                        react,
+                        job.msg_id.as_deref(),
+                        job.cli_msg_id.as_deref(),
+                        &job.thread_id,
+                        job.is_group,
+                    );
                 });
             } else {
                 // Tin thường chạy nối tiếp trong worker: giữ thứ tự cho
@@ -357,7 +560,7 @@ fn spawn_thread_worker(
                 } else {
                     reply
                 };
-                send_reply(&bot, &panel, &job, reply).await;
+                let _ = send_reply(&bot, &panel, &job, reply).await;
             }
         }
     });
@@ -2249,10 +2452,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                             };
                             let expanded = expand_group_messages(message, &bot.uid);
                             if expanded.is_empty() && !is_empty_batch {
-                                // Frame tới nhưng không tách được tin nào —
-                                // log 1 dòng để chẩn đoán (vd /bot on không
-                                // phản hồi), không đếm vào panel.
-                                println!("[listen] event tới nhưng không tách được tin nào");
+                                tracing::debug!(target: "listen", "event tới nhưng không tách được tin mới (có thể là thu hồi)");
                             }
                             for event in expanded {
                                 // 3.3 (recall): event thu hồi không phải
@@ -2312,7 +2512,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     });
                                     continue;
                                 }
-                                let Some((thread_id, uid_from, text, is_group, cli_msg_id)) =
+                                let Some((thread_id, mut uid_from, text, is_group, cli_msg_id)) =
                                     parse_message_event(&event) else {
                                     // Parse rớt = shape frame lạ — in keys để
                                     // biết dạng frame nào đang tới.
@@ -2327,6 +2527,9 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     _ => continue,
                                 };
                                 let is_self = is_self_message(raw, &uid_from, &bot.uid);
+                                if is_self && (uid_from == "0" || uid_from.is_empty()) {
+                                    uid_from = bot.uid.clone();
+                                }
                                 if is_self && !cfg.zalo_client_config.self_listen {
                                     println!(
                                         "[listen] bỏ qua tin self (self_listen=false) từ {uid_from} trong nhóm {thread_id}"
@@ -2385,11 +2588,19 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     );
                                 }
                                 if is_group {
-                                    if let Some(rule) = router.observe_group_message(
-                                        &thread_id, raw, &bot.uid, audit_clock.elapsed().as_millis() as u64,
-                                    ).await {
-                                        tracing::info!(target: "anti", mode = "observe", group = %thread_id, %rule, "Tin nhắn khớp quy tắc Anti");
-                                    }
+                                    let router_obs = router.clone();
+                                    let thread_obs = thread_id.clone();
+                                    let raw_obs = raw.clone();
+                                    let bot_uid_obs = bot.uid.clone();
+                                    let now_obs = audit_clock.elapsed().as_millis() as u64;
+                                    tokio::spawn(async move {
+                                        if let Some(rule) = router_obs
+                                            .observe_group_message(&thread_obs, &raw_obs, &bot_uid_obs, now_obs)
+                                            .await
+                                        {
+                                            tracing::info!(target: "anti", mode = "observe", group = %thread_obs, %rule, "Tin nhắn khớp quy tắc Anti");
+                                        }
+                                    });
                                 }
                                 // Thiết lập nhóm (cache 60s) — dùng chung
                                 // cho anti, autodown, autokick; nhóm chưa
@@ -2489,6 +2700,24 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                 // event thô (parseQuote + extractMentions của
                                 // JS: commands::parse_event_fields).
                                 let event_fields: EventFields = commands::parse_event_fields(raw, &text);
+                                let raw_msg_id = raw
+                                    .pointer("/data/msgId")
+                                    .or_else(|| raw.get("msgId"))
+                                    .and_then(|v| {
+                                        v.as_str()
+                                            .map(|s| s.to_string())
+                                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                    });
+                                let sender_name = raw
+                                    .pointer("/data/dName")
+                                    .or_else(|| raw.get("dName"))
+                                    .or_else(|| raw.pointer("/data/displayName"))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(|s| s.trim().to_string());
+                                if let Some(ref name) = sender_name {
+                                    router.seed_user_name(&uid_from, name).await;
+                                }
                                 enqueue_job(
                                     &mut workers,
                                     &mut last_seen,
@@ -2496,8 +2725,11 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         thread_id,
                                         is_group,
                                         uid_from,
+                                        sender_name,
                                         text_trim,
                                         event_fields,
+                                        msg_id: raw_msg_id,
+                                        cli_msg_id,
                                         received,
                                     },
                                     &router,
@@ -2873,3 +3105,5 @@ mod tests {
         let _ = std::fs::remove_file(db);
     }
 }
+
+

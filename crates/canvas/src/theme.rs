@@ -773,9 +773,9 @@ pub struct BgOptions {
 impl Default for BgOptions {
     fn default() -> Self {
         BgOptions {
-            veil_alpha: [0.16, 0.23, 0.30],
-            vignette_alpha: 0.22,
-            aurora_strength: 1.0,
+            veil_alpha: [0.035, 0.055, 0.075],
+            vignette_alpha: 0.08,
+            aurora_strength: 0.28,
         }
     }
 }
