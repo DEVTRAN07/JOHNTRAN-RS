@@ -10,11 +10,16 @@
 //      `core/data/stkDiscord200.json`), tối đa 10 MB.
 //   3. Nguồn tĩnh (PNG/JPG) + khung tĩnh (PNG) → đường nhanh tĩnh (file này):
 //      ghép 1 khung 288x288 rồi mã hóa WebP. Nguồn/khung động (GIF/APNG/WebP
-//      động/video) → đường FFmpeg `createWebp` (media `media.rs`, chưa
-//      port — router fallback khi hàm này trả lỗi `OutputTooLarge`).
+//      động/video) hoặc đường tĩnh nén không xuống dưới giới hạn → đường
+//      FFmpeg `compose_via_ffmpeg` (port `createWebp` trong JS, thang
+//      profile giảm dần 288→160px).
 //   4. Router upload ảnh đã ghép qua `zalo::upload_sticker_image`, lấy
-//      CDN URL bằng `pick_sticker_cdn_url`, rồi gửi bằng
+//      CDN URL bằng `pick_sticker_cdn_url` (kèm `fileUrl` fallback như
+//      JS), rồi gửi bằng
 //      `send_custom_sticker_url(build_sticker_url(cdn, format == webp))`.
+//      Response upload có thể mang `data` mã hóa AES — parser trong
+//      `zalo::client` giải mã trước khi lấy URL (như upstream
+//      `parse_upload_response`); không giải mã thì mất URL oan.
 //
 // Hình học ghép (y hệt JS `createStaticPng` / Rust native
 // `render_static_composition`, CANVAS_SIZE=288, AVATAR_SIZE=240, OFFSET=24):
@@ -147,6 +152,10 @@ pub enum StickerCompositeError {
     /// Lỗi mã hóa WebP (hiếm — thường do ảnh rỗng sau khi ghép).
     #[error("Không mã hóa được sticker: {0}")]
     Encode(String),
+    /// Lỗi đường FFmpeg (port `createWebp` trong JS): ghép/nén bằng
+    /// FFmpeg thất bại (thiếu binary, lỗi filter, timeout).
+    #[error("Không ghép được khung bằng FFmpeg: {0}")]
+    Ffmpeg(String),
 }
 
 fn load_image(buf: &[u8], what: &str) -> Result<DynamicImage, StickerCompositeError> {
@@ -476,6 +485,428 @@ pub fn is_valid_image_buffer(buf: &[u8], file_name: &str) -> bool {
     }
 }
 
+// ===========================================================================
+// Đường FFmpeg (port `createWebp` + `buildFilterGraph` trong
+// core/stkDiscordService.js) — dùng khi nguồn/khung động (GIF/WebP động/
+// video) hoặc đường tĩnh nén không xuống dưới giới hạn. JS dùng đường
+// này cho mọi nguồn không đi được đường tĩnh nhanh; bản Rust trước đây
+// không có fallback nên reply video/GIF động là lỗi "Ảnh gốc không đọc
+// được" — đó là 1 nhánh của /stk "không tạo được khung".
+// ===========================================================================
+
+/// Số luồng FFmpeg (JS `mediaResourceLimits.FFMPEG_THREADS`: 1–4 theo
+/// CPU; mặc định 2, override bằng env JT_FFMPEG_THREADS).
+pub fn ffmpeg_threads() -> u32 {
+    std::env::var("JT_FFMPEG_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| (1..=4).contains(n))
+        .unwrap_or(2)
+}
+
+/// Đường dẫn binary FFmpeg (env FFMPEG_PATH, mặc định `ffmpeg`).
+pub fn ffmpeg_path() -> String {
+    std::env::var("FFMPEG_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "ffmpeg".to_string())
+}
+
+/// Đoán đuôi file nguồn (port `sourceExtension` trong
+/// core/stickerService.js): magic byte trước, rồi content-type, rồi
+/// đuôi URL; không nhận diện được → ".bin" (JS từ chối nguồn này).
+pub fn source_extension(url: &str, content_type: &str, buf: &[u8]) -> &'static str {
+    if buf.len() >= 6 && (&buf[..6] == b"GIF87a" || &buf[..6] == b"GIF89a") {
+        return ".gif";
+    }
+    if buf.len() >= 4 && buf[0] == 0x89 && &buf[1..4] == b"PNG" {
+        return ".png";
+    }
+    if buf.len() >= 12 && &buf[..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        return ".webp";
+    }
+    if buf.len() >= 3 && buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff {
+        return ".jpg";
+    }
+    if buf.len() > 8 && &buf[4..8] == b"ftyp" {
+        return ".mp4";
+    }
+    if buf.len() >= 4 && &buf[..4] == b"\x1a\x45\xdf\xa3" {
+        return ".webm";
+    }
+    let ty = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match ty.as_str() {
+        "image/png" => return ".png",
+        "image/jpeg" => return ".jpg",
+        "image/gif" => return ".gif",
+        "image/webp" => return ".webp",
+        "video/mp4" => return ".mp4",
+        "video/webm" => return ".webm",
+        "video/quicktime" => return ".mov",
+        _ => {}
+    }
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => ".png",
+        "jpg" | "jpeg" => ".jpg",
+        "gif" => ".gif",
+        "webp" => ".webp",
+        "mp4" => ".mp4",
+        "webm" => ".webm",
+        "mov" | "m4v" => ".mov",
+        _ => ".bin",
+    }
+}
+
+/// 1 mức thử của thang FFmpeg (port `profiles` trong `createWebp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FfmpegProfile {
+    /// Kích thước canvas vuông của mức này.
+    pub size: u32,
+    /// Số khung/giây.
+    pub fps: u32,
+    /// Chất lượng libwebp (0–100).
+    pub quality: u8,
+    /// Thời lượng tối đa (giây) khi xuất động.
+    pub duration: u64,
+    /// Chỉ lấy khung đầu (mức cuối cho nguồn động).
+    pub first_frame_only: bool,
+}
+
+/// Thang thử FFmpeg (port y hệt JS): nguồn động 4 mức 288→160px,
+/// nguồn tĩnh 4 mức 288→160px; mức cuối cho động chỉ lấy 1 khung
+/// để luôn có kết quả dùng được.
+pub fn ffmpeg_profiles(animated: bool) -> Vec<FfmpegProfile> {
+    if animated {
+        vec![
+            FfmpegProfile {
+                size: 288,
+                fps: 10,
+                quality: 38,
+                duration: 5,
+                first_frame_only: false,
+            },
+            FfmpegProfile {
+                size: 256,
+                fps: 7,
+                quality: 26,
+                duration: 5,
+                first_frame_only: false,
+            },
+            FfmpegProfile {
+                size: 224,
+                fps: 5,
+                quality: 18,
+                duration: 3,
+                first_frame_only: false,
+            },
+            FfmpegProfile {
+                size: 160,
+                fps: 1,
+                quality: 5,
+                duration: 1,
+                first_frame_only: true,
+            },
+        ]
+    } else {
+        vec![
+            FfmpegProfile {
+                size: 288,
+                fps: 1,
+                quality: 38,
+                duration: 1,
+                first_frame_only: false,
+            },
+            FfmpegProfile {
+                size: 256,
+                fps: 1,
+                quality: 24,
+                duration: 1,
+                first_frame_only: false,
+            },
+            FfmpegProfile {
+                size: 192,
+                fps: 1,
+                quality: 10,
+                duration: 1,
+                first_frame_only: false,
+            },
+            FfmpegProfile {
+                size: 160,
+                fps: 1,
+                quality: 5,
+                duration: 1,
+                first_frame_only: false,
+            },
+        ]
+    }
+}
+
+/// Số thành float theo cách JS in số (nguyên thì không có ".0") — dùng
+/// cho mặt nạ tròn trong filter graph để chuỗi khớp y hệt JS.
+fn js_num(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// Dựng filter graph FFmpeg (port `buildFilterGraph` trong
+/// core/stkDiscordService.js): avatar scale COVER + cắt vuông, khung
+/// scale FIT + padding trong suốt, ghép lên nền đen, cắt tròn bằng mặt
+/// nạ (hợp của hình tròn avatar và alpha của khung), xuất yuva420p.
+/// Hàm thuần để test được chuỗi filter mà không cần chạy FFmpeg.
+pub fn build_ffmpeg_filter_graph(fps: u32, canvas_size: u32) -> String {
+    // JS: outputSize = max(160, min(288, round(canvas/2)*2)).
+    let rounded = ((canvas_size as f64) / 2.0).round() as u32 * 2;
+    let output_size = rounded.min(CANVAS_SIZE).max(160);
+    let scale = output_size as f64 / CANVAS_SIZE as f64;
+    // JS: avatarSize = max(128, round(AVATAR_SIZE*scale/2)*2).
+    let avatar_size = (128).max(((AVATAR_SIZE as f64 * scale) / 2.0).round() as u32 * 2);
+    let offset = (output_size - avatar_size) / 2;
+    let center = offset as f64 + avatar_size as f64 / 2.0;
+    let circle_mask = format!(
+        "255*max(0\\,min(1\\,{}-hypot(X-{}\\,Y-{})))",
+        js_num(avatar_size as f64 / 2.0),
+        js_num(center),
+        js_num(center)
+    );
+    [
+        format!(
+            "[0:v]scale={avatar_size}:{avatar_size}:force_original_aspect_ratio=increase:flags=lanczos,crop={avatar_size}:{avatar_size},setsar=1,format=rgba[avatar]"
+        ),
+        format!(
+            "[1:v]scale={output_size}:{output_size}:force_original_aspect_ratio=decrease:flags=lanczos,pad={output_size}:{output_size}:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1,format=rgba,split=2[decorColor][decorAlphaSource]"
+        ),
+        format!("[2:v]scale={output_size}:{output_size},format=rgb24[base]"),
+        format!("[base][avatar]overlay={offset}:{offset}:format=auto[stage]"),
+        format!("[stage][decorColor]overlay=0:0:format=auto,format=rgb24,fps={fps}[rgb]"),
+        format!(
+            "nullsrc=s={output_size}x{output_size}:r={fps},format=gray,geq=lum='{circle_mask}'[circle]"
+        ),
+        "[decorAlphaSource]alphaextract,format=gray[decorAlpha]".to_string(),
+        "[circle][decorAlpha]blend=all_mode=lighten[mask]".to_string(),
+        "[rgb][mask]alphamerge,format=yuva420p[out]".to_string(),
+    ]
+    .join(";")
+}
+
+/// Tham số input cho 1 file vào FFmpeg (port `inputArgs` trong JS):
+/// ảnh tĩnh không động → loop 1 ảnh với framerate; còn lại (GIF/WebP
+/// động/video) → lặp vô hạn.
+fn ffmpeg_input_args(path: &str, extension: &str, animated: bool, fps: u32) -> Vec<String> {
+    let ext = extension.to_ascii_lowercase();
+    if !animated && matches!(ext.as_str(), ".png" | ".jpg" | ".jpeg") {
+        vec![
+            "-loop".to_string(),
+            "1".to_string(),
+            "-framerate".to_string(),
+            fps.to_string(),
+            "-i".to_string(),
+            path.to_string(),
+        ]
+    } else {
+        vec!["-stream_loop".to_string(), "-1".to_string(), "-i".to_string(), path.to_string()]
+    }
+}
+
+/// Chạy 1 lệnh FFmpeg với timeout (ms): hết giờ thì kill tiến trình.
+/// Đồng bộ — caller chạy trong `spawn_blocking`.
+fn run_ffmpeg_timeout(args: &[String], timeout_ms: u64) -> Result<(), String> {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    // Dùng spawn + poll để có timeout thật (Command::output không timeout).
+    let mut child = Command::new(ffmpeg_path())
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "không tìm thấy binary ffmpeg (cài ffmpeg hoặc đặt FFMPEG_PATH)".to_string()
+            } else {
+                format!("không chạy được ffmpeg: {e}")
+            }
+        })?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut stderr = String::new();
+                if let Some(mut err) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = err.read_to_string(&mut stderr);
+                }
+                let tail: String = stderr.chars().rev().take(500).collect::<String>().chars().rev().collect();
+                return Err(format!(
+                    "ffmpeg thoát mã {}: {}",
+                    status.code().unwrap_or(-1),
+                    tail.trim()
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("ffmpeg quá thời gian {timeout_ms}ms"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("lỗi chờ ffmpeg: {e}")),
+        }
+    }
+}
+
+/// Ghép bằng FFmpeg (port `createWebp` trong JS): thử thang profile
+/// giảm dần (kích thước/fps/chất lượng/thời lượng) cho tới khi file
+/// WebP ≤ `MAX_OUTPUT_BYTES`; mức nào cũng quá lớn → lỗi
+/// `OutputTooLarge`. `source_path`/`frame_path` là file tạm router đã
+/// ghi sẵn (nguồn + khung). Tổng ngân sách 45s như JS, mỗi lần thử
+/// tối đa 10s. Đồng bộ — caller chạy trong `spawn_blocking`.
+pub fn compose_via_ffmpeg(
+    source_path: &std::path::Path,
+    source_ext: &str,
+    source_animated: bool,
+    frame_path: &std::path::Path,
+    frame_animated: bool,
+) -> Result<CompositedSticker, StickerCompositeError> {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    let animated = source_animated || frame_animated;
+    let threads = ffmpeg_threads().to_string();
+    let total_budget = Duration::from_secs(45);
+    let started = Instant::now();
+    let mut last_error = "không thử được mức FFmpeg nào".to_string();
+    let mut attempts: Vec<String> = Vec::new();
+    let mut smallest: Option<usize> = None;
+    for profile in ffmpeg_profiles(animated) {
+        let remaining = total_budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            last_error = "hết thời gian tối đa khi nén sticker".to_string();
+            break;
+        }
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let output_path = std::env::temp_dir().join(format!(
+            "jt-stk-ffmpeg-{}-{}.webp",
+            std::process::id(),
+            ts
+        ));
+        let output_path_str = output_path.to_string_lossy().to_string();
+        let output_animated = animated && !profile.first_frame_only;
+        let filter = build_ffmpeg_filter_graph(profile.fps, profile.size);
+        let frame_ext = frame_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_else(|| ".png".to_string());
+        let mut args: Vec<String> = vec![
+            "-hide_banner".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+            "-y".to_string(),
+        ];
+        args.extend(ffmpeg_input_args(
+            &source_path.to_string_lossy(),
+            source_ext,
+            source_animated,
+            profile.fps,
+        ));
+        args.extend(ffmpeg_input_args(
+            &frame_path.to_string_lossy(),
+            &frame_ext,
+            frame_animated,
+            profile.fps,
+        ));
+        args.extend([
+            "-f".to_string(),
+            "lavfi".to_string(),
+            "-i".to_string(),
+            format!("color=c=black:s={}x{}:r={}", profile.size, profile.size, profile.fps),
+            "-filter_complex_threads".to_string(),
+            threads.clone(),
+            "-filter_complex".to_string(),
+            filter,
+            "-map".to_string(),
+            "[out]".to_string(),
+            "-an".to_string(),
+        ]);
+        if output_animated {
+            args.push("-t".to_string());
+            args.push(profile.duration.to_string());
+        } else {
+            args.push("-frames:v".to_string());
+            args.push("1".to_string());
+        }
+        args.extend([
+            "-c:v".to_string(),
+            "libwebp".to_string(),
+            "-lossless".to_string(),
+            "0".to_string(),
+            "-q:v".to_string(),
+            profile.quality.to_string(),
+            "-compression_level".to_string(),
+            "6".to_string(),
+            "-preset".to_string(),
+            "picture".to_string(),
+            "-threads".to_string(),
+            threads.clone(),
+            "-pix_fmt".to_string(),
+            "bgra".to_string(),
+            "-loop".to_string(),
+            "0".to_string(),
+            output_path_str.clone(),
+        ]);
+        let attempt_timeout = remaining.min(Duration::from_secs(10)).as_millis() as u64;
+        match run_ffmpeg_timeout(&args, attempt_timeout) {
+            Ok(()) => match std::fs::read(&output_path) {
+                Ok(bytes) => {
+                    let size = bytes.len();
+                    attempts.push(format!(
+                        "{}px/{}fps/{}q={}KB",
+                        profile.size,
+                        profile.fps,
+                        profile.quality,
+                        size / 1024
+                    ));
+                    smallest = Some(smallest.map_or(size, |m: usize| m.min(size)));
+                    let _ = std::fs::remove_file(&output_path);
+                    if size > 0 && size <= MAX_OUTPUT_BYTES {
+                        return Ok(CompositedSticker {
+                            size,
+                            bytes,
+                            format: StickerFormat::Webp,
+                            width: profile.size,
+                            height: profile.size,
+                            quality: profile.quality,
+                            animated: output_animated,
+                        });
+                    }
+                    last_error = "sticker sau nén vẫn vượt giới hạn 512 KB".to_string();
+                }
+                Err(e) => {
+                    last_error = format!("không đọc được file WebP FFmpeg vừa tạo: {e}");
+                }
+            },
+            Err(e) => {
+                let _ = std::fs::remove_file(&output_path);
+                last_error = format!("không thể ghép/nén khung Discord bằng FFmpeg: {e}");
+            }
+        }
+    }
+    if attempts.is_empty() {
+        Err(StickerCompositeError::Ffmpeg(last_error))
+    } else {
+        Err(StickerCompositeError::OutputTooLarge {
+            smallest_bytes: smallest.unwrap_or(MAX_OUTPUT_BYTES + 1),
+            max_bytes: MAX_OUTPUT_BYTES,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,6 +1105,153 @@ mod tests {
         assert!(!is_animated_buffer(&buf, ".png"));
         // Buffer quá ngắn → tĩnh.
         assert!(!is_animated_buffer(b"GIF89a", ".gif"));
+    }
+
+    #[test]
+    fn source_extension_prefers_magic_bytes_then_type_then_url() {
+        // Magic byte thắng content-type/URL.
+        assert_eq!(
+            source_extension(
+                "https://x/a.jpg",
+                "image/png",
+                &[0x89, b'P', b'N', b'G', 0, 0, 0, 0]
+            ),
+            ".png"
+        );
+        assert_eq!(
+            source_extension("https://x/a.png", "", &[0xff, 0xd8, 0xff, 0, 0]),
+            ".jpg"
+        );
+        assert_eq!(source_extension("", "", b"GIF89a123456"), ".gif");
+        assert_eq!(
+            source_extension("", "", b"RIFF\x00\x00\x00\x00WEBP"),
+            ".webp"
+        );
+        // Không có magic thì content-type, rồi đuôi URL.
+        assert_eq!(
+            source_extension("https://x/a.bin", "video/mp4", &[1, 2, 3]),
+            ".mp4"
+        );
+        assert_eq!(
+            source_extension("https://x/a.mov?x=1", "", &[1, 2, 3]),
+            ".mov"
+        );
+        assert_eq!(source_extension("https://x/a.jpeg", "", &[1, 2, 3]), ".jpg");
+        // Không nhận diện được -> .bin (JS từ chối nguồn này).
+        assert_eq!(source_extension("https://x/a", "", &[1, 2, 3]), ".bin");
+    }
+
+    #[test]
+    fn ffmpeg_filter_graph_matches_js_geometry() {
+        // Canvas 288/fps 10: avatar 240, offset 24, tâm 144, bán kính 120.
+        let g = build_ffmpeg_filter_graph(10, 288);
+        assert!(g.contains("[0:v]scale=240:240:force_original_aspect_ratio=increase:flags=lanczos,crop=240:240,setsar=1,format=rgba[avatar]"));
+        assert!(g.contains("[base][avatar]overlay=24:24:format=auto[stage]"));
+        assert!(g.contains("nullsrc=s=288x288:r=10,format=gray,geq=lum='255*max(0\\,min(1\\,120-hypot(X-144\\,Y-144)))'[circle]"));
+        assert!(g.contains("[rgb][mask]alphamerge,format=yuva420p[out]"));
+        assert!(g.contains("fps=10[rgb]"));
+        // Canvas nhỏ hơn thì co theo (256 -> avatar 214).
+        let g2 = build_ffmpeg_filter_graph(7, 256);
+        assert!(g2.contains("nullsrc=s=256x256:r=7"));
+        assert!(g2.contains("[0:v]scale=214:214"));
+    }
+
+    #[test]
+    fn ffmpeg_profiles_ladder_matches_js() {
+        let anim = ffmpeg_profiles(true);
+        assert_eq!(anim.len(), 4);
+        assert_eq!((anim[0].size, anim[0].fps, anim[0].quality, anim[0].duration), (288, 10, 38, 5));
+        assert!(!anim[0].first_frame_only);
+        assert!(anim[3].first_frame_only);
+        assert_eq!((anim[3].size, anim[3].fps, anim[3].quality), (160, 1, 5));
+        let stat = ffmpeg_profiles(false);
+        assert_eq!(stat.len(), 4);
+        assert_eq!((stat[0].size, stat[0].fps, stat[0].quality), (288, 1, 38));
+        assert_eq!((stat[2].size, stat[2].fps, stat[2].quality), (192, 1, 10));
+        assert!(!stat.iter().any(|p| p.first_frame_only));
+    }
+
+    /// Có ffmpeg không (test tích hợp bỏ qua khi thiếu binary).
+    fn ffmpeg_available() -> bool {
+        std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn write_temp_png(path: &std::path::Path, px: Rgba<u8>) {
+        let img = solid_rgba(64, 64, px);
+        std::fs::write(path, png_bytes(&img)).unwrap();
+    }
+
+    #[test]
+    fn ffmpeg_compose_static_png_matches_static_path() {
+        if !ffmpeg_available() {
+            eprintln!("bỏ qua test FFmpeg: thiếu binary ffmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let src = dir.join(format!("jt-test-ffmpeg-src-{ts}.png"));
+        let frame = dir.join(format!("jt-test-ffmpeg-frame-{ts}.png"));
+        write_temp_png(&src, Rgba([10, 200, 30, 255]));
+        write_temp_png(&frame, Rgba([0, 0, 0, 0]));
+        let out = compose_via_ffmpeg(&src, ".png", false, &frame, false);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&frame);
+        let out = out.expect("FFmpeg phải ghép được 2 ảnh PNG tĩnh");
+        assert_eq!(&out.bytes[0..4], b"RIFF");
+        assert_eq!(&out.bytes[8..12], b"WEBP");
+        assert_eq!((out.width, out.height), (288, 288));
+        assert!(out.size <= MAX_OUTPUT_BYTES);
+        assert!(!out.animated);
+    }
+
+    #[test]
+    fn ffmpeg_compose_video_source_produces_webp() {
+        if !ffmpeg_available() {
+            eprintln!("bỏ qua test FFmpeg: thiếu binary ffmpeg");
+            return;
+        }
+        // Tạo video mp4 1s bằng chính ffmpeg (nguồn video reply thật).
+        let dir = std::env::temp_dir();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let src = dir.join(format!("jt-test-ffmpeg-vid-{ts}.mp4"));
+        let frame = dir.join(format!("jt-test-ffmpeg-vframe-{ts}.png"));
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&src)
+            .status();
+        let Ok(status) = status else {
+            eprintln!("bỏ qua test video: không chạy được ffmpeg");
+            return;
+        };
+        if !status.success() {
+            eprintln!("bỏ qua test video: không tạo được mp4 mẫu");
+            return;
+        }
+        write_temp_png(&frame, Rgba([0, 0, 0, 0]));
+        let out = compose_via_ffmpeg(&src, ".mp4", true, &frame, false);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&frame);
+        let out = out.expect("FFmpeg phải ghép được nguồn video mp4");
+        assert_eq!(&out.bytes[0..4], b"RIFF");
+        assert_eq!(&out.bytes[8..12], b"WEBP");
+        assert_eq!((out.width, out.height), (288, 288));
+        assert!(out.size <= MAX_OUTPUT_BYTES);
     }
 
     #[test]

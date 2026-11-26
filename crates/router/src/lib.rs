@@ -2079,6 +2079,47 @@ impl Router {
         }
     }
 
+    /// Tải ảnh nguồn cho /stk: URL media Zalo → `fetch_zalo_media`
+    /// (phiên đăng nhập), URL khác → GET thường. Trả (bytes,
+    /// content-type) để router đoán định dạng nguồn cho đường FFmpeg.
+    async fn download_stk_source(
+        &self,
+        bot: &ZaloBot,
+        url: &str,
+    ) -> Result<(Vec<u8>, String), String> {
+        if !url.starts_with("http://")
+            && !url.starts_with("https://")
+            && std::path::Path::new(url).exists()
+        {
+            return match std::fs::read(url) {
+                Ok(b) if !b.is_empty() => Ok((b, String::new())),
+                Ok(_) => Err("File ảnh gốc rỗng.".to_string()),
+                Err(e) => Err(format!("Đọc ảnh gốc lỗi: {e}")),
+            };
+        }
+        if zalo::is_zalo_media_url(url) {
+            return bot.fetch_zalo_media(url).await;
+        }
+        let resp = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Tải ảnh gốc lỗi HTTP {}.", resp.status()));
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        Ok((bytes, content_type))
+    }
+
     /// Ghép khung Discord vào ảnh/sticker được reply (hoặc avatar người gửi)
     /// rồi upload & gửi custom sticker WebP lên Zalo (/stk <1-200>).
     async fn process_stk(
@@ -2096,16 +2137,15 @@ impl Router {
             return Reply::Text(format!("❌ Không tìm thấy khung #{decoration_id}."));
         };
 
-        let mut source_url = quoted
-            .and_then(|q| {
-                q.webp_url
-                    .as_deref()
-                    .or(q.image.as_deref())
-                    .or(q.thumb.as_deref())
-                    .or(q.file.as_deref())
-            })
+        // Nguồn media: đúng thứ tự JS `getQuotedMediaUrl` (webpUrl →
+        // video → image → file — `url_for_sticker` đã khớp thứ tự này).
+        // Bản cũ tự viết lại thứ tự khác (webp → image → thumb → file):
+        // reply video bị bỏ qua rồi lặng lẽ ghép avatar thay cho video.
+        let quoted_url = quoted
+            .and_then(|q| q.url_for_sticker())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let mut source_url = quoted_url.clone();
 
         if source_url.is_none() && !uid_from.is_empty() {
             let (_, avatar) = self.requester_profile(uid_from).await;
@@ -2121,38 +2161,35 @@ impl Router {
             );
         };
 
-        let source_bytes = if !source_url.starts_with("http://")
-            && !source_url.starts_with("https://")
-            && std::path::Path::new(&source_url).exists()
-        {
-            match std::fs::read(&source_url) {
-                Ok(b) if !b.is_empty() => b,
-                Ok(_) => return Reply::Text("❌ File ảnh gốc rỗng.".to_string()),
-                Err(e) => return Reply::Text(format!("❌ Đọc ảnh gốc lỗi: {e}")),
-            }
-        } else if zalo::client::is_zalo_media_url(&source_url) {
-            match bot.fetch_zalo_media(&source_url).await {
-                Ok((bytes, _)) => bytes,
-                Err(e) => return Reply::Text(format!("❌ Tải ảnh gốc lỗi: {e}")),
-            }
-        } else {
-            match self
-                .http
-                .get(&source_url)
-                .timeout(Duration::from_secs(15))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(b) => b.to_vec(),
-                    Err(e) => return Reply::Text(format!("❌ Đọc ảnh gốc lỗi: {e}")),
-                },
-                Ok(resp) => {
-                    return Reply::Text(format!("❌ Tải ảnh gốc lỗi HTTP {}.", resp.status()))
+// Tải ảnh gốc. Ảnh được reply hết hạn/không còn (HTTP 404) thì
+        // fallback sang avatar người gọi như JS `processWithAvatarFallback`
+        // (trước đây lỗi 404 là dừng luôn dù avatar vẫn lấy được).
+        let (source_bytes, source_content_type) =
+            match self.download_stk_source(&bot, &source_url).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if quoted_url.is_some() && is_stk_not_found_error(&e) && !uid_from.is_empty() {
+                        let (_, avatar) = self.requester_profile(uid_from).await;
+                        match avatar.trim().is_empty() {
+                            true => {
+                                return Reply::Text(format!(
+                                    "❌ Tải ảnh gốc lỗi: {e}. Không lấy được avatar để thay thế."
+                                ))
+                            }
+                            false => match self.download_stk_source(&bot, avatar.trim()).await {
+                                Ok(v) => v,
+                                Err(e2) => {
+                                    return Reply::Text(format!(
+                                        "❌ Tải ảnh gốc lỗi: {e}. Avatar thay thế cũng lỗi: {e2}"
+                                    ))
+                                }
+                            },
+                        }
+                    } else {
+                        return Reply::Text(format!("❌ Tải ảnh gốc lỗi: {e}"));
+                    }
                 }
-                Err(e) => return Reply::Text(format!("❌ Tải ảnh gốc lỗi: {e}")),
-            }
-        };
+            };
 
         let frame_bytes = match self
             .http
@@ -2174,12 +2211,83 @@ impl Router {
             Err(e) => return Reply::Text(format!("❌ Tải khung #{decoration_id} lỗi: {e}")),
         };
 
+        // Chọn đường ghép như JS `processDiscordSticker`: nguồn tĩnh
+        // (PNG/JPG) + khung tĩnh (PNG) → đường tĩnh nhanh; nguồn/khung
+        // động (GIF/WebP động/video) → FFmpeg `createWebp`. Bản cũ chỉ
+        // có đường tĩnh nên reply video/sticker động là lỗi decode —
+        // 1 nhánh của /stk "không tạo được khung".
+        let source_ext = media::sticker_composite::source_extension(
+            &source_url,
+            &source_content_type,
+            &source_bytes,
+        );
+        if source_ext == ".bin" {
+            return Reply::Text(
+                "❌ Không nhận diện được định dạng ảnh/video. Hãy gửi PNG, JPG, GIF, WebP, MP4 hoặc MOV."
+                    .to_string(),
+            );
+        }
+        let frame_ext = media::sticker_composite::source_extension("", "", &frame_bytes);
+        let source_animated =
+            media::sticker_composite::is_animated_buffer(&source_bytes, source_ext);
+        let frame_animated = media::sticker_composite::is_animated_buffer(&frame_bytes, frame_ext);
+        let static_fast_path = matches!(source_ext, ".png" | ".jpg")
+            && !source_animated
+            && frame_ext == ".png"
+            && !frame_animated;
+
+        // FFmpeg cần file nguồn/khung trên đĩa — ghi file tạm trước rồi
+        // mới vào spawn_blocking (cả 2 đường đều chạy trong đó để không
+        // chặn đường trả lời).
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let source_ext_no_dot = source_ext.trim_start_matches('.');
+        let source_path =
+            std::env::temp_dir().join(format!("jt-stk-src-{decoration_id}-{ts}.{source_ext_no_dot}"));
+        let frame_path =
+            std::env::temp_dir().join(format!("jt-stk-frame-{decoration_id}-{ts}.png"));
+        if let Err(e) = std::fs::write(&source_path, &source_bytes) {
+            return Reply::Text(format!("❌ Ghi file ảnh gốc lỗi: {e}"));
+        }
+        if let Err(e) = std::fs::write(&frame_path, &frame_bytes) {
+            return Reply::Text(format!("❌ Ghi file khung lỗi: {e}"));
+        }
+        schedule_cleanup(source_path.clone());
+        schedule_cleanup(frame_path.clone());
+
         let composited = match tokio::task::spawn_blocking(move || {
-            media::sticker_composite::compose_static_sticker_profiles(
-                &source_bytes,
-                &frame_bytes,
-                &media::sticker_composite::ComposeOptions::default(),
-            )
+            if static_fast_path {
+                match media::sticker_composite::compose_static_sticker_profiles(
+                    &source_bytes,
+                    &frame_bytes,
+                    &media::sticker_composite::ComposeOptions::default(),
+                ) {
+                    // Đường tĩnh nén không xuống dưới giới hạn → FFmpeg
+                    // thử thang profile thấp dần (như JS `createStaticRust`
+                    // trả null → `createWebp`).
+                    Ok(c) => Ok(c),
+                    Err(media::sticker_composite::StickerCompositeError::OutputTooLarge {
+                        ..
+                    }) => media::sticker_composite::compose_via_ffmpeg(
+                        &source_path,
+                        source_ext,
+                        source_animated,
+                        &frame_path,
+                        frame_animated,
+                    ),
+                    Err(e) => Err(e),
+                }
+            } else {
+                media::sticker_composite::compose_via_ffmpeg(
+                    &source_path,
+                    source_ext,
+                    source_animated,
+                    &frame_path,
+                    frame_animated,
+                )
+            }
         })
         .await
         {
@@ -3900,6 +4008,18 @@ fn user_display_name(value: &serde_json::Value, uid: &str) -> Option<String> {
 }
 
 /// Hẹn xóa file tạm sau 60s — như JS xóa ảnh Canvas/mp3 sau 60s.
+/// Lỗi tải media có phải "không còn tồn tại / hết hạn" không (JS
+/// `isNotFoundError` trong core/stk/command.js: HTTP 404 hoặc câu lỗi
+/// chứa 404/not found/hết hạn lưu trữ). /stk dùng để quyết định fallback
+/// sang avatar khi ảnh được reply đã hết hạn.
+fn is_stk_not_found_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("hết hạn")
+        || lower.contains("het han")
+}
+
 fn schedule_cleanup(path: PathBuf) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -4734,6 +4854,18 @@ mod tests {
             "bật lại rồi nước đi Caro phải được xử lý"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stk_not_found_error_matches_js_is_not_found_error() {
+        // /stk fallback sang avatar khi ảnh reply hết hạn/không còn.
+        assert!(is_stk_not_found_error("Tải ảnh gốc lỗi HTTP 404."));
+        assert!(is_stk_not_found_error("Tải media lỗi HTTP 404"));
+        assert!(is_stk_not_found_error("Not Found"));
+        assert!(is_stk_not_found_error("hết hạn lưu trữ"));
+        assert!(!is_stk_not_found_error("Tải ảnh gốc lỗi HTTP 500."));
+        assert!(!is_stk_not_found_error("timeout"));
+        assert!(!is_stk_not_found_error(""));
     }
 
     #[tokio::test]

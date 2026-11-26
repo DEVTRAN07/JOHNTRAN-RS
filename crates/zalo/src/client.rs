@@ -496,10 +496,14 @@ fn sticker_upload_url(file_base: &str, is_group: bool, encrypted_params: &str) -
 }
 
 /// Lấy URL CDN từ kết quả `uploadStickerImage` — đúng thứ tự ưu
-/// tiên của JS (core/stickerService.js processSticker):
-/// data.normalUrl || data.hdUrl || data.thumbUrl || data.url ||
-/// data.oriUrl || root.normalUrl || root.hdUrl || root.thumbUrl
-/// || root.url. Public để router (luồng /stk `ProcessStk`)
+/// tiên của JS (core/stickerService.js processSticker + stkDiscordService.js
+/// extractUploadedUrl):
+/// data.normalUrl || data.hdUrl || data.thumbUrl || data.fileUrl ||
+/// data.url || data.oriUrl || root.normalUrl || root.hdUrl || root.thumbUrl
+/// || root.fileUrl || root.url. `fileUrl` là fallback khi chunk response
+/// tự mang URL file trực tiếp (upstream `RawUploadResponse::file_url`:
+/// dùng khi event `file_done` không tới — thiếu nó là mất URL oan).
+/// Public để router (luồng /stk `ProcessStk`)
 /// dùng sau khi gọi `upload_sticker_image`.
 pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
     fn non_empty(v: Option<&Value>) -> Option<String> {
@@ -508,12 +512,27 @@ pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
             .filter(|s| !s.is_empty())
     }
     let data = uploaded.get("data");
-    for key in ["normalUrl", "hdUrl", "thumbUrl", "url", "oriUrl"] {
+    for key in [
+        "normalUrl",
+        "hdUrl",
+        "thumbUrl",
+        "fileUrl",
+        "file_url",
+        "url",
+        "oriUrl",
+    ] {
         if let Some(u) = data.and_then(|d| non_empty(d.get(key))) {
             return Some(u);
         }
     }
-    for key in ["normalUrl", "hdUrl", "thumbUrl", "url"] {
+    for key in [
+        "normalUrl",
+        "hdUrl",
+        "thumbUrl",
+        "fileUrl",
+        "file_url",
+        "url",
+    ] {
         if let Some(u) = non_empty(uploaded.get(key)) {
             return Some(u);
         }
@@ -634,18 +653,67 @@ pub fn is_zalo_media_url(url: &str) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
-/// Parse response của `uploadStickerImage` — y hệt fallback của
-/// upstream `upload_attachment.rs::post_chunk`: parse JSON thường,
-/// lỗi `error_code != 0` thì trả đúng câu lỗi, lấy `data` nếu có
-/// object không phải mảng, còn lại lấy root. Hàm thuần.
-fn sticker_upload_response_value(body: &[u8]) -> Result<Value, String> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|_| "Failed to parse upload response".to_string())?;
-    let data = value
-        .get("data")
-        .cloned()
-        .filter(|d| d.is_object())
-        .unwrap_or(value);
+/// Parse response của `uploadStickerImage` — y hệt
+/// `parse_upload_response` của upstream
+/// `upload_attachment.rs::post_chunk` (kèm fallback giải mã AES):
+/// - Body là JSON, `data` là chuỗi mã hóa → giải mã AES bằng secret key
+///   của phiên rồi parse JSON đã giải mã (đúng
+///   `factory::handle_zalo_response` với `is_encrypted=true` — mọi API
+///   Zalo đều trả `data` dạng này; bản cũ chỉ parse JSON thường nên
+///   response mã hóa rớt thành "không có URL" dù upload đã thành công —
+///   đây là nguyên nhân /stk "không tạo được khung").
+/// - Body không phải JSON → thử giải mã toàn bộ body như 1 chuỗi AES.
+/// - Kiểm tra `error_code != 0` ở cả envelope và `data`, lấy `data`
+///   nếu là object, còn lại lấy root. Hàm thuần (nhận secret key để
+///   test được mà không cần đăng nhập).
+fn sticker_upload_response_value(body: &[u8], secret_key: &str) -> Result<Value, String> {
+    // 1. Body JSON thường; `data` là chuỗi mã hóa thì giải mã trước.
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        if let Some(decrypted) = try_decrypt_data_field(secret_key, &value) {
+            return raw_from_upload_envelope(decrypted);
+        }
+        return raw_from_upload_envelope(value);
+    }
+    // 2. Body không phải JSON: có thể là chuỗi AES thô.
+    if let Ok(text) = std::str::from_utf8(body) {
+        let text = text.trim();
+        if !text.is_empty() {
+            if let Some(decoded) = zalo_rs::crypto::decode_aes(secret_key, text) {
+                if let Ok(value) = serde_json::from_str::<Value>(&decoded) {
+                    return raw_from_upload_envelope(value);
+                }
+            }
+        }
+    }
+    Err("Failed to parse upload response".to_string())
+}
+
+/// Nếu `value.data` là chuỗi mã hóa thì giải mã AES rồi parse JSON
+/// (như upstream `try_decrypt_data_field`); `data` không phải chuỗi
+/// → None để caller đi đường parse thường.
+fn try_decrypt_data_field(secret_key: &str, value: &Value) -> Option<Value> {
+    let data_str = value.get("data")?.as_str()?;
+    let decoded = zalo_rs::crypto::decode_aes(secret_key, data_str)?;
+    serde_json::from_str::<Value>(&decoded).ok()
+}
+
+/// Kiểm tra error_code + unwrap `data` (như upstream
+/// `raw_from_envelope`): `error_code != 0` ở envelope hoặc ở data →
+/// Err đúng câu lỗi của server; `data` là object → lấy data; `data`
+/// không phải object (vd chuỗi mã hóa giải mã thất bại) → Err rõ ràng
+/// thay vì lặng lẽ trả struct rỗng rồi mất URL ở bước sau.
+fn raw_from_upload_envelope(value: Value) -> Result<Value, String> {
+    if let Some(code) = value.get("error_code").and_then(|v| v.as_i64()) {
+        if code != 0 {
+            let msg = value
+                .get("error_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Upload error")
+                .to_string();
+            return Err(msg);
+        }
+    }
+    let data = value.get("data").cloned().unwrap_or(value);
     if let Some(code) = data.get("error_code").and_then(|v| v.as_i64()) {
         if code != 0 {
             let msg = data
@@ -655,6 +723,12 @@ fn sticker_upload_response_value(body: &[u8]) -> Result<Value, String> {
                 .to_string();
             return Err(msg);
         }
+    }
+    if !data.is_object() {
+        return Err(
+            "Failed to parse upload response: data is not an object (encrypted response?)"
+                .to_string(),
+        );
     }
     Ok(data)
 }
@@ -1350,15 +1424,7 @@ impl ZaloBot {
             return Err(format!("Upload failed with status {status}"));
         }
         let body = resp.bytes().await.map_err(|e| e.to_string())?;
-        let parsed = sticker_upload_response_value(&body)?;
-        if let Some(enc) = parsed.get("data").and_then(|v| v.as_str()) {
-            if let Some(decoded) = zalo_rs::crypto::decode_aes(&client.ctx().secret_key, enc) {
-                if let Ok(inner) = serde_json::from_str::<Value>(&decoded) {
-                    return Ok(inner.get("data").cloned().unwrap_or(inner));
-                }
-            }
-        }
-        Ok(parsed)
+sticker_upload_response_value(&body, &client.ctx().secret_key)
     }
 
     /// Gửi sticker tùy chỉnh bằng URL CDN — nửa còn lại của luồng
@@ -2227,23 +2293,67 @@ mod tests {
 
     #[test]
     fn sticker_upload_response_value_ok_and_error() {
+        let key = "AAAAAAAAAAAAAAAAAAAAAA=="; // AES-128 toàn 0, chỉ dùng cho test.
         // data object -> lấy data.
         let ok = sticker_upload_response_value(
             br#"{"error_code": 0, "data": {"normalUrl": "https://n"}}"#,
+            key,
         )
         .unwrap();
         assert_eq!(ok["normalUrl"], "https://n");
         // Root không có data -> lấy root.
-        let ok2 =
-            sticker_upload_response_value(br#"{"normalUrl": "https://n"}"#).unwrap();
+        let ok2 = sticker_upload_response_value(br#"{"normalUrl": "https://n"}"#, key).unwrap();
         assert_eq!(ok2["normalUrl"], "https://n");
         // error_code != 0 -> đúng câu lỗi.
         let err = sticker_upload_response_value(
             br#"{"data": {"error_code": 5, "error_message": "het han"}}"#,
+            key,
         );
         assert_eq!(err.unwrap_err(), "het han");
         // JSON hỏng -> lỗi parse như upstream.
-        assert!(sticker_upload_response_value(b"not json").is_err());
+        assert!(sticker_upload_response_value(b"not json", key).is_err());
+        // `data` là chuỗi mã hóa AES (dạng Zalo trả về thật) -> giải mã
+        // rồi lấy URL bên trong; không giải mã thì mất URL oan (/stk
+        // "không tạo được khung" dù upload đã thành công).
+        let payload = r#"{"error_code": 0, "data": {"normalUrl": "https://cdn/stk.webp"}}"#;
+        let cipher = zalo_rs::crypto::encode_aes(key, payload).expect("mã hóa fixture");
+        let body = format!(r#"{{"error_code": 0, "data": "{cipher}"}}"#);
+        let dec = sticker_upload_response_value(body.as_bytes(), key).unwrap();
+        assert_eq!(dec["normalUrl"], "https://cdn/stk.webp");
+        // Toàn bộ body là chuỗi AES thô -> cũng giải mã được.
+        let dec2 = sticker_upload_response_value(cipher.as_bytes(), key).unwrap();
+        assert_eq!(dec2["normalUrl"], "https://cdn/stk.webp");
+        // error_code nằm trong payload đã giải mã -> đúng câu lỗi.
+        let bad = r#"{"error_code": 7, "error_message": "het han upload"}"#;
+        let cipher_bad = zalo_rs::crypto::encode_aes(key, bad).expect("mã hóa fixture");
+        let body_bad = format!(r#"{{"data": "{cipher_bad}"}}"#);
+        assert_eq!(
+            sticker_upload_response_value(body_bad.as_bytes(), key).unwrap_err(),
+            "het han upload"
+        );
+        // `data` là chuỗi nhưng giải mã thất bại (sai key) -> lỗi rõ ràng
+        // thay vì lặng lẽ trả object rỗng rồi mất URL ở bước sau.
+        assert!(
+            sticker_upload_response_value(body.as_bytes(), "BBBBBBBBBBBBBBBBBBBBBB==").is_err()
+        );
+    }
+
+    #[test]
+    fn pick_sticker_cdn_url_prefers_file_url_fallback() {
+        // Chỉ có fileUrl (chunk response tự mang URL, không có normalUrl)
+        // -> vẫn lấy được, như JS extractUploadedUrl.
+        let v: Value = serde_json::from_str(r#"{"data": {"fileUrl": "https://f"}}"#).unwrap();
+        assert_eq!(pick_sticker_cdn_url(&v).as_deref(), Some("https://f"));
+        // fileUrl đứng sau thumbUrl nhưng trước url.
+        let v2: Value = serde_json::from_str(
+            r#"{"data": {"fileUrl": "https://f", "url": "https://u", "thumbUrl": "https://t"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pick_sticker_cdn_url(&v2).as_deref(), Some("https://t"));
+        let v3: Value =
+            serde_json::from_str(r#"{"data": {"fileUrl": "https://f", "url": "https://u"}}"#)
+                .unwrap();
+        assert_eq!(pick_sticker_cdn_url(&v3).as_deref(), Some("https://f"));
     }
 
     // send_custom_sticker_url: params JSON đúng JS.
