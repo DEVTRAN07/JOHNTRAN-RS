@@ -134,7 +134,7 @@ Tools, Anti, Group, Admin, Bot, Special — đủ 64 lệnh.
 
 ## Việc chưa xong
 
-1. Nối cache tin nhắn. Anti hiện chỉ quan sát quy tắc cục bộ trên tin nhắn nhóm, chưa thực thi hình phạt.
+1. Nối cache tin nhắn. Anti đã thực thi thật (xóa tin, cảnh cáo, đủ 3 lần thì kick qua `Plan::enforce`, khi nhóm BẬT bot và bot có QTV trong nhóm — xem `docs/ANTI_MODERATION.md`); phần còn thiếu chỉ là cache tin nhắn.
 2. Nối 10 lệnh còn chạy bằng chương trình con riêng sang chạy thẳng trong code.
 3. Tick tự gửi `autosend` (60 giây một lần) chưa có.
 4. Panel web bản Rust chưa làm (hiện chỉ có `docs/panel.html` tĩnh).

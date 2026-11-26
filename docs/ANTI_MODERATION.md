@@ -2,16 +2,22 @@
 
 Các lệnh Anti chỉ bật/tắt trong nhóm và chỉ trưởng nhóm hoặc phó nhóm đã được Zalo xác minh mới được thay đổi trạng thái. Cấu hình được lưu theo từng nhóm.
 
-**Hiện tại: chỉ quan sát tin nhắn nhóm mới.** Bật `/bot on` và `/antilink on`,
-gửi một link trong nhóm rồi xem log `mode="observe"`, `group` và `rule`.
+**Hiện tại: anti thực thi thật, không chỉ quan sát.** Bật `/bot on` và
+`/antilink on`, gửi một link trong nhóm: tin vi phạm bị xóa, người gửi bị
+cảnh cáo, đủ 3 lần thì bị kick (`Plan::enforce` trong `crates/anti`).
+Enforcement chỉ chạy khi nhóm đang BẬT bot VÀ tài khoản bot có QTV trong
+nhóm; thiếu một trong hai thì quy tắc khớp cũng bị bỏ qua (nhóm OFF thì
+pipeline dừng ngay, bot thiếu QTV thì log lý do `bot-chua-co-qtv`).
+Log `mode="observe"` là đường log read-only riêng của observer trong
+`listen.rs`, không phải đường thực thi.
 Log Anti không chứa nội dung tin, URL hay ID người gửi. `/antilink off` tắt
-quy tắc ngay; `/bot off` tắt toàn bộ quan sát cho nhóm. Tin vẫn đi tiếp qua
+quy tắc ngay; `/bot off` tắt toàn bộ anti cho nhóm. Tin vẫn đi tiếp qua
 bộ xử lý lệnh như bình thường.
 
 Các quy tắc cục bộ kiểm tra văn bản, loại media, dấu QR trong payload, link
-mời nhóm và tần suất gửi. Không tải ảnh, gọi AI hay tra cứu URL bên ngoài;
-không xử lý sự kiện vào nhóm, reaction hoặc thu hồi. Bảng dưới mô tả ý nghĩa
-quy tắc, **không phải** các hình phạt đang được thực thi.
+mời nhóm và tần suất gửi; riêng anti-join, anti-reaction và anti-recall
+chạy trên sự kiện vào nhóm, reaction và thu hồi. Bảng dưới mô tả ý nghĩa
+quy tắc và hình phạt tương ứng khi thực thi.
 
 | Lệnh | Chức năng | Ghi chú |
 |---|---|---|

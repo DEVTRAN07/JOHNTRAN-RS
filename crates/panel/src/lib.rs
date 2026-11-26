@@ -112,6 +112,15 @@ pub struct PanelState {
     /// thread_id và tự gọi `Router::refresh_observation`. Chưa đăng ký
     /// (vd trong test) thì toggle chỉ ghi store như trước.
     refresh_hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Hook xóa entry của nhóm khỏi `SettingsCache` của listen
+    /// (TTL 60s, `apps/john-tran/src/listen.rs`): observer của router
+    /// chỉ phục vụ log `mode="observe"`, còn đường thực thi anti đọc
+    /// cờ từ `SettingsCache` — không invalidate thì toggle qua panel
+    /// phải chờ tới 60s mới có hiệu lực ở listen. `listen::serve`
+    /// đăng ký hook này sau khi tạo cache (main không cầm cache nên
+    /// không đăng ký được từ trước). Chưa đăng ký thì `set_anti` trả
+    /// cảnh báo "có hiệu lực sau tối đa 60s" thay vì báo thành công trơn.
+    settings_invalidate_hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 /// Một nhóm: thread id, tên (nếu tra được), bot bật/tắt, số cờ anti đang bật.
@@ -152,6 +161,7 @@ impl PanelState {
             uid: Mutex::new(None),
             group_names: Mutex::new(HashMap::new()),
             refresh_hook: Mutex::new(None),
+            settings_invalidate_hook: Mutex::new(None),
         })
     }
 
@@ -160,6 +170,16 @@ impl PanelState {
     /// `Router::refresh_observation`).
     pub fn set_refresh_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
         *self.refresh_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Đăng ký hook xóa cache thiết lập nhóm của listen sau mỗi lần
+    /// panel ghi toggle anti/bot (`listen::serve` gọi 1 lần sau khi
+    /// tạo `SettingsCache`, với hook gọi `SettingsCache::invalidate`).
+    pub fn set_settings_invalidate_hook(
+        &self,
+        hook: Arc<dyn Fn(&str) + Send + Sync>,
+    ) {
+        *self.settings_invalidate_hook.lock().unwrap() = Some(hook);
     }
 
     /// Tin nhắn đã qua dedup (listen.rs gọi 1 lần/tin).
@@ -225,6 +245,32 @@ impl PanelState {
 
     fn bot(&self) -> Option<Arc<zalo::ZaloBot>> {
         self.bot.lock().unwrap().clone()
+    }
+
+    /// Vai trò của tài khoản bot trong nhóm — cùng cách phân loại với
+    /// `bot_role_of` trong router/listen (`creatorId` → Owner,
+    /// trong `adminIds` → Deputy, cả hai đều có mà không khớp →
+    /// Member). Trả `None` khi chưa xác minh được: bot chưa đăng nhập,
+    /// gọi `get_group_info` lỗi, hoặc dữ liệu thiếu `creatorId`/
+    /// `adminIds` (caller coi như Unknown và cảnh báo, không đoán).
+    async fn bot_role_in_group(&self, thread_id: &str) -> Option<anti::BotRole> {
+        let bot = self.bot()?;
+        let value = bot.get_group_info(vec![thread_id.to_string()]).await.ok()?;
+        let info = value.get("gridInfoMap")?.get(thread_id)?;
+        let creator = info.get("creatorId").and_then(|v| v.as_str()).unwrap_or("");
+        let admins = info.get("adminIds").and_then(|v| v.as_array());
+        if !creator.is_empty() && creator == bot.uid {
+            return Some(anti::BotRole::Owner);
+        }
+        if let Some(list) = admins {
+            if list.iter().any(|x| x.as_str() == Some(bot.uid.as_str())) {
+                return Some(anti::BotRole::Deputy);
+            }
+        }
+        if !creator.is_empty() && admins.is_some() {
+            return Some(anti::BotRole::Member);
+        }
+        None
     }
 
     /// Token panel có bật không (token rỗng = mở, không cần xác thực).
@@ -419,6 +465,17 @@ impl PanelState {
     /// ký: `Router::refresh_observation`) để observer anti trong RAM
     /// của router cập nhật ngay, không đợi tin tiếp theo hay restart.
     /// Chưa có hook thì chỉ ghi store như trước.
+    ///
+    /// Không báo thành công trơn: cờ đã lưu chưa chắc đã thực thi.
+    /// Enforcement thật (`Plan::enforce`: xóa tin, cảnh cáo, đủ 3 lần
+    /// thì kick) chỉ chạy khi nhóm đang BẬT bot VÀ bot có QTV trong
+    /// nhóm — nên khi bật cờ mà nhóm đang OFF hoặc bot không có QTV
+    /// (hoặc chưa xác minh được QTV), response kèm `warnings` nói rõ
+    /// cùng trạng thái đã lưu (`bot_enabled`, `bot_role`). Ngoài ra
+    /// đường thực thi đọc cờ từ `SettingsCache` của listen (TTL 60s),
+    /// nên toggle còn gọi hook `settings_invalidate_hook` để xóa cache
+    /// ngay; chưa có hook thì cảnh báo "có hiệu lực sau tối đa 60s"
+    /// và `effective` là `delayed_up_to_60s`.
     pub async fn set_anti(&self, thread_id: &str, key: &str, enabled: bool) -> Result<Value, String> {
         if !anti::ALL_KEYS.contains(&key) {
             return Err(format!("Không có tính năng anti '{key}'"));
@@ -426,6 +483,7 @@ impl PanelState {
         let mut data = store::threads::get_data(&self.store, thread_id)
             .await
             .map_err(|e| e.to_string())?;
+        let bot_enabled = data.bot_enabled.unwrap_or(false);
         set_anti_flag(&mut data, key, enabled);
         store::threads::set_data(&self.store, thread_id, &data)
             .await
@@ -439,10 +497,82 @@ impl PanelState {
         if let Some(hook) = self.refresh_hook.lock().unwrap().clone() {
             hook(thread_id);
         }
-        Ok(json!({ "ok": true, "thread_id": thread_id, "key": key, "enabled": enabled }))
+        // Xóa cache thiết lập nhóm của listen để cờ mới có hiệu lực
+        // ngay thay vì chờ TTL 60s. Chưa có hook (vd panel chạy mà
+        // listen chưa đăng ký) thì báo rõ trong `warnings`.
+        let settings_invalidated = match self.settings_invalidate_hook.lock().unwrap().clone() {
+            Some(hook) => {
+                hook(thread_id);
+                true
+            }
+            None => false,
+        };
+        let mut warnings: Vec<String> = Vec::new();
+        // Chỉ cảnh báo về điều kiện thực thi khi đang BẬT cờ: tắt cờ
+        // thì anti vốn đã dừng, không cần nhắc bot OFF/thiếu QTV.
+        let bot_role = if enabled {
+            match self.bot_role_in_group(thread_id).await {
+                Some(role) => {
+                    if !bot_enabled {
+                        warnings.push(
+                            "Nhóm đang TẮT bot: cờ anti đã lưu nhưng sẽ không chạy cho đến khi bật bot bằng /bot on."
+                                .to_string(),
+                        );
+                    }
+                    if !role.is_privileged() {
+                        if role == anti::BotRole::Member {
+                            warnings.push(
+                                "Bot hiện chỉ là thành viên thường, chưa có QTV trong nhóm: cờ anti đã lưu nhưng sẽ không thực thi (không xóa tin, cảnh cáo hay kick) cho đến khi cấp bot làm phó nhóm."
+                                    .to_string(),
+                            );
+                        } else {
+                            warnings.push(
+                                "Chưa xác minh được quyền QTV của bot trong nhóm (không tra được thông tin nhóm): nếu bot không có QTV thì cờ anti đã lưu vẫn không thực thi (không xóa tin, cảnh cáo hay kick)."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    role
+                }
+                None => {
+                    if !bot_enabled {
+                        warnings.push(
+                            "Nhóm đang TẮT bot: cờ anti đã lưu nhưng sẽ không chạy cho đến khi bật bot bằng /bot on."
+                                .to_string(),
+                        );
+                    }
+                    warnings.push(
+                        "Chưa xác minh được quyền QTV của bot trong nhóm (bot chưa đăng nhập hoặc không tra được thông tin nhóm): nếu bot không có QTV thì cờ anti đã lưu vẫn không thực thi (không xóa tin, cảnh cáo hay kick)."
+                            .to_string(),
+                    );
+                    anti::BotRole::Unknown
+                }
+            }
+        } else {
+            anti::BotRole::Unknown
+        };
+        if !settings_invalidated {
+            warnings.push(
+                "Thay đổi có hiệu lực sau tối đa 60s (vòng listen chưa nối cơ chế xóa cache thiết lập nhóm)."
+                    .to_string(),
+            );
+        }
+        Ok(json!({
+            "ok": true,
+            "thread_id": thread_id,
+            "key": key,
+            "enabled": enabled,
+            "bot_enabled": bot_enabled,
+            "bot_role": bot_role.as_str(),
+            "warnings": warnings,
+            "effective": if settings_invalidated { "immediate" } else { "delayed_up_to_60s" },
+        }))
     }
 
     /// Bật/tắt bot trong 1 nhóm — cùng cờ `bot_enabled` mà lệnh `/bot on|off` dùng.
+    /// `bot_enabled` cũng nằm trong `SettingsCache` của listen nên gọi
+    /// luôn hook xóa cache như `set_anti` (không thì `/bot on` qua panel
+    /// cũng phải chờ tới 60s mới có hiệu lực ở listen).
     pub async fn set_bot_enabled(&self, thread_id: &str, enabled: bool) -> Result<Value, String> {
         let mut data = store::threads::get_data(&self.store, thread_id)
             .await
@@ -455,6 +585,9 @@ impl PanelState {
             "[panel] bot {} cho nhóm {thread_id}",
             if enabled { "BẬT" } else { "TẮT" }
         ));
+        if let Some(hook) = self.settings_invalidate_hook.lock().unwrap().clone() {
+            hook(thread_id);
+        }
         Ok(json!({ "ok": true, "thread_id": thread_id, "bot_enabled": enabled }))
     }
 
@@ -849,6 +982,83 @@ mod tests {
         // Key lạ: lỗi trước khi ghi store nên hook không chạy thêm.
         assert!(st.set_anti("123456", "key_la", true).await.is_err());
         assert_eq!(seen.lock().unwrap().len(), 2);
+        cleanup(&path);
+    }
+
+    /// Toggle qua panel không báo thành công trơn: nhóm đang TẮT bot
+    /// (mặc định `bot_enabled` là false) và chưa xác minh được QTV
+    /// (test không có bot login) thì response phải kèm cảnh báo rõ
+    /// cùng trạng thái đã lưu — cờ vẫn ghi store như trước.
+    #[tokio::test]
+    async fn anti_toggle_canh_bao_khi_nhom_tat_bot_va_chua_ro_qtv() {
+        let (st, path) = state_for_test("toggle-warn");
+        let out = st.set_anti("123456", "anti_link", true).await.unwrap();
+        assert_eq!(out["enabled"], true);
+        assert_eq!(out["bot_enabled"], false);
+        assert_eq!(out["bot_role"], "unknown");
+        // Chưa có hook xóa cache settings → hiệu lực chậm tối đa 60s.
+        assert_eq!(out["effective"], "delayed_up_to_60s");
+        let warnings = out["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().any(|w| w.as_str().unwrap().contains("TẮT bot")),
+            "thiếu cảnh báo nhóm TẮT bot: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.as_str().unwrap().contains("QTV")),
+            "thiếu cảnh báo chưa rõ QTV: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.as_str().unwrap().contains("60s")),
+            "thiếu cảnh báo hiệu lực chậm 60s: {warnings:?}"
+        );
+        // Cờ đã lưu thật (cảnh báo không thay việc ghi store).
+        let data = store::threads::get_data(&st.store, "123456").await.unwrap();
+        assert_eq!(data.anti_link, Some(true));
+        cleanup(&path);
+    }
+
+    /// Hook xóa cache settings được gọi khi toggle, và khi đó response
+    /// báo hiệu lực ngay (không còn cảnh báo 60s).
+    #[tokio::test]
+    async fn anti_toggle_goi_hook_xoa_cache_settings() {
+        let (st, path) = state_for_test("toggle-invalidate");
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = seen.clone();
+        st.set_settings_invalidate_hook(Arc::new(move |thread_id: &str| {
+            seen_hook.lock().unwrap().push(thread_id.to_string());
+        }));
+        // Bật bot trước để khỏi dính cảnh báo nhóm OFF; QTV vẫn chưa
+        // rõ (không có bot) nên cảnh báo QTV còn, nhưng cảnh báo 60s
+        // phải mất và effective phải là immediate.
+        st.set_bot_enabled("123456", true).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec!["123456"]);
+        let out = st.set_anti("123456", "anti_link", true).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec!["123456", "123456"]);
+        assert_eq!(out["effective"], "immediate");
+        let warnings = out["warnings"].as_array().unwrap();
+        assert!(
+            !warnings.iter().any(|w| w.as_str().unwrap().contains("60s")),
+            "đã invalidate mà vẫn cảnh báo 60s: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.as_str().unwrap().contains("QTV")),
+            "thiếu cảnh báo chưa rõ QTV: {warnings:?}"
+        );
+        cleanup(&path);
+    }
+
+    /// Tắt cờ thì không cảnh báo bot OFF/thiếu QTV (anti vốn đã dừng);
+    /// chỉ còn cảnh báo 60s nếu chưa có hook xóa cache.
+    #[tokio::test]
+    async fn anti_toggle_tat_khong_canh_bao_dieu_kien_thuc_thi() {
+        let (st, path) = state_for_test("toggle-off-warn");
+        st.set_bot_enabled("123456", true).await.unwrap();
+        st.set_anti("123456", "anti_link", true).await.unwrap();
+        let out = st.set_anti("123456", "anti_link", false).await.unwrap();
+        assert_eq!(out["enabled"], false);
+        let warnings = out["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].as_str().unwrap().contains("60s"));
         cleanup(&path);
     }
 

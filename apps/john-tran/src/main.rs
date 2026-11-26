@@ -519,6 +519,11 @@ async fn main() {
     // xong, hook spawn task refresh cho đúng nhóm đó. Spawn thay vì
     // await để không chặn response HTTP của panel; lỗi refresh chỉ log
     // ra stderr (observer sẽ đồng bộ lại ở lần refresh sau).
+    // Lưu ý: hook này chỉ refresh observer (phục vụ log
+    // `mode="observe"`); cache thiết lập nhóm mà đường thực thi anti
+    // đọc (`SettingsCache`, TTL 60s) được xóa bởi hook riêng mà
+    // `listen::serve` đăng ký sau khi tạo cache
+    // (`PanelState::set_settings_invalidate_hook`).
     {
         let router_for_panel = router.clone();
         panel_state.set_refresh_hook(Arc::new(move |thread_id: &str| {

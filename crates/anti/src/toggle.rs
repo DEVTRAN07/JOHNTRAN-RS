@@ -130,24 +130,28 @@ pub enum ToggleOutcome {
     },
 }
 
-/// Lập kế hoạch cho lệnh toggle, giữ nguyên thứ tự kiểm tra của JS:
-/// nhóm → QTV box → xem trạng thái (không mode) → mode hợp lệ →
-/// bot có QTV (khi bật) → key AI (antinude/antisex) → lưu + thông báo.
+/// Lập kế hoạch cho lệnh toggle, giữ nguyên thứ tự kiểm tra của JS
+/// trừ một chỗ đã sửa (xem dưới): nhóm → xem trạng thái (không mode,
+/// mọi thành viên đều xem được) → mode hợp lệ → QTV box (chỉ khi ĐỔI
+/// trạng thái on/off) → bot có QTV (khi bật) → key AI (antinude/antisex)
+/// → lưu + thông báo.
+///
+/// Sửa so với JS: JS kiểm tra QTV box TRƯỚC cả xem trạng thái, nên
+/// thành viên thường gõ `/antilink` (không mode) chỉ để xem trạng thái
+/// cũng bị chặn "Chỉ trưởng nhóm...". Registry ghi role 0 cho mọi lệnh
+/// toggle và menu hiện lệnh cho mọi người, nên xem trạng thái không
+/// cần QTV; chỉ đổi on/off mới cần.
 pub fn plan_toggle(feature: &AntiFeature, input: &ToggleInput<'_>) -> ToggleOutcome {
     if !input.is_group {
         return ToggleOutcome::Send(
             "⚠️ Lệnh này chỉ sử dụng được trong nhóm Zalo.".to_string(),
         );
     }
-    if !input.is_group_admin {
-        return ToggleOutcome::Send(
-            "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ này."
-                .to_string(),
-        );
-    }
 
     let mode = input.mode.trim().to_lowercase();
     if mode.is_empty() {
+        // Chỉ xem trạng thái: không cần QTV nhóm (registry ghi role 0,
+        // menu hiện lệnh cho mọi người).
         let mut text = format!(
             "👑 QTV BOX — {}\nTrạng thái: {}\nCách dùng: {}{}",
             feature.label,
@@ -174,6 +178,14 @@ pub fn plan_toggle(feature: &AntiFeature, input: &ToggleInput<'_>) -> ToggleOutc
             "⚠️ Cách dùng: {}{}",
             input.prefix, feature.usage
         ));
+    }
+
+    // Chỉ ĐỔI trạng thái (on/off) mới cần QTV nhóm.
+    if !input.is_group_admin {
+        return ToggleOutcome::Send(
+            "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ này."
+                .to_string(),
+        );
     }
 
     let enabled = mode == "on";
@@ -233,14 +245,45 @@ mod tests {
     }
 
     #[test]
-    fn chi_qtv_box() {
+    fn chi_qtv_box_moi_doi_trang_thai() {
         let mut inp = input();
         inp.is_group_admin = false;
+        inp.mode = "on";
         let out = plan_toggle(feature("antilink").unwrap(), &inp);
         assert_eq!(
             out,
             ToggleOutcome::Send(
                 "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ này."
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn tat_cung_can_qtv() {
+        let mut inp = input();
+        inp.is_group_admin = false;
+        inp.mode = "off";
+        let out = plan_toggle(feature("antilink").unwrap(), &inp);
+        assert_eq!(
+            out,
+            ToggleOutcome::Send(
+                "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ này."
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn xem_trang_thai_khong_can_qtv() {
+        let mut inp = input();
+        inp.is_group_admin = false;
+        inp.mode = "";
+        let out = plan_toggle(feature("antilink").unwrap(), &inp);
+        assert_eq!(
+            out,
+            ToggleOutcome::Send(
+                "👑 QTV BOX — chặn liên kết mạng\nTrạng thái: ĐANG TẮT ⛔\nCách dùng: /antilink [on/off]"
                     .into()
             )
         );

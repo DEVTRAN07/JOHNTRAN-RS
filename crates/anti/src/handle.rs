@@ -1844,8 +1844,15 @@ impl<'a> Plan<'a> {
     }
 
     /// Có bỏ qua tin do bot gửi không — port `shouldSkipSelfEvent`.
+    /// Zalo trả uidFrom="0" cho tin do chính acc bot gửi: chỉ bỏ qua
+    /// cứng khi `allow_self_anti=false` (giống nhánh is_self bên dưới).
+    /// Trước đây "0" bị bỏ qua cứng bất kể cấu hình — tin self gửi
+    /// dạng frame đơn (uidFrom còn "0", chưa qua expand) không bao giờ
+    /// bị anti kiểm tra dù config.toml đã bật `allow_self_anti=true`
+    /// để tự kiểm thử, nên user test anti bằng chính acc bot thấy
+    /// anti "không hoạt động".
     fn should_skip_self(&mut self) -> bool {
-        if self.user_id == "0" {
+        if self.user_id == "0" && !self.allow_self_anti {
             return true;
         }
         if !self.is_self {
@@ -3059,6 +3066,30 @@ mod tests {
         let event = json!({"threadId": "G1", "isSelf": true, "data": {"uidFrom": "U9", "dName": "Khac", "msgType": "chat.text", "content": {"title": "xem https://example.com"}, "cliMsgId": "c1", "msgId": "m1"}});
         let out = h.plan(AntiEventType::Message, &event);
         assert!(is_ignore(&out), "tin isSelf khong phai bot phai bo qua: {out:?}");
+    }
+
+    // Hồi quy: Zalo trả uidFrom="0" cho tin do chính acc bot gửi.
+    // "0" chỉ được bỏ qua cứng khi allow_self_anti=false; khi =true
+    // (config.toml) thì tin self vẫn bị anti kiểm tra như tin thường.
+    #[test]
+    fn uid_0_khong_skip_khi_allow_self_anti() {
+        let mut h = Harness::new();
+        h.flags.anti_link = true;
+        h.allow_self_anti = true;
+        let event = json!({"threadId": "G1", "isSelf": true, "data": {"uidFrom": "0", "dName": "Bot", "msgType": "chat.text", "content": {"title": "xem https://example.com"}, "cliMsgId": "c1", "msgId": "m1"}});
+        let out = h.plan(AntiEventType::Message, &event);
+        let actions = actions_of(&out).expect("uid 0 + allow_self_anti=true: link van bi xoa");
+        assert!(has_delete(actions));
+    }
+
+    #[test]
+    fn uid_0_skip_khi_khong_allow_self_anti() {
+        let mut h = Harness::new();
+        h.flags.anti_link = true;
+        h.allow_self_anti = false;
+        let event = json!({"threadId": "G1", "isSelf": true, "data": {"uidFrom": "0", "dName": "Bot", "msgType": "chat.text", "content": {"title": "xem https://example.com"}, "cliMsgId": "c1", "msgId": "m1"}});
+        let out = h.plan(AntiEventType::Message, &event);
+        assert!(is_ignore(&out), "uid 0 + allow_self_anti=false phai bo qua: {out:?}");
     }
 
     #[test]

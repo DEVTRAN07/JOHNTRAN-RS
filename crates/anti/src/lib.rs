@@ -4,10 +4,16 @@
 //! `src/application/moderation/antiToggle.js`. Giữ nguyên tên lệnh, role,
 //! câu trả lời y hệt bản JS.
 //!
-//! ## Phạm vi đợt này: CHỈ toggle ghi cờ
-//! Mỗi lệnh toggle chỉ ghi 1 flag on/off vào ThreadData của nhóm. Phần thực
-//! thi kiểm tra/xóa/kick (`handleAntiEvent` trong `anti.js`: anti link,
-//! photo, video, word, nude AI, join, reaction, undo...) là phase sau.
+//! ## Phạm vi: toggle ghi cờ + pipeline thực thi
+//! Mỗi lệnh toggle chỉ ghi 1 flag on/off vào ThreadData của nhóm. Phần
+//! thực thi kiểm tra/xóa/kick (`handleAntiEvent` trong `anti.js`: anti link,
+//! photo, video, word, nude AI, join, reaction, undo...) nằm trong
+//! [`handle::plan_anti_event`] — `apps/john-tran/src/listen.rs` gọi nó qua
+//! `enforce_anti` cho mọi tin/sự kiện nhóm khi nhóm đang BẬT bot
+//! (`bot_enabled`) và tài khoản bot có QTV trong nhóm; thiếu một trong hai
+//! thì quy tắc khớp cũng bị bỏ qua (log lý do `bot-chua-co-qtv` /
+//! `khong-co-co-bat`). State cảnh cáo/join bền theo nhóm (store key
+//! `anti_state:<thread_id>`, xem [`state`]).
 //!
 //! ## Thiết kế: logic thuần, không dep
 //! Crate này không phụ thuộc store hay Zalo API để router có thể gọi

@@ -557,8 +557,13 @@ async function openAnti(id){
     ).join("");
     $$("#antiGrid input[type=checkbox]").forEach(cb => cb.addEventListener("change", async () => {
       try{
-        await api("/panel/api/groups/" + encodeURIComponent(id) + "/anti", {method:"POST", body: JSON.stringify({key: cb.dataset.key, enabled: cb.checked})});
-        toast(cb.checked ? "Đã bật " + cb.dataset.key : "Đã tắt " + cb.dataset.key);
+        const r = await api("/panel/api/groups/" + encodeURIComponent(id) + "/anti", {method:"POST", body: JSON.stringify({key: cb.dataset.key, enabled: cb.checked})});
+        // API có thể kèm cảnh báo (nhóm đang TẮT bot, bot thiếu QTV,
+        // hiệu lực chậm 60s): cờ đã lưu nhưng chưa chắc đã thực thi,
+        // phải hiện rõ thay vì chỉ toast "Đã bật".
+        let msg = cb.checked ? "Đã bật " + cb.dataset.key : "Đã tắt " + cb.dataset.key;
+        if (r.warnings && r.warnings.length) msg += " ⚠️ " + r.warnings.join(" ");
+        toast(msg);
         openAnti(id);
         loadGroups();
       }catch(e){ cb.checked = !cb.checked; toast("Lỗi: " + e.message); }

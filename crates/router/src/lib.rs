@@ -2418,7 +2418,12 @@ impl Router {
     /// Gửi thẻ thông báo sau khi đổi cờ anti (JS sendAntiToggleNotice):
     /// vẽ Canvas "card", lỗi thì gửi text dự phòng.
     async fn send_anti_notice(&self, notice: &anti::ToggleNotice) -> Reply {
-        let mode = "Chế độ quan sát: không xóa tin, cảnh cáo hay kick.";
+        // Anti thực thi thật (Plan::enforce): xóa tin vi phạm, cảnh
+        // cáo, đủ 3 lần thì kick — chỉ khi nhóm đang BẬT bot và bot có
+        // QTV trong nhóm. Không còn "chỉ quan sát" (chế độ quan sát
+        // chỉ là đường log read-only của MessageObserver, không phải
+        // đường thực thi).
+        let mode = "Thực thi thật: xóa tin vi phạm, cảnh cáo, đủ 3 lần thì kick (cần bot đang BẬT và có QTV trong nhóm).";
         let spec = serde_json::json!({
             "type": "card",
             "title": "THÔNG BÁO HỆ THỐNG",
@@ -3690,6 +3695,46 @@ mod tests {
                 "bot", "hidden"
             ]
         );
+    }
+
+    /// Đối chiếu số lượng anti — hồi quy cho "menu 24 vs registry 23
+    /// vs ALL_KEYS 21": ba con số đo ba thứ khác nhau và phải khớp
+    /// theo công thức này, không được tự đổi một chỗ:
+    /// - Menu Anti 24 = 22 lệnh toggle (`FEATURES`) + hub `anti` (1)
+    ///   + `autokick` (1; lệnh auto-kick thuộc nhóm Anti theo
+    ///   `menu_group_by_name` trong folderMenu, đã assert
+    ///   `count("anti") == 24` trong `collect_menu_groups`).
+    /// - Registry anti = 23 entry (hub + 22 toggle).
+    /// - Cờ phân biệt = 21 key (`ALL_KEYS`): `antisex`/`antinude`
+    ///   chung key `anti_nude`; hub menu cũng 21 mục (`MENU_ITEMS`).
+    #[test]
+    fn so_luong_anti_khop_nhau_menu_24_registry_23_key_21() {
+        let groups = menu_groups();
+        let anti_count = groups
+            .iter()
+            .find(|g| g.slug == "anti")
+            .and_then(|g| {
+                g.usage
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+            })
+            .expect("menu phai co nhom anti");
+        assert_eq!(anti::FEATURES.len(), 22, "22 lenh toggle anti");
+        assert_eq!(anti::ALL_KEYS.len(), 21, "21 key co phan biet");
+        assert_eq!(anti::MENU_ITEMS.len(), 21, "hub menu 21 muc");
+        assert!(anti::feature("anti").is_none(), "hub khong nam trong FEATURES");
+        // Registry: hub + 22 toggle = 23; menu them autokick = 24.
+        assert_eq!(anti_count, (anti::FEATURES.len() + 2) as u32);
+        let registry_anti = commands::admin::COMMAND_REGISTRY
+            .iter()
+            .filter(|c| {
+                c.name == "anti"
+                    || anti::feature(c.name).is_some()
+                    || c.name == "autokick"
+            })
+            .count();
+        assert_eq!(registry_anti, 24, "registry nhom anti: 23 lenh anti + autokick");
     }
 
     #[tokio::test]

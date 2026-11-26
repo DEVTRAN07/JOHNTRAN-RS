@@ -216,6 +216,27 @@ fn looks_like_prefixed(text: &str) -> bool {
     matches!(text.chars().next(), Some(c) if !c.is_alphanumeric() && !c.is_whitespace())
 }
 
+/// Lệnh này có thể đổi thiết lập nhóm trong `GroupSettings` không
+/// (`/bot on|off`, hub/toggle anti, `/autokick`)? Sau khi router xử lý
+/// xong lệnh đó, worker phải xóa entry `SettingsCache` của nhóm để lần
+/// đọc sau thấy cờ mới ngay — nếu không `/bot on` rồi `/antilink on`
+/// xong test link liền vẫn im lặng tới 60s (TTL cache) và user tưởng
+/// anti "không hoạt động". Chỉ xét tên lệnh (không xét args): xóa cache
+/// thừa (vd `/antilink` xem trạng thái) chỉ tốn 1 lần đọc lại store.
+fn settings_changing_command(text: &str, prefix: &str) -> bool {
+    let Some(rest) = text.strip_prefix(prefix) else {
+        return false;
+    };
+    let name = rest.split_whitespace().next().unwrap_or("").to_lowercase();
+    if matches!(
+        name.as_str(),
+        "bot" | "anti" | "autokick" | "kick" | "tucam"
+    ) {
+        return true;
+    }
+    anti::feature(&name).is_some()
+}
+
 fn spawn_thread_worker(
     router: Arc<Router>,
     bot: Arc<ZaloBot>,
@@ -256,6 +277,7 @@ fn spawn_thread_worker(
                 let bot2 = bot.clone();
                 let panel2 = panel.clone();
                 let prefix2 = prefix.clone();
+                let settings2 = settings.clone();
                 tokio::spawn(async move {
                     let started = Instant::now();
                     let reply = router2
@@ -267,6 +289,13 @@ fn spawn_thread_worker(
                             &job.event_fields,
                         )
                         .await;
+                    // Lệnh đổi thiết lập nhóm (/bot, /anti*, /autokick):
+                    // xóa cache thiết lập ngay để cờ mới có hiệu lực ở
+                    // đường thực thi anti từ tin tiếp theo, không chờ
+                    // TTL 60s của SettingsCache.
+                    if settings_changing_command(&job.text_trim, &prefix2) {
+                        settings2.invalidate(&job.thread_id);
+                    }
                     let name = job
                         .text_trim
                         .strip_prefix(prefix2.as_str())
@@ -312,7 +341,7 @@ fn spawn_thread_worker(
                 let reply = if matches!(reply, Reply::None)
                     && looks_like_prefixed(&job.text_trim)
                 {
-                    router
+                    let reply = router
                         .handle_command(
                             &job.thread_id,
                             job.is_group,
@@ -320,7 +349,11 @@ fn spawn_thread_worker(
                             &job.text_trim,
                             &job.event_fields,
                         )
-                        .await
+                        .await;
+                    if settings_changing_command(&job.text_trim, &prefix) {
+                        settings.invalidate(&job.thread_id);
+                    }
+                    reply
                 } else {
                     reply
                 };
@@ -698,6 +731,16 @@ impl SettingsCache {
             .insert(thread_id.to_string(), (fresh.clone(), Instant::now()));
         fresh
     }
+
+    /// Xóa entry của 1 nhóm để lần `get` tới đọc lại từ store ngay
+    /// thay vì chờ TTL 60s — panel gọi qua hook sau mỗi lần toggle
+    /// anti/bot, và worker lệnh gọi sau mỗi lệnh đổi thiết lập nhóm
+    /// (/bot on/off, /anti* on/off, /autokick...), nếu không toggle
+    /// xong phải chờ tới 60s mới có hiệu lực ở đường thực thi
+    /// (anti/autodown/autokick/welcome).
+    fn invalidate(&self, thread_id: &str) {
+        self.map.lock().unwrap().remove(thread_id);
+    }
 }
 
 /// Ghi 1 key vào record thread (merge vào JSON cũ, giữ nguyên các key
@@ -902,11 +945,15 @@ async fn cached_group_info(
             }
         }
     }
-    let info = bot
-        .get_group_info(vec![thread_id.to_string()])
-        .await
-        .ok()
-        .and_then(|v| group_info_of(&v, thread_id));
+    let info = match bot.get_group_info(vec![thread_id.to_string()]).await {
+        Ok(v) => group_info_of(&v, thread_id),
+        Err(e) => {
+            // Lỗi fetch: log to + KHÔNG cache (caller cũng không cache
+            // role Unknown — tránh anti chết 5 phút sau 1 lần lỗi mạng).
+            tracing::warn!(target: "anti", group = %thread_id, error = %e, "get_group_info lỗi — không cache, lần sau thử lại");
+            None
+        }
+    };
     let mut guard = rt.inner.lock().await;
     match &info {
         Some(v) => {
@@ -930,10 +977,13 @@ async fn resolve_bot_role(rt: &AntiRuntime, bot: &ZaloBot, thread_id: &str) -> a
             }
         }
     }
-    let role = match cached_group_info(rt, bot, thread_id).await {
-        Some(info) => bot_role_of(Some(&info), &bot.uid),
-        None => anti::BotRole::Unknown,
+    // get_group_info lỗi / không có info: KHÔNG cache role Unknown
+    // (cache 5 phút sẽ làm anti chết sau 1 lần lỗi mạng) — lần gọi sau
+    // fetch lại ngay.
+    let Some(info) = cached_group_info(rt, bot, thread_id).await else {
+        return anti::BotRole::Unknown;
     };
+    let role = bot_role_of(Some(&info), &bot.uid);
     rt.inner
         .lock()
         .await
@@ -1483,7 +1533,13 @@ async fn enforce_anti(
         };
     }
     match outcome {
-        anti::AntiOutcome::Ignore { state_changed, .. } => {
+        anti::AntiOutcome::Ignore {
+            reason,
+            state_changed,
+        } => {
+            // Log lý do bỏ qua để chẩn đoán từ xa (vd bot-chua-co-qtv,
+            // khong-co-co-bat, tin-do-bot-gui): trước đây Ignore mất hút.
+            tracing::warn!(target: "anti", group = %thread_id, %reason, "Anti bỏ qua tin nhắn");
             if state_changed {
                 if let Err(e) = save_anti_state(rt, router, thread_id).await {
                     println!("[anti] lưu state nhóm {thread_id} lỗi: {e}");
@@ -1987,6 +2043,19 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     let mut workers: HashMap<String, mpsc::UnboundedSender<Job>> = HashMap::new();
     let mut last_seen: HashMap<String, Instant> = HashMap::new();
     let settings = Arc::new(SettingsCache::new(cfg.prefix.clone()));
+    // Panel toggle anti/bot ghi thẳng store nên phải xóa cache thiết
+    // lập nhóm ngay, nếu không listen dùng cờ cũ tới 60s (TTL). Hook
+    // này khác `refresh_hook` của main: hook đó chỉ refresh observer
+    // của router (phục vụ log `mode="observe"`), còn đây mới là cache
+    // mà đường thực thi anti đọc. Đăng ký ở đây vì cache được tạo
+    // trong `serve` (main không cầm nó để đăng ký từ trước); panel
+    // chưa có hook thì `set_anti` tự trả cảnh báo "tối đa 60s".
+    {
+        let settings_for_panel = settings.clone();
+        panel.set_settings_invalidate_hook(Arc::new(move |thread_id: &str| {
+            settings_for_panel.invalidate(thread_id);
+        }));
+    }
     let anti_rt = Arc::new(AntiRuntime::new());
     let recent: Arc<Mutex<RecentMap>> = Arc::new(Mutex::new(RecentMap::new()));
     let cache_client: Arc<Mutex<MessageCacheClient>> = Arc::new(Mutex::new(
@@ -2737,5 +2806,70 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(*completed.lock().unwrap(), vec!["b-fast", "a-slow", "a-last"]);
+    }
+
+    #[test]
+    fn settings_changing_command_nhan_dung_lenh_doi_thiet_lap() {
+        // Đổi thiết lập nhóm: /bot, hub anti, 22 toggle, /autokick + alias.
+        assert!(settings_changing_command("/bot on", "/"));
+        assert!(settings_changing_command("/bot off", "/"));
+        assert!(settings_changing_command("/anti link on", "/"));
+        assert!(settings_changing_command("/antilink on", "/"));
+        assert!(settings_changing_command("/antilink", "/"));
+        assert!(settings_changing_command("/antispam off", "/"));
+        assert!(settings_changing_command("/autokick on", "/"));
+        assert!(settings_changing_command("/kick add xxx", "/"));
+        assert!(settings_changing_command("/AntiLink ON", "/"));
+        // Không đổi thiết lập: lệnh thường, tin thường, prefix khác.
+        assert!(!settings_changing_command("/menu", "/"));
+        assert!(!settings_changing_command("/status", "/"));
+        assert!(!settings_changing_command("/stk 5", "/"));
+        assert!(!settings_changing_command("hello", "/"));
+        assert!(!settings_changing_command("!bot on", "/"));
+        assert!(!settings_changing_command("/mybot", "/"));
+    }
+
+    /// Invalidate xong thì `get` đọc lại store ngay thay vì trả cờ cũ
+    /// tới 60s — hồi quy cho lỗi "/bot on + /antilink on xong test
+    /// liền vẫn im lặng" (cache TTL 60s).
+    #[tokio::test]
+    async fn settings_cache_invalidate_doc_lai_store_ngay() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-listen-settings-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let mut data = store::ThreadData::default();
+        data.bot_enabled = Some(true);
+        data.anti_link = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi ThreadData");
+        let cache = SettingsCache::new("/".to_string());
+        let first = cache.get(&router, "g1").await;
+        assert!(first.bot_enabled);
+        assert!(first.flags.anti_link);
+        // Đổi thẳng store (như lệnh toggle/panel vừa làm): chưa
+        // invalidate thì get vẫn trả cờ cũ (cache TTL 60s).
+        let mut data2 = store::ThreadData::default();
+        data2.bot_enabled = Some(false);
+        data2.anti_link = Some(false);
+        router
+            .thread_store
+            .set_data("g1", &data2)
+            .await
+            .expect("ghi ThreadData moi");
+        let stale = cache.get(&router, "g1").await;
+        assert!(stale.bot_enabled, "chua invalidate: cache cu phai con");
+        cache.invalidate("g1");
+        let fresh = cache.get(&router, "g1").await;
+        assert!(!fresh.bot_enabled);
+        assert!(!fresh.flags.anti_link);
+        let _ = std::fs::remove_file(db);
     }
 }
