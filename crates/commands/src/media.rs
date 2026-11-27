@@ -90,6 +90,10 @@ pub enum MediaOutcome {
     Voice { path: PathBuf },
     /// Spec JSON cho canvas vẽ thành ảnh (infofb).
     Card { spec: Value },
+    /// Thẻ GIF động: spec `media-card` + file GIF đã tải (canvas vẽ khung
+    /// Aurora lên từng frame, xuất lại GIF động — xem
+    /// `canvas::render_media_gif`). Router render qua blocking pool như Card.
+    AnimatedCard { spec: Value, gif_path: PathBuf },
 }
 
 impl MediaOutcome {

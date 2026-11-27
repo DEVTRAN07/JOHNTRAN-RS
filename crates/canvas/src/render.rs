@@ -17,6 +17,8 @@
 //   sam.js / tlmn.js + playingCards.js — bàn + bài trên tay.
 //   noituGuide.js — thẻ hướng dẫn Nối Từ (renderNoituGuide).
 //   ghepchu.js    — thẻ Ghép Chữ (renderGhepChuCard).
+//   media-card — thẻ ảnh/gif/meme/afk (lệnh mới gif/pin/meme/afk:
+//                render_media_card + render_media_gif).
 //   themeBackgrounds.js — 3 ảnh nền Aurora Muse 01/02/03, chọn qua /theme.
 // KHÔNG port core/canvas/menuPalette.js — code cũ chết, không file nào dùng
 // (user xác nhận 2026-11-25): /theme chọn ẢNH NỀN, không chọn màu.
@@ -279,6 +281,8 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         "bot-groups" | "bot_groups" => render_bot_groups(spec),
         // Bảng xếp hạng chat (topchat.js).
         "topchat" | "top_chat" => render_topchat(spec),
+        // Thẻ media (gif/pin/meme/afk) — ảnh + tiêu đề + nguồn.
+        "media-card" | "media_card" => render_media_card(spec),
         // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
         // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
         "stk-categories" | "stk_categories" => render_stk_categories(spec),
@@ -296,6 +300,324 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
 
 fn get_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(|x| x.as_str())
+}
+
+// ---------------------------------------------------------------------------
+// MEDIA-CARD — thẻ ảnh cho /gif, /pin, /meme và thẻ AFK (/afk).
+// Spec: { "type": "media-card", "title", "subtitle", "imagePath"?,
+//         "source", "footer" }. "imagePath" là đường dẫn file local đã
+// tải về (renderer không tải HTTP — như avatar/thumbnail các thẻ khác).
+// Không có "imagePath" → thẻ không ảnh: huy hiệu AFK lớn + lý do.
+// Khổ 750x527 như menu (round(750*900/1280)).
+// ---------------------------------------------------------------------------
+
+/// Vùng ảnh trong thẻ media-card (dùng chung cho bản tĩnh + GIF động).
+const MEDIA_IMG_X: f32 = 24.0;
+const MEDIA_IMG_Y: f32 = 76.0;
+const MEDIA_IMG_W: f32 = 702.0;
+const MEDIA_IMG_H: f32 = 360.0;
+
+/// Tối đa frame giữ lại khi vẽ thẻ GIF động.
+pub const MAX_GIF_FRAMES: usize = 40;
+
+/// Resize cover (lấp đầy khung, cắt giữa) — khác draw_cover_image
+/// (resize thẳng, méo ảnh): giữ đúng tỉ lệ ảnh gốc.
+fn cover_resize(img: &image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
+    let (iw, ih) = img.dimensions();
+    if iw == 0 || ih == 0 {
+        return image::RgbaImage::new(w.max(1), h.max(1));
+    }
+    let scale = (w as f32 / iw as f32).max(h as f32 / ih as f32);
+    let nw = ((iw as f32 * scale).ceil() as u32).max(1);
+    let nh = ((ih as f32 * scale).ceil() as u32).max(1);
+    let resized = image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle);
+    let x = (nw - w) / 2;
+    let y = (nh - h) / 2;
+    image::imageops::crop_imm(&resized, x, y, w, h).to_image()
+}
+
+/// Thẻ media-card: nền Aurora + header (icon bot + tiêu đề + nguồn) +
+/// ảnh cover (hoặc huy hiệu AFK) + phụ đề + chân trang.
+fn render_media_card(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
+    let w = WIDTH;
+    let h = (w as f32 * 900.0 / 1280.0).round() as u32;
+    let mut pm = new_pixmap(w, h);
+    let opts = BgOptions {
+        veil_alpha: [0.025, 0.04, 0.055],
+        vignette_alpha: 0.055,
+        aurora_strength: 0.22,
+        ..Default::default()
+    };
+    paint_aurora_background_opts(&mut pm, w, h, &opts);
+
+    let pad = s(24.0);
+    let title = sanitize_glyphs(get_str(spec, "title").unwrap_or("JOHNTRAN"));
+    let subtitle = sanitize_glyphs(get_str(spec, "subtitle").unwrap_or(""));
+    let source = sanitize_glyphs(get_str(spec, "source").unwrap_or(""));
+    let footer = sanitize_glyphs(get_str(spec, "footer").unwrap_or(""));
+
+    // Header: icon bot + tiêu đề; nguồn (badge) canh phải.
+    draw_bot_icon(&mut pm, &fonts, pad + s(20.0), s(38.0), s(20.0));
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        &title,
+        pad + s(48.0),
+        s(46.0),
+        w as f32 - pad * 2.0 - s(48.0) - s(110.0),
+        s(25.0),
+        true,
+        &pal.ink,
+    );
+    if !source.is_empty() {
+        draw_text_right_max(
+            &mut pm,
+            &fonts,
+            &source,
+            w as f32 - pad,
+            s(45.0),
+            s(110.0),
+            s(15.0),
+            true,
+            &pal.accent,
+        );
+    }
+
+    // Vùng ảnh: panel Aurora + ảnh cover bo góc (hoặc huy hiệu AFK).
+    panel_aurora(
+        &mut pm,
+        MEDIA_IMG_X,
+        MEDIA_IMG_Y,
+        MEDIA_IMG_W,
+        MEDIA_IMG_H,
+        s(14.0),
+        None,
+    );
+    let has_image = match get_str(spec, "imagePath") {
+        Some(path) => {
+            if let Ok(img) = load_local_image(path) {
+                let cov = cover_resize(&img, MEDIA_IMG_W as u32, MEDIA_IMG_H as u32);
+                blend_image_clipped(
+                    &mut pm,
+                    &cov,
+                    MEDIA_IMG_X as i32,
+                    MEDIA_IMG_Y as i32,
+                    1.0,
+                    Clip::RoundRect {
+                        x: MEDIA_IMG_X,
+                        y: MEDIA_IMG_Y,
+                        w: MEDIA_IMG_W,
+                        h: MEDIA_IMG_H,
+                        r: s(14.0),
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+    if !has_image {
+        if get_str(spec, "imagePath").is_some() {
+            // Có imagePath nhưng đọc lỗi → báo ngay trên thẻ (không im).
+            draw_text_centered(
+                &mut pm,
+                &fonts,
+                "Không tải được ảnh",
+                w as f32 / 2.0,
+                MEDIA_IMG_Y + MEDIA_IMG_H / 2.0,
+                s(22.0),
+                true,
+                &pal.mute,
+            );
+        } else {
+            // Thẻ không ảnh (/afk): huy hiệu AFK lớn + lý do wrap giữa.
+            let cx = w as f32 / 2.0;
+            let cy = MEDIA_IMG_Y + MEDIA_IMG_H / 2.0;
+            fill_circle(&mut pm, cx, cy - s(52.0), s(58.0), &Rgba::from_hex("#122c4b", 1.0));
+            stroke_circle(
+                &mut pm,
+                cx,
+                cy - s(52.0),
+                s(58.0),
+                &Rgba::from_hex("#62dcff", 0.8),
+                s(2.0),
+            );
+            draw_text_centered(
+                &mut pm,
+                &fonts,
+                "AFK",
+                cx,
+                cy - s(34.0),
+                s(40.0),
+                true,
+                &pal.accent,
+            );
+            if !subtitle.is_empty() {
+                let lines = wrap_text_lines(&fonts, &subtitle, s(20.0), false, MEDIA_IMG_W - s(80.0));
+                let mut y = cy + s(38.0);
+                for line in lines.iter().take(3) {
+                    draw_text_centered(&mut pm, &fonts, line, cx, y, s(20.0), false, &pal.ink2);
+                    y += s(28.0);
+                }
+            }
+        }
+    }
+
+    // Dòng phụ đề (chỉ khi có ảnh — thẻ AFK đã vẽ lý do trong panel).
+    if has_image && !subtitle.is_empty() {
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            &subtitle,
+            pad,
+            MEDIA_IMG_Y + MEDIA_IMG_H + s(32.0),
+            w as f32 - pad * 2.0,
+            s(19.0),
+            false,
+            &pal.ink2,
+        );
+    }
+    // Chân trang: hint trái, "JOHNTRAN" phải.
+    if !footer.is_empty() {
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            &footer,
+            pad,
+            h as f32 - s(16.0),
+            w as f32 - pad * 2.0 - s(120.0),
+            s(15.0),
+            false,
+            &pal.mute,
+        );
+    }
+    draw_text_right(
+        &mut pm,
+        &fonts,
+        "JOHNTRAN",
+        w as f32 - pad,
+        h as f32 - s(16.0),
+        s(15.0),
+        true,
+        &pal.mute,
+    );
+    pm
+}
+
+/// Chuyển Pixmap (tiny-skia, premultiplied) về RgbaImage (straight
+/// alpha) để encode GIF: bỏ premultiply, pixel trong suốt → 0.
+fn pixmap_to_rgba(pm: &Pixmap) -> image::RgbaImage {
+    let (w, h) = (pm.width(), pm.height());
+    let mut raw = Vec::with_capacity((w * h * 4) as usize);
+    // tiny-skia lưu pixel premultiplied dạng byte [r, g, b, a].
+    for px in pm.data().chunks_exact(4) {
+        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        if a == 0 {
+            raw.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            raw.extend_from_slice(&[r, g, b, 255]);
+        } else {
+            let inv = 255.0 / a as f32;
+            raw.push(((r as f32 * inv).round() as u32).min(255) as u8);
+            raw.push(((g as f32 * inv).round() as u32).min(255) as u8);
+            raw.push(((b as f32 * inv).round() as u32).min(255) as u8);
+            raw.push(a);
+        }
+    }
+    image::RgbaImage::from_raw(w, h, raw).unwrap_or_else(|| image::RgbaImage::new(w, h))
+}
+
+/// Writer gom bytes vào Vec dùng chung — GifEncoder của crate image
+/// không có into_inner nên không lấy lại được buffer sau khi encode.
+struct SharedVec(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for SharedVec {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Vẽ thẻ media-card ĐỘNG cho /gif: decode GIF gốc, vẽ khung Aurora
+/// (tiêu đề + chân trang) 1 lần rồi blend từng frame vào vùng ảnh,
+/// encode lại thành GIF lặp vô hạn. Giữ animation của GIF gốc (delay
+/// từng frame, clamp 20–1000ms); GIF dài thì lấy mẫu đều tối đa
+/// MAX_GIF_FRAMES frame. Trả bytes GIF (không phải PNG).
+pub fn render_media_gif(spec: &Value, gif_path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
+    use image::{AnimationDecoder, Delay, Frame as ImgFrame};
+
+    let data = std::fs::read(gif_path).map_err(|e| e.to_string())?;
+    let decoder = GifDecoder::new(std::io::Cursor::new(data)).map_err(|e| e.to_string())?;
+    let frames = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|e| e.to_string())?;
+    if frames.is_empty() {
+        return Err("GIF không có frame nào".to_string());
+    }
+    // Thẻ nền: cùng spec nhưng bỏ ảnh (khung + tiêu đề + chân trang).
+    let mut base_spec = spec.clone();
+    if let Some(obj) = base_spec.as_object_mut() {
+        obj.remove("imagePath");
+    }
+    let base = render_media_card(&base_spec);
+
+    // Lấy mẫu đều khi GIF dài hơn cap.
+    let idxs: Vec<usize> = if frames.len() <= MAX_GIF_FRAMES {
+        (0..frames.len()).collect()
+    } else {
+        (0..MAX_GIF_FRAMES)
+            .map(|i| i * frames.len() / MAX_GIF_FRAMES)
+            .collect()
+    };
+    let mut out_frames: Vec<ImgFrame> = Vec::with_capacity(idxs.len());
+    for i in idxs {
+        let f = &frames[i];
+        let (num, den) = f.delay().numer_denom_ms();
+        let ms = (num as f64 / den.max(1) as f64).round() as u64;
+        let ms = ms.clamp(20, 1000);
+        let cov = cover_resize(f.buffer(), MEDIA_IMG_W as u32, MEDIA_IMG_H as u32);
+        let mut pm = base.clone();
+        blend_image_clipped(
+            &mut pm,
+            &cov,
+            MEDIA_IMG_X as i32,
+            MEDIA_IMG_Y as i32,
+            1.0,
+            Clip::RoundRect {
+                x: MEDIA_IMG_X,
+                y: MEDIA_IMG_Y,
+                w: MEDIA_IMG_W,
+                h: MEDIA_IMG_H,
+                r: s(14.0),
+            },
+        );
+        let rgba = pixmap_to_rgba(&pm);
+        out_frames.push(ImgFrame::from_parts(
+            rgba,
+            0,
+            0,
+            Delay::from_numer_denom_ms(ms as u32, 1),
+        ));
+    }
+
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut enc = GifEncoder::new(SharedVec(shared.clone()));
+    enc.set_repeat(Repeat::Infinite)
+        .map_err(|e| e.to_string())?;
+    enc.encode_frames(out_frames).map_err(|e| e.to_string())?;
+    drop(enc);
+    let out = shared.borrow().clone();
+    Ok(out)
 }
 
 fn get_i64(v: &Value, key: &str, default: i64) -> i64 {
@@ -6287,6 +6609,83 @@ mod tests {
         let png = dispatch(&spec).expect("vip");
         assert!(!png.is_empty());
         assert_eq!(png_size(&png).0, 750);
+    }
+
+    #[test]
+    fn media_card_anh_tinh_renders_750x527() {
+        // Ảnh nguồn 100x80 (đỏ) lưu tạm rồi render thẻ.
+        let dir = std::env::temp_dir();
+        let path = dir.join("media-card-test.png");
+        let img = image::RgbaImage::from_pixel(100, 80, image::Rgba([200, 40, 60, 255]));
+        img.save(&path).expect("ghi png test");
+        let spec = json!({
+            "type": "media-card",
+            "title": "Pinterest · phong cảnh",
+            "subtitle": "Ảnh từ Pinterest",
+            "imagePath": path.to_string_lossy(),
+            "source": "Pinterest",
+            "footer": "Gõ /pin <từ khóa> để tìm ảnh khác"
+        });
+        let png = dispatch(&spec).expect("media-card");
+        assert_eq!(png_size(&png), (750, 527));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn media_card_afk_khong_anh_renders() {
+        let spec = json!({
+            "type": "media-card",
+            "title": "Quang đã bật AFK",
+            "subtitle": "Lý do: đang bận họp",
+            "source": "AFK · ĐANG VẮNG MẶT",
+            "footer": "AFK từ 07:00 27/11/2026"
+        });
+        let png = dispatch(&spec).expect("media-card afk");
+        assert_eq!(png_size(&png), (750, 527));
+    }
+
+    #[test]
+    fn media_card_gif_dong_giu_animation() {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        use image::{AnimationDecoder, Delay, Frame as ImgFrame};
+        // GIF 2 frame (đỏ → xanh, mỗi frame 120ms) làm nguồn.
+        let dir = std::env::temp_dir();
+        let path = dir.join("media-card-test.gif");
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut enc = GifEncoder::new(&mut buf);
+            enc.set_repeat(Repeat::Infinite).unwrap();
+            for color in [[255u8, 0, 0, 255], [0, 0, 255, 255]] {
+                let img = image::RgbaImage::from_pixel(64, 48, image::Rgba(color));
+                enc.encode_frame(ImgFrame::from_parts(
+                    img,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(120, 1),
+                ))
+                .unwrap();
+            }
+        }
+        std::fs::write(&path, buf.into_inner()).expect("ghi gif test");
+        let spec = json!({
+            "type": "media-card",
+            "title": "GIF · mèo cute",
+            "subtitle": "Từ khóa: mèo cute",
+            "imagePath": path.to_string_lossy(),
+            "source": "Tenor",
+            "footer": "Gõ /gif <từ khóa> để tìm GIF khác"
+        });
+        let out = render_media_gif(&spec, &path).expect("media gif");
+        // GIF động: magic + decode lại được đúng 2 frame, khổ thẻ 750x527.
+        assert!(out.starts_with(b"GIF89a") || out.starts_with(b"GIF87a"));
+        let dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(out.clone()))
+            .expect("decode gif out");
+        let frames = dec.into_frames().collect_frames().expect("frames out");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].buffer().dimensions(), (750, 527));
+        let (num, den) = frames[0].delay().numer_denom_ms();
+        assert!((num as f64 / den.max(1) as f64 - 120.0).abs() < 15.0);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

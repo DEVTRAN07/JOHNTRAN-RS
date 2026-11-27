@@ -137,6 +137,24 @@ pub struct ThreadData {
     // đây — router tra cứu khi chạy /topchat (xem syscmds.rs).
     pub topchat_counts: Option<HashMap<String, u64>>,
     pub topchat_date: Option<String>,
+    // Trạng thái AFK của 1 admin trong nhóm (lệnh /afk, crates/commands
+    // newcmds). 1 nhóm chỉ có 1 admin AFK tại 1 thời điểm (admin AFK là
+    // chính acc bot — user tự gõ lệnh bằng acc đó). Option: dữ liệu cũ
+    // thiếu field → None = không ai AFK, không lỗi deserialize.
+    pub afk: Option<AfkState>,
+}
+
+/// Trạng thái báo vắng mặt (/afk) của 1 admin trong 1 nhóm.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+pub struct AfkState {
+    /// UID admin đang AFK.
+    pub uid: String,
+    /// Tên hiển thị lúc đặt AFK (để thẻ thông báo tag không phải tra lại).
+    pub name: String,
+    /// Lý do admin gõ sau /afk (rỗng = không ghi lý do).
+    pub reason: String,
+    /// Thời điểm đặt AFK, mili-giây epoch (để thẻ hiện "AFK từ ...").
+    pub since_ms: i64,
 }
 
 pub struct ThreadStore { pub store: Store }

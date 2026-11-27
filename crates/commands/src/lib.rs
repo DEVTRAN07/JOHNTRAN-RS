@@ -15,6 +15,7 @@ pub mod fun;
 pub mod media;
 pub mod metrics;
 pub mod music;
+pub mod newcmds;
 pub mod syscmds;
 pub mod system;
 pub mod themecmd;

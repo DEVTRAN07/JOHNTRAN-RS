@@ -20,3 +20,12 @@ pub mod ui_core;
 pub fn render_png(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
     render::dispatch(spec)
 }
+
+/// Vẽ thẻ media-card động cho /gif, trả bytes GIF (không phải PNG).
+/// `gif_path` là file GIF gốc đã tải về (xem `render::render_media_gif`).
+pub fn render_media_gif(
+    spec: &serde_json::Value,
+    gif_path: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    render::render_media_gif(spec, gif_path)
+}

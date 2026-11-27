@@ -376,6 +376,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "kiss" | "hôn" => "hon",
         "uid" => "id",
         "fbinfo" | "fb" => "infofb",
+        "pinterest" => "pin",
         "queue" | "jobstatus" => "jobs",
         "loibaihat" | "lrc" => "lyric",
         "tts" | "doc" => "noi",
@@ -436,7 +437,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
-        | "welcome" => 2,
+        | "welcome" | "gif" | "pin" | "meme" | "afk" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -1062,14 +1063,14 @@ impl Router {
                     }
                 }
                 // Menu mới: lưới 10 thẻ danh mục kính mờ Aurora
-                // (core/canvas/menu.js) — nhóm + tổng 64 lệnh lấy từ
-                // menu thật của JS (ảnh mẫu của user 2026-11-25).
+                // (core/canvas/menu.js) — nhóm + tổng 68 lệnh (64 gốc +
+                // gif/pin/meme/afk mới).
                 let groups = menu_groups();
                 match cmd_reply_to_reply(
                     commands::syscmds::run_menu(
                         &ctx,
                         Some(&groups),
-                        64,
+                        68,
                         &name,
                         &avatar_url,
                         &avatar_path,
@@ -1447,6 +1448,42 @@ impl Router {
                     .await,
                 )
                 .await
+            }
+            // Lệnh mới (gif/pin/meme/afk): đều trả thẻ Canvas Aurora
+            // (media-card). /gif trả thẻ GIF động (giữ animation);
+            // /afk chỉ admin bot (role 2) như /theme, /adc.
+            "gif" => {
+                media_outcome_to_reply(commands::newcmds::gif_run(&self.http, &args).await)
+                    .await
+            }
+            "pin" => {
+                media_outcome_to_reply(commands::newcmds::pin_run(&self.http, &args).await)
+                    .await
+            }
+            "meme" => {
+                media_outcome_to_reply(commands::newcmds::meme_run(&self.http).await).await
+            }
+            "afk" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let (name_opt, _, _) = self.requester_profile(uid_from).await;
+                let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                let mut data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let (spec, changed) =
+                    commands::newcmds::afk_handle(&mut data, uid_from, &name, &args);
+                if changed {
+                    if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
+                        return Reply::Text(format!(
+                            "❌ Không lưu được trạng thái AFK: {e}"
+                        ));
+                    }
+                }
+                render_card_or_fallback(&spec, "Không thể tạo thẻ AFK.".to_string()).await
             }
             "hon" => {
                 let mention_uid = ctx.mentions.first().map(|m| m.uid.as_str());
@@ -2276,15 +2313,48 @@ impl Router {
         // (JSON store cache cả file trong RAM nên get_data ở đây rẻ sau
         // lần đọc đầu; Supabase thì 1 GET như đường lệnh vẫn làm.)
         if is_group {
-            let enabled = self
-                .thread_store
-                .get_data(thread_id)
-                .await
-                .ok()
+            let data = self.thread_store.get_data(thread_id).await.ok();
+            let enabled = data
+                .as_ref()
                 .and_then(|d| d.bot_enabled)
                 .unwrap_or(false);
             if !enabled {
                 return Reply::None;
+            }
+            // AFK (/afk): admin nhắn lại tin thường → gỡ AFK + thẻ "đã
+            // quay lại"; ai tag admin đang AFK → thẻ báo AFK (tên + lý
+            // do + thời gian). Chỉ chạy khi bot đang BẬT (chốt trên).
+            // Tag chỉ bắt được khi Zalo gửi kèm mentions (xem newcmds).
+            if let Some(mut d) = data {
+                if commands::newcmds::afk_is_sender(&d, uid_from) {
+                    let st = d.afk.clone();
+                    commands::newcmds::afk_clear(&mut d);
+                    let _ = self.thread_store.set_data(thread_id, &d).await;
+                    let spec = commands::newcmds::afk_card_spec(st.as_ref(), "back");
+                    let reply =
+                        render_card_or_fallback(&spec, "Bạn đã quay lại.".to_string()).await;
+                    // Đường tin thường không qua lớp gắn tag trung tâm của
+                    // listen.rs (chỉ đường lệnh mới có) nên tag ngay đây.
+                    let (name_opt, _, _) = self.requester_profile(uid_from).await;
+                    return tag_reply_with_sender(
+                        reply,
+                        uid_from,
+                        &name_opt.unwrap_or_default(),
+                    );
+                }
+                if let Some(st) =
+                    commands::newcmds::afk_mentioned(&d, &event_fields.mentions)
+                {
+                    let spec = commands::newcmds::afk_card_spec(Some(st), "notify");
+                    let reply =
+                        render_card_or_fallback(&spec, "Admin đang AFK.".to_string()).await;
+                    let (name_opt, _, _) = self.requester_profile(uid_from).await;
+                    return tag_reply_with_sender(
+                        reply,
+                        uid_from,
+                        &name_opt.unwrap_or_default(),
+                    );
+                }
             }
         }
         timer.mark_gate();
@@ -2430,6 +2500,26 @@ impl Router {
             let png = canvas::render_png(&spec)?;
             let path = std::env::temp_dir().join(file_name);
             std::fs::write(&path, &png).map_err(|e| e.to_string())?;
+            Ok(path)
+        })
+        .await
+        .map_err(|e| format!("render task lỗi: {e}"))?
+    }
+
+    /// Render thẻ GIF động + ghi file tạm trên blocking pool (như
+    /// render_png_to_temp): `canvas::render_media_gif` decode GIF gốc +
+    /// vẽ khung Aurora lên từng frame + encode lại (đồng bộ, nặng) nên
+    /// phải chạy trên blocking pool. Trả đường dẫn file tạm; caller giữ
+    /// nguyên câu fallback khi Err.
+    async fn render_gif_to_temp(
+        file_name: String,
+        spec: serde_json::Value,
+        gif_path: PathBuf,
+    ) -> Result<PathBuf, String> {
+        tokio::task::spawn_blocking(move || {
+            let gif = canvas::render_media_gif(&spec, &gif_path)?;
+            let path = std::env::temp_dir().join(file_name);
+            std::fs::write(&path, &gif).map_err(|e| e.to_string())?;
             Ok(path)
         })
         .await
@@ -2934,7 +3024,6 @@ impl Router {
             }
         }
     }
-
     /// Đọc record thread dạng JSON thô (để đọc/ghi các key mà ThreadData
     /// chưa có field: `auto_kick`, `autodown`, `auto_send`,
     /// `auto_send_hour`). Thiếu record hoặc parse lỗi → object rỗng.
@@ -5501,6 +5590,48 @@ impl Router {
     }
 }
 
+/// Gắn tag @tên người gửi vào reply thẻ/text (quy tắc chung: mọi câu
+/// trả lời đều @mention người gọi — mention thật qua API, không chỉ gõ
+/// "@Tên" trong text). Dùng cho các reply đi đường tin thường (AFK gỡ/
+/// báo) vì đường đó không qua lớp gắn tag trung tâm của listen.rs (chỉ
+/// đường lệnh mới có — các nhánh /gif, /pin, /meme, /afk đã được lớp đó
+/// tag). Hình dạng y hệt lớp trung tâm: text `"@tên\n..."`, caption rỗng
+/// → `"@tên"`, mention pos 0, len UTF-16 của "@tên". Tên rỗng → trả
+/// nguyên reply (không tag được). Đã tag rồi thì giữ nguyên.
+fn tag_reply_with_sender(reply: Reply, uid: &str, name: &str) -> Reply {
+    let name = name.trim();
+    if name.is_empty() {
+        return reply;
+    }
+    let tag = format!("@{name}");
+    let mention = SendMention {
+        uid: uid.to_string(),
+        pos: 0,
+        len: tag.encode_utf16().count() as i64,
+    };
+    match reply {
+        Reply::Text(t) if !t.trim().is_empty() && !t.starts_with(&tag) => {
+            Reply::TextWithMentions {
+                text: format!("{tag}\n{t}"),
+                mentions: vec![mention],
+            }
+        }
+        Reply::Attachment { text, file } if !text.starts_with(&tag) => {
+            let tagged = if text.trim().is_empty() {
+                tag
+            } else {
+                format!("{tag}\n{text}")
+            };
+            Reply::AttachmentWithMentions {
+                text: tagged,
+                file,
+                mentions: vec![mention],
+            }
+        }
+        other => other,
+    }
+}
+
 /// Chuyển `MediaOutcome` của commands::media sang `Reply` của router.
 /// Async vì nhánh Card render Canvas trên blocking pool.
 async fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
@@ -5553,6 +5684,28 @@ async fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
         }
         commands::media::MediaOutcome::Card { spec } => {
             render_card_or_fallback(&spec, "Không thể tạo thẻ Canvas.".to_string()).await
+        }
+        commands::media::MediaOutcome::AnimatedCard { spec, gif_path } => {
+            let file_name = format!(
+                "jt-card-{}.gif",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            );
+            let rendered = Router::render_gif_to_temp(file_name, spec, gif_path.clone()).await;
+            // File GIF gốc đã tải về chỉ cần để render — dọn ngay sau đó.
+            let _ = std::fs::remove_file(&gif_path);
+            match rendered {
+                Ok(path) => {
+                    schedule_cleanup(path.clone());
+                    Reply::Attachment {
+                        text: String::new(),
+                        file: path,
+                    }
+                }
+                Err(_) => Reply::Text("Không thể tạo thẻ GIF động.".to_string()),
+            }
         }
     }
 }
@@ -5644,8 +5797,9 @@ fn render_music_page(p: &Pending) -> String {
     text
 }
 
-/// 10 nhóm menu + số lệnh — đúng menu thật của JS (ảnh mẫu của user,
-/// tổng 64 lệnh; nhóm Test 0 lệnh nên không đưa vào). Thứ tự xếp theo
+/// 10 nhóm menu + số lệnh — tổng 68 lệnh (64 gốc + gif/pin/meme/afk:
+/// Utility 6→7 nhờ /afk, Special 4→7 nhờ /gif, /pin, /meme);
+/// nhóm Test 0 lệnh nên không đưa vào). Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 /// LƯU Ý: logic fallback trong JS đếm được 63 lệnh / ADMIN 8 (lệnh
 /// `menu` không thuộc nhóm nào); menu thật trên Zalo hiển thị 64 /
@@ -5653,7 +5807,7 @@ fn render_music_page(p: &Pending) -> String {
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
     const COUNTS: &[(&str, &str, &str, u32)] = &[
         ("Info", "info", "Thông tin tài khoản & hướng dẫn", 2),
-        ("Utility", "public", "Tiện ích dùng chung cho mọi người", 6),
+        ("Utility", "public", "Tiện ích dùng chung cho mọi người", 7),
         ("Music", "music", "Tìm kiếm và nghe nhạc", 2),
         ("Game", "game", "Trò chơi giải trí", 4),
         ("Tools", "tools", "Tự động hóa tác vụ", 4),
@@ -5661,7 +5815,7 @@ fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
         ("Group", "manager", "Quản lý thành viên và tin nhắn", 3),
         ("Admin", "admin", "Lệnh dành cho quản trị viên", 9),
         ("Bot", "bot", "Theo dõi và điều khiển hoạt động bot", 6),
-        ("Special", "hidden", "Các lệnh đặc biệt, không hiển thị công khai", 4),
+        ("Special", "hidden", "Các lệnh đặc biệt, không hiển thị công khai", 7),
     ];
     let mut groups: Vec<commands::syscmds::MenuGroup> = COUNTS
         .iter()
@@ -6228,7 +6382,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_64_lenh_dung_thu_tu() {
+    fn menu_groups_du_68_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -6241,7 +6395,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 64);
+        assert_eq!(total, 68);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(
             slugs,
@@ -6250,6 +6404,49 @@ mod tests {
                 "bot", "hidden"
             ]
         );
+    }
+
+    #[test]
+    fn tag_reply_with_sender_gan_mention_that_nguoi_goi() {
+        // Thẻ caption rỗng (thẻ AFK) → caption "@tên" + mention thật.
+        let file = PathBuf::from("/tmp/jt-card-test.png");
+        match tag_reply_with_sender(
+            Reply::Attachment {
+                text: String::new(),
+                file: file.clone(),
+            },
+            "123",
+            "An",
+        ) {
+            Reply::AttachmentWithMentions {
+                text,
+                file: f,
+                mentions,
+            } => {
+                assert_eq!(text, "@An");
+                assert_eq!(f, file);
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].uid, "123");
+                assert_eq!(mentions[0].pos, 0);
+                assert_eq!(mentions[0].len, 3); // "@An" = 3 đơn vị UTF-16
+            }
+            _ => panic!("sai reply: doi AttachmentWithMentions"),
+        }
+        // Text lỗi/hướng dẫn → "@tên\n<text>" + mention thật.
+        match tag_reply_with_sender(Reply::Text("❌ Không tìm thấy.".to_string()), "9", "Bình") {
+            Reply::TextWithMentions { text, mentions } => {
+                assert_eq!(text, "@Bình\n❌ Không tìm thấy.");
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].uid, "9");
+                assert_eq!(mentions[0].len, 5); // "@Bình" = 5 đơn vị UTF-16
+            }
+            _ => panic!("sai reply: doi TextWithMentions"),
+        }
+        // Tên rỗng → giữ nguyên reply (không tag được).
+        match tag_reply_with_sender(Reply::Text("x".to_string()), "9", "  ") {
+            Reply::Text(t) => assert_eq!(t, "x"),
+            _ => panic!("sai reply: doi Text"),
+        }
     }
 
     /// Đối chiếu số lượng anti — hồi quy cho "menu 24 vs registry 23
