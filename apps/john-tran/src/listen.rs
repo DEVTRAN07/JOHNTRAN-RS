@@ -3703,6 +3703,28 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         }
                                     }
                                 }
+                                // Reaction đồng hồ game: ghi lại tin do chính bot
+                                // gửi — echo có đủ msgId + cliMsgId thật
+                                // (send_*_track trả cli = 0 vì upstream chưa
+                                // trả clientId) để ticker đồng hồ tìm được
+                                // tin đếm ngược / card bàn mà react + thu hồi
+                                // (xem commands::sent_registry).
+                                if is_self && is_group {
+                                    if let Some(MessageId::Server(mid)) =
+                                        message_id(raw, &uid_from, None)
+                                    {
+                                        if let Some(cli) = &cli_msg_id {
+                                            if !cli.is_empty() && cli != "0" {
+                                                commands::sent_registry::note_own_sent_message(
+                                                    &thread_id,
+                                                    &mid,
+                                                    cli,
+                                                    now_ms_now,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                                 // Đếm cho panel + Metrics: mọi tin đã qua dedup
                                 // (kể cả tin riêng/tin self bị bỏ qua ở
                                 // dưới — panel đếm "tin đã nhận").

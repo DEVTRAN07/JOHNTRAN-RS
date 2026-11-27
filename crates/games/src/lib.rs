@@ -26,6 +26,7 @@ use std::sync::{Mutex, OnceLock};
 /// Lớp lệnh `/caro` — xem [`caro_cmd`]: parse lệnh/tin nhắn thường,
 /// menu chọn chế độ, thống kê sao/BXH, và hợp đồng nối dây cho router.
 pub mod caro_cmd;
+pub mod clock;
 pub mod game_stats;
 pub mod ghepchu;
 pub mod noitu_cmd;

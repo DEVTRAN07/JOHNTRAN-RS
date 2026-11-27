@@ -16,6 +16,7 @@ pub mod media;
 pub mod metrics;
 pub mod music;
 pub mod newcmds;
+pub mod sent_registry;
 pub mod syscmds;
 pub mod system;
 pub mod themecmd;

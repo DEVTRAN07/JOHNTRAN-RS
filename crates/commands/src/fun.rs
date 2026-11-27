@@ -34,9 +34,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::sent_registry;
 use crate::{CmdCtx, CmdReply};
 use games::caro;
 use games::caro_cmd;
+use games::clock::{
+    lobby_clock_face, start_clock_face, CLOCK_LOBBY_TICK_MS, CLOCK_MAX_TICKS,
+    CLOCK_START_TICK_MS,
+};
 use games::escrow::{
     pay_ledger, reconcile_pending, reconcile_pending_transfers, refund_room, settle_room,
     EscrowPlayer,
@@ -45,7 +50,13 @@ use games::game_stats;
 use games::ghepchu;
 use games::noitu_cmd;
 use games::room_persist::{sam_from_json, sam_to_json, tlmn_from_json, tlmn_to_json};
+use games::sam::{
+    LOBBY_TIMEOUT_MS as SAM_LOBBY_TIMEOUT_MS, START_COUNTDOWN_MS as SAM_START_COUNTDOWN_MS,
+};
 use games::sam_cmd;
+use games::tlmn::{
+    LOBBY_TIMEOUT_MS as TLMN_LOBBY_TIMEOUT_MS, START_COUNTDOWN_MS as TLMN_START_COUNTDOWN_MS,
+};
 use games::tlmn_cmd;
 use games::wallet_migrate::ensure_wallet_migrated_once;
 use games::{games, now_ms};
@@ -733,6 +744,196 @@ fn deliver_or_queue(
     }
 }
 
+// ── Reaction đồng hồ đếm ngược game ────────────────────────────────────
+//
+// User chốt 2026-11-27 ~18:59 (cuộc gọi thoại): reaction đồng hồ KHÔNG
+// đứng yên — bot gửi 10 reaction đồng hồ, cứ mỗi 10s xóa 1 cái
+// (10 → 9 → 8...), đến hết 60s thì tự thu hồi tin nhắn.
+//
+// Trước đây Rust KHÔNG gửi reaction nào cả: code đếm ngược (commit
+// 0adfff07) chỉ hiện đồng hồ trong caption card ("Trận đấu bắt đầu sau
+// X giây...") — tlmn_cmd.rs/sam_cmd.rs ghi rõ tick reaction của JS
+// chưa port được vì "chưa có API gửi reaction". API đó giờ đã có
+// (`ZaloClient::add_reaction`, dùng cho /noitu + /stk) — phần này nối
+// nó vào đếm ngược game.
+//
+// Cách tìm tin để react/thu hồi (xem sent_registry): `send_*_track`
+// trả cli_msg_id = 0 vì upstream chưa trả clientId, nên không react
+// được tin vừa gửi từ kết quả gửi. Thay vào đó listen.rs ghi lại echo
+// tin của chính bot (đủ msgId + cliMsgId thật) vào registry; ticker
+// lấy tin bot gửi đầu tiên sau lúc hiệu ứng được áp (chính là card bàn
+// / tin đếm ngược vừa gửi).
+//
+// Zalo chỉ cho 1 reaction / 1 tài khoản / 1 tin: mỗi tick gửi icon mới
+// sẽ THAY mặt cũ (mặt cũ biến mất = "xóa 1 cái", mặt mới hiện ra).
+// Reaction/thu hồi là best-effort: lỗi mạng/upstream chỉ ghi log,
+// không bao giờ làm hỏng ván.
+
+/// Bàn nào đang đếm ngược (để ticker kiểm tra còn đúng bàn không).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClockGame {
+    Sam,
+    Tlmn,
+}
+
+/// Loại đồng hồ: Start đếm ngược 10s (tick 1s như JS), Lobby sảnh chờ
+/// (tick 10s đúng spec user).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClockKind {
+    Start,
+    Lobby,
+}
+
+impl ClockKind {
+    fn tick_ms(self) -> u64 {
+        match self {
+            ClockKind::Start => CLOCK_START_TICK_MS,
+            ClockKind::Lobby => CLOCK_LOBBY_TICK_MS,
+        }
+    }
+}
+
+/// Tin đếm ngược / card bàn của nhóm: tin bot gửi đầu tiên từ `after_ms`
+/// trở đi (xem sent_registry). None khi echo chưa về kịp.
+fn clock_target(thread_id: &str, after_ms: u64) -> Option<(String, String)> {
+    sent_registry::first_own_sent_after(thread_id, after_ms).map(|m| (m.msg_id, m.cli_msg_id))
+}
+
+/// Gửi 1 reaction lên tin (best-effort, không bao giờ làm hỏng game).
+fn fire_clock_reaction(thread_id: &str, msg_id: &str, cli_msg_id: &str, icon: &str) {
+    let sender = game_sender();
+    let (Some(rt), Some(bot)) = (sender.rt, sender.bot) else {
+        return;
+    };
+    let thread_id = thread_id.to_string();
+    let msg_id = msg_id.to_string();
+    let cli_msg_id = cli_msg_id.to_string();
+    let icon = icon.to_string();
+    rt.spawn(async move {
+        if let Err(e) = bot
+            .add_reaction(&icon, &msg_id, &cli_msg_id, &thread_id, true)
+            .await
+        {
+            eprintln!("[game] dong ho: react {icon} tin {msg_id} loi: {e}");
+        }
+    });
+}
+
+/// Thu hồi (undo) tin đếm ngược / card bàn — best-effort như trên.
+fn recall_clock_target(thread_id: &str, msg_id: &str, cli_msg_id: &str) {
+    let sender = game_sender();
+    let (Some(rt), Some(bot)) = (sender.rt, sender.bot) else {
+        return;
+    };
+    let thread_id = thread_id.to_string();
+    let msg_id = msg_id.to_string();
+    let cli_msg_id = cli_msg_id.to_string();
+    rt.spawn(async move {
+        if let Err(e) = bot
+            .undo_message(&thread_id, &cli_msg_id, &msg_id, true)
+            .await
+        {
+            eprintln!("[game] dong ho: thu hoi tin {msg_id} loi: {e}");
+        }
+    });
+}
+
+/// Bàn còn đúng trạng thái cho ticker không (bàn khác / đã hủy / đã
+/// sang ván thì dừng — cùng mẫu chống timer cũ của các timer game).
+fn clock_stale(
+    thread_id: &str,
+    game: ClockGame,
+    kind: ClockKind,
+    deadline_ms: u64,
+    room_id: &str,
+) -> bool {
+    let g = lock_recover(games());
+    match game {
+        ClockGame::Sam => match g.sam.get(thread_id) {
+            Some(room) => {
+                room.id != room_id
+                    || match kind {
+                        ClockKind::Start => room.start_countdown_at_ms != Some(deadline_ms),
+                        ClockKind::Lobby => room.status != games::sam::RoomStatus::Waiting,
+                    }
+            }
+            None => true,
+        },
+        ClockGame::Tlmn => match g.tlmn.get(thread_id) {
+            Some(room) => {
+                room.id != room_id
+                    || match kind {
+                        ClockKind::Start => room.start_countdown_at_ms != Some(deadline_ms),
+                        ClockKind::Lobby => room.status != games::tlmn::RoomStatus::Waiting,
+                    }
+            }
+            None => true,
+        },
+    }
+}
+
+/// Spawn ticker reaction đồng hồ cho 1 lần đếm ngược / sảnh chờ.
+/// - `started_at_ms`: lúc hiệu ứng được áp (trước khi tin đếm ngược
+///   được gửi đi — ticker chờ echo của tin đó về registry rồi mới tick).
+/// - `deadline_ms`: lúc hết giờ (ticker dừng trước đó).
+/// - `room_id`: mã bàn lúc spawn (bàn khác thay vào thì dừng).
+/// Ticker chỉ react — thu hồi do timer hết giờ (countdown/lobby) làm.
+fn spawn_clock_ticker(
+    thread_id: String,
+    game: ClockGame,
+    kind: ClockKind,
+    room_id: String,
+    started_at_ms: u64,
+    deadline_ms: u64,
+) {
+    std::thread::spawn(move || {
+        // Chờ echo tin đếm ngược về registry (tối đa 5s): tin gửi xong
+        // mới có msgId/cliMsgId thật để react.
+        let mut target: Option<(String, String)> = None;
+        for _ in 0..10 {
+            if let Some(t) = clock_target(&thread_id, started_at_ms) {
+                target = Some(t);
+                break;
+            }
+            if now_ms() >= deadline_ms {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let Some((msg_id, cli_msg_id)) = target else {
+            return;
+        };
+        let interval = kind.tick_ms();
+        let mut tick: u64 = 0;
+        loop {
+            if tick >= CLOCK_MAX_TICKS {
+                return;
+            }
+            let now = now_ms();
+            if now >= deadline_ms {
+                return;
+            }
+            if clock_stale(&thread_id, game, kind, deadline_ms, &room_id) {
+                return;
+            }
+            let icon = match kind {
+                ClockKind::Start => start_clock_face(deadline_ms.saturating_sub(now)),
+                ClockKind::Lobby => lobby_clock_face(tick as usize),
+            };
+            fire_clock_reaction(&thread_id, &msg_id, &cli_msg_id, icon);
+            tick += 1;
+            if tick >= CLOCK_MAX_TICKS {
+                return;
+            }
+            let remaining = deadline_ms.saturating_sub(now_ms());
+            if remaining == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(interval.min(remaining)));
+        }
+    });
+}
+
 // ── Hẹn giờ game (lỗi 1) ────────────────────────────────────────────
 //
 // Mỗi timer là 1 thread nền (`std::thread`, không cần feature
@@ -983,7 +1184,14 @@ fn spawn_sam_countdown_timer(thread_id: String, deadline_ms: u64) {
             (Some(r), true) => Some(sam_cmd::sam_canvas_spec(r, "table", "")),
             _ => None,
         };
-        deliver_or_queue(&thread_id, out.joined_text(), group_spec, Vec::new(), dms);
+                // Hết đếm ngược: thu hồi tin start (user chốt: hết giờ tự thu hồi).
+        if let Some((msg_id, cli_msg_id)) = clock_target(
+            &thread_id,
+            deadline_ms.saturating_sub(SAM_START_COUNTDOWN_MS),
+        ) {
+            recall_clock_target(&thread_id, &msg_id, &cli_msg_id);
+        }
+deliver_or_queue(&thread_id, out.joined_text(), group_spec, Vec::new(), dms);
     });
 }
 
@@ -1001,7 +1209,14 @@ fn spawn_sam_lobby_timer(thread_id: String, ticket: games::sam::SamLobbyTicket) 
         if out.replies.is_empty() {
             return;
         }
-        deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new());
+                // Hết sảnh chờ: thu hồi card bàn trước khi báo (JS `recallRoomCards`).
+        if let Some((msg_id, cli_msg_id)) = clock_target(
+            &thread_id,
+            ticket.deadline_ms.saturating_sub(SAM_LOBBY_TIMEOUT_MS),
+        ) {
+            recall_clock_target(&thread_id, &msg_id, &cli_msg_id);
+        }
+deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new());
     });
 }
 
@@ -1176,7 +1391,14 @@ fn spawn_tlmn_countdown_timer(thread_id: String, deadline_ms: u64) {
             }
             _ => None,
         };
-        deliver_or_queue(&thread_id, group_text, group_spec, group_mentions, dms);
+                // Hết đếm ngược: thu hồi tin start (user chốt: hết giờ tự thu hồi).
+        if let Some((msg_id, cli_msg_id)) = clock_target(
+            &thread_id,
+            deadline_ms.saturating_sub(TLMN_START_COUNTDOWN_MS),
+        ) {
+            recall_clock_target(&thread_id, &msg_id, &cli_msg_id);
+        }
+deliver_or_queue(&thread_id, group_text, group_spec, group_mentions, dms);
     });
 }
 
@@ -1194,7 +1416,14 @@ fn spawn_tlmn_lobby_timer(thread_id: String, ticket: games::tlmn::TlmnLobbyTicke
         if out.replies.is_empty() {
             return;
         }
-        deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new());
+                // Hết sảnh chờ: thu hồi card bàn trước khi báo (JS `recallRoomCards`).
+        if let Some((msg_id, cli_msg_id)) = clock_target(
+            &thread_id,
+            ticket.deadline_ms.saturating_sub(TLMN_LOBBY_TIMEOUT_MS),
+        ) {
+            recall_clock_target(&thread_id, &msg_id, &cli_msg_id);
+        }
+deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new());
     });
 }
 
@@ -1796,9 +2025,29 @@ async fn sam_apply_effects(
             }
             sam_cmd::SamEffect::ScheduleCountdown { deadline_ms } => {
                 spawn_sam_countdown_timer(ctx.thread_id.to_string(), *deadline_ms);
+                // Reaction đồng hồ đếm ngược start (user chốt 2026-11-27
+                // ~18:59): tick 1s như JS, hết 10s timer thu hồi tin start.
+                spawn_clock_ticker(
+                    ctx.thread_id.to_string(),
+                    ClockGame::Sam,
+                    ClockKind::Start,
+                    room.map(|r| r.id.clone()).unwrap_or_default(),
+                    now_ms(),
+                    *deadline_ms,
+                );
             }
             sam_cmd::SamEffect::ScheduleLobby(ticket) => {
                 spawn_sam_lobby_timer(ctx.thread_id.to_string(), *ticket);
+                // Reaction đồng hồ sảnh chờ: tick 10s đúng spec user,
+                // hết 5 phút timer thu hồi card bàn.
+                spawn_clock_ticker(
+                    ctx.thread_id.to_string(),
+                    ClockGame::Sam,
+                    ClockKind::Lobby,
+                    room.map(|r| r.id.clone()).unwrap_or_default(),
+                    now_ms(),
+                    ticket.deadline_ms,
+                );
             }
             sam_cmd::SamEffect::CancelTurn => {}
         }
@@ -1986,9 +2235,29 @@ async fn tlmn_apply_effects(
             }
             tlmn_cmd::TlmnEffect::ScheduleCountdown { deadline_ms } => {
                 spawn_tlmn_countdown_timer(ctx.thread_id.to_string(), *deadline_ms);
+                // Reaction đồng hồ đếm ngược start (user chốt 2026-11-27
+                // ~18:59): tick 1s như JS, hết 10s timer thu hồi tin start.
+                spawn_clock_ticker(
+                    ctx.thread_id.to_string(),
+                    ClockGame::Tlmn,
+                    ClockKind::Start,
+                    room.map(|r| r.id.clone()).unwrap_or_default(),
+                    now_ms(),
+                    *deadline_ms,
+                );
             }
             tlmn_cmd::TlmnEffect::ScheduleLobby(ticket) => {
                 spawn_tlmn_lobby_timer(ctx.thread_id.to_string(), *ticket);
+                // Reaction đồng hồ sảnh chờ: tick 10s đúng spec user,
+                // hết 60s timer thu hồi card bàn.
+                spawn_clock_ticker(
+                    ctx.thread_id.to_string(),
+                    ClockGame::Tlmn,
+                    ClockKind::Lobby,
+                    room.map(|r| r.id.clone()).unwrap_or_default(),
+                    now_ms(),
+                    ticket.deadline_ms,
+                );
             }
             tlmn_cmd::TlmnEffect::CancelTurn => {}
             // SetGameEnabled: adapter đã lưu cờ vào ThreadData ở đường
