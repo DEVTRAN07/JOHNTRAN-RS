@@ -291,6 +291,39 @@ fn tag_caller_reply(reply: Reply, uid_from: &str, display_name: &str) -> Reply {
                 merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
             Reply::AttachmentWithMentions { text, file, mentions }
         }
+        Reply::AttachmentRecall { text, file, recall_secs } => {
+            // tb 1 của /style: thẻ tự hủy — tag như Attachment, giữ số
+            // giây để listen.rs hẹn thu hồi sau khi gửi.
+            if text.starts_with(&tag) {
+                Reply::AttachmentRecall {
+                    text: insert_johntran(&text, &tag).unwrap_or(text),
+                    file,
+                    recall_secs,
+                }
+            } else {
+                let tagged = if text.trim().is_empty() {
+                    format!("{tag}\nJOHNTRAN")
+                } else {
+                    format!("{tag}\nJOHNTRAN\n{text}")
+                };
+                Reply::AttachmentWithMentionsRecall {
+                    text: tagged,
+                    file,
+                    mentions: vec![caller],
+                    recall_secs,
+                }
+            }
+        }
+        Reply::AttachmentWithMentionsRecall {
+            text,
+            file,
+            mentions,
+            recall_secs,
+        } => {
+            let (text, mentions) =
+                merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
+            Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs }
+        }
         Reply::Voice { text, file, mentions } => {
             if text.trim().is_empty() && !mentions.iter().any(|m| m.uid == uid_from) {
                 // /getvoice: text rỗng → chỉ gửi tin tag trần rồi voice
@@ -649,6 +682,96 @@ async fn send_reply(
                 }
             }
         }
+        Reply::AttachmentRecall { text, file, .. } => {
+            // Như Attachment, nhưng caller (sau send_reply) hẹn thu hồi
+            // sau `recall_secs` giây (tb 1 của /style tự hủy 8s) thay vì
+            // auto-recall chung — số giây đọc ở caller, arm này chỉ gửi.
+            let path = file.to_string_lossy().to_string();
+            let r = tokio::time::timeout(
+                ATTACH_SEND_TIMEOUT,
+                api_timed(
+                    "sendAttachment",
+                    bot.send_attachment_with_caption_track(
+                        &job.thread_id,
+                        &path,
+                        &text,
+                        &[],
+                        job.is_group,
+                    ),
+                ),
+            )
+            .await;
+            match r {
+                Ok(Ok(ids)) => (true, Some(ids)),
+                Ok(Err(e)) => {
+                    println!("[send] gửi file lỗi: {e}");
+                    panel.note_send_error();
+                    shared_metrics().record_error();
+                    report_attach_failure(bot, panel, job, &e).await;
+                    (false, None)
+                }
+                Err(_) => {
+                    println!("[send] gửi file lỗi: quá 150 giây");
+                    panel.note_send_error();
+                    shared_metrics().record_error();
+                    report_attach_failure(
+                        bot,
+                        panel,
+                        job,
+                        "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
+                    )
+                    .await;
+                    (false, None)
+                }
+            }
+        }
+        Reply::AttachmentWithMentionsRecall {
+            text,
+            file,
+            mentions,
+            ..
+        } => {
+            // Như AttachmentWithMentions, nhưng caller hẹn thu hồi sau
+            // `recall_secs` giây (tb 1 của /style tự hủy 8s).
+            let path = file.to_string_lossy().to_string();
+            let r = tokio::time::timeout(
+                ATTACH_SEND_TIMEOUT,
+                api_timed(
+                    "sendAttachment",
+                    bot.send_attachment_with_caption_track(
+                        &job.thread_id,
+                        &path,
+                        &text,
+                        &mentions,
+                        job.is_group,
+                    ),
+                ),
+            )
+            .await;
+            match r {
+                Ok(Ok(ids)) => (true, Some(ids)),
+                Ok(Err(e)) => {
+                    println!("[send] gửi file lỗi: {e}");
+                    panel.note_send_error();
+                    shared_metrics().record_error();
+                    report_attach_failure(bot, panel, job, &e).await;
+                    (false, None)
+                }
+                Err(_) => {
+                    println!("[send] gửi file lỗi: quá 150 giây");
+                    panel.note_send_error();
+                    shared_metrics().record_error();
+                    report_attach_failure(
+                        bot,
+                        panel,
+                        job,
+                        "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
+                    )
+                    .await;
+                    (false, None)
+                }
+            }
+        }
         Reply::Voice { text, file, mentions } => {
             // Voice note: text gửi trước kèm mention người gọi (đã gắn ở
             // tag_caller_reply), file .aac đi qua upload + send_voice
@@ -832,7 +955,32 @@ fn schedule_auto_recall(
     cmd_msg_id: Option<String>,
     cmd_cli_msg_id: Option<String>,
 ) {
-    let secs = auto_recall_secs();
+    schedule_recall_after(
+        bot,
+        thread_id,
+        is_group,
+        msg_id,
+        cli_msg_id,
+        cmd_msg_id,
+        cmd_cli_msg_id,
+        auto_recall_secs(),
+    );
+}
+
+/// Hẹn thu hồi 1 tin bot đã gửi sau `secs` giây (dùng id tin đã gửi).
+/// tb 1 của /style gọi với secs = 8 (thẻ RTF tự hủy 8s — user chốt
+/// 2026-11-27 ~21:47); auto-recall chung gọi qua `schedule_auto_recall`
+/// với số giây từ env `JT_AUTO_RECALL_SECS` (mặc định 60).
+fn schedule_recall_after(
+    bot: &Arc<ZaloBot>,
+    thread_id: &str,
+    is_group: bool,
+    msg_id: i64,
+    cli_msg_id: i64,
+    cmd_msg_id: Option<String>,
+    cmd_cli_msg_id: Option<String>,
+    secs: u64,
+) {
     if secs == 0 || msg_id <= 0 || cli_msg_id <= 0 {
         return;
     }
@@ -1027,12 +1175,38 @@ fn spawn_thread_worker(
                     } else {
                         reply
                     };
+                    // tb 1 của /style: thẻ tự hủy sau N giây (mặc định 8s)
+                    // — ưu tiên hẹn riêng, không dùng auto-recall chung.
+                    // Đọc trước khi `reply` move vào send_reply.
+                    let recall_override = match &reply {
+                        Reply::AttachmentRecall { recall_secs, .. }
+                        | Reply::AttachmentWithMentionsRecall { recall_secs, .. } => {
+                            Some(*recall_secs)
+                        }
+                        _ => None,
+                    };
                     // Gửi qua send_reply (bản _track) để lấy id tin đã
                     // gửi, rồi hẹn tự thu hồi (tính năng nhánh).
                     let (send_ok, sent_ids) =
                         send_reply(&bot2, &panel2, &job, reply).await;
                     let armed_recall = if let Some((mid, cid)) = sent_ids {
-                        if auto_recall_secs() > 0 && mid > 0 && cid > 0 {
+                        if let Some(secs) = recall_override {
+                            if secs > 0 && mid > 0 && cid > 0 {
+                                schedule_recall_after(
+                                    &bot2,
+                                    &job.thread_id,
+                                    job.is_group,
+                                    mid,
+                                    cid,
+                                    job.msg_id.clone(),
+                                    job.cli_msg_id.clone(),
+                                    secs,
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        } else if auto_recall_secs() > 0 && mid > 0 && cid > 0 {
                             schedule_auto_recall(
                                 &bot2,
                                 &job.thread_id,

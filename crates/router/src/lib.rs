@@ -63,6 +63,24 @@ pub enum Reply {
         files: Vec<PathBuf>,
         mentions: Vec<SendMention>,
     },
+    /// File ảnh kèm caption, tự thu hồi sau `recall_secs` giây (tb 1 của
+    /// /style: thẻ RTF tự hủy 8s — user chốt 2026-11-27 ~21:47).
+    /// listen.rs hẹn `undo_message` sau khi gửi xong (dùng id tin đã
+    /// gửi); tag @người gọi gắn ở listen.rs → thành
+    /// `AttachmentWithMentionsRecall` trước khi gửi.
+    AttachmentRecall {
+        text: String,
+        file: PathBuf,
+        recall_secs: u64,
+    },
+    /// Như `AttachmentRecall` nhưng đã gắn mentions (listen.rs chuyển từ
+    /// `AttachmentRecall` khi thêm tag @người gọi).
+    AttachmentWithMentionsRecall {
+        text: String,
+        file: PathBuf,
+        mentions: Vec<SendMention>,
+        recall_secs: u64,
+    },
     /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
     /// (+ upload_voice_url), không gửi như file đính kèm như trước.
     /// `mentions`: mention người gọi do listen.rs gắn (tag G1–G2, quy tắc
@@ -471,7 +489,7 @@ fn format_plays_short(plays: i64) -> String {
 /// tra từ `plugins/commands/*.js` (bản JS cuối, commit c3e94d38^):
 /// status 8, stats/topchat/lyric/noi/spam/spamsticker/scl 5, card 5,
 /// ask 5 (lệnh mới — gọi API AI, không cho spam), jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
-/// autosend/cmd/girl/hon/id/reloadconfig/restart/theme/vdgirl/welcome
+/// autosend/cmd/girl/hon/id/reloadconfig/restart/theme/vdgirl/welcome/style
 /// 2, bot + 22 toggle anti 1, getvd/getvoice/infofb/tiktok 10,
 /// update 30, menu/caro/noitu/sam/tlmn/stk 0.
 fn command_cooldown_secs(cmd: &str) -> u64 {
@@ -486,7 +504,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
-        | "welcome" | "gif" | "pin" | "meme" | "afk" => 2,
+        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -1629,6 +1647,13 @@ impl Router {
                 }
                 cmd_reply_to_reply(commands::themecmd::run_theme(&ctx).await)
             }
+            // /style — chọn mẫu menu + mẫu tb theo nhóm
+            // (stylecmd::run_style). KHÔNG chặn role ở đây như /theme:
+            // câu báo không có quyền phải format theo mẫu tb đang chọn
+            // của nhóm nên `run_style` tự kiểm tra owner/admin và trả
+            // câu chặn đã format (router chặn trước sẽ ra ROLE_DENIED
+            // trơn). Không có alias (lệnh mới, không có trong JS cũ).
+            "style" => cmd_reply_to_reply(commands::stylecmd::run_style(&ctx).await),
             // /welcome — xem / bật tắt chào mừng (syscmds::run_welcome).
             // /topchat — bảng xếp hạng nhắn nhiều nhất hôm nay.
             // Flush đếm chờ TRƯỚC khi đọc ThreadData (khớp JS
@@ -5877,6 +5902,15 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
             file,
             mentions,
         },
+        commands::CmdReply::AttachmentRecall {
+            text,
+            file,
+            recall_secs,
+        } => Reply::AttachmentRecall {
+            text,
+            file,
+            recall_secs,
+        },
         // Voice (AAC): giữ nguyên dạng voice để listen.rs gửi qua
         // ZaloBot::send_voice (upload_voice_url + send_voice đã có
         // trong zalo) thay vì gửi như file đính kèm.
@@ -6524,6 +6558,29 @@ mod tests {
     }
 
     #[test]
+    fn cmd_reply_attachment_recall_map_sang_reply_recall() {
+        // tb 1 của /style: thẻ RTF tự hủy 8s — CmdReply mang số giây,
+        // router chuyển nguyên sang Reply để listen.rs hẹn thu hồi.
+        let r = cmd_reply_to_reply(commands::CmdReply::AttachmentRecall {
+            text: "x".to_string(),
+            file: std::path::PathBuf::from("/tmp/tb1.png"),
+            recall_secs: 8,
+        });
+        match r {
+            Reply::AttachmentRecall {
+                text,
+                file,
+                recall_secs,
+            } => {
+                assert_eq!(text, "x");
+                assert_eq!(file, std::path::PathBuf::from("/tmp/tb1.png"));
+                assert_eq!(recall_secs, 8);
+            }
+            _ => panic!("AttachmentRecall phải map sang Reply::AttachmentRecall"),
+        }
+    }
+
+    #[test]
     fn tag_reply_with_sender_gan_mention_that_nguoi_goi() {
         // Thẻ caption rỗng (thẻ AFK) → caption "@tên" + mention thật.
         let file = PathBuf::from("/tmp/jt-card-test.png");
@@ -6712,8 +6769,16 @@ mod tests {
         assert_eq!(resolve_alias("tiktok"), "tiktok");
         assert_eq!(resolve_alias("status"), "status");
         assert_eq!(resolve_alias("menu"), "menu");
+        // /style là lệnh mới (không có trong JS cũ): không có alias.
+        assert_eq!(resolve_alias("style"), "style");
         assert_eq!(resolve_alias(""), "");
         assert_eq!(resolve_alias("lenhkhongco"), "lenhkhongco");
+    }
+
+    #[test]
+    fn style_cooldown_2s_nhu_theme() {
+        assert_eq!(command_cooldown_secs("style"), 2);
+        assert_eq!(command_cooldown_secs("theme"), 2);
     }
 
     /// Chốt bật/tắt bot (JS: nhóm mặc định TẮT): nhóm chưa có cờ

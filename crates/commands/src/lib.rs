@@ -18,6 +18,7 @@ pub mod metrics;
 pub mod music;
 pub mod newcmds;
 pub mod sent_registry;
+pub mod stylecmd;
 pub mod syscmds;
 pub mod system;
 pub mod themecmd;
@@ -685,6 +686,15 @@ pub enum CmdReply {
         text: String,
         file: std::path::PathBuf,
         mentions: Vec<zalo::SendMention>,
+    },
+    /// File ảnh kèm caption, tự thu hồi sau `recall_secs` giây (tb 1 của
+    /// /style: thẻ RTF tự hủy 8s — user chốt 2026-11-27 ~21:47).
+    /// Router chuyển sang `Reply::AttachmentRecall` (listen.rs hẹn
+    /// `undo_message` sau khi gửi xong, dùng id tin đã gửi).
+    AttachmentRecall {
+        text: String,
+        file: std::path::PathBuf,
+        recall_secs: u64,
     },
     /// File voice (AAC, chuẩn voice Zalo — JS gửi qua api.sendVoice).
     /// Router chuyển sang Reply: hiện tại router map Voice → Attachment

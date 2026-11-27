@@ -576,6 +576,16 @@ pub fn menu_caption(requester_name: &str, role: &str) -> String {
     )
 }
 
+/// Nhét mẫu menu của nhóm vào spec menu — worker canvas (`render.rs`,
+/// `render_menu_grid`) đọc field `"menuStyle"` (1–6, mặc định 1) để chọn
+/// 1 trong 6 mẫu vẽ. Số ngoài khoảng → clamp về 1 (Aurora hiện tại).
+/// `run_menu` gọi hàm này sau `menu_spec` để chữ ký `menu_spec` (đã chốt
+/// trên main) không đổi.
+pub fn with_menu_style(mut spec: Value, menu_style: u8) -> Value {
+    spec["menuStyle"] = json!(canvas::style_picker::clamp_menu_style(menu_style));
+    spec
+}
+
 /// Spec JSON cho renderer menu — đúng shape JS đưa cho
 /// `renderCanvas("menu", {...})` trong `menu.js` và đúng shape
 /// `renderMenuGrid` trong `core/canvas/menu.js` (thiết kế mới) đọc:
@@ -655,7 +665,7 @@ pub async fn run_menu(
     };
     let role = requester_role(ctx.uid_from, ctx.config);
     let caption = menu_caption(requester_name, role);
-    let spec = menu_spec(
+    let mut spec = menu_spec(
         requester_name,
         requester_avatar_url,
         requester_avatar_path,
@@ -664,6 +674,13 @@ pub async fn run_menu(
         groups,
         total_commands,
     );
+    // /style: menu vẽ theo mẫu nhóm đã chọn (mặc định 1 = Aurora hiện tại
+    // khi nhóm chưa chọn gì); worker canvas đọc `spec["menuStyle"]`.
+    let style = crate::stylecmd::read_group_style(
+        &crate::stylecmd::style_dir(),
+        ctx.thread_id,
+    );
+    spec = with_menu_style(spec, style.menu_style);
     match render_png_temp("menu", ctx.thread_id, spec).await {
         Ok(path) => CmdReply::Attachment {
             text: caption,
@@ -2322,6 +2339,23 @@ mod tests {
         let caption = menu_caption("An", "user");
         assert!(caption.starts_with("@An\n🤖 Chào bạn!"));
         assert!(caption.contains("Bạn muốn khám phá tính năng nào?"));
+    }
+
+    #[test]
+    fn with_menu_style_nhét_menu_style_vao_spec() {
+        let groups: Vec<MenuGroup> = vec![];
+        let spec = menu_spec("JOHNTRAN", "", "", "4.0.0", "/", &groups, 0);
+        // menu_spec gốc KHÔNG có menuStyle (chữ ký đã chốt trên main).
+        assert!(spec.get("menuStyle").is_none());
+        // run_menu nhét qua with_menu_style: giữ nguyên các field khác.
+        let spec = with_menu_style(spec, 5);
+        assert_eq!(spec["menuStyle"], 5);
+        assert_eq!(spec["type"], "menu");
+        // Số ngoài khoảng → clamp về 1 (Aurora hiện tại).
+        let spec = with_menu_style(menu_spec("JOHNTRAN", "", "", "4.0.0", "/", &groups, 0), 9);
+        assert_eq!(spec["menuStyle"], 1);
+        let spec = with_menu_style(menu_spec("JOHNTRAN", "", "", "4.0.0", "/", &groups, 0), 0);
+        assert_eq!(spec["menuStyle"], 1);
     }
 
     #[test]
