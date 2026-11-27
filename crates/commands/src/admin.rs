@@ -725,7 +725,7 @@ pub struct CommandMeta {
     pub usage: &'static str,
 }
 
-/// Toàn bộ 68 lệnh của bot, sắp theo tên (a→z).
+/// Toàn bộ 69 lệnh của bot, sắp theo tên (a→z).
 pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     CommandMeta {
         name: "adc",
@@ -969,6 +969,15 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         category: "Anti",
         description: "Chặn từ ngữ bị cấm",
         usage: "antiword [on/off]",
+    },
+    CommandMeta {
+        name: "ask",
+        aliases: &[],
+        version: "1.0.0",
+        role: 0,
+        category: "AI",
+        description: "Chat với AI (GPT + Gemini đua song song, model nhanh nhất trả lời)",
+        usage: "ask <câu hỏi>",
     },
     CommandMeta {
         name: "autodown",
@@ -1704,10 +1713,9 @@ pub fn cmd_help_text() -> String {
 }
 
 /// Bản Rust biên dịch sẵn nên KHÔNG nạp/gỡ lệnh lúc chạy như JS.
-/// load/reload/unload trả lời rõ ràng và trỏ sang /update — đường
-/// thay thế chính thức (pull code mới + build lại + restart) — thay
-/// vì giả vờ thành công. Các bước kiểm tra (tên hợp lệ, lệnh có tồn
-/// tại) giữ đúng thứ tự và câu chữ của JS.
+/// load/reload/unload trả lời rõ ràng như vậy thay vì giả vờ thành
+/// công. Các bước kiểm tra (tên hợp lệ, lệnh có tồn tại) giữ đúng
+/// thứ tự và câu chữ của JS.
 pub fn cmd_not_supported_text() -> String {
     "Bản Rust biên dịch sẵn nên không hỗ trợ nạp/gỡ lệnh lúc chạy. Dùng /update (hoặc /up, /capnhat) để bot tự pull code mới, build lại và restart."
         .to_string()
@@ -2558,8 +2566,8 @@ mod cmd_events_admin_tests {
     // --- registry ---
 
     #[test]
-    fn registry_du_68_lenh_va_tim_dung() {
-        assert_eq!(COMMAND_REGISTRY.len(), 68);
+    fn registry_du_69_lenh_va_tim_dung() {
+        assert_eq!(COMMAND_REGISTRY.len(), 69);
         let names: Vec<&str> = COMMAND_REGISTRY.iter().map(|c| c.name).collect();
         let mut sorted = names.clone();
         sorted.sort();
@@ -2576,6 +2584,9 @@ mod cmd_events_admin_tests {
         // scl/stk là 2 lệnh đặc biệt không có config chuẩn.
         assert_eq!(find_command("scl").unwrap().category, "Nhạc");
         assert_eq!(find_command("stk").unwrap().version, "2.0.0");
+        // /ask: tìm được, role 0, nhóm menu "hidden" (category AI như /noi).
+        assert_eq!(find_command("ask").unwrap().role, 0);
+        assert_eq!(find_command("ask").unwrap().category, "AI");
     }
 
     #[test]
@@ -2614,6 +2625,10 @@ mod cmd_events_admin_tests {
             Some("hidden")
         );
         assert_eq!(
+            menu_group_for_command(find_command("ask").unwrap()),
+            Some("hidden")
+        );
+        assert_eq!(
             menu_group_for_command(find_command("afk").unwrap()),
             Some("public")
         );
@@ -2636,14 +2651,14 @@ mod cmd_events_admin_tests {
     }
 
     #[test]
-    fn collect_menu_groups_admin_thay_du_67_lenh() {
-        // 68 lệnh trừ "menu" (menuGroupForCommand trả null) = 67.
+    fn collect_menu_groups_admin_thay_du_68_lenh() {
+        // 69 lệnh trừ "menu" (menuGroupForCommand trả null) = 68.
         // LƯU Ý: ảnh menu thật của user hiện 64 lệnh, ADMIN 9 — bản
         // fallback JS cho ADMIN 8; chênh 1 lệnh này cần đối chiếu với
         // native core (menu_group_build_index) khi có điều kiện.
         let groups = collect_menu_groups(true, false);
         let total: usize = groups.iter().map(|g| g.count).sum();
-        assert_eq!(total, 67);
+        assert_eq!(total, 68);
         let count = |slug: &str| {
             groups
                 .iter()
@@ -2660,12 +2675,12 @@ mod cmd_events_admin_tests {
         assert_eq!(count("manager"), 3);
         assert_eq!(count("admin"), 8);
         assert_eq!(count("bot"), 6);
-        assert_eq!(count("hidden"), 7);
+        assert_eq!(count("hidden"), 8);
         assert_eq!(count("test"), 0);
         // Người thường chỉ thấy lệnh role 0.
         let pub_groups = collect_menu_groups(false, false);
         let pub_total: usize = pub_groups.iter().map(|g| g.count).sum();
-        assert!(pub_total < 67);
+        assert!(pub_total < 68);
         assert!(pub_groups.iter().all(|g| g
             .commands
             .iter()
@@ -2678,14 +2693,14 @@ mod cmd_events_admin_tests {
         assert!(text.starts_with("JOHNTRAN · COMMAND CENTER\n"));
         assert!(text.contains("📂 Anti · 24 lệnh · /anti"));
         assert!(text.contains("📂 Bot · 6 lệnh · /bot"));
-        assert!(text.ends_with("Tổng: 67 lệnh"));
+        assert!(text.ends_with("Tổng: 68 lệnh"));
     }
 
     #[test]
     fn cmd_folders_text_dung_format_js() {
         let text = cmd_folders_text("/", "JOHNTRAN", "4.0.0", true, false);
         assert!(text.contains("╭━━━〔 JOHNTRAN · TOÀN BỘ LỆNH 〕━━━╮"));
-        assert!(text.contains("│ 11 thư mục · 68 lệnh"));
+        assert!(text.contains("│ 11 thư mục · 69 lệnh"));
         assert!(text.contains("│ 〔🎵 Nhạc · 2〕"));
         assert!(text.contains(
             "│   • /scl <từ khóa | số thứ tự | next> — Tìm và tải nhạc từ SoundCloud"
@@ -2716,7 +2731,7 @@ mod cmd_events_admin_tests {
     fn cmd_step_cac_nhanh() {
         // list / folders / info / help.
         match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "4.0.0", true, false) {
-            AdminStep::Reply(t) => assert!(t.contains("Tổng: 67 lệnh")),
+            AdminStep::Reply(t) => assert!(t.contains("Tổng: 68 lệnh")),
             other => panic!("sai bước: {other:?}"),
         }
         match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "4.0.0", true, false) {
@@ -2727,8 +2742,8 @@ mod cmd_events_admin_tests {
             AdminStep::Reply(t) => assert!(t.contains("COMMAND CENTER")),
             other => panic!("sai bước: {other:?}"),
         }
-        // load/reload/unload: kiểm tra guard đúng JS, cuối cùng trỏ
-        // sang /update (đường thay thế chính thức).
+        // load/reload/unload: kiểm tra guard đúng JS, cuối cùng báo
+        // không hỗ trợ nạp/gỡ lúc chạy trong bản Rust — trỏ sang /update.
         match cmd_step(
             &args(&["load", "status"]),
             "/",

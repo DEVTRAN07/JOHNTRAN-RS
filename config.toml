@@ -129,9 +129,20 @@ facebook_access_token = "" # token Graph API (lấy ở developers.facebook.com)
 # --- Tiện ích ---
 dpaste_url = "https://dpaste.com/api/v2/" # paste text trực tuyến (adc)
 
-# ===== ĐỌC GIỌNG NÓI (/noi — Google TTS miễn phí) =====
+# ===== ĐỌC GIỌNG NÓI (/noi — Google TTS miễn phí) + CHAT AI (/ask) =====
 [ai]
 tts_enabled = true # bật lệnh /noi đọc giọng nói bằng Google TTS (miễn phí)
+# /ask — chat với AI (GPT + Gemini đua song song, model nhanh nhất thắng).
+# KEY KHÔNG GHI VÀO FILE NÀY — ghi vào file .env cạnh config.toml
+# (OPENAI_API_KEY, GEMINI_API_KEY), file .env đã bị chặn commit.
+# Ghi key vào đây sẽ bị bot BỎ QUA (không đọc) để khỏi lộ lên GitHub.
+openai_model = "gpt-4o-mini" # model GPT mặc định cho /ask (đổi qua env OPENAI_MODEL)
+gemini_model = "gemini-3-flash" # model Gemini Flash hiện hành cho /ask (đổi qua env GEMINI_MODEL, vd gemini-3.8-flash)
+openai_base_url = "https://api.openai.com/v1" # base URL chuẩn OpenAI (đổi qua env OPENAI_BASE_URL)
+timeout_ms = 20000 # timeout mỗi lần gọi AI cho /ask (ms) — phải < 25s (giới hạn lệnh của router)
+# system_prompt: mặc định đã có sẵn trong code (bản user chốt 2026-11-27).
+# Muốn đổi thì thêm 1 dòng ai.system_prompt = "..." ở đây (dùng \n để
+# xuống dòng) hoặc env ASK_SYSTEM_PROMPT — không cần build lại.
 
 # ===== CANVAS (ảnh menu/thẻ/nhạc) =====
 [canvas]

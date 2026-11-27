@@ -3,7 +3,7 @@
 Bot chat cho Zalo. Viết hoàn toàn bằng Rust, không còn code JavaScript.
 Người dùng nhắn lệnh trong nhóm Zalo, bot trả lời ngay.
 
-- **64 lệnh**, chia 10 nhóm. Gõ `/menu` trong nhóm để xem đủ.
+- **69 lệnh**, chia 10 nhóm. Gõ `/menu` trong nhóm để xem đủ.
 - **Phiên bản bot: 4.0.0.** Tiền tố lệnh mặc định là `/`.
 - **Mục tiêu tốc độ:** mọi lệnh trả lời dưới 1 giây.
 

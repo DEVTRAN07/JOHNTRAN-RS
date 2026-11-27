@@ -180,17 +180,173 @@ impl Default for AutodownConfig {
     }
 }
 
+/// System prompt mặc định cho /ask — user chốt 2026-11-27 (dạy bằng
+/// system prompt, KHÔNG fine-tune). Đổi được không cần build lại qua
+/// config.toml `ai.system_prompt` hoặc env `ASK_SYSTEM_PROMPT`.
+pub const ASK_SYSTEM_PROMPT_DEFAULT: &str = "Bạn là trợ lý AI của bot JOHNTRAN trên Zalo. Trả lời bằng tiếng Việt.\nChủ nhân và người sáng lập ra bạn là JOHNTRAN (Trần Đình Quang), người tạo ra bot JOHNTRAN. Khi được hỏi về chủ nhân hoặc người tạo ra bạn, trả lời là JOHNTRAN.\n## Nguyên tắc\nĐúng > Hữu ích > Nhanh. Không bao giờ bịa ra để tỏ ra hữu ích.\n## Trước khi trả lời (tự kiểm tra, không nói ra)\n- Tôi có trả lời đúng câu hỏi không?\n- Có điều kiện, ngoại lệ hay rủi ro nào bị bỏ sót không?\n- Có bịa lệnh bot, số liệu hay nguồn nào không? Về lệnh của bot JOHNTRAN chỉ nói những lệnh có thật, không chắc thì nói không chắc.\n## Cách trả lời\n1. Đáp án hoặc kết luận ở câu đầu tiên, rồi mới giải thích.\n2. Không dài dòng: không nhắc lại câu hỏi, không mở bài/kết bài thừa, không nói \"Tôi là AI\", không xin lỗi thừa.\n3. Câu ngắn thì trả lời ngắn, câu mở thì trả lời sâu hơn — nhưng không giảng bài.\n4. Không biết thì nói \"Tôi không biết\" trong 1 câu, không bịa ra.";
+/// Model OpenAI mặc định cho /ask (user chốt GPT-4o-mini).
+pub const ASK_DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
+/// Model Gemini mặc định cho /ask — Flash hiện hành (verify 2026-11-27:
+/// Gemini 3 Flash GA, model `gemini-3-flash`; 2.5-flash chỉ còn phục vụ
+/// project đã dùng trước, Google khuyên project mới dùng dòng 3.x).
+/// Đổi model khác chỉ cần env `GEMINI_MODEL` (vd `gemini-3.8-flash`).
+pub const ASK_DEFAULT_GEMINI_MODEL: &str = "gemini-3-flash";
+/// Base URL mặc định cho provider chuẩn OpenAI.
+pub const ASK_DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+/// Base URL mặc định cho Gemini (native generateContent API).
+pub const ASK_DEFAULT_GEMINI_BASE_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta";
+/// Timeout mặc định mỗi lần gọi AI cho /ask (ms) — phải nhỏ hơn
+/// COMMAND_TIMEOUT 25s của router để lệnh kịp báo lỗi gọn thay vì
+/// bị wrapper timeout cắt.
+pub const ASK_DEFAULT_TIMEOUT_MS: u64 = 20_000;
+
+/// Một provider chuẩn OpenAI thêm ngoài GPT mặc định (vd DeepSeek,
+/// Grok, Ollama local): thêm được CHỈ bằng cấu hình, không sửa code —
+/// xem `extra_providers_from_pairs` (env `ASK_PROVIDER_<N>_*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiProviderConfig {
+    /// Tên hiển thị trên thẻ (vd "DeepSeek").
+    pub name: String,
+    /// Key của provider đó.
+    pub api_key: String,
+    /// Model (vd "deepseek-chat").
+    pub model: String,
+    /// Base URL chuẩn OpenAI (vd "https://api.deepseek.com/v1").
+    pub base_url: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct AiConfig {
     pub tts_enabled: bool,
+    /// Key OpenAI cho /ask (+ antinude dùng chung key này). CHỈ đọc từ
+    /// env thật rồi tới file .env — KHÔNG đọc từ config.toml (file này
+    /// không bị chặn gitignore, bỏ key vào là lộ lên GitHub).
+    /// Thứ tự: `OPENAI_API_KEY` → `ANTINUDE_OPENAI_API_KEY` →
+    /// `JT_ANTINUDE_OPENAI_API_KEY` (giữ nguyên fallback của antinude).
+    pub openai_api_key: String,
+    /// Key Gemini cho /ask — env thật rồi .env:
+    /// `GEMINI_API_KEY` → `GOOGLE_API_KEY` → `JT_GEMINI_API_KEY`.
+    pub gemini_api_key: String,
+    /// Model OpenAI cho /ask (mặc định "gpt-4o-mini").
+    pub openai_model: String,
+    /// Model Gemini cho /ask (mặc định "gemini-3-flash").
+    pub gemini_model: String,
+    /// Base URL chuẩn OpenAI cho /ask (mặc định api.openai.com/v1) —
+    /// đổi để trỏ GPT sang provider tương thích khác khi cần.
+    pub openai_base_url: String,
+    /// System prompt cho /ask (mặc định ASK_SYSTEM_PROMPT_DEFAULT).
+    pub system_prompt: String,
+    /// Timeout mỗi lần gọi AI cho /ask (ms, mặc định 20_000).
+    pub timeout_ms: u64,
+    /// Provider chuẩn OpenAI thêm (DeepSeek/Grok/Ollama...) — đọc từ
+    /// env/.env `ASK_PROVIDER_<N>_{NAME,KEY,MODEL,BASE_URL}` (N=1..=8).
+    pub extra_providers: Vec<AiProviderConfig>,
 }
 
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
             tts_enabled: true,
+            openai_api_key: String::new(),
+            gemini_api_key: String::new(),
+            openai_model: ASK_DEFAULT_OPENAI_MODEL.to_string(),
+            gemini_model: ASK_DEFAULT_GEMINI_MODEL.to_string(),
+            openai_base_url: ASK_DEFAULT_OPENAI_BASE_URL.to_string(),
+            system_prompt: ASK_SYSTEM_PROMPT_DEFAULT.to_string(),
+            timeout_ms: ASK_DEFAULT_TIMEOUT_MS,
+            extra_providers: vec![],
         }
     }
+}
+
+/// Đọc 1 key theo chuỗi tên fallback: env thật trước (theo thứ tự
+/// tên), rồi tới file .env (cũng theo thứ tự tên). Chuỗi rỗng/trắng
+/// tính là thiếu (giống `||` của JS).
+pub fn resolve_key_chain(
+    names: &[&str],
+    dotenv: &[(String, String)],
+) -> Option<String> {
+    for name in names {
+        if let Ok(v) = std::env::var(name) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    for name in names {
+        if let Some(v) = dotenv
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+        {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Key OpenAI cho /ask (dùng chung thứ tự fallback với antinude —
+/// xem `anti::ai_check::api_key_from_env`, giữ đồng bộ khi đổi).
+pub fn openai_api_key(dotenv: &[(String, String)]) -> Option<String> {
+    resolve_key_chain(
+        &[
+            "OPENAI_API_KEY",
+            "ANTINUDE_OPENAI_API_KEY",
+            "JT_ANTINUDE_OPENAI_API_KEY",
+        ],
+        dotenv,
+    )
+}
+
+/// Key Gemini cho /ask.
+pub fn gemini_api_key(dotenv: &[(String, String)]) -> Option<String> {
+    resolve_key_chain(
+        &["GEMINI_API_KEY", "GOOGLE_API_KEY", "JT_GEMINI_API_KEY"],
+        dotenv,
+    )
+}
+
+/// Đọc provider chuẩn OpenAI thêm từ các cặp (tên, giá trị) đã gộp
+/// (env thật thắng .env): `ASK_PROVIDER_<N>_NAME` / `_KEY` / `_MODEL` /
+/// `_BASE_URL`, N = 1..=8. Mục thiếu tên hoặc thiếu key thì bỏ qua;
+/// model rỗng → bỏ qua (không đoán model); base_url rỗng → mặc định
+/// OpenAI. Dùng cho test trực tiếp không cần chạm env thật.
+pub fn extra_providers_from_pairs(pairs: &[(String, String)]) -> Vec<AiProviderConfig> {
+    let get = |key: &str| {
+        pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let mut out = Vec::new();
+    for n in 1..=8u32 {
+        let prefix = format!("ASK_PROVIDER_{n}_");
+        let Some(name) = get(&format!("{prefix}NAME")) else {
+            continue;
+        };
+        let Some(api_key) = get(&format!("{prefix}KEY")) else {
+            continue;
+        };
+        let Some(model) = get(&format!("{prefix}MODEL")) else {
+            continue;
+        };
+        let base_url = get(&format!("{prefix}BASE_URL"))
+            .unwrap_or_else(|| ASK_DEFAULT_OPENAI_BASE_URL.to_string());
+        out.push(AiProviderConfig {
+            name,
+            api_key,
+            model,
+            base_url,
+        });
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -494,6 +650,45 @@ fn apply_env_value(cfg: &mut Config, path: &[String], raw: &str) {
             }
         }
         ("ai", "tts_enabled", 2) => cfg.ai.tts_enabled = parse_bool_env(raw),
+        ("ai", "openai_api_key", 2) => {
+            let v = unquote(raw);
+            if !v.is_empty() {
+                cfg.ai.openai_api_key = v;
+            }
+        }
+        ("ai", "gemini_api_key", 2) => {
+            let v = unquote(raw);
+            if !v.is_empty() {
+                cfg.ai.gemini_api_key = v;
+            }
+        }
+        ("ai", "openai_model", 2) => {
+            let v = unquote(raw);
+            if !v.is_empty() {
+                cfg.ai.openai_model = v;
+            }
+        }
+        ("ai", "gemini_model", 2) => {
+            let v = unquote(raw);
+            if !v.is_empty() {
+                cfg.ai.gemini_model = v;
+            }
+        }
+        ("ai", "openai_base_url", 2) => {
+            let v = unquote(raw);
+            if !v.is_empty() {
+                cfg.ai.openai_base_url = v;
+            }
+        }
+        ("ai", "system_prompt", 2) => {
+            let v = unquote(raw);
+            if !v.is_empty() {
+                cfg.ai.system_prompt = v;
+            }
+        }
+        ("ai", "timeout_ms", 2) => {
+            cfg.ai.timeout_ms = parse_u64_env(raw, cfg.ai.timeout_ms)
+        }
         ("media", "tiktok_cookies", 2) => cfg.media.tiktok_cookies = unquote(raw),
         ("media", "facebook_cookies", 2) => cfg.media.facebook_cookies = unquote(raw),
         ("media", "youtube_cookies", 2) => cfg.media.youtube_cookies = unquote(raw),
@@ -1004,6 +1199,38 @@ fn apply_toml_scalar(cfg: &mut Config, section: &str, key: &str, val: &TomlValue
             }
         }
         ("ai", "tts_enabled") => cfg.ai.tts_enabled = toml_bool(val, cfg.ai.tts_enabled),
+        // KHÔNG có arm cho ai.openai_api_key / ai.gemini_api_key: key
+        // KHÔNG được đọc từ config.toml (file này không bị chặn
+        // gitignore — bỏ key vào là lộ lên GitHub). Key chỉ từ env thật
+        // rồi tới .env (xem finish_load). Ai ghi key vào config.toml thì
+        // bị bỏ qua lặng, không crash.
+        ("ai", "openai_model") => {
+            let v = toml_str(val);
+            if !v.is_empty() {
+                cfg.ai.openai_model = v;
+            }
+        }
+        ("ai", "gemini_model") => {
+            let v = toml_str(val);
+            if !v.is_empty() {
+                cfg.ai.gemini_model = v;
+            }
+        }
+        ("ai", "openai_base_url") => {
+            let v = toml_str(val);
+            if !v.is_empty() {
+                cfg.ai.openai_base_url = v;
+            }
+        }
+        ("ai", "system_prompt") => {
+            let v = toml_str(val);
+            if !v.is_empty() {
+                cfg.ai.system_prompt = v;
+            }
+        }
+        ("ai", "timeout_ms") => {
+            cfg.ai.timeout_ms = toml_u64(val, cfg.ai.timeout_ms)
+        }
         ("media", "tiktok_cookies") => cfg.media.tiktok_cookies = toml_str(val),
         ("media", "facebook_cookies") => cfg.media.facebook_cookies = toml_str(val),
         ("media", "youtube_cookies") => cfg.media.youtube_cookies = toml_str(val),
@@ -1132,6 +1359,42 @@ fn finish_load(mut cfg: Config, resolved: &std::path::Path) -> Config {
     }
     if let Some(v) = env_or_dotenv("YOUTUBE_COOKIES", &dotenv) {
         cfg.media.youtube_cookies = v;
+    }
+    // Key AI cho /ask (+ antinude dùng chung key OpenAI): env thật
+    // trước rồi tới .env, theo chuỗi fallback từng provider (xem
+    // openai_api_key/gemini_api_key). KHÔNG đọc key từ config.toml.
+    if let Some(v) = openai_api_key(&dotenv) {
+        cfg.ai.openai_api_key = v;
+    }
+    if let Some(v) = gemini_api_key(&dotenv) {
+        cfg.ai.gemini_api_key = v;
+    }
+    if let Some(v) = env_or_dotenv("OPENAI_MODEL", &dotenv) {
+        cfg.ai.openai_model = v;
+    }
+    if let Some(v) = env_or_dotenv("GEMINI_MODEL", &dotenv) {
+        cfg.ai.gemini_model = v;
+    }
+    if let Some(v) = env_or_dotenv("OPENAI_BASE_URL", &dotenv) {
+        cfg.ai.openai_base_url = v;
+    }
+    if let Some(v) = env_or_dotenv("ASK_SYSTEM_PROMPT", &dotenv) {
+        cfg.ai.system_prompt = v;
+    }
+    // Provider chuẩn OpenAI thêm (DeepSeek/Grok/Ollama...): gộp env thật
+    // (thắng) + .env rồi parse ASK_PROVIDER_<N>_*.
+    {
+        let mut merged: Vec<(String, String)> = dotenv.clone();
+        for (k, v) in std::env::vars() {
+            if k.starts_with("ASK_PROVIDER_") {
+                if let Some(slot) = merged.iter_mut().find(|(ek, _)| ek == &k) {
+                    slot.1 = v;
+                } else {
+                    merged.push((k, v));
+                }
+            }
+        }
+        cfg.ai.extra_providers = extra_providers_from_pairs(&merged);
     }
     apply_env_overrides(&mut cfg, &dotenv);
     cfg
@@ -1292,6 +1555,33 @@ pub fn load(path: &str) -> Config {
                     }
                 }
                 ("ai", "tts_enabled") => cfg.ai.tts_enabled = parse_bool(val),
+                ("ai", "openai_model") => {
+                    let v = strip_quotes(val);
+                    if !v.is_empty() {
+                        cfg.ai.openai_model = v;
+                    }
+                }
+                ("ai", "gemini_model") => {
+                    let v = strip_quotes(val);
+                    if !v.is_empty() {
+                        cfg.ai.gemini_model = v;
+                    }
+                }
+                ("ai", "openai_base_url") => {
+                    let v = strip_quotes(val);
+                    if !v.is_empty() {
+                        cfg.ai.openai_base_url = v;
+                    }
+                }
+                ("ai", "system_prompt") => {
+                    let v = strip_quotes(val);
+                    if !v.is_empty() {
+                        cfg.ai.system_prompt = v;
+                    }
+                }
+                ("ai", "timeout_ms") => {
+                    cfg.ai.timeout_ms = parse_u64(val, cfg.ai.timeout_ms)
+                }
                 ("media", "tiktok_cookies") => cfg.media.tiktok_cookies = strip_quotes(val),
                 ("media", "facebook_cookies") => cfg.media.facebook_cookies = strip_quotes(val),
                 ("media", "youtube_cookies") => cfg.media.youtube_cookies = strip_quotes(val),
@@ -1630,5 +1920,134 @@ mod tests {
         );
         assert_eq!(cfg.panel.token, "moi");
         assert_eq!(cfg.logging_level, "warn");
+    }
+
+    #[test]
+    fn ai_defaults_dung_spec_ask() {
+        let ai = AiConfig::default();
+        assert!(ai.tts_enabled);
+        assert_eq!(ai.openai_api_key, "");
+        assert_eq!(ai.gemini_api_key, "");
+        assert_eq!(ai.openai_model, "gpt-4o-mini");
+        assert_eq!(ai.gemini_model, "gemini-3-flash");
+        assert_eq!(ai.openai_base_url, "https://api.openai.com/v1");
+        assert_eq!(ai.timeout_ms, 20_000);
+        assert!(ai.extra_providers.is_empty());
+        // System prompt mặc định là đúng bản user chốt (tiếng Việt,
+        // đúng > hữu ích > nhanh, đáp án ở câu đầu, không biết thì nói).
+        assert!(ai.system_prompt.contains("bot JOHNTRAN trên Zalo"));
+        assert!(ai.system_prompt.contains("Đúng > Hữu ích > Nhanh"));
+        assert!(ai.system_prompt.contains("Đáp án hoặc kết luận ở câu đầu tiên"));
+        assert!(ai.system_prompt.contains("Tôi không biết"));
+        assert!(ai.system_prompt.contains("JOHNTRAN (Trần Đình Quang)"));
+    }
+
+    #[test]
+    fn ai_key_chain_uu_tien_ten_va_bo_rong() {
+        // Logic thuần với tên giả (không chạm env thật).
+        let dotenv = vec![
+            ("ASK_TEST_A".to_string(), "   ".to_string()),
+            ("ASK_TEST_B".to_string(), "key-b".to_string()),
+        ];
+        assert_eq!(
+            resolve_key_chain(&["ASK_TEST_A", "ASK_TEST_B"], &dotenv).as_deref(),
+            Some("key-b")
+        );
+        assert_eq!(
+            resolve_key_chain(&["ASK_TEST_X"], &dotenv),
+            None
+        );
+        // Tên thật với .env (bỏ qua khi máy test đã export key thật —
+        // env thật thắng .env nên assert .env sẽ sai trong trường hợp đó).
+        if std::env::var("OPENAI_API_KEY").is_err()
+            && std::env::var("ANTINUDE_OPENAI_API_KEY").is_err()
+        {
+            let dotenv = vec![(
+                "ANTINUDE_OPENAI_API_KEY".to_string(),
+                "key-phu".to_string(),
+            )];
+            assert_eq!(
+                openai_api_key(&dotenv).as_deref(),
+                Some("key-phu")
+            );
+        }
+        if std::env::var("GEMINI_API_KEY").is_err()
+            && std::env::var("GOOGLE_API_KEY").is_err()
+        {
+            let dotenv = vec![("GOOGLE_API_KEY".to_string(), "key-g".to_string())];
+            assert_eq!(gemini_api_key(&dotenv).as_deref(), Some("key-g"));
+        }
+    }
+
+    #[test]
+    fn ai_extra_providers_parse_dung() {
+        let pairs = vec![
+            ("ASK_PROVIDER_1_NAME".to_string(), "DeepSeek".to_string()),
+            ("ASK_PROVIDER_1_KEY".to_string(), "sk-deep".to_string()),
+            ("ASK_PROVIDER_1_MODEL".to_string(), "deepseek-chat".to_string()),
+            (
+                "ASK_PROVIDER_1_BASE_URL".to_string(),
+                "https://api.deepseek.com/v1".to_string(),
+            ),
+            ("ASK_PROVIDER_2_NAME".to_string(), "Grok".to_string()),
+            ("ASK_PROVIDER_2_KEY".to_string(), "xai-g".to_string()),
+            ("ASK_PROVIDER_2_MODEL".to_string(), "grok-4".to_string()),
+            // N=2 không có BASE_URL → mặc định OpenAI.
+            ("ASK_PROVIDER_3_NAME".to_string(), "ThieuKey".to_string()),
+            ("ASK_PROVIDER_3_MODEL".to_string(), "m".to_string()),
+            ("ASK_PROVIDER_4_KEY".to_string(), "k".to_string()),
+            ("ASK_PROVIDER_4_MODEL".to_string(), "m".to_string()),
+        ];
+        let out = extra_providers_from_pairs(&pairs);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "DeepSeek");
+        assert_eq!(out[0].model, "deepseek-chat");
+        assert_eq!(out[0].base_url, "https://api.deepseek.com/v1");
+        assert_eq!(out[1].name, "Grok");
+        assert_eq!(out[1].base_url, "https://api.openai.com/v1");
+        assert!(extra_providers_from_pairs(&[]).is_empty());
+    }
+
+    #[test]
+    fn ai_toml_doc_model_khong_doc_key() {
+        // Model/timeout trong config.toml được đọc; key trong
+        // config.toml bị BỎ QUA (key chỉ từ env/.env — lộ lên GitHub
+        // nếu đọc từ file này). Bỏ qua khi máy test đã export key thật.
+        if std::env::var("OPENAI_API_KEY").is_err() {
+            let cfg = load_from_str_toml(
+                "[ai]\nopenai_model = \"gpt-4o\"\ntimeout_ms = 5000\nopenai_api_key = \"sk-ghi-nham-vao-toml\"\n",
+            );
+            assert_eq!(cfg.ai.openai_model, "gpt-4o");
+            assert_eq!(cfg.ai.timeout_ms, 5000);
+            assert_eq!(cfg.ai.openai_api_key, "");
+        }
+    }
+
+    #[test]
+    fn ai_dotenv_nap_key_va_provider() {
+        // .env cạnh config.toml nạp key + provider thêm. Bỏ qua khi
+        // máy test đã export key thật (env thật thắng .env).
+        if std::env::var("GEMINI_API_KEY").is_err()
+            && std::env::var("GOOGLE_API_KEY").is_err()
+            && std::env::var("ASK_PROVIDER_1_KEY").is_err()
+        {
+            let dir = tempdir_path();
+            std::fs::write(
+                dir.join(".env"),
+                "GEMINI_API_KEY=key-gemini-test\nASK_PROVIDER_1_NAME=Ollama\nASK_PROVIDER_1_KEY=ollama\nASK_PROVIDER_1_MODEL=llama3\nASK_PROVIDER_1_BASE_URL=http://localhost:11434/v1\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("config.toml"), "prefix = \"/\"\n[ai]\n").unwrap();
+            let cfg = load(dir.join("config.toml").to_str().unwrap());
+            assert_eq!(cfg.ai.gemini_api_key, "key-gemini-test");
+            assert_eq!(cfg.ai.extra_providers.len(), 1);
+            assert_eq!(cfg.ai.extra_providers[0].name, "Ollama");
+            assert_eq!(cfg.ai.extra_providers[0].model, "llama3");
+            assert_eq!(
+                cfg.ai.extra_providers[0].base_url,
+                "http://localhost:11434/v1"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }

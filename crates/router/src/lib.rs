@@ -470,7 +470,7 @@ fn format_plays_short(plays: i64) -> String {
 /// Cooldown từng lệnh (giây) theo JS `command.config.cooldowns` —
 /// tra từ `plugins/commands/*.js` (bản JS cuối, commit c3e94d38^):
 /// status 8, stats/topchat/lyric/noi/spam/spamsticker/scl 5, card 5,
-/// jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
+/// ask 5 (lệnh mới — gọi API AI, không cho spam), jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
 /// autosend/cmd/girl/hon/id/reloadconfig/restart/theme/vdgirl/welcome
 /// 2, bot + 22 toggle anti 1, getvd/getvoice/infofb/tiktok 10,
 /// update 30, menu/caro/noitu/sam/tlmn/stk 0.
@@ -482,7 +482,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
     match cmd {
         "status" => 8,
         "stats" | "topchat" | "lyric" | "noi" | "spam" | "spamsticker" | "scl"
-        | "music" | "nhac" | "card" => 5,
+        | "music" | "nhac" | "card" | "ask" => 5,
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
@@ -1534,6 +1534,27 @@ impl Router {
                 }
                 render_card_or_fallback(&spec, "Không thể tạo thẻ AFK.".to_string()).await
             }
+            "ask" => {
+                // /ask — chat với AI (GPT + Gemini đua song song, bên
+                // nhanh nhất thắng — xem commands::ask). Role 0: mọi
+                // người trong nhóm đã bật bot đều dùng được. Lời chào
+                // theo vai trò do CODE gắn (không để AI tự nghĩ):
+                // caption = lời chào, listen.rs gắn tag + JOHNTRAN lên
+                // đầu; thẻ Canvas mang câu hỏi + câu trả lời AI.
+                let role = commands::syscmds::requester_role(uid_from, &cfg);
+                let greeting = commands::syscmds::requester_greeting(role);
+                match commands::ask::ask_run(&self.http, &cfg.ai, &args, greeting).await {
+                    commands::ask::AskOutcome::Text(t) => Reply::Text(t),
+                    commands::ask::AskOutcome::Card { spec, caption } => {
+                        render_card_with_caption(
+                            &spec,
+                            caption,
+                            "Không thể tạo thẻ hỏi AI.".to_string(),
+                        )
+                        .await
+                    }
+                }
+            }
             "hon" => {
                 let mention_uid = ctx.mentions.first().map(|m| m.uid.as_str());
                 let bot_ref = self.bot.lock().await.clone();
@@ -1865,8 +1886,7 @@ impl Router {
             }
             // /cmd trung tâm lệnh (plugins/commands/cmd.js) — chỉ đọc danh
             // sách (list/folders/info); load/reload/unload bản Rust biên
-            // dịch sẵn không hỗ trợ — cmd_step trỏ sang /update (đường
-            // thay thế chính thức).
+            // dịch sẵn không hỗ trợ (cmd_step trả câu rõ ràng).
             "cmd" => {
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
@@ -5384,6 +5404,18 @@ fn schedule_exit(code: i32) {
 /// (đúng hành vi fallback của JS reply.card). Dùng cho thẻ events,
 /// admin, Anti-Guard. Async: render chạy trên blocking pool.
 async fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply {
+    render_card_with_caption(spec, String::new(), fallback).await
+}
+
+/// Render spec Canvas thành file PNG tạm rồi trả Attachment kèm
+/// caption cho trước (caption rỗng → như render_card_or_fallback).
+/// Lỗi render → text fallback (không crash). Dùng cho /ask: caption
+/// là lời chào theo vai trò — listen.rs gắn tag + JOHNTRAN lên đầu.
+async fn render_card_with_caption(
+    spec: &serde_json::Value,
+    caption: String,
+    fallback: String,
+) -> Reply {
     let file_name = format!(
         "card-{}.png",
         SystemTime::now()
@@ -5394,10 +5426,7 @@ async fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> 
     match Router::render_png_to_temp(file_name, spec.clone()).await {
         Ok(path) => {
             schedule_cleanup(path.clone());
-            Reply::Attachment {
-                text: String::new(),
-                file: path,
-            }
+            Reply::Attachment { text: caption, file: path }
         }
         Err(_) => Reply::Text(fallback),
     }
@@ -6760,6 +6789,161 @@ mod tests {
                 .handle_command("g1", true, "admin1", "/bot status", &fields)
                 .await
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_cooldown_5_giay() {
+        // /ask gọi API AI nên cooldown 5s (như lyric/noi), chống spam.
+        assert_eq!(command_cooldown_secs("ask"), 5);
+    }
+
+    /// Router /ask với nhóm đã bật: thiếu câu hỏi → hướng dẫn; thiếu
+    /// key → 1 dòng hướng dẫn set key rồi restart bot (không gọi mạng).
+    /// Mỗi lượt dùng uid khác nhau để không dính cooldown 5s của /ask.
+    #[tokio::test]
+    async fn ask_thieu_cau_hoi_va_thieu_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "router-ask-nokey-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi ThreadData");
+        let fields = commands::EventFields::default();
+        let r = router.handle_command("g1", true, "u1", "/ask", &fields).await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("Dùng: /ask")),
+            "thiếu câu hỏi phải trả hướng dẫn, nhận {r:?}"
+        );
+        let r = router
+            .handle_command("g1", true, "u2", "/ask thủ đô Pháp?", &fields)
+            .await;
+        match r {
+            Reply::Text(t) => {
+                assert!(t.contains("OPENAI_API_KEY"), "phải nêu key OpenAI: {t}");
+                assert!(t.contains("GEMINI_API_KEY"), "phải nêu key Gemini: {t}");
+                assert!(t.contains(".env"), "phải nêu file .env: {t}");
+            }
+            other => panic!("thiếu key phải trả text hướng dẫn, nhận {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Server OpenAI giả (1 request): đọc đủ body rồi trả JSON
+    /// Chat Completions cho trước. Trả base URL để gán vào
+    /// `cfg.ai.openai_base_url` trong test router.
+    fn spawn_mock_openai_server(response_body: &str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+        let addr = listener.local_addr().expect("addr");
+        let body = response_body.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        request.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = request
+                            .windows(4)
+                            .position(|w| w == b"\r\n\r\n")
+                        {
+                            let headers =
+                                String::from_utf8_lossy(&request[..pos]).to_string();
+                            let len = headers.lines().find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                if key.trim().eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(len) = len {
+                                if request.len() >= pos + 4 + len {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        if request.len() > 1_000_000 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = stream.flush();
+        });
+        format!("http://{addr}/v1")
+    }
+
+    /// /ask có key (mock GPT) đi hết đường router: trả Attachment thẻ
+    /// Canvas, caption là lời chào theo vai trò (người thường →
+    /// "🤖 Chào bạn!") — tag + JOHNTRAN do listen.rs gắn sau.
+    #[tokio::test]
+    async fn ask_co_key_mock_tra_the_canvas() {
+        let base = spawn_mock_openai_server(
+            r#"{"choices": [{"message": {"content": "Paris là thủ đô của Pháp."}}]}"#,
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "router-ask-mock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        cfg.ai.openai_api_key = "test-key".to_string();
+        cfg.ai.openai_base_url = base;
+        let router = Router::new(cfg, store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi ThreadData");
+        let fields = commands::EventFields::default();
+        let r = router
+            .handle_command("g1", true, "u1", "/ask thủ đô Pháp?", &fields)
+            .await;
+        match r {
+            Reply::Attachment { text, file } => {
+                assert!(
+                    text.contains("🤖 Chào bạn!"),
+                    "caption phải là lời chào người thường, nhận: {text}"
+                );
+                let bytes = std::fs::read(&file).expect("đọc file thẻ");
+                assert!(
+                    bytes.starts_with(b"\x89PNG"),
+                    "thẻ /ask phải là PNG Canvas"
+                );
+                assert!(!bytes.is_empty());
+                let _ = std::fs::remove_file(&file);
+            }
+            other => panic!("/ask có key phải trả thẻ Canvas, nhận {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

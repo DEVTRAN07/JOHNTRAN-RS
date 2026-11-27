@@ -283,6 +283,8 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         "topchat" | "top_chat" => render_topchat(spec),
         // Thẻ media (gif/pin/meme/afk) — ảnh + tiêu đề + nguồn.
         "media-card" | "media_card" => render_media_card(spec),
+        // Thẻ hỏi AI (/ask) — câu hỏi + lời chào + câu trả lời AI.
+        "ask-card" | "ask_card" => render_ask_card(spec),
         // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
         // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
         "stk-categories" | "stk_categories" => render_stk_categories(spec),
@@ -506,6 +508,176 @@ fn render_media_card(spec: &Value) -> Pixmap {
         true,
         &pal.mute,
     );
+    pm
+}
+
+// ---------------------------------------------------------------------------
+// ASK-CARD — thẻ trả lời /ask: câu hỏi + lời chào + câu trả lời AI.
+// Spec: { "type": "ask-card", "question", "greeting", "answer",
+//         "provider", "footer"? }. Chiều cao ĐỘNG theo số dòng câu trả
+// lời (đo như render_card): câu hỏi tối đa 2 dòng, câu trả lời tối đa
+// ASK_ANSWER_MAX_LINES dòng — thừa thì cắt + ghi chú "hỏi lại để xem
+// tiếp" (câu trả lời dài vẫn đọc được phần đầu). Render chữ thuần
+// tiny-skia nên nhanh (chục ms) — chậm ở đây là gọi API AI, không
+// phải vẽ thẻ.
+// ---------------------------------------------------------------------------
+
+/// Số dòng tối đa của câu trả lời trên thẻ /ask.
+pub const ASK_ANSWER_MAX_LINES: usize = 26;
+
+fn render_ask_card(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
+    let w = WIDTH;
+    let question = sanitize_glyphs(get_str(spec, "question").unwrap_or(""));
+    let greeting = sanitize_glyphs(get_str(spec, "greeting").unwrap_or(""));
+    let answer = sanitize_glyphs(get_str(spec, "answer").unwrap_or(""));
+    let provider = sanitize_glyphs(get_str(spec, "provider").unwrap_or("AI"));
+    let footer = sanitize_glyphs(get_str(spec, "footer").unwrap_or(""));
+
+    let pad = s(30.0);
+    let content_w = w as f32 - pad * 2.0;
+    // Câu hỏi: tối đa 2 dòng (giữ thẻ gọn).
+    let q_lines: Vec<String> = wrap_text_lines(
+        &fonts,
+        &format!("❓ {question}"),
+        s(19.0),
+        true,
+        content_w,
+    )
+    .into_iter()
+    .take(2)
+    .collect();
+    // Câu trả lời: tách theo \n rồi wrap từng đoạn (giữ ngắt dòng
+    // của AI — vd danh sách); dòng trống giữ làm dòng trống.
+    // DỪNG WRAP SỚM khi đã đủ 26 dòng + 1 (chỉ cần biết có bị cắt):
+    // câu trả lời 200 dòng mà wrap hết rồi mới cắt thì render mất
+    // ~14s trong debug (đo 2026-11-27), trong khi thẻ chỉ vẽ 26 dòng.
+    let mut a_lines: Vec<String> = Vec::new();
+    for para in answer.split('\n') {
+        if para.trim().is_empty() {
+            a_lines.push(String::new());
+            continue;
+        }
+        a_lines.extend(wrap_text_lines(&fonts, para, s(19.0), false, content_w));
+        if a_lines.len() > ASK_ANSWER_MAX_LINES {
+            break;
+        }
+    }
+    if a_lines.is_empty() {
+        a_lines.push("AI không trả về nội dung.".to_string());
+    }
+    let truncated = a_lines.len() > ASK_ANSWER_MAX_LINES;
+    let a_lines: Vec<String> = a_lines.into_iter().take(ASK_ANSWER_MAX_LINES).collect();
+
+    // Đo chiều cao như render_card.
+    let mut content_h = s(66.0); // header
+    content_h += q_lines.len() as f32 * s(27.0);
+    content_h += s(10.0);
+    if !greeting.is_empty() {
+        content_h += s(30.0);
+    }
+    content_h += s(14.0); // panel top pad
+    content_h += a_lines.len() as f32 * s(27.0);
+    if truncated {
+        content_h += s(27.0);
+    }
+    content_h += s(14.0); // panel bottom pad
+    content_h += s(44.0); // footer
+    let h = (content_h.max(s(230.0)) as u32).max(1);
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+
+    // Header: icon bot + "HỎI AI" + provider thắng canh phải.
+    draw_bot_icon(&mut pm, &fonts, pad + s(20.0), s(38.0), s(20.0));
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        "HỎI AI",
+        pad + s(48.0),
+        s(46.0),
+        content_w - s(48.0) - s(200.0),
+        s(25.0),
+        true,
+        &pal.ink,
+    );
+    if !provider.is_empty() {
+        draw_text_right_max(
+            &mut pm,
+            &fonts,
+            &provider,
+            w as f32 - pad,
+            s(45.0),
+            s(200.0),
+            s(15.0),
+            true,
+            &pal.accent,
+        );
+    }
+
+    let mut y = s(66.0);
+    // Câu hỏi.
+    for ln in &q_lines {
+        draw_text(&mut pm, &fonts, ln, pad, y + s(20.0), s(19.0), true, &pal.ink2);
+        y += s(27.0);
+    }
+    y += s(10.0);
+    // Lời chào theo vai trò (code gắn — đứng TRƯỚC câu trả lời).
+    if !greeting.is_empty() {
+        draw_text(&mut pm, &fonts, &greeting, pad, y + s(20.0), s(20.0), true, &pal.accent);
+        y += s(30.0);
+    }
+    // Panel câu trả lời.
+    let panel_h = s(14.0)
+        + a_lines.len() as f32 * s(27.0)
+        + if truncated { s(27.0) } else { 0.0 }
+        + s(14.0);
+    panel_aurora(&mut pm, pad, y, content_w, panel_h, s(12.0), None);
+    let mut ly = y + s(14.0);
+    for ln in &a_lines {
+        if !ln.is_empty() {
+            draw_text(
+                &mut pm,
+                &fonts,
+                ln,
+                pad + s(16.0),
+                ly + s(20.0),
+                s(19.0),
+                false,
+                &pal.ink,
+            );
+        }
+        ly += s(27.0);
+    }
+    if truncated {
+        draw_text(
+            &mut pm,
+            &fonts,
+            "… (câu trả lời còn dài — hỏi lại để xem tiếp)",
+            pad + s(16.0),
+            ly + s(20.0),
+            s(16.0),
+            false,
+            &pal.mute,
+        );
+    }
+    // Chân trang: hint trái, "JOHNTRAN" phải.
+    let fy = h as f32 - s(16.0);
+    if !footer.is_empty() {
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            &footer,
+            pad,
+            fy,
+            content_w - s(120.0),
+            s(15.0),
+            false,
+            &pal.mute,
+        );
+    }
+    draw_text_right(&mut pm, &fonts, "JOHNTRAN", w as f32 - pad, fy, s(15.0), true, &pal.mute);
     pm
 }
 
@@ -6642,6 +6814,93 @@ mod tests {
         });
         let png = dispatch(&spec).expect("media-card afk");
         assert_eq!(png_size(&png), (750, 527));
+    }
+
+    #[test]
+    fn ask_card_renders_va_dong_chieu_cao() {
+        // Câu ngắn: thẻ 750 rộng, cao vừa phải (> tối thiểu 230).
+        let spec = json!({
+            "type": "ask-card",
+            "question": "thủ đô của Pháp là gì?",
+            "greeting": "🤖 Chào bạn!",
+            "answer": "Paris là thủ đô của Pháp.",
+            "provider": "GPT · gpt-4o-mini",
+            "footer": "Gõ /ask <câu hỏi> để hỏi tiếp"
+        });
+        let png = dispatch(&spec).expect("ask-card");
+        let (w, h) = png_size(&png);
+        assert_eq!(w, 750);
+        assert!(h >= 230, "thẻ quá thấp: {h}");
+        // Câu dài hơn → thẻ cao hơn (chiều cao động theo dòng).
+        let long_answer = "Paris là thủ đô của Pháp. ".repeat(30);
+        let spec = json!({
+            "type": "ask-card",
+            "question": "kể về Paris",
+            "greeting": "🤖 Chào bạn!",
+            "answer": long_answer,
+            "provider": "Gemini · gemini-3-flash",
+            "footer": "Gõ /ask <câu hỏi> để hỏi tiếp"
+        });
+        let png2 = dispatch(&spec).expect("ask-card long");
+        let (_, h2) = png_size(&png2);
+        assert!(h2 > h, "câu dài phải cao hơn câu ngắn ({h2} vs {h})");
+    }
+
+    #[test]
+    fn ask_card_cau_rat_dai_bi_cat_va_render_nhanh() {
+        // Câu trả lời ở mức tối đa thực tế: ask_run chặn đáp án ở 6000 ký
+        // tự — input 200 dòng (~8000+ ký tự, render 15,2s trong debug) là
+        // ngoài thực tế. Chiều cao bị chặn ở mức tối đa 26 dòng — thẻ
+        // không phình vô hạn; render phải nhanh (< 2s — chậm ở /ask là
+        // gọi API AI, không phải vẽ thẻ).
+        // 100 dòng x 60 ký tự (kể cả \n) = đúng 6000 ký tự, có xuống dòng
+        // như đáp án AI thật — vòng wrap dừng sớm sau 26 dòng tối đa.
+        let long_answer: String = "Dòng trả lời với nội dung vừa đủ dài để kiểm tra cắt ngắn.\n"
+            .repeat(102)
+            .chars()
+            .take(6000)
+            .collect();
+        assert_eq!(long_answer.chars().count(), 6000);
+        let spec = json!({
+            "type": "ask-card",
+            "question": "kể thật dài",
+            "greeting": "🤖 Chào bạn!",
+            "answer": long_answer,
+            "provider": "GPT · gpt-4o-mini",
+            "footer": "Gõ /ask <câu hỏi> để hỏi tiếp"
+        });
+        let start = std::time::Instant::now();
+        let png = dispatch(&spec).expect("ask-card very long");
+        let elapsed = start.elapsed();
+        let (w, h) = png_size(&png);
+        assert_eq!(w, 750);
+        assert!(
+            h < 1400,
+            "thẻ câu cực dài phải bị chặn chiều cao, nhận {h}px"
+        );
+        // Ngưỡng theo build: debug render cả thẻ ngắn cũng ~5-6s (nạp font +
+        // mã hoá PNG không tối ưu), nên debug cho 10s — vẫn bắt được lỗi
+        // gốc (wrap hết rồi mới cắt: 15,2s với 200 dòng); release bot
+        // chạy thật giữ ngưỡng 2s.
+        let limit_ms = if cfg!(debug_assertions) { 10_000 } else { 2_000 };
+        assert!(
+            (elapsed.as_millis() as u64) < limit_ms,
+            "render thẻ /ask quá chậm: {}ms (phải < {limit_ms}ms)",
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn ask_card_khong_loi_chao_van_renders() {
+        let spec = json!({
+            "type": "ask-card",
+            "question": "2 + 2 bằng mấy?",
+            "greeting": "",
+            "answer": "4.",
+            "provider": "GPT · gpt-4o-mini"
+        });
+        let png = dispatch(&spec).expect("ask-card no greeting");
+        assert_eq!(png_size(&png).0, 750);
     }
 
     #[test]

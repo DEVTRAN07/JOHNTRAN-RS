@@ -7,6 +7,7 @@
 //! src/bin/*.rs để router vẫn spawn được như cũ.
 
 pub mod admin;
+pub mod ask;
 pub mod autocmds;
 pub mod autodown_event;
 pub mod dict;
