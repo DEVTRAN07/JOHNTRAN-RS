@@ -939,11 +939,23 @@ fn settings_changing_command(text: &str, prefix: &str) -> bool {
     anti::feature(&name).is_some()
 }
 
+/// Số giây tự thu hồi tin bot trả lời (auto-recall chung).
+/// Mặc định 0 = KHÔNG tự thu hồi (user chốt 2026-11-28: mặc định 60 cũ
+/// thu hồi mọi reply sau 60s nên user chỉ còn thấy reaction ⏳, tưởng
+/// bot không phản hồi). Muốn bật lại thì set env `AUTO_RECALL_SECS`
+/// hoặc `JT_AUTO_RECALL_SECS=<số giây>`.
 fn auto_recall_secs() -> u64 {
-    std::env::var("AUTO_RECALL_SECS").or_else(|_| std::env::var("JT_AUTO_RECALL_SECS"))
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(60)
+    parse_auto_recall_secs(
+        std::env::var("AUTO_RECALL_SECS")
+            .or_else(|_| std::env::var("JT_AUTO_RECALL_SECS"))
+            .ok(),
+    )
+}
+
+/// Parse giá trị env auto-recall: không set / rỗng / không parse được → 0.
+fn parse_auto_recall_secs(var: Option<String>) -> u64 {
+    var.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 fn schedule_auto_recall(
@@ -970,7 +982,8 @@ fn schedule_auto_recall(
 /// Hẹn thu hồi 1 tin bot đã gửi sau `secs` giây (dùng id tin đã gửi).
 /// tb 1 của /style gọi với secs = 8 (thẻ RTF tự hủy 8s — user chốt
 /// 2026-11-27 ~21:47); auto-recall chung gọi qua `schedule_auto_recall`
-/// với số giây từ env `JT_AUTO_RECALL_SECS` (mặc định 60).
+/// với số giây từ env `JT_AUTO_RECALL_SECS` (mặc định 0 — không tự thu
+/// hồi; set env để bật lại).
 fn schedule_recall_after(
     bot: &Arc<ZaloBot>,
     thread_id: &str,
@@ -5138,6 +5151,22 @@ mod tests {
         // Không có file nào → None.
         assert_eq!(first_existing(&[dir.join("khong-co")]), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_recall_mac_dinh_khong_tu_thu_hoi() {
+        // Không set env / rỗng / không parse được → 0 (không thu hồi),
+        // nên đường lệnh không hẹn thu hồi và reaction là ✅ thay vì ⏳.
+        assert_eq!(parse_auto_recall_secs(None), 0);
+        assert_eq!(parse_auto_recall_secs(Some("".into())), 0);
+        assert_eq!(parse_auto_recall_secs(Some("abc".into())), 0);
+    }
+
+    #[test]
+    fn auto_recall_env_tra_dung_so_giay() {
+        assert_eq!(parse_auto_recall_secs(Some("60".into())), 60);
+        assert_eq!(parse_auto_recall_secs(Some("8".into())), 8);
+        assert_eq!(parse_auto_recall_secs(Some("  30  ".into())), 30);
     }
 }
 
