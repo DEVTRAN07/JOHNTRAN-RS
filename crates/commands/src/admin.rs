@@ -1704,11 +1704,12 @@ pub fn cmd_help_text() -> String {
 }
 
 /// Bản Rust biên dịch sẵn nên KHÔNG nạp/gỡ lệnh lúc chạy như JS.
-/// load/reload/unload trả lời rõ ràng như vậy thay vì giả vờ thành
-/// công. Các bước kiểm tra (tên hợp lệ, lệnh có tồn tại) giữ đúng
-/// thứ tự và câu chữ của JS.
+/// load/reload/unload trả lời rõ ràng và trỏ sang /update — đường
+/// thay thế chính thức (pull code mới + build lại + restart) — thay
+/// vì giả vờ thành công. Các bước kiểm tra (tên hợp lệ, lệnh có tồn
+/// tại) giữ đúng thứ tự và câu chữ của JS.
 pub fn cmd_not_supported_text() -> String {
-    "Bản Rust biên dịch sẵn nên không hỗ trợ nạp lại lệnh lúc chạy. Hãy build lại bot để áp dụng lệnh mới."
+    "Bản Rust biên dịch sẵn nên không hỗ trợ nạp/gỡ lệnh lúc chạy. Dùng /update (hoặc /up, /capnhat) để bot tự pull code mới, build lại và restart."
         .to_string()
 }
 
@@ -2726,8 +2727,8 @@ mod cmd_events_admin_tests {
             AdminStep::Reply(t) => assert!(t.contains("COMMAND CENTER")),
             other => panic!("sai bước: {other:?}"),
         }
-        // load/reload/unload: kiểm tra guard đúng JS, cuối cùng báo
-        // không hỗ trợ nạp lại lúc chạy trong bản Rust.
+        // load/reload/unload: kiểm tra guard đúng JS, cuối cùng trỏ
+        // sang /update (đường thay thế chính thức).
         match cmd_step(
             &args(&["load", "status"]),
             "/",
@@ -2736,7 +2737,10 @@ mod cmd_events_admin_tests {
             true,
             false,
         ) {
-            AdminStep::Reply(t) => assert!(t.contains("không hỗ trợ nạp lại lệnh lúc chạy")),
+            AdminStep::Reply(t) => {
+                assert!(t.contains("không hỗ trợ nạp/gỡ lệnh lúc chạy"));
+                assert!(t.contains("/update"));
+            }
             other => panic!("sai bước: {other:?}"),
         }
         match cmd_step(

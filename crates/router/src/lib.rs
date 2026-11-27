@@ -1865,7 +1865,8 @@ impl Router {
             }
             // /cmd trung tâm lệnh (plugins/commands/cmd.js) — chỉ đọc danh
             // sách (list/folders/info); load/reload/unload bản Rust biên
-            // dịch sẵn không hỗ trợ (cmd_step trả câu rõ ràng).
+            // dịch sẵn không hỗ trợ — cmd_step trỏ sang /update (đường
+            // thay thế chính thức).
             "cmd" => {
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
