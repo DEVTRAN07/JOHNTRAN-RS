@@ -168,7 +168,10 @@ pub async fn handle_request(
             if id.is_empty() {
                 return Some(Response::json_err(400, "Thiếu thread_id"));
             }
-            Some(Response::json(200, state.thread_messages_json(id, limit)))
+            Some(Response::json(
+                200,
+                state.thread_messages_json(id, limit).await,
+            ))
         }
         ("POST", r) if r.starts_with("/api/threads/") && r.ends_with("/send") => {
             let id = r

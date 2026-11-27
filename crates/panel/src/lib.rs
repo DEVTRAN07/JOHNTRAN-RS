@@ -35,6 +35,19 @@ pub const MAX_LOG_LINES: usize = 300;
 pub const MAX_RECENT_MESSAGES: usize = 100;
 /// Tên nhóm cache bao lâu (tránh gọi Zalo API mỗi lần mở panel).
 const GROUP_NAME_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Hồ sơ Zalo (tên + avatar) cache bao lâu — tên/avatar ít đổi nên cache dài.
+const PROFILE_CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Tối đa bao nhiêu hồ sơ trong cache (tránh phình RAM khi nhiều nhóm).
+const MAX_PROFILE_CACHE: usize = 512;
+
+/// Hồ sơ Zalo thật của 1 người — tra qua `ZaloBot::get_user_info`
+/// (upstream `getprofiles/v2`, trả `changed_profiles` map `{uid}_0` →
+/// profile có `zaloName` + `avatar`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserProfile {
+    pub display_name: String,
+    pub avatar_url: String,
+}
 
 /// Giờ hiện tại dạng HH:MM:SS (giờ Việt Nam, UTC+7).
 fn hhmmss_now() -> String {
@@ -86,6 +99,12 @@ pub struct RecentMessage {
     pub command: Option<String>,
     /// Độ trễ xử lý lệnh đó (ms) — chỉ khi là lệnh.
     pub latency_ms: Option<f64>,
+    /// Tên hiển thị Zalo thật của người gửi — điền khi panel trả feed
+    /// (tra qua `resolve_profiles`, fallback UID nếu chưa tra được).
+    pub display_name: Option<String>,
+    /// URL avatar Zalo thật của người gửi — điền cùng lúc với tên;
+    /// frontend hiện ảnh thật, lỗi thì fallback avatar chữ cái.
+    pub avatar_url: Option<String>,
 }
 
 /// Trạng thái dùng chung giữa vòng listen và panel HTTP.
@@ -110,6 +129,12 @@ pub struct PanelState {
     bot: Mutex<Option<Arc<zalo::ZaloBot>>>,
     uid: Mutex<Option<String>>,
     group_names: Mutex<HashMap<String, (String, Instant)>>,
+    /// Avatar nhóm (URL) — tra cùng lúc với tên nhóm từ
+    /// `get_group_info` (`gridInfoMap[id].avatar`), cache 60s như tên.
+    group_avatars: Mutex<HashMap<String, (String, Instant)>>,
+    /// Hồ sơ Zalo thật (tên + avatar) theo uid — tra qua
+    /// `get_user_info`, cache 1h, tối đa 512 hồ sơ.
+    profiles: Mutex<HashMap<String, (UserProfile, Instant)>>,
     /// Hook đồng bộ lại observer anti của router sau khi panel ghi
     /// toggle (lỗi 2.2): panel không phụ thuộc crate router (tránh vòng
     /// phụ thuộc panel ↔ router) nên main đăng ký hook này — hook nhận
@@ -164,6 +189,8 @@ impl PanelState {
             bot: Mutex::new(None),
             uid: Mutex::new(None),
             group_names: Mutex::new(HashMap::new()),
+            group_avatars: Mutex::new(HashMap::new()),
+            profiles: Mutex::new(HashMap::new()),
             refresh_hook: Mutex::new(None),
             settings_invalidate_hook: Mutex::new(None),
         })
@@ -236,6 +263,8 @@ impl PanelState {
             at_secs,
             command: None,
             latency_ms: None,
+            display_name: None,
+            avatar_url: None,
         });
         while recent.len() > MAX_RECENT_MESSAGES {
             recent.pop_front();
@@ -284,7 +313,16 @@ impl PanelState {
     /// 1 tin nhắn dạng JSON đầy đủ cho khung chi tiết: ai gửi, tin gì,
     /// ở nhóm nào, lúc nào, loại tin, tên lệnh + độ trễ nếu có.
     /// `group_name`: tên nhóm đã tra được (None → frontend hiện group ID).
-    fn message_json(&self, m: &RecentMessage, group_name: Option<&str>) -> Value {
+    /// `group_avatar`: avatar nhóm đã tra được (None → không hiện ảnh).
+    /// Tên hiển thị + avatar người gửi lấy từ `m.display_name` /
+    /// `m.avatar_url` (feed đã điền qua `resolve_profiles`); chưa có
+    /// thì frontend fallback UID + avatar chữ cái như trước.
+    fn message_json(
+        &self,
+        m: &RecentMessage,
+        group_name: Option<&str>,
+        group_avatar: Option<&str>,
+    ) -> Value {
         let bot_uid = self.uid.lock().unwrap().clone().unwrap_or_default();
         let is_self = !bot_uid.is_empty() && m.uid_from == bot_uid;
         // Tên lệnh: ưu tiên giá trị đã điền sau khi lệnh chạy xong; tin
@@ -308,8 +346,11 @@ impl PanelState {
         json!({
             "thread_id": m.thread_id,
             "group_name": group_name,
+            "group_avatar": group_avatar,
             "is_group": m.is_group,
             "uid_from": m.uid_from,
+            "display_name": m.display_name,
+            "avatar_url": m.avatar_url,
             "is_self": is_self,
             "text": m.text,
             "at_secs": m.at_secs,
@@ -320,9 +361,12 @@ impl PanelState {
     }
 
     /// Feed tin nhắn gần đây từ TẤT CẢ nhóm (mới nhất trước) cho trang
-    /// chính — mỗi tin kèm tên nhóm (tra qua cache 60s, fallback null).
+    /// chính — mỗi tin kèm tên nhóm (tra qua cache 60s, fallback null)
+    /// + tên hiển thị và avatar Zalo thật của người gửi (tra qua
+    /// `resolve_profiles`, cache 1h; chưa tra được thì null và
+    /// frontend fallback UID + avatar chữ cái).
     pub async fn recent_feed_json(&self, limit: usize) -> Value {
-        let (msgs, ids): (Vec<RecentMessage>, Vec<String>) = {
+        let (mut msgs, ids): (Vec<RecentMessage>, Vec<String>) = {
             let recent = self.recent.lock().unwrap();
             let msgs: Vec<RecentMessage> = recent.iter().rev().take(limit).cloned().collect();
             let mut ids: Vec<String> = msgs.iter().map(|m| m.thread_id.clone()).collect();
@@ -331,11 +375,50 @@ impl PanelState {
             (msgs, ids)
         };
         let names = self.resolve_group_names(&ids).await;
+        let avatars = self.group_avatars_snapshot(&ids);
+        let mut uids: Vec<String> = msgs.iter().map(|m| m.uid_from.clone()).collect();
+        uids.sort();
+        uids.dedup();
+        let profiles = self.resolve_profiles(&uids).await;
+        self.enrich_recent(&mut msgs, &profiles);
         let feed: Vec<Value> = msgs
             .iter()
-            .map(|m| self.message_json(m, names.get(&m.thread_id).map(|s| s.as_str())))
+            .map(|m| {
+                self.message_json(
+                    m,
+                    names.get(&m.thread_id).map(|s| s.as_str()),
+                    avatars.get(&m.thread_id).map(|s| s.as_str()),
+                )
+            })
             .collect();
         json!({ "messages": feed })
+    }
+
+    /// Điền tên hiển thị + avatar Zalo thật vào các tin đã clone (theo
+    /// `profiles` vừa tra được) — dùng chung cho feed trang chính và
+    /// feed Zalo Chat.
+    fn enrich_recent(&self, msgs: &mut [RecentMessage], profiles: &HashMap<String, UserProfile>) {
+        for m in msgs.iter_mut() {
+            if let Some(p) = profiles.get(&m.uid_from) {
+                m.display_name = Some(p.display_name.clone());
+                m.avatar_url = Some(p.avatar_url.clone());
+            }
+        }
+    }
+
+    /// Avatar nhóm đã có trong cache cho các thread id (đọc nhanh,
+    /// không gọi API — `resolve_group_names` đã tra cùng lúc với tên).
+    fn group_avatars_snapshot(&self, ids: &[String]) -> HashMap<String, String> {
+        let cache = self.group_avatars.lock().unwrap();
+        let mut out: HashMap<String, String> = HashMap::new();
+        for id in ids {
+            if let Some((url, at)) = cache.get(id) {
+                if at.elapsed() < GROUP_NAME_CACHE_TTL && !url.is_empty() {
+                    out.insert(id.clone(), url.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Gắn bot đã login (main gọi sau khi login xong) để panel tra tên
@@ -694,19 +777,30 @@ impl PanelState {
     }
 
     /// Tin gần đây của 1 nhóm (mới nhất cuối), từ lúc bot chạy.
-    /// Mỗi tin kèm loại tin, tên lệnh + độ trễ nếu có (như feed trang chính).
-    pub fn thread_messages_json(&self, thread_id: &str, limit: usize) -> Value {
-        let recent = self.recent.lock().unwrap();
-        let filtered: Vec<&RecentMessage> = recent
+    /// Mỗi tin kèm loại tin, tên lệnh + độ trễ nếu có (như feed trang chính)
+    /// + tên hiển thị và avatar Zalo thật của người gửi (tra qua
+    /// `resolve_profiles`, cache 1h; chưa tra được thì null và frontend
+    /// fallback UID + avatar chữ cái).
+    pub async fn thread_messages_json(&self, thread_id: &str, limit: usize) -> Value {
+        let mut msgs: Vec<RecentMessage> = {
+            let recent = self.recent.lock().unwrap();
+            let filtered: Vec<&RecentMessage> = recent
+                .iter()
+                .filter(|m| m.thread_id == thread_id)
+                .collect();
+            let start = filtered.len().saturating_sub(limit);
+            filtered[start..].iter().map(|m| (*m).clone()).collect()
+        };
+        let mut uids: Vec<String> = msgs.iter().map(|m| m.uid_from.clone()).collect();
+        uids.sort();
+        uids.dedup();
+        let profiles = self.resolve_profiles(&uids).await;
+        self.enrich_recent(&mut msgs, &profiles);
+        let out: Vec<Value> = msgs
             .iter()
-            .filter(|m| m.thread_id == thread_id)
+            .map(|m| self.message_json(m, None, None))
             .collect();
-        let start = filtered.len().saturating_sub(limit);
-        let msgs: Vec<Value> = filtered[start..]
-            .iter()
-            .map(|m| self.message_json(m, None))
-            .collect();
-        json!({ "thread_id": thread_id, "messages": msgs })
+        json!({ "thread_id": thread_id, "messages": out })
     }
 
     /// Gửi tin qua tài khoản bot đang login (mục Zalo Chat).
@@ -720,14 +814,29 @@ impl PanelState {
         Ok(json!({ "ok": true, "msg_id": msg_id }))
     }
 
-    /// Hồ sơ bot (mục Hồ sơ & dữ liệu).
+    /// Hồ sơ bot (mục Hồ sơ & dữ liệu) — kèm tên hiển thị + avatar Zalo
+    /// thật của tài khoản bot (tra qua `resolve_profiles` như tin nhắn;
+    /// chưa tra được thì null, frontend fallback chữ "JT").
     pub async fn profile_json(&self) -> Value {
         let groups = self.group_rows().await;
+        let uid = self.uid.lock().unwrap().clone();
+        let (display_name, avatar_url) = match &uid {
+            Some(u) => {
+                let profiles = self.resolve_profiles(&[u.clone()]).await;
+                match profiles.get(u) {
+                    Some(p) => (Some(p.display_name.clone()), Some(p.avatar_url.clone())),
+                    None => (None, None),
+                }
+            }
+            None => (None, None),
+        };
         json!({
             "version": BOT_VERSION,
             "name_bot": self.name_bot,
             "prefix": self.prefix,
-            "uid": self.uid.lock().unwrap().clone(),
+            "uid": uid,
+            "display_name": display_name,
+            "avatar_url": avatar_url,
             "logged_in": self.logged_in.load(Ordering::SeqCst),
             "admin_count": self.admin_count,
             "support_count": self.support_count,
@@ -808,11 +917,64 @@ impl PanelState {
             return out;
         };
         let mut cache = self.group_names.lock().unwrap();
+        let mut avatars = self.group_avatars.lock().unwrap();
         for id in &missing {
             if let Some(name) = extract_group_name(&value, id) {
                 cache.insert(id.clone(), (name.clone(), Instant::now()));
                 out.insert(id.clone(), name);
             }
+            // Avatar nhóm (nếu Zalo trả kèm) cache cùng TTL với tên.
+            if let Some(url) = extract_group_avatar(&value, id) {
+                avatars.insert(id.clone(), (url, Instant::now()));
+            }
+        }
+        out
+    }
+
+    /// Tra hồ sơ Zalo thật (tên hiển thị + avatar) cho 1 loạt uid —
+    /// uid nào có trong cache 1h thì dùng cache, còn thiếu thì gọi
+    /// `ZaloBot::get_user_info` 1 lần cho tất cả uid thiếu rồi cache lại.
+    /// API lỗi hoặc uid không có hồ sơ → trả phần đã có trong cache
+    /// (frontend fallback UID + avatar chữ cái, không bịa tên/avatar).
+    async fn resolve_profiles(&self, uids: &[String]) -> HashMap<String, UserProfile> {
+        let mut out: HashMap<String, UserProfile> = HashMap::new();
+        let mut missing: Vec<String> = Vec::new();
+        {
+            let cache = self.profiles.lock().unwrap();
+            for uid in uids {
+                match cache.get(uid) {
+                    Some((p, at)) if at.elapsed() < PROFILE_CACHE_TTL => {
+                        out.insert(uid.clone(), p.clone());
+                    }
+                    _ => missing.push(uid.clone()),
+                }
+            }
+        }
+        if missing.is_empty() {
+            return out;
+        }
+        let Some(bot) = self.bot() else {
+            return out;
+        };
+        let refs: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+        let Ok(value) = bot.get_user_info(&refs).await else {
+            return out;
+        };
+        let found = parse_user_profiles(&value);
+        let mut cache = self.profiles.lock().unwrap();
+        for (uid, prof) in found {
+            if cache.len() >= MAX_PROFILE_CACHE {
+                // Đuổi entry cũ nhất để cache không phình vô hạn.
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(uid.clone(), (prof.clone(), Instant::now()));
+            out.insert(uid, prof);
         }
         out
     }
@@ -944,6 +1106,89 @@ fn extract_group_name(value: &Value, id: &str) -> Option<String> {
     None
 }
 
+/// Avatar nhóm từ cùng response `get_group_info` như tên nhóm
+/// (`gridInfoMap[id].avatar`, fallback vài key khác; dạng mảng thì tìm
+/// theo gridId/id). Trả None khi Zalo không kèm avatar.
+fn extract_group_avatar(value: &Value, id: &str) -> Option<String> {
+    for key in ["avatar", "groupAvatar", "threadAvatar", "avatarUrl"] {
+        if let Some(s) = value
+            .get("gridInfoMap")
+            .and_then(|m| m.get(id))
+            .and_then(|g| g.get(key))
+            .and_then(|v| v.as_str())
+        {
+            if !s.trim().is_empty() {
+                return Some(s.trim().to_string());
+            }
+        }
+    }
+    if let Some(arr) = value.get("gridInfoMap").and_then(|v| v.as_array()) {
+        for g in arr {
+            let gid = g
+                .get("gridId")
+                .and_then(|v| v.as_str())
+                .or_else(|| g.get("id").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            if gid == id {
+                for key in ["avatar", "groupAvatar", "threadAvatar", "avatarUrl"] {
+                    if let Some(s) = g.get(key).and_then(|v| v.as_str()) {
+                        if !s.trim().is_empty() {
+                            return Some(s.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Bóc hồ sơ Zalo thật từ response `ZaloBot::get_user_info` (toàn bộ
+/// `UserInfoResponse` serialize thành JSON: `changed_profiles` /
+/// `unchanged_profiles` map `{uid}_0` → profile có `zaloName` +
+/// `avatar`; `data` bọc ngoài cũng chấp nhận). Tên ưu tiên `zaloName`
+/// (tên hiển thị Zalo), fallback `displayName` rồi `username`. Entry
+/// không có tên thì bỏ (không bịa tên); avatar trống thì giữ chuỗi rỗng
+/// để frontend fallback avatar chữ cái.
+fn parse_user_profiles(value: &Value) -> HashMap<String, UserProfile> {
+    let mut out: HashMap<String, UserProfile> = HashMap::new();
+    let root = value.get("data").unwrap_or(value);
+    for map_key in ["changed_profiles", "unchanged_profiles"] {
+        let Some(map) = root.get(map_key).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (raw_key, prof) in map {
+            let uid = raw_key.strip_suffix("_0").unwrap_or(raw_key);
+            if uid.is_empty() || out.contains_key(uid) {
+                continue;
+            }
+            let name = prof
+                .get("zaloName")
+                .or_else(|| prof.get("displayName"))
+                .or_else(|| prof.get("username"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let avatar = prof
+                .get("avatar")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            if let Some(name) = name {
+                out.insert(
+                    uid.to_string(),
+                    UserProfile {
+                        display_name: name.to_string(),
+                        avatar_url: avatar.to_string(),
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,18 +1253,19 @@ mod tests {
         cleanup(&path);
     }
 
-    #[test]
-    fn tin_gan_day_gioi_han_100() {
+    #[tokio::test]
+    async fn tin_gan_day_gioi_han_100() {
         let (st, path) = state_for_test("recent");
         for i in 0..(MAX_RECENT_MESSAGES + 10) {
             st.note_recent("123456", true, "999", &format!("tin {i}"));
         }
-        let v = st.thread_messages_json("123456", 200);
+        let v = st.thread_messages_json("123456", 200).await;
         assert_eq!(v["messages"].as_array().unwrap().len(), MAX_RECENT_MESSAGES);
         assert_eq!(v["messages"][0]["text"], "tin 10");
         // Nhóm khác không lẫn vào.
         assert_eq!(
-            st.thread_messages_json("654321", 10)["messages"]
+            st.thread_messages_json("654321", 10)
+                .await["messages"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -1028,14 +1274,14 @@ mod tests {
         cleanup(&path);
     }
 
-    #[test]
-    fn lenh_dien_vao_tin_gan_day_dung_tin() {
+    #[tokio::test]
+    async fn lenh_dien_vao_tin_gan_day_dung_tin() {
         let (st, path) = state_for_test("cmdmsg");
         st.note_recent("123456", true, "999", "/menu");
         st.note_recent("123456", true, "999", "xin chào");
         // Chỉ tin /menu được điền lệnh + độ trễ.
         st.note_command_for_message("123456", "999", "/menu", "menu", 12.34);
-        let v = st.thread_messages_json("123456", 10);
+        let v = st.thread_messages_json("123456", 10).await;
         let msgs = v["messages"].as_array().unwrap();
         assert_eq!(msgs[0]["command"], "menu");
         assert_eq!(msgs[0]["latency_ms"], 12.3);
@@ -1045,12 +1291,94 @@ mod tests {
         assert!(msgs[1]["latency_ms"].is_null());
         // Tin khác nhóm không bị điền nhầm.
         st.note_command_for_message("999999", "999", "/menu", "menu", 1.0);
-        let v = st.thread_messages_json("123456", 10);
+        let v = st.thread_messages_json("123456", 10).await;
         assert_eq!(v["messages"][0]["latency_ms"], 12.3);
         // Tên lệnh rỗng thì không điền gì.
         st.note_command_for_message("123456", "999", "xin chào", "", 5.0);
-        let v = st.thread_messages_json("123456", 10);
+        let v = st.thread_messages_json("123456", 10).await;
         assert!(v["messages"][1]["command"].is_null());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn boc_ho_so_zalo_tu_get_user_info() {
+        // Response thật của upstream: changed_profiles map "{uid}_0".
+        let value = json!({
+            "changed_profiles": {
+                "418669971689260834_0": {
+                    "zaloName": "John Tran",
+                    "displayName": "John",
+                    "avatar": "https://example.com/avt.jpg"
+                },
+                "999_0": {
+                    "displayName": "Bạn Bè",
+                    "avatar": ""
+                },
+                "888_0": { "avatar": "https://example.com/x.jpg" }
+            },
+            "unchanged_profiles": {
+                "777": { "zaloName": "Bạn Cũ", "avatar": "https://example.com/c.jpg" }
+            }
+        });
+        let out = parse_user_profiles(&value);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out["418669971689260834"].display_name, "John Tran");
+        assert_eq!(
+            out["418669971689260834"].avatar_url,
+            "https://example.com/avt.jpg"
+        );
+        // Không có zaloName thì fallback displayName; avatar trống giữ "".
+        assert_eq!(out["999"].display_name, "Bạn Bè");
+        assert_eq!(out["999"].avatar_url, "");
+        // Key không có "_0" vẫn đọc được.
+        assert_eq!(out["777"].display_name, "Bạn Cũ");
+        // Không có tên thì bỏ (không bịa tên).
+        assert!(!out.contains_key("888"));
+    }
+
+    #[test]
+    fn boc_avatar_nhom_tu_get_group_info() {
+        let value = json!({
+            "gridInfoMap": {
+                "123456": { "name": "Nhóm Test", "avatar": "https://example.com/g.jpg" }
+            }
+        });
+        assert_eq!(
+            extract_group_avatar(&value, "123456").as_deref(),
+            Some("https://example.com/g.jpg")
+        );
+        assert_eq!(extract_group_avatar(&value, "999999"), None);
+    }
+
+    #[tokio::test]
+    async fn feed_hien_ten_va_avatar_that_khi_co_trong_cache() {
+        let (st, path) = state_for_test("profiles");
+        st.note_recent("123456", true, "999", "xin chào");
+        st.note_recent("123456", true, "888", "chào bạn");
+        // Giả lập hồ sơ đã tra được (không cần bot login / mạng).
+        st.profiles.lock().unwrap().insert(
+            "999".to_string(),
+            (
+                UserProfile {
+                    display_name: "An Nguyễn".to_string(),
+                    avatar_url: "https://example.com/an.jpg".to_string(),
+                },
+                Instant::now(),
+            ),
+        );
+        let v = st.recent_feed_json(10).await;
+        let msgs = v["messages"].as_array().unwrap();
+        // Tin mới nhất trước: 888 chưa có hồ sơ → fallback null.
+        assert!(msgs[0]["display_name"].is_null());
+        assert!(msgs[0]["avatar_url"].is_null());
+        // Tin của 999 có tên + avatar thật.
+        assert_eq!(msgs[1]["display_name"], "An Nguyễn");
+        assert_eq!(msgs[1]["avatar_url"], "https://example.com/an.jpg");
+        // Zalo Chat cũng enrich như feed trang chính.
+        let v = st.thread_messages_json("123456", 10).await;
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["display_name"], "An Nguyễn");
+        assert_eq!(msgs[1]["display_name"], Value::Null);
         cleanup(&path);
     }
 
