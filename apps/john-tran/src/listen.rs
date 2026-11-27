@@ -793,7 +793,7 @@ fn spawn_thread_worker(
                     );
                 });
             } else if is_music_nav(&job.text_trim)
-                && router.has_pending_music(&job.thread_id).await
+                && router.has_pending_music(&job.thread_id, &job.uid_from).await
             {
                 // Chọn nhạc (gõ số sau /scl): resolve + tải/convert có
                 // thể mất tới ~90s. Trước đây tin thường chạy nối tiếp

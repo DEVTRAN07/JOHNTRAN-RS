@@ -105,6 +105,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_options_tach_quality_khoi_query() {
+        // `/scl see tình 320` → query "see tình", quality 320.
+        assert_eq!(
+            parse_options(&[
+                "see".to_string(),
+                "tình".to_string(),
+                "320".to_string()
+            ]),
+            (
+                vec!["see".to_string(), "tình".to_string()],
+                Some(320)
+            )
+        );
+        // `/scl <từ khóa> -q 128` và `--quality 320`.
+        assert_eq!(
+            parse_options(&["a".to_string(), "-q".to_string(), "128".to_string()]),
+            (vec!["a".to_string()], Some(128))
+        );
+        assert_eq!(
+            parse_options(&[
+                "a".to_string(),
+                "--quality".to_string(),
+                "320".to_string()
+            ]),
+            (vec!["a".to_string()], Some(320))
+        );
+        // Chỉ quality, không query → rest rỗng (router trả thẻ usage).
+        assert_eq!(
+            parse_options(&["320".to_string()]),
+            (Vec::<String>::new(), Some(320))
+        );
+        assert_eq!(
+            parse_options(&["-q".to_string(), "128".to_string()]),
+            (Vec::<String>::new(), Some(128))
+        );
+    }
+
+    #[test]
     fn parse_next_prev_out() {
         assert_eq!(parse_args(&["next".to_string()]), MusicAction::Next);
         assert_eq!(parse_args(&["prev".to_string()]), MusicAction::Prev);
