@@ -312,6 +312,97 @@ async fn send_reply(
                 }
             }
         }
+        Reply::Attachments { text, files } => {
+            // /tiktok: file đầu (video) kèm caption, các file sau
+            // (nhạc gốc) gửi tiếp trong cùng luồng — JS gom cả hai
+            // trong 1 tin (`attachments: [video, audio]`), Zalo Rust
+            // chỉ nhận 1 file/tin nên gửi nối tiếp. Lỗi file nào thì
+            // báo rõ tên file đó về nhóm, không lặng im; file còn
+            // lại vẫn gửi tiếp. Trả id tin đầu (có caption) để hẹn
+            // tự thu hồi như Attachment thường.
+            if files.is_empty() {
+                let r = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    bot.send_message_track(&job.thread_id, &text, job.is_group),
+                )
+                .await;
+                match r {
+                    Ok(Ok(ids)) => (true, Some(ids)),
+                    Ok(Err(e)) => {
+                        println!("[send] lỗi: {e}");
+                        panel.note_send_error();
+                        shared_metrics().record_error();
+                        (false, None)
+                    }
+                    Err(_) => {
+                        println!("[send] lỗi: gửi text quá 30 giây");
+                        panel.note_send_error();
+                        shared_metrics().record_error();
+                        (false, None)
+                    }
+                }
+            } else {
+                let mut first_ids = None;
+                let mut all_ok = true;
+                for (i, file) in files.iter().enumerate() {
+                    let path = file.to_string_lossy().to_string();
+                    let fname = file
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.clone());
+                    // Chỉ file đầu mang caption; file sau gửi kèm
+                    // caption rỗng (send_attachment cũng dùng "").
+                    let caption = if i == 0 { text.as_str() } else { "" };
+                    let r = tokio::time::timeout(
+                        ATTACH_SEND_TIMEOUT,
+                        bot.send_attachment_with_caption_track(
+                            &job.thread_id,
+                            &path,
+                            caption,
+                            &[],
+                            job.is_group,
+                        ),
+                    )
+                    .await;
+                    match r {
+                        Ok(Ok(ids)) => {
+                            if i == 0 {
+                                first_ids = Some(ids);
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            println!("[send] gửi file {fname} lỗi: {e}");
+                            panel.note_send_error();
+                            shared_metrics().record_error();
+                            report_attach_failure(
+                                bot,
+                                panel,
+                                job,
+                                &format!("{fname}: {e}"),
+                            )
+                            .await;
+                            all_ok = false;
+                        }
+                        Err(_) => {
+                            println!("[send] gửi file {fname} lỗi: quá 150 giây");
+                            panel.note_send_error();
+                            shared_metrics().record_error();
+                            report_attach_failure(
+                                bot,
+                                panel,
+                                job,
+                                &format!(
+                                    "{fname}: quá thời gian chờ tải lên (150 giây), thử lại sau nhé"
+                                ),
+                            )
+                            .await;
+                            all_ok = false;
+                        }
+                    }
+                }
+                (all_ok, first_ids)
+            }
+        }
         Reply::AttachmentWithMentions {
             text,
             file,

@@ -52,6 +52,11 @@ pub enum Reply {
         file: PathBuf,
         mentions: Vec<SendMention>,
     },
+    /// Nhiều file đính kèm (vd /tiktok: video + nhạc gốc) — listen.rs
+    /// gửi file đầu kèm caption, các file sau gửi tiếp trong cùng
+    /// luồng (Zalo Rust chỉ nhận 1 file/tin, không gom được như
+    /// `attachments: [video, audio]` của JS).
+    Attachments { text: String, files: Vec<PathBuf> },
     /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
     /// (+ upload_voice_url), không gửi như file đính kèm như trước.
     Voice { text: String, file: PathBuf },
@@ -1325,34 +1330,10 @@ impl Router {
                     Err(e) => Reply::Text(e),
                 }
             }
-            "tiktok" => {
-                match commands::tiktok::run_tiktok(
-                    &self.http,
-                    &args,
-                    &cfg.services.tiktok_api_url,
-                )
-                .await
-                {
-                    commands::tiktok::TiktokOutcome::Text(t) => Reply::Text(t),
-                    commands::tiktok::TiktokOutcome::Media {
-                        text,
-                        mut files,
-                        temp_dir,
-                    } => {
-                        if let Some(file) = files.first().cloned() {
-                            for extra in files.drain(1..) {
-                                schedule_cleanup(extra);
-                            }
-                            schedule_cleanup(file.clone());
-                            let _ = temp_dir;
-                            Reply::Attachment { text, file }
-                        } else {
-                            commands::tiktok::cleanup_temp_dir(&temp_dir);
-                            Reply::Text(text)
-                        }
-                    }
-                }
-            }
+            "tiktok" => tiktok_outcome_to_reply(
+                commands::tiktok::run_tiktok(&self.http, &args, &cfg.services.tiktok_api_url)
+                    .await,
+            ),
             "infofb" => media_outcome_to_reply(
                 commands::media::infofb_run(&self.http, &cfg.prefix, &args).await,
             )
@@ -5818,6 +5799,46 @@ fn is_stk_not_found_error(err: &str) -> bool {
         || lower.contains("het han")
 }
 
+/// Map kết quả /tiktok sang Reply — tách riêng để test được mà không
+/// cần gọi TikTok thật. JS gốc (`plugins/commands/tiktok.js`,
+/// `buildSendableAttachments`) gửi CẢ video.mp4 và audio (mp3/m4a)
+/// trong 1 tin, caption ghi "🎵 Nhạc gốc (đính kèm)": Media 2 file
+/// [video, audio] phải trả `Attachments` giữ đủ cả 2 file theo đúng
+/// thứ tự đó, KHÔNG được bỏ file nhạc như code cũ (`files.first()` +
+/// `schedule_cleanup` cho phần còn lại). File rỗng → Text.
+/// Dọn file tạm muộn dần theo thứ tự: file thứ i chỉ bắt đầu gửi sau
+/// khi i file trước đã gửi xong (mỗi file chặn tối đa 150s ở
+/// listen.rs) nên hẹn 180s, 360s, ... để file sau không bị xóa
+/// giữa lúc upload.
+fn tiktok_outcome_to_reply(outcome: commands::tiktok::TiktokOutcome) -> Reply {
+    match outcome {
+        commands::tiktok::TiktokOutcome::Text(t) => Reply::Text(t),
+        commands::tiktok::TiktokOutcome::Media {
+            text,
+            files,
+            temp_dir,
+        } => {
+            if files.is_empty() {
+                commands::tiktok::cleanup_temp_dir(&temp_dir);
+                Reply::Text(text)
+            } else {
+                for (i, f) in files.iter().enumerate() {
+                    schedule_cleanup_after(f.clone(), 180 + (i as u64) * 180);
+                }
+                let _ = temp_dir;
+                Reply::Attachments { text, files }
+            }
+        }
+    }
+}
+
+fn schedule_cleanup_after(path: PathBuf, secs: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        let _ = std::fs::remove_file(&path);
+    });
+}
+
 /// Xóa file tạm sau 180s — PHẢI dài hơn ATTACH_SEND_TIMEOUT (150s,
 /// listen.rs): file đính kèm vẫn có thể đang upload/chờ event
 /// `file_done` của Zalo thì timer 60s cũ xóa mất file giữa chừng
@@ -7934,6 +7955,80 @@ mod tests {
             .expect("task giữ engine kẹt")
             .expect("task giữ engine panic");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// Hồi quy /tiktok bỏ file nhạc gốc: JS gốc gửi CẢ video.mp4 và
+    /// audio trong 1 tin (`attachments: [video, audio]`, caption
+    /// "🎵 Nhạc gốc (đính kèm)"); code cũ chỉ lấy `files.first()`
+    /// rồi hẹn xóa phần còn lại nên nhóm nhận caption hứa có nhạc
+    /// nhưng không có file nhạc nào. Map ở tầng Reply, không gọi
+    /// TikTok thật.
+    #[tokio::test]
+    async fn tiktok_media_hai_file_giu_ca_video_va_nhac() {
+        let dir = std::env::temp_dir().join("jt-router-tiktok-test-2files");
+        let _ = std::fs::create_dir_all(&dir);
+        let video = dir.join("video.mp4");
+        let audio = dir.join("audio.mp3");
+        std::fs::write(&video, b"fake-video").unwrap();
+        std::fs::write(&audio, b"fake-audio").unwrap();
+        let caption = "🎵 Nhạc gốc (đính kèm)".to_string();
+        let reply = tiktok_outcome_to_reply(commands::tiktok::TiktokOutcome::Media {
+            text: caption.clone(),
+            files: vec![video.clone(), audio.clone()],
+            temp_dir: dir.clone(),
+        });
+        match reply {
+            Reply::Attachments { text, files } => {
+                assert_eq!(text, caption, "caption giu nguyen");
+                assert_eq!(
+                    files,
+                    vec![video.clone(), audio.clone()],
+                    "giu du ca video + nhac, dung thu tu [video, audio]"
+                );
+            }
+            // Reply không có Debug nên không in được variant lạ.
+            _ => panic!("mong doi Attachments 2 file"),
+        }
+        // Map không được xóa file nào ngay (file nhạc cũ bị hẹn xóa
+        // mà không gửi): cả 2 file vẫn còn trên đĩa để listen.rs gửi.
+        assert!(video.exists(), "video.mp4 phai con de gui");
+        assert!(audio.exists(), "audio.mp3 phai con de gui");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tiktok_media_mot_file_van_gui_dang_attachments() {
+        let dir = std::env::temp_dir().join("jt-router-tiktok-test-1file");
+        let _ = std::fs::create_dir_all(&dir);
+        let video = dir.join("video.mp4");
+        std::fs::write(&video, b"fake-video").unwrap();
+        let reply = tiktok_outcome_to_reply(commands::tiktok::TiktokOutcome::Media {
+            text: "cap".to_string(),
+            files: vec![video.clone()],
+            temp_dir: dir.clone(),
+        });
+        assert!(
+            matches!(reply, Reply::Attachments { files, .. } if files == vec![video]),
+            "1 file van phai di dang Attachments, khong rot ve Text"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tiktok_media_rong_tra_text_va_don_thu_muc_tam() {
+        let dir = std::env::temp_dir().join("jt-router-tiktok-test-0file");
+        let _ = std::fs::create_dir_all(&dir);
+        let reply = tiktok_outcome_to_reply(commands::tiktok::TiktokOutcome::Media {
+            text: "❌ Không có file.".to_string(),
+            files: vec![],
+            temp_dir: dir.clone(),
+        });
+        assert!(
+            matches!(reply, Reply::Text(t) if t.contains("Không có file")),
+            "khong co file thi tra Text"
+        );
+        assert!(!dir.exists(), "thu muc tam phai duoc don khi khong co file");
     }
 
     /// 10 lệnh nhanh chạy song song đều trả lời (không có lock toàn cục
