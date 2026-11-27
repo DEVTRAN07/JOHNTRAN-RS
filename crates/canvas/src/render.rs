@@ -30,14 +30,16 @@
 //    JS không bao giờ cắt chữ.
 //  - Ảnh nền: chỉ dùng ảnh đã tải sẵn trong theme/ (JS tải khi cần qua
 //    HTTP); thiếu ảnh → gradient Aurora fallback, không crash.
-//  - Avatar: chỉ vẽ khi spec có đường dẫn file local; còn lại vẽ
-//    monogram (initials) như JS fallback.
+//  - Avatar: JS tải ảnh thật qua HTTP (avatarCache); Rust không tải HTTP
+//    nên chỉ vẽ khi spec có đường dẫn file local, còn lại vẽ monogram
+//    (initials) — monogram là fallback riêng của Rust, không phải của JS.
 //  - Thumbnail nhạc: không tải HTTP; vẽ cover fallback; spec có
 //    thumbnailPath local thì dùng.
 //  - Màu chữ ngẫu nhiên: JS đổi màu theo renderSeed mỗi lần vẽ; Rust dùng
 //    render_seed() theo thời gian nên cũng đổi mỗi lần vẽ (gallery theme).
-//  - Status: CPU hiển thị load 1m (không phải %), DISK/UPLOAD/DOWNLOAD "N/A"
-//    khi spec thiếu dữ liệu — như bản trước.
+//  - Status: CPU hiển thị load 1m (không phải %); RAM/DISK theo byte,
+//    mạng theo KB/s, OS/kernel/arch từ status_spec (Linux + macOS đều
+//    có số thật). "N/A"/"—" chỉ khi spec thiếu key (caller cũ).
 //  - Rộng render: WIDTH = 750 theo config.yml (canvas.width: 750). Ảnh mẫu
 //    menu user gửi là 750x527 = đúng công thức JS round(750*900/1280).
 //    Status đổi từ 1280x896 → 750x525 (cùng thiết kế, đúng config thật).
@@ -324,6 +326,19 @@ fn percent(used: u64, total: u64) -> f64 {
     }
 }
 
+/// "4.0.0" -> "v4.0.0"; "v4.0.0" giữ nguyên — JS luôn vẽ "v"+botVersion
+/// (menu.js/status.js footer). Dùng cho menu, status, folder.
+fn version_display(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        "v4.0.0".to_string()
+    } else if t.starts_with('v') || t.starts_with('V') {
+        t.to_string()
+    } else {
+        format!("v{t}")
+    }
+}
+
 /// "Linux 6.8.0 x64" — JS status.js os_display.
 fn os_display(os: &str, kernel: &str, arch: &str) -> String {
     let os_name = match os {
@@ -378,7 +393,8 @@ fn normalize_member(name: &str) -> String {
     }
 }
 
-/// Vẽ avatar tròn: ảnh local nếu có, không thì monogram như JS fallback.
+/// Vẽ avatar tròn: ảnh local nếu có; không thì monogram (initials).
+/// Monogram là fallback riêng của Rust (không tải HTTP) — JS tải ảnh thật.
 fn draw_avatar(pm: &mut Pixmap, fonts: &Fonts, cx: f32, cy: f32, d: f32, name: &str, path: Option<&str>) {
     let mut drew = false;
     if let Some(p) = path {
@@ -402,7 +418,7 @@ fn draw_avatar(pm: &mut Pixmap, fonts: &Fonts, cx: f32, cy: f32, d: f32, name: &
         }
     }
     if !drew {
-        // Fallback JS: gradient + initials.
+        // Fallback (chỉ Rust): gradient + initials.
         let r = d / 2.0;
         fill_circle_gradient(
             pm,
@@ -822,7 +838,7 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
         &muted,
     );
     let prefix = get_str(spec, "prefix").unwrap_or("/");
-    let version = get_str(spec, "botVersion").unwrap_or("v4.0.0");
+    let version = version_display(get_str(spec, "botVersion").unwrap_or("4.0.0"));
     let right = format!("PREFIX {prefix} · {version}");
     let rw = measure_text(&fonts, &right, s(10.0), true);
     draw_text(
@@ -2377,8 +2393,11 @@ fn draw_info(pm: &mut Pixmap, fonts: &Fonts, x: f32, y: f32, w: f32, label_txt: 
 }
 
 /// Thẻ status — JS status.js.
-/// Spec: { botName, version, prefix, uptimeSecs, cpuLoad1m?, ramUsed, ramTotal,
-///   diskUsed, diskTotal, netUp?, netDown?, os, kernel, arch, threads?, users? }.
+/// Spec: { botName, botAvatar, version, prefix, uptimeSecs, cpuLoad1m,
+///   ramUsed, ramTotal, diskUsed, diskTotal, netUp?, netDown?, os, kernel,
+///   arch, threads?, users?, latencyMs?, group: { name, enabled } }.
+/// Các key trên do commands::system::status_spec build (Linux + macOS);
+/// thiếu key nào thì ô đó "N/A"/"—" (không sai số).
 fn render_status(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let pal = aurora_palette();
@@ -2391,9 +2410,25 @@ fn render_status(spec: &Value) -> Pixmap {
     let accent = pal.accent;
     let pad = s(24.0);
 
-    // Header.
+    // Header: avatar thật của bot nếu spec có đường dẫn file local
+    // (botAvatar do router điền; "" thì giữ icon bot như trước).
+    // draw_avatar tự rơi về monogram khi file không đọc được.
     let icon_r = s(22.0);
-    draw_bot_icon(&mut pm, &fonts, pad + icon_r, s(22.0) + icon_r, icon_r);
+    let bot_name = get_str(spec, "botName").unwrap_or("JOHNTRAN");
+    let bot_avatar = get_str(spec, "botAvatar").filter(|a| !a.is_empty());
+    if bot_avatar.is_some() {
+        draw_avatar(
+            &mut pm,
+            &fonts,
+            pad + icon_r,
+            s(22.0) + icon_r,
+            icon_r * 2.0,
+            bot_name,
+            bot_avatar,
+        );
+    } else {
+        draw_bot_icon(&mut pm, &fonts, pad + icon_r, s(22.0) + icon_r, icon_r);
+    }
     draw_text_shadowed(&mut pm, &fonts, "JOHNTRAN-JS", pad + s(54.0), s(37.0), s(22.0), true, &text);
     draw_text(
         &mut pm,
@@ -2448,7 +2483,7 @@ fn render_status(spec: &Value) -> Pixmap {
     let ih = s(250.0);
     panel_aurora(&mut pm, pad, iy, w as f32 - 2.0 * pad, ih, s(12.0), None);
     let mut y = iy + s(30.0);
-    let row_gap = s(34.0);
+    let row_gap = s(30.0);
     let os = os_display(
         get_str(spec, "os").unwrap_or("linux"),
         get_str(spec, "kernel").unwrap_or(""),
@@ -2456,6 +2491,7 @@ fn render_status(spec: &Value) -> Pixmap {
     );
     draw_info(&mut pm, &fonts, pad + s(16.0), y, w as f32 - 2.0 * pad - s(32.0), "HỆ ĐIỀU HÀNH", &os);
     y += row_gap;
+    let version = version_display(get_str(spec, "version").unwrap_or("4.0.0"));
     draw_info(
         &mut pm,
         &fonts,
@@ -2463,7 +2499,7 @@ fn render_status(spec: &Value) -> Pixmap {
         y,
         w as f32 - 2.0 * pad - s(32.0),
         "PHIÊN BẢN",
-        get_str(spec, "version").unwrap_or("v4.0.0"),
+        &version,
     );
     y += row_gap;
     draw_info(
@@ -2495,8 +2531,23 @@ fn render_status(spec: &Value) -> Pixmap {
     };
     draw_info(&mut pm, &fonts, pad + s(16.0), y, w as f32 - 2.0 * pad - s(32.0), "ĐỘ TRỄ", &lat);
     y += row_gap;
-    let bot_name = get_str(spec, "botName").unwrap_or("JOHNTRAN");
     draw_info(&mut pm, &fonts, pad + s(16.0), y, w as f32 - 2.0 * pad - s(32.0), "BOT", bot_name);
+    y += row_gap;
+    // Nhóm hiện tại + trạng thái bật/tắt (pill ONLINE/OFFLINE của JS).
+    let group_txt = match spec.get("group") {
+        Some(g) => {
+            let gname = opt_str(Some(g), "name").unwrap_or("Nhóm hiện tại");
+            let gname = if gname.chars().count() > 28 {
+                format!("{}…", gname.chars().take(27).collect::<String>())
+            } else {
+                gname.to_string()
+            };
+            let enabled = g.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            format!("{gname} · {}", if enabled { "ONLINE" } else { "OFFLINE" })
+        }
+        None => "—".to_string(),
+    };
+    draw_info(&mut pm, &fonts, pad + s(16.0), y, w as f32 - 2.0 * pad - s(32.0), "NHÓM", &group_txt);
 
     // Footer.
     let fw = measure_text(&fonts, bot_name, s(9.0), true);
@@ -5440,7 +5491,8 @@ mod tests {
         let spec = json!({
             "type": "status",
             "botName": "JOHNTRAN",
-            "version": "v4.0.0",
+            "botAvatar": "",
+            "version": "4.0.0",
             "prefix": "/",
             "uptimeSecs": 98765,
             "cpuLoad1m": 0.42,
@@ -5448,15 +5500,26 @@ mod tests {
             "ramTotal": 8589934592i64,
             "diskUsed": 10737418240i64,
             "diskTotal": 107374182400i64,
+            "netUp": "1.5 KB/s",
+            "netDown": "2.0 KB/s",
             "os": "linux",
             "kernel": "6.8.0-31-generic",
             "arch": "x64",
             "threads": 120,
             "users": 3400,
-            "latencyMs": 42
+            "latencyMs": 42,
+            "group": {"name": "Nhóm Test", "enabled": true}
         });
         let png = dispatch(&spec).expect("status");
         assert_eq!(png_size(&png), (750, 525));
+    }
+
+    #[test]
+    fn version_display_adds_v_once() {
+        assert_eq!(version_display("4.0.0"), "v4.0.0");
+        assert_eq!(version_display("v4.0.0"), "v4.0.0");
+        assert_eq!(version_display("  4.0.0 "), "v4.0.0");
+        assert_eq!(version_display(""), "v4.0.0");
     }
 
     #[test]

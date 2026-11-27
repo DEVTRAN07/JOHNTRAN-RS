@@ -9,6 +9,7 @@
 // để card/menu/upt/bridge vẫn spawn được tạm thời; phase sau gọi
 // render_png() in-process (xem docs/ARCHITECTURE.md mục Hiệu năng).
 
+pub mod avatar_cache;
 pub mod menu_icons;
 pub mod profile_card;
 pub mod render;

@@ -599,12 +599,21 @@ impl CaroReply {
     }
 
     /// Text fallback khi render Canvas lỗi — y hệt `sendBoard` của JS:
-    /// caption + bàn cờ text.
+    /// caption + bàn cờ text. Caption phải gồm cả `extra` (vd tên
+    /// người vào phòng, lý do hủy ván khi `/caro off`): `board_message`
+    /// không nhận extra nên dựng lại từ `board_caption` + `render_board`
+    /// thay vì gọi nó (trước đây fallback làm rơi toàn bộ extra).
     pub fn fallback_text(&self) -> String {
         match self {
             CaroReply::Text(t) => t.clone(),
-            CaroReply::Board { session, heading, .. } => {
-                crate::caro::board_message(session, heading)
+            CaroReply::Board { session, heading, extra } => {
+                let caption = crate::caro::board_caption(session, heading, extra);
+                let grid = crate::caro::render_board(&session.board);
+                [caption, grid]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
             }
         }
     }

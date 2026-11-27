@@ -21,40 +21,52 @@
 //!   `hydrateRankingAvatars`).
 //!
 //! CHƯA CÓ (ghi rõ, không giấu):
-//! - Snapshot `jobs`: cần job runner của router — phase sau.
-//! - `slow_handlers`, `first_response`, `first_response_start`,
-//!   `message_delivery_age`, `event_loop`, `listener_stages`,
-//!   `api_calls`, `sdk_phases`, `caches`: chưa có nguồn đo —
-//!   snapshot để trống/None, `build_stats_text` in đúng các dòng
-//!   "Chưa có dữ liệu" như JS.
-//! - `TopchatHistory` / `TopchatDiagnostics`: chưa persist vào
-//!   ThreadData (JS lưu `topchatHistoryDate/Complete/Version/Reason`
-//!   và `topchatDiagnostics` trong thread data) — builder để mặc
-//!   định, router điền khi pipeline đồng bộ lịch sử có.
+//! - Snapshot `jobs`: Rust chưa có job-queue/worker-pool tương đương JS
+//!   (`core/jobQueue`, worker pool) nên lane/worker để trống — xem
+//!   `syscmds::build_jobs_snapshot` (RAM thật, còn lại chờ nguồn).
+//! - `slow_handlers`, `message_delivery_age`, `event_loop`, `api_calls`,
+//!   `sdk_phases`, `caches`: chưa có nguồn đo — snapshot để trống/None,
+//!   `build_stats_text` in đúng các dòng "Chưa có dữ liệu" như JS.
+//! - `TopchatHistory`: chưa persist vào `ThreadData` (JS lưu
+//!   `topchatHistoryDate/Complete/Version/Reason` trong thread data)
+//!   và chưa có backfill lịch sử qua `old_messages` (khó — phase sau).
+//!   Hệ quả: nhãn lịch sử của `/topchat` vẫn là "ĐANG ĐỒNG BỘ LỊCH SỬ"
+//!   cho tới khi pipeline đồng bộ lịch sử có — KHÔNG bịa `complete=true`.
+//!   `TopchatDiagnostics` thì ĐÃ có số thật: `TopchatPending` tích lũy
+//!   realtime trong listen.rs (`snapshot_diagnostics`), router chỉ cần
+//!   đọc qua handle dùng chung (xem TÍCH HỢP).
 //! - Đếm `topchat` chỉ đếm tin đã qua dedup cliMsgId ở listen.rs
 //!   (trùng tin không đếm, như JS); KHÔNG lưu `topchatSeenMessageIds`
 //!   bền vững như JS (10k id) — restart bot thì cửa sổ dedup reset.
+//! - Tên thành viên KHÔNG lưu lúc đếm (JS lưu `dName` lúc đếm) —
+//!   router tra cứu tên/avatar khi chạy `/topchat` (như JS
+//!   `hydrateRankingAvatars`).
 //!
-//! TÍCH HỢP (router worker — file này KHÔNG tự sửa router):
-//! 1. Thêm field `metrics: Metrics` (hoặc `Arc<Metrics>`) vào
-//!    `Router` (`crates/router/src/lib.rs`), khởi tạo bằng
-//!    `Metrics::new()` trong `Router::new`.
-//! 2. Đầu `Router::handle_command`: `let started = Instant::now();`
-//!    tên lệnh đã resolve (sau alias). Cuối hàm (mọi đường return
-//!    có chạy lệnh, kể cả lỗi): gọi
-//!    `self.metrics.record_command(name, started.elapsed().as_secs_f64() * 1000.0)`;
-//!    lệnh lỗi thì `record_command_error(...)` thay cho
-//!    `record_command` (vừa đếm lệnh vừa đếm lỗi).
-//! 3. Arm `"stats"`: `run_stats(ctx, &build_stats_snapshot(&self.metrics))`.
-//! 4. Arm `"topchat"`: load `ThreadData` rồi
-//!    `run_topchat(ctx, &build_topchat_state(&data))`; tên/avatar
-//!    thành viên tra cứu như JS `hydrateRankingAvatars` rồi ghi vào
-//!    `state.counts` trước khi gọi (hiện builder để tên/avatar rỗng,
-//!    `build_ranking` sẽ hiển thị "Thành viên").
-//! 5. `record_message()` gọi ở listen.rs mỗi event tin nhắn đã qua
-//!    dedup (xem hook topchat trong `apps/john-tran/src/listen.rs`)
-//!    hoặc ở đầu `handle_command`/`handle_nav` — chọn MỘT chỗ, đừng
-//!    đếm trùng.
+//! TÍCH HỢP (Wave 2 đã nối xong — router đọc/ghi đúng các điểm dưới đây, file này không tự sửa router):
+//! - `Metrics` có MỘT instance dùng chung cả tiến trình:
+//!   `shared_metrics()` (xem cuối file). listen.rs đã ghi vào đó
+//!   (`record_message` mỗi tin qua dedup, `record_command` +
+//!   `record_first_response[_start]` + chặng `dispatch`/`ingest` ở
+//!   cuối xử lý lệnh trong worker). Router KHÔNG tạo `Metrics` riêng
+//!   (sẽ tách số liệu làm đôi) — dùng chung instance này.
+//! - Arm `"stats"`: `run_stats(ctx, &build_stats_snapshot(shared_metrics()))`
+//!   (thay cho `StatsSnapshot { uptime_minutes, ..Default::default() }`).
+//! - Arm `"topchat"`: TRƯỚC khi đọc `ThreadData`, flush đếm chờ:
+//!   `flush_topchat_to_store(&self.thread_store, &topchat_pending).await`
+//!   (khớp JS `topchat.js:140 flushGroup` — số liệu không trễ 2.5s);
+//!   `topchat_pending` là `Arc<Mutex<TopchatPending>>` dùng chung với
+//!   listen — `Router` giữ 1 handle (`Router::topchat_pending()`),
+//!   `serve()` trong listen.rs lấy đúng handle đó thay vì tạo riêng;
+//!   arm đọc `snapshot_diagnostics()` thay cho
+//!   `TopchatDiagnostics::default()`.
+//! - Arm `"jobs"`: `run_jobs(ctx, &build_jobs_snapshot_with(...))` —
+//!   xem `syscmds::build_jobs_snapshot` để biết nguồn thật nào điền
+//!   được ngay (RAM) và nguồn nào chưa có (lane/worker).
+//! - Lệnh lỗi: listen không phân biệt được lệnh lỗi vì
+//!   `handle_command` trả `Reply`, không trả lỗi — listen ghi
+//!   `record_command` cho MỌI lệnh có prefix. Router chỉ gọi thêm
+//!   `record_error()` khi biết chắc lệnh lỗi (KHÔNG gọi
+//!   `record_command_error` — sẽ đếm trùng lệnh).
 //!
 //! Tên `Metrics` ở đây là `commands::metrics::Metrics` (bộ đếm
 //! sống trong bộ nhớ), khác `store::Metrics` (bộ đệm đếm ghi
@@ -62,13 +74,26 @@
 //! đầy đủ, đừng `use` cả hai cùng lúc.
 
 use crate::syscmds::{
-    build_ranking, vietnam_date_key_now, CmdLatency, DayStats, LatencyStat, StatsSnapshot,
-    TopchatCounts, TopchatDiagnostics, TopchatHistory, TopchatMember, TopchatState,
+    build_ranking, vietnam_date_key_from_unix, vietnam_date_key_now, CmdLatency, DayStats,
+    LatencyStat, StatsSnapshot, TopchatCounts, TopchatDiagnostics, TopchatHistory, TopchatMember,
+    TopchatState,
 };
-use store::ThreadData;
-use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use store::{ThreadData, ThreadStore};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
+
+/// Instance `Metrics` dùng chung cả tiến trình (bot chỉ có 1 tiến trình):
+/// listen.rs ghi số liệu vào đây, arm `"stats"` của router đọc từ đây.
+/// Router KHÔNG tạo `Metrics` riêng — 2 instance sẽ tách số liệu làm đôi
+/// (lệnh listen ghi một nơi, `/stats` đọc một nơi khác).
+/// (Wave 2 đã nối `TopchatPending` thành field của `Router` và đưa handle
+/// dùng chung cho listen — `Metrics` vẫn giữ nguyên các method
+/// `record_*`.)
+pub fn shared_metrics() -> &'static Metrics {
+    static SHARED_METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);
+    &SHARED_METRICS
+}
 
 /// Số mẫu độ trễ giữ lại cho mỗi lệnh (đủ tính P95, không phình RAM).
 const MAX_SAMPLES_PER_COMMAND: usize = 200;
@@ -99,6 +124,17 @@ struct MetricsInner {
     latencies: HashMap<String, VecDeque<f64>>,
     /// Mẫu độ trễ toàn bộ lệnh (mới nhất ở cuối, cắt ở giới hạn).
     all_latencies: VecDeque<f64>,
+    /// Mẫu "lệnh → bắt đầu gửi" (first response start) toàn bộ lệnh.
+    first_response_start: VecDeque<f64>,
+    /// Mẫu "lệnh → bắt đầu gửi" theo từng lệnh.
+    first_response_start_by_command: HashMap<String, VecDeque<f64>>,
+    /// Mẫu "lệnh → Zalo gửi xong" (first response) toàn bộ lệnh.
+    first_response: VecDeque<f64>,
+    /// Mẫu "lệnh → Zalo gửi xong" theo từng lệnh.
+    first_response_by_command: HashMap<String, VecDeque<f64>>,
+    /// Mẫu độ trễ từng chặng listener ("ingest", "dispatch", ...) —
+    /// chặng nào chưa từng đo thì vắng mặt (snapshot để trống).
+    listener_stages: HashMap<String, VecDeque<f64>>,
     started_at: Instant,
 }
 
@@ -114,6 +150,11 @@ impl MetricsInner {
             tts_requests: 0,
             latencies: HashMap::new(),
             all_latencies: VecDeque::new(),
+            first_response_start: VecDeque::new(),
+            first_response_start_by_command: HashMap::new(),
+            first_response: VecDeque::new(),
+            first_response_by_command: HashMap::new(),
+            listener_stages: HashMap::new(),
             started_at: Instant::now(),
         }
     }
@@ -127,6 +168,37 @@ impl MetricsInner {
         self.all_latencies.push_back(latency_ms);
         if self.all_latencies.len() > MAX_GLOBAL_SAMPLES {
             self.all_latencies.pop_front();
+        }
+    }
+
+    /// Đẩy 1 mẫu vào deque toàn cục (cắt ở giới hạn) + deque theo lệnh.
+    fn push_named_sample(
+        global: &mut VecDeque<f64>,
+        per_command: &mut HashMap<String, VecDeque<f64>>,
+        name: &str,
+        latency_ms: f64,
+    ) {
+        let per = per_command.entry(name.to_string()).or_default();
+        per.push_back(latency_ms);
+        if per.len() > MAX_SAMPLES_PER_COMMAND {
+            per.pop_front();
+        }
+        global.push_back(latency_ms);
+        if global.len() > MAX_GLOBAL_SAMPLES {
+            global.pop_front();
+        }
+    }
+
+    /// Đẩy 1 mẫu vào deque của 1 chặng listener (cắt ở giới hạn).
+    fn push_stage_sample(
+        stages: &mut HashMap<String, VecDeque<f64>>,
+        name: &str,
+        latency_ms: f64,
+    ) {
+        let samples = stages.entry(name.to_string()).or_default();
+        samples.push_back(latency_ms);
+        if samples.len() > MAX_GLOBAL_SAMPLES {
+            samples.pop_front();
         }
     }
 }
@@ -199,6 +271,59 @@ impl Metrics {
     /// Ghi nhận một lần TTS (cho `DayStats.tts_requests`).
     pub fn record_tts_request(&self) {
         self.inner.lock().unwrap().tts_requests += 1;
+    }
+
+    /// Ghi nhận "lệnh → bắt đầu gửi" (first response start): từ lúc
+    /// nhận event tới lúc bắt đầu gửi reply đầu tiên. Tên rỗng đếm
+    /// dưới `"unknown"` (như `record_command`).
+    pub fn record_first_response_start(&self, name: &str, latency_ms: f64) {
+        let name = if name.is_empty() { "unknown" } else { name };
+        let mut inner = self.inner.lock().unwrap();
+        // Rã guard thành các borrow rời rạc của từng field — 2x `&mut
+        // inner.<field>` trực tiếp sẽ lỗi E0499 vì đi qua DerefMut của
+        // MutexGuard (borrow checker không tách được).
+        let MetricsInner {
+            first_response_start,
+            first_response_start_by_command,
+            ..
+        } = &mut *inner;
+        MetricsInner::push_named_sample(
+            first_response_start,
+            first_response_start_by_command,
+            name,
+            latency_ms,
+        );
+    }
+
+    /// Ghi nhận "lệnh → Zalo gửi xong" (first response): từ lúc nhận
+    /// event tới lúc gửi xong reply đầu tiên.
+    pub fn record_first_response(&self, name: &str, latency_ms: f64) {
+        let name = if name.is_empty() { "unknown" } else { name };
+        let mut inner = self.inner.lock().unwrap();
+        let MetricsInner {
+            first_response,
+            first_response_by_command,
+            ..
+        } = &mut *inner;
+        MetricsInner::push_named_sample(
+            first_response,
+            first_response_by_command,
+            name,
+            latency_ms,
+        );
+    }
+
+    /// Ghi nhận độ trễ 1 chặng listener (vd `"ingest"` — nhận event →
+    /// parse/dedup/cache → đưa vào worker; `"dispatch"` — event tới →
+    /// worker bắt đầu chạy lệnh, gồm thời gian chờ trong hàng đợi).
+    /// Chặng chưa từng đo thì vắng mặt trong snapshot (in "Chưa đủ
+    /// dữ liệu" như JS).
+    pub fn record_listener_stage(&self, name: &str, latency_ms: f64) {
+        if name.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        MetricsInner::push_stage_sample(&mut inner.listener_stages, name, latency_ms);
     }
 
     /// Tổng hợp độ trễ toàn bộ lệnh: trung bình + gần nhất + số mẫu.
@@ -289,6 +414,22 @@ fn cmd_latency(command: &str, samples: &VecDeque<f64>) -> CmdLatency {
     }
 }
 
+/// Độ trễ theo từng lệnh/chặng, xếp theo P95 giảm dần (top 10).
+fn cmd_latency_list(samples_by_name: &HashMap<String, VecDeque<f64>>) -> Vec<CmdLatency> {
+    let mut items: Vec<CmdLatency> = samples_by_name
+        .iter()
+        .map(|(name, samples)| cmd_latency(name, samples))
+        .collect();
+    items.sort_by(|a, b| {
+        b.p95_ms
+            .partial_cmp(&a.p95_ms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.command.cmp(&b.command))
+    });
+    items.truncate(TOP_COMMANDS_LIMIT);
+    items
+}
+
 /// Dựng `StatsSnapshot` cho `/stats` từ bộ đếm `Metrics`.
 ///
 /// - `daily.commands` = tổng số lệnh đã chạy; `daily.day` = hôm nay
@@ -296,10 +437,16 @@ fn cmd_latency(command: &str, samples: &VecDeque<f64>) -> CmdLatency {
 /// - `top_commands`: top 10 lệnh chạy nhiều nhất (giảm dần).
 /// - `latency`: P50/P95/TB toàn bộ lệnh; `slow_commands`: từng lệnh
 ///   theo P95 giảm dần (top 10).
-/// - Các trường chưa có nguồn đo (`slow_handlers`, `first_response`,
-///   `first_response_start`, `message_delivery_age`, `event_loop`,
-///   `listener_stages`, `api_calls`, `sdk_phases`, `caches`) để
-///   trống/None — `build_stats_text` in đúng dòng "Chưa có dữ liệu".
+/// - `first_response` / `first_response_start`: P50/P95/TB toàn bộ lệnh
+///   (None khi chưa có mẫu — `build_stats_text` in "Chưa có dữ liệu");
+///   `first_response_by_command` / `first_response_start_by_command`:
+///   từng lệnh theo P95 giảm dần.
+/// - `listener_stages`: từng chặng listener đã đo (`ingest`,
+///   `dispatch`, ...) theo P95 giảm dần.
+/// - Các trường chưa có nguồn đo (`slow_handlers`,
+///   `message_delivery_age`, `event_loop`, `api_calls`, `sdk_phases`,
+///   `caches`) để trống/None — `build_stats_text` in đúng dòng
+///   "Chưa có dữ liệu".
 pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
     let inner = metrics.inner.lock().unwrap();
     let top_commands = {
@@ -313,18 +460,13 @@ pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
         items
     };
     let latency = latency_stat(&inner.all_latencies);
-    let mut slow_commands: Vec<CmdLatency> = inner
-        .latencies
-        .iter()
-        .map(|(name, samples)| cmd_latency(name, samples))
-        .collect();
-    slow_commands.sort_by(|a, b| {
-        b.p95_ms
-            .partial_cmp(&a.p95_ms)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.command.cmp(&b.command))
-    });
-    slow_commands.truncate(TOP_COMMANDS_LIMIT);
+    let slow_commands = cmd_latency_list(&inner.latencies);
+    let first_response = latency_stat(&inner.first_response);
+    let first_response_start = latency_stat(&inner.first_response_start);
+    let first_response_by_command = cmd_latency_list(&inner.first_response_by_command);
+    let first_response_start_by_command =
+        cmd_latency_list(&inner.first_response_start_by_command);
+    let listener_stages = cmd_latency_list(&inner.listener_stages);
     StatsSnapshot {
         daily: DayStats {
             day: vietnam_date_key_now(),
@@ -340,13 +482,13 @@ pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
         latency,
         slow_commands,
         slow_handlers: Vec::new(),
-        first_response: None,
-        first_response_start: None,
+        first_response,
+        first_response_start,
         message_delivery_age: None,
-        listener_stages: Vec::new(),
+        listener_stages,
         api_calls: Vec::new(),
-        first_response_start_by_command: Vec::new(),
-        first_response_by_command: Vec::new(),
+        first_response_start_by_command,
+        first_response_by_command,
         sdk_phases: Vec::new(),
         event_loop: None,
         uptime_minutes: inner.started_at.elapsed().as_secs() / 60,
@@ -460,9 +602,38 @@ struct PendingGroup {
 ///   để flush lại kỳ sau (không mất đếm).
 /// - Đổi ngày giữa 2 lần flush: đếm cũ (tối đa 1 kỳ flush, ~2.5s)
 ///   gộp sang ngày mới thay vì bị vứt — đánh đổi nhỏ, ghi rõ ở đây.
+/// - Chỉ tin "countable" mới đếm (xem `is_countable_topchat_message`):
+///   tin lệnh KHÔNG đếm, tin uid "0" KHÔNG đếm, tin không có nội dung/
+///   msgType/attachment KHÔNG đếm, tin có timestamp ngoài ngày VN
+///   KHÔNG đếm. Tin bị loại vẫn ghi vào chẩn đoán (`note_rejected`)
+///   để `/topchat` in đúng số realtime thay vì toàn 0.
+/// - Chẩn đoán realtime (`received`/`counted`/`rejected`/`duplicates`/
+///   ...) tích lũy ở đây cho tới khi router đọc qua
+///   `snapshot_diagnostics` — KHÔNG persist vào `ThreadData` (JS lưu
+///   `topchatDiagnostics` trong thread data; Rust chưa có field đó
+///   trong `store`, restart bot thì chẩn đoán reset — chỉ dùng để
+///   hiển thị, không dùng để tính bảng xếp hạng).
 #[derive(Default)]
 pub struct TopchatPending {
     groups: HashMap<String, PendingGroup>,
+    /// Số event tin nhắn nhóm đã qua dedup (kể cả tin bị loại).
+    received: u64,
+    /// Số tin đã đếm (== tổng số tin trong các bảng `groups`).
+    counted: u64,
+    /// Số tin đã qua dedup nhưng bị loại bởi `is_countable_*`.
+    rejected: u64,
+    /// Số tin trùng bị dedup ở listen.rs loại trước khi tới đây.
+    duplicates: u64,
+    /// Số tin từ chính tài khoản bot đã qua dedup.
+    self_count: u64,
+    /// Số tin từ người khác đã qua dedup.
+    other: u64,
+    /// Các nhóm đã thấy event (để đếm `diagnostics.groups`).
+    groups_seen: HashSet<String>,
+    /// Loại event gần nhất (`"GroupMessage"`).
+    last_type: String,
+    /// `msgType` gần nhất (vd `"text"`, `"sticker"`).
+    last_message_type: String,
 }
 
 impl TopchatPending {
@@ -470,10 +641,27 @@ impl TopchatPending {
         Self::default()
     }
 
+    /// Ghi nhận 1 event tin nhắn nhóm đã qua dedup (gọi cho MỌI tin
+    /// nhóm qua dedup, kể cả tin sau đó bị loại — để `received` khớp
+    /// số event thật). Cập nhật `last_type`/`last_message_type`.
+    pub fn note_event(&mut self, thread_id: &str, is_self: bool, msg_type: &str) {
+        self.received += 1;
+        if is_self {
+            self.self_count += 1;
+        } else {
+            self.other += 1;
+        }
+        self.groups_seen.insert(thread_id.to_string());
+        self.last_type = "GroupMessage".to_string();
+        self.last_message_type = msg_type.to_string();
+    }
+
     /// Ghi nhận 1 tin nhắn nhóm đã qua dedup của `uid` trong nhóm
     /// `thread_id`, ngày `today` (khóa `YYYY-MM-DD` giờ VN).
-    /// Tin lệnh cũng đếm (như JS: mọi tin countable đều đếm).
+    /// CHỈ gọi khi `is_countable_topchat_message` trả true — tin lệnh
+    /// KHÔNG đếm (JS `isCountableMessage` loại tin có prefix lệnh).
     pub fn note_message(&mut self, thread_id: &str, uid: &str, today: &str) {
+        self.counted += 1;
         let group = self.groups.entry(thread_id.to_string()).or_insert_with(|| {
             PendingGroup {
                 date: today.to_string(),
@@ -486,6 +674,36 @@ impl TopchatPending {
             group.date = today.to_string();
         }
         *group.counts.entry(uid.to_string()).or_insert(0) += 1;
+    }
+
+    /// Ghi nhận 1 tin đã qua dedup nhưng bị loại bởi quy tắc countable
+    /// (tin lệnh / uid "0" / không nội dung / timestamp ngoài ngày VN).
+    pub fn note_rejected(&mut self) {
+        self.rejected += 1;
+    }
+
+    /// Ghi nhận 1 tin trùng bị dedup ở listen.rs loại (gọi tại điểm
+    /// dedup `continue`, trước khi tin tới `note_event`).
+    pub fn note_duplicate(&mut self) {
+        self.duplicates += 1;
+    }
+
+    /// Ảnh chụp chẩn đoán realtime cho `/topchat` (port
+    /// `getRuntimeDiagnostics` của JS). `events` == `received` (số
+    /// event sau dedup); `groups` = số nhóm đã thấy event.
+    pub fn snapshot_diagnostics(&self) -> TopchatDiagnostics {
+        TopchatDiagnostics {
+            received: self.received,
+            counted: self.counted,
+            rejected: self.rejected,
+            duplicates: self.duplicates,
+            events: self.received,
+            groups: self.groups_seen.len() as u64,
+            self_count: self.self_count,
+            other: self.other,
+            last_type: self.last_type.clone(),
+            last_message_type: self.last_message_type.clone(),
+        }
     }
 
     /// Lấy hết đếm chờ flush của mọi nhóm (xóa khỏi pending).
@@ -529,6 +747,82 @@ impl TopchatPending {
 
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
+    }
+}
+
+/// Tin nhắn nhóm có đủ điều kiện đếm topchat không — port
+/// `isCountableMessage` trong `plugins/events/topchatCounter.js` của JS:
+/// - Loại uid rỗng hoặc `"0"` (tin hệ thống / chưa rõ người gửi).
+/// - Loại tin không có gì để đếm: không text, không `msgType`, không
+///   attachment (`has_content == false`).
+/// - Loại tin mở đầu bằng prefix lệnh của nhóm (sau khi bỏ khoảng
+///   trắng đầu) — `/menu`, `/stats`, ... không phải tin chat.
+/// - Loại tin có timestamp ngoài ngày VN (`today`): tin cũ được Zalo
+///   gửi lại / replay không tính vào ngày hôm nay. Không có timestamp
+///   thì coi như tin vừa nhận (đếm) — event realtime tới lúc nào thì
+///   ngày VN của nó là lúc đó.
+/// - Tin của chính tài khoản bot VẪN đếm (JS: "Count that account like
+///   any other member") — việc này do người gọi quyết định (tin self
+///   đã qua cổng `self_listen` ở listen.rs mới tới đây).
+/// `timestamp_ms`: timestamp tin nhắn theo ms (người gọi chuẩn hóa từ
+/// event thô: giây thì *1000); `None` = event không mang timestamp.
+pub fn is_countable_topchat_message(
+    text: &str,
+    prefix: &str,
+    uid: &str,
+    timestamp_ms: Option<u64>,
+    has_content: bool,
+    today: &str,
+) -> bool {
+    if uid.is_empty() || uid == "0" {
+        return false;
+    }
+    if !has_content {
+        return false;
+    }
+    if !prefix.is_empty() && text.trim_start().starts_with(prefix) {
+        return false;
+    }
+    if let Some(ms) = timestamp_ms {
+        if vietnam_date_key_from_unix(ms / 1000) != today {
+            return false;
+        }
+    }
+    true
+}
+
+/// Flush đếm topchat đang chờ vào `ThreadStore` — bản public của logic
+/// flush gộp (drain -> `merge_topchat_counts` -> `set_data`; ghi lỗi
+/// thì `requeue` để flush lại kỳ sau, không mất đếm).
+///
+/// listen.rs gọi hàm này mỗi 2.5s (tick flush). Arm `"topchat"` của
+/// router gọi TRƯỚC khi đọc `ThreadData` (khớp JS `topchat.js:140
+/// flushGroup`) để `/topchat` thấy cả tin vừa gửi trong kỳ flush —
+/// cần handle `Arc<Mutex<TopchatPending>>` dùng chung với listen
+/// (xem TÍCH HỢP ở đầu file).
+pub async fn flush_topchat_to_store(
+    store: &ThreadStore,
+    pending: &Arc<Mutex<TopchatPending>>,
+) {
+    let drained = pending.lock().unwrap().drain_all();
+    for (thread_id, date, counts) in drained {
+        match store.get_data(&thread_id).await {
+            Ok(mut data) => {
+                merge_topchat_counts(&mut data, &date, &counts);
+                if let Err(e) = store.set_data(&thread_id, &data).await {
+                    println!(
+                        "[topchat] ghi đếm nhóm {thread_id} lỗi: {e} — trả về pending để flush lại"
+                    );
+                    pending.lock().unwrap().requeue(&thread_id, &date, counts);
+                }
+            }
+            Err(e) => {
+                println!(
+                    "[topchat] đọc dữ liệu nhóm {thread_id} lỗi: {e} — trả về pending để flush lại"
+                );
+                pending.lock().unwrap().requeue(&thread_id, &date, counts);
+            }
+        }
     }
 }
 
@@ -731,5 +1025,148 @@ mod metrics_tests {
         let drained = p.drain_all();
         assert_eq!(drained[0].1, "2026-11-26");
         assert_eq!(drained[0].2.get("111"), Some(&2));
+    }
+
+    #[test]
+    fn is_countable_loai_lenh_uid0_khong_noi_dung_tin_cu() {
+        let today = vietnam_date_key_now();
+        // Tin thường: đếm.
+        assert!(is_countable_topchat_message(
+            "hello",
+            "/",
+            "111",
+            None,
+            true,
+            &today
+        ));
+        // Tin lệnh (prefix nhóm): loại.
+        assert!(!is_countable_topchat_message(
+            "/menu",
+            "/",
+            "111",
+            None,
+            true,
+            &today
+        ));
+        // Lệnh với khoảng trắng đầu: vẫn loại.
+        assert!(!is_countable_topchat_message(
+            "  /stats",
+            "/",
+            "111",
+            None,
+            true,
+            &today
+        ));
+        // Prefix riêng của nhóm: loại đúng prefix đó.
+        assert!(!is_countable_topchat_message(
+            "!topchat",
+            "!",
+            "111",
+            None,
+            true,
+            &today
+        ));
+        // Prefix khác: không loại.
+        assert!(is_countable_topchat_message(
+            "/menu",
+            "!",
+            "111",
+            None,
+            true,
+            &today
+        ));
+        // uid "0" / rỗng: loại.
+        assert!(!is_countable_topchat_message(
+            "hello", "/", "0", None, true, &today
+        ));
+        assert!(!is_countable_topchat_message(
+            "hello", "/", "", None, true, &today
+        ));
+        // Không nội dung/msgType/attachment: loại.
+        assert!(!is_countable_topchat_message(
+            "", "/", "111", None, false, &today
+        ));
+        // Timestamp ngoài ngày VN (2000-01-01 00:00 UTC+7): loại.
+        let old_ms = 946_684_800_000u64; // 2000-01-01 00:00:00 UTC
+        assert!(!is_countable_topchat_message(
+            "hello",
+            "/",
+            "111",
+            Some(old_ms),
+            true,
+            &today
+        ));
+        // Timestamp hôm nay (lúc chạy test): đếm.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(is_countable_topchat_message(
+            "hello",
+            "/",
+            "111",
+            Some(now_ms),
+            true,
+            &today
+        ));
+    }
+
+    #[test]
+    fn first_response_va_listener_stages_vao_snapshot() {
+        let m = Metrics::new();
+        m.record_first_response_start("menu", 100.0);
+        m.record_first_response_start("menu", 300.0);
+        m.record_first_response("menu", 150.0);
+        m.record_first_response("menu", 350.0);
+        m.record_first_response("stats", 50.0);
+        m.record_listener_stage("ingest", 5.0);
+        m.record_listener_stage("ingest", 15.0);
+        m.record_listener_stage("dispatch", 200.0);
+        let snap = m.snapshot_stats();
+        let fr = snap.first_response.expect("first_response phải có mẫu");
+        assert_eq!(fr.count, Some(3));
+        assert!((fr.avg_ms - 183.333_333_333_333_34).abs() < 1e-6);
+        let frs = snap
+            .first_response_start
+            .expect("first_response_start phải có mẫu");
+        assert_eq!(frs.count, Some(2));
+        assert_eq!(snap.first_response_by_command.len(), 2);
+        assert_eq!(snap.first_response_by_command[0].command, "menu");
+        assert_eq!(snap.first_response_start_by_command.len(), 1);
+        assert_eq!(snap.listener_stages.len(), 2);
+        // dispatch P95 (200) > ingest P95 (15) -> đứng đầu.
+        assert_eq!(snap.listener_stages[0].command, "dispatch");
+        assert_eq!(snap.listener_stages[1].command, "ingest");
+        // Chưa đo slow_handlers thì vẫn rỗng/None như trước.
+        assert!(snap.slow_handlers.is_empty());
+        assert!(snap.message_delivery_age.is_none());
+    }
+
+    #[test]
+    fn topchat_pending_diagnostics_tich_luy() {
+        let mut p = TopchatPending::new();
+        p.note_event("g1", false, "text");
+        p.note_message("g1", "111", "2026-11-25");
+        p.note_event("g1", true, "sticker");
+        p.note_message("g1", "999", "2026-11-25");
+        p.note_event("g2", false, "text");
+        p.note_rejected();
+        p.note_duplicate();
+        let d = p.snapshot_diagnostics();
+        assert_eq!(d.received, 3);
+        assert_eq!(d.events, 3);
+        assert_eq!(d.counted, 2);
+        assert_eq!(d.rejected, 1);
+        assert_eq!(d.duplicates, 1);
+        assert_eq!(d.groups, 2);
+        assert_eq!(d.self_count, 1);
+        assert_eq!(d.other, 2);
+        assert_eq!(d.last_type, "GroupMessage");
+        assert_eq!(d.last_message_type, "text");
+    }
+
+    #[test]
+    fn shared_metrics_la_mot_instance() {
+        assert!(std::ptr::eq(shared_metrics(), shared_metrics()));
     }
 }

@@ -112,6 +112,14 @@ pub struct ThreadData {
     pub anti_voice: Option<bool>,
     pub anti_word: Option<bool>,
     pub bot_enabled: Option<bool>,
+    // 3 cờ bật/tắt game theo nhóm (port caro.js / noitu.js / tlmn.js:
+    // JS mặc định BẬT — cờ chỉ tắt khi `=== false`, tức `!== false`).
+    // Option<bool>: thiếu field trong dữ liệu cũ → None = bật, không
+    // lỗi deserialize (như các cờ anti ở trên). Sâm không có on/off
+    // (JS cũng không có — xem fun.rs) nên không có cờ sam_enabled.
+    pub caro_enabled: Option<bool>,
+    pub noitu_enabled: Option<bool>,
+    pub tlmn_enabled: Option<bool>,
     pub anti_flags: Option<HashMap<String, bool>>,
     // 4 cờ sự kiện tự động (plugins/commands/events.js) + danh sách host
     // guard được phép. Option: thiếu field trong dữ liệu cũ → None,
@@ -187,6 +195,27 @@ mod tests {
         assert_eq!(td.anti_video, None);
         assert_eq!(td.anti_voice, None);
         assert_eq!(td.anti_word, None);
+    }
+
+    #[test]
+    fn co_game_moi_doc_duoc_tu_du_lieu_cu() {
+        // JSON cũ không có 3 cờ game: phải là None (= BẬT, khớp JS
+        // `caro_enabled !== false`), không lỗi deserialize.
+        let old = r#"{"prefix": "/", "anti_spam": true}"#;
+        let td: ThreadData = serde_json::from_str(old).unwrap();
+        assert_eq!(td.caro_enabled, None);
+        assert_eq!(td.noitu_enabled, None);
+        assert_eq!(td.tlmn_enabled, None);
+        // Round-trip giữ nguyên giá trị (kể cả false).
+        let mut td2 = ThreadData::default();
+        td2.caro_enabled = Some(false);
+        td2.noitu_enabled = Some(true);
+        td2.tlmn_enabled = Some(false);
+        let json = serde_json::to_string(&td2).unwrap();
+        let back: ThreadData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.caro_enabled, Some(false));
+        assert_eq!(back.noitu_enabled, Some(true));
+        assert_eq!(back.tlmn_enabled, Some(false));
     }
 
     #[test]

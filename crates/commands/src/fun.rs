@@ -4,18 +4,21 @@
 //! Router dựng CmdCtx rồi gọi hàm; nước đi bằng tin nhắn thường
 //! (số ô Caro, cụm Nối Từ, mã lá bài...) cũng đi qua đây: router
 //! truyền nội dung tin nhắn thường vào `args` (đã tách từ khóa lệnh).
-//! Tên người chơi: CmdCtx hiện chỉ có `uid_from` nên tên hiển thị
-//! tạm dùng uid (router bổ sung dName sau — xem báo cáo).
+//! Tên người chơi: lấy từ `CmdCtx::sender_name` (dName — router điền
+//! từ `requester_profile`; chưa điền thì fallback về UID, xem
+//! `CmdCtx::sender_display_name`).
 //!
 //! CHƯA nối: canvas (gửi text thay cho card ảnh), ví xu Users thật
 //! (settlement tính sổ vào `MemTlmnWallet` — đã bền qua restart nhờ file
 //! JSON `data/tlmn_wallet.json`, nhưng chưa trừ/cộng ví Users Supabase),
-//! BXH Sâm (JS cũng không có lệnh bxh cho Sâm), cờ bật/tắt game theo nhóm
-//! (cần thêm field vào ThreadData), tra nghĩa từ điển Nối Từ online,
-//! Ghép Chữ (`nt gc`), `nt check/words` (handler trả câu báo chưa port —
-//! xem các nhánh của nó).
-//! ĐÃ nối: hẹn giờ hết lượt — effect Schedule* spawn timer nền trong
-//! fun.rs (xem `spawn_caro_turn_timer`...), timeout tự giải phóng ván;
+//! BXH Sâm (JS cũng không có lệnh bxh cho Sâm), tra nghĩa từ điển Nối Từ
+//! online, Ghép Chữ (`nt gc`), `nt check/words` (handler trả câu báo chưa
+//! port — xem các nhánh của nó).
+//! ĐÃ nối: cờ bật/tắt game theo nhóm (`caro_enabled` / `noitu_enabled` /
+//! `tlmn_enabled` trong `ThreadData`, mặc định bật như JS `!== false`;
+//! Sâm không có on/off nên không có cờ); hẹn giờ hết lượt — effect
+//! Schedule* spawn timer nền trong fun.rs (xem `spawn_caro_turn_timer`...),
+//! timeout tự giải phóng ván;
 //! thông báo timeout gửi kèm lệnh/tin game tiếp theo trong nhóm (xem
 //! `PENDING_NOTICES` — timer không cầm được `&ZaloBot` để gửi ngay).
 
@@ -37,6 +40,49 @@ fn is_admin(ctx: &CmdCtx<'_>) -> bool {
 
 fn text(msg: String) -> CmdReply {
     CmdReply::Text(msg)
+}
+
+/// Cờ bật/tắt game theo nhóm trong `ThreadData` (JS mặc định BẬT).
+#[derive(Clone, Copy)]
+enum GameFlag {
+    Caro,
+    Noitu,
+    Tlmn,
+}
+
+fn game_flag_of(data: &store::ThreadData, game: GameFlag) -> Option<bool> {
+    match game {
+        GameFlag::Caro => data.caro_enabled,
+        GameFlag::Noitu => data.noitu_enabled,
+        GameFlag::Tlmn => data.tlmn_enabled,
+    }
+}
+
+/// Đọc cờ bật/tắt game của nhóm: `None` (dữ liệu cũ) = BẬT, khớp JS
+/// `!== false`. Đọc store lỗi thì coi như bật — cờ tắt chỉ có hiệu
+/// lực khi đã lưu được `Some(false)`, không chặn lệnh vì lỗi đọc.
+async fn game_flag_enabled(ctx: &CmdCtx<'_>, game: GameFlag) -> bool {
+    match ctx.thread_store.get_data(ctx.thread_id).await {
+        Ok(data) => game_flag_of(&data, game).unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// Ghi cờ bật/tắt game của nhóm vào `ThreadData`. Trả `false` khi
+/// không lưu được — adapter báo thêm vào câu trả lời thay vì im lặng
+/// nhận "Đã bật/tắt" trong khi cờ chưa lưu.
+async fn save_game_flag(ctx: &CmdCtx<'_>, game: GameFlag, enabled: bool) -> bool {
+    let mut data = ctx
+        .thread_store
+        .get_data(ctx.thread_id)
+        .await
+        .unwrap_or_default();
+    match game {
+        GameFlag::Caro => data.caro_enabled = Some(enabled),
+        GameFlag::Noitu => data.noitu_enabled = Some(enabled),
+        GameFlag::Tlmn => data.tlmn_enabled = Some(enabled),
+    }
+    ctx.thread_store.set_data(ctx.thread_id, &data).await.is_ok()
 }
 
 /// Khóa std Mutex, tự phục hồi khi đã poisoned (lỗi 2): một lần panic
@@ -304,13 +350,18 @@ async fn send_private_hand(ctx: &CmdCtx<'_>, uid: &str, msg: &str) -> bool {
 // `caro_cmd.rs`.
 //
 // CHƯA nối ở đường adapter này:
-// - Cờ `caro_enabled` theo nhóm (ThreadData chưa có field):
-//   `/caro on|off` vẫn trả câu báo như trước, không giả vờ bật/tắt.
 // - Hẹn giờ thật: effect ScheduleTurn/ScheduleLobby spawn timer nền
 //   trong fun.rs (`spawn_caro_turn_timer` / `spawn_caro_lobby_timer`)
 //   với ticket trong effect; hết giờ gọi `handle_turn_timeout` /
 //   `handle_lobby_timeout`, timer cũ tự vô hiệu qua ticket.
-// - Tên hiển thị người chơi tạm dùng uid (CmdCtx chưa có dName).
+// - Cờ `caro_enabled` ĐÃ nối: `/caro on|off` delegate cho handler
+//   (kiểm tra admin bot, off hủy ván + trả lại bàn cờ "⚔️ CARO ĐÃ HỦY"
+//   như JS) và adapter lưu cờ thật vào `ThreadData` qua effect
+//   `SetGameEnabled` (xem `caro` + `save_game_flag`); lần gọi sau đọc
+//   lại cờ từ store. Timer hết giờ không bao giờ phát effect này nên
+//   `caro_apply_effects` cứ bỏ qua nó.
+// - Tên hiển thị ĐÃ nối: `CaroInput.name` lấy từ
+//   `ctx.sender_display_name()` (router điền dName; chưa điền thì UID).
 
 /// Áp dụng effect của `CaroOutput` vào store toàn cục (đường adapter).
 /// - ScheduleTurn/ScheduleLobby: hẹn giờ thật bằng ticket trong effect
@@ -320,7 +371,9 @@ async fn send_private_hand(ctx: &CmdCtx<'_>, uid: &str, msg: &str) -> bool {
 ///   Active nên ticket lobby cũ tự vô hiệu (`expire_lobby` chỉ nhận
 ///   phòng Waiting).
 /// - FinishGame: xóa session khỏi store.
-/// - SetGameEnabled: không áp dụng được (ThreadData chưa có cờ).
+/// - SetGameEnabled: không áp dụng ở đây — adapter lưu cờ vào
+///   ThreadData ở đường lệnh (`caro`, qua `save_game_flag`); timer
+///   hết giờ không phát effect này nên cứ bỏ qua.
 fn caro_apply_effects(store: &mut caro::CaroStore, effects: &[caro_cmd::CaroEffect], thread_id: &str) {
     for effect in effects {
         match effect {
@@ -334,45 +387,54 @@ fn caro_apply_effects(store: &mut caro::CaroStore, effects: &[caro_cmd::CaroEffe
             caro_cmd::CaroEffect::FinishGame => {
                 store.finish(thread_id);
             }
-            caro_cmd::CaroEffect::SetGameEnabled(_) => {
-                // Chưa lưu được cờ caro_enabled — xem ghi chú ở `caro`.
-            }
+            caro_cmd::CaroEffect::SetGameEnabled(_) => {}
         }
     }
 }
 
 pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
     let args: Vec<String> = ctx.args.clone();
-    // on/off: chặn trước khi delegate — handler sẽ trả "Đã bật/tắt"
-    // nhưng cờ không lưu được vào đâu (ThreadData chưa có field), nên
-    // giữ câu báo honest như trước.
-    if let Some(first) = args.first().map(|a| a.to_lowercase()) {
-        if first == "on" || first == "off" {
-            if !is_admin(ctx) {
-                return text("⛔ Chỉ Admin bot mới được bật/tắt Game Caro.".to_string());
-            }
-            return text("⚠️ Chưa lưu được cài đặt Caro: ThreadData chưa có cờ caro_enabled (cần thêm field — xem báo cáo).".to_string());
-        }
-    }
+    // on/off: delegate thẳng cho handler — nó kiểm tra admin bot, off
+    // hủy ván đang chạy (trả lại bàn cờ "⚔️ CARO ĐÃ HỦY") và trả đúng
+    // câu báo JS ("✅ Đã bật..." / "🚫 Đã tắt..."); adapter chỉ lưu cờ
+    // thật vào ThreadData qua effect SetGameEnabled (xem dưới).
+    let enabled = game_flag_enabled(ctx, GameFlag::Caro).await;
     let input = caro_cmd::CaroInput {
         thread_id: ctx.thread_id,
         uid: ctx.uid_from,
-        name: ctx.uid_from,
+        name: ctx.sender_display_name(),
         args,
         prefix: &ctx.config.prefix,
         is_admin: is_admin(ctx),
-        game_enabled: true, // cờ caro_enabled chưa có trong ThreadData
+        game_enabled: enabled,
         other_game_busy: false, // router kiểm tra Nối Từ/Ghép Chữ sau
         now_ms: now_ms(),
     };
     // Thứ tự khóa cố định: handler → stats → games (tránh deadlock;
     // handler không tự khóa lại các mutex này trong lúc xử lý).
     // Khóa tự phục hồi khi poisoned (lỗi 2) — xem `lock_recover`.
-    let mut handler = lock_recover(caro_cmd::caro_handler());
-    let mut stats = lock_recover(caro_cmd::mem_user_stats());
-    let mut g = lock_recover(games());
-    let out = handler.handle_command(&mut g.caro, &mut *stats, input);
-    caro_apply_effects(&mut g.caro, &out.effects, ctx.thread_id);
+    // Khóa nằm trong block: guard chết ở cuối block, TRƯỚC mọi `.await`
+    // phía dưới (giữ std Mutex qua await thì future thành !Send và
+    // `tokio::spawn` trong listen.rs không biên dịch được — cùng mẫu
+    // block như `noitu`/`sam`/`tlmn`).
+    let out = {
+        let mut handler = lock_recover(caro_cmd::caro_handler());
+        let mut stats = lock_recover(caro_cmd::mem_user_stats());
+        let mut g = lock_recover(games());
+        handler.handle_command(&mut g.caro, &mut *stats, input)
+    };
+    // Lưu cờ bật/tắt thật (effect chỉ xuất hiện ở nhánh on/off).
+    let mut persist_failed = false;
+    if let Some(flag) = out.effects.iter().find_map(|e| match e {
+        caro_cmd::CaroEffect::SetGameEnabled(v) => Some(*v),
+        _ => None,
+    }) {
+        persist_failed = !save_game_flag(ctx, GameFlag::Caro, flag).await;
+    }
+    {
+        let mut g = lock_recover(games());
+        caro_apply_effects(&mut g.caro, &out.effects, ctx.thread_id);
+    }
     if out.replies.is_empty() {
         // JS `return false` — lệnh không làm gì thì không gửi gì.
         return CmdReply::None;
@@ -400,12 +462,17 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
             }
         }
     }
-    let joined = out
+    let mut joined = out
         .replies
         .iter()
         .map(|r| r.fallback_text())
         .collect::<Vec<_>>()
         .join("\n");
+    if persist_failed {
+        joined.push_str(
+            "\n⚠️ Đã bật/tắt Caro nhưng chưa lưu được cài đặt vào nhóm, thử lại sau.",
+        );
+    }
     // Thông báo timeout đang chờ (nếu timer nổ từ lệnh trước) gửi kèm.
     let joined = with_pending_notices(ctx.thread_id, joined);
     if joined.is_empty() {
@@ -438,13 +505,16 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
 // của handler — skip thuộc về Ghép Chữ, chưa port).
 //
 // CHƯA nối ở đường adapter này:
-// - Cờ `noitu_enabled` theo nhóm (ThreadData chưa có field):
-//   `/nt on|off` vẫn trả câu báo như trước, không giả vờ bật/tắt.
 // - Hẹn giờ thật: effect ScheduleSoloTurn/ScheduleQuickExpiry spawn
 //   timer nền trong fun.rs (`spawn_noitu_solo_timer` /
 //   `spawn_noitu_quick_timer`); deadline đã được handler ghi vào store
 //   (`begin_solo_turn` / `QuickStore::start`).
-// - Tên hiển thị người chơi tạm dùng uid (CmdCtx chưa có dName).
+// - Cờ `noitu_enabled` ĐÃ nối: `/nt on|off` delegate cho handler
+//   (kiểm tra admin bot, off hủy mọi ván đang chạy) và adapter lưu cờ
+//   thật vào `ThreadData` qua effect `SetGameEnabled` (xem `noitu` +
+//   `save_game_flag`); lần gọi sau đọc lại cờ từ store.
+// - Tên hiển thị ĐÃ nối: `NoituInput`/`NoituIncoming.name` lấy từ
+//   `ctx.sender_display_name()` (router điền dName; chưa điền thì UID).
 // - Ghép Chữ (`nt gc`) và tra từ điển (`nt check`/`words`): handler trả câu
 //   báo chưa port (xem các nhánh của nó).
 
@@ -461,7 +531,9 @@ const NOITU_COMMAND_ACTIONS: &[&str] = &[
 ///   deadline đã được handler ghi vào store qua `begin_solo_turn` /
 ///   `QuickStore::start`).
 /// - CancelSoloTurn/CancelQuickExpiry: không có timer thật ở đường này.
-/// - SetGameEnabled: không áp dụng được (ThreadData chưa có cờ).
+/// - SetGameEnabled: không áp dụng ở đây — adapter lưu cờ vào
+///   ThreadData ở đường lệnh (`noitu`, qua `save_game_flag`); timer
+///   hết giờ không phát effect này nên cứ bỏ qua.
 fn noitu_apply_effects(effects: &[noitu_cmd::NoituEffect], thread_id: &str) {
     for effect in effects {
         match effect {
@@ -473,26 +545,18 @@ fn noitu_apply_effects(effects: &[noitu_cmd::NoituEffect], thread_id: &str) {
             }
             noitu_cmd::NoituEffect::CancelSoloTurn
             | noitu_cmd::NoituEffect::CancelQuickExpiry => {}
-            noitu_cmd::NoituEffect::SetGameEnabled(_) => {
-                // Chưa lưu được cờ noitu_enabled — xem ghi chú ở `noitu`.
-            }
+            noitu_cmd::NoituEffect::SetGameEnabled(_) => {}
         }
     }
 }
 
 pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
     let args: Vec<String> = ctx.args.clone();
-    // on/off: chặn trước khi delegate — handler sẽ trả "Đã bật/tắt"
-    // nhưng cờ không lưu được vào đâu (ThreadData chưa có field), nên
-    // giữ câu báo honest như trước.
-    if let Some(first) = args.first().map(|a| a.to_lowercase()) {
-        if first == "on" || first == "off" {
-            if !is_admin(ctx) {
-                return text("⛔ Chỉ Admin bot mới được bật/tắt Nối Từ.".to_string());
-            }
-            return text("⚠️ Chưa lưu được trạng thái Nối Từ: ThreadData chưa có cờ noitu_enabled (cần thêm field — xem báo cáo).".to_string());
-        }
-    }
+    // on/off: delegate thẳng cho handler — nó kiểm tra admin bot, off
+    // hủy mọi ván đang chạy và trả đúng câu báo JS ("✅ Đã bật..." /
+    // "🚫 Đã tắt..."); adapter chỉ lưu cờ thật vào ThreadData qua
+    // effect SetGameEnabled (xem dưới).
+    let enabled = game_flag_enabled(ctx, GameFlag::Noitu).await;
     let raw = args.join(" ");
     let is_command = args.is_empty()
         || args
@@ -515,7 +579,7 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
                 noitu_cmd::NoituIncoming {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
-                    name: ctx.uid_from.to_string(),
+                    name: ctx.sender_display_name().to_string(),
                     text: raw,
                     is_admin: is_admin(ctx),
                     now_ms: now_ms(),
@@ -528,20 +592,33 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
                 noitu_cmd::NoituInput {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
-                    name: ctx.uid_from.to_string(),
+                    name: ctx.sender_display_name().to_string(),
                     args,
                     prefix: ctx.config.prefix.clone(),
                     is_admin: is_admin(ctx),
-                    game_enabled: true, // cờ noitu_enabled chưa có trong ThreadData
+                    game_enabled: enabled,
                     ghepchu_busy: false, // engine chưa có store Ghép Chữ
                     now_ms: now_ms(),
                 },
             )
         }
     };
+    // Lưu cờ bật/tắt thật (effect chỉ xuất hiện ở nhánh on/off).
+    let mut persist_failed = false;
+    if let Some(flag) = out.effects.iter().find_map(|e| match e {
+        noitu_cmd::NoituEffect::SetGameEnabled(v) => Some(*v),
+        _ => None,
+    }) {
+        persist_failed = !save_game_flag(ctx, GameFlag::Noitu, flag).await;
+    }
     noitu_apply_effects(&out.effects, ctx.thread_id);
     // Thông báo timeout đang chờ (nếu timer nổ từ lệnh trước) gửi kèm.
-    let msg = with_pending_notices(ctx.thread_id, out.joined_text());
+    let mut msg = with_pending_notices(ctx.thread_id, out.joined_text());
+    if persist_failed {
+        msg.push_str(
+            "\n⚠️ Đã bật/tắt Nối Từ nhưng chưa lưu được cài đặt vào nhóm, thử lại sau.",
+        );
+    }
     if msg.is_empty() {
         // JS `return false` — lệnh không làm gì thì không gửi gì.
         return CmdReply::None;
@@ -596,7 +673,9 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
 // - Ví xu Users thật: settlement tính sổ vào ví `MemTlmnWallet` (đã bền
 //   qua restart nhờ file JSON, chưa trừ/cộng ví Users Supabase);
 //   BXH Sâm chưa có (JS cũng không có lệnh bxh cho Sâm).
-// - Tên hiển thị người chơi tạm dùng uid (CmdCtx chưa có dName).
+// - Tên hiển thị người chơi lấy từ `ctx.sender_display_name()`
+//   (router điền dName; chưa điền thì fallback UID). Sâm không có
+//   on/off (JS cũng không có) nên không có cờ bật/tắt.
 
 /// Action lệnh mà `SamHandler::handle_command` xử lý (xem các nhánh của nó).
 const SAM_COMMAND_ACTIONS: &[&str] = &[
@@ -658,7 +737,7 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
                 sam_cmd::SamIncoming {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
-                    name: ctx.uid_from.to_string(),
+                    name: ctx.sender_display_name().to_string(),
                     text: raw,
                     is_group: ctx.is_group,
                     now_ms: now_ms(),
@@ -671,7 +750,7 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
                 sam_cmd::SamInput {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
-                    name: ctx.uid_from.to_string(),
+                    name: ctx.sender_display_name().to_string(),
                     args,
                     prefix: ctx.config.prefix.clone(),
                     is_group: ctx.is_group,
@@ -716,14 +795,17 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
 // qua `is_tlmn_message` vì args[0] của chúng không phải action lệnh.
 //
 // CHƯA nối ở đường adapter này:
-// - Cờ `tlmn_enabled` theo nhóm (ThreadData chưa có field):
-//   `/tlmn on|off` vẫn trả câu báo như trước, không giả vờ bật/tắt.
+// - Cờ `tlmn_enabled` ĐÃ nối: `/tlmn on|off` delegate cho handler
+//   (kiểm tra admin bot, off xóa bàn đang chơi) và adapter lưu cờ thật
+//   vào `ThreadData` qua effect `SetGameEnabled` (xem `tlmn` +
+//   `save_game_flag`); lần gọi sau đọc lại cờ từ store.
 // - Hẹn giờ thật: effect ScheduleTurn spawn timer nền trong fun.rs
 //   (`spawn_tlmn_turn_timer`); deadline đã nằm trong room (engine đã
 //   ghi khi chia/đánh bài).
 // - Ví xu Users thật: pay/nap/bxh/cược tính sổ vào ví `MemTlmnWallet`
 //   (đã bền qua restart nhờ file JSON, chưa trừ/cộng ví Users Supabase).
-// - Tên hiển thị người chơi tạm dùng uid (CmdCtx chưa có dName).
+// - Tên hiển thị người chơi lấy từ `ctx.sender_display_name()`
+//   (router điền dName; chưa điền thì fallback UID).
 
 /// Action lệnh mà `TlmnHandler::handle_command` xử lý (xem các nhánh của nó).
 const TLMN_COMMAND_ACTIONS: &[&str] = &[
@@ -739,7 +821,9 @@ const TLMN_COMMAND_ACTIONS: &[&str] = &[
 /// - ScheduleTurn: hẹn giờ thật (timer nền gọi `handle_turn_timeout`
 ///   khi tới deadline; deadline đã nằm trong room).
 /// - CancelTurn: không có timer thật ở đường này.
-/// - SetGameEnabled: không áp dụng được (ThreadData chưa có cờ).
+/// - SetGameEnabled: adapter đã lưu cờ vào ThreadData ở đường lệnh
+///   (`tlmn`, qua `save_game_flag`) trước khi gọi hàm này; timer hết
+///   giờ không phát effect này nên cứ bỏ qua.
 async fn tlmn_apply_effects(
     ctx: &CmdCtx<'_>,
     effects: &[tlmn_cmd::TlmnEffect],
@@ -759,9 +843,10 @@ async fn tlmn_apply_effects(
                 spawn_tlmn_turn_timer(ctx.thread_id.to_string(), *deadline_ms, uid.clone());
             }
             tlmn_cmd::TlmnEffect::CancelTurn => {}
-            tlmn_cmd::TlmnEffect::SetGameEnabled(_) => {
-                // Chưa lưu được cờ tlmn_enabled — xem ghi chú ở `tlmn`.
-            }
+            // SetGameEnabled: adapter đã lưu cờ vào ThreadData ở đường
+            // lệnh (`tlmn`, qua `save_game_flag`) trước khi gọi hàm này;
+            // timer hết giờ không phát effect này nên cứ bỏ qua.
+            tlmn_cmd::TlmnEffect::SetGameEnabled(_) => {}
         }
     }
     failed_dm
@@ -769,17 +854,11 @@ async fn tlmn_apply_effects(
 
 pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
     let args: Vec<String> = ctx.args.clone();
-    // on/off: chặn trước khi delegate — handler sẽ trả "Đã bật/tắt"
-    // nhưng cờ không lưu được vào đâu (ThreadData chưa có field), nên
-    // giữ câu báo honest như trước.
-    if let Some(first) = args.first().map(|a| a.to_lowercase()) {
-        if first == "on" || first == "off" {
-            if !is_admin(ctx) {
-                return text("⛔ Chỉ Admin bot mới được bật/tắt Tiến Lên.".to_string());
-            }
-            return text("⚠️ Chưa lưu được trạng thái Tiến Lên: ThreadData chưa có cờ tlmn_enabled (cần thêm field — xem báo cáo).".to_string());
-        }
-    }
+    // on/off: delegate thẳng cho handler — nó kiểm tra admin bot, off
+    // xóa bàn đang chơi và trả đúng câu báo JS ("🟢 Đã bật..." /
+    // "🔴 Đã tắt..."); adapter chỉ lưu cờ thật vào ThreadData qua
+    // effect SetGameEnabled (xem dưới).
+    let enabled = game_flag_enabled(ctx, GameFlag::Tlmn).await;
     let raw = args.join(" ");
     let is_command = args.is_empty()
         || args
@@ -806,11 +885,11 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
                 tlmn_cmd::TlmnIncoming {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
-                    name: ctx.uid_from.to_string(),
+                    name: ctx.sender_display_name().to_string(),
                     text: raw,
                     is_admin: is_admin(ctx),
                     is_group: ctx.is_group,
-                    game_enabled: true, // cờ tlmn_enabled chưa có trong ThreadData
+                    game_enabled: enabled,
                     now_ms: now_ms(),
                 },
             )
@@ -821,22 +900,38 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
                 tlmn_cmd::TlmnInput {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
-                    name: ctx.uid_from.to_string(),
+                    name: ctx.sender_display_name().to_string(),
                     args,
                     prefix: ctx.config.prefix.clone(),
                     is_admin: is_admin(ctx),
                     is_group: ctx.is_group,
-                    game_enabled: true, // cờ tlmn_enabled chưa có trong ThreadData
+                    game_enabled: enabled,
                     mentions,
                     now_ms: now_ms(),
                 },
             )
         }
     };
+    // Lưu cờ bật/tắt thật (effect chỉ xuất hiện ở nhánh on/off).
+    let mut persist_failed = false;
+    if let Some(flag) = out.effects.iter().find_map(|e| match e {
+        tlmn_cmd::TlmnEffect::SetGameEnabled(v) => Some(*v),
+        _ => None,
+    }) {
+        persist_failed = !save_game_flag(ctx, GameFlag::Tlmn, flag).await;
+    }
     // Áp dụng effect SAU khi đã thả khóa games (gửi DM là I/O, không được
     // giữ std Mutex qua await — future sẽ thành !Send).
     let failed_dm = tlmn_apply_effects(ctx, &out.effects).await;
     let mut msg = out.joined_text();
+    if persist_failed {
+        if !msg.is_empty() {
+            msg.push('\n');
+        }
+        msg.push_str(
+            "⚠️ Đã bật/tắt Tiến Lên nhưng chưa lưu được cài đặt vào nhóm, thử lại sau.",
+        );
+    }
     if !failed_dm.is_empty() {
         if !msg.is_empty() {
             msg.push('\n');
@@ -866,18 +961,33 @@ mod tests {
         args: Vec<String>,
         admin: bool,
     ) -> CmdCtx<'static> {
+        ctx_for_test_full(thread_id, uid, args, admin, "/tmp/jt-fun-test-store.json", "")
+    }
+
+    /// ctx_for_test với tên người gửi + file store riêng: test on/off
+    /// ghi cờ vào store nên mỗi test dùng 1 file riêng để không ghi đè
+    /// lẫn nhau khi chạy song song (JsonStore cache theo instance).
+    fn ctx_for_test_full(
+        thread_id: &'static str,
+        uid: &'static str,
+        args: Vec<String>,
+        admin: bool,
+        store_path: &'static str,
+        sender_name: &'static str,
+    ) -> CmdCtx<'static> {
         let mut config = config::Config::default();
         if admin {
             config.admin_bot = vec![uid.to_string()];
         }
         let config = Box::leak(Box::new(config));
         let thread_store = Box::leak(Box::new(store::ThreadStore {
-            store: store::Store::new_json("/tmp/jt-fun-test-store.json"),
+            store: store::Store::new_json(store_path),
         }));
         CmdCtx {
             thread_id,
             is_group: true,
             uid_from: uid,
+            sender_name: sender_name.to_string(),
             args,
             config,
             thread_store,
@@ -896,6 +1006,68 @@ mod tests {
             CmdReply::Attachment { .. } => panic!("mong đợi Text, nhận Attachment"),
             CmdReply::Voice { .. } => panic!("mong đợi Text, nhận Voice"),
         }
+    }
+
+    // ── Caro ──
+
+    #[tokio::test]
+    async fn caro_on_off_luu_co_that_va_chan_game_khi_tat() {
+        let thread = "t-110-caro-onoff";
+        let store_path: &'static str =
+            Box::leak(format!("/tmp/jt-fun-110-caro-store-{}.json", std::process::id()).into_boxed_str());
+        // Bật: câu báo JS + cờ lưu thật.
+        let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
+        let t = reply_text(caro(&ctx).await);
+        assert!(t.contains("✅ Đã bật Game Caro"), "{t}");
+        let data = ctx.thread_store.get_data(thread).await.unwrap();
+        assert_eq!(data.caro_enabled, Some(true));
+        // Tắt: câu báo JS + cờ lưu thật + mở ván mới bị chặn.
+        let ctx = ctx_for_test_full(thread, "u1", vec!["off".to_string()], true, store_path, "");
+        let t = reply_text(caro(&ctx).await);
+        assert!(t.contains("🚫 Đã tắt Game Caro"), "{t}");
+        let data = ctx.thread_store.get_data(thread).await.unwrap();
+        assert_eq!(data.caro_enabled, Some(false));
+        let ctx = ctx_for_test_full(thread, "u1", vec!["solo".to_string()], false, store_path, "");
+        let t = reply_text(caro(&ctx).await);
+        assert!(t.contains("Game Caro đã được Admin tắt"), "{t}");
+        // Bật lại để thread test sạch cho lần chạy sau.
+        let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
+        let t = reply_text(caro(&ctx).await);
+        assert!(t.contains("✅ Đã bật Game Caro"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn caro_off_huy_van_dang_chay() {
+        let thread = "t-110-caro-off-huy";
+        let store_path: &'static str =
+            Box::leak(format!("/tmp/jt-fun-110-caro-off-store-{}.json", std::process::id()).into_boxed_str());
+        // Mở ván solo rồi tắt: phải trả lại bàn cờ "CARO ĐÃ HỦY".
+        let ctx = ctx_for_test_full(thread, "u1", vec!["solo".to_string()], false, store_path, "");
+        let t = reply_text(caro(&ctx).await);
+        assert!(t.contains("BẮT ĐẦU CARO SOLO"), "{t}");
+        let ctx = ctx_for_test_full(thread, "u1", vec!["off".to_string()], true, store_path, "");
+        let t = reply_text(caro(&ctx).await);
+        assert!(t.contains("⚔️ CARO ĐÃ HỦY"), "{t}");
+        assert!(t.contains("🚫 Admin đã tắt Game Caro"), "{t}");
+        let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
+        let _ = reply_text(caro(&ctx).await);
+    }
+
+    #[tokio::test]
+    async fn caro_hien_ten_nguoi_choi_thay_uid() {
+        let thread = "t-110-caro-ten";
+        let store_path: &'static str =
+            Box::leak(format!("/tmp/jt-fun-110-caro-ten-store-{}.json", std::process::id()).into_boxed_str());
+        // u1 (tên An) mở phòng pvp, u2 (tên Bình) join: câu báo phải
+        // hiện tên Bình, không hiện UID u2.
+        let ctx = ctx_for_test_full(thread, "u1", vec!["pvp".to_string()], false, store_path, "An");
+        let t = reply_text(caro(&ctx).await);
+        assert!(t.contains("An"), "chủ phòng phải hiện tên An: {t}");
+        assert!(!t.contains("u1"), "không được hiện UID chủ phòng: {t}");
+        let ctx = ctx_for_test_full(thread, "u2", vec!["join".to_string()], false, store_path, "Bình");
+        let t = reply_text(caro(&ctx).await);
+        assert!(t.contains("Bình"), "người join phải hiện tên Bình: {t}");
+        assert!(!t.contains("u2"), "không được hiện UID người join: {t}");
     }
 
     // ── Nối Từ ──
@@ -945,10 +1117,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn noitu_on_off_bao_chua_luu_khi_admin() {
-        let ctx = ctx_for_test("t-nt-onoff-admin", "u1", vec!["on".to_string()], true);
+    async fn noitu_on_off_luu_co_that() {
+        let thread = "t-110-nt-onoff";
+        let store_path: &'static str =
+            Box::leak(format!("/tmp/jt-fun-110-nt-store-{}.json", std::process::id()).into_boxed_str());
+        let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
         let t = reply_text(noitu(&ctx).await);
-        assert!(t.contains("Chưa lưu được trạng thái Nối Từ"), "{t}");
+        assert!(t.contains("✅ Đã bật Nối Từ"), "{t}");
+        let data = ctx.thread_store.get_data(thread).await.unwrap();
+        assert_eq!(data.noitu_enabled, Some(true));
+        let ctx = ctx_for_test_full(thread, "u1", vec!["off".to_string()], true, store_path, "");
+        let t = reply_text(noitu(&ctx).await);
+        assert!(t.contains("🚫 Đã tắt Nối Từ"), "{t}");
+        let data = ctx.thread_store.get_data(thread).await.unwrap();
+        assert_eq!(data.noitu_enabled, Some(false));
+        // Tắt rồi thì mở ván mới bị chặn, bật lại thì mở được.
+        let ctx = ctx_for_test_full(thread, "u1", vec!["go".to_string()], false, store_path, "");
+        let t = reply_text(noitu(&ctx).await);
+        assert!(t.contains("Nối Từ đang tắt"), "{t}");
+        let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
+        let _ = reply_text(noitu(&ctx).await);
     }
 
     #[tokio::test]
@@ -1016,16 +1204,26 @@ mod tests {
         let ctx = ctx_for_test("t-tlmn-onoff", "u1", vec!["off".to_string()], false);
         let t = reply_text(tlmn(&ctx).await);
         assert!(
-            t.contains("Chỉ Admin bot mới được bật/tắt Tiến Lên"),
+            t.contains("Chỉ Spadmin/Admin bot mới được bật hoặc tắt game"),
             "{t}"
         );
     }
 
     #[tokio::test]
-    async fn tlmn_on_off_bao_chua_luu_khi_admin() {
-        let ctx = ctx_for_test("t-tlmn-onoff-admin", "u1", vec!["off".to_string()], true);
+    async fn tlmn_on_off_luu_co_that() {
+        let thread = "t-110-tlmn-onoff";
+        let store_path: &'static str =
+            Box::leak(format!("/tmp/jt-fun-110-tlmn-store-{}.json", std::process::id()).into_boxed_str());
+        let ctx = ctx_for_test_full(thread, "u1", vec!["off".to_string()], true, store_path, "");
         let t = reply_text(tlmn(&ctx).await);
-        assert!(t.contains("Chưa lưu được trạng thái Tiến Lên"), "{t}");
+        assert!(t.contains("🔴 Đã tắt Tiến Lên"), "{t}");
+        let data = ctx.thread_store.get_data(thread).await.unwrap();
+        assert_eq!(data.tlmn_enabled, Some(false));
+        let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
+        let t = reply_text(tlmn(&ctx).await);
+        assert!(t.contains("🟢 Đã bật Tiến Lên"), "{t}");
+        let data = ctx.thread_store.get_data(thread).await.unwrap();
+        assert_eq!(data.tlmn_enabled, Some(true));
     }
 
     // ── Khóa poisoned + hẹn giờ (lỗi 1, 2) ──

@@ -39,8 +39,10 @@ use commands::eventcmds::{
     autokick_event_action, autokick_kick_failed_text, autokick_kick_text, autokick_warn_text,
     AutoKickConfig, AutoKickEventAction,
 };
-use commands::metrics::{merge_topchat_counts, TopchatPending};
-use commands::syscmds::{make_personal_message, vietnam_date_key_now};
+use commands::metrics::{
+    flush_topchat_to_store, is_countable_topchat_message, shared_metrics,
+};
+use commands::syscmds::{extract_group_name, make_personal_message, vietnam_date_key_now, welcome_card_spec};
 use commands::EventFields;
 use media::cache::MediaCache;
 use router::{Reply, Router};
@@ -169,11 +171,13 @@ async fn send_reply(
                 Ok(Err(e)) => {
                     println!("[send] lỗi: {e}");
                     panel.note_send_error();
+                    shared_metrics().record_error();
                     (false, None)
                 }
                 Err(_) => {
                     println!("[send] lỗi: gửi text quá 30 giây");
                     panel.note_send_error();
+                    shared_metrics().record_error();
                     (false, None)
                 }
             }
@@ -194,11 +198,13 @@ async fn send_reply(
                 Ok(Err(e)) => {
                     println!("[send] lỗi: {e}");
                     panel.note_send_error();
+                    shared_metrics().record_error();
                     (false, None)
                 }
                 Err(_) => {
                     println!("[send] lỗi: gửi text quá 30 giây");
                     panel.note_send_error();
+                    shared_metrics().record_error();
                     (false, None)
                 }
             }
@@ -223,12 +229,14 @@ async fn send_reply(
                 Ok(Err(e)) => {
                     println!("[send] gửi file lỗi: {e}");
                     panel.note_send_error();
+                    shared_metrics().record_error();
                     report_attach_failure(bot, panel, job, &e).await;
                     (false, None)
                 }
                 Err(_) => {
                     println!("[send] gửi file lỗi: quá 150 giây");
                     panel.note_send_error();
+                    shared_metrics().record_error();
                     report_attach_failure(
                         bot,
                         panel,
@@ -262,12 +270,14 @@ async fn send_reply(
                 Ok(Err(e)) => {
                     println!("[send] gửi file lỗi: {e}");
                     panel.note_send_error();
+                    shared_metrics().record_error();
                     report_attach_failure(bot, panel, job, &e).await;
                     (false, None)
                 }
                 Err(_) => {
                     println!("[send] gửi file lỗi: quá 150 giây");
                     panel.note_send_error();
+                    shared_metrics().record_error();
                     report_attach_failure(
                         bot,
                         panel,
@@ -575,6 +585,22 @@ fn spawn_thread_worker(
                         &job.thread_id,
                         job.is_group,
                     );
+                    // Chặng listener "dispatch": event tới → worker bắt đầu
+                    // chạy lệnh (gồm thời gian chờ trong hàng đợi của
+                    // worker nhóm). Ghi vào Metrics dùng chung để `/stats`
+                    // có số liệu chặng thật (xem `metrics::shared_metrics`).
+                    shared_metrics().record_listener_stage(
+                        "dispatch",
+                        job.received.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    let name = job
+                        .text_trim
+                        .strip_prefix(prefix2.as_str())
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
                     let started = Instant::now();
                     let reply = router2
                         .handle_command(
@@ -592,25 +618,9 @@ fn spawn_thread_worker(
                     if settings_changing_command(&job.text_trim, &prefix2) {
                         settings2.invalidate(&job.thread_id);
                     }
-                    let name = job
-                        .text_trim
-                        .strip_prefix(prefix2.as_str())
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
                     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    shared_metrics().record_command(&name, elapsed_ms);
                     panel2.note_command(&name, elapsed_ms);
-                    // Điền tên lệnh + độ trễ vào tin vừa chạy (panel
-                    // hiển thị trong khung chi tiết trang chính).
-                    panel2.note_command_for_message(
-                        &job.thread_id,
-                        &job.uid_from,
-                        &job.text_trim,
-                        &name,
-                        elapsed_ms,
-                    );
                     // Lưới an toàn: prefix vừa đổi mà cache chưa kịp
                     // refresh → handle_command trả None, thử đường tin
                     // thường (nav/game) thay vì im lặng.
@@ -719,6 +729,14 @@ fn spawn_thread_worker(
                 let bot2 = bot.clone();
                 let panel2 = panel.clone();
                 tokio::spawn(async move {
+                    // Tên để ghi first-response: từ đầu tiên của tin nav
+                    // (số/chữ như "1", "next").
+                    let name = job
+                        .text_trim
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
                     let reply = router2
                         .handle_plain_message(
                             &job.thread_id,
@@ -728,11 +746,26 @@ fn spawn_thread_worker(
                             &job.event_fields,
                         )
                         .await;
+                    // First response của JS metrics: lệnh → bắt đầu gửi /
+                    // gửi xong reply đầu tiên (tính từ lúc nhận event).
+                    shared_metrics().record_first_response_start(
+                        &name,
+                        job.received.elapsed().as_secs_f64() * 1000.0,
+                    );
                     send_reply(&bot2, &panel2, &job, reply).await;
+                    shared_metrics().record_first_response(
+                        &name,
+                        job.received.elapsed().as_secs_f64() * 1000.0,
+                    );
                 });
             } else {
                 // Tin thường chạy nối tiếp trong worker: giữ thứ tự cho
                 // game (Caro/Nối Từ/Sâm/Tiến Lên) và điều hướng nhạc.
+                // Chặng "dispatch" như nhánh lệnh ở trên.
+                shared_metrics().record_listener_stage(
+                    "dispatch",
+                    job.received.elapsed().as_secs_f64() * 1000.0,
+                );
                 let reply = router
                     .handle_plain_message(
                         &job.thread_id,
@@ -851,6 +884,50 @@ fn prune_idle_workers(
 enum MessageId {
     Server(String),
     Client { sender: String, id: String, kind: String },
+}
+
+/// Timestamp tin nhắn (ms) từ event thô — thử `data.timestamp` /
+/// `data.ts` / `timestamp` / `ts` (cả dạng chuỗi số). Giá trị giây
+/// (10 chữ số) thì *1000; giá trị ms (13 chữ số) giữ nguyên. Không có
+/// hoặc không parse được → `None` (người gọi coi như tin vừa nhận).
+fn message_timestamp_ms(raw: &serde_json::Value) -> Option<u64> {
+    let data = raw.get("data").unwrap_or(raw);
+    let v = ["timestamp", "ts"]
+        .into_iter()
+        .find_map(|k| data.get(k).or_else(|| raw.get(k)))?;
+    let n = match v {
+        serde_json::Value::Number(n) => n.as_u64()?,
+        serde_json::Value::String(s) => s.parse::<u64>().ok()?,
+        _ => return None,
+    };
+    if n == 0 {
+        return None;
+    }
+    // Giây (~1.7e9) hay ms (~1.7e12)? Ngưỡng 1e11 tách 2 trường hợp.
+    Some(if n < 100_000_000_000 { n * 1000 } else { n })
+}
+
+/// `msgType` của tin (`data.msgType`) — "" nếu không có.
+fn message_type_of(raw: &serde_json::Value) -> &str {
+    raw.get("data")
+        .and_then(|d| d.get("msgType"))
+        .or_else(|| raw.get("msgType"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+/// Tin có "nội dung" theo nghĩa JS `isCountableMessage`: text khác rỗng,
+/// hoặc có `msgType`, hoặc `content` là object (sticker/ảnh/file/voice...
+/// có `content.title` rỗng nên `text` rỗng nhưng vẫn là tin đếm được).
+fn has_topchat_content(raw: &serde_json::Value, text: &str) -> bool {
+    if !text.trim().is_empty() {
+        return true;
+    }
+    if !message_type_of(raw).is_empty() {
+        return true;
+    }
+    let data = raw.get("data").unwrap_or(raw);
+    matches!(data.get("content"), Some(serde_json::Value::Object(o)) if !o.is_empty())
 }
 
 fn message_id(raw: &serde_json::Value, sender: &str, cli: Option<String>) -> Option<MessageId> {
@@ -972,34 +1049,10 @@ fn topchat_flush_ms() -> u64 {
         .unwrap_or(2500)
 }
 
-/// Ghi đếm topchat đã drain vào ThreadStore (chạy trong task riêng để
-/// không chặn vòng nhận event). Nhóm nào ghi lỗi thì trả đếm về
-/// pending để flush lại kỳ sau (không mất đếm).
-async fn flush_topchat_drained(
-    router: &Arc<Router>,
-    pending: &Arc<Mutex<TopchatPending>>,
-    drained: Vec<(String, String, HashMap<String, u64>)>,
-) {
-    for (thread_id, date, counts) in drained {
-        match router.thread_store.get_data(&thread_id).await {
-            Ok(mut data) => {
-                merge_topchat_counts(&mut data, &date, &counts);
-                if let Err(e) = router.thread_store.set_data(&thread_id, &data).await {
-                    println!(
-                        "[topchat] ghi đếm nhóm {thread_id} lỗi: {e} — trả về pending để flush lại"
-                    );
-                    pending.lock().unwrap().requeue(&thread_id, &date, counts);
-                }
-            }
-            Err(e) => {
-                println!(
-                    "[topchat] đọc dữ liệu nhóm {thread_id} lỗi: {e} — trả về pending để flush lại"
-                );
-                pending.lock().unwrap().requeue(&thread_id, &date, counts);
-            }
-        }
-    }
-}
+// (Flush đếm topchat: xem `commands::metrics::flush_topchat_to_store` —
+// listen gọi hàm public đó ở tick flush, router gọi trước khi đọc ở arm
+// `"topchat"`.)
+
 
 // ---------------------------------------------------------------------------
 // Thiết lập nhóm (cache 60s) — prefix riêng, cờ anti, autokick, autodown,
@@ -1095,7 +1148,14 @@ async fn load_group_settings(
         }
         settings.welcome =
             d.event_welcome.unwrap_or(false) || d.welcome.unwrap_or(false);
-        settings.bye = d.event_bye.unwrap_or(false);
+        // event_bye chưa từng được ghi (nhóm bật welcome trước bản fix
+        // ghi đủ 3 cờ ở `run_welcome`) thì mặc định theo công tắc master
+        // welcome — như JS `/welcome on|off` bật cả JOIN lẫn OUT. Không
+        // có fallback này thì goodbye event của các nhóm cũ không bao giờ
+        // chạy dù welcome đang bật.
+        settings.bye = d
+            .event_bye
+            .unwrap_or_else(|| d.event_welcome.or(d.welcome).unwrap_or(false));
     }
     settings.auto_kick = AutoKickConfig::from_thread_json(&raw);
     settings.autodown_enabled = match raw.get("autodown") {
@@ -2098,10 +2158,53 @@ async fn handle_group_event(
     if !enabled {
         return;
     }
+    // Thẻ chào/tạm biệt Canvas (JS gửi thẻ welcome/goodbye khi có
+    // người vào/ra): tên nhóm tra 1 lần, avatar thành viên tra 1 lần
+    // qua get_user_info rồi tải về file local qua cache (renderer chỉ
+    // đọc file local). Vẽ/gửi lỗi thì rơi về text như trước (không
+    // để event mất chào chỉ vì Canvas lỗi).
+    let mode = if goodbye { "goodbye" } else { "welcome" };
+    let mut group_name = String::new();
+    if let Ok(resp) = bot.get_group_info(vec![thread_id.to_string()]).await {
+        group_name = extract_group_name(&resp, thread_id);
+    }
+    let uids: Vec<&str> = members
+        .iter()
+        .filter(|(uid, _)| !uid.is_empty() && uid != &bot.uid && !kicked.contains(uid))
+        .map(|(uid, _)| uid.as_str())
+        .collect();
+    let mut avatars: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    if !uids.is_empty() {
+        if let Ok(raw) = bot.get_user_info(&uids).await {
+            for uid in &uids {
+                if let Some(u) = commands::syscmds::pick_user_profile(&raw, uid) {
+                    let url = u.avatar_url.clone();
+                    let path = if url.is_empty() {
+                        String::new()
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            canvas::avatar_cache::avatar_path_for_url(&url)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                    };
+                    avatars.insert(uid.to_string(), (u.avatar_url, path));
+                }
+            }
+        }
+    }
     for (uid, name) in members {
         if uid.is_empty() || uid == &bot.uid || kicked.contains(uid) {
             continue;
         }
+        let (avatar_url, avatar_path) = avatars
+            .get(uid)
+            .cloned()
+            .unwrap_or_default();
         let (text, mention) = make_personal_message(uid, name, goodbye);
         let mentions: Vec<SendMention> = match &mention {
             Some((pos, u)) => vec![SendMention {
@@ -2111,6 +2214,59 @@ async fn handle_group_event(
             }],
             None => vec![],
         };
+        let spec = welcome_card_spec(
+            &settings.prefix,
+            &group_name,
+            &router.config.name_bot,
+            uid,
+            name,
+            &avatar_url,
+            &avatar_path,
+            mode,
+        );
+        let sent_card = match canvas::render_png(&spec) {
+            Ok(png) => {
+                let path = std::env::temp_dir().join(format!(
+                    "jt-welcome-{mode}-{thread_id}-{uid}-{}.png",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                ));
+                match std::fs::write(&path, &png) {
+                    Ok(()) => {
+                        let sent = bot
+                            .send_attachment_with_caption(
+                                thread_id,
+                                &path.to_string_lossy(),
+                                &text,
+                                &mentions,
+                                true,
+                            )
+                            .await
+                            .is_ok();
+                        // JS xóa ảnh Canvas sau 60s.
+                        let cleanup_path = path.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(60));
+                            let _ = std::fs::remove_file(&cleanup_path);
+                        });
+                        sent
+                    }
+                    Err(e) => {
+                        println!("[welcome] ghi thẻ {mode} lỗi: {e}");
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                println!("[welcome] vẽ thẻ {mode} lỗi: {e}");
+                false
+            }
+        };
+        if sent_card {
+            continue;
+        }
         if let Err(e) = bot
             .send_message_with_mentions(thread_id, &text, &mentions, true)
             .await
@@ -2444,9 +2600,11 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     // topchatCounter): tin nhóm đã qua dedup chỉ cộng vào RAM, tick
     // dưới đây flush gộp vào ThreadStore — KHÔNG ghi store theo từng
     // tin (Json viết lại cả file, Supabase là 1 HTTP call) để khỏi
-    // chặn đường trả lời. Sống qua reconnect (tạo 1 lần ở đây).
-    let topchat_pending: Arc<Mutex<TopchatPending>> =
-        Arc::new(Mutex::new(TopchatPending::new()));
+    // chặn đường trả lời. Handle dùng chung với Router (một instance
+    // duy nhất — arm `/topchat` flush + đọc chẩn đoán qua cùng handle;
+    // xem `Router::topchat_pending`). Sống qua reconnect (lấy 1 lần
+    // ở đây, Router giữ Arc gốc).
+    let topchat_pending = router.topchat_pending();
     let mut workers: HashMap<String, mpsc::UnboundedSender<Job>> = HashMap::new();
     let mut last_seen: HashMap<String, Instant> = HashMap::new();
     let settings = Arc::new(SettingsCache::new(cfg.prefix.clone()));
@@ -2530,12 +2688,11 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                     // Flush đếm topchat: drain đếm chờ (nhanh, chỉ khóa
                     // RAM) rồi ghi store trong task riêng — không chặn
                     // vòng nhận event. Kỳ nào không có đếm chờ thì thôi.
-                    let drained = topchat_pending.lock().unwrap().drain_all();
-                    if !drained.is_empty() {
+                    if !topchat_pending.lock().unwrap().is_empty() {
                         let router2 = router.clone();
                         let pending2 = topchat_pending.clone();
                         tokio::spawn(async move {
-                            flush_topchat_drained(&router2, &pending2, drained).await;
+                            flush_topchat_to_store(&router2.thread_store, &pending2).await;
                         });
                     }
                 }
@@ -2744,6 +2901,9 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                 if let Some(id) = message_id(raw, &uid_from, cli_msg_id.clone()) {
                                     if !dedup.insert((is_group, thread_id.clone(), id), Instant::now()) {
                                         tracing::debug!(target: "listen", thread = %thread_id, "bỏ qua tin trùng (dedup)");
+                                        if is_group {
+                                            topchat_pending.lock().unwrap().note_duplicate();
+                                        }
                                         continue;
                                     }
                                 }
@@ -2767,29 +2927,13 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         }
                                     }
                                 }
-                                // Đếm cho panel: mọi tin đã qua dedup
+                                // Đếm cho panel + Metrics: mọi tin đã qua dedup
                                 // (kể cả tin riêng/tin self bị bỏ qua ở
                                 // dưới — panel đếm "tin đã nhận").
                                 panel.note_message();
+                                shared_metrics().record_message();
                                 if !text.trim().is_empty() {
                                     panel.note_recent(&thread_id, is_group, &uid_from, &text);
-                                }
-                                // Đếm topchat (realtime): mỗi tin nhắn nhóm đã
-                                // qua dedup tăng đếm cho người gửi — kể cả tin
-                                // lệnh và tin của chính bot (như JS
-                                // topchatCounter: "Count that account like any
-                                // other member"). Chỉ tăng trong bộ nhớ
-                                // (TopchatPending); tick flush dưới đây ghi
-                                // gộp vào ThreadStore. Sang ngày mới:
-                                // merge_topchat_counts reset bảng đếm khi ghi
-                                // (rollover theo ngày giờ VN).
-                                if is_group {
-                                    let today = vietnam_date_key_now();
-                                    topchat_pending.lock().unwrap().note_message(
-                                        &thread_id,
-                                        &uid_from,
-                                        &today,
-                                    );
                                 }
                                 if is_group {
                                     let router_obs = router.clone();
@@ -2814,6 +2958,46 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                 } else {
                                     None
                                 };
+                                // Đếm topchat (realtime) — chỉ tin "countable"
+                                // theo JS `isCountableMessage`
+                                // (`plugins/events/topchatCounter.js`): LOẠI tin
+                                // mở đầu bằng prefix lệnh của nhóm, LOẠI uid
+                                // "0", yêu cầu timestamp trong ngày VN, yêu cầu
+                                // có nội dung/msgType/attachment. Tin của chính
+                                // bot vẫn đếm như mọi thành viên (JS: "Count
+                                // that account like any other member"). Chỉ tăng
+                                // trong bộ nhớ (TopchatPending); tick flush
+                                // dưới đây ghi gộp vào ThreadStore. Sang ngày
+                                // mới: `merge_topchat_counts` reset bảng đếm khi
+                                // ghi (rollover theo ngày giờ VN). Đặt SAU khi
+                                // nạp group_settings để dùng đúng prefix riêng
+                                // của nhóm (không dùng prefix toàn cục), và
+                                // TRƯỚC các `continue` bỏ tin self/tin riêng/
+                                // tin rỗng ở dưới — tin self (đã qua cổng
+                                // self_listen) và tin attachment không text
+                                // vẫn đếm như JS.
+                                if is_group {
+                                    let today = vietnam_date_key_now();
+                                    let prefix = group_settings
+                                        .as_ref()
+                                        .map(|gs| gs.prefix.as_str())
+                                        .unwrap_or("/");
+                                    let countable = is_countable_topchat_message(
+                                        &text,
+                                        prefix,
+                                        &uid_from,
+                                        message_timestamp_ms(raw),
+                                        has_topchat_content(raw, &text),
+                                        &today,
+                                    );
+                                    let mut pending = topchat_pending.lock().unwrap();
+                                    pending.note_event(&thread_id, is_self, message_type_of(raw));
+                                    if countable {
+                                        pending.note_message(&thread_id, &uid_from, &today);
+                                    } else {
+                                        pending.note_rejected();
+                                    }
+                                }
                                 // 1.5 (pipeline anti thật): chạy trong
                                 // task con để vòng nhận event không chờ
                                 // scan URL / kiểm duyệt AI / giải mã QR.
@@ -2922,6 +3106,13 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                 if let Some(ref name) = sender_name {
                                     router.seed_user_name(&uid_from, name).await;
                                 }
+                                // Chặng listener "ingest": nhận event → parse/
+                                // dedup/cache/anti-observe → đưa vào worker
+                                // nhóm (tính từ lúc nhận event).
+                                shared_metrics().record_listener_stage(
+                                    "ingest",
+                                    received.elapsed().as_secs_f64() * 1000.0,
+                                );
                                 enqueue_job(
                                     &mut workers,
                                     &mut last_seen,
@@ -3147,6 +3338,35 @@ mod tests {
         assert!(!looks_like_prefixed("hello"));
         assert!(!looks_like_prefixed(""));
         assert!(!looks_like_prefixed("  /menu"));
+    }
+
+    #[test]
+    fn topchat_timestamp_va_content_trich_tu_event_tho() {
+        // ms giữ nguyên; giây *1000; chuỗi số cũng parse; 0/vắng -> None.
+        let raw = json!({"data": {"timestamp": 1_700_000_000_000i64}});
+        assert_eq!(message_timestamp_ms(&raw), Some(1_700_000_000_000));
+        let raw = json!({"data": {"ts": 1_700_000_000i64}});
+        assert_eq!(message_timestamp_ms(&raw), Some(1_700_000_000_000));
+        let raw = json!({"timestamp": "1700000000"});
+        assert_eq!(message_timestamp_ms(&raw), Some(1_700_000_000_000));
+        let raw = json!({"data": {"timestamp": 0}});
+        assert_eq!(message_timestamp_ms(&raw), None);
+        let raw = json!({"data": {}});
+        assert_eq!(message_timestamp_ms(&raw), None);
+        // msgType lấy từ data.
+        let raw = json!({"data": {"msgType": "sticker"}});
+        assert_eq!(message_type_of(&raw), "sticker");
+        assert_eq!(message_type_of(&json!({"data": {}})), "");
+        // Content: text rỗng nhưng có msgType / content object thì đếm được
+        // (sticker/ảnh); không có gì cả thì không đếm.
+        assert!(has_topchat_content(&json!({"data": {"msgType": "sticker"}}), ""));
+        assert!(has_topchat_content(
+            &json!({"data": {"content": {"title": ""}}}),
+            ""
+        ));
+        assert!(!has_topchat_content(&json!({"data": {}}), ""));
+        assert!(!has_topchat_content(&json!({"data": {"content": {}}}), ""));
+        assert!(has_topchat_content(&json!({"data": {}}), "hello"));
     }
 
     struct TestJob {

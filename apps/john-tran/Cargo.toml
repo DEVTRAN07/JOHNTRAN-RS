@@ -21,6 +21,8 @@ router = { path = "../../crates/router" }
 store = { path = "../../crates/store" }
 commands = { path = "../../crates/commands" }
 panel = { path = "../../crates/panel" }
+# listen.rs vẽ thẻ welcome/goodbye trực tiếp (render_png + cache avatar).
+canvas = { path = "../../crates/canvas" }
 # listen.rs nối trực tiếp pipeline anti (plan_anti_event), worker cache
 # tin nhắn (MessageCacheClient) và cache media của autodown — các crate
 # này trước đây chỉ router/commands dùng, listen chưa khai báo.

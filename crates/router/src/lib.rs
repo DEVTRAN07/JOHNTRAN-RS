@@ -99,6 +99,15 @@ pub struct Router {
     /// Cache thông tin nhóm (`gridInfoMap[gid]`, TTL 60 giây) để
     /// `/anti`, `/delmsg` không phải gọi `get_group_info` mỗi lần (<1s).
     group_info_cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
+    /// Đếm topchat đang chờ flush, dùng chung với listen.rs (Wave 2):
+    /// listen tạo đếm trong `serve()` từ handle này (xem
+    /// `topchat_pending()`), arm `"topchat"` flush + đọc chẩn đoán
+    /// realtime qua cùng handle — không tạo instance riêng.
+    topchat_pending: Arc<std::sync::Mutex<commands::metrics::TopchatPending>>,
+    /// Cooldown từng lệnh theo user (JS: `command.config.cooldowns`,
+    /// `core/runtime/middleware/cooldown.js`): key `(lệnh, uid)` →
+    /// lần chạy gần nhất. Kiểm tra sau rate-limit, trước dispatch.
+    cooldowns: Mutex<HashMap<(String, String), Instant>>,
 }
 
 #[derive(Clone)]
@@ -196,6 +205,9 @@ impl Drop for DispatchTimer {
         }
     }
 }
+
+/// Số bài nhạc mỗi trang (JS `core/music/command.js`: `perPage = 7`).
+const MUSIC_PAGE_SIZE: usize = 7;
 
 /// Câu từ chối khi không đủ quyền admin bot — y hệt JS
 /// (core/runtime/middleware/permissions.js: ROLE_DENIED_MESSAGE).
@@ -349,6 +361,101 @@ fn format_plays_short(plays: i64) -> String {
     }
 }
 
+/// Cooldown từng lệnh (giây) theo JS `command.config.cooldowns` —
+/// tra từ `plugins/commands/*.js` (bản JS cuối, commit c3e94d38^):
+/// status 8, stats/topchat/lyric/noi/spam/spamsticker/scl 5, card 5,
+/// jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
+/// autosend/cmd/girl/hon/id/reloadconfig/restart/theme/vdgirl/welcome
+/// 2, bot + 22 toggle anti 1, getvd/getvoice/infofb/tiktok 10,
+/// update 30, menu/caro/noitu/sam/tlmn/stk 0.
+fn command_cooldown_secs(cmd: &str) -> u64 {
+    // Lưu ý: `resolve_alias` đã chuẩn hóa alias về tên gốc trước khi
+    // tới đây (vd "tt" → "tiktok", "wel" → "welcome") nên bảng chỉ cần
+    // tên gốc + 2 bí danh "music"/"nhac" mà resolve_alias không map
+    // (arm "scl" | "music" | "nhac" trong dispatch).
+    match cmd {
+        "status" => 8,
+        "stats" | "topchat" | "lyric" | "noi" | "spam" | "spamsticker" | "scl"
+        | "music" | "nhac" | "card" => 5,
+        "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
+        "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
+        | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
+        | "welcome" => 2,
+        "bot" => 1,
+        "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
+        "update" => 30,
+        _ => {
+            // 22 toggle anti cooldown 1s; còn lại (menu, caro, noitu,
+            // sam, tlmn, stk, upt, lệnh lạ) cooldown 0.
+            if anti::feature(cmd).is_some() {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Role của lệnh đã resolve (0/1/2) theo `COMMAND_REGISTRY` (port
+/// `config.role` của JS, tra cả alias: `cmd` là alias của `command`
+/// role 2). Lệnh không có trong registry (thư mục/lệnh lạ) → 0.
+fn command_role(cmd: &str) -> u8 {
+    commands::admin::COMMAND_REGISTRY
+        .iter()
+        .find(|c| c.name == cmd || c.aliases.contains(&cmd))
+        .map(|c| c.role)
+        .unwrap_or(0)
+}
+
+/// Danh sách nhóm quản trị đã đăng ký qua Panel — file
+/// `data/bot_admin_groups.json` (mảng thread id, như JS
+/// `core/runtime/adminGroups.js`). File thiếu/hỏng/không phải mảng →
+/// rỗng (kiểm tra admin-group fail-closed).
+fn read_admin_groups() -> Vec<String> {
+    let raw = std::fs::read_to_string("data/bot_admin_groups.json")
+        .unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Điều hướng nhạc không bị cooldown chặn (JS `handleCommandNav`):
+/// `/scl <số|next|prev|out>` — số chọn bài hoặc từ điều hướng.
+fn is_music_nav(args: &[String]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    let first = first.to_lowercase();
+    first.chars().all(|c| c.is_ascii_digit())
+        || matches!(
+            first.as_str(),
+            "next" | "prev" | "previous" | "back" | "out" | "exit" | "close"
+        )
+}
+
+/// Tải avatar từ URL về file local qua cache (xem
+/// `canvas::avatar_cache::avatar_path_for_url`): trả đường dẫn file
+/// hoặc "" khi không tải được (renderer fallback monogram). Chạy
+/// blocking (curl sync, tối đa 8s) để khỏi giữ executor.
+async fn resolve_avatar_path(url: &str) -> String {
+    if url.trim().is_empty() {
+        return String::new();
+    }
+    let url = url.to_string();
+    tokio::task::spawn_blocking(move || canvas::avatar_cache::avatar_path_for_url(&url))
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
 impl Router {
     pub fn new(config: Config, store: Arc<Store>) -> Self {
         let thread_store = ThreadStore {
@@ -393,7 +500,21 @@ impl Router {
             autosend_gifs: Mutex::new(None),
             user_cache: Mutex::new(HashMap::new()),
             group_info_cache: Mutex::new(HashMap::new()),
+            topchat_pending: Arc::new(std::sync::Mutex::new(
+                commands::metrics::TopchatPending::new(),
+            )),
+            cooldowns: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Handle đếm topchat dùng chung với listen.rs: `serve()` lấy handle
+    /// này để đếm tin nhắn + flush gộp 2.5s; arm `"topchat"` flush + đọc
+    /// chẩn đoán qua cùng handle. Một instance duy nhất cho cả tiến
+    /// trình (không tạo `TopchatPending` riêng ở listen hay router).
+    pub fn topchat_pending(
+        &self,
+    ) -> Arc<std::sync::Mutex<commands::metrics::TopchatPending>> {
+        self.topchat_pending.clone()
     }
 
     /// Gắn ZaloBot đã login để các lệnh cần API Zalo (adduser, anti,
@@ -458,6 +579,66 @@ impl Router {
         hist.retain(|t| now.duration_since(*t) <= SPAM_WINDOW);
         hist.push(now);
         hist.len() <= SPAM_MAX
+    }
+
+    /// Cooldown từng lệnh theo JS (`command.config.cooldowns`, giây) —
+    /// tra đúng số trong `plugins/commands/*.js` (bản JS cuối trước khi
+    /// xóa, commit c3e94d38^). Lệnh không có trong bảng (lệnh lạ / lệnh
+    /// chỉ có ở Rust như `upt`) thì cooldown 0.
+    /// Trả số giây còn phải chờ (> 0) hoặc None (được chạy + đã ghi
+    /// nhận lần chạy này). Key theo (lệnh, uid) như JS `consumeCooldown`
+    /// (không theo nhóm). Điều hướng nhạc (số/next/prev/out) không bị
+    /// cooldown chặn như JS `handleCommandNav` — caller tự bỏ qua khi
+    /// là nav (xem `is_music_nav`).
+    async fn consume_cooldown(&self, cmd: &str, uid: &str) -> Option<f64> {
+        let secs = command_cooldown_secs(cmd);
+        if secs == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let mut map = self.cooldowns.lock().await;
+        // Dọn entry hết hạn để map không phình (chỉ giữ trong cửa sổ
+        // cooldown dài nhất 30s).
+        map.retain(|_, t| now.duration_since(*t) <= Duration::from_secs(30));
+        let key = (cmd.to_string(), uid.to_string());
+        if let Some(last) = map.get(&key) {
+            let elapsed = now.duration_since(*last).as_secs_f64();
+            if elapsed < secs as f64 {
+                return Some(secs as f64 - elapsed);
+            }
+        }
+        map.insert(key, now);
+        None
+    }
+
+    /// Lệnh nhạy cảm (role 2) chỉ chạy trong nhóm quản trị đã đăng ký
+    /// qua Panel (JS: `config.admin.require_admin_group_for_sensitive`
+    /// — field phẳng `require_admin_group_for_sensitive` trong Rust —
+    /// + `readAdminGroups()` đọc `data/bot_admin_groups.json`, kiểm tra
+    /// trong `runCommandPipeline` trước cooldown). Cờ mặc định tắt
+    /// (config `require_admin_group_for_sensitive: false`) — khi
+    /// tắt thì không chặn gì thêm. File thiếu/hỏng → danh sách rỗng →
+    /// chặn (fail-closed, như JS khi `readAdminGroups` trả []).
+    async fn check_admin_group(
+        &self,
+        cfg: &Config,
+        cmd: &str,
+        thread_id: &str,
+    ) -> Option<Reply> {
+        if !cfg.require_admin_group_for_sensitive {
+            return None;
+        }
+        if command_role(cmd) != 2 {
+            return None;
+        }
+        let groups = read_admin_groups();
+        if groups.iter().any(|g| g == thread_id) {
+            return None;
+        }
+        Some(Reply::Text(
+            "🚫 Lệnh này chỉ được dùng trong nhóm quản trị (admin group) đã đăng ký qua Panel."
+                .to_string(),
+        ))
     }
 
     /// Xử lý tin nhắn đã có prefix. Trả Reply để main gửi đi.
@@ -545,13 +726,38 @@ impl Router {
                 return Reply::None;
             }
         }
-        if !self.check_spam(uid_from, thread_id).await {
-            return Reply::Text(
-                "⚠️ Bạn gửi lệnh quá nhanh, chờ 10 giây rồi thử lại.".to_string(),
-            );
+        // Thứ tự pipeline theo JS `core/handle/handleCommand.js`
+        // (`runCommandPipeline`): chốt bật/tắt → folder-shortcut →
+        // lệnh-bị-tắt → rate-limit → role-2 admin-group → role admission
+        // (từng arm bên dưới) → cooldown từng lệnh → dispatch.
+        // - Folder-shortcut chạy TRƯỚC rate-limit/role-check (JS: nhánh
+        //   folder trả về trước cả `isCommandDisabled` lẫn
+        //   `commandLimiter`); lệnh lạ không thuộc thư mục nào thì rơi
+        //   xuống match bên dưới và nhận "Lệnh không tồn tại!".
+        // - Lệnh-bị-tắt chạy TRƯỚC spam-check (JS: `isCommandDisabled`
+        //   trước `commandLimiter`) để nhóm tắt lệnh không bị cảnh báo
+        //   spam lấn át.
+        // - Cooldown sau admission theo JS — nhưng trong Rust, kiểm tra
+        //   role nằm rải trong từng arm của match nên không thể đặt
+        //   cooldown đúng sau admission mà không sửa ~30 arm: cooldown
+        //   ghi nhận TRƯỚC dispatch, lệnh bị từ chối role vẫn tiêu 1
+        //   lượt cooldown — lệch nhỏ so với JS, chấp nhận.
+        if matches!(
+            cmd.as_str(),
+            "info" | "public" | "utility" | "game" | "tools" | "manager" | "group"
+                | "hidden" | "special" | "test" | "mybot"
+        ) {
+            let (name_opt, avatar_url, avatar_path) =
+                self.requester_profile(uid_from).await;
+            let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+            return render_folder_menu(&cmd, uid_from, &name, &avatar_url, &avatar_path, &cfg)
+                .await
+                .unwrap_or_else(|| {
+                    Reply::Text("⚠️ Không có lệnh nào trong thư mục này.".to_string())
+                });
         }
 
-        // Kiểm tra lệnh bị tắt trong nhóm / chỉ admin.
+        // Kiểm tra lệnh bị tắt trong nhóm / chỉ admin — TRƯỚC spam-check.
         if let Some(td) = thread_data.as_ref() {
             if let Some(disabled) = &td.disabled_commands {
                 if disabled.iter().any(|c| c == &cmd) {
@@ -571,6 +777,30 @@ impl Router {
             }
         }
 
+        if !self.check_spam(uid_from, thread_id).await {
+            return Reply::Text(
+                "⚠️ Bạn gửi lệnh quá nhanh, chờ 10 giây rồi thử lại.".to_string(),
+            );
+        }
+
+        // Lệnh nhạy cảm role 2 chỉ chạy trong nhóm quản trị đã đăng ký
+        // (khi cờ `require_admin_group_for_sensitive` bật).
+        if let Some(denied) = self.check_admin_group(&cfg, &cmd, thread_id).await {
+            return denied;
+        }
+
+        // Cooldown từng lệnh (JS: `consumeCooldown`, sau admission).
+        // Điều hướng nhạc (số/next/prev/out) và lệnh cooldown 0 được
+        // miễn như JS (`isNavigation`).
+        let is_nav = matches!(cmd.as_str(), "scl" | "music" | "nhac") && is_music_nav(&args);
+        if !is_nav {
+            if let Some(remaining) = self.consume_cooldown(&cmd, uid_from).await {
+                return Reply::Text(format!(
+                    "⏳ Vui lòng chờ {remaining:.1}s để dùng lại lệnh '{cmd}'"
+                ));
+            }
+        }
+
         // Hết phần cổng vào (config + get_data + chốt bot + spam +
         // lệnh tắt/admin-only) — mọi khâu sau đó là chạy lệnh thật.
         timer.mark_gate();
@@ -587,7 +817,7 @@ impl Router {
         // (None khi chưa login — lệnh cần API Zalo trả text lỗi rõ ràng,
         // không panic). Dựng 1 lần, mọi arm dùng chung.
         let bot = self.bot.lock().await.clone();
-        let ctx = commands::CmdCtx::new(
+        let mut ctx = commands::CmdCtx::new(
             thread_id,
             is_group,
             uid_from,
@@ -598,15 +828,26 @@ impl Router {
             self.started_at,
             event_fields.clone(),
         );
+        // Tên người gửi cho game (1.10): chỉ tra cứu khi lệnh là game
+        // (caro/noitu/sam/tlmn) để lệnh khác không phải trả thêm 1 lượt
+        // `get_user_info` — `fun::*` chỉ dùng `sender_name` cho game.
+        // Đường tin thường (`handle_plain_message`) điền tương tự.
+        if matches!(cmd.as_str(), "caro" | "noitu" | "sam" | "tlmn") {
+            let (name_opt, _, _) = self.requester_profile(uid_from).await;
+            ctx = ctx.with_sender_name(name_opt.unwrap_or_default());
+        }
 
         match cmd.as_str() {
             "menu" | "help" => {
-                let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                let (name_opt, avatar_url, avatar_path) =
+                    self.requester_profile(uid_from).await;
                 timer.stage("profile");
                 let name = name_opt.unwrap_or_else(|| uid_from.to_string());
                 if let Some(target) = args.first() {
-                    if let Some(reply) =
-                        render_folder_menu(target, uid_from, &name, &avatar, &cfg).await
+                    if let Some(reply) = render_folder_menu(
+                        target, uid_from, &name, &avatar_url, &avatar_path, &cfg,
+                    )
+                    .await
                     {
                         return reply;
                     }
@@ -616,8 +857,15 @@ impl Router {
                 // menu thật của JS (ảnh mẫu của user 2026-11-25).
                 let groups = menu_groups();
                 match cmd_reply_to_reply(
-                    commands::syscmds::run_menu(&ctx, Some(&groups), 64, &name, &avatar)
-                        .await,
+                    commands::syscmds::run_menu(
+                        &ctx,
+                        Some(&groups),
+                        64,
+                        &name,
+                        &avatar_url,
+                        &avatar_path,
+                    )
+                    .await,
                 ) {
                     Reply::Attachment { text, file } if !name.is_empty() => {
                         let tag = format!("@{name}");
@@ -634,27 +882,21 @@ impl Router {
                     other => other,
                 }
             }
-            "info" | "public" | "utility" | "game" | "tools" | "manager" | "group"
-            | "hidden" | "special" | "test" | "mybot" => {
-                let (name_opt, avatar) = self.requester_profile(uid_from).await;
-                timer.stage("profile");
-                let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                render_folder_menu(&cmd, uid_from, &name, &avatar, &cfg)
-                    .await
-                    .unwrap_or_else(|| {
-                        Reply::Text("⚠️ Không có lệnh nào trong thư mục này.".to_string())
-                    })
-            }
             "id" => {
-                let (sender_name, _) = self.requester_profile(uid_from).await;
+                let (sender_name, _, _) = self.requester_profile(uid_from).await;
                 timer.stage("profile");
                 let sender_name = sender_name.unwrap_or_default();
                 match commands::syscmds::run_id(&ctx, &ctx.mentions, &sender_name).await {
                     commands::syscmds::IdOutcome::Text(t) => Reply::Text(t),
-                    // JS gửi text `message` rồi gọi api.sendCard — nay
-                    // zalo đã có wrapper send_card nên gửi thẻ thật
-                    // (thẻ đi trước, text đi sau; cả hai đều tới nhóm).
-                    // Không có bot hoặc gửi lỗi thì fallback text như cũ.
+                    // JS gửi text `message` TRƯỚC rồi mới gọi
+                    // api.sendCard (plugins/commands/id.js: `await
+                    // reply.success(phoneResult.message)` rồi
+                    // `api.sendCard(...)`) — text đi trước, thẻ đi sau.
+                    // Router gửi text trực tiếp rồi mới send_card rồi
+                    // trả None (listen gửi Reply sau khi handle_command
+                    // trả về nên không thể "trả text rồi mới gửi thẻ"
+                    // bằng 1 Reply duy nhất). Không có bot hoặc gửi
+                    // text lỗi thì trả text để listen gửi như cũ.
                     commands::syscmds::IdOutcome::SendContactCard {
                         user_id,
                         phone,
@@ -664,14 +906,23 @@ impl Router {
                             if phone.trim().is_empty() { None } else { Some(phone.as_str()) };
                         match &bot {
                             Some(bot) => {
-                                match bot
-                                    .send_card(&user_id, phone_opt, thread_id, is_group)
-                                    .await
+                                match bot.send_message(thread_id, &message, is_group).await
                                 {
-                                    Ok(_) => Reply::Text(message),
-                                    Err(e) => Reply::Text(format!(
-                                        "{message}\n❌ Không gửi được thẻ liên hệ: {e}"
-                                    )),
+                                    Ok(_) => {
+                                        if let Err(e) = bot
+                                            .send_card(&user_id, phone_opt, thread_id, is_group)
+                                            .await
+                                        {
+                                            // Text đã tới nhóm; chỉ log
+                                            // lỗi thẻ, không gửi thêm
+                                            // text lỗi gây nhiễu.
+                                            println!(
+                                                "[id] gửi thẻ liên hệ sau text lỗi: {e}"
+                                            );
+                                        }
+                                        Reply::None
+                                    }
+                                    Err(_) => Reply::Text(message),
                                 }
                             }
                             None => Reply::Text(message),
@@ -690,27 +941,51 @@ impl Router {
                 ))
             }
             "stats" => {
-                let snap = commands::syscmds::StatsSnapshot {
-                    uptime_minutes: self.started_at.elapsed().as_secs() / 60,
-                    ..Default::default()
-                };
+                // Số liệu thật từ instance Metrics dùng chung cả tiến
+                // trình (listen ghi, arm này đọc — KHÔNG tạo Metrics
+                // riêng, sẽ tách số liệu làm đôi).
+                let snap =
+                    commands::metrics::build_stats_snapshot(commands::metrics::shared_metrics());
                 cmd_reply_to_reply(commands::syscmds::run_stats(&ctx, &snap).await)
             }
             "welcome" => {
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
-                cmd_reply_to_reply(commands::syscmds::run_welcome(&ctx).await)
+                let first = cmd_reply_to_reply(commands::syscmds::run_welcome(&ctx).await);
+                // /welcome test: JS gửi 2 thẻ (welcome + goodbye).
+                // CmdReply chỉ mang 1 tin nên thẻ welcome đi qua Reply
+                // trả về; thẻ goodbye gửi trực tiếp ngay sau đó.
+                let is_test = matches!(
+                    args.first().map(|a| a.to_lowercase()).as_deref(),
+                    Some("test" | "preview" | "xem" | "demo")
+                );
+                if is_test && matches!(first, Reply::Attachment { .. }) {
+                    self.send_welcome_test_goodbye(
+                        thread_id,
+                        is_group,
+                        uid_from,
+                        &cfg,
+                        &bot,
+                    )
+                    .await;
+                }
+                first
             }
             "status" | "tinhtrang" | "system" => {
                 // Như status.js: chat riêng luôn bật; nhóm chỉ bật khi
                 // bot_enabled=true trong ThreadData (mặc định tắt).
                 // Tên nhóm: tra thật qua get_group_info như
                 // handle_bot_status; không lấy được thì fallback
-                // "Nhóm hiện tại" như trước.
+                // "Nhóm hiện tại" như trước. Độ trễ đo luôn từ lượt
+                // gọi này (RTT thật tới Zalo); không gọi thì lấy độ
+                // trễ lệnh gần nhất từ Metrics, chưa có mẫu thì để
+                // trống (renderer hiện "—", không bịa số).
+                let mut latency_ms: Option<i64> = None;
                 let group_name = if is_group {
                     let mut name = "Nhóm hiện tại".to_string();
                     if let Some(bot) = &bot {
+                        let t0 = Instant::now();
                         // Fail-fast 5s: API Zalo chậm thì vẫn trả thẻ với
                         // tên fallback, không để /status chờ vô hạn.
                         if let Ok(Ok(resp)) = tokio::time::timeout(
@@ -719,6 +994,7 @@ impl Router {
                         )
                         .await
                         {
+                            latency_ms = Some(t0.elapsed().as_millis() as i64);
                             let real =
                                 commands::syscmds::extract_group_name(&resp, thread_id);
                             if !real.is_empty() {
@@ -739,16 +1015,46 @@ impl Router {
                 } else {
                     true
                 };
+                if latency_ms.is_none() {
+                    let agg = commands::metrics::shared_metrics().command_latency_ms();
+                    if agg.count > 0 {
+                        latency_ms = Some(agg.last_ms as i64);
+                    }
+                }
+                // Avatar thật của bot: profile của chính acc bot qua
+                // get_user_info rồi tải về file local qua cache avatar
+                // (renderer chỉ đọc file local; "" thì giữ icon bot).
+                let mut bot_avatar_path = String::new();
+                if let Some(bot) = &bot {
+                    if let Ok(raw) = bot.get_user_info(&[bot.uid.as_str()]).await {
+                        if let Some(u) =
+                            commands::syscmds::pick_user_profile(&raw, &bot.uid)
+                        {
+                            bot_avatar_path = resolve_avatar_path(&u.avatar_url).await;
+                        }
+                    }
+                }
                 let device = commands::system::collect_device_metrics();
-                let spec = commands::system::status_spec(
+                let mut spec = commands::system::status_spec(
                     &cfg.name_bot,
-                    "", // bot_avatar: router chưa có ZaloBot để lấy avatar bot.
+                    &bot_avatar_path,
                     "4.0.0",
                     self.started_at.elapsed().as_secs(),
                     &group_name,
                     group_enabled,
                     &device,
                 );
+                // Các field spec còn thiếu (renderer đọc, thiếu thì "—"):
+                // prefix hiệu lực của nhóm, số nhóm đã lưu trong store
+                // (`Store::all` đọc cache RAM / mirror, không gọi mạng),
+                // độ trễ đo được ở trên.
+                spec["prefix"] = serde_json::json!(thread_prefix);
+                if let Ok(all) = self.thread_store.store.all().await {
+                    spec["threads"] = serde_json::json!(all.len() as i64);
+                }
+                if let Some(ms) = latency_ms {
+                    spec["latencyMs"] = serde_json::json!(ms);
+                }
                 // Render trên blocking pool (không chặn executor async).
                 match Self::render_png_to_temp(
                     format!(
@@ -776,10 +1082,13 @@ impl Router {
             }
             "scl" | "music" | "nhac" => {
                 if cmd == "music" && args.is_empty() {
-                    let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                    let (name_opt, avatar_url, avatar_path) =
+                        self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                    if let Some(reply) =
-                        render_folder_menu("music", uid_from, &name, &avatar, &cfg).await
+                    if let Some(reply) = render_folder_menu(
+                        "music", uid_from, &name, &avatar_url, &avatar_path, &cfg,
+                    )
+                    .await
                     {
                         return reply;
                     }
@@ -952,6 +1261,8 @@ impl Router {
                 media_outcome_to_reply(out).await
             }
             "adc" => {
+                // Role 2 như JS `adc.js` (registry role 2) — trước đây
+                // arm này không kiểm tra quyền, ai cũng dùng được.
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
@@ -995,35 +1306,48 @@ impl Router {
                 )
             }
             // /theme — chọn ảnh nền Canvas (themecmd::run_theme).
-            "theme" => cmd_reply_to_reply(commands::themecmd::run_theme(&ctx).await),
-            // /welcome — xem / bật tắt chào mừng (syscmds::run_welcome).
-            // /topchat — bảng xếp hạng nhắn nhiều nhất hôm nay: đếm từ
-            // ThreadData (topchat_counts/topchat_date), tra tên/avatar
-            // thật cho top 10 qua get_user_info (rỗng thì dùng UID).
-            "topchat" => {
-                let mut counts: commands::syscmds::TopchatCounts =
-                    std::collections::HashMap::new();
-                let mut counts_date = String::new();
-                if let Some(td) = thread_data.as_ref() {
-                    counts_date = td.topchat_date.clone().unwrap_or_default();
-                    if let Some(map) = &td.topchat_counts {
-                        for (uid, count) in map {
-                            counts.insert(
-                                uid.clone(),
-                                commands::syscmds::TopchatMember {
-                                    uid: uid.clone(),
-                                    name: uid.clone(),
-                                    avatar: String::new(),
-                                    count: *count,
-                                },
-                            );
-                        }
-                    }
+            // Role 2 (JS `theme.js` role 2; `run_theme` cũng ghi rõ
+            // "role 2 do router kiểm tra").
+            "theme" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
                 }
-                if !counts.is_empty() {
+                cmd_reply_to_reply(commands::themecmd::run_theme(&ctx).await)
+            }
+            // /welcome — xem / bật tắt chào mừng (syscmds::run_welcome).
+            // /topchat — bảng xếp hạng nhắn nhiều nhất hôm nay.
+            // Flush đếm chờ TRƯỚC khi đọc ThreadData (khớp JS
+            // `topchat.js:140 flushGroup` — số liệu không trễ 2.5s),
+            // rồi đọc lại dữ liệu mới; chẩn đoán realtime lấy từ
+            // handle dùng chung với listen (không dùng Default).
+            // Tên/avatar top 10 tra thật qua get_user_info (như JS
+            // `hydrateRankingAvatars`); avatar đổi sang đường dẫn
+            // file local qua cache để renderer vẽ ảnh thật.
+            "topchat" => {
+                commands::metrics::flush_topchat_to_store(
+                    &self.thread_store,
+                    &self.topchat_pending,
+                )
+                .await;
+                let data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let diagnostics = self
+                    .topchat_pending
+                    .lock()
+                    .unwrap()
+                    .snapshot_diagnostics();
+                let mut state = commands::metrics::build_topchat_state_with(
+                    &data,
+                    commands::syscmds::TopchatHistory::default(),
+                    diagnostics,
+                );
+                if !state.counts.is_empty() {
                     if let Some(bot) = &bot {
                         let mut top: Vec<&commands::syscmds::TopchatMember> =
-                            counts.values().collect();
+                            state.counts.values().collect();
                         top.sort_by(|a, b| b.count.cmp(&a.count));
                         let uids: Vec<&str> = top
                             .iter()
@@ -1038,7 +1362,7 @@ impl Router {
                         )
                         .await
                         {
-                            for member in counts.values_mut() {
+                            for member in state.counts.values_mut() {
                                 if let Some(u) = commands::syscmds::pick_user_profile(
                                     &raw, &member.uid,
                                 ) {
@@ -1050,19 +1374,45 @@ impl Router {
                             }
                         }
                         timer.stage("topchat-profiles");
+                        // Avatar local: tải song song (mỗi ảnh tối đa
+                        // 8s trong thread blocking riêng, cache hit thì
+                        // trả ngay); tải lỗi thì giữ URL (renderer
+                        // fallback monogram như trước).
+                        let urls: Vec<(String, String)> = state
+                            .counts
+                            .values()
+                            .filter(|m| !m.avatar.trim().is_empty())
+                            .map(|m| (m.uid.clone(), m.avatar.clone()))
+                            .collect();
+                        let mut tasks = tokio::task::JoinSet::new();
+                        for (uid, url) in urls {
+                            tasks.spawn(async move {
+                                let path = resolve_avatar_path(&url).await;
+                                (uid, path)
+                            });
+                        }
+                        while let Some(done) = tasks.join_next().await {
+                            if let Ok((uid, path)) = done {
+                                if !path.is_empty() {
+                                    if let Some(m) = state.counts.get_mut(&uid) {
+                                        m.avatar = path;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                let state = commands::syscmds::TopchatState {
-                    counts,
-                    counts_date,
-                    ..Default::default()
-                };
                 cmd_reply_to_reply(commands::syscmds::run_topchat(&ctx, &state).await)
             }
-            // /jobs — trạng thái hàng đợi tác vụ (snapshot hiện chỉ có
-            // uptime thật; queue/worker/cache chưa có nguồn trong Rust
-            // nên để mặc định như JS khi queue trống).
+            // /jobs — trạng thái hàng đợi tác vụ (role 1 = support trở
+            // lên, như JS `jobs.js` role 1). RAM thật qua
+            // `build_jobs_snapshot_with`; lane/worker/cache chưa có
+            // nguồn tương đương JS trong Rust nên để trống (thẻ/text in
+            // đúng các dòng "Chưa có tác vụ..." như JS khi queue trống).
             "jobs" => {
+                if !Self::is_support(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
                 let (rss_mb, data_mb) = commands::syscmds::read_process_memory_mb();
                 let snapshot = commands::syscmds::JobsSnapshot {
                     memory_rss_mb: rss_mb,
@@ -1076,10 +1426,13 @@ impl Router {
             // Không args → thẻ hướng dẫn (RenderAdminHelpCard), đúng JS.
             "admin" => {
                 if args.is_empty() {
-                    let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                    let (name_opt, avatar_url, avatar_path) =
+                        self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                    if let Some(reply) =
-                        render_folder_menu("admin", uid_from, &name, &avatar, &cfg).await
+                    if let Some(reply) = render_folder_menu(
+                        "admin", uid_from, &name, &avatar_url, &avatar_path, &cfg,
+                    )
+                    .await
                     {
                         return reply;
                     }
@@ -1134,10 +1487,13 @@ impl Router {
                 // tra quyền ở đây: body dưới đã xử lý ROLE_DENIED và
                 // im lặng hoàn toàn khi nhóm OFF + /bot status.
                 if args.is_empty() {
-                    let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                    let (name_opt, avatar_url, avatar_path) =
+                        self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                    if let Some(reply) =
-                        render_folder_menu("bot", uid_from, &name, &avatar, &cfg).await
+                    if let Some(reply) = render_folder_menu(
+                        "bot", uid_from, &name, &avatar_url, &avatar_path, &cfg,
+                    )
+                    .await
                     {
                         return reply;
                     }
@@ -1243,10 +1599,13 @@ impl Router {
             // Hub anti: action link|undo|spam + on|off, không có args thì hiện thẻ thư mục Anti.
             "anti" => {
                 if args.is_empty() {
-                    let (name_opt, avatar) = self.requester_profile(uid_from).await;
+                    let (name_opt, avatar_url, avatar_path) =
+                        self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                    if let Some(reply) =
-                        render_folder_menu("anti", uid_from, &name, &avatar, &cfg).await
+                    if let Some(reply) = render_folder_menu(
+                        "anti", uid_from, &name, &avatar_url, &avatar_path, &cfg,
+                    )
+                    .await
                     {
                         return reply;
                     }
@@ -1364,7 +1723,9 @@ impl Router {
             "sam" => cmd_reply_to_reply(commands::fun::sam(&ctx).await),
             "tlmn" => cmd_reply_to_reply(commands::fun::tlmn(&ctx).await),
             "" => Reply::None,
-            _ => Reply::Text("⚠️ Lệnh không tồn tại! Gõ /menu để xem danh sách.".to_string()),
+            // Lệnh không tồn tại — đúng câu JS (`handleCommand.js`:
+            // "⚠️ Lệnh không tồn tại!", không kèm hậu tố gợi ý).
+            _ => Reply::Text("⚠️ Lệnh không tồn tại!".to_string()),
         }
     }
 
@@ -1465,10 +1826,9 @@ impl Router {
     /// Phát 1 bài đã chọn: ack → tải mp3 → convert AAC → gửi voice →
     /// thẻ now-playing (JS `sendTrack` trong `core/music/command.js`).
     /// Voice là kết quả chính; thẻ chỉ trang trí nên gửi sau voice.
-    /// Lỗi ở bước nào thì trả đúng câu lỗi đó về nhóm (không im lặng).
-    /// Khác Wave 2: khóa `music` chỉ giữ lúc resolve — download chạy
-    /// qua `soundcloud::download_to_file` với client HTTP riêng của
-    /// router nên không giữ khóa suốt lúc tải (khỏi nghẽn nhóm khác).
+    /// Lỗi ở bước nào thì trả đúng câu lỗi đó + ghi `record_error`
+    /// (router biết chắc lệnh lỗi — không gọi `record_command_error`
+    /// để khỏi đếm trùng với `record_command` của listen).
     async fn send_picked_track(
         &self,
         thread_id: &str,
@@ -1478,6 +1838,7 @@ impl Router {
         total: usize,
     ) -> Reply {
         let Some(bot) = self.bot.lock().await.clone() else {
+            commands::metrics::shared_metrics().record_error();
             return Reply::Text(
                 "❌ Chưa đăng nhập Zalo nên không phát được nhạc.".to_string(),
             );
@@ -1512,6 +1873,7 @@ impl Router {
         let mp3_path = match downloaded {
             Ok(p) => p,
             Err(e) => {
+                commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không tải được bài \"{title}\": {e}\nLink: {link}",
                     title = track.title,
@@ -1532,6 +1894,7 @@ impl Router {
             Ok(Ok(Ok(p))) => p,
             Ok(Ok(Err(e))) => {
                 schedule_cleanup(mp3_path);
+                commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không phát được bài \"{title}\": {e}",
                     title = track.title,
@@ -1539,6 +1902,7 @@ impl Router {
             }
             Ok(Err(e)) => {
                 schedule_cleanup(mp3_path);
+                commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không phát được bài \"{title}\": chuyển AAC lỗi: {e}",
                     title = track.title,
@@ -1546,6 +1910,7 @@ impl Router {
             }
             Err(_) => {
                 schedule_cleanup(mp3_path);
+                commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không phát được bài \"{title}\": chuyển AAC quá thời gian",
                     title = track.title,
@@ -1561,6 +1926,7 @@ impl Router {
         {
             Ok(voice_url) => {
                 if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
+                    commands::metrics::shared_metrics().record_error();
                     return Reply::Text(format!(
                         "❌ Không gửi được voice bài \"{title}\": {e}",
                         title = track.title,
@@ -1568,6 +1934,7 @@ impl Router {
                 }
             }
             Err(e) => {
+                commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không tải được voice bài \"{title}\": {e}",
                     title = track.title,
@@ -1696,7 +2063,7 @@ impl Router {
         let cfg = self.effective_config().await;
         let bot = self.bot.lock().await.clone();
         let args: Vec<String> = text.split_whitespace().map(|s| s.to_string()).collect();
-        let ctx = commands::CmdCtx::new(
+        let mut ctx = commands::CmdCtx::new(
             thread_id,
             is_group,
             uid_from,
@@ -1707,6 +2074,9 @@ impl Router {
             self.started_at,
             event_fields.clone(),
         );
+        // Tên người gửi cho game (1.10) — như đường lệnh ở trên.
+        let (name_opt, _, _) = self.requester_profile(uid_from).await;
+        ctx = ctx.with_sender_name(name_opt.unwrap_or_default());
         match game {
             "caro" => cmd_reply_to_reply(commands::fun::caro(&ctx).await),
             "noitu" => cmd_reply_to_reply(commands::fun::noitu(&ctx).await),
@@ -2083,20 +2453,15 @@ impl Router {
         })
     }
 
-    /// Tên + avatar của người gửi (cho /menu, /id) qua get_user_info.
-    /// Không có bot hoặc tra cứu lỗi → (None, "") để caller tự fallback
-    /// (menu dùng UID, /id dùng "Người dùng" như JS khi thiếu tên).
-    async fn requester_profile(&self, uid: &str) -> (Option<String>, String) {
-        {
-            let guard = self.user_cache.lock().await;
-            if let Some(cached) = guard.get(uid) {
-                if cached.fetched_at.elapsed() < Duration::from_secs(15 * 60) {
-                    return (cached.name.clone(), cached.avatar_local_or_url.clone());
-                }
-            }
-        }
+    /// Tên + avatar của người gửi (cho /menu, /id, folder-menu) qua
+    /// get_user_info. Trả `(tên, avatar_url, avatar_path_local)`:
+    /// `avatar_path` là file local đã tải qua cache avatar (xem
+    /// `canvas::avatar_cache`) để renderer vẽ ảnh thật thay vì monogram
+    /// (lệch 1.4); "" khi không có bot / tra cứu lỗi / tải lỗi → caller
+    /// tự fallback (menu dùng UID, /id dùng "Người dùng" như JS).
+    async fn requester_profile(&self, uid: &str) -> (Option<String>, String, String) {
         let Some(bot) = self.bot.lock().await.clone() else {
-            return (None, String::new());
+            return (None, String::new(), String::new());
         };
         // Fail-fast 5s: Zalo chậm thì menu vẫn trả (chỉ mất tên/avatar),
         // không để mọi /menu chờ vô hạn.
@@ -2105,48 +2470,21 @@ impl Router {
             .ok()
             .and_then(|r| r.ok())
         else {
-            return (None, String::new());
+            return (None, String::new(), String::new());
         };
-        let (name, avatar_url) = match commands::syscmds::pick_user_profile(&raw, uid) {
-            Some(u) => (
-                if u.name.is_empty() {
-                    None
-                } else {
-                    Some(u.name)
-                },
-                u.avatar_url,
-            ),
-            None => (None, String::new()),
-        };
-        let mut avatar_local_or_url = avatar_url.clone();
-        if avatar_url.starts_with("http://") || avatar_url.starts_with("https://") {
-            let avt_path = std::env::temp_dir().join(format!("jt-avt-{uid}.img"));
-            let need_download = !avt_path.exists()
-                || std::fs::metadata(&avt_path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .map(|e| e > Duration::from_secs(15 * 60))
-                    .unwrap_or(true);
-            if need_download {
-                if let Ok(Ok(resp)) = tokio::time::timeout(
-                    Duration::from_millis(1500),
-                    self.http.get(&avatar_url).send(),
-                )
-                .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            if !bytes.is_empty() && std::fs::write(&avt_path, &bytes).is_ok() {
-                                avatar_local_or_url = avt_path.to_string_lossy().to_string();
-                            }
-                        }
-                    }
+        let (name, avatar_url, avatar_local_or_url) =
+            match commands::syscmds::pick_user_profile(&raw, uid) {
+                Some(u) => {
+                    let name = if u.name.is_empty() {
+                        None
+                    } else {
+                        Some(u.name)
+                    };
+                    let avatar_path = resolve_avatar_path(&u.avatar_url).await;
+                    (name, u.avatar_url, avatar_path)
                 }
-            } else {
-                avatar_local_or_url = avt_path.to_string_lossy().to_string();
-            }
-        }
+                None => (None, String::new(), String::new()),
+            };
         self.user_cache.lock().await.insert(
             uid.to_string(),
             CachedProfile {
@@ -2155,7 +2493,95 @@ impl Router {
                 fetched_at: Instant::now(),
             },
         );
-        (name, avatar_local_or_url)
+        (name, avatar_url, avatar_local_or_url)
+    }
+
+    /// Thẻ thứ hai của `/welcome test`: thẻ goodbye cho chính người gọi
+    /// (JS `welcome.js` gửi 2 thẻ — welcome rồi goodbye). Gửi trực tiếp
+    /// qua bot vì `handle_command` chỉ trả 1 Reply (thẻ welcome). Render
+    /// lỗi thì gửi text tạm biệt thay thế (như caption fallback của
+    /// `run_welcome`); không có bot thì thôi (thẻ welcome vẫn đi).
+    async fn send_welcome_test_goodbye(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        cfg: &Config,
+        bot: &Option<Arc<ZaloBot>>,
+    ) {
+        let Some(bot) = bot else { return };
+        let (name_opt, avatar_url, avatar_path) = self.requester_profile(uid_from).await;
+        let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+        let mut group_name = String::new();
+        if let Ok(resp) = bot.get_group_info(vec![thread_id.to_string()]).await {
+            group_name = commands::syscmds::extract_group_name(&resp, thread_id);
+        }
+        // Fallback tên nhóm y hệt `run_welcome` để 2 thẻ khớp nhau.
+        if group_name.is_empty() || group_name == "Nhóm hiện tại" {
+            group_name = if thread_id.len() > 8 {
+                format!("Nhóm Zalo · {}", &thread_id[thread_id.len() - 8..])
+            } else {
+                "Nhóm Zalo".to_string()
+            };
+        }
+        let (caption, mention) =
+            commands::syscmds::make_personal_message(uid_from, &name, true);
+        let mentions: Vec<SendMention> = match &mention {
+            Some((pos, u)) => vec![SendMention {
+                uid: u.clone(),
+                pos: *pos as i64,
+                len: 2,
+            }],
+            None => vec![],
+        };
+        let spec = commands::syscmds::welcome_card_spec(
+            &cfg.prefix,
+            &group_name,
+            &cfg.name_bot,
+            uid_from,
+            &name,
+            &avatar_url,
+            &avatar_path,
+            "goodbye",
+        );
+        match canvas::render_png(&spec) {
+            Ok(png) => {
+                let path = std::env::temp_dir().join(format!(
+                    "jt-welcome-goodbye-{thread_id}-{}.png",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                ));
+                match std::fs::write(&path, &png) {
+                    Ok(()) => {
+                        schedule_cleanup(path.clone());
+                        if let Err(e) = bot
+                            .send_attachment_with_caption(
+                                thread_id,
+                                &path.to_string_lossy(),
+                                &caption,
+                                &mentions,
+                                is_group,
+                            )
+                            .await
+                        {
+                            println!("[welcome] gửi thẻ goodbye test lỗi: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        println!("[welcome] ghi thẻ goodbye test lỗi: {e}");
+                        let _ = bot.send_message(thread_id, &caption, is_group).await;
+                    }
+                }
+            }
+            Err(e) => {
+                println!("[welcome] vẽ thẻ goodbye test lỗi: {e}");
+                let _ = bot
+                    .send_message_with_mentions(thread_id, &caption, &mentions, is_group)
+                    .await;
+            }
+        }
     }
 
     /// Đọc record thread dạng JSON thô (để đọc/ghi các key mà ThreadData
@@ -2462,7 +2888,7 @@ impl Router {
         let mut source_url = quoted_url.clone();
 
         if source_url.is_none() && !uid_from.is_empty() {
-            let (_, avatar) = self.requester_profile(uid_from).await;
+            let (_, avatar, _) = self.requester_profile(uid_from).await;
             if !avatar.trim().is_empty() {
                 source_url = Some(avatar);
             }
@@ -2485,7 +2911,7 @@ impl Router {
                 Ok(v) => Ok(v),
                 Err(e) => {
                     if quoted_url.is_some() && is_stk_not_found_error(&e) && !uid_from.is_empty() {
-                        let (_, avatar) = self.requester_profile(uid_from).await;
+                        let (_, avatar, _) = self.requester_profile(uid_from).await;
                         match avatar.trim().is_empty() {
                             true => Err(format!(
                                 "Tải ảnh gốc lỗi: {e}. Không lấy được avatar để thay thế."
@@ -3403,7 +3829,7 @@ impl Router {
         cfg: &Config,
     ) -> Reply {
         let Some(feature) = anti::feature(cmd) else {
-            return Reply::Text("⚠️ Lệnh không tồn tại! Gõ /menu để xem danh sách.".to_string());
+            return Reply::Text("⚠️ Lệnh không tồn tại!".to_string());
         };
         let has_ai_key = std::env::var("OPENAI_API_KEY")
             .map(|v| !v.is_empty())
@@ -4080,12 +4506,20 @@ async fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> 
 
 /// Vẽ thẻ thư mục (`menu-folder`) kèm danh sách text các lệnh trong nhóm
 /// và tag người gọi ở đầu caption (dùng cho `/game`, `/info`, ... hoặc `/menu <nhóm>`).
+/// Vẽ thẻ thư mục (`menu-folder`) kèm danh sách text các lệnh trong nhóm
+/// và tag người gọi ở đầu caption (dùng cho `/game`, `/info`, ... hoặc `/menu <nhóm>`).
+/// Caption + spec đúng JS `core/handle/handleCommand.js` (nhánh folder):
+/// caption = @tên, câu chào, câu gợi ý, heading, danh sách lệnh (dùng
+/// `usage`, không phải tên lệnh), gợi ý ví dụ; spec kèm `requesterName` /
+/// `requesterAvatarUrl` / `botVersion` (+ `requesterAvatarPath` local để
+/// renderer vẽ ảnh thật khi cần).
 /// Async: render chạy trên blocking pool.
 async fn render_folder_menu(
     slug_or_name: &str,
     uid_from: &str,
     requester_name: &str,
-    requester_avatar: &str,
+    requester_avatar_url: &str,
+    requester_avatar_path: &str,
     cfg: &Config,
 ) -> Option<Reply> {
     let key = commands::syscmds::resolve_menu_slug(slug_or_name);
@@ -4104,19 +4538,55 @@ async fn render_folder_menu(
         requester_name.trim()
     };
     let tag = format!("@{display_name}");
+    let role = commands::syscmds::requester_role(uid_from, cfg);
+    let greeting = commands::syscmds::requester_greeting(role);
+    let prompt = commands::syscmds::requester_prompt(role);
+    let heading = if commands::syscmds::resolve_menu_slug(found.group.slug) == "game" {
+        "🎮 DANH SÁCH GAME MINI".to_string()
+    } else {
+        format!(
+            "{} DANH SÁCH LỆNH {}",
+            found.group.icon,
+            found.group.name.to_uppercase()
+        )
+    };
     let mut lines = vec![
         tag.clone(),
-        format!(
-            "{} DANH SÁCH {} ({} lệnh)",
-            found.group.icon,
-            found.group.name.to_uppercase(),
-            found.count
-        ),
+        greeting.to_string(),
+        prompt.to_string(),
+        heading,
         String::new(),
     ];
     for c in &found.commands {
-        lines.push(format!("➜ {}{} — {}", prefix, c.name, c.description));
+        let usage = if c.usage.is_empty() { c.name } else { c.usage };
+        let desc = if c.description.is_empty() {
+            "Chưa có mô tả"
+        } else {
+            c.description
+        };
+        lines.push(format!("➜ {prefix}{usage} — {desc}"));
     }
+    lines.push(String::new());
+    let hint = {
+        let examples: Vec<String> = found
+            .commands
+            .iter()
+            .take(3)
+            .map(|c| {
+                let usage = if c.usage.is_empty() { c.name } else { c.usage };
+                format!("{prefix}{usage}")
+            })
+            .collect();
+        if examples.is_empty() {
+            format!("📂 Thư mục này chưa có lệnh khả dụng. Gõ {prefix}menu để xem danh mục khác.")
+        } else {
+            format!(
+                "💡 Xem chi tiết cách dùng, hãy gõ trực tiếp: {}...",
+                examples.join(", ")
+            )
+        }
+    };
+    lines.push(format!("* {hint} *"));
     let text = lines.join("\n");
 
     let cmd_items: Vec<serde_json::Value> = found
@@ -4129,11 +4599,13 @@ async fn render_folder_menu(
             })
         })
         .collect();
-    let avatar_path = if !requester_avatar.is_empty()
-        && !requester_avatar.starts_with("http://")
-        && !requester_avatar.starts_with("https://")
+    let avatar_path = if !requester_avatar_path.is_empty() {
+        requester_avatar_path
+    } else if !requester_avatar_url.is_empty()
+        && !requester_avatar_url.starts_with("http://")
+        && !requester_avatar_url.starts_with("https://")
     {
-        requester_avatar
+        requester_avatar_url
     } else {
         ""
     };
@@ -4143,10 +4615,16 @@ async fn render_folder_menu(
         "title": found.group.name,
         "subtitle": found.group.description,
         "theme": "Aurora Cyber",
+        "folderName": found.group.name,
+        "folderSlug": found.group.slug,
+        "folderIcon": found.group.icon,
+        "folderDescription": found.group.description,
         "requesterName": display_name,
+        "requesterAvatarUrl": requester_avatar_url,
         "requesterAvatarPath": avatar_path,
-        "count": found.count,
         "botVersion": "4.0.0",
+        "count": found.count,
+        "totalCommands": found.count,
         "commands": cmd_items,
         "footer": format!("{} lệnh • Gõ {}menu để quay lại", found.count, prefix),
     });
@@ -4218,6 +4696,27 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
         commands::CmdReply::Voice { text, file } => Reply::Voice { text, file },
         commands::CmdReply::None => Reply::None,
     }
+}
+
+/// Render lại danh sách nhạc của 1 trang (7 bài/trang, như JS) cho
+/// next/prev và kết quả tìm kiếm: header + số trang + các thẻ bài của
+/// trang đó + hướng dẫn chọn số. Số thứ tự hiển thị là số toàn cục
+/// (trang 2 bắt đầu từ 8) để gõ số chọn bài khớp với Pick trong trang.
+fn render_music_page(p: &Pending) -> String {
+    let total = p.tracks.len();
+    let total_pages = total.div_ceil(MUSIC_PAGE_SIZE).max(1);
+    let page = p.page.clamp(1, total_pages as i64);
+    let start = ((page - 1) as usize) * MUSIC_PAGE_SIZE;
+    let end = (start + MUSIC_PAGE_SIZE).min(total);
+    let mut text = track_header(&p.query, &p.tracks, "SoundCloud");
+    text.push_str(&format!("\n📄 Trang {page}/{total_pages}"));
+    for (i, t) in p.tracks[start..end].iter().enumerate() {
+        text.push('\n');
+        text.push_str(&track_card(t, start + i, total));
+    }
+    text.push('\n');
+    text.push_str(&pick_prompt());
+    text
 }
 
 /// 10 nhóm menu + số lệnh — đúng menu thật của JS (ảnh mẫu của user,
@@ -4957,6 +5456,9 @@ mod tests {
         assert!(!is_none(
             &router.handle_command("g1", true, "u1", "/upt", &fields).await
         ));
+        // Cooldown của /bot là 1s (JS `bot.js`): /bot on vừa chạy nên
+        // phải chờ qua cooldown thì /bot off mới có hiệu lực.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         // /bot off của admin: tắt lại.
         let r = router
             .handle_command("g1", true, "admin1", "/bot off", &fields)
@@ -4987,7 +5489,7 @@ mod tests {
     /// Attachment) với caption ghi số trang; chọn số ngoài khoảng vẫn
     /// báo Text với khoảng đúng.
     #[tokio::test]
-    async fn nav_next_prev_render_lai_danh_sach_va_kep_trang() {
+    async fn nav_next_prev_render_lai_danh_sach_the_luoi_va_kep_trang() {
         let dir = std::env::temp_dir().join(format!(
             "jt-router-nav-{}",
             std::process::id()
@@ -5330,6 +5832,164 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Cooldown từng lệnh theo JS (update 30s, upt 0): gọi lại trong
+    /// cửa sổ thì nhận "⏳ Vui lòng chờ..."; lệnh cooldown 0 vẫn chạy;
+    /// lệnh không tồn tại trả đúng câu JS (không hậu tố). Dùng /update
+    /// (30s) thay vì /status (8s) để test không flaky: lần /status đầu
+    /// vẽ thẻ Canvas mất vài giây, chạy song song với suite có thể
+    /// vượt quá 8s và hết cooldown trước lần gọi thứ 2.
+    #[tokio::test]
+    async fn cooldown_tung_lenh_theo_js_va_lenh_la() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-cooldown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi cờ bật");
+        let fields = commands::EventFields::default();
+        // /status lần đầu vẫn chạy (vẽ thẻ, mất vài giây) — chứng tỏ
+        // arm status vào được dispatch; cooldown của nó kiểm tra riêng
+        // qua /update 30s bên dưới cho chắc.
+        let r = router
+            .handle_command("g1", true, "u1", "/status", &fields)
+            .await;
+        assert!(!matches!(r, Reply::None), "lần /status đầu phải chạy");
+        // /update role 2: u1 bị từ chối role, NHƯNG cooldown đã tiêu
+        // trước dispatch (lệch nhỏ đã ghi trong pipeline) nên lần 2
+        // phải báo cooldown 'update' trong 30s.
+        let r = router
+            .handle_command("g1", true, "u1", "/update", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("không có quyền") || t.contains("ROLE_DENIED")),
+            "/update lần đầu phải bị từ chối role, got khác"
+        );
+        let r = router
+            .handle_command("g1", true, "u1", "/update", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("Vui lòng chờ") && t.contains("'update'")),
+            "lần /update thứ 2 trong 30s phải báo cooldown"
+        );
+        // Lệnh khác không bị cooldown của status chặn; upt cooldown 0.
+        let r = router
+            .handle_command("g1", true, "u1", "/upt", &fields)
+            .await;
+        assert!(!matches!(r, Reply::None), "/upt cooldown 0 phải chạy");
+        let r = router
+            .handle_command("g1", true, "u1", "/upt", &fields)
+            .await;
+        assert!(!matches!(r, Reply::None), "/upt gọi lại ngay vẫn chạy");
+        // Lệnh không tồn tại: đúng câu JS, không hậu tố gợi ý.
+        let r = router
+            .handle_command("g1", true, "u1", "/khongco", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t == "⚠️ Lệnh không tồn tại!"),
+            "câu báo lệnh lạ sai"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lệnh role 2 bị chặn ngoài nhóm quản trị khi cờ
+    /// `require_admin_group_for_sensitive` bật (JS: admin-group gate);
+    /// cờ tắt thì lệnh chạy qua gate (tới kiểm tra role bình thường).
+    #[tokio::test]
+    async fn admin_group_gate_chan_lenh_role_2() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-admingroup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let tid = format!("gate-admingroup-{}", std::process::id());
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        cfg.require_admin_group_for_sensitive = true;
+        let router = Router::new(cfg, store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data(&tid, &data)
+            .await
+            .expect("ghi cờ bật");
+        let fields = commands::EventFields::default();
+        // Không có file data/bot_admin_groups.json (hoặc không chứa
+        // nhóm này) → chặn, kể cả admin bot.
+        let r = router
+            .handle_command(&tid, true, "admin1", "/restart", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("nhóm quản trị")),
+            "role 2 ngoài admin-group phải bị chặn"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Arm topchat flush đếm chờ vào store TRƯỚC khi đọc (JS flushGroup):
+    /// đếm chỉ nằm trong TopchatPending vẫn hiện lên bảng sau /topchat.
+    #[tokio::test]
+    async fn topchat_arm_flush_dem_cho_truoc_khi_doc() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-topchat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi cờ bật");
+        // 3 tin của u1 chỉ nằm trong pending (chưa flush định kỳ).
+        let today = commands::syscmds::vietnam_date_key_now();
+        {
+            let pending = router.topchat_pending();
+            let mut pending = pending.lock().unwrap();
+            for _ in 0..3 {
+                pending.note_message("g1", "u1", &today);
+            }
+        }
+        let fields = commands::EventFields::default();
+        let r = router
+            .handle_command("g1", true, "u1", "/topchat", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Attachment { .. }),
+            "/topchat phải vẽ thẻ khi có đếm chờ"
+        );
+        // Đếm đã flush bền vào store.
+        let saved = router
+            .thread_store
+            .get_data("g1")
+            .await
+            .expect("đọc lại dữ liệu nhóm");
+        assert_eq!(
+            saved
+                .topchat_counts
+                .as_ref()
+                .and_then(|m| m.get("u1"))
+                .copied(),
+            Some(3)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// /update ghi request đúng tên bot trong config (cfg.name_bot) và
     /// theo đường dẫn tuyệt đối của repo — để main.rs đọc báo cáo
     /// update-result.json khớp botName và supervisor thấy file.
@@ -5472,7 +6132,7 @@ mod tests {
     #[tokio::test]
     async fn folder_menu_game_renders_card_with_command_list() {
         let cfg = Config::default();
-        let reply = render_folder_menu("game", "u1", "Tester", "", &cfg)
+        let reply = render_folder_menu("game", "u1", "Tester", "", "", &cfg)
             .await
             .expect("game folder must exist");
         match reply {
@@ -5482,8 +6142,17 @@ mod tests {
                 mentions,
             } => {
                 assert!(text.starts_with("@Tester\n"));
+                // Caption đúng JS: câu chào + gợi ý theo vai trò, heading
+                // game riêng, dòng lệnh dùng usage, gợi ý ví dụ cuối.
+                assert!(text.contains("🤖 Chào bạn!"));
+                assert!(text.contains("Bạn muốn khám phá tính năng nào?"));
+                assert!(text.contains("🎮 DANH SÁCH GAME MINI"));
+                assert!(text.contains("💡 Xem chi tiết cách dùng"));
+                // Dòng lệnh dùng `usage` như JS — usage của noitu bắt
+                // đầu bằng bí danh "nt" nên caption hiện "/nt", không
+                // phải "/noitu" (caro/sam/tlmn dùng đúng tên lệnh).
                 assert!(text.contains("/caro"));
-                assert!(text.contains("/noitu"));
+                assert!(text.contains("/nt "));
                 assert!(text.contains("/sam"));
                 assert!(text.contains("/tlmn"));
                 assert_eq!(mentions.len(), 1);
@@ -5505,7 +6174,7 @@ mod tests {
             "info", "public", "music", "game", "tools", "anti", "manager", "admin", "bot",
             "hidden",
         ] {
-            let reply = render_folder_menu(slug, "admin1", "Admin", "", &cfg)
+            let reply = render_folder_menu(slug, "admin1", "Admin", "", "", &cfg)
                 .await
                 .unwrap_or_else(|| panic!("folder {slug} must exist"));
             match reply {

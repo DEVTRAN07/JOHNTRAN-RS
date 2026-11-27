@@ -31,9 +31,10 @@
 //!   (Supabase/JSON) thì BXH mới bền.
 //! - Card hướng dẫn `renderCanvas("noitu-guide")` của JS chưa có renderer trong
 //!   canvas → lệnh help trả text như JS fallback.
-//! - State ván chỉ trong bộ nhớ (`Games`); restart bot mất ván. Chưa có cờ
-//!   `noitu_enabled` trong `ThreadData` — adapter tạm coi game luôn BẬT
-//!   (khớp mặc định JS `noitu_enabled !== false`); router ghi cờ khi store có.
+//! - State ván chỉ trong bộ nhớ (`Games`); restart bot mất ván. Cờ
+//!   `noitu_enabled` đã có trong `ThreadData` — adapter đọc cờ thật
+//!   (mặc định BẬT, khớp JS `noitu_enabled !== false`) và lưu lại khi
+//!   `/nt on|off` (xem fun.rs `save_game_flag`).
 //! - Timer lượt solo (60s) / hết giờ quick (60s) là hiệu ứng `ScheduleSoloTurn` /
 //!   `ScheduleQuickExpiry`: fun.rs hẹn giờ nền rồi gọi `handle_solo_timeout` /
 //!   `handle_quick_timeout` khi tới deadline.
@@ -376,7 +377,7 @@ pub struct NoituInput {
     /// Người gửi có phải admin bot không (JS `isAdmin`).
     pub is_admin: bool,
     /// Game có đang bật trong nhóm không (JS `isNoituEnabled`, mặc định BẬT).
-    /// Adapter tạm truyền `true` vì `ThreadData` chưa có cờ `noitu_enabled`.
+    /// Adapter truyền cờ thật từ `ThreadData.noitu_enabled`.
     pub game_enabled: bool,
     /// Nhóm đang có ván Ghép Chữ không (engine chưa có store này → adapter `false`).
     pub ghepchu_busy: bool,

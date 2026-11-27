@@ -17,17 +17,30 @@
 //!   lệnh, theme vàng `default_palette`) — worker Canvas phải port lại theo
 //!   `core/canvas/menu.js` mới; việc của file này chỉ là build đúng spec.
 //! - `stats`, `jobs`, `topchat`, `welcome`, `profile_card` (lệnh `card`) —
-//!   CHƯA CÓ nhánh trong `canvas::render::dispatch`. Hàm chạy vẫn build
-//!   đúng spec JSON như JS đưa cho `renderCanvas`, gọi `render_png`, và khi
-//!   render lỗi sẽ trả đúng text fallback như nhánh `catch` của JS. Không
-//!   bịa renderer, không vẽ sai layout.
+//!   ĐÃ CÓ nhánh trong `canvas::render::dispatch` (`render_stats`,
+//!   `render_jobs`, `render_topchat`, `render_welcome_card`,
+//!   `render_profile_card`). Hàm chạy vẫn build đúng spec JSON như JS đưa
+//!   cho `renderCanvas`, gọi `render_png`, và khi render lỗi sẽ trả đúng
+//!   text fallback như nhánh `catch` của JS.
 //!
 //! Dữ liệu chưa có nguồn trong Rust (router/các phase sau cung cấp):
 //! - `menu`: danh sách nhóm lệnh + tên/avatar người gọi (router có registry).
-//! - `stats`/`jobs`: snapshot số liệu (chưa có metrics/job-queue trong Rust).
-//! - `topchat`: bảng đếm tin nhắn theo ngày (cần pipeline event, phase sau).
-//! - `welcome`: công tắc `event_welcome` của JS map sang field `welcome`
-//!   của `ThreadData` (chưa có field `event_welcome`/`event_goodbye` riêng).
+//! - `stats`: số liệu thật từ `commands::metrics::Metrics` (instance dùng
+//!   chung `shared_metrics()`, listen.rs đã ghi) — NHƯNG arm `"stats"` của
+//!   router hiện vẫn truyền `StatsSnapshot { uptime_minutes,
+//!   ..Default::default() }`; Wave 2 đổi arm sang
+//!   `build_stats_snapshot(shared_metrics())` (xem TÍCH HỢP trong
+//!   `metrics.rs`).
+//! - `jobs`: RAM thật qua `build_jobs_snapshot` (đọc `/proc/self/status`);
+//!   lane/worker/cache chưa có nguồn tương đương JS trong Rust — xem ghi
+//!   chú ở `build_jobs_snapshot_with`.
+//! - `topchat`: bảng đếm realtime đã có (pipeline event trong listen.rs +
+//!   flush gộp 2.5s); backfill lịch sử qua `old_messages` chưa có nên
+//!   nhãn lịch sử vẫn là "ĐANG ĐỒNG BỘ LỊCH SỬ" (không bịa hoàn thành).
+//! - `welcome`: công tắc master của JS ghi đủ 3 cờ `welcome` +
+//!   `event_welcome` + `event_bye` trong `ThreadData` (xem `run_welcome`);
+//!   gửi thẻ Canvas welcome/goodbye khi có người vào/ra là việc của
+//!   router/listen (hiện `handle_group_event` mới gửi text).
 
 use crate::{CmdCtx, CmdReply, Mention};
 use store::ThreadData;
@@ -517,13 +530,18 @@ pub fn menu_caption(requester_name: &str, role: &str) -> String {
 /// Spec JSON cho renderer menu — đúng shape JS đưa cho
 /// `renderCanvas("menu", {...})` trong `menu.js` và đúng shape
 /// `renderMenuGrid` trong `core/canvas/menu.js` (thiết kế mới) đọc:
-/// `requesterName`, `requesterAvatarUrl`, `botVersion`, `prefix`,
-/// `totalCommands`, `commands: [{name, usage, category, slug}]` — `usage`
-/// là `"N lệnh"` (renderer `parseInt` lấy số), `category` là mô tả nhóm
-/// (renderer dùng làm phụ đề khi không có trong `MAIN_MENU_SUBTITLES`).
+/// `requesterName`, `requesterAvatarUrl`, `requesterAvatarPath`,
+/// `botVersion`, `prefix`, `totalCommands`, `commands: [{name, usage,
+/// category, slug}]` — `usage` là `"N lệnh"` (renderer `parseInt` lấy
+/// số), `category` là mô tả nhóm (renderer dùng làm phụ đề khi không có
+/// trong `MAIN_MENU_SUBTITLES`). `requesterAvatarPath` là đường dẫn file
+/// local đã tải qua `canvas::avatar_cache` (renderer chỉ đọc file local,
+/// URL trong `requesterAvatarUrl` chỉ để debug — lệch 1.4: trước đây
+/// spec chỉ có URL nên avatar luôn monogram).
 pub fn menu_spec(
     requester_name: &str,
     requester_avatar_url: &str,
+    requester_avatar_path: &str,
     bot_version: &str,
     prefix: &str,
     groups: &[MenuGroup],
@@ -553,7 +571,11 @@ pub fn menu_spec(
         "theme": "Aurora Cyber",
         "requesterName": requester_name,
         "requesterAvatarUrl": requester_avatar_url,
-        "requesterAvatarPath": avatar_path,
+        "requesterAvatarPath": if !requester_avatar_path.is_empty() {
+            requester_avatar_path
+        } else {
+            avatar_path
+        },
         "botVersion": bot_version,
         "prefix": prefix,
         "page": 1,
@@ -574,6 +596,7 @@ pub async fn run_menu(
     total_commands: usize,
     requester_name: &str,
     requester_avatar_url: &str,
+    requester_avatar_path: &str,
 ) -> CmdReply {
     let Some(groups) = groups else {
         return CmdReply::Text(
@@ -586,6 +609,7 @@ pub async fn run_menu(
     let spec = menu_spec(
         requester_name,
         requester_avatar_url,
+        requester_avatar_path,
         "4.0.0",
         &ctx.config.prefix,
         groups,
@@ -652,9 +676,10 @@ pub struct EventLoopStat {
     pub p99_ms: f64,
 }
 
-/// Toàn bộ dữ liệu lệnh `stats` cần. Router điền từ nguồn metrics
-/// (chưa có metrics trong Rust — snapshot rỗng cho ra đúng các dòng
-/// "Chưa có dữ liệu" như JS khi chưa có mẫu).
+/// Toàn bộ dữ liệu lệnh `stats` cần. Router điền từ `Metrics` dùng chung
+/// (`commands::metrics::build_stats_snapshot(shared_metrics())` — xem
+/// TÍCH HỢP trong `metrics.rs`); snapshot `Default` chỉ còn dùng cho test
+/// (cho ra đúng các dòng "Chưa có dữ liệu" như JS khi chưa có mẫu).
 #[derive(Debug, Clone, Default)]
 pub struct StatsSnapshot {
     pub daily: DayStats,
@@ -838,8 +863,8 @@ fn latency_json(l: &Option<LatencyStat>) -> Value {
 }
 
 /// Spec JSON cho renderer stats — đúng shape JS đưa cho
-/// `renderCanvas("stats", {...})`. Renderer Rust `"stats"` CHƯA CÓ trong
-/// `canvas::render::dispatch` nên hiện tại `run_stats` trả text fallback.
+/// `renderCanvas("stats", {...})`. Renderer Rust `"stats"` đã có
+/// (`render_stats` trong `canvas::render::dispatch`).
 pub fn stats_spec(s: &StatsSnapshot) -> Value {
     json!({
         "type": "stats",
@@ -904,8 +929,9 @@ pub struct TopchatMember {
 }
 
 /// Bảng đếm tin nhắn theo ngày của nhóm: `uid -> TopchatMember`.
-/// (Nguồn đếm là pipeline event realtime + quét lịch sử — phase sau;
-/// router truyền bảng đếm hiện có vào đây.)
+/// (Nguồn đếm là pipeline event realtime trong listen.rs + flush gộp
+/// 2.5s vào `ThreadData`; backfill lịch sử qua `old_messages` chưa có —
+/// xem `TopchatHistory`.)
 pub type TopchatCounts = HashMap<String, TopchatMember>;
 
 /// Chẩn đoán realtime của bộ đếm — port `getRuntimeDiagnostics` mà JS
@@ -1080,7 +1106,8 @@ pub fn topchat_text_fallback(today: &str, total_messages: u64, ranking: &[Topcha
 }
 
 /// Spec JSON cho renderer topchat — đúng shape JS đưa cho
-/// `renderCanvas("topchat", {...})`. Renderer Rust `"topchat"` CHƯA CÓ.
+/// `renderCanvas("topchat", {...})`. Renderer Rust `"topchat"` đã có
+/// (`render_topchat` trong `canvas::render::dispatch`).
 pub fn topchat_spec(
     title: &str,
     subtitle: &str,
@@ -1105,9 +1132,10 @@ pub fn topchat_spec(
     })
 }
 
-/// Chạy lệnh `topchat`. Ảnh đại diện thành viên trong bảng đếm do router
-/// truyền sẵn qua `state.counts[].avatar` (JS hydrate avatar bằng
-/// `getUserAvatar` với timeout 1100ms — phase sau mới có).
+/// Chạy lệnh `topchat`. Ảnh đại diện + tên thành viên trong bảng đếm do
+/// router truyền sẵn qua `state.counts[].name/avatar` (router tra cứu
+/// bằng `get_user_info` như JS `hydrateRankingAvatars` rồi mới gọi hàm
+/// này; thiếu tên thì `build_ranking` hiển thị "Thành viên").
 pub async fn run_topchat(ctx: &CmdCtx<'_>, state: &TopchatState) -> CmdReply {
     if !ctx.is_group {
         return CmdReply::Text("Lệnh /topchat chỉ dùng được trong nhóm.".to_string());
@@ -1207,9 +1235,10 @@ pub struct MediaCacheStat {
     pub r2_configured: bool,
 }
 
-/// Toàn bộ dữ liệu lệnh `jobs` cần. Router điền từ job-queue/worker-pool/
-/// cache thật (chưa có trong Rust — snapshot rỗng cho ra đúng các dòng
-/// "Chưa có tác vụ nào..." như JS khi queue trống).
+/// Toàn bộ dữ liệu lệnh `jobs` cần. Dựng bằng `build_jobs_snapshot` /
+/// `build_jobs_snapshot_with` (xem dưới) thay vì `Default` — `Default`
+/// chỉ còn dùng cho test (RAM = 0, cho ra đúng các dòng "Chưa có tác
+/// vụ..." như JS khi queue trống).
 #[derive(Debug, Clone, Default)]
 pub struct JobsSnapshot {
     pub global: LaneStat,
@@ -1220,6 +1249,76 @@ pub struct JobsSnapshot {
     pub memory_rss_mb: f64,
     pub memory_heap_mb: f64,
     pub uptime_minutes: u64,
+}
+
+/// Dựng `JobsSnapshot` với số liệu thật hiện có trong Rust.
+///
+/// - RAM thật: `read_process_memory_mb` (`/proc/self/status` — RSS +
+///   VmData làm số gần nhất cho heap V8 của JS, xem hàm đó).
+/// - Lane/worker/cache/media: Rust CHƯA có job-queue/worker-pool tương
+///   đương JS (`core/jobQueue.stats()`, `workerPool.stats()`) nên để
+///   trống — thẻ/text in đúng các dòng "Chưa có tác vụ nào..." như JS
+///   khi queue trống. Dùng `build_jobs_snapshot_with` khi nguồn có.
+///
+/// Nguồn thật Wave 2 có thể điền qua `build_jobs_snapshot_with`:
+/// - Cache tin nhắn: `cache::MessageCacheClient::stats()` cho
+///   `CacheStat { name: "message-cache", size: entries, max: 0,
+///   hit_rate: "" }` (worker message-cache không có max/hit-rate —
+///   để `max` 0 và `hit_rate` "" thì text in "0 entries · hit 0%",
+///   ghi rõ ở đó nếu cần).
+/// - Media: `media::cache::MediaCache::total_bytes()` chỉ có tổng số
+///   byte, KHÔNG có số file — `media.local_files` vẫn 0 cho tới khi
+///   `MediaCache` có API đếm file; đừng bịa số file từ byte.
+/// - Lane "listen" (số worker nhóm đang chạy): `serve()` trong listen.rs
+///   giữ map worker theo nhóm — Wave 2 có thể đưa `workers.len()` làm
+///   `LaneStat { active, concurrency: active, ..Default::default() }`;
+///   hàng đợi của worker là `mpsc::unbounded_channel` nên không đọc
+///   được độ dài chờ từ phía sender — đừng bịa `pending`.
+pub fn build_jobs_snapshot(uptime_minutes: u64) -> JobsSnapshot {
+    build_jobs_snapshot_with(
+        uptime_minutes,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        MediaCacheStat::default(),
+    )
+}
+
+/// Như `build_jobs_snapshot` nhưng nhận sẵn lane/worker/cache/media thật
+/// (router/listen truyền vào khi có nguồn). `global` = tổng cộng dồn
+/// các lane (active/pending/completed/failed/retried/rejected/wait/run
+/// count, concurrency, max_pending); lane rỗng thì `global` toàn 0.
+pub fn build_jobs_snapshot_with(
+    uptime_minutes: u64,
+    lanes: Vec<(String, LaneStat)>,
+    workers: Vec<WorkerPoolStat>,
+    caches: Vec<CacheStat>,
+    media: MediaCacheStat,
+) -> JobsSnapshot {
+    let (memory_rss_mb, memory_heap_mb) = read_process_memory_mb();
+    let global = lanes.iter().fold(LaneStat::default(), |mut acc, (_, lane)| {
+        acc.active += lane.active;
+        acc.pending += lane.pending;
+        acc.concurrency += lane.concurrency;
+        acc.max_pending += lane.max_pending;
+        acc.completed += lane.completed;
+        acc.failed += lane.failed;
+        acc.retried += lane.retried;
+        acc.rejected += lane.rejected;
+        acc.wait_count += lane.wait_count;
+        acc.run_count += lane.run_count;
+        acc
+    });
+    JobsSnapshot {
+        global,
+        lanes,
+        workers,
+        caches,
+        media,
+        memory_rss_mb,
+        memory_heap_mb,
+        uptime_minutes,
+    }
 }
 
 /// Một lane dạng text — port y hệt `formatLane` trong `jobs.js`.
@@ -1353,7 +1452,8 @@ fn lane_json(name: &str, lane: &LaneStat) -> Value {
 }
 
 /// Spec JSON cho renderer jobs — đúng shape JS đưa cho
-/// `renderCanvas("jobs", {...})`. Renderer Rust `"jobs"` CHƯA CÓ.
+/// `renderCanvas("jobs", {...})`. Renderer Rust `"jobs"` đã có
+/// (`render_jobs` trong `canvas::render::dispatch`).
 pub fn jobs_spec(s: &JobsSnapshot) -> Value {
     json!({
         "type": "jobs",
@@ -1748,7 +1848,8 @@ pub fn welcome_usage(prefix: &str) -> String {
 
 /// Spec JSON cho renderer welcome (trạng thái) — đúng shape JS đưa cho
 /// `welcomeCanvas.renderWelcomeCard({prefix, groupName, botName, mode:
-/// "status", enabled, goodbyeEnabled})`. Renderer Rust `"welcome"` CHƯA CÓ.
+/// "status", enabled, goodbyeEnabled})`. Renderer Rust `"welcome"` đã có
+/// (`render_welcome_card` trong `canvas::render::dispatch`).
 pub fn welcome_status_spec(
     prefix: &str,
     group_name: &str,
@@ -1769,7 +1870,9 @@ pub fn welcome_status_spec(
 
 /// Spec JSON cho renderer welcome (thẻ chào/tạm biệt một thành viên) —
 /// đúng shape JS (`mode: "welcome" | "goodbye"`, `member: {uid, name,
-/// avatarUrl}`).
+/// avatarUrl}`). Renderer Rust đọc thêm 2 key top-level `memberName` /
+/// `memberAvatarPath` (đường dẫn file local, như `requesterAvatarPath`
+/// của menu — `memberAvatarPath` rỗng thì vẽ monogram như trước).
 pub fn welcome_card_spec(
     prefix: &str,
     group_name: &str,
@@ -1777,6 +1880,7 @@ pub fn welcome_card_spec(
     member_uid: &str,
     member_name: &str,
     member_avatar_url: &str,
+    member_avatar_path: &str,
     mode: &str,
 ) -> Value {
     json!({
@@ -1785,6 +1889,8 @@ pub fn welcome_card_spec(
         "prefix": prefix,
         "groupName": group_name,
         "botName": bot_name,
+        "memberName": member_name,
+        "memberAvatarPath": member_avatar_path,
         "member": {
             "uid": member_uid,
             "name": member_name,
@@ -1816,10 +1922,34 @@ fn render_welcome_error(caption: Option<String>, err: &str) -> CmdReply {
     }
 }
 
+/// Ghi công tắc master của JS: `/welcome on|off` bật/tắt CẢ chào mừng
+/// lẫn tạm biệt — ghi đủ 3 cờ `welcome` + `event_welcome` + `event_bye`
+/// (JS `plugins/commands/welcome.js`: "single master switch"). Giữ
+/// `welcome` (field cũ) đồng bộ để dữ liệu cũ / code đọc field cũ
+/// không lệch.
+fn set_welcome_master(thread: &mut ThreadData, enabled: bool) {
+    thread.welcome = Some(enabled);
+    thread.event_welcome = Some(enabled);
+    thread.event_bye = Some(enabled);
+}
+
+/// Đọc trạng thái hiển thị: `enabled` ưu tiên `event_welcome` rồi mới
+/// `welcome` (dữ liệu cũ chỉ có `welcome`); `goodbye_enabled` ưu tiên
+/// `event_bye`, chưa từng ghi thì mặc định theo `enabled` (nhóm bật
+/// welcome trước bản ghi đủ 3 cờ vẫn thấy tạm biệt đang bật, khớp
+/// invariant cũ "goodbyeEnabled luôn đồng bộ với enabled").
+fn welcome_display_state(thread: &ThreadData) -> (bool, bool) {
+    let enabled = thread
+        .event_welcome
+        .or(thread.welcome)
+        .unwrap_or(false);
+    let goodbye_enabled = thread.event_bye.unwrap_or(enabled);
+    (enabled, goodbye_enabled)
+}
+
 /// Chạy lệnh `welcome` (role 2 — router kiểm tra role trước khi gọi).
-/// Công tắc đọc/ghi field `welcome` của `ThreadData` (map với
-/// `event_welcome` của JS; chưa có field `event_goodbye` riêng nên
-/// `goodbyeEnabled` luôn đồng bộ với `enabled` như JS).
+/// Công tắc master ghi đủ 3 cờ (xem `set_welcome_master`); đọc trạng
+/// thái qua `welcome_display_state`.
 pub async fn run_welcome(ctx: &CmdCtx<'_>) -> CmdReply {
     if !ctx.is_group {
         return CmdReply::Text("Lệnh /welcome chỉ dùng trong nhóm.".to_string());
@@ -1861,10 +1991,10 @@ pub async fn run_welcome(ctx: &CmdCtx<'_>) -> CmdReply {
         .map(|a| a.to_lowercase())
         .unwrap_or_else(|| "status".to_string());
 
-    // Bật/tắt: /welcome on|off — ghi cờ rồi gửi thẻ trạng thái.
+    // Bật/tắt: /welcome on|off — ghi đủ 3 cờ master rồi gửi thẻ trạng thái.
     if action == "on" || action == "off" {
         let next_enabled = action == "on";
-        thread.welcome = Some(next_enabled);
+        set_welcome_master(&mut thread, next_enabled);
         if ctx.thread_store.set_data(ctx.thread_id, &thread).await.is_err() {
             return CmdReply::Text("Không truy cập được cấu hình nhóm.".to_string());
         }
@@ -1881,13 +2011,13 @@ pub async fn run_welcome(ctx: &CmdCtx<'_>) -> CmdReply {
             .unwrap_or_else(|| "status".to_string());
         if legacy == "on" || legacy == "off" {
             let next_enabled = legacy == "on";
-            thread.welcome = Some(next_enabled);
+            set_welcome_master(&mut thread, next_enabled);
             if ctx.thread_store.set_data(ctx.thread_id, &thread).await.is_err() {
                 return CmdReply::Text("Không truy cập được cấu hình nhóm.".to_string());
             }
         }
-        let enabled = thread.welcome.unwrap_or(false);
-        let spec = welcome_status_spec(&prefix, &group_name, &bot_name, enabled, enabled);
+        let (enabled, goodbye_enabled) = welcome_display_state(&thread);
+        let spec = welcome_status_spec(&prefix, &group_name, &bot_name, enabled, goodbye_enabled);
         return render_welcome_or_text(ctx, &spec, None).await;
     }
 
@@ -1905,6 +2035,21 @@ pub async fn run_welcome(ctx: &CmdCtx<'_>) -> CmdReply {
             },
             None => (ctx.uid_from.to_string(), String::new()),
         };
+        // Avatar local cho renderer (tải qua cache, chạy blocking để
+        // khỏi giữ executor — như render_png sync ngay dưới).
+        let member_avatar_path = if member_avatar.is_empty() {
+            String::new()
+        } else {
+            let url = member_avatar.clone();
+            tokio::task::spawn_blocking(move || {
+                canvas::avatar_cache::avatar_path_for_url(&url)
+            })
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+        };
         let spec = welcome_card_spec(
             &prefix,
             &group_name,
@@ -1912,6 +2057,7 @@ pub async fn run_welcome(ctx: &CmdCtx<'_>) -> CmdReply {
             ctx.uid_from,
             &member_name,
             &member_avatar,
+            &member_avatar_path,
             "welcome",
         );
         let (caption, _) = make_personal_message(ctx.uid_from, &member_name, false);
@@ -1919,8 +2065,8 @@ pub async fn run_welcome(ctx: &CmdCtx<'_>) -> CmdReply {
     }
 
     if action == "status" || action == "help" {
-        let enabled = thread.welcome.unwrap_or(false);
-        let spec = welcome_status_spec(&prefix, &group_name, &bot_name, enabled, enabled);
+        let (enabled, goodbye_enabled) = welcome_display_state(&thread);
+        let spec = welcome_status_spec(&prefix, &group_name, &bot_name, enabled, goodbye_enabled);
         return render_welcome_or_text(ctx, &spec, None).await;
     }
 
@@ -1955,6 +2101,9 @@ mod tests {
             mentions: vec![],
             quoted: None,
             quoted_uid: None,
+            // Chỉ test helper: thêm field mới của CmdCtx (sender_name)
+            // để literal đủ field — không đổi hành vi test nào.
+            sender_name: String::new(),
         }
     }
 
@@ -2038,7 +2187,7 @@ mod tests {
             category: "Âm nhạc trực tuyến".to_string(),
             slug: "nhac".to_string(),
         }];
-        let spec = menu_spec("JOHNTRAN", "", "4.0.0", "/", &groups, 3);
+        let spec = menu_spec("JOHNTRAN", "", "", "4.0.0", "/", &groups, 3);
         assert_eq!(spec["type"], "menu");
         assert_eq!(spec["prefix"], "/");
         assert_eq!(spec["totalCommands"], 3);
@@ -2119,6 +2268,75 @@ mod tests {
         assert!(text.contains("Chưa có tác vụ nào được đưa vào queue."));
         assert!(text.contains("Worker chưa được khởi tạo."));
         assert!(text.contains("R2 local-only"));
+    }
+
+    #[test]
+    fn build_jobs_snapshot_ram_that_va_global_cong_lane() {
+        // /proc/self/status có trên Linux (CI + máy chạy bot Linux);
+        // macOS không có file này nên RSS về 0 — test chỉ assert trên Linux.
+        let snap = build_jobs_snapshot(42);
+        assert_eq!(snap.uptime_minutes, 42);
+        assert!(snap.lanes.is_empty());
+        assert!(snap.workers.is_empty());
+        #[cfg(target_os = "linux")]
+        assert!(snap.memory_rss_mb > 0.0, "RSS phải > 0 trên Linux");
+
+        let lane = LaneStat {
+            active: 2,
+            pending: 3,
+            concurrency: 5,
+            max_pending: 10,
+            completed: 7,
+            failed: 1,
+            ..Default::default()
+        };
+        let snap2 = build_jobs_snapshot_with(
+            7,
+            vec![("music".to_string(), lane)],
+            vec![],
+            vec![CacheStat {
+                name: "message-cache".to_string(),
+                size: 12,
+                max: 0,
+                hit_rate: String::new(),
+            }],
+            MediaCacheStat::default(),
+        );
+        assert_eq!(snap2.global.active, 2);
+        assert_eq!(snap2.global.pending, 3);
+        assert_eq!(snap2.global.concurrency, 5);
+        assert_eq!(snap2.global.completed, 7);
+        assert_eq!(snap2.global.failed, 1);
+        assert_eq!(snap2.caches.len(), 1);
+        assert_eq!(snap2.caches[0].name, "message-cache");
+        let text = build_jobs_text(&snap2);
+        assert!(text.contains("music: 2 chạy / 3 chờ (tối đa 5)"));
+    }
+
+    #[test]
+    fn welcome_master_ghi_du_3_co_va_doc_dung() {
+        let mut thread = ThreadData::default();
+        set_welcome_master(&mut thread, true);
+        assert_eq!(thread.welcome, Some(true));
+        assert_eq!(thread.event_welcome, Some(true));
+        assert_eq!(thread.event_bye, Some(true));
+        assert_eq!(welcome_display_state(&thread), (true, true));
+        set_welcome_master(&mut thread, false);
+        assert_eq!(welcome_display_state(&thread), (false, false));
+
+        // Dữ liệu cũ chỉ có `welcome` (trước bản ghi đủ 3 cờ): hiển thị
+        // tạm biệt theo master (không tắt goodbye oan).
+        let mut old = ThreadData::default();
+        old.welcome = Some(true);
+        assert_eq!(welcome_display_state(&old), (true, true));
+        // event_bye đã ghi false thì tôn trọng, dù welcome đang true.
+        old.event_bye = Some(false);
+        assert_eq!(welcome_display_state(&old), (true, false));
+        // event_welcome đã ghi false thì enabled false, goodbye theo master.
+        let mut old2 = ThreadData::default();
+        old2.welcome = Some(true);
+        old2.event_welcome = Some(false);
+        assert_eq!(welcome_display_state(&old2), (false, false));
     }
 
     #[test]

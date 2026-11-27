@@ -549,6 +549,11 @@ pub struct CmdCtx<'a> {
     pub thread_id: &'a str,
     pub is_group: bool,
     pub uid_from: &'a str,
+    /// Tên hiển thị của người gửi (dName — router điền từ
+    /// `requester_profile`, xem ghi chú TÍCH HỢP ở cuối lib này).
+    /// Rỗng = chưa có tên: các lệnh game dùng
+    /// [`CmdCtx::sender_display_name`] để fallback về `uid_from`.
+    pub sender_name: String,
     pub args: Vec<String>,
     pub config: &'a config::Config,
     pub thread_store: &'a store::ThreadStore,
@@ -581,6 +586,9 @@ impl<'a> CmdCtx<'a> {
             thread_id,
             is_group,
             uid_from,
+            // Router Wave 2 điền sau bằng `with_sender_name` (giữ chữ ký
+            // `new` ổn định để router hiện tại không phải sửa).
+            sender_name: String::new(),
             args,
             config,
             thread_store,
@@ -598,6 +606,25 @@ impl<'a> CmdCtx<'a> {
         self.quoted = fields.quoted;
         self.quoted_uid = fields.quoted_uid;
         self
+    }
+
+    /// Gắn tên hiển thị của người gửi (dName) vào ctx (builder — router
+    /// gọi sau `new`, với tên lấy từ `requester_profile`; xem ghi chú
+    /// TÍCH HỢP cho worker router Wave 2 ở cuối file).
+    pub fn with_sender_name(mut self, name: impl Into<String>) -> Self {
+        self.sender_name = name.into();
+        self
+    }
+
+    /// Tên hiển thị của người gửi cho các lệnh game: `sender_name` khi
+    /// có, ngược lại fallback về UID (router chưa điền tên / tra cứu
+    /// lỗi). Tên chỉ có khoảng trắng cũng coi như chưa có.
+    pub fn sender_display_name(&self) -> &str {
+        if self.sender_name.trim().is_empty() {
+            self.uid_from
+        } else {
+            self.sender_name.trim()
+        }
     }
 }
 
@@ -933,6 +960,19 @@ mod tests {
     }
 
     #[test]
+    fn sender_display_name_fallback_uid_khi_chua_co_ten() {
+        // Router chưa điền tên (new() mặc định rỗng) → dùng UID.
+        let ctx = ctx_for_test();
+        assert_eq!(ctx.sender_display_name(), "100");
+        // with_sender_name điền tên → dùng tên; tên toàn khoảng trắng
+        // vẫn fallback về UID.
+        let ctx = ctx.with_sender_name("  An  ");
+        assert_eq!(ctx.sender_display_name(), "An");
+        let ctx = ctx_for_test().with_sender_name("   ");
+        assert_eq!(ctx.sender_display_name(), "100");
+    }
+
+    #[test]
     fn kieu_day_du_dung_chung_khong_can_chuyen_doi() {
         // Sau khi gộp kiểu: media/syscmds dùng thẳng kiểu đầy đủ ở lib.rs,
         // không còn bản rút gọn hay hàm chuyển đổi.
@@ -962,3 +1002,37 @@ mod tests {
     }
 }
 
+
+// ── GHI CHÚ TÍCH HỢP cho worker router (Wave 2) ─────────────────────
+// Lệch 1.10 đã sửa phía commands/store; còn 2 việc phải làm ở router
+// (crates/router/src/lib.rs — KHÔNG thuộc đợt này):
+//
+// (a) Điền tên người gửi vào CmdCtx: ngay sau khi dựng `ctx` bằng
+//     `CmdCtx::new(...)` (router/src/lib.rs, hiện ~dòng 439, trước
+//     `match cmd.as_str()`), thêm:
+//         let (name_opt, _) = self.requester_profile(uid_from).await;
+//         let ctx = ctx.with_sender_name(name_opt.unwrap_or_default());
+//     `with_sender_name` nhận cả tên rỗng — khi đó các lệnh game tự
+//     fallback về UID qua `sender_display_name()`. Các arm game dùng
+//     chung `ctx` này: "caro" / "noitu" / "sam" / "tlmn" (cả 2 đường
+//     dispatch: `handle_command` ~dòng 1089-1092 và tin nhắn thường
+//     ~dòng 1244-1247). Không cần gọi `requester_profile` riêng cho
+//     từng arm game — 1 lần cho cả `ctx` là đủ; các arm /menu, /id đã
+//     có câu gọi riêng thì giữ nguyên.
+//     LƯU Ý: đừng điền tên từ `event.data.dName` thô — router hiện
+//     lấy tên qua `requester_profile` (get_user_info) cho /menu, /id;
+//     game dùng chung nguồn đó để nhất quán.
+//
+// (b) Kiểm tra quyền admin bot cho `/caro on|off`, `/nt on|off`,
+//     `/tlmn on|off`: HIỆN ĐÃ CÓ trong engine + adapter —
+//     `caro_cmd`/`noitu_cmd`/`tlmn_cmd` từ chối người không phải admin
+//     (so với `config.admin_bot`) và adapter `fun.rs` truyền
+//     `is_admin` từ cùng config đó. Vì vậy Wave 2 KHÔNG cần thêm cổng
+//     chặn mới ở router; chỉ cần xác nhận khi nối rằng không có đường
+//     nào gọi thẳng `fun::caro`/`fun::noitu`/`fun::tlmn` mà bỏ qua
+//     `config.admin_bot` (vd ctx dựng tay với config khác), và rằng
+//     `admin_bot` trong config.toml trên máy chạy đã gồm đúng các UID
+//     admin. Nếu router muốn chặn sớm để khỏi tốn 1 lần đọc store thì
+//     chặn bằng cùng điều kiện `config.admin_bot.contains(uid_from)`
+//     (KHÔNG dùng role nhóm Zalo — JS gốc chỉ kiểm tra admin bot).
+//     Sâm (`/sam`) không có on/off nên không có gì để chặn.
