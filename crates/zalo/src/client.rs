@@ -754,6 +754,7 @@ fn session_base(api: &zalo_rs::api::ApiClient) -> ContextBase {
         settings: s.settings.clone(),
         extra_ver: s.extra_ver.clone(),
         upload_callbacks: s.upload_callbacks.clone(),
+        file_done_stash: s.file_done_stash.clone(),
     }
 }
 
