@@ -471,6 +471,14 @@ impl Metrics {
         self.inner.lock().unwrap().caches = caches;
     }
 
+    /// Đọc số liệu cache mới nhất đã ghi — dùng cho `/jobs` (thẻ cache
+    /// hiển thị số entry thật thay vì "Cache chưa có dữ liệu.").
+    /// Chưa có tick nào (bot mới khởi động) thì trả rỗng — `/jobs` in
+    /// đúng dòng "Cache chưa có dữ liệu." như JS khi chưa có số liệu.
+    pub fn cache_stats(&self) -> Vec<CacheStat> {
+        self.inner.lock().unwrap().caches.clone()
+    }
+
     /// Tổng hợp độ trễ toàn bộ lệnh: trung bình + gần nhất + số mẫu.
     pub fn command_latency_ms(&self) -> LatencyAggregate {
         let inner = self.inner.lock().unwrap();
@@ -1780,6 +1788,27 @@ mod metrics_tests {
         assert_eq!(snap.caches[0].name, "Tin nhắn");
         assert_eq!(snap.caches[0].size, 123);
         assert_eq!(snap.caches[0].max, 50_000);
+    }
+
+    #[test]
+    fn cache_stats_getter_tra_ve_so_da_ghi() {
+        // /jobs đọc số liệu cache thật qua getter này (listen đẩy vào
+        // mỗi tick 30s). Chưa ghi lần nào -> rỗng, /jobs in đúng dòng
+        // "Cache chưa có dữ liệu." như JS khi chưa có số liệu.
+        let m = Metrics::new();
+        assert!(m.cache_stats().is_empty());
+        m.record_cache_stats(vec![CacheStat {
+            name: "Tin nhắn".to_string(),
+            size: 456,
+            max: 50_000,
+            hit_rate: "—".to_string(),
+        }]);
+        let caches = m.cache_stats();
+        assert_eq!(caches.len(), 1);
+        assert_eq!(caches[0].name, "Tin nhắn");
+        assert_eq!(caches[0].size, 456);
+        assert_eq!(caches[0].max, 50_000);
+        assert_eq!(caches[0].hit_rate, "—");
     }
 
     #[test]

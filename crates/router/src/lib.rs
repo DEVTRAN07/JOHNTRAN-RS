@@ -1703,9 +1703,13 @@ impl Router {
             }
             // /jobs — trạng thái hàng đợi tác vụ (role 1 = support trở
             // lên, như JS `jobs.js` role 1). RAM thật qua
-            // `build_jobs_snapshot_with`; lane/worker/cache chưa có
-            // nguồn tương đương JS trong Rust nên để trống (thẻ/text in
-            // đúng các dòng "Chưa có tác vụ..." như JS khi queue trống).
+            // `read_process_memory_mb`; cache thật qua
+            // `shared_metrics().cache_stats()` (listen.rs đẩy
+            // `MessageCacheClient::stats()` vào mỗi tick 30s — thẻ
+            // hiện "Tin nhắn: N/50000 entries" thay vì "Cache chưa có
+            // dữ liệu."). Lane/worker vẫn để trống: Rust chưa có
+            // job-queue/worker-pool tương đương JS nên thẻ/text in
+            // đúng các dòng "Chưa có tác vụ..." như JS khi queue trống.
             "jobs" => {
                 if !Self::is_support(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
@@ -1715,6 +1719,7 @@ impl Router {
                     memory_rss_mb: rss_mb,
                     memory_heap_mb: data_mb,
                     uptime_minutes: self.started_at.elapsed().as_secs() / 60,
+                    caches: commands::metrics::shared_metrics().cache_stats(),
                     ..Default::default()
                 };
                 cmd_reply_to_reply(commands::syscmds::run_jobs(&ctx, &snapshot).await)
