@@ -33,7 +33,8 @@ use anti::handle::{
 };
 use cache::MessageCacheClient;
 use commands::autodown_event::{
-    autodown_handle_event, cleanup_temp_dir, AutodownEventCtx, AutodownEventState, AutodownStep,
+    autodown_handle_event_concurrent, cleanup_temp_dir, AutodownEventCtx, AutodownEventState,
+    AutodownStep,
 };
 use commands::eventcmds::{
     autokick_event_action, autokick_kick_failed_text, autokick_kick_text, autokick_warn_text,
@@ -2444,18 +2445,21 @@ async fn run_autodown(
     text: &str,
     prefix: &str,
 ) {
-    let steps = {
-        let mut state = handle.state.lock().await;
-        let ctx = AutodownEventCtx {
-            http: &handle.http,
-            media_cache: &handle.media_cache,
-            allowed_hosts: &handle.allowed_hosts,
-            tiktok_api_url: &handle.tiktok_api_url,
-            facebook_cookies: &handle.facebook_cookies,
-            prefix,
-        };
-        autodown_handle_event(&mut state, &ctx, text, thread_id, true, true).await
+    // Đường concurrent: chỉ khóa state lúc đọc/ghi bảng nhỏ, KHÔNG giữ
+    // lock xuyên suốt extract + tải file — trước đây 1 link đang tải
+    // là autodown của MỌI nhóm đều đứng chờ (xem
+    // autodown_handle_event_concurrent).
+    let ctx = AutodownEventCtx {
+        http: &handle.http,
+        media_cache: &handle.media_cache,
+        allowed_hosts: &handle.allowed_hosts,
+        tiktok_api_url: &handle.tiktok_api_url,
+        facebook_cookies: &handle.facebook_cookies,
+        prefix,
     };
+    let steps =
+        autodown_handle_event_concurrent(&handle.state, &ctx, text, thread_id, true, true)
+            .await;
     for step in steps {
         match step {
             AutodownStep::Ignore => {}
@@ -2475,8 +2479,41 @@ async fn run_autodown(
                     }
                 }
                 let path = file.to_string_lossy().to_string();
-                if let Err(e) = bot.send_attachment(thread_id, &path, true).await {
-                    println!("[autodown] gửi media lỗi: {e}");
+                // Gửi media có timeout 150s (upload video chờ event
+                // file_done của Zalo có thể tới 120s): quá giờ hoặc lỗi
+                // thì báo rõ về nhóm thay vì treo mãi im lặng như trước
+                // (caption đã gửi, media không bao giờ tới).
+                match tokio::time::timeout(
+                    Duration::from_secs(150),
+                    bot.send_attachment(thread_id, &path, true),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        println!("[autodown] gửi media lỗi: {e}");
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            bot.send_message(
+                                thread_id,
+                                &format!("❌ AutoDown: gửi media lỗi: {e}"),
+                                true,
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        println!("[autodown] gửi media lỗi: quá 150 giây");
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            bot.send_message(
+                                thread_id,
+                                "❌ AutoDown: gửi media quá 150 giây, thử lại sau nhé.",
+                                true,
+                            ),
+                        )
+                        .await;
+                    }
                 }
                 cleanup_temp_dir(&temp_dir);
             }

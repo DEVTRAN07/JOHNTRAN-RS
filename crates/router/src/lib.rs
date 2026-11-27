@@ -688,6 +688,12 @@ impl Router {
     /// Wrapper timeout chống treo cho toàn bộ dispatch (xem
     /// COMMAND_TIMEOUT): quá 25s thì trả câu báo quá giờ thay vì treo
     /// mãi — task lệnh không bao giờ đọng lại vô hạn.
+    /// ACK "đang xử lý": lệnh nào chạy quá ~2s thì bot gửi 1 tin
+    /// "⏳ Bot đang xử lý lệnh..." trước để user biết bot đã nhận lệnh,
+    /// thay vì im lặng rồi mới thấy kết quả/câu quá giờ. Nhóm OFF trả
+    /// None ngay nên không bao giờ tới mốc 2s; bot chưa login
+    /// (router.bot None, vd trong test) thì bỏ qua ACK. ACK gửi trong
+    /// task riêng, không chặn lệnh; tổng thời gian chờ vẫn 25s.
     pub async fn handle_command(
         &self,
         thread_id: &str,
@@ -696,16 +702,42 @@ impl Router {
         text: &str,
         event_fields: &commands::EventFields,
     ) -> Reply {
-        match tokio::time::timeout(
-            COMMAND_TIMEOUT,
-            self.handle_command_inner(thread_id, is_group, uid_from, text, event_fields),
-        )
-        .await
-        {
-            Ok(reply) => reply,
-            Err(_) => Reply::Text(
-                "⏱️ Lệnh chạy quá 25 giây nên bot đã dừng chờ để không nghẽn các lệnh khác. Thử lại sau ít phút.".to_string(),
-            ),
+        let mut inner = Box::pin(self.handle_command_inner(
+            thread_id,
+            is_group,
+            uid_from,
+            text,
+            event_fields,
+        ));
+        match tokio::time::timeout(Duration::from_secs(2), inner.as_mut()).await {
+            Ok(reply) => return reply,
+            Err(_) => {
+                if let Some(bot) = self.bot.lock().await.clone() {
+                    let tid = thread_id.to_string();
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            bot.send_message(
+                                &tid,
+                                "⏳ Bot đang xử lý lệnh, chờ chút nhé...",
+                                is_group,
+                            ),
+                        )
+                        .await;
+                    });
+                }
+                match tokio::time::timeout(
+                    COMMAND_TIMEOUT.saturating_sub(Duration::from_secs(2)),
+                    inner,
+                )
+                .await
+                {
+                    Ok(reply) => reply,
+                    Err(_) => Reply::Text(
+                        "⏱️ Lệnh chạy quá 25 giây nên bot đã dừng chờ để không nghẽn các lệnh khác. Thử lại sau ít phút.".to_string(),
+                    ),
+                }
+            }
         }
     }
 
@@ -1900,11 +1932,15 @@ impl Router {
             println!("[music] gửi ack chọn bài lỗi: {e}");
         }
         let link = track.source_url.clone().unwrap_or_default();
-        // Resolve stream URL dưới khóa music rồi THẢ khóa trước khi tải
-        // (download_to_file không chạm state engine — chỉ cần client HTTP).
+        // Resolve stream URL bằng checkout/checkin (như /lyric): resolve
+        // gọi mạng SoundCloud, giữ khóa `music` xuyên suốt sẽ chặn mọi
+        // lệnh nhạc khác toàn bot trong lúc chờ mạng — checkout rồi
+        // checkin sau, không giữ lock khi await.
         let stream_url = {
-            let mut engine = self.music.lock().await;
-            engine.resolve("scl", track).await
+            let mut engine = self.checkout_music().await;
+            let r = engine.resolve("scl", track).await;
+            self.checkin_music(engine).await;
+            r
         };
         let downloaded = match stream_url {
             Ok(url) => music::soundcloud::download_to_file(&self.http, &url, "mp3", &link, None)
@@ -2009,8 +2045,14 @@ impl Router {
         if let Some(thumb) = &thumb_path {
             spec["thumbnailPath"] = serde_json::json!(thumb.to_string_lossy());
         }
-        match canvas::render_png(&spec) {
-            Ok(png) => {
+        // Render thẻ now-playing trên thread blocking (decode ảnh nền +
+        // resize + encode PNG là việc CPU nặng): render đồng bộ ở đây
+        // sẽ chặn thread async, làm chậm mọi lệnh khác đang chờ.
+        let spec_for_render = spec.clone();
+        let rendered =
+            tokio::task::spawn_blocking(move || canvas::render_png(&spec_for_render)).await;
+        match rendered {
+            Ok(Ok(png)) => {
                 let path = std::env::temp_dir().join(format!(
                     "jt-nowplaying-{thread_id}-{}.png",
                     SystemTime::now()
@@ -2032,6 +2074,7 @@ impl Router {
                     Err(_) => Reply::StyledText { text: card_text },
                 }
             }
+            Ok(Err(_)) => Reply::StyledText { text: card_text },
             Err(_) => Reply::StyledText { text: card_text },
         }
     }
@@ -2317,8 +2360,13 @@ impl Router {
             "prefix": prefix,
             "tracks": items,
         });
-        match canvas::render_png(&spec) {
-            Ok(png) => {
+        // Render lưới trên thread blocking (như thẻ now-playing): render
+        // đồng bộ ở đây chặn thread async, làm chậm mọi lệnh khác.
+        let spec_for_render = spec.clone();
+        let rendered =
+            tokio::task::spawn_blocking(move || canvas::render_png(&spec_for_render)).await;
+        match rendered {
+            Ok(Ok(png)) => {
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -2333,7 +2381,8 @@ impl Router {
                     return Reply::Attachment { text: caption, file: path };
                 }
             }
-            Err(e) => eprintln!("[music] render music-grid lỗi: {e}"),
+            Ok(Err(e)) => eprintln!("[music] render music-grid lỗi: {e}"),
+            Err(e) => eprintln!("[music] render music-grid task lỗi: {e}"),
         }
 
         let total = tracks.len();

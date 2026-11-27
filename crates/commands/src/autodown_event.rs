@@ -1192,20 +1192,16 @@ async fn extract_generic(
     extract_og_media(http, url, Platform::Generic, allowed_hosts, "").await
 }
 
-/// Port JS `extractByPlatform`: circuit mở → lỗi ngay (không tính
-/// thêm 1 fail); thành công → `circuitSuccess`, thất bại →
-/// `circuitFail` rồi ném lỗi tiếp.
+/// Trích media info từ link theo nền tảng (chỉ gọi mạng, không chạm
+/// state): kiểm tra circuit + ghi kết quả circuit do caller làm
+/// (xem `autodown_handle_event_concurrent`) để không giữ lock state
+/// xuyên suốt lúc tải trang/oEmbed.
 async fn extract_by_platform(
-    state: &mut AutodownEventState,
     ctx: &AutodownEventCtx<'_>,
     platform: Platform,
     url: &str,
 ) -> Result<MediaInfo, String> {
-    let circuit = platform.circuit_key();
-    if state.circuit_open(circuit) {
-        return Err(format!("circuit open: {}", platform.as_str()));
-    }
-    let result = match platform {
+    match platform {
         Platform::TikTok => extract_tiktok(ctx.http, url, ctx.tiktok_api_url).await,
         Platform::Facebook | Platform::Instagram => {
             extract_og_media(
@@ -1222,16 +1218,6 @@ async fn extract_by_platform(
             extract_og_media(ctx.http, url, platform, ctx.allowed_hosts, "").await
         }
         Platform::Generic => extract_generic(ctx.http, url, ctx.allowed_hosts).await,
-    };
-    match result {
-        Ok(info) => {
-            state.record_circuit_success(circuit);
-            Ok(info)
-        }
-        Err(e) => {
-            state.record_circuit_fail(circuit);
-            Err(e)
-        }
     }
 }
 
@@ -1325,8 +1311,10 @@ pub fn autodown_caption(info: &MediaInfo, size: u64, ext: &str) -> String {
 /// Lỗi → Err (router báo lỗi 1 lần / tin nhắn, như `eventErrorSent`).
 /// Thư mục tạm chỉ sống khi thành công (router xóa sau khi gửi); lỗi
 /// thì hàm tự dọn.
+/// Chỉ nhận `max_video_mb` (số, copy) thay vì `&AutodownEventState` để
+/// đường concurrent tải mà không cần giữ lock state.
 async fn download_and_send(
-    state: &AutodownEventState,
+    max_video_mb: u64,
     ctx: &AutodownEventCtx<'_>,
     info: &MediaInfo,
 ) -> Result<AutodownStep, String> {
@@ -1343,7 +1331,7 @@ async fn download_and_send(
     }
 
     let dir = make_temp_dir();
-    let result = download_and_send_inner(state, ctx, info, &media_url, &dir).await;
+    let result = download_and_send_inner(max_video_mb, ctx, info, &media_url, &dir).await;
     if result.is_err() {
         cleanup_temp_dir(&dir);
     }
@@ -1351,7 +1339,7 @@ async fn download_and_send(
 }
 
 async fn download_and_send_inner(
-    state: &AutodownEventState,
+    max_video_mb: u64,
     ctx: &AutodownEventCtx<'_>,
     info: &MediaInfo,
     media_url: &str,
@@ -1382,7 +1370,7 @@ async fn download_and_send_inner(
                 media_url,
                 &headers,
                 DOWNLOAD_TIMEOUT,
-                (state.config.max_video_mb.max(1) as u64) * 1_048_576,
+                (max_video_mb.max(1)) * 1_048_576,
             )
             .await?;
             if b.is_empty() {
@@ -1394,12 +1382,12 @@ async fn download_and_send_inner(
     };
     let size = bytes.len() as u64;
     if !info.video_url.is_empty() {
-        let max_bytes = (state.config.max_video_mb.max(1) as u64) * 1_048_576;
+        let max_bytes = (max_video_mb.max(1)) * 1_048_576;
         if size > max_bytes {
             return Err(format!(
                 "video quá lớn ({} > {}MB)",
                 fmt_bytes(size),
-                state.config.max_video_mb
+                max_video_mb
             ));
         }
     }
@@ -1434,8 +1422,16 @@ async fn download_and_send_inner(
 /// tin nhắn thường (không phải lệnh — hàm tự bỏ tin bắt đầu bằng
 /// prefix), không phải của bot. `is_group` + `group_enabled` (cờ
 /// autodown của nhóm trong ThreadData) phải đúng thì mới xử lý.
-pub async fn autodown_handle_event(
-    state: &mut AutodownEventState,
+///
+/// ĐƯỜNG CHẠY THẬT (listen gọi): `autodown_handle_event_concurrent`
+/// nhận `&Mutex<State>` và chỉ khóa state lúc đọc/ghi các bảng nhỏ
+/// (rate/dedup/circuit/info-cache/slot) — extract trang + tải file
+/// (mạng, hàng chục giây) chạy KHÔNG giữ lock. Trước đây caller giữ
+/// lock xuyên suốt cả pipeline nên 1 link TikTok đang tải là autodown
+/// của MỌI nhóm đều đứng chờ; slot `max_concurrent_downloads` vẫn
+/// giới hạn số lượt tải song song như cũ.
+pub async fn autodown_handle_event_concurrent(
+    state: &tokio::sync::Mutex<AutodownEventState>,
     ctx: &AutodownEventCtx<'_>,
     text: &str,
     thread_id: &str,
@@ -1443,7 +1439,11 @@ pub async fn autodown_handle_event(
     group_enabled: bool,
 ) -> Vec<AutodownStep> {
     let mut out: Vec<AutodownStep> = Vec::new();
-    if !is_group || !group_enabled || !state.config.enabled {
+    let (enabled, max_video_mb) = {
+        let s = state.lock().await;
+        (s.config.enabled, s.config.max_video_mb as u64)
+    };
+    if !is_group || !group_enabled || !enabled {
         return out;
     }
     // Cheap-reject: không có link hỗ trợ thì không chạm state (như JS).
@@ -1457,13 +1457,19 @@ pub async fn autodown_handle_event(
         let key = format!("{}:{}", platform.as_str(), url_key(&raw_url));
 
         // Info-cache trúng → tải gửi ngay, bỏ qua rate/dedup/circuit.
-        if let Some(cached) = state.info_cache_get(&key) {
+        // LƯU Ý: mỗi lần chạm state phải gán vào `let` rồi mới dùng —
+        // guard tạm của `state.lock().await...` trong điều kiện `if let`
+        // sống tới hết câu lệnh `if` nên lần lock tiếp theo trong thân
+        // sẽ deadlock chính nó (Mutex tokio không reentrant).
+        let cached = state.lock().await.info_cache_get(&key);
+        if let Some(cached) = cached {
             if cached.ok {
                 if let Some(info) = cached.info {
-                    if !state.acquire_slot() {
+                    let acquired = state.lock().await.acquire_slot();
+                    if !acquired {
                         break;
                     }
-                    match download_and_send(state, ctx, &info).await {
+                    match download_and_send(max_video_mb, ctx, &info).await {
                         Ok(step) => out.push(step),
                         Err(e) => {
                             if !error_sent {
@@ -1474,28 +1480,34 @@ pub async fn autodown_handle_event(
                             }
                         }
                     }
-                    state.release_slot();
+                    state.lock().await.release_slot();
                 }
             }
             continue;
         }
 
-        if state.check_and_mark_dedup(thread_id, &key) {
+        let deduped = state.lock().await.check_and_mark_dedup(thread_id, &key);
+        if deduped {
             continue;
         }
-        if state.circuit_open(platform.circuit_key()) {
+        let circuit_open = state.lock().await.circuit_open(platform.circuit_key());
+        if circuit_open {
             continue;
         }
-        if !state.consume_rate(thread_id) {
+        let allowed = state.lock().await.consume_rate(thread_id);
+        if !allowed {
             break;
         }
-        if !state.acquire_slot() {
+        let acquired = state.lock().await.acquire_slot();
+        if !acquired {
             break;
         }
-        match extract_by_platform(state, ctx, platform, &raw_url).await {
+        let circuit = platform.circuit_key();
+        match extract_by_platform(ctx, platform, &raw_url).await {
             Ok(info) => {
-                state.info_cache_put_success(&key, info.clone());
-                match download_and_send(state, ctx, &info).await {
+                state.lock().await.record_circuit_success(circuit);
+                state.lock().await.info_cache_put_success(&key, info.clone());
+                match download_and_send(max_video_mb, ctx, &info).await {
                     Ok(step) => out.push(step),
                     Err(e) => {
                         if !error_sent {
@@ -1508,7 +1520,8 @@ pub async fn autodown_handle_event(
                 }
             }
             Err(e) => {
-                state.info_cache_put_failure(&key);
+                state.lock().await.record_circuit_fail(circuit);
+                state.lock().await.info_cache_put_failure(&key);
                 if !error_sent {
                     error_sent = true;
                     out.push(AutodownStep::Reply(format!(
@@ -1519,8 +1532,28 @@ pub async fn autodown_handle_event(
                 }
             }
         }
-        state.release_slot();
+        state.lock().await.release_slot();
     }
+    out
+}
+
+/// Adapter giữ API cũ (`&mut State`) cho test: gói state vào Mutex tạm
+/// rồi gọi đường concurrent — test vẫn chạy đúng logic mới mà không
+/// phải đổi call-site.
+pub async fn autodown_handle_event(
+    state: &mut AutodownEventState,
+    ctx: &AutodownEventCtx<'_>,
+    text: &str,
+    thread_id: &str,
+    is_group: bool,
+    group_enabled: bool,
+) -> Vec<AutodownStep> {
+    let owned = std::mem::take(state);
+    let m = tokio::sync::Mutex::new(owned);
+    let out =
+        autodown_handle_event_concurrent(&m, ctx, text, thread_id, is_group, group_enabled)
+            .await;
+    *state = m.into_inner();
     out
 }
 
@@ -2037,6 +2070,73 @@ mod tests {
                 assert!(!temp_dir.exists());
             }
             other => panic!("mong đợi SendMedia, nhận {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn handle_event_concurrent_khong_giu_lock_khi_tai() {
+        // Đường concurrent (listen gọi): 2 nhóm tải song song qua
+        // cache-hit, cả 2 đều ra SendMedia và slot trả về 0 — lock state
+        // không bị giữ xuyên suốt lúc tải (trước đây 1 lượt tải chặn
+        // mọi nhóm khác).
+        let http = test_client();
+        let (cache, root) = test_cache("conc");
+        let media_url = "https://cdn/v.mp4";
+        cache.store(media_url, b"VIDEO BYTES", "video/mp4");
+        let ctx = test_ctx(&http, &cache);
+        let st = tokio::sync::Mutex::new(AutodownEventState::default());
+        for url in [
+            "https://www.tiktok.com/@u/video/1",
+            "https://www.tiktok.com/@u/video/2",
+        ] {
+            let key = format!("tiktok:{}", url_key(url));
+            st.lock().await.info_cache_put_success(
+                &key,
+                MediaInfo {
+                    platform: Platform::TikTok,
+                    source: "https://www.tikwm.com/api".to_string(),
+                    title: "Clip hay".to_string(),
+                    author: "An".to_string(),
+                    duration: 10,
+                    thumbnail: String::new(),
+                    video_url: media_url.to_string(),
+                    audio_url: String::new(),
+                    page_url: url.to_string(),
+                },
+            );
+        }
+        let (out1, out2) = tokio::join!(
+            autodown_handle_event_concurrent(
+                &st,
+                &ctx,
+                "xem https://www.tiktok.com/@u/video/1",
+                "t1",
+                true,
+                true,
+            ),
+            autodown_handle_event_concurrent(
+                &st,
+                &ctx,
+                "xem https://www.tiktok.com/@u/video/2",
+                "t2",
+                true,
+                true,
+            ),
+        );
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out2.len(), 1);
+        assert!(matches!(&out1[0], AutodownStep::SendMedia { .. }));
+        assert!(matches!(&out2[0], AutodownStep::SendMedia { .. }));
+        assert_eq!(
+            st.lock().await.active_downloads,
+            0,
+            "slot đã trả sau cả 2 lượt"
+        );
+        for step in out1.into_iter().chain(out2) {
+            if let AutodownStep::SendMedia { temp_dir, .. } = step {
+                cleanup_temp_dir(&temp_dir);
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
     }

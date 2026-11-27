@@ -6,6 +6,15 @@ use tokio::sync::RwLock;
 pub struct JsonStore {
     path: String,
     data: RwLock<Option<HashMap<String, String>>>,
+    // Khóa nối tiếp các lần ghi: 2 set()/delete() chạy song song không
+    // được tính `updated` từ cùng 1 snapshot rồi ghi đè lẫn nhau (mất
+    // update). Giữ khóa này trong suốt lần ghi, NHƯNG RwLock write chỉ
+    // cầm lúc clone/swap nhanh — lúc ghi file (persist) thì RwLock đã
+    // thả nên get()/all() vẫn đọc được, không bị 1 lần ghi cả file
+    // chặn mọi lệnh khác (trước đây write guard giữ xuyên suốt cả
+    // spawn_blocking ghi file; flush topchat mỗi 2.5s ghi lại cả file
+    // cho từng nhóm active nên càng nghẽn).
+    write_serial: tokio::sync::Mutex<()>,
     // Chữ ký (mtime, độ dài) của file hỏng đã báo + thông báo lỗi đã log.
     // File hỏng thì lần đọc sau KHÔNG đọc/log/backup lại nữa cho tới khi
     // file đổi — nếu không mỗi tin nhắn tới đều spam log + sinh thêm
@@ -18,6 +27,7 @@ impl JsonStore {
         Self {
             path: path.to_string(),
             data: RwLock::new(None),
+            write_serial: tokio::sync::Mutex::new(()),
             corrupt_sig: std::sync::Mutex::new(None),
         }
     }
@@ -101,26 +111,38 @@ impl JsonStore {
     }
 
     pub async fn set(&self, key: &str, value: &str) -> Result<(), StoreError> {
-        let mut data = self.data.write().await;
-        // load_locked lỗi (vd file hỏng) thì trả lỗi NGAY tại đây, chưa
-        // ghi gì cả: không bao giờ ghi đè file hỏng bằng dữ liệu mới,
-        // và cache trong RAM vẫn là None để lần sau thử đọc lại.
-        self.load_locked(&mut data).await?;
-        let mut updated = data.as_ref().cloned().unwrap_or_default();
-        updated.insert(key.to_string(), value.to_string());
+        // Nối tiếp các lần ghi (xem write_serial) để không mất update;
+        // RwLock write chỉ cầm lúc tính snapshot, thả ra trước khi ghi
+        // file, cầm lại lúc swap — get() không bị chặn trong lúc persist.
+        let _w = self.write_serial.lock().await;
+        let updated = {
+            let mut data = self.data.write().await;
+            // load_locked lỗi (vd file hỏng) thì trả lỗi NGAY tại đây, chưa
+            // ghi gì cả: không bao giờ ghi đè file hỏng bằng dữ liệu mới,
+            // và cache trong RAM vẫn là None để lần sau thử đọc lại.
+            self.load_locked(&mut data).await?;
+            let mut updated = data.as_ref().cloned().unwrap_or_default();
+            updated.insert(key.to_string(), value.to_string());
+            updated
+        };
         self.persist(updated.clone()).await?;
-        *data = Some(updated);
+        *self.data.write().await = Some(updated);
         Ok(())
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        let mut data = self.data.write().await;
-        // Như set(): load lỗi thì từ chối ghi, không ghi đè file hỏng.
-        self.load_locked(&mut data).await?;
-        let mut updated = data.as_ref().cloned().unwrap_or_default();
-        updated.remove(key);
+        // Như set(): ghi nối tiếp, RwLock write không giữ xuyên persist.
+        let _w = self.write_serial.lock().await;
+        let updated = {
+            let mut data = self.data.write().await;
+            // Như set(): load lỗi thì từ chối ghi, không ghi đè file hỏng.
+            self.load_locked(&mut data).await?;
+            let mut updated = data.as_ref().cloned().unwrap_or_default();
+            updated.remove(key);
+            updated
+        };
         self.persist(updated.clone()).await?;
-        *data = Some(updated);
+        *self.data.write().await = Some(updated);
         Ok(())
     }
 

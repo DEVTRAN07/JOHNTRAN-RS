@@ -734,6 +734,9 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
     // Thứ tự khóa cố định: handler → stats → games (tránh deadlock;
     // handler không tự khóa lại các mutex này trong lúc xử lý).
     // Khóa tự phục hồi khi poisoned (lỗi 2) — xem `lock_recover`.
+    // Lock chỉ giữ trong block này: thả hết trước khi render bàn cờ —
+    // render là việc CPU nặng, giữ lock game xuyên suốt sẽ chặn mọi
+    // lệnh game khác toàn bot trong lúc render.
     // Khóa nằm trong block: guard chết ở cuối block, TRƯỚC mọi `.await`
     // phía dưới (giữ std Mutex qua await thì future thành !Send và
     // `tokio::spawn` trong listen.rs không biên dịch được — cùng mẫu
@@ -771,7 +774,11 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
         _ => None,
     });
     if let Some((spec, caption)) = board_reply {
-        if let Ok(png) = canvas::render_png(&spec) {
+        // Render bàn cờ trên thread blocking: render đồng bộ chặn
+        // thread async, làm chậm mọi lệnh khác đang chờ.
+        if let Ok(Ok(png)) =
+            tokio::task::spawn_blocking(move || canvas::render_png(&spec)).await
+        {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
@@ -957,7 +964,11 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
             "type": "noitu-guide",
             "theme": "Aurora Cyber",
         });
-        if let Ok(png) = canvas::render_png(&spec) {
+        // Render thẻ hướng dẫn trên thread blocking: render đồng bộ
+        // chặn thread async, làm chậm mọi lệnh khác đang chờ.
+        if let Ok(Ok(png)) =
+            tokio::task::spawn_blocking(move || canvas::render_png(&spec)).await
+        {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
