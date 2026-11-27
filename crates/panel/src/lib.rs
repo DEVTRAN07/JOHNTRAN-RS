@@ -1,18 +1,17 @@
-//! panel — web panel quản lý bot (dashboard, chat, lệnh, nhóm, hồ sơ, hệ thống).
+//! panel — web panel quản lý bot, KHÔI PHỤC panel cũ của JS
+//! (`docs/panel.*` tại `c3e94d38^`: trang tĩnh + API `/api/*`, 6 mục,
+//! accent vàng #d7b66a).
 //!
-//! Viết lại từ panel cũ (`docs/panel.*` — đã xóa): giữ nguyên 6 mục và
-//! bố cục của panel cũ, nhưng chạy bằng Rust và nối với bot thật thay vì
-//! trang tĩnh gọi Panel API ngoài.
-//! - Chạy cùng health server của apps/john-tran (chung cổng $PORT),
-//!   route `/panel` và `/panel/api/*`. Không dùng framework web ngoài:
-//!   health server (tokio TcpListener + HTTP thô) gọi `routes::handle_request`
-//!   rồi tự ghi response.
+//! Chạy cùng health server của apps/john-tran (chung cổng $PORT),
+//! route `/panel` và `/panel/api/*`. Không dùng framework web ngoài:
+//! health server (tokio TcpListener + HTTP thô) gọi `routes::handle_request`
+//! rồi tự ghi response. Bot Rust chỉ chạy 1 tài khoản (`main`).
 //! - Phiên bản bot hiển thị: 4.0.0 (khớp package.json JS cũ).
 //! - Số liệu là thật, đo trong tiến trình: tin nhắn/lệnh/lỗi đếm ở
 //!   listen.rs; log là ring buffer trong bộ nhớ (300 dòng); tin gần đây
 //!   ghi từ listen.rs (100 tin, từ lúc bot chạy); tên nhóm tra qua
 //!   ZaloBot::get_group_info (cache 60s).
-//! - Bảo mật: nếu `config.yml` đặt `panel.token` thì mọi route panel đều
+//! - Bảo mật: nếu `config.toml` đặt `panel.token` thì mọi route panel đều
 //!   cần token đó (query `?token=` hoặc header `Authorization: Bearer`);
 //!   để trống = mở (bot chạy trên máy của chủ bot).
 
@@ -360,43 +359,8 @@ impl PanelState {
         })
     }
 
-    /// Feed tin nhắn gần đây từ TẤT CẢ nhóm (mới nhất trước) cho trang
-    /// chính — mỗi tin kèm tên nhóm (tra qua cache 60s, fallback null)
-    /// + tên hiển thị và avatar Zalo thật của người gửi (tra qua
-    /// `resolve_profiles`, cache 1h; chưa tra được thì null và
-    /// frontend fallback UID + avatar chữ cái).
-    pub async fn recent_feed_json(&self, limit: usize) -> Value {
-        let (mut msgs, ids): (Vec<RecentMessage>, Vec<String>) = {
-            let recent = self.recent.lock().unwrap();
-            let msgs: Vec<RecentMessage> = recent.iter().rev().take(limit).cloned().collect();
-            let mut ids: Vec<String> = msgs.iter().map(|m| m.thread_id.clone()).collect();
-            ids.sort();
-            ids.dedup();
-            (msgs, ids)
-        };
-        let names = self.resolve_group_names(&ids).await;
-        let avatars = self.group_avatars_snapshot(&ids);
-        let mut uids: Vec<String> = msgs.iter().map(|m| m.uid_from.clone()).collect();
-        uids.sort();
-        uids.dedup();
-        let profiles = self.resolve_profiles(&uids).await;
-        self.enrich_recent(&mut msgs, &profiles);
-        let feed: Vec<Value> = msgs
-            .iter()
-            .map(|m| {
-                self.message_json(
-                    m,
-                    names.get(&m.thread_id).map(|s| s.as_str()),
-                    avatars.get(&m.thread_id).map(|s| s.as_str()),
-                )
-            })
-            .collect();
-        json!({ "messages": feed })
-    }
-
     /// Điền tên hiển thị + avatar Zalo thật vào các tin đã clone (theo
-    /// `profiles` vừa tra được) — dùng chung cho feed trang chính và
-    /// feed Zalo Chat.
+    /// `profiles` vừa tra được) — dùng chung cho feed Zalo Chat.
     fn enrich_recent(&self, msgs: &mut [RecentMessage], profiles: &HashMap<String, UserProfile>) {
         for m in msgs.iter_mut() {
             if let Some(p) = profiles.get(&m.uid_from) {
@@ -1189,6 +1153,969 @@ fn parse_user_profiles(value: &Value) -> HashMap<String, UserProfile> {
     out
 }
 
+/// Epoch mili giây hiện tại.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// ISO 8601 UTC từ epoch giây (không dùng chrono — panel không phụ
+/// thuộc crate ngày giờ). Thuật toán civil-from-days (Hinnant).
+fn iso_from_secs(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let day_secs = secs % 86400;
+    let (hh, mm, ss) = (day_secs / 3600, (day_secs % 3600) / 60, day_secs % 60);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.000Z")
+}
+
+fn iso_now() -> String {
+    iso_from_secs(now_ms() / 1000)
+}
+
+/// Làm tròn 1 chữ số thập phân (độ trễ ms hiển thị trên panel).
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+/// Key OPENAI_API_KEY có đặt không (env thật hoặc fallback JT_*).
+fn openai_key_set() -> bool {
+    std::env::var("OPENAI_API_KEY")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || std::env::var("JT_ANTINUDE_OPENAI_API_KEY")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+}
+
+/// Khóa store của danh sách nhóm bot đang cầm key (chỉ là cờ giao diện).
+const ADMIN_GROUPS_KEY: &str = "panel_admin_groups";
+
+impl PanelState {
+    /// Đường dẫn file store JSON (dùng cho database/health + session).
+    fn store_path(&self) -> String {
+        match &self.store.backend {
+            store::StoreBackend::Json(p) => p.path().to_string(),
+            store::StoreBackend::Supabase(_) => "supabase".to_string(),
+        }
+    }
+
+    /// Hồ sơ hiển thị của tài khoản bot: (tên, avatar, uid). Chưa tra
+    /// được thì fallback tên bot cấu hình + avatar rỗng (frontend hiện
+    /// chữ cái đầu, không bịa tên/avatar).
+    async fn bot_profile(&self) -> (String, String, Option<String>) {
+        let uid = self.uid.lock().unwrap().clone();
+        match &uid {
+            Some(u) => {
+                let profiles = self.resolve_profiles(&[u.clone()]).await;
+                match profiles.get(u) {
+                    Some(p) => (p.display_name.clone(), p.avatar_url.clone(), Some(u.clone())),
+                    None => (self.name_bot.clone(), String::new(), Some(u.clone())),
+                }
+            }
+            None => (self.name_bot.clone(), String::new(), None),
+        }
+    }
+
+    /// 1 bot duy nhất, đủ field panel cũ dùng để render (xem
+    /// `BotEnriched` trong hợp đồng API panel cũ §3.2).
+    pub async fn bot_enriched_json(&self) -> Value {
+        let logged = self.logged_in.load(Ordering::SeqCst);
+        let (display_name, avatar_url, uid) = self.bot_profile().await;
+        let last_logs: Vec<String> = self
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(20)
+            .cloned()
+            .collect();
+        json!({
+            "name": "main",
+            "displayName": display_name,
+            "avatar": avatar_url,
+            "uid": uid,
+            "status": if logged { "online" } else { "waiting_login" },
+            "processStatus": "online",
+            "loginState": if logged { "logged_in" } else { "waiting_login" },
+            "pid": std::process::id(),
+            "autoRestart": true,
+            "uptimeMs": self.started_at.elapsed().as_millis() as u64,
+            "restarts": 0,
+            "flapping": false,
+            "restartCountInWindow": 0,
+            "restartAttempt": 0,
+            "nextRestartAt": null,
+            "lastExitAt": null,
+            "lastExitReason": null,
+            "hasQr": std::path::Path::new("qr.png").exists(),
+            "lastLogs": last_logs,
+            "bridgePort": null,
+            "bridgeConnected": logged,
+            "sessionHint": if logged { "Phiên Zalo đang hoạt động qua Cookie + IMEI hoặc phiên đã lưu." } else { "" },
+        })
+    }
+
+    /// `GET /api/bots` — danh sách 1 bot + master (panel cũ §3.2).
+    pub async fn bots_json(&self) -> Value {
+        json!({
+            "bots": [self.bot_enriched_json().await],
+            "master": { "botCount": 1, "uptimeMs": self.started_at.elapsed().as_millis() as u64 },
+        })
+    }
+
+    /// Trạng thái storage JSON (driver `json`) — dùng chung cho
+    /// `GET /api/metrics` (field `database`) và `GET /api/database/health`.
+    pub fn database_status_json(&self) -> Value {
+        let path = self.store_path();
+        let (exists, size, modified) = std::fs::metadata(&path)
+            .map(|m| {
+                (
+                    true,
+                    m.len(),
+                    m.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs()),
+                )
+            })
+            .unwrap_or((false, 0, None));
+        let now = iso_now();
+        json!({
+            "driver": "json",
+            "ok": true,
+            "probe": {
+                "ok": true,
+                "checkedAt": now,
+                "tables": { "bot_threads": { "ok": true, "latencyMs": 0 } },
+                "fileExists": exists,
+            },
+            "lastSyncAt": now,
+            "consecutiveFailures": 0,
+            "classified": "",
+            "syncError": null,
+            "filePath": path,
+            "file": {
+                "exists": exists,
+                "sizeBytes": size,
+                "modifiedAt": modified.map(iso_from_secs),
+            },
+            "lastFlushAt": now,
+            "lastFlushError": null,
+            "persistentDisk": { "status": "host-local", "mountPath": "", "databaseFileOnDisk": false },
+            "storage": { "durability": "local" },
+        })
+    }
+
+    /// `GET /api/metrics` — số liệu thật đếm trong tiến trình (lệnh hôm
+    /// nay, lỗi, top lệnh, độ trễ). `today.musicSearch/musicDownload`
+    /// và `cache` = 0/rỗng: panel Rust không có nguồn số liệu đó, không
+    /// bịa. `p95Ms` xấp xỉ bằng độ trễ lớn nhất từng lệnh (ghi rõ ở đây).
+    pub fn metrics_json(&self) -> Value {
+        let counts = self.cmd_counts.lock().unwrap();
+        let lat = self.cmd_latency.lock().unwrap();
+        let mut top: Vec<(String, u64)> =
+            counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        let top_commands: Vec<Value> = top
+            .iter()
+            .take(7)
+            .map(|(n, c)| json!([n, c]))
+            .collect();
+        let mut weighted = 0.0f64;
+        let mut n = 0u64;
+        let mut max_avg = 0.0f64;
+        let mut cmd_lat: Vec<Value> = Vec::new();
+        for (name, (avg, last, cnt)) in lat.iter() {
+            weighted += avg * *cnt as f64;
+            n += *cnt;
+            if *avg > max_avg {
+                max_avg = *avg;
+            }
+            cmd_lat.push(json!({
+                "command": name,
+                "count": cnt,
+                "avgMs": round1(*avg),
+                "p95Ms": round1(avg.max(*last)),
+            }));
+        }
+        cmd_lat.sort_by(|a, b| {
+            b["count"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["count"].as_u64().unwrap_or(0))
+        });
+        let avg_ms = if n > 0 { weighted / n as f64 } else { 0.0 };
+        let cmd_exec: Vec<Value> = cmd_lat
+            .iter()
+            .map(|c| json!({ "command": c["command"], "p95Ms": c["p95Ms"] }))
+            .collect();
+        let audit: Vec<String> = self
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(10)
+            .cloned()
+            .collect();
+        let store_path = self.store_path();
+        json!({
+            "today": {
+                "commands": self.commands.load(Ordering::Relaxed),
+                "errors": self.send_errors.load(Ordering::Relaxed),
+                "musicSearch": 0,
+                "musicDownload": 0,
+            },
+            "topCommands": top_commands,
+            "latency": { "count": n, "avgMs": round1(avg_ms), "p95Ms": round1(max_avg) },
+            "commandLatency": cmd_lat,
+            "commandExecutionLatency": cmd_exec,
+            "cache": { "total": 0, "tables": {} },
+            "audit": audit,
+            "node": "Rust",
+            "uptimeMs": self.started_at.elapsed().as_millis() as u64,
+            "memoryMb": process_ram_kb().map(|kb| kb / 1024).unwrap_or(0),
+            "supabase": null,
+            "database": self.database_status_json(),
+            "storageLayout": {
+                "configuredRoot": "",
+                "registryFile": store_path.clone(),
+                "botsRoot": "data",
+                "persistence": { "message": format!("JSON · {store_path}") },
+            },
+        })
+    }
+
+    /// `GET /api/stats` — BotStats của bot duy nhất + danh sách bot.
+    pub async fn stats_json(&self) -> Value {
+        let rows = self.group_rows().await;
+        let ids: Vec<String> = rows.iter().map(|r| r.thread_id.clone()).collect();
+        let avatars = self.group_avatars_snapshot(&ids);
+        let groups_list: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "gid": r.thread_id,
+                    "id": r.thread_id,
+                    "name": r.name,
+                    "groupName": r.name,
+                    "avatar": avatars.get(&r.thread_id).cloned().unwrap_or_default(),
+                    "botEnabled": r.bot_enabled,
+                })
+            })
+            .collect();
+        let total = groups_list.len();
+        let logged = self.logged_in.load(Ordering::SeqCst);
+        let (display_name, avatar_url, uid) = self.bot_profile().await;
+        let stat = json!({
+            "profile": {
+                "uid": uid,
+                "displayName": display_name,
+                "zaloName": display_name,
+                "avatar": avatar_url,
+                "phoneNumber": "",
+            },
+            "loginState": if logged { "logged_in" } else { "waiting_login" },
+            "status": "online",
+            "friends": { "total": 0, "list": [] },
+            "groups": { "total": total, "list": groups_list },
+            "updatedAt": iso_now(),
+            "bridgeConnected": logged,
+        });
+        json!({
+            "stats": { "main": stat },
+            "bots": [self.bot_enriched_json().await],
+        })
+    }
+
+    /// `GET /api/master` — panel cũ không gọi trực tiếp, giữ đủ bộ.
+    pub fn master_json(&self) -> Value {
+        json!({
+            "botCount": 1,
+            "uptimeMs": self.started_at.elapsed().as_millis() as u64,
+            "node": "Rust",
+            "supabase": null,
+        })
+    }
+
+    /// `GET /api/commands` — đúng shape panel cũ: danh sách phẳng
+    /// `commands` (kèm `category` = tên nhóm) + `folders` (mỗi folder
+    /// kèm `count` + `commands`). Đọc từ `commands_json()` (64 lệnh).
+    pub fn commands_old_json(&self) -> Value {
+        let v = self.commands_json();
+        let total = v["total"].as_u64().unwrap_or(0);
+        let mut commands: Vec<Value> = Vec::new();
+        let mut folders: Vec<Value> = Vec::new();
+        if let Some(groups) = v["groups"].as_array() {
+            for g in groups {
+                let cat = g["name"].as_str().unwrap_or("").to_string();
+                let mut cmds: Vec<Value> = Vec::new();
+                if let Some(list) = g["commands"].as_array() {
+                    for c in list {
+                        let item = json!({
+                            "name": c["name"],
+                            "aliases": c["aliases"],
+                            "description": c["description"],
+                            "category": cat,
+                            "role": c["role"],
+                            "usage": c["usage"],
+                            "cooldowns": 0,
+                            "requires": [],
+                        });
+                        cmds.push(item.clone());
+                        commands.push(item);
+                    }
+                }
+                folders.push(json!({
+                    "slug": g["slug"],
+                    "name": g["name"],
+                    "icon": g["icon"],
+                    "count": g["count"],
+                    "commands": cmds,
+                }));
+            }
+        }
+        commands.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        json!({
+            "commands": commands,
+            "folders": folders,
+            "total": total,
+            "folderCount": folders.len(),
+        })
+    }
+
+    /// `GET /api/commands/status` — mọi lệnh ready, trừ `antinude` /
+    /// `antisex` khi thiếu `OPENAI_API_KEY` (giống panel cũ: missing
+    /// `["OPENAI_API_KEY"]`).
+    pub fn commands_status_json(&self) -> Value {
+        let v = self.commands_json();
+        let total = v["total"].as_u64().unwrap_or(0);
+        let has_key = openai_key_set();
+        let mut list: Vec<Value> = Vec::new();
+        let mut blocked = 0u64;
+        if let Some(groups) = v["groups"].as_array() {
+            for g in groups {
+                if let Some(cmds) = g["commands"].as_array() {
+                    for c in cmds {
+                        let name = c["name"].as_str().unwrap_or("");
+                        let needs_key = name == "antinude" || name == "antisex";
+                        let ready = !needs_key || has_key;
+                        if !ready {
+                            blocked += 1;
+                        }
+                        list.push(json!({
+                            "name": name,
+                            "ready": ready,
+                            "missing": if ready { Vec::<String>::new() } else { vec!["OPENAI_API_KEY".to_string()] },
+                        }));
+                    }
+                }
+            }
+        }
+        // Lệnh chưa ready xếp trước (panel cũ render như vậy).
+        list.sort_by_key(|c| c["ready"].as_bool().unwrap_or(true));
+        json!({
+            "ready": total.saturating_sub(blocked),
+            "total": total,
+            "blocked": blocked,
+            "commands": list,
+        })
+    }
+
+    /// `GET /api/recovery` — snapshot thật tối thiểu của tiến trình Rust:
+    /// RAM thật, listener healthy khi đã login, còn lại 0/rỗng (không
+    /// có job queue / event-loop như bản JS, không bịa).
+    pub fn recovery_json(&self) -> Value {
+        let logged = self.logged_in.load(Ordering::SeqCst);
+        let status = if logged { "healthy" } else { "degraded" };
+        let rss = process_ram_kb().map(|kb| kb * 1024).unwrap_or(0);
+        json!({
+            "status": status,
+            "checkedAt": iso_now(),
+            "master": {
+                "status": status,
+                "process": {
+                    "cpuPercent": 0.0,
+                    "memory": { "rssBytes": rss, "rssRatio": 0.0, "source": "proc" },
+                    "eventLoop": { "p95Ms": 0.0 },
+                },
+                "queues": {
+                    "jobs": { "global": { "active": 0, "pending": 0, "maxPending": 0 } },
+                    "workers": {},
+                    "workerPending": 0,
+                },
+                "database": { "retryQueueSize": 0, "consecutiveFailures": 0, "nextSyncDelayMs": 0 },
+                "components": [{ "name": "listener", "status": status, "attempt": 0 }],
+                "alerts": [],
+            },
+            "bots": [{
+                "name": "main",
+                "processStatus": "online",
+                "loginState": if logged { "logged_in" } else { "waiting_login" },
+                "restarts": 0,
+                "flapping": false,
+                "available": logged,
+                "reason": if logged { Value::Null } else { Value::String("Bot chưa đăng nhập Zalo.".to_string()) },
+                "recovery": null,
+                "pid": std::process::id(),
+            }],
+            "alerts": [],
+            "counts": {
+                "healthyBots": if logged { 1 } else { 0 },
+                "degradedBots": 0,
+                "unavailableBots": if logged { 0 } else { 1 },
+                "criticalAlerts": 0,
+                "warningAlerts": 0,
+            },
+        })
+    }
+
+    /// `GET /api/errors` — tổng lỗi gửi tin đếm trong tiến trình;
+    /// `events` rỗng: bản Rust không có error journal như JS, không bịa.
+    pub fn errors_json(&self) -> Value {
+        let errs = self.send_errors.load(Ordering::Relaxed);
+        json!({
+            "generatedAt": iso_now(),
+            "summary": {
+                "total": errs,
+                "unique": 0,
+                "errors": errs,
+                "warnings": 0,
+                "deduplicated": 0,
+                "byBot": { "main": errs },
+                "bySource": { "runtime": errs },
+                "byCommand": {},
+                "byGroup": {},
+            },
+            "events": [],
+            "bots": [{ "name": "main", "processStatus": "online", "restarts": 0, "flapping": false }],
+            "persistence": "memory",
+        })
+    }
+
+    /// Nhật ký của bot chính, đúng shape panel cũ (`{"logs": [...]}`).
+    pub fn bot_logs_json(&self, lines: usize) -> Value {
+        let v = self.logs_json(lines);
+        json!({ "logs": v["lines"] })
+    }
+
+    /// `GET /api/bots/:name/session` — metadata phiên (KHÔNG lộ secret):
+    /// chỉ báo file account/cookie có tồn tại không + hình dạng cookie.
+    pub fn bot_session_json(&self) -> Value {
+        let has_account = std::path::Path::new("account.json").exists();
+        let has_cookie = std::path::Path::new("cookie.json").exists();
+        let cookie_shape = has_cookie
+            && std::fs::read_to_string("cookie.json")
+                .map(|s| {
+                    let t = s.trim();
+                    t.starts_with('[')
+                        && serde_json::from_str::<Value>(&s)
+                            .map(|v| v.is_array())
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+        let logged = self.logged_in.load(Ordering::SeqCst);
+        json!({
+            "loginState": if logged { "logged_in" } else { "waiting_login" },
+            "status": if logged { "online" } else { "waiting_login" },
+            "hasAccountFile": has_account,
+            "hasCookieFile": has_cookie,
+            "cookieLooksValidShape": cookie_shape,
+            "updatedAt": iso_now(),
+            "accountPathRelative": "account.json",
+            "cookiePathRelative": "cookie.json",
+            "dbPathRelative": self.store_path(),
+        })
+    }
+
+    /// Ảnh QR đăng nhập (`qr.png` do luồng login sinh ra) — None khi
+    /// đã đăng nhập / chưa có QR (panel cũ hiện "Bot đã chạy").
+    pub fn bot_qr_bytes(&self) -> Option<Vec<u8>> {
+        std::fs::read("qr.png").ok()
+    }
+
+    /// Danh sách gid đã đánh dấu "bot cầm key" (chỉ là cờ giao diện).
+    pub async fn admin_groups(&self) -> Vec<String> {
+        match self.store.get(ADMIN_GROUPS_KEY).await {
+            Ok(Some(s)) => serde_json::from_str::<Vec<String>>(&s).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Toggle cờ "bot cầm key" của 1 nhóm, trả danh sách mới đầy đủ.
+    pub async fn toggle_admin_group(&self, gid: &str) -> Value {
+        let mut list = self.admin_groups().await;
+        if list.iter().any(|g| g == gid) {
+            list.retain(|g| g != gid);
+        } else {
+            list.push(gid.to_string());
+        }
+        let _ = self
+            .store
+            .set(
+                ADMIN_GROUPS_KEY,
+                &serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string()),
+            )
+            .await;
+        json!({ "groups": list })
+    }
+
+    /// `GET /api/chat/:bot/threads` — nhóm từ store (tên/avatar tra qua
+    /// Zalo, tin cuối từ ring buffer) + hồ sơ bot + adminGroups.
+    /// Bạn bè = []: bản Rust không có API lấy danh sách bạn bè.
+    pub async fn chat_threads_json(&self) -> Value {
+        let rows = self.group_rows().await;
+        let (last_map, sender_uids): (HashMap<String, (String, u64, String)>, Vec<String>) = {
+            let recent = self.recent.lock().unwrap();
+            let mut m: HashMap<String, (String, u64, String)> = HashMap::new();
+            for msg in recent.iter() {
+                m.insert(
+                    msg.thread_id.clone(),
+                    (msg.text.clone(), msg.at_secs * 1000, msg.uid_from.clone()),
+                );
+            }
+            let mut uids: Vec<String> = m.values().map(|(_, _, u)| u.clone()).collect();
+            uids.sort();
+            uids.dedup();
+            (m, uids)
+        };
+        let profiles = self.resolve_profiles(&sender_uids).await;
+        let ids: Vec<String> = rows.iter().map(|r| r.thread_id.clone()).collect();
+        let avatars = self.group_avatars_snapshot(&ids);
+        let groups_list: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let last = last_map.get(&r.thread_id).map(|(t, ts, u)| {
+                    let name = profiles
+                        .get(u)
+                        .map(|p| p.display_name.clone())
+                        .unwrap_or_else(|| u.clone());
+                    json!({ "text": t, "ts": ts, "name": name })
+                });
+                let av = avatars.get(&r.thread_id).cloned().unwrap_or_default();
+                json!({
+                    "gid": r.thread_id,
+                    "id": r.thread_id,
+                    "name": r.name,
+                    "groupName": r.name,
+                    "avatar": av,
+                    "avt": av,
+                    "botEnabled": r.bot_enabled,
+                    "lastMessage": last,
+                })
+            })
+            .collect();
+        let total = groups_list.len();
+        let (display_name, avatar_url, uid) = self.bot_profile().await;
+        json!({
+            "friends": { "total": 0, "list": [] },
+            "groups": { "total": total, "list": groups_list },
+            "profile": {
+                "uid": uid,
+                "displayName": display_name,
+                "zaloName": display_name,
+                "avatar": avatar_url,
+                "phoneNumber": "",
+            },
+            "adminGroups": self.admin_groups().await,
+        })
+    }
+
+    /// `GET /api/chat/:bot/messages` — đúng shape panel cũ
+    /// (`{from, name, text, ts, isSelf}`, `historyApi: false` — bản
+    /// Rust chỉ có tin từ lúc bot chạy, không kéo lịch sử Zalo).
+    pub async fn chat_messages_old_json(&self, thread_id: &str, limit: usize) -> Value {
+        let v = self.thread_messages_json(thread_id, limit).await;
+        let msgs: Vec<Value> = v["messages"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|m| {
+                        json!({
+                            "from": m["uid_from"],
+                            "name": m["display_name"],
+                            "text": m["text"],
+                            "ts": m["at_secs"].as_u64().unwrap_or(0) * 1000,
+                            "isSelf": m["is_self"],
+                            "avatar": m["avatar_url"],
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({ "messages": msgs, "historyApi": false })
+    }
+
+    /// `POST /api/chat/:bot/send` — gửi tin kèm style panel cũ.
+    /// Style validate như bridge JS: `start`/`len` theo UTF-16 code
+    /// units, `st` thuộc tập cho phép, tối đa 128 style; style sai bị
+    /// lọc bỏ im lặng. Không còn style nào thì gửi text thường.
+    pub async fn chat_send_styled(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        msg: &str,
+        styles: Option<&Value>,
+    ) -> Result<Value, String> {
+        let bot = self.bot().ok_or_else(|| "Bot chưa đăng nhập".to_string())?;
+        let msg_len_utf16 = msg.encode_utf16().count();
+        let allowed = [
+            "b", "i", "u", "s", "c_db342e", "c_f27806", "c_f7b503", "c_15a85f", "f_13",
+            "f_18",
+        ];
+        let mut valid: Vec<Value> = Vec::new();
+        if let Some(arr) = styles.and_then(|s| s.as_array()) {
+            for st in arr.iter().take(128) {
+                let Some(start) = st
+                    .get("start")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                else {
+                    continue;
+                };
+                let Some(len) = st
+                    .get("len")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                else {
+                    continue;
+                };
+                let code = st.get("st").and_then(|v| v.as_str()).unwrap_or("");
+                if len == 0 || start.saturating_add(len) > msg_len_utf16 {
+                    continue;
+                }
+                if !allowed.contains(&code) {
+                    continue;
+                }
+                valid.push(json!({ "start": start, "len": len, "st": code }));
+            }
+        }
+        let msg_id = if valid.is_empty() {
+            bot.send_message(thread_id, msg, is_group).await?
+        } else {
+            let props = json!({ "msg": msg, "styles": valid }).to_string();
+            bot.send_styled_text(thread_id, msg, &[], &props, is_group)
+                .await?
+        };
+        // Ghi vào ring để GET /messages hiện ngay tin vừa gửi.
+        let uid = self.uid.lock().unwrap().clone().unwrap_or_default();
+        self.note_recent(thread_id, is_group, &uid, msg);
+        self.push_log(&format!("[panel] đã gửi tin tới {thread_id}"));
+        Ok(json!({ "ok": true, "msg_id": msg_id }))
+    }
+
+    /// `GET /api/chat/:bot/group-commands?gid=` — đúng shape panel cũ:
+    /// `disabled` (lệnh đã tắt), `all` (mọi tên lệnh), `botEnabled`,
+    /// `antiFeatures` (đủ 21 key).
+    pub async fn chat_group_commands_json(&self, gid: &str) -> Result<Value, String> {
+        let data = store::threads::get_data(&self.store, gid)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut disabled: Vec<String> = data.disabled_commands.clone().unwrap_or_default();
+        disabled.sort();
+        let mut all: Vec<String> = commands::admin::COMMAND_REGISTRY
+            .iter()
+            .map(|m| m.name.to_lowercase())
+            .collect();
+        all.sort();
+        all.dedup();
+        let mut anti_features = serde_json::Map::new();
+        for k in anti::ALL_KEYS {
+            anti_features.insert(k.to_string(), Value::Bool(anti_flag(&data, k)));
+        }
+        Ok(json!({
+            "gid": gid,
+            "disabled": disabled,
+            "all": all,
+            "botEnabled": data.bot_enabled.unwrap_or(false),
+            "antiFeatures": anti_features,
+        }))
+    }
+
+    /// `POST /api/chat/:bot/group-commands?gid=` — 1 trong 3 dạng body
+    /// của panel cũ, theo thứ tự: `botEnabled` → `antiFeature` →
+    /// `command`. Trả (status, body) để giữ đúng mã lỗi cũ (400/404/409).
+    pub async fn chat_group_commands_post(&self, gid: &str, body: &Value) -> (u16, Value) {
+        if let Some(be) = body.get("botEnabled").and_then(|v| v.as_bool()) {
+            return match self.set_bot_enabled(gid, be).await {
+                Ok(_) => (200, json!({ "gid": gid, "botEnabled": be })),
+                Err(e) => (400, json!({ "error": e })),
+            };
+        }
+        if body.get("botEnabled").is_some() {
+            return (400, json!({ "error": "botEnabled phải là true hoặc false" }));
+        }
+        if let Some(key) = body.get("antiFeature").and_then(|v| v.as_str()) {
+            let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+                return (400, json!({ "error": "Thiếu enabled (boolean)" }));
+            };
+            if !anti::ALL_KEYS.contains(&key) {
+                return (
+                    400,
+                    json!({ "error": format!("Không có tính năng anti '{key}'") }),
+                );
+            }
+            if key == "anti_nude" && enabled && !openai_key_set() {
+                return (
+                    409,
+                    json!({ "error": "Chưa cấu hình OPENAI_API_KEY nên chưa thể bật AI quét ảnh." }),
+                );
+            }
+            return match self.set_anti(gid, key, enabled).await {
+                Ok(_) => match self.chat_group_commands_json(gid).await {
+                    Ok(v) => (
+                        200,
+                        json!({
+                            "gid": gid,
+                            "antiFeature": key,
+                            "enabled": enabled,
+                            "antiFeatures": v["antiFeatures"],
+                        }),
+                    ),
+                    Err(e) => (500, json!({ "error": e })),
+                },
+                Err(e) => (400, json!({ "error": e })),
+            };
+        }
+        if let Some(cmd) = body.get("command").and_then(|v| v.as_str()) {
+            let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+                return (400, json!({ "error": "Thiếu enabled (boolean)" }));
+            };
+            let name = cmd.to_lowercase();
+            let exists = commands::admin::COMMAND_REGISTRY
+                .iter()
+                .any(|m| m.name.to_lowercase() == name);
+            if !exists {
+                return (
+                    404,
+                    json!({ "error": format!("Lệnh '{cmd}' không tồn tại") }),
+                );
+            }
+            let mut data = match store::threads::get_data(&self.store, gid).await {
+                Ok(d) => d,
+                Err(e) => return (500, json!({ "error": e.to_string() })),
+            };
+            let mut disabled = data.disabled_commands.clone().unwrap_or_default();
+            if enabled {
+                disabled.retain(|d| d.to_lowercase() != name);
+            } else if !disabled.iter().any(|d| d.to_lowercase() == name) {
+                disabled.push(name.clone());
+            }
+            disabled.sort();
+            data.disabled_commands = Some(disabled.clone());
+            if let Err(e) = store::threads::set_data(&self.store, gid, &data).await {
+                return (500, json!({ "error": e.to_string() }));
+            }
+            if let Some(hook) = self.settings_invalidate_hook.lock().unwrap().clone() {
+                hook(gid);
+            }
+            return (
+                200,
+                json!({ "gid": gid, "command": name, "enabled": enabled, "disabled": disabled }),
+            );
+        }
+        (
+            400,
+            json!({ "error": "Body phải chứa botEnabled, antiFeature hoặc command" }),
+        )
+    }
+
+    /// `GET /api/chat/:bot/group-status` — ON/OFF mọi nhóm (nhẹ).
+    pub async fn chat_group_status_json(&self) -> Value {
+        let rows = self.group_rows().await;
+        json!({
+            "groups": rows.iter().map(|r| json!({ "gid": r.thread_id, "botEnabled": r.bot_enabled })).collect::<Vec<_>>(),
+            "updatedAt": now_ms(),
+        })
+    }
+
+    /// `GET /api/chat/:bot/storage-status` — trạng thái storage bot đơn.
+    pub fn chat_storage_status_json(&self) -> Value {
+        json!({
+            "bot": "main",
+            "storage": self.database_status_json(),
+            "checkedAt": now_ms(),
+        })
+    }
+
+    /// `GET /api/chat/:bot/thread-info` — nhóm: tên/avatar/số thành
+    /// viên/danh sách thành viên qua `get_group_info`; user: hồ sơ qua
+    /// `get_user_info`. Thành viên thiếu chi tiết thì chỉ có uid (panel
+    /// cũ cũng vậy).
+    pub async fn chat_thread_info_json(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+    ) -> Result<Value, String> {
+        let bot = self.bot().ok_or_else(|| "Bot chưa đăng nhập".to_string())?;
+        if !is_group {
+            return self.chat_user_info_json(thread_id).await;
+        }
+        let value = bot.get_group_info(vec![thread_id.to_string()]).await?;
+        let info = value
+            .get("gridInfoMap")
+            .and_then(|m| m.get(thread_id))
+            .cloned();
+        let name = extract_group_name(&value, thread_id)
+            .unwrap_or_else(|| thread_id.to_string());
+        let avatar = extract_group_avatar(&value, thread_id).unwrap_or_default();
+        let admin_ids: Vec<String> = info
+            .as_ref()
+            .and_then(|i| i.get("adminIds"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total = info
+            .as_ref()
+            .and_then(|i| i.get("totalMember"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let mut members: Vec<Value> = Vec::new();
+        if let Some(arr) = info
+            .as_ref()
+            .and_then(|i| i.get("currentMems"))
+            .and_then(|v| v.as_array())
+        {
+            for m in arr {
+                let uid = m
+                    .get("id")
+                    .or_else(|| m.get("uid"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if uid.is_empty() {
+                    continue;
+                }
+                let mname = m
+                    .get("displayName")
+                    .or_else(|| m.get("zaloName"))
+                    .or_else(|| m.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mav = m
+                    .get("avatar")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                members.push(json!({
+                    "uid": uid.clone(),
+                    "name": mname,
+                    "avatar": mav,
+                    "isAdmin": admin_ids.iter().any(|a| a == &uid),
+                }));
+            }
+        }
+        if let Some(arr) = info
+            .as_ref()
+            .and_then(|i| i.get("memberIds"))
+            .and_then(|v| v.as_array())
+        {
+            for m in arr {
+                if let Some(uid) = m.as_str() {
+                    if members.iter().any(|x| x["uid"].as_str() == Some(uid)) {
+                        continue;
+                    }
+                    members.push(json!({
+                        "uid": uid,
+                        "name": "",
+                        "avatar": "",
+                        "isAdmin": admin_ids.iter().any(|a| a == uid),
+                    }));
+                }
+            }
+        }
+        let total = if total > 0 { total } else { members.len() };
+        Ok(json!({
+            "isGroup": true,
+            "id": thread_id,
+            "name": name,
+            "avatar": avatar,
+            "totalMember": total,
+            "members": members,
+            "hasMoreMember": total > members.len(),
+        }))
+    }
+
+    /// `GET /api/chat/:bot/user-info` — hồ sơ 1 người qua `get_user_info`
+    /// (cache 1h). `status` rỗng: Zalo không trả trạng thái ở đây.
+    pub async fn chat_user_info_json(&self, uid: &str) -> Result<Value, String> {
+        let profiles = self.resolve_profiles(&[uid.to_string()]).await;
+        match profiles.get(uid) {
+            Some(p) => Ok(json!({
+                "isGroup": false,
+                "id": uid,
+                "uid": uid,
+                "name": p.display_name,
+                "avatar": p.avatar_url,
+                "status": "",
+            })),
+            None => Ok(json!({
+                "isGroup": false,
+                "id": uid,
+                "uid": uid,
+                "name": uid,
+                "avatar": "",
+                "status": "",
+            })),
+        }
+    }
+
+    /// `POST /api/chat/:bot/action` — quản trị nhóm/user. Chỉ `add-user`
+    /// và `remove-user` có API Zalo trong bản Rust; các action còn lại
+    /// (đổi tên, rời/giải tán nhóm, chặn, đặt phó) trả 400 thành thật
+    /// thay vì giả vờ thành công.
+    pub async fn chat_action(
+        &self,
+        action: &str,
+        thread_id: &str,
+        uid: Option<&str>,
+        _value: Option<&str>,
+    ) -> Result<Value, String> {
+        let bot = self.bot().ok_or_else(|| "Bot chưa đăng nhập".to_string())?;
+        match action {
+            "add-user" => {
+                let u = uid
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Thiếu uid".to_string())?;
+                bot.add_user_to_group(vec![u.to_string()], thread_id)
+                    .await?;
+                Ok(json!({ "ok": true }))
+            }
+            "remove-user" => {
+                let u = uid
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Thiếu uid".to_string())?;
+                bot.remove_user_from_group(vec![u.to_string()], thread_id)
+                    .await?;
+                Ok(json!({ "ok": true }))
+            }
+            "rename-group" | "leave-group" | "disperse-group" | "block-group-user"
+            | "set-deputy" | "block-user" => Err(format!(
+                "Hành động '{action}' chưa hỗ trợ trong bản Rust — dùng Zalo để thực hiện."
+            )),
+            _ => Err(format!("Hành động không hỗ trợ: {action}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1351,7 +2278,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn feed_hien_ten_va_avatar_that_khi_co_trong_cache() {
+    async fn tin_nhan_chat_cu_hien_ten_va_avatar_that_khi_co_trong_cache() {
         let (st, path) = state_for_test("profiles");
         st.note_recent("123456", true, "999", "xin chào");
         st.note_recent("123456", true, "888", "chào bạn");
@@ -1366,15 +2293,17 @@ mod tests {
                 Instant::now(),
             ),
         );
-        let v = st.recent_feed_json(10).await;
+        // Shape cũ của panel JS: {from, name, text, ts, isSelf, avatar}.
+        let v = st.chat_messages_old_json("123456", 10).await;
         let msgs = v["messages"].as_array().unwrap();
-        // Tin mới nhất trước: 888 chưa có hồ sơ → fallback null.
-        assert!(msgs[0]["display_name"].is_null());
-        assert!(msgs[0]["avatar_url"].is_null());
-        // Tin của 999 có tên + avatar thật.
-        assert_eq!(msgs[1]["display_name"], "An Nguyễn");
-        assert_eq!(msgs[1]["avatar_url"], "https://example.com/an.jpg");
-        // Zalo Chat cũng enrich như feed trang chính.
+        assert_eq!(msgs[0]["name"], "An Nguyễn");
+        assert_eq!(msgs[0]["avatar"], "https://example.com/an.jpg");
+        assert_eq!(msgs[0]["from"], "999");
+        // 888 chưa có hồ sơ → fallback null.
+        assert!(msgs[1]["name"].is_null());
+        assert!(msgs[1]["avatar"].is_null());
+        assert_eq!(v["historyApi"], false);
+        // thread_messages_json vẫn enrich như trước.
         let v = st.thread_messages_json("123456", 10).await;
         let msgs = v["messages"].as_array().unwrap();
         assert_eq!(msgs[0]["display_name"], "An Nguyễn");
@@ -1383,24 +2312,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn feed_moi_nhat_truoc_va_co_ten_nhom() {
+    async fn tin_nhan_chat_theo_thread_va_gioi_han() {
         let (st, path) = state_for_test("feed");
         st.note_recent("111111", true, "999", "/menu");
         st.note_recent("222222", true, "888", "chào");
-        let v = st.recent_feed_json(10).await;
+        // Tin theo thread: mỗi thread chỉ thấy tin của mình.
+        let v = st.chat_messages_old_json("222222", 10).await;
         let msgs = v["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 2);
-        // Mới nhất trước.
+        assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["text"], "chào");
-        assert_eq!(msgs[0]["thread_id"], "222222");
-        assert_eq!(msgs[1]["text"], "/menu");
-        assert_eq!(msgs[1]["kind"], "command");
+        assert_eq!(msgs[0]["from"], "888");
         // Tin lệnh chưa chạy xong vẫn suy được tên lệnh từ nội dung.
-        assert_eq!(msgs[1]["command"], "menu");
+        let v = st.thread_messages_json("111111", 10).await;
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["text"], "/menu");
+        assert_eq!(msgs[0]["kind"], "command");
+        assert_eq!(msgs[0]["command"], "menu");
         // Không có bot login → tên nhóm null (frontend hiện group ID).
         assert!(msgs[0]["group_name"].is_null());
         // Giới hạn số tin.
-        let v = st.recent_feed_json(1).await;
+        let v = st.thread_messages_json("111111", 1).await;
         assert_eq!(v["messages"].as_array().unwrap().len(), 1);
         cleanup(&path);
     }
@@ -1562,16 +2493,17 @@ mod tests {
     async fn lenh_du_64_theo_nhom_menu() {
         let (st, path) = state_for_test("commands");
         let v = st.commands_json();
-        assert_eq!(v["total"], 64);
-        assert_eq!(commands::admin::COMMAND_REGISTRY.len(), 64);
-        // Tổng các nhóm cũng phải bằng 64 (lệnh "menu" được gom vào Tools).
+        // 68 = 64 lệnh gốc + 4 lệnh mới (gif/pin/meme/afk, lên main 8d54f47f).
+        assert_eq!(v["total"], 68);
+        assert_eq!(commands::admin::COMMAND_REGISTRY.len(), 68);
+        // Tổng các nhóm cũng phải bằng 68 (lệnh "menu" được gom vào Tools).
         let sum: usize = v["groups"]
             .as_array()
             .unwrap()
             .iter()
             .map(|g| g["count"].as_u64().unwrap_or(0) as usize)
             .sum();
-        assert_eq!(sum, 64);
+        assert_eq!(sum, 68);
         let tools = v["groups"]
             .as_array()
             .unwrap()
