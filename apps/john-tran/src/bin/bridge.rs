@@ -12,8 +12,12 @@ fn binary_path(name: &str) -> std::path::PathBuf {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
     let cand1 = exe_dir.join(name);
     if cand1.exists() { return cand1; }
-    let cand2 = std::path::PathBuf::from(format!("../{}/target/release/{}", name, name));
+    // Thư mục build mặc định nằm ngoài repo (../johntran-target, theo
+    // `.cargo/config.toml`); giữ đường dẫn target/ cũ để tương thích.
+    let cand2 = std::path::PathBuf::from(format!("../johntran-target/release/{}", name));
     if cand2.exists() { return cand2; }
+    let cand3 = std::path::PathBuf::from(format!("../{}/target/release/{}", name, name));
+    if cand3.exists() { return cand3; }
     cand1
 }
 

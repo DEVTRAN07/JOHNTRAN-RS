@@ -3355,7 +3355,7 @@ async fn run_autokick(
 
 /// Đường dẫn binary message-cache: env MESSAGE_CACHE_BIN → cạnh binary
 /// john-tran (Docker build copy kèm, xem Dockerfile) → tên trên PATH
-/// (cargo build --workspace cũng đặt ở target/<profile>/message-cache).
+/// (cargo build --workspace cũng đặt ở ../johntran-target/<profile>/message-cache).
 /// Trả (đường dẫn, có tồn tại cạnh binary không) để log rõ khi thiếu.
 fn resolve_message_cache_bin() -> PathBuf {
     if let Ok(v) = std::env::var("MESSAGE_CACHE_BIN").or_else(|_| std::env::var("JT_MESSAGE_CACHE_BIN")) {

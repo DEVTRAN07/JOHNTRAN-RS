@@ -29,12 +29,16 @@
 //! Biến môi trường:
 //! - `REPO_DIR` — thư mục repo (mặc định: thư mục làm việc hiện tại;
 //!   tham số dòng lệnh đầu tiên cũng được nhận làm repo dir).
-//! - `BOT_BIN` — đường dẫn binary bot (mặc định: `target/release/john-tran`,
-//!   rồi `target/debug/john-tran`, rồi `john-tran` trên PATH).
+//! - `BOT_BIN` — đường dẫn binary bot (mặc định: `../johntran-target/release/john-tran`,
+//!   rồi `../johntran-target/debug/john-tran`, rồi `target/release/john-tran`
+//!   (cũ, để tương thích), rồi `john-tran` trên PATH).
 //! - `BOT_ARGS` — tham số thêm cho bot, tách bằng khoảng trắng.
 //! - `GIT_BIN` (mặc định `git`), `CARGO_BIN` (mặc định `cargo`).
 //! - `SUPERVISOR_PULL_TIMEOUT_SECS` (mặc định 120),
 //!   `SUPERVISOR_BUILD_TIMEOUT_SECS` (mặc định 600).
+//!
+//! Thư mục build mặc định là `../johntran-target` cạnh repo (theo
+//! `.cargo/config.toml` ở gốc repo) để repo không phình to vì `target/`.
 //!
 //! Supervisor đặt `UPDATE_SUPERVISOR=1` cho tiến trình con để lệnh
 //! `/update` của bot được phép chạy (router kiểm tra biến này + `.git`).
@@ -579,10 +583,14 @@ pub async fn do_update(cfg: &SupervisorConfig) -> UpdateOutcome {
 }
 
 /// Build lại bot sau khi pull có thay đổi. Chỉ có ý nghĩa khi bot chạy
-/// bằng binary do cargo build ra trong `<repo>/target` — nếu BOT_BIN
-/// trỏ ra ngoài thì build không đổi được binary đang chạy nên bỏ qua.
+/// bằng binary do cargo build ra trong thư mục target (`../johntran-target`
+/// cạnh repo theo `.cargo/config.toml`, hoặc `target/` cũ trong repo) —
+/// nếu BOT_BIN trỏ ra ngoài thì build không đổi được binary đang chạy
+/// nên bỏ qua.
 pub fn bot_is_cargo_built(cfg: &SupervisorConfig) -> bool {
-    cfg.bot_bin.starts_with(cfg.repo_dir.join("target"))
+    let bin = normalize_lexical(&cfg.bot_bin);
+    bin.starts_with(cargo_target_dir(&cfg.repo_dir))
+        || bin.starts_with(normalize_lexical(&cfg.repo_dir.join("target")))
 }
 
 pub async fn rebuild_bot(cfg: &SupervisorConfig) -> Result<String, String> {
@@ -651,7 +659,7 @@ impl SupervisorConfig {
             let pb = PathBuf::from(p);
             // Tuyệt đối, hoặc tên trần (1 component, vd "john-tran") thì
             // giữ nguyên để PATH resolve; đường dẫn tương đối có `/`
-            // (vd "target/release/john-tran") thì tính từ repo dir.
+            // (vd "../johntran-target/release/john-tran") thì tính từ repo dir.
             if pb.is_absolute() || pb.components().count() <= 1 {
                 pb
             } else {
@@ -675,13 +683,50 @@ impl SupervisorConfig {
     }
 }
 
-/// Tìm binary bot: target/release trước, rồi target/debug, cuối cùng
-/// là `john-tran` trên PATH (khi đó bước build sau pull sẽ bị bỏ qua).
+/// Chuẩn hoá đường dẫn theo từ: bỏ `.`, rút gọn `..` với thành phần
+/// trước đó (không chạm filesystem nên dùng được cả khi thư mục chưa
+/// tồn tại). Dùng để so sánh `BOT_BIN` với thư mục target dù một bên
+/// viết `../johntran-target` còn bên kia viết đường dẫn tuyệt đối.
+fn normalize_lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Thư mục build của cargo: `../johntran-target` cạnh repo (khớp
+/// `.cargo/config.toml` ở gốc repo — repo không còn phình vì `target/`).
+/// Trả đường dẫn đã chuẩn hoá (không còn `..`) để so sánh ổn định.
+pub fn cargo_target_dir(repo_dir: &Path) -> PathBuf {
+    normalize_lexical(&repo_dir.join("../johntran-target"))
+}
+
+/// Tìm binary bot: `../johntran-target/release` trước (theo
+/// `.cargo/config.toml`), rồi `../johntran-target/debug`, rồi
+/// `target/release` / `target/debug` cũ trong repo (tương thích máy cũ),
+/// cuối cùng là `john-tran` trên PATH (khi đó bước build sau pull sẽ bị bỏ qua).
 pub fn resolve_bot_bin(repo_dir: &Path) -> PathBuf {
-    for cand in ["target/release/john-tran", "target/debug/john-tran"] {
-        let p = repo_dir.join(cand);
-        if p.exists() {
-            return p;
+    let target = cargo_target_dir(repo_dir);
+    for cand in [
+        target.join("release/john-tran"),
+        target.join("debug/john-tran"),
+        repo_dir.join("target/release/john-tran"),
+        repo_dir.join("target/debug/john-tran"),
+    ] {
+        if cand.exists() {
+            return cand;
         }
     }
     PathBuf::from("john-tran")
@@ -1346,6 +1391,34 @@ exit 1
         std::fs::write(dbg.join("john-tran"), "").unwrap();
         // Release vẫn được ưu tiên khi cả 2 đều có.
         assert_eq!(resolve_bot_bin(&dir), rel.join("john-tran"));
+        // Thư mục target mới ngoài repo được ưu tiên hơn target/ cũ.
+        let new_rel = cargo_target_dir(&dir).join("release");
+        std::fs::create_dir_all(&new_rel).unwrap();
+        std::fs::write(new_rel.join("john-tran"), "").unwrap();
+        assert_eq!(resolve_bot_bin(&dir), new_rel.join("john-tran"));
+        let new_dbg = cargo_target_dir(&dir).join("debug");
+        std::fs::create_dir_all(&new_dbg).unwrap();
+        std::fs::write(new_dbg.join("john-tran"), "").unwrap();
+        // Release mới vẫn được ưu tiên khi cả release + debug mới đều có.
+        assert_eq!(resolve_bot_bin(&dir), new_rel.join("john-tran"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(cargo_target_dir(&dir));
+    }
+
+    #[test]
+    fn bot_is_cargo_built_nhan_ra_target_ngoai_repo() {
+        let dir = test_dir("cargo-built-new");
+        // Binary trong ../johntran-target (mới) → cargo build ra.
+        let new_bin = cargo_target_dir(&dir).join("release/john-tran");
+        let cfg = test_cfg(&dir, new_bin.to_str().unwrap(), &[], "git", "cargo");
+        assert!(bot_is_cargo_built(&cfg));
+        // Binary trong target/ cũ trong repo → vẫn tính là cargo build ra.
+        let old_bin = dir.join("target/release/john-tran");
+        let cfg = test_cfg(&dir, old_bin.to_str().unwrap(), &[], "git", "cargo");
+        assert!(bot_is_cargo_built(&cfg));
+        // Binary ngoài hẳn (BOT_BIN trỏ ra ngoài) → không build lại.
+        let cfg = test_cfg(&dir, "/opt/bot/john-tran", &[], "git", "cargo");
+        assert!(!bot_is_cargo_built(&cfg));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

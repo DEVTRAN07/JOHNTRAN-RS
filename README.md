@@ -16,8 +16,12 @@ git clone https://github.com/DEVTRAN07/JOHNTRAN-RS.git
 cd JOHNTRAN-RS
 brew install ffmpeg
 cargo build --release -p john-tran
-./target/release/john-tran
+../johntran-target/release/john-tran
 ```
+
+Build ra ngoài repo: cargo đặt binary ở `../johntran-target/` (theo
+`.cargo/config.toml`) nên thư mục repo không phình to vì `target/`.
+Chạy bằng supervisor: `../johntran-target/release/john-tran-supervisor -- ~/JOHNTRAN-RS`.
 
 Lần đầu chạy, bot hỏi đăng nhập. Có 2 cách:
 
