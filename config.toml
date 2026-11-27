@@ -1,4 +1,4 @@
-# Cấu hình bot JOHNTRAN-JS — định dạng TOML (chuyển từ config.yml, giữ nguyên mọi giá trị).
+# Cấu hình bot JOHNTRAN-RS — định dạng TOML (chuyển từ config.yml, giữ nguyên mọi giá trị).
 # Nếu máy đang chạy bằng file config.yml cũ thì bot vẫn đọc được nhờ fallback trong loader:
 # loader thử config.toml trước, không có thì đọc config.yml.
 

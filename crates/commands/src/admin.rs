@@ -479,12 +479,12 @@ pub fn update_start(
     }
     if !git_dir_exists {
         return AdminStep::Reply(
-            "Thư mục bot chưa phải Git clone. Cần clone JOHNTRAN-JS một lần trước khi dùng /update."
+            "Thư mục bot chưa phải Git clone. Cần clone JOHNTRAN-RS một lần trước khi dùng /update."
                 .to_string(),
         );
     }
     AdminStep::RequestUpdateThenExit {
-        ack_text: "🔄 Đã nhận yêu cầu cập nhật JOHNTRAN-JS từ GitHub main. Bot sẽ dừng an toàn, lấy code mới và tự khởi động lại. Dữ liệu đăng nhập và thư mục data được giữ nguyên."
+        ack_text: "🔄 Đã nhận yêu cầu cập nhật JOHNTRAN-RS từ GitHub main. Bot sẽ dừng an toàn, lấy code mới và tự khởi động lại. Dữ liệu đăng nhập và thư mục data được giữ nguyên."
             .to_string(),
         code: UPDATE_EXIT_CODE,
     }

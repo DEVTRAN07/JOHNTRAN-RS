@@ -48,7 +48,7 @@ create table if not exists bot_stats (
 alter table bot_stats enable row level security;
 alter table bot_media_cache enable row level security;
 
--- Backend JOHNTRAN-JS dùng service-role key ở server; không cấp quyền
+-- Backend JOHNTRAN-RS dùng service-role key ở server; không cấp quyền
 -- đọc/ghi cho anon hoặc authenticated client.
 grant usage on schema public to service_role;
 grant all privileges on table

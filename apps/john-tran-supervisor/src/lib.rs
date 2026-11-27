@@ -1,4 +1,4 @@
-//! Supervisor cho bot JOHNTRAN-JS (thuần Rust).
+//! Supervisor cho bot JOHNTRAN-RS (thuần Rust).
 //!
 //! Chạy `john-tran` làm tiến trình con và giám sát mã thoát của nó:
 //! - exit **2** → khởi động lại bot (lệnh `/restart`, listen loop

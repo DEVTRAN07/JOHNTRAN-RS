@@ -199,7 +199,7 @@ pub fn format_update_report(report: &UpdateResult) -> String {
             format!("Lý do: {}", first_n_chars(&report.error, 450))
         };
         return [
-            "❌ CẬP NHẬT JOHNTRAN-JS THẤT BẠI".to_string(),
+            "❌ CẬP NHẬT JOHNTRAN-RS THẤT BẠI".to_string(),
             format!("Phiên bản đang chạy: {new_commit}"),
             reason,
             "Bot giữ nguyên mã nguồn hiện tại.".to_string(),
@@ -209,7 +209,7 @@ pub fn format_update_report(report: &UpdateResult) -> String {
 
     if !report.updated {
         return [
-            "✅ JOHNTRAN-JS ĐÃ Ở BẢN MỚI NHẤT".to_string(),
+            "✅ JOHNTRAN-RS ĐÃ Ở BẢN MỚI NHẤT".to_string(),
             format!("Phiên bản hiện tại: {new_commit}"),
             "Đã đồng bộ với GitHub main, không có commit mới.".to_string(),
         ]
@@ -217,7 +217,7 @@ pub fn format_update_report(report: &UpdateResult) -> String {
     }
 
     [
-        "✅ CẬP NHẬT JOHNTRAN-JS THÀNH CÔNG".to_string(),
+        "✅ CẬP NHẬT JOHNTRAN-RS THÀNH CÔNG".to_string(),
         format!("Phiên bản cũ: {old_commit}"),
         format!("Phiên bản mới: {new_commit}"),
         format!("Số file thay đổi: {}", report.changed_files),
@@ -360,7 +360,7 @@ mod tests {
         let r = sample_result();
         assert_eq!(
             format_update_report(&r),
-            "✅ CẬP NHẬT JOHNTRAN-JS THÀNH CÔNG\n\
+            "✅ CẬP NHẬT JOHNTRAN-RS THÀNH CÔNG\n\
              Phiên bản cũ: aaaaaaa\n\
              Phiên bản mới: bbbbbbb\n\
              Số file thay đổi: 3\n\
@@ -374,7 +374,7 @@ mod tests {
         r.updated = false;
         assert_eq!(
             format_update_report(&r),
-            "✅ JOHNTRAN-JS ĐÃ Ở BẢN MỚI NHẤT\n\
+            "✅ JOHNTRAN-RS ĐÃ Ở BẢN MỚI NHẤT\n\
              Phiên bản hiện tại: bbbbbbb\n\
              Đã đồng bộ với GitHub main, không có commit mới."
         );
@@ -388,7 +388,7 @@ mod tests {
         r.error = "git pull thất bại".to_string();
         assert_eq!(
             format_update_report(&r),
-            "❌ CẬP NHẬT JOHNTRAN-JS THẤT BẠI\n\
+            "❌ CẬP NHẬT JOHNTRAN-RS THẤT BẠI\n\
              Phiên bản đang chạy: bbbbbbb\n\
              Lý do: git pull thất bại\n\
              Bot giữ nguyên mã nguồn hiện tại."
@@ -402,7 +402,7 @@ mod tests {
         r.error = String::new();
         assert_eq!(
             format_update_report(&r),
-            "❌ CẬP NHẬT JOHNTRAN-JS THẤT BẠI\n\
+            "❌ CẬP NHẬT JOHNTRAN-RS THẤT BẠI\n\
              Phiên bản đang chạy: bbbbbbb\n\
              Updater không hoàn tất.\n\
              Bot giữ nguyên mã nguồn hiện tại."

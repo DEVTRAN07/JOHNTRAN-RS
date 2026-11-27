@@ -12,8 +12,8 @@ Người dùng nhắn lệnh trong nhóm Zalo, bot trả lời ngay.
 Cần có trước: Rust (cài bằng `rustup`), `ffmpeg`, Xcode Command Line Tools.
 
 ```bash
-git clone https://github.com/DEVTRAN07/JOHNTRAN-JS.git
-cd JOHNTRAN-JS
+git clone https://github.com/DEVTRAN07/JOHNTRAN-RS.git
+cd JOHNTRAN-RS
 brew install ffmpeg
 cargo build --release -p john-tran
 ./target/release/john-tran

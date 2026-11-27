@@ -1,4 +1,4 @@
-//! Binary supervisor cho JOHNTRAN-JS — logic nằm trong lib (xem docs ở đó).
+//! Binary supervisor cho JOHNTRAN-RS — logic nằm trong lib (xem docs ở đó).
 //!
 //! Cách chạy:
 //!   cargo run -p john-tran-supervisor -- /path/to/repo

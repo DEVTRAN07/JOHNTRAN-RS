@@ -12,7 +12,7 @@
 //! Thẻ Canvas — trạng thái renderer Rust (`canvas::render_png`):
 //! - `menu` — spec JSON đã đúng shape thiết kế MỚI (`core/canvas/menu.js`:
 //!   theme Aurora `brandTheme`, nền ảnh photo, lưới 10 thẻ danh mục, header
-//!   JOHNTRAN-JS + đồng hồ, footer avatar + "N DANH MỤC · M LỆNH"). Nhưng
+//!   JOHNTRAN-RS + đồng hồ, footer avatar + "N DANH MỤC · M LỆNH"). Nhưng
 //!   `render_menu_grid` trong `canvas` hiện vẫn vẽ theo layout CŨ (lưới
 //!   lệnh, theme vàng `default_palette`) — worker Canvas phải port lại theo
 //!   `core/canvas/menu.js` mới; việc của file này chỉ là build đúng spec.
@@ -453,7 +453,7 @@ pub fn resolve_menu_slug(slug_or_name: &str) -> String {
 
 /// Bảng 11 nhóm menu — port `MENU_GROUPS` trong `core/runtime/folderMenu.js`
 /// (thiết kế menu mới: lưới thẻ danh mục trên nền ảnh Aurora, header
-/// JOHNTRAN-JS + "DANH SÁCH TÍNH NĂNG" + đồng hồ, footer avatar người gọi).
+/// JOHNTRAN-RS + "DANH SÁCH TÍNH NĂNG" + đồng hồ, footer avatar người gọi).
 /// Mỗi mục: (tên hiển thị, slug, icon, mô tả).
 pub const MENU_GROUPS: &[(&str, &str, &str, &str)] = &[
     ("Info", "info", "💡", "Thông tin tài khoản & hướng dẫn"),

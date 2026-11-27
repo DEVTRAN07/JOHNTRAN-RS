@@ -25,7 +25,7 @@ pub const LYRIC_ROLE: u8 = 0;
 pub const LYRIC_COOLDOWN_SECS: u64 = 5;
 
 const LRCLIB_SEARCH_API: &str = "https://lrclib.net/api/search";
-const LRCLIB_UA: &str = "JOHNTRAN-JS/2.1.0 (lyrics lookup)";
+const LRCLIB_UA: &str = "JOHNTRAN-RS/2.1.0 (lyrics lookup)";
 const LRCLIB_TIMEOUT: Duration = Duration::from_secs(15);
 /// Số lần thử lại khi gọi LRCLIB lỗi (JS: retries 2 → tổng 3 lần gọi).
 const LRCLIB_RETRIES: usize = 2;

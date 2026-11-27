@@ -53,7 +53,7 @@ pub const DOWNLOAD_TIMEOUT_MS: u64 = 8_500;
 /// Sau khi tải lỗi, không thử lại trong 60s (JS `FAILURE_RETRY_MS`).
 pub const FAILURE_RETRY_MS: u64 = 60_000;
 /// User-Agent tải ảnh (JS `getBuffer` headers).
-pub const DOWNLOAD_USER_AGENT: &str = "Mozilla/5.0 JOHNTRAN-JS Canvas";
+pub const DOWNLOAD_USER_AGENT: &str = "Mozilla/5.0 JOHNTRAN-RS Canvas";
 
 /// 1 mục nền kèm cờ đang chọn (JS `getCurrent().backgrounds`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

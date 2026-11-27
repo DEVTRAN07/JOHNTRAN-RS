@@ -2,7 +2,7 @@
 name = "john-tran-supervisor"
 version = "1.2.0"
 edition = "2021"
-description = "Supervisor cho bot JOHNTRAN-JS: chay john-tran lam tien trinh con, restart theo exit code, git pull + build lai khi /update"
+description = "Supervisor cho bot JOHNTRAN-RS: chay john-tran lam tien trinh con, restart theo exit code, git pull + build lai khi /update"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "signal", "time"] }

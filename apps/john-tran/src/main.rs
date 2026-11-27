@@ -320,12 +320,12 @@ fn version_newer(remote: &str, current: &str) -> bool {
 }
 
 /// Kiểm tra version mới như JS printBanner, nhưng ở repo Rust thì đọc
-/// `apps/john-tran/Cargo.toml` trên nhánh main của JOHNTRAN-JS.
+/// `apps/john-tran/Cargo.toml` trên nhánh main của JOHNTRAN-RS.
 /// Chạy nền sau banner, timeout 10s, lỗi/mất mạng thì im lặng —
 /// không bao giờ làm crash bot hay chậm khởi động.
 async fn check_new_version() {
     let current = env!("CARGO_PKG_VERSION");
-    let url = "https://raw.githubusercontent.com/DEVTRAN07/JOHNTRAN-JS/main/apps/john-tran/Cargo.toml";
+    let url = "https://raw.githubusercontent.com/DEVTRAN07/JOHNTRAN-RS/main/apps/john-tran/Cargo.toml";
     let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()

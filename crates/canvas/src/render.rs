@@ -947,13 +947,13 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
     let text = pal.ink;
     let muted = pal.mute;
 
-    // Header: icon bot + JOHNTRAN-JS / DANH SÁCH TÍNH NĂNG; đồng hồ phải.
+    // Header: icon bot + JOHNTRAN-RS / DANH SÁCH TÍNH NĂNG; đồng hồ phải.
     let icon_r = s(22.0);
     draw_bot_icon(&mut pm, &fonts, pad + icon_r, y + icon_r, icon_r);
     draw_text_shadowed(
         &mut pm,
         &fonts,
-        "JOHNTRAN-JS",
+        "JOHNTRAN-RS",
         pad + s(54.0),
         y + s(15.0),
         s(22.0),
@@ -1391,7 +1391,7 @@ fn render_folder_card(spec: &Value) -> Pixmap {
     let right_footer = get_str(spec, "footer")
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .unwrap_or_else(|| format!("JOHNTRAN-JS · v{version}"));
+        .unwrap_or_else(|| format!("JOHNTRAN-RS · v{version}"));
     let rw = measure_text(&fonts, &right_footer, s(10.0), false);
     draw_text(
         &mut pm,
@@ -1889,7 +1889,7 @@ fn render_vip_card(spec: &Value) -> Pixmap {
         y += rh + s(12.0);
     }
     // Footer phải, mono nhỏ.
-    let footer = get_str(spec, "footer").unwrap_or("JOHNTRAN-JS");
+    let footer = get_str(spec, "footer").unwrap_or("JOHNTRAN-RS");
     let fw = measure_text(&fonts, footer, s(8.5), false);
     draw_text(
         &mut pm,
@@ -2002,7 +2002,7 @@ fn render_card(spec: &Value) -> Pixmap {
         }
         y += sh + s(12.0);
     }
-    let footer = get_str(spec, "footer").unwrap_or("JOHNTRAN-JS");
+    let footer = get_str(spec, "footer").unwrap_or("JOHNTRAN-RS");
     let fw = measure_text(&fonts, footer, s(9.0), false);
     draw_text(
         &mut pm,
@@ -2914,7 +2914,7 @@ fn render_welcome_card(spec: &Value) -> Pixmap {
         let margin = s(32.0);
         let brand_x = margin + s(38.0);
         draw_people_icon(&mut pm, margin + s(15.0), s(39.0), s(25.0), &accent);
-        draw_text(&mut pm, &fonts, "JOHNTRAN-JS", brand_x, s(36.0), s(22.0), true, &text);
+        draw_text(&mut pm, &fonts, "JOHNTRAN-RS", brand_x, s(36.0), s(22.0), true, &text);
         draw_text(
             &mut pm,
             &fonts,
@@ -3482,7 +3482,7 @@ fn render_status(spec: &Value) -> Pixmap {
     } else {
         draw_bot_icon(&mut pm, &fonts, pad + icon_r, s(22.0) + icon_r, icon_r);
     }
-    draw_text_shadowed(&mut pm, &fonts, "JOHNTRAN-JS", pad + s(54.0), s(37.0), s(22.0), true, &text);
+    draw_text_shadowed(&mut pm, &fonts, "JOHNTRAN-RS", pad + s(54.0), s(37.0), s(22.0), true, &text);
     draw_text(
         &mut pm,
         &fonts,
@@ -6604,7 +6604,7 @@ mod tests {
                 {"icon": "◆", "label": "Hạng", "lines": ["VIP 1 — Hết hạn 30/12/2026"]},
                 {"icon": "♪", "label": "Nhạc", "lines": ["Không giới hạn lượt tải"]}
             ],
-            "footer": "JOHNTRAN-JS"
+            "footer": "JOHNTRAN-RS"
         });
         let png = dispatch(&spec).expect("vip");
         assert!(!png.is_empty());
@@ -6699,7 +6699,7 @@ mod tests {
             "sections": [
                 {"title": "Trạng thái", "lines": ["Anti spam: BẬT", "Anti link: TẮT"]}
             ],
-            "footer": "JOHNTRAN-JS"
+            "footer": "JOHNTRAN-RS"
         });
         let png = dispatch(&spec).expect("card");
         assert!(!png.is_empty());
