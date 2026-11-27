@@ -2,8 +2,11 @@
 //   1. Mở WebSocket listen, nhận ListenerEvent.
 //   2. Dedup theo msgId (cap 5000 + hết hạn 30 phút); chỉ dùng cliMsgId
 //      khi thiếu ID máy chủ.
-//   3. Replay old_messages: chỉ log, không thực thi lại lệnh cũ
-//      (bản cũ cũng chỉ log; lọc theo timestamp là phase sau).
+//   3. Replay old_messages: KHÔNG thực thi lại lệnh cũ (bản cũ cũng
+//      chỉ log) — gộp tin nhóm trong ngày từ 00:00 vào bảng đếm
+//      topchat (backfill lịch sử, xem `ingest_topchat_history`),
+//      kèm dấu coverage `topchatHistory*` để nhãn `/topchat` hiện
+//      "ĐÃ QUÉT LỊCH SỬ TỪ 00:00" khi quét đủ.
 //   4. Watchdog: nếu quá 30 phút không có event thì cảnh báo
 //      (nhóm im lặng là bình thường, chỉ để phát hiện half-open).
 //      Sơ đồ ghi watchdog 30s — bản cũ dùng 30 phút vì nhóm im lặng
@@ -41,7 +44,9 @@ use commands::eventcmds::{
     autokick_warn_text, AutoKickConfig, AutoKickEventAction,
 };
 use commands::metrics::{
-    flush_topchat_to_store, is_countable_topchat_message, shared_metrics,
+    flush_topchat_to_store, inspect_history_page, is_countable_topchat_message,
+    is_history_coverage_complete, shared_metrics, TopchatHistoryMark,
+    TOPCHAT_DEFAULT_MAX_HISTORY_PAGES, TOPCHAT_HISTORY_VERSION,
 };
 use commands::syscmds::{
     extract_group_name, make_personal_message, vietnam_date_key_now, welcome_card_spec, CacheStat,
@@ -1262,6 +1267,351 @@ fn topchat_flush_ms() -> u64 {
 // (Flush đếm topchat: xem `commands::metrics::flush_topchat_to_store` —
 // listen gọi hàm public đó ở tick flush, router gọi trước khi đọc ở arm
 // `"topchat"`.)
+
+/// Số trang lịch sử tối đa cho 1 đợt đồng bộ topchat — khớp JS
+/// `maxHistoryPages()` trong `core/topchat/wsBackfill.js` (mặc định
+/// 120, env `JT_TOPCHAT_MAX_HISTORY_PAGES` ghi đè, kẹp 1–500).
+fn topchat_max_history_pages() -> u64 {
+    std::env::var("JT_TOPCHAT_MAX_HISTORY_PAGES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|n| n.clamp(1, 500))
+        .unwrap_or(TOPCHAT_DEFAULT_MAX_HISTORY_PAGES)
+}
+
+/// Trạng thái đợt đồng bộ lịch sử topchat trong ngày (chỉ sống trong
+/// bộ nhớ — restart bot thì đợt mới bắt đầu lại từ trang 1, đúng như
+/// JS: `topchatHistorySync` trong `core/listen.js` cũng chỉ sống trong
+/// tiến trình). `pages`: số trang `old_messages` đã xử lý trong ngày;
+/// `groups`: các nhóm đã thấy trong các trang đó — khi 1 trang chứng
+/// minh đã quét đủ tới 00:00 thì TẤT CẢ nhóm này được đánh dấu đủ
+/// (như JS `markHistoryCoverage([...state.groups], ...)`), không chỉ
+/// nhóm trong trang cuối.
+#[derive(Default)]
+struct TopchatHistorySync {
+    date: String,
+    pages: u64,
+    groups: HashSet<String>,
+}
+
+/// Trích các row tin nhóm từ payload `OldMessages` (cmd 511 sub 1):
+/// server trả `{groupMsgs: [...]}` (như batch `GroupMessage` 521).
+/// Chỉ lấy `groupMsgs` — `msgs` (cmd 510, tin riêng) không thuộc
+/// topchat nhóm. Payload đã là mảng thì dùng trực tiếp (phòng hờ
+/// dạng decode khác nhau giữa các bản zalo-rs).
+fn old_message_group_rows(payload: &Value) -> Vec<Value> {
+    if let Some(rows) = payload.get("groupMsgs").and_then(|v| v.as_array()) {
+        return rows.clone();
+    }
+    if let Some(rows) = payload
+        .pointer("/data/groupMsgs")
+        .and_then(|v| v.as_array())
+    {
+        return rows.clone();
+    }
+    if let Some(rows) = payload.as_array() {
+        return rows.clone();
+    }
+    Vec::new()
+}
+
+/// ID tin của 1 row lịch sử — ưu tiên cliMsgId rồi msgId (như JS
+/// `rememberMessage`: `cliMsgId || msgId`); số hay chuỗi đều nhận.
+fn history_row_id(data: &Value) -> Option<String> {
+    let id_str = |v: &Value| match v {
+        Value::String(s) if !s.is_empty() && s != "0" => Some(s.clone()),
+        Value::Number(n) if n.as_u64().is_some_and(|n| n != 0) => Some(n.to_string()),
+        _ => None,
+    };
+    data.get("content")
+        .and_then(|c| c.get("cliMsgId"))
+        .and_then(id_str)
+        .or_else(|| data.get("cliMsgId").and_then(id_str))
+        .or_else(|| {
+            data.get("content")
+                .and_then(|c| c.get("msgId"))
+                .and_then(id_str)
+        })
+        .or_else(|| data.get("msgId").and_then(id_str))
+}
+
+/// Cursor phân trang của 1 row lịch sử — port JS
+/// `inspectGroupHistoryPage`: `actionId || msgId`.
+fn history_row_cursor(data: &Value) -> String {
+    let cursor_str = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    let action = data
+        .get("actionId")
+        .map(cursor_str)
+        .unwrap_or_default();
+    if !action.is_empty() {
+        return action;
+    }
+    data.get("msgId").map(cursor_str).unwrap_or_default()
+}
+
+/// Gộp 1 trang lịch sử `old_messages` vào bảng đếm topchat — port
+/// `recordHistoryMessages` + `ingestTopchatHistoryPage` của JS
+/// (`plugins/events/topchatCounter.js`, `core/listen.js`).
+///
+/// Chạy trong task riêng (caller spawn): đọc `ThreadData` theo nhóm
+/// (để bỏ qua tin đã đếm — `topchat_seen_message_ids`), gom đếm
+/// theo đúng luật countable realtime (`is_countable_topchat_message`
+/// + prefix riêng của nhóm), rồi đẩy delta vào `TopchatPending`
+/// qua `note_history` — tick flush 2.5s ghi vào store như đếm
+/// realtime (1 writer duy nhất, không thêm đường ghi song song).
+/// Lệnh cũ trong trang lịch sử KHÔNG được thực thi lại (như JS:
+/// `old_messages` chỉ vào counter, `handleIncoming` replay bỏ qua
+/// lệnh — ở Rust, hàm này không chạm router).
+///
+/// Giới hạn đã biết (ghi rõ, không giấu): zalo-rs pin hiện tại không
+/// có API gửi `requestOldMessages` (cmd 511) như JS, nên Rust chỉ
+/// gộp được các trang do server tự đẩy lúc (re)connect — không tự
+/// phân trang ngược tới 00:00. Vì vậy 1 trang chỉ được đánh dấu
+/// `complete=true` khi chính nó chứng minh đã quét đủ
+/// (`day-boundary-reached` / `history-exhausted` theo đúng luật
+/// `inspect_history_page` của JS); trang còn dở thì chỉ gộp đếm,
+/// nhãn vẫn "ĐANG ĐỒNG BỘ LỊCH SỬ" cho tới khi có trang đủ.
+async fn ingest_topchat_history(
+    payload: Value,
+    router: &Router,
+    settings: &SettingsCache,
+    pending: &Arc<Mutex<commands::metrics::TopchatPending>>,
+    bot_uid: &str,
+    sync: &Arc<Mutex<TopchatHistorySync>>,
+) {
+    let rows = old_message_group_rows(&payload);
+    if rows.is_empty() {
+        println!("[topchat] backfill old_messages: trang rỗng, bỏ qua");
+        return;
+    }
+    let today = vietnam_date_key_now();
+    let max_pages = topchat_max_history_pages();
+
+    // Chuẩn hóa từng row về dạng event đã wrap như tin realtime
+    // (`{threadId, isSelf, data: row}`) để tái dùng
+    // `parse_message_event` / `message_timestamp_ms` /
+    // `has_topchat_content` — row gốc là object phẳng (`idTo`,
+    // `uidFrom`, `content`, `ts`, ...), có thể đã bọc `data`.
+    struct HistoryRow {
+        thread_id: String,
+        uid: String,
+        text: String,
+        ts_ms: Option<u64>,
+        msg_id: Option<String>,
+        cursor: String,
+        wrapped: Value,
+    }
+    let mut parsed: Vec<HistoryRow> = Vec::new();
+    for row in &rows {
+        let data = match row.get("data") {
+            Some(Value::Object(_)) => row.get("data").unwrap().clone(),
+            _ => row.clone(),
+        };
+        // Thu hồi (deleteMsg) không phải tin nhắn mới — bỏ qua như
+        // `expand_group_messages` giữ lại dạng recall cho anti (ở đây
+        // chỉ đếm topchat nên bỏ hẳn).
+        if data
+            .get("content")
+            .and_then(|c| c.get("deleteMsg"))
+            .is_some()
+        {
+            continue;
+        }
+        let wrapped = serde_json::json!({
+            "threadId": data.get("idTo").cloned().unwrap_or(Value::Null),
+            "isSelf": false,
+            "data": data,
+        });
+        let Some((thread_id, uid_from, text, _is_group, cli_msg_id)) =
+            parse_message_event(&ListenerEvent::GroupMessage(wrapped.clone()))
+        else {
+            continue;
+        };
+        if thread_id.is_empty() {
+            continue;
+        }
+        // uidFrom "0" là chính tài khoản bot (JS: GroupMessage chuẩn
+        // hóa "0" -> UID thật; tin self vẫn đếm như mọi thành viên).
+        let uid = if uid_from.is_empty() || uid_from == "0" {
+            bot_uid.to_string()
+        } else {
+            uid_from
+        };
+        if uid.is_empty() {
+            continue;
+        }
+        let data_ref = wrapped.get("data").unwrap_or(&wrapped);
+        let msg_id = cli_msg_id.or_else(|| history_row_id(data_ref));
+        parsed.push(HistoryRow {
+            thread_id,
+            uid,
+            text,
+            ts_ms: message_timestamp_ms(&wrapped),
+            msg_id,
+            cursor: history_row_cursor(data_ref),
+            wrapped,
+        });
+    }
+    if parsed.is_empty() {
+        println!(
+            "[topchat] backfill old_messages: {} row nhưng không có tin nhóm nào parse được, bỏ qua",
+            rows.len()
+        );
+        return;
+    }
+
+    // Kiểm tra trang (luật JS — xét toàn bộ trang, không theo nhóm):
+    // tin cũ nhất chạm 00:00 hoặc trang < 50 tin mới tính là quét đủ.
+    let inspect_rows: Vec<(u64, String)> = parsed
+        .iter()
+        .map(|r| (r.ts_ms.unwrap_or(0), r.cursor.clone()))
+        .collect();
+    // Số trang đã xử lý trong ngày (reset khi sang ngày mới).
+    let page_number = {
+        let mut state = sync.lock().unwrap();
+        if state.date != today {
+            state.date = today.clone();
+            state.pages = 0;
+            state.groups.clear();
+        }
+        state.pages + 1
+    };
+    let inspection = inspect_history_page(&inspect_rows, parsed.len(), &today, page_number, max_pages);
+
+    // Gom đếm theo nhóm: bỏ tin trùng (đã đếm — seen-ids bền vững),
+    // bỏ tin ngoài ngày VN (lịch sử bắt buộc có timestamp trong ngày
+    // — khác realtime được fallback "vừa nhận"), bỏ tin lệnh.
+    let mut by_group: HashMap<String, Vec<&HistoryRow>> = HashMap::new();
+    for row in &parsed {
+        by_group.entry(row.thread_id.clone()).or_default().push(row);
+    }
+    let mut total_added = 0usize;
+    let mut mark_groups: Vec<String> = Vec::new();
+    {
+        let mut state = sync.lock().unwrap();
+        for thread_id in by_group.keys() {
+            state.groups.insert(thread_id.clone());
+        }
+        if !inspection.continue_next {
+            // Trang dừng đợt -> đánh dấu TẤT CẢ nhóm đã thấy trong đợt
+            // (như JS markHistoryCoverage([...state.groups])).
+            mark_groups = state.groups.iter().cloned().collect();
+        }
+        state.pages = page_number;
+    }
+    let mark = if inspection.continue_next {
+        None
+    } else {
+        Some(TopchatHistoryMark {
+            date: today.clone(),
+            complete: is_history_coverage_complete(&inspection.reason),
+            version: TOPCHAT_HISTORY_VERSION,
+            pages: page_number,
+            reason: inspection.reason.clone(),
+        })
+    };
+
+    // Gom đếm theo nhóm trước (phần async: đọc settings + store),
+    // rồi mới khóa pending 1 lần để đẩy tất cả — KHÔNG giữ std
+    // MutexGuard qua `.await` (sẽ chặn thread khác).
+    struct GroupBackfill {
+        thread_id: String,
+        counts: HashMap<String, u64>,
+        new_ids: Vec<String>,
+        mark: Option<TopchatHistoryMark>,
+    }
+    let mut results: Vec<GroupBackfill> = Vec::new();
+    for (thread_id, group_rows) in &by_group {
+        let group_settings = settings.get(router, thread_id).await;
+        let prefix = group_settings.prefix.as_str();
+        // Seen-ids bền vững của nhóm (chỉ tính khi đúng ngày hôm nay;
+        // ngày lưu khác hôm nay nghĩa là seen-ids của hôm qua — flush
+        // sẽ reset qua rollover, ở đây coi như rỗng).
+        let stored_seen: HashSet<String> = match router.thread_store.get_data(thread_id).await {
+            Ok(data) if data.topchat_date.as_deref() == Some(today.as_str()) => data
+                .topchat_seen_message_ids
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            Ok(_) => HashSet::new(),
+            Err(e) => {
+                println!(
+                    "[topchat] backfill: đọc dữ liệu nhóm {thread_id} lỗi: {e} — vẫn gộp đếm, bỏ qua dedup bền vững"
+                );
+                HashSet::new()
+            }
+        };
+        let mut batch_seen: HashSet<String> = HashSet::new();
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        let mut new_ids: Vec<String> = Vec::new();
+        for row in group_rows {
+            // Tin không có timestamp không chứng minh được là tin hôm
+            // nay -> không đếm (JS history dùng receivedAt=0 nên bắt
+            // buộc phải có timestamp trong ngày).
+            let Some(ts_ms) = row.ts_ms else { continue };
+            if let Some(id) = &row.msg_id {
+                if stored_seen.contains(id) || !batch_seen.insert(id.clone()) {
+                    continue;
+                }
+            }
+            let countable = is_countable_topchat_message(
+                &row.text,
+                prefix,
+                &row.uid,
+                Some(ts_ms),
+                has_topchat_content(&row.wrapped, &row.text),
+                &today,
+            );
+            if !countable {
+                continue;
+            }
+            *counts.entry(row.uid.clone()).or_insert(0) += 1;
+            total_added += 1;
+            if let Some(id) = &row.msg_id {
+                new_ids.push(id.clone());
+            }
+        }
+        let group_mark = if mark_groups.contains(thread_id) {
+            mark.clone()
+        } else {
+            None
+        };
+        results.push(GroupBackfill {
+            thread_id: thread_id.clone(),
+            counts,
+            new_ids,
+            mark: group_mark,
+        });
+    }
+    // Nhóm đã thấy ở trang trước nhưng không có trong trang này vẫn
+    // phải nhận dấu coverage (đợt đã dừng) — note_history chỉ-dấu
+    // (không đếm) để flush persist dấu cho nhóm đó.
+    for thread_id in &mark_groups {
+        if !by_group.contains_key(thread_id) {
+            results.push(GroupBackfill {
+                thread_id: thread_id.clone(),
+                counts: HashMap::new(),
+                new_ids: Vec::new(),
+                mark: mark.clone(),
+            });
+        }
+    }
+    {
+        let mut pending_guard = pending.lock().unwrap();
+        for r in results {
+            pending_guard.note_history(&r.thread_id, &today, r.counts, r.new_ids, r.mark);
+        }
+    }
+    println!(
+        "[topchat] backfill old_messages: +{total_added} tin, {} nhóm, trang {page_number}, lý do {}",
+        by_group.len(),
+        inspection.reason
+    );
+}
 
 
 // ---------------------------------------------------------------------------
@@ -2957,6 +3307,10 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     // xem `Router::topchat_pending`). Sống qua reconnect (lấy 1 lần
     // ở đây, Router giữ Arc gốc).
     let topchat_pending = router.topchat_pending();
+    // Trạng thái đợt đồng bộ lịch sử topchat trong ngày (xem
+    // `TopchatHistorySync`): sống qua reconnect, reset khi sang ngày
+    // mới — dùng chung cho mọi task ingestion `old_messages`.
+    let topchat_history_sync = Arc::new(Mutex::new(TopchatHistorySync::default()));
     let mut workers: HashMap<String, mpsc::UnboundedSender<Job>> = HashMap::new();
     let mut last_seen: HashMap<String, Instant> = HashMap::new();
     let settings = Arc::new(SettingsCache::new(cfg.prefix.clone()));
@@ -3298,6 +3652,17 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     ListenerEvent::Message(v) | ListenerEvent::GroupMessage(v) => v,
                                     _ => continue,
                                 };
+                                // ID máy chủ của tin (dùng cho Job + seen-ids
+                                // topchat): rút sớm để điểm đếm topchat ở
+                                // dưới dùng chung (cliMsgId trước, msgId sau).
+                                let raw_msg_id = raw
+                                    .pointer("/data/msgId")
+                                    .or_else(|| raw.get("msgId"))
+                                    .and_then(|v| {
+                                        v.as_str()
+                                            .map(|s| s.to_string())
+                                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                    });
                                 let is_self = is_self_message(raw, &uid_from, &bot.uid);
                                 if is_self && (uid_from == "0" || uid_from.is_empty()) {
                                     uid_from = bot.uid.clone();
@@ -3415,7 +3780,20 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     let mut pending = topchat_pending.lock().unwrap();
                                     pending.note_event(&thread_id, is_self, message_type_of(raw));
                                     if countable {
-                                        pending.note_message(&thread_id, &uid_from, &today);
+                                        // Ghi cả ID tin (cliMsgId trước,
+                                        // msgId sau — cùng thứ tự ưu tiên
+                                        // với backfill lịch sử) để flush
+                                        // lưu vào `topchat_seen_message_ids`:
+                                        // replay `old_messages` sau đó sẽ
+                                        // không đếm trùng tin này.
+                                        pending.note_message(
+                                            &thread_id,
+                                            &uid_from,
+                                            &today,
+                                            cli_msg_id
+                                                .as_deref()
+                                                .or(raw_msg_id.as_deref()),
+                                        );
                                     } else {
                                         pending.note_rejected();
                                     }
@@ -3573,14 +3951,6 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                 // event thô (parseQuote + extractMentions của
                                 // JS: commands::parse_event_fields).
                                 let event_fields: EventFields = commands::parse_event_fields(raw, &text);
-                                let raw_msg_id = raw
-                                    .pointer("/data/msgId")
-                                    .or_else(|| raw.get("msgId"))
-                                    .and_then(|v| {
-                                        v.as_str()
-                                            .map(|s| s.to_string())
-                                            .or_else(|| v.as_u64().map(|n| n.to_string()))
-                                    });
                                 let sender_name = raw
                                     .pointer("/data/dName")
                                     .or_else(|| raw.get("dName"))
@@ -3623,8 +3993,28 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                         }
                         ListenerEvent::OldMessages(v) => {
                             got_event = true;
-                            // Backfill: chỉ log, không thực thi lại lệnh cũ.
-                            println!("[listen] old_messages: {}", v.to_string().chars().take(200).collect::<String>());
+                            // Backfill lịch sử topchat: gộp tin nhóm
+                            // trong ngày từ 00:00 vào bảng đếm (xem
+                            // `ingest_topchat_history`). KHÔNG thực thi
+                            // lại lệnh cũ — chỉ đếm. Chạy trong task
+                            // riêng để vòng nhận event không chờ đọc
+                            // store theo nhóm.
+                            let router_h = router.clone();
+                            let settings_h = settings.clone();
+                            let pending_h = topchat_pending.clone();
+                            let bot_uid_h = bot.uid.clone();
+                            let sync_h = topchat_history_sync.clone();
+                            tokio::spawn(async move {
+                                ingest_topchat_history(
+                                    v,
+                                    &router_h,
+                                    &settings_h,
+                                    &pending_h,
+                                    &bot_uid_h,
+                                    &sync_h,
+                                )
+                                .await;
+                            });
                         }
                         _ => {}
                     }

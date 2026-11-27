@@ -1616,11 +1616,14 @@ impl Router {
                     .lock()
                     .unwrap()
                     .snapshot_diagnostics();
-                let mut state = commands::metrics::build_topchat_state_with(
-                    &data,
-                    commands::syscmds::TopchatHistory::default(),
-                    diagnostics,
-                );
+                // Lịch sử đọc từ ThreadData đã persist (pipeline
+                // backfill `old_messages` ghi `topchat_history_*` qua
+                // flush — xem `metrics::apply_history_mark`); KHÔNG
+                // truyền `TopchatHistory::default()` nữa (đó là lý do
+                // nhãn luôn "ĐANG ĐỒNG BỘ LỊCH SỬ"). Chẩn đoán realtime
+                // vẫn lấy từ handle dùng chung với listen.
+                let mut state = commands::metrics::build_topchat_state(&data);
+                state.diagnostics = diagnostics;
                 if !state.counts.is_empty() {
                     if let Some(bot) = &bot {
                         let mut top: Vec<&commands::syscmds::TopchatMember> =
@@ -7646,7 +7649,7 @@ mod tests {
             let pending = router.topchat_pending();
             let mut pending = pending.lock().unwrap();
             for _ in 0..3 {
-                pending.note_message("g1", "u1", &today);
+                pending.note_message("g1", "u1", &today, Some("c1"));
             }
         }
         let fields = commands::EventFields::default();

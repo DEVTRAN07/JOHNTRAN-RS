@@ -39,8 +39,12 @@
 //!   lane/worker/cache chưa có nguồn tương đương JS trong Rust — xem ghi
 //!   chú ở `build_jobs_snapshot_with`.
 //! - `topchat`: bảng đếm realtime đã có (pipeline event trong listen.rs +
-//!   flush gộp 2.5s); backfill lịch sử qua `old_messages` chưa có nên
-//!   nhãn lịch sử vẫn là "ĐANG ĐỒNG BỘ LỊCH SỬ" (không bịa hoàn thành).
+//!   flush gộp 2.5s) + backfill lịch sử qua `old_messages` (listen.rs gộp
+//!   tin nhóm trong ngày từ 00:00 vào cùng bảng đếm, persist
+//!   `topchatHistory*` vào `ThreadData` — xem `metrics::TopchatHistory`
+//!   và `markHistoryCoverage` của JS). Nhãn lịch sử hiện
+//!   "ĐÃ QUÉT LỊCH SỬ TỪ 00:00" khi một trang lịch sử chứng minh đã quét
+//!   đủ tới 00:00 hoặc server hết lịch sử để trả.
 //! - `welcome`: công tắc master của JS ghi đủ 3 cờ `welcome` +
 //!   `event_welcome` + `event_bye` trong `ThreadData` (xem `run_welcome`);
 //!   gửi thẻ Canvas welcome/goodbye khi có người vào/ra là việc của
@@ -177,6 +181,47 @@ pub fn vietnam_date_key_now() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     vietnam_date_key_from_unix(secs)
+}
+
+/// Số ngày kể từ epoch từ lịch Gregorius — nghịch đảo của
+/// `civil_from_days` (thuật toán Howard Hinnant).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146097 + doe as i64 - 719468
+}
+
+/// Mốc 00:00 giờ Việt Nam (UTC+7) của ngày `YYYY-MM-DD`, tính bằng
+/// mili-giây unix — port `vietnamDayStartMs` trong
+/// `core/topchat/wsBackfill.js`. Khóa ngày sai định dạng -> 0
+/// (như JS `Date.parse` trả NaN -> 0: trang lịch sử không bao giờ
+/// được coi là chạm mốc ngày, xem `inspect_history_page`).
+pub fn vietnam_day_start_ms(date_key: &str) -> u64 {
+    let parts: Vec<&str> = date_key.split('-').collect();
+    if parts.len() != 3 {
+        return 0;
+    }
+    let (Ok(y), Ok(m), Ok(d)) = (
+        parts[0].parse::<i64>(),
+        parts[1].parse::<u32>(),
+        parts[2].parse::<u32>(),
+    ) else {
+        return 0;
+    };
+    if !(1..=12).contains(&m) || d < 1 || d > 31 {
+        return 0;
+    }
+    let days = days_from_civil(y, m, d);
+    let ms = days * 86_400_000 - 7 * 3_600_000;
+    if ms < 0 {
+        0
+    } else {
+        ms as u64
+    }
 }
 
 /// Unix seconds → `dd/mm/yyyy` (dùng cho ngày sinh của `card`).
@@ -934,8 +979,9 @@ pub struct TopchatMember {
 
 /// Bảng đếm tin nhắn theo ngày của nhóm: `uid -> TopchatMember`.
 /// (Nguồn đếm là pipeline event realtime trong listen.rs + flush gộp
-/// 2.5s vào `ThreadData`; backfill lịch sử qua `old_messages` chưa có —
-/// xem `TopchatHistory`.)
+/// 2.5s vào `ThreadData`, CỘNG backfill lịch sử qua `old_messages`
+/// — listen.rs gộp tin nhóm trong ngày từ 00:00 vào cùng bảng đếm
+/// qua `metrics::TopchatPending::note_history`.)
 pub type TopchatCounts = HashMap<String, TopchatMember>;
 
 /// Chẩn đoán realtime của bộ đếm — port `getRuntimeDiagnostics` mà JS
@@ -954,11 +1000,14 @@ pub struct TopchatDiagnostics {
     pub last_message_type: String,
 }
 
-/// Trạng thái quét lịch sử của nhóm (JS đọc từ `ThreadData`:
-/// `topchatHistoryDate` / `topchatHistoryComplete` /
-/// `topchatHistoryVersion` / `topchatHistoryReason` — các field này CHƯA
-/// CÓ trong `ThreadData` của Rust, router truyền qua struct này khi
-/// pipeline đồng bộ lịch sử hoàn thành).
+/// Trạng thái quét lịch sử của nhóm — đọc từ `ThreadData`
+/// (`topchatHistoryDate` / `topchatHistoryComplete` /
+/// `topchatHistoryVersion` / `topchatHistoryReason`, do pipeline
+/// backfill `old_messages` trong listen.rs ghi qua
+/// `metrics::apply_history_mark`, port `markHistoryCoverage` của JS).
+/// Router KHÔNG truyền `default()` nữa: `metrics::build_topchat_state`
+/// dựng struct này từ đúng các field đã persist, nên nhãn
+/// "ĐÃ QUÉT LỊCH SỬ TỪ 00:00" tới được khi đồng bộ xong.
 #[derive(Debug, Clone, Default)]
 pub struct TopchatHistory {
     pub date: String,
@@ -2233,6 +2282,27 @@ mod tests {
         assert_eq!(vietnam_date_key_from_unix(1764003600), "2025-11-25");
         assert_eq!(vietnam_date_key_from_unix(1764003599), "2025-11-24");
         assert_eq!(format_unix_date(946684800), "01/01/2000");
+    }
+
+    #[test]
+    fn vietnam_day_start_ms_la_00h00_gio_vn() {
+        // 2025-11-25 00:00:00+07:00 = 2025-11-24 17:00:00Z
+        // = 1764003600s = 1764003600000ms (đã kiểm bằng `date`).
+        assert_eq!(vietnam_day_start_ms("2025-11-25"), 1_764_003_600_000);
+        assert_eq!(vietnam_day_start_ms("2026-11-27"), 1_795_712_400_000);
+        // Khóa sai định dạng -> 0 (không bao giờ chạm mốc ngày).
+        assert_eq!(vietnam_day_start_ms(""), 0);
+        assert_eq!(vietnam_day_start_ms("2025-13-40"), 0);
+        assert_eq!(vietnam_day_start_ms("25/11/2025"), 0);
+        // Mốc ngày phải khớp vietnam_date_key_from_unix tại đúng 00:00.
+        assert_eq!(
+            vietnam_date_key_from_unix(vietnam_day_start_ms("2025-11-25") / 1000),
+            "2025-11-25"
+        );
+        assert_eq!(
+            vietnam_date_key_from_unix(vietnam_day_start_ms("2025-11-25") / 1000 - 1),
+            "2025-11-24"
+        );
     }
 
     #[test]

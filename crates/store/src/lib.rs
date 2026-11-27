@@ -142,6 +142,30 @@ pub struct ThreadData {
     // đây — router tra cứu khi chạy /topchat (xem syscmds.rs).
     pub topchat_counts: Option<HashMap<String, u64>>,
     pub topchat_date: Option<String>,
+    // Trạng thái quét lịch sử topchat trong ngày — port
+    // `topchatHistoryDate/Complete/Version/Pages/Reason` của JS
+    // (`plugins/events/topchatCounter.js::markHistoryCoverage`):
+    // pipeline backfill `old_messages` (listen.rs) ghi vào đây khi
+    // một trang lịch sử chứng minh đã quét đủ tới 00:00
+    // (`complete=true`, `version=2`) hoặc dừng giữa chừng
+    // (`complete=false` + `reason`: "empty-page",
+    // "missing-timestamps", "page-limit", "cursor-duplicate",
+    // "request-error", "response-timeout", "missing-cursor").
+    // Router đọc các field này để nhãn `/topchat` hiện
+    // "ĐÃ QUÉT LỊCH SỬ TỪ 00:00" thay vì "ĐANG ĐỒNG BỘ LỊCH SỬ"
+    // mãi mãi. Option: dữ liệu cũ thiếu field -> None.
+    pub topchat_history_date: Option<String>,
+    pub topchat_history_complete: Option<bool>,
+    pub topchat_history_version: Option<u32>,
+    pub topchat_history_pages: Option<u64>,
+    pub topchat_history_reason: Option<String>,
+    // ID tin đã đếm vào bảng topchat của ngày `topchat_date`
+    // (cliMsgId/msgId) — port `topchatSeenMessageIds` của JS
+    // (tối đa 10k, chỉ giữ mới nhất): backfill lịch sử bỏ qua tin
+    // đã đếm (kể cả tin realtime đã đếm trước khi bot restart),
+    // tránh một đợt replay `old_messages` làm phình bảng đếm.
+    // Option: dữ liệu cũ thiếu field -> None.
+    pub topchat_seen_message_ids: Option<Vec<String>>,
     // Trạng thái AFK của 1 admin trong nhóm (lệnh /afk, crates/commands
     // newcmds). 1 nhóm chỉ có 1 admin AFK tại 1 thời điểm (admin AFK là
     // chính acc bot — user tự gõ lệnh bằng acc đó). Option: dữ liệu cũ
@@ -309,5 +333,42 @@ mod tests {
         let back_counts = back.topchat_counts.unwrap();
         assert_eq!(back_counts.get("123"), Some(&7));
         assert_eq!(back_counts.get("456"), Some(&2));
+    }
+
+    #[test]
+    fn lich_su_topchat_va_seen_ids_moi_doc_duoc_tu_du_lieu_cu() {
+        // JSON cũ không có các field lịch sử/seen-ids: phải là None,
+        // không lỗi deserialize.
+        let old = r#"{"prefix": "/", "anti_spam": true}"#;
+        let td: ThreadData = serde_json::from_str(old).unwrap();
+        assert_eq!(td.topchat_history_date, None);
+        assert_eq!(td.topchat_history_complete, None);
+        assert_eq!(td.topchat_history_version, None);
+        assert_eq!(td.topchat_history_pages, None);
+        assert_eq!(td.topchat_history_reason, None);
+        assert_eq!(td.topchat_seen_message_ids, None);
+        // Round-trip giữ nguyên trạng thái quét + seen-ids.
+        let mut td2 = ThreadData::default();
+        td2.topchat_history_date = Some("2026-11-27".to_string());
+        td2.topchat_history_complete = Some(true);
+        td2.topchat_history_version = Some(2);
+        td2.topchat_history_pages = Some(3);
+        td2.topchat_history_reason = Some("day-boundary-reached".to_string());
+        td2.topchat_seen_message_ids =
+            Some(vec!["c1".to_string(), "m2".to_string()]);
+        let json = serde_json::to_string(&td2).unwrap();
+        let back: ThreadData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.topchat_history_date.as_deref(), Some("2026-11-27"));
+        assert_eq!(back.topchat_history_complete, Some(true));
+        assert_eq!(back.topchat_history_version, Some(2));
+        assert_eq!(back.topchat_history_pages, Some(3));
+        assert_eq!(
+            back.topchat_history_reason.as_deref(),
+            Some("day-boundary-reached")
+        );
+        assert_eq!(
+            back.topchat_seen_message_ids.as_deref(),
+            Some(vec!["c1".to_string(), "m2".to_string()].as_slice())
+        );
     }
 }

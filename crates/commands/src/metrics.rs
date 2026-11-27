@@ -50,17 +50,29 @@
 //!   ảnh anti-nude (listen.rs ghi qua `record_ai_request` trước mỗi
 //!   lần gọi thật). JS không tăng bộ đếm này ở đâu nên bản JS luôn 0;
 //!   Rust đếm đúng số lần gọi AI thật (không có lệnh chat AI riêng).
-//! - `TopchatHistory`: chưa persist vào `ThreadData` (JS lưu
-//!   `topchatHistoryDate/Complete/Version/Reason` trong thread data)
-//!   và chưa có backfill lịch sử qua `old_messages` (khó — phase sau).
-//!   Hệ quả: nhãn lịch sử của `/topchat` vẫn là "ĐANG ĐỒNG BỘ LỊCH SỬ"
-//!   cho tới khi pipeline đồng bộ lịch sử có — KHÔNG bịa `complete=true`.
+//! - `TopchatHistory`: ĐÃ persist vào `ThreadData`
+//!   (`topchat_history_date/complete/version/pages/reason`) —
+//!   pipeline backfill `old_messages` trong listen.rs gộp tin nhóm
+//!   trong ngày từ 00:00 vào cùng bảng đếm qua
+//!   `TopchatPending::note_history`, rồi tick flush ghi kèm
+//!   `TopchatHistoryMark` (port `markHistoryCoverage` của JS).
+//!   Nhãn lịch sử của `/topchat` hiện "ĐÃ QUÉT LỊCH SỬ TỪ 00:00"
+//!   khi một trang lịch sử chứng minh đã quét đủ tới 00:00
+//!   (`day-boundary-reached`) hoặc server hết lịch sử để trả
+//!   (`history-exhausted`) — KHÔNG bịa `complete=true`.
 //!   `TopchatDiagnostics` thì ĐÃ có số thật: `TopchatPending` tích lũy
 //!   realtime trong listen.rs (`snapshot_diagnostics`), router chỉ cần
 //!   đọc qua handle dùng chung (xem TÍCH HỢP).
-//! - Đếm `topchat` chỉ đếm tin đã qua dedup cliMsgId ở listen.rs
-//!   (trùng tin không đếm, như JS); KHÔNG lưu `topchatSeenMessageIds`
-//!   bền vững như JS (10k id) — restart bot thì cửa sổ dedup reset.
+//! - `topchatSeenMessageIds` ĐÃ persist vào `ThreadData` (tối đa 10k
+//!   id, chỉ giữ mới nhất — như JS): cả tin realtime lẫn tin backfill
+//!   đều ghi id vào đây lúc flush, nên một đợt replay `old_messages`
+//!   không đếm trùng tin đã đếm (kể cả sau khi bot restart).
+//!   Giới hạn còn lại: zalo-rs pin hiện tại không có API gửi
+//!   `requestOldMessages` (cmd 511) như JS, nên Rust chỉ gộp được
+//!   các trang `old_messages` do server tự đẩy (cmd 510/511 lúc
+//!   (re)connect) — không tự phân trang ngược tới 00:00 như JS.
+//!   Muốn chủ động quét đủ ngày thì cần bổ sung API gửi WS frame
+//!   vào zalo-rs (repo riêng) rồi mới nối tiếp ở đây.
 //! - Tên thành viên KHÔNG lưu lúc đếm (JS lưu `dName` lúc đếm) —
 //!   router tra cứu tên/avatar khi chạy `/topchat` (như JS
 //!   `hydrateRankingAvatars`).
@@ -108,9 +120,9 @@
 //! đầy đủ, đừng `use` cả hai cùng lúc.
 
 use crate::syscmds::{
-    build_ranking, vietnam_date_key_from_unix, vietnam_date_key_now, CacheStat, CmdLatency,
-    DayStats, EventLoopStat, LatencyStat, StatsSnapshot, TopchatCounts, TopchatDiagnostics,
-    TopchatHistory, TopchatMember, TopchatState,
+    build_ranking, vietnam_date_key_from_unix, vietnam_date_key_now, vietnam_day_start_ms,
+    CacheStat, CmdLatency, DayStats, EventLoopStat, LatencyStat, StatsSnapshot, TopchatCounts,
+    TopchatDiagnostics, TopchatHistory, TopchatMember, TopchatState,
 };
 use store::{ThreadData, ThreadStore};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -659,12 +671,19 @@ pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
 // ---------------------------------------------------------------------------
 
 /// Sang ngày mới thì reset bảng đếm (port `resetDailyFields` của JS:
-/// `thread.topchatDate !== dateKey` -> date = ngày mới, counts = {}).
+/// `thread.topchatDate !== dateKey` -> date = ngày mới, counts = {},
+/// history reset về chưa quét, seen-ids xóa hết).
 /// Không làm gì khi đã đúng ngày.
 pub fn rollover_counts(data: &mut ThreadData, today: &str) {
     if data.topchat_date.as_deref() != Some(today) {
         data.topchat_date = Some(today.to_string());
         data.topchat_counts = Some(HashMap::new());
+        data.topchat_history_date = None;
+        data.topchat_history_complete = Some(false);
+        data.topchat_history_version = Some(0);
+        data.topchat_history_pages = Some(0);
+        data.topchat_history_reason = Some(String::new());
+        data.topchat_seen_message_ids = Some(Vec::new());
     }
 }
 
@@ -698,11 +717,14 @@ pub fn merge_topchat_counts(
 /// thì trả bảng rỗng (không lấy đếm hôm qua sang hôm nay).
 /// Tên/avatar thành viên để rỗng — router điền sau (xem TÍCH HỢP
 /// ở đầu file); `build_ranking` hiển thị "Thành viên" khi tên rỗng.
-/// `history`/`diagnostics` để mặc định (chưa persist — xem đầu file).
+/// `history` đọc từ các field `topchat_history_*` đã persist trong
+/// `ThreadData` (pipeline backfill ghi — xem `apply_history_mark`);
+/// `diagnostics` để mặc định, router ghi đè bằng chẩn đoán realtime
+/// từ `TopchatPending::snapshot_diagnostics`.
 pub fn build_topchat_state(data: &ThreadData) -> TopchatState {
     build_topchat_state_with(
         data,
-        TopchatHistory::default(),
+        topchat_history_from_data(data),
         TopchatDiagnostics::default(),
     )
 }
@@ -744,13 +766,260 @@ pub fn build_topchat_state_with(
 }
 
 // ---------------------------------------------------------------------------
+// Topchat: backfill lịch sử từ 00:00 (port core/topchat/wsBackfill.js +
+// plugins/events/topchatCounter.js::markHistoryCoverage /
+// recordHistoryMessages)
+// ---------------------------------------------------------------------------
+
+/// Phiên bản trạng thái quét lịch sử — JS ghi `topchatHistoryVersion = 2`
+/// khi đánh dấu coverage (`markHistoryCoverage`); nhãn "đã quét đủ" trong
+/// `emptyRankingMessage` cũng yêu cầu version == 2.
+pub const TOPCHAT_HISTORY_VERSION: u32 = 2;
+
+/// Số tin tối đa trong 1 trang lịch sử `old_messages` — JS
+/// `HISTORY_PAGE_SIZE = 50` (`core/topchat/wsBackfill.js`).
+pub const TOPCHAT_HISTORY_PAGE_SIZE: usize = 50;
+
+/// Số trang lịch sử tối đa cho 1 đợt đồng bộ — JS `DEFAULT_MAX_PAGES =
+/// 120` (env `JT_TOPCHAT_MAX_HISTORY_PAGES`, kẹp 1..=500).
+pub const TOPCHAT_DEFAULT_MAX_HISTORY_PAGES: u64 = 120;
+
+/// Số ID tin đã đếm tối đa lưu trong `ThreadData` — JS
+/// `MAX_STORED_IDS = 10000` (chỉ giữ 10k id mới nhất).
+pub const MAX_TOPCHAT_SEEN_IDS: usize = 10_000;
+
+/// Kết quả đánh dấu coverage của 1 nhóm sau khi xử lý xong 1 trang
+/// lịch sử — dữ liệu ghi vào `ThreadData` qua `apply_history_mark`
+/// (port `markHistoryCoverage` của JS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopchatHistoryMark {
+    /// Ngày VN (`YYYY-MM-DD`) mà đợt quét này phủ.
+    pub date: String,
+    /// true khi trang cuối chứng minh đã quét đủ tới 00:00
+    /// (`day-boundary-reached`) hoặc server hết lịch sử
+    /// (`history-exhausted`) — xem `is_history_coverage_complete`.
+    pub complete: bool,
+    /// Luôn `TOPCHAT_HISTORY_VERSION` (2).
+    pub version: u32,
+    /// Số trang đã xử lý tính tới trang này (cộng dồn trong đợt).
+    pub pages: u64,
+    /// Lý do dừng của trang cuối (`inspect_history_page`):
+    /// `"day-boundary-reached"`, `"history-exhausted"`,
+    /// `"empty-page"`, `"missing-timestamps"`, `"page-limit"`,
+    /// `"missing-cursor"`, `"cursor-duplicate"`, `"request-error"`,
+    /// `"response-timeout"`.
+    pub reason: String,
+}
+
+/// Đọc trạng thái quét lịch sử từ `ThreadData` thành `TopchatHistory`
+/// cho `/topchat` (nhãn lịch sử trong `syscmds::topchat_history_label`).
+/// Field vắng mặt -> mặc định "chưa quét" (date "", complete false,
+/// version 0, reason "") — đúng như dữ liệu cũ chưa từng chạy backfill.
+pub fn topchat_history_from_data(data: &ThreadData) -> TopchatHistory {
+    TopchatHistory {
+        date: data.topchat_history_date.clone().unwrap_or_default(),
+        complete: data.topchat_history_complete.unwrap_or(false),
+        version: data.topchat_history_version.unwrap_or(0),
+        reason: data.topchat_history_reason.clone().unwrap_or_default(),
+    }
+}
+
+/// Ghi 1 dấu coverage vào `ThreadData` — port `markHistoryCoverage`
+/// của JS (flush pending trước rồi mới ghi — ở Rust, flush gộp
+/// `flush_topchat_to_store` gọi hàm này trong cùng lần ghi nên đếm +
+/// dấu coverage đi chung 1 `set_data`, không bị ghi đè lẫn nhau).
+///
+/// - Nhóm đã `complete=true` đúng ngày thì GIỮ NGUYÊN: một trang sau
+///   (vd trang rỗng do server trả thiếu) không được hạ cấp nhóm đã
+///   quét đủ — JS cũng chỉ gọi mark 1 lần khi đợt đồng bộ kết thúc.
+/// - `pages` lấy max (cộng dồn qua các trang trong đợt).
+/// - Dấu của ngày khác thì ghi đè (đi kèm `rollover_counts` khi sang
+///   ngày mới, nhưng backfill muộn sau nửa đêm vẫn tự sửa đúng ngày).
+pub fn apply_history_mark(data: &mut ThreadData, mark: &TopchatHistoryMark) {
+    let today = &mark.date;
+    if data.topchat_history_date.as_deref() == Some(today.as_str())
+        && data.topchat_history_complete.unwrap_or(false)
+    {
+        return;
+    }
+    // Đọc pages cũ TRƯỚC khi gán ngày mới: cùng ngày thì cộng dồn
+    // (lấy max), khác ngày thì đếm lại từ 0.
+    let prev_pages = if data.topchat_history_date.as_deref() == Some(today.as_str()) {
+        data.topchat_history_pages.unwrap_or(0)
+    } else {
+        0
+    };
+    data.topchat_history_date = Some(today.clone());
+    data.topchat_history_complete = Some(mark.complete);
+    data.topchat_history_version = Some(mark.version);
+    data.topchat_history_pages = Some(prev_pages.max(mark.pages));
+    data.topchat_history_reason = Some(mark.reason.clone());
+}
+
+/// Gộp ID tin vừa đếm vào `topchat_seen_message_ids` của nhóm
+/// (port phần `storedIds`/`idsToAdd` trong `flushGroupUnlocked` của
+/// JS): bỏ trùng, chỉ giữ 10k id mới nhất. Tin đã có trong danh sách
+/// thì lần backfill sau bỏ qua — chống đếm trùng khi server replay
+/// lại cùng trang `old_messages`.
+pub fn merge_topchat_seen_ids(data: &mut ThreadData, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut stored: Vec<String> = data.topchat_seen_message_ids.clone().unwrap_or_default();
+    let mut seen: HashSet<String> = stored.iter().cloned().collect();
+    for id in ids {
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        stored.push(id.clone());
+    }
+    if stored.len() > MAX_TOPCHAT_SEEN_IDS {
+        let drop = stored.len() - MAX_TOPCHAT_SEEN_IDS;
+        stored.drain(..drop);
+    }
+    data.topchat_seen_message_ids = Some(stored);
+}
+
+/// Lý do dừng có nghĩa là "đã quét đủ lịch sử trong ngày" không —
+/// port `isHistoryCoverageComplete` trong `core/topchat/wsBackfill.js`.
+/// Trang rỗng / thiếu timestamp KHÔNG chứng minh được gì (server có
+/// thể trả trang lỗi) nên không tính là đủ — đúng như JS.
+pub fn is_history_coverage_complete(reason: &str) -> bool {
+    matches!(reason, "day-boundary-reached" | "history-exhausted")
+}
+
+/// Kết quả kiểm tra 1 trang lịch sử — port `inspectGroupHistoryPage`
+/// trong `core/topchat/wsBackfill.js`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPageInspection {
+    /// true = còn trang cũ hơn để quét tiếp (trang này chưa dừng đợt).
+    pub continue_next: bool,
+    /// Cursor cho trang tiếp theo (msgId/actionId của tin cũ nhất) —
+    /// chỉ có khi `continue_next` là true.
+    pub cursor: Option<String>,
+    /// Timestamp (ms) của tin cũ nhất có timestamp trong trang (0 nếu
+    /// không có tin nào có timestamp).
+    pub oldest_timestamp: u64,
+    /// Lý do dừng/tiếp tục: `"older-page-available"`,
+    /// `"day-boundary-reached"`, `"history-exhausted"`,
+    /// `"empty-page"`, `"missing-timestamps"`, `"page-limit"`,
+    /// `"missing-cursor"`.
+    pub reason: String,
+}
+
+/// Kiểm tra 1 trang lịch sử `old_messages` — port y hệt
+/// `inspectGroupHistoryPage` của JS:
+/// - Trang rỗng -> dừng, `"empty-page"`.
+/// - Không tin nào có timestamp -> dừng, `"missing-timestamps"`.
+/// - Tin cũ nhất <= 00:00 ngày VN -> dừng, `"day-boundary-reached"`
+///   (đã quét đủ tới đầu ngày).
+/// - Trang ít hơn 50 tin -> dừng, `"history-exhausted"` (server hết
+///   lịch sử để trả).
+/// - Đủ số trang tối đa -> dừng, `"page-limit"`.
+/// - Tin cũ nhất không có cursor (msgId/actionId) -> dừng,
+///   `"missing-cursor"`.
+/// - Còn lại -> tiếp tục với cursor = tin cũ nhất.
+///
+/// `rows`: `(timestamp_ms, cursor)` của từng tin NHÓM trong trang
+/// (tin không có timestamp thì timestamp = 0 và bị loại khỏi xét mốc
+/// ngày như JS); `total_rows`: tổng số tin nhóm trong trang (kể cả
+/// tin không có timestamp — JS xét `list.length < 50` trên toàn trang).
+pub fn inspect_history_page(
+    rows: &[(u64, String)],
+    total_rows: usize,
+    date_key: &str,
+    page_number: u64,
+    max_pages: u64,
+) -> HistoryPageInspection {
+    if total_rows == 0 {
+        return HistoryPageInspection {
+            continue_next: false,
+            cursor: None,
+            oldest_timestamp: 0,
+            reason: "empty-page".to_string(),
+        };
+    }
+    let mut dated: Vec<(u64, String)> = rows
+        .iter()
+        .filter(|(ts, _)| *ts > 0)
+        .cloned()
+        .collect();
+    dated.sort_by_key(|(ts, _)| *ts);
+    if dated.is_empty() {
+        return HistoryPageInspection {
+            continue_next: false,
+            cursor: None,
+            oldest_timestamp: 0,
+            reason: "missing-timestamps".to_string(),
+        };
+    }
+    let (oldest_timestamp, oldest_cursor) = dated[0].clone();
+    let day_start = vietnam_day_start_ms(date_key);
+    if day_start > 0 && oldest_timestamp <= day_start {
+        return HistoryPageInspection {
+            continue_next: false,
+            cursor: None,
+            oldest_timestamp,
+            reason: "day-boundary-reached".to_string(),
+        };
+    }
+    if total_rows < TOPCHAT_HISTORY_PAGE_SIZE {
+        return HistoryPageInspection {
+            continue_next: false,
+            cursor: None,
+            oldest_timestamp,
+            reason: "history-exhausted".to_string(),
+        };
+    }
+    if page_number >= max_pages {
+        return HistoryPageInspection {
+            continue_next: false,
+            cursor: None,
+            oldest_timestamp,
+            reason: "page-limit".to_string(),
+        };
+    }
+    if oldest_cursor.is_empty() {
+        return HistoryPageInspection {
+            continue_next: false,
+            cursor: None,
+            oldest_timestamp,
+            reason: "missing-cursor".to_string(),
+        };
+    }
+    HistoryPageInspection {
+        continue_next: true,
+        cursor: Some(oldest_cursor),
+        oldest_timestamp,
+        reason: "older-page-available".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TopchatPending: đếm trong bộ nhớ, flush gộp (port topchatCounter.js)
 // ---------------------------------------------------------------------------
 
 /// Một nhóm đang có đếm chờ flush: ngày của các tin + bảng đếm.
+/// `ids`: ID các tin đã đếm trong batch này (realtime + backfill) —
+/// flush ghi vào `topchat_seen_message_ids` để lần replay sau không
+/// đếm trùng. `history`: dấu coverage của đợt backfill (nếu có) —
+/// flush ghi kèm qua `apply_history_mark`.
 struct PendingGroup {
     date: String,
     counts: HashMap<String, u64>,
+    ids: Vec<String>,
+    history: Option<TopchatHistoryMark>,
+}
+
+/// Một đợt flush của 1 nhóm: đếm + id tin đã đếm + dấu coverage
+/// (nếu đợt này có backfill lịch sử).
+#[derive(Debug, Clone)]
+pub struct PendingFlush {
+    pub thread_id: String,
+    pub date: String,
+    pub counts: HashMap<String, u64>,
+    pub seen_ids: Vec<String>,
+    pub history: Option<TopchatHistoryMark>,
 }
 
 /// Bộ đếm topchat trong bộ nhớ — port phần "pending" của JS
@@ -819,12 +1088,23 @@ impl TopchatPending {
     /// `thread_id`, ngày `today` (khóa `YYYY-MM-DD` giờ VN).
     /// CHỈ gọi khi `is_countable_topchat_message` trả true — tin lệnh
     /// KHÔNG đếm (JS `isCountableMessage` loại tin có prefix lệnh).
-    pub fn note_message(&mut self, thread_id: &str, uid: &str, today: &str) {
+    /// `msg_id`: cliMsgId/msgId của tin (nếu có) — flush ghi vào
+    /// `topchat_seen_message_ids` để backfill sau không đếm trùng
+    /// tin này (như JS `pending.ids` trong `flushGroupUnlocked`).
+    pub fn note_message(
+        &mut self,
+        thread_id: &str,
+        uid: &str,
+        today: &str,
+        msg_id: Option<&str>,
+    ) {
         self.counted += 1;
         let group = self.groups.entry(thread_id.to_string()).or_insert_with(|| {
             PendingGroup {
                 date: today.to_string(),
                 counts: HashMap::new(),
+                ids: Vec::new(),
+                history: None,
             }
         });
         if group.date != today {
@@ -833,6 +1113,52 @@ impl TopchatPending {
             group.date = today.to_string();
         }
         *group.counts.entry(uid.to_string()).or_insert(0) += 1;
+        if let Some(id) = msg_id.filter(|s| !s.is_empty()) {
+            group.ids.push(id.to_string());
+        }
+    }
+
+    /// Ghi nhận 1 đợt backfill lịch sử (`old_messages`) của nhóm
+    /// `thread_id`, ngày `today`: gộp đếm + id tin vào cùng batch chờ
+    /// flush với đếm realtime (1 writer duy nhất là tick flush —
+    /// không thêm đường ghi `ThreadData` song song). KHÔNG chạm chẩn
+    /// đoán realtime (`received`/`counted`... là số realtime thuần
+    /// như JS: history import không tăng `realtimeDiagnostics`).
+    /// `mark`: dấu coverage của đợt (chỉ có khi trang cuối dừng đợt
+    /// đồng bộ — xem `inspect_history_page`); nhóm đã có dấu thì
+    /// giữ dấu `complete=true` nếu có (không hạ cấp).
+    pub fn note_history(
+        &mut self,
+        thread_id: &str,
+        today: &str,
+        counts: HashMap<String, u64>,
+        ids: Vec<String>,
+        mark: Option<TopchatHistoryMark>,
+    ) {
+        if counts.is_empty() && ids.is_empty() && mark.is_none() {
+            return;
+        }
+        let group = self.groups.entry(thread_id.to_string()).or_insert_with(|| {
+            PendingGroup {
+                date: today.to_string(),
+                counts: HashMap::new(),
+                ids: Vec::new(),
+                history: None,
+            }
+        });
+        if group.date != today {
+            group.date = today.to_string();
+        }
+        for (uid, delta) in counts {
+            *group.counts.entry(uid).or_insert(0) += delta;
+        }
+        group.ids.extend(ids);
+        if let Some(mark) = mark {
+            let keep_existing = matches!(&group.history, Some(h) if h.complete && h.date == mark.date);
+            if !keep_existing {
+                group.history = Some(mark);
+            }
+        }
     }
 
     /// Ghi nhận 1 tin đã qua dedup nhưng bị loại bởi quy tắc countable
@@ -866,13 +1192,22 @@ impl TopchatPending {
     }
 
     /// Lấy hết đếm chờ flush của mọi nhóm (xóa khỏi pending).
-    /// Trả về `(thread_id, date, counts)` cho từng nhóm có đếm.
-    pub fn drain_all(&mut self) -> Vec<(String, String, HashMap<String, u64>)> {
+    /// Trả về 1 `PendingFlush` cho từng nhóm có đếm, có id tin mới,
+    /// hoặc có dấu coverage backfill (nhóm chỉ có dấu — vd nhóm đã
+    /// quét đủ nhưng không có tin mới trong trang cuối — vẫn phải
+    /// flush để dấu coverage được persist).
+    pub fn drain_all(&mut self) -> Vec<PendingFlush> {
         let groups = std::mem::take(&mut self.groups);
         groups
             .into_iter()
-            .filter(|(_, g)| !g.counts.is_empty())
-            .map(|(thread_id, g)| (thread_id, g.date, g.counts))
+            .filter(|(_, g)| !g.counts.is_empty() || !g.ids.is_empty() || g.history.is_some())
+            .map(|(thread_id, g)| PendingFlush {
+                thread_id,
+                date: g.date,
+                counts: g.counts,
+                seen_ids: g.ids,
+                history: g.history,
+            })
             .collect()
     }
 
@@ -886,6 +1221,8 @@ impl TopchatPending {
             PendingGroup {
                 date: date.to_string(),
                 counts: HashMap::new(),
+                ids: Vec::new(),
+                history: None,
             }
         });
         // Đếm trả về thuộc ngày cũ: giữ nguyên ngày của nó khi nhóm
@@ -896,6 +1233,39 @@ impl TopchatPending {
         }
         for (uid, delta) in counts {
             *group.counts.entry(uid).or_insert(0) += delta;
+        }
+    }
+
+    /// Trả id tin + dấu coverage về pending để flush lại kỳ sau (khi
+    /// ghi store lỗi) — đi kèm `requeue` cho đếm. Dấu `complete=true`
+    /// không bị dấu cũ hơn ghi đè (như `note_history`).
+    pub fn requeue_history(
+        &mut self,
+        thread_id: &str,
+        date: &str,
+        seen_ids: Vec<String>,
+        history: Option<TopchatHistoryMark>,
+    ) {
+        if seen_ids.is_empty() && history.is_none() {
+            return;
+        }
+        let group = self.groups.entry(thread_id.to_string()).or_insert_with(|| {
+            PendingGroup {
+                date: date.to_string(),
+                counts: HashMap::new(),
+                ids: Vec::new(),
+                history: None,
+            }
+        });
+        if group.counts.is_empty() && group.ids.is_empty() {
+            group.date = date.to_string();
+        }
+        group.ids.extend(seen_ids);
+        if let Some(mark) = history {
+            let keep_existing = matches!(&group.history, Some(h) if h.complete && h.date == mark.date);
+            if !keep_existing {
+                group.history = Some(mark);
+            }
         }
     }
 
@@ -951,35 +1321,53 @@ pub fn is_countable_topchat_message(
 }
 
 /// Flush đếm topchat đang chờ vào `ThreadStore` — bản public của logic
-/// flush gộp (drain -> `merge_topchat_counts` -> `set_data`; ghi lỗi
-/// thì `requeue` để flush lại kỳ sau, không mất đếm).
+/// flush gộp (drain -> `merge_topchat_counts` + `merge_topchat_seen_ids`
+/// + `apply_history_mark` -> `set_data`; ghi lỗi thì `requeue`/
+/// `requeue_history` để flush lại kỳ sau, không mất đếm).
 ///
 /// listen.rs gọi hàm này mỗi 2.5s (tick flush). Arm `"topchat"` của
 /// router gọi TRƯỚC khi đọc `ThreadData` (khớp JS `topchat.js:140
 /// flushGroup`) để `/topchat` thấy cả tin vừa gửi trong kỳ flush —
 /// cần handle `Arc<Mutex<TopchatPending>>` dùng chung với listen
-/// (xem TÍCH HỢP ở đầu file).
+/// (xem TÍCH HỢP ở đầu file). Đếm realtime, đếm backfill, seen-ids và
+/// dấu coverage đi chung 1 lần ghi cho mỗi nhóm (như JS
+/// `flushGroupUnlocked` + `markHistoryCoverage`).
 pub async fn flush_topchat_to_store(
     store: &ThreadStore,
     pending: &Arc<Mutex<TopchatPending>>,
 ) {
     let drained = pending.lock().unwrap().drain_all();
-    for (thread_id, date, counts) in drained {
+    for batch in drained {
+        let PendingFlush {
+            thread_id,
+            date,
+            counts,
+            seen_ids,
+            history,
+        } = batch;
         match store.get_data(&thread_id).await {
             Ok(mut data) => {
                 merge_topchat_counts(&mut data, &date, &counts);
+                merge_topchat_seen_ids(&mut data, &seen_ids);
+                if let Some(mark) = &history {
+                    apply_history_mark(&mut data, mark);
+                }
                 if let Err(e) = store.set_data(&thread_id, &data).await {
                     println!(
                         "[topchat] ghi đếm nhóm {thread_id} lỗi: {e} — trả về pending để flush lại"
                     );
-                    pending.lock().unwrap().requeue(&thread_id, &date, counts);
+                    let mut pending = pending.lock().unwrap();
+                    pending.requeue(&thread_id, &date, counts);
+                    pending.requeue_history(&thread_id, &date, seen_ids, history);
                 }
             }
             Err(e) => {
                 println!(
                     "[topchat] đọc dữ liệu nhóm {thread_id} lỗi: {e} — trả về pending để flush lại"
                 );
-                pending.lock().unwrap().requeue(&thread_id, &date, counts);
+                let mut pending = pending.lock().unwrap();
+                pending.requeue(&thread_id, &date, counts);
+                pending.requeue_history(&thread_id, &date, seen_ids, history);
             }
         }
     }
@@ -1141,18 +1529,21 @@ mod metrics_tests {
     fn topchat_pending_tich_luy_va_drain() {
         let mut p = TopchatPending::new();
         assert!(p.is_empty());
-        p.note_message("g1", "111", "2026-11-25");
-        p.note_message("g1", "111", "2026-11-25");
-        p.note_message("g1", "222", "2026-11-25");
-        p.note_message("g2", "111", "2026-11-25");
+        p.note_message("g1", "111", "2026-11-25", Some("c1"));
+        p.note_message("g1", "111", "2026-11-25", Some("c2"));
+        p.note_message("g1", "222", "2026-11-25", None);
+        p.note_message("g2", "111", "2026-11-25", Some("c3"));
         assert_eq!(p.pending_threads(), 2);
         let drained = p.drain_all();
         assert!(p.is_empty());
         assert_eq!(drained.len(), 2);
-        let g1 = drained.iter().find(|(t, _, _)| t == "g1").unwrap();
-        assert_eq!(g1.1, "2026-11-25");
-        assert_eq!(g1.2.get("111"), Some(&2));
-        assert_eq!(g1.2.get("222"), Some(&1));
+        let g1 = drained.iter().find(|b| b.thread_id == "g1").unwrap();
+        assert_eq!(g1.date, "2026-11-25");
+        assert_eq!(g1.counts.get("111"), Some(&2));
+        assert_eq!(g1.counts.get("222"), Some(&1));
+        // ID tin được ghi theo đếm (tin không id thì không có).
+        assert_eq!(g1.seen_ids, vec!["c1".to_string(), "c2".to_string()]);
+        assert!(g1.history.is_none());
         // Drain lần 2 rỗng.
         assert!(p.drain_all().is_empty());
     }
@@ -1160,15 +1551,15 @@ mod metrics_tests {
     #[test]
     fn topchat_pending_requeue_gop_lai() {
         let mut p = TopchatPending::new();
-        p.note_message("g1", "111", "2026-11-25");
+        p.note_message("g1", "111", "2026-11-25", None);
         let mut back = HashMap::new();
         back.insert("111".to_string(), 5u64);
         back.insert("222".to_string(), 1u64);
         p.requeue("g1", "2026-11-25", back);
         let drained = p.drain_all();
         assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].2.get("111"), Some(&6));
-        assert_eq!(drained[0].2.get("222"), Some(&1));
+        assert_eq!(drained[0].counts.get("111"), Some(&6));
+        assert_eq!(drained[0].counts.get("222"), Some(&1));
         // Requeue rỗng không tạo nhóm.
         p.requeue("g9", "2026-11-25", HashMap::new());
         assert!(p.is_empty());
@@ -1177,13 +1568,13 @@ mod metrics_tests {
     #[test]
     fn topchat_pending_doi_ngay_giu_dem() {
         let mut p = TopchatPending::new();
-        p.note_message("g1", "111", "2026-11-25");
+        p.note_message("g1", "111", "2026-11-25", None);
         // Tin tới khi đã sang ngày mới mà batch cũ chưa flush:
         // giữ đếm, đóng dấu ngày mới (ghi chú ở struct).
-        p.note_message("g1", "111", "2026-11-26");
+        p.note_message("g1", "111", "2026-11-26", None);
         let drained = p.drain_all();
-        assert_eq!(drained[0].1, "2026-11-26");
-        assert_eq!(drained[0].2.get("111"), Some(&2));
+        assert_eq!(drained[0].date, "2026-11-26");
+        assert_eq!(drained[0].counts.get("111"), Some(&2));
     }
 
     #[test]
@@ -1413,9 +1804,9 @@ mod metrics_tests {
     fn topchat_pending_diagnostics_tich_luy() {
         let mut p = TopchatPending::new();
         p.note_event("g1", false, "text");
-        p.note_message("g1", "111", "2026-11-25");
+        p.note_message("g1", "111", "2026-11-25", Some("c1"));
         p.note_event("g1", true, "sticker");
-        p.note_message("g1", "999", "2026-11-25");
+        p.note_message("g1", "999", "2026-11-25", None);
         p.note_event("g2", false, "text");
         p.note_rejected();
         p.note_duplicate();
@@ -1435,5 +1826,229 @@ mod metrics_tests {
     #[test]
     fn shared_metrics_la_mot_instance() {
         assert!(std::ptr::eq(shared_metrics(), shared_metrics()));
+    }
+
+    // --- Backfill lịch sử topchat (old_messages) ---
+
+    fn history_mark(date: &str, complete: bool, pages: u64, reason: &str) -> TopchatHistoryMark {
+        TopchatHistoryMark {
+            date: date.to_string(),
+            complete,
+            version: TOPCHAT_HISTORY_VERSION,
+            pages,
+            reason: reason.to_string(),
+        }
+    }
+
+    #[test]
+    fn inspect_history_page_cac_ly_do_dung() {
+        let day = "2026-11-27";
+        let day_start = vietnam_day_start_ms(day);
+        // Trang rỗng -> empty-page.
+        let insp = inspect_history_page(&[], 0, day, 1, 120);
+        assert!(!insp.continue_next);
+        assert_eq!(insp.reason, "empty-page");
+        // Không tin nào có timestamp -> missing-timestamps.
+        let insp = inspect_history_page(&[(0, "m1".to_string())], 1, day, 1, 120);
+        assert!(!insp.continue_next);
+        assert_eq!(insp.reason, "missing-timestamps");
+        // Tin cũ nhất chạm 00:00 -> day-boundary-reached (dù đủ 50 tin).
+        let rows: Vec<(u64, String)> = (0..50)
+            .map(|i| (day_start + (i as u64 + 1) * 1000, format!("m{i}")))
+            .collect();
+        let mut rows_old = rows.clone();
+        rows_old[0] = (day_start, "m0".to_string());
+        let insp = inspect_history_page(&rows_old, 50, day, 1, 120);
+        assert!(!insp.continue_next);
+        assert_eq!(insp.reason, "day-boundary-reached");
+        assert!(is_history_coverage_complete(&insp.reason));
+        // Trang ít hơn 50 tin -> history-exhausted (đủ).
+        let rows: Vec<(u64, String)> = (0..30)
+            .map(|i| (day_start + 3_600_000 + (i as u64) * 1000, format!("m{i}")))
+            .collect();
+        let insp = inspect_history_page(&rows, 30, day, 1, 120);
+        assert!(!insp.continue_next);
+        assert_eq!(insp.reason, "history-exhausted");
+        assert!(is_history_coverage_complete(&insp.reason));
+        // Đủ 50 tin, còn trong ngày, chưa hết trang -> tiếp tục.
+        let rows_full: Vec<(u64, String)> = (0..50)
+            .map(|i| (day_start + 3_600_000 + (i as u64) * 1000, format!("m{i}")))
+            .collect();
+        let insp = inspect_history_page(&rows_full, 50, day, 1, 120);
+        assert!(insp.continue_next);
+        assert_eq!(insp.cursor.as_deref(), Some("m0"));
+        assert_eq!(insp.reason, "older-page-available");
+        assert!(!is_history_coverage_complete(&insp.reason));
+        // Hết số trang tối đa -> page-limit (không đủ).
+        let insp = inspect_history_page(&rows_full, 50, day, 120, 120);
+        assert!(!insp.continue_next);
+        assert_eq!(insp.reason, "page-limit");
+        assert!(!is_history_coverage_complete(&insp.reason));
+        // Tin cũ nhất không có cursor -> missing-cursor.
+        let rows_nocursor: Vec<(u64, String)> = (0..50)
+            .map(|i| {
+                (
+                    day_start + 3_600_000 + (i as u64) * 1000,
+                    if i == 0 { String::new() } else { format!("m{i}") },
+                )
+            })
+            .collect();
+        let insp = inspect_history_page(&rows_nocursor, 50, day, 1, 120);
+        assert!(!insp.continue_next);
+        assert_eq!(insp.reason, "missing-cursor");
+        // Trang rỗng không tính là đủ (server có thể trả trang lỗi).
+        assert!(!is_history_coverage_complete("empty-page"));
+        assert!(!is_history_coverage_complete("missing-timestamps"));
+        assert!(!is_history_coverage_complete("page-limit"));
+    }
+
+    #[test]
+    fn apply_history_mark_ghi_va_giu_dau_da_du() {
+        let mut data = ThreadData::default();
+        // Dấu chưa đủ: ghi đầy đủ field.
+        apply_history_mark(&mut data, &history_mark("2026-11-27", false, 2, "page-limit"));
+        assert_eq!(data.topchat_history_date.as_deref(), Some("2026-11-27"));
+        assert_eq!(data.topchat_history_complete, Some(false));
+        assert_eq!(data.topchat_history_version, Some(2));
+        assert_eq!(data.topchat_history_pages, Some(2));
+        assert_eq!(data.topchat_history_reason.as_deref(), Some("page-limit"));
+        // Trang sau đủ: pages cộng dồn (max), complete lên true.
+        apply_history_mark(
+            &mut data,
+            &history_mark("2026-11-27", true, 3, "day-boundary-reached"),
+        );
+        assert_eq!(data.topchat_history_complete, Some(true));
+        assert_eq!(data.topchat_history_pages, Some(3));
+        assert_eq!(
+            data.topchat_history_reason.as_deref(),
+            Some("day-boundary-reached")
+        );
+        // Trang rỗng tới sau KHÔNG hạ cấp nhóm đã đủ.
+        apply_history_mark(&mut data, &history_mark("2026-11-27", false, 4, "empty-page"));
+        assert_eq!(data.topchat_history_complete, Some(true));
+        assert_eq!(
+            data.topchat_history_reason.as_deref(),
+            Some("day-boundary-reached")
+        );
+        // Sang ngày mới: ghi đè, pages đếm lại từ 0.
+        apply_history_mark(
+            &mut data,
+            &history_mark("2026-11-28", false, 1, "history-exhausted"),
+        );
+        assert_eq!(data.topchat_history_date.as_deref(), Some("2026-11-28"));
+        assert_eq!(data.topchat_history_complete, Some(false));
+        assert_eq!(data.topchat_history_pages, Some(1));
+    }
+
+    #[test]
+    fn merge_seen_ids_bo_trung_va_cat_10k() {
+        let mut data = ThreadData::default();
+        merge_topchat_seen_ids(&mut data, &["a".to_string(), "b".to_string()]);
+        merge_topchat_seen_ids(&mut data, &["b".to_string(), "c".to_string()]);
+        assert_eq!(
+            data.topchat_seen_message_ids.as_deref(),
+            Some(vec!["a".to_string(), "b".to_string(), "c".to_string()].as_slice())
+        );
+        // Vượt 10k: chỉ giữ 10k mới nhất.
+        let many: Vec<String> = (0..10_005).map(|i| format!("m{i}")).collect();
+        merge_topchat_seen_ids(&mut data, &many);
+        let stored = data.topchat_seen_message_ids.unwrap();
+        assert_eq!(stored.len(), MAX_TOPCHAT_SEEN_IDS);
+        assert_eq!(stored.first().unwrap(), "m5");
+        assert_eq!(stored.last().unwrap(), "m10004");
+    }
+
+    #[test]
+    fn rollover_reset_ca_lich_su_va_seen_ids() {
+        let mut data = thread_data_with_counts("2026-11-26", &[("111", 5)]);
+        data.topchat_history_date = Some("2026-11-26".to_string());
+        data.topchat_history_complete = Some(true);
+        data.topchat_history_version = Some(2);
+        data.topchat_history_reason = Some("day-boundary-reached".to_string());
+        data.topchat_seen_message_ids = Some(vec!["c1".to_string()]);
+        rollover_counts(&mut data, "2026-11-27");
+        assert_eq!(data.topchat_date.as_deref(), Some("2026-11-27"));
+        assert!(data.topchat_counts.as_ref().unwrap().is_empty());
+        assert_eq!(data.topchat_history_date, None);
+        assert_eq!(data.topchat_history_complete, Some(false));
+        assert_eq!(data.topchat_history_version, Some(0));
+        assert_eq!(data.topchat_seen_message_ids.as_deref(), Some([].as_slice()));
+        // Cùng ngày thì không reset.
+        data.topchat_history_complete = Some(true);
+        rollover_counts(&mut data, "2026-11-27");
+        assert_eq!(data.topchat_history_complete, Some(true));
+    }
+
+    #[test]
+    fn build_topchat_state_doc_lich_su_tu_thread_data() {
+        // Nhãn "ĐÃ QUÉT LỊCH SỬ TỪ 00:00" phải tới được khi ThreadData
+        // đã persist complete=true — hồi quy lỗi nhãn luôn "ĐANG ĐỒNG
+        // BỘ LỊCH SỬ" vì router truyền TopchatHistory::default().
+        let today = vietnam_date_key_now();
+        let mut data = thread_data_with_counts(&today, &[("111", 4)]);
+        data.topchat_history_date = Some(today.clone());
+        data.topchat_history_complete = Some(true);
+        data.topchat_history_version = Some(2);
+        data.topchat_history_reason = Some("day-boundary-reached".to_string());
+        let state = build_topchat_state(&data);
+        assert_eq!(state.history.date, today);
+        assert!(state.history.complete);
+        assert_eq!(state.history.version, 2);
+        assert_eq!(
+            crate::syscmds::topchat_history_label(&state.history, &today),
+            "ĐÃ QUÉT LỊCH SỬ TỪ 00:00"
+        );
+        // Dữ liệu cũ chưa có field lịch sử -> nhãn đồng bộ (không bịa).
+        let data2 = thread_data_with_counts(&today, &[("111", 4)]);
+        let state2 = build_topchat_state(&data2);
+        assert_eq!(
+            crate::syscmds::topchat_history_label(&state2.history, &today),
+            "ĐANG ĐỒNG BỘ LỊCH SỬ"
+        );
+    }
+
+    #[test]
+    fn note_history_gop_dem_khong_cham_chan_doan_realtime() {
+        let mut p = TopchatPending::new();
+        p.note_event("g1", false, "text");
+        p.note_message("g1", "111", "2026-11-27", Some("c-live"));
+        let mut counts = HashMap::new();
+        counts.insert("111".to_string(), 3u64);
+        counts.insert("222".to_string(), 2u64);
+        p.note_history(
+            "g1",
+            "2026-11-27",
+            counts,
+            vec!["h1".to_string(), "h2".to_string()],
+            Some(history_mark("2026-11-27", true, 1, "history-exhausted")),
+        );
+        // Chẩn đoán realtime chỉ đếm tin live (1), không tính backfill.
+        let d = p.snapshot_diagnostics();
+        assert_eq!(d.received, 1);
+        assert_eq!(d.counted, 1);
+        // Drain gộp cả 2 nguồn + dấu coverage.
+        let drained = p.drain_all();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].counts.get("111"), Some(&4));
+        assert_eq!(drained[0].counts.get("222"), Some(&2));
+        assert_eq!(
+            drained[0].seen_ids,
+            vec!["c-live".to_string(), "h1".to_string(), "h2".to_string()]
+        );
+        assert_eq!(drained[0].history.as_ref().unwrap().complete, true);
+        // Nhóm chỉ có dấu (không tin mới) vẫn drain để persist dấu.
+        let mut p2 = TopchatPending::new();
+        p2.note_history(
+            "g9",
+            "2026-11-27",
+            HashMap::new(),
+            Vec::new(),
+            Some(history_mark("2026-11-27", true, 2, "day-boundary-reached")),
+        );
+        assert!(!p2.is_empty());
+        let drained2 = p2.drain_all();
+        assert_eq!(drained2.len(), 1);
+        assert!(drained2[0].counts.is_empty());
+        assert_eq!(drained2[0].history.as_ref().unwrap().pages, 2);
     }
 }
