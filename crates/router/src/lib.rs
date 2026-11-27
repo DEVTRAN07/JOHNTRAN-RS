@@ -1513,18 +1513,9 @@ impl Router {
             // /admin quản lý danh sách admin/support (plugins/commands/admin.js).
             // Không args → thẻ hướng dẫn (RenderAdminHelpCard), đúng JS.
             "admin" => {
-                if args.is_empty() {
-                    let (name_opt, avatar_url, avatar_path) =
-                        self.requester_profile(uid_from).await;
-                    let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                    if let Some(reply) = render_folder_menu(
-                        "admin", uid_from, &name, &avatar_url, &avatar_path, &cfg,
-                    )
-                    .await
-                    {
-                        return reply;
-                    }
-                }
+                // Kiểm tra role 2 TRƯỚC mọi hiển thị: người thường không
+                // được xem cả menu nhóm admin (trước đây nhánh
+                // args.is_empty() → render_folder_menu chạy trước check).
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
@@ -6362,6 +6353,70 @@ mod tests {
         assert!(
             matches!(r, Reply::Text(ref t) if t.contains("nhóm quản trị")),
             "role 2 ngoài admin-group phải bị chặn"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// /admin trần + /theme chặn role 2 (JS: admin.js/theme.js role 2):
+    /// - người thường gõ /admin trần → ROLE_DENIED, không thấy menu
+    ///   nhóm admin (trước đây nhánh args.is_empty() → render_folder_menu
+    ///   chạy trước check nên lộ menu);
+    /// - admin gõ /admin trần → qua cổng role 2 (hình dạng thẻ hướng dẫn
+    ///   "QUẢN LÝ ADMIN BOT" do RenderAdminHelpCard được khóa ở test
+    ///   `admin_cmd_step` + canvas `admin_help_renders`, xem ghi chú
+    ///   trong test);
+    /// - người thường gõ /theme 1 → ROLE_DENIED (theme.js role 2).
+    #[tokio::test]
+    async fn admin_tran_va_theme_chan_role_2() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-admin-theme-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        let router = Router::new(cfg, store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi cờ bật");
+        let fields = commands::EventFields::default();
+        // /admin trần của người thường: từ chối quyền, không ra menu.
+        let r = router
+            .handle_command("g1", true, "u1", "/admin", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("không có quyền")),
+            "/admin trần của người thường phải báo không có quyền"
+        );
+        // /admin trần của admin: qua được cổng role 2 (không bị từ chối,
+        // không im lặng) → đi vào nhánh thẻ hướng dẫn. KHÔNG assert hình
+        // dạng thẻ ở đây: vẽ thẻ lần đầu trên máy test tốn >25s
+        // (canvas `admin_help_renders` đo 106s khi máy đông worker) nên
+        // `handle_command` trả câu timeout 25s trước khi vẽ xong — hình
+        // dạng thẻ đã được khóa bởi 2 test nhanh hơn: `admin_cmd_step`
+        // bare → RenderAdminHelpCard (commands::admin) và
+        // `admin_help_renders` (canvas, spec QUẢN LÝ ADMIN BOT).
+        let r = router
+            .handle_command("g1", true, "admin1", "/admin", &fields)
+            .await;
+        assert!(
+            !matches!(r, Reply::Text(ref t) if t.contains("không có quyền"))
+                && !matches!(r, Reply::None),
+            "/admin trần của admin phải qua cổng role 2 (không bị từ chối/im lặng)"
+        );
+        // /theme 1 của người thường: từ chối quyền (theme.js role 2).
+        let r = router
+            .handle_command("g1", true, "u1", "/theme 1", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("không có quyền")),
+            "/theme 1 của người thường phải báo không có quyền"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
