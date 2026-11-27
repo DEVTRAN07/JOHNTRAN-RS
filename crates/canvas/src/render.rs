@@ -253,6 +253,9 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         "card" => render_card(spec),
         // Thẻ hồ sơ thành viên /card (profileCard.js).
         "profile_card" => crate::profile_card::render_profile_card(spec),
+        // Thẻ hồ sơ Facebook /infofb — cùng shape name/avatarUrl/rows/link
+        // như profile_card (media.rs infofb_card_spec).
+        "infofb" => crate::profile_card::render_profile_card(spec),
         // Nhạc (music.js).
         "music-grid" | "music_grid" | "search_grid" | "search" => render_search_grid(spec),
         "music-nowplaying" | "music_nowplaying" | "now_playing" | "nowplaying" => {
@@ -5389,6 +5392,30 @@ mod tests {
             "footer": "JOHNTRAN-JS"
         });
         let png = dispatch(&spec).expect("card");
+        assert!(!png.is_empty());
+        assert_eq!(png_size(&png).0, 750);
+    }
+
+    #[test]
+    fn infofb_renders_profile_card() {
+        // Hồi quy: /infofb từng rơi vào `unknown canvas type: infofb`
+        // vì dispatch() thiếu arm "infofb" (media.rs infofb_card_spec
+        // đã emit đúng type). Spec y hệt infofb_run trả về.
+        let spec = json!({
+            "type": "infofb",
+            "name": "Mark Zuckerberg",
+            "avatarUrl": "",
+            "rows": [
+                ["» Người theo dõi", "0"],
+                ["» Lượt thích", "0"],
+                ["» Giới tính", "Không công khai"],
+                ["» Sinh nhật", "Không công khai"],
+                ["» Địa điểm", "Không công khai"],
+                ["» ID", "zuck"]
+            ],
+            "link": "@zuck"
+        });
+        let png = dispatch(&spec).expect("infofb phải render, không lỗi unknown canvas type");
         assert!(!png.is_empty());
         assert_eq!(png_size(&png).0, 750);
     }
