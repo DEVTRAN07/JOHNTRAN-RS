@@ -715,10 +715,12 @@ impl Router {
 
         // Chốt bật/tắt bot (JS: nhóm mặc định TẮT — bot_enabled=false).
         // Nhóm chưa bật thì im lặng HOÀN TOÀN: không trả lệnh, không cảnh
-        // báo spam, không chạy event/anti. Chỉ `/bot on` và `/bot status`
-        // lọt qua (để admin bật bot / xem danh sách nhóm đang bật); nhánh
-        // "bot" bên dưới vẫn kiểm tra role admin bot (role 2). Đặt trước
-        // check_spam để cảnh báo spam cũng không lọt ra khi bot đang tắt.
+        // báo spam, không chạy event/anti. Chỉ `/bot on`, `/bot status`
+        // và `/bot` trần (JS: không args = "status", bot.js
+        // `args[0] || "status"`) lọt qua (để admin bật bot / xem danh
+        // sách nhóm đang bật); nhánh "bot" bên dưới vẫn kiểm tra role
+        // admin bot (role 2). Đặt trước check_spam để cảnh báo spam cũng
+        // không lọt ra khi bot đang tắt.
         // Chat riêng không qua chốt này (JS: riêng luôn bật; tin riêng đã
         // bị bỏ qua ở listen.rs khi allow_private_command=false).
         if is_group
@@ -727,7 +729,7 @@ impl Router {
             )
         {
             let first_arg = args.first().map(|s| s.as_str()).unwrap_or("");
-            if !(cmd == "bot" && matches!(first_arg, "on" | "status")) {
+            if !(cmd == "bot" && matches!(first_arg, "" | "on" | "status")) {
                 return Reply::None;
             }
         }
@@ -1488,35 +1490,27 @@ impl Router {
                     .await
             }
             "bot" => {
-                // Không args → thẻ thư mục BOT (như /admin). Không kiểm
+                // Không args = "status" như JS (bot.js `args[0] ||
+                // "status"`): /bot trần ra thẻ bot-groups, KHÔNG ra thẻ
+                // thư mục BOT. Thư mục Bot vẫn mở được qua shortcut riêng
+                // /mybot (nhánh folder-shortcut ở đầu hàm). Không kiểm
                 // tra quyền ở đây: body dưới đã xử lý ROLE_DENIED và
                 // im lặng hoàn toàn khi nhóm OFF + /bot status.
-                if args.is_empty() {
-                    let (name_opt, avatar_url, avatar_path) =
-                        self.requester_profile(uid_from).await;
-                    let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                    if let Some(reply) = render_folder_menu(
-                        "bot", uid_from, &name, &avatar_url, &avatar_path, &cfg,
-                    )
-                    .await
-                    {
-                        return reply;
-                    }
-                }
                 // Dùng thread_data đã đọc ở đầu hàm, không đọc store lại.
                 let data = thread_data.clone().unwrap_or_default();
 
                 let currently =
                     commands::admin::is_group_bot_enabled(data.bot_enabled);
-                // Nhóm đang OFF: /bot status của người thường im lặng
-                // hoàn toàn (không trả ROLE_DENIED) — đúng quy tắc user
+                // Nhóm đang OFF: /bot status (kể cả /bot trần — JS coi
+                // không args là "status") của người thường im lặng hoàn
+                // toàn (không trả ROLE_DENIED) — đúng quy tắc user
                 // "OFF thì im lặng HOÀN TOÀN". Riêng /bot on của người
                 // thường vẫn giữ câu báo không có quyền như trước.
                 let first_arg = args.first().map(|s| s.as_str()).unwrap_or("");
                 if is_group
                     && !currently
                     && !Self::is_admin(&cfg, uid_from)
-                    && first_arg == "status"
+                    && matches!(first_arg, "" | "status")
                 {
                     return Reply::None;
                 }
@@ -4044,7 +4038,9 @@ impl Router {
                     }
                 }
             }
-            AdminStep::RenderBotGroupsCard => self.handle_bot_status(cfg).await,
+            AdminStep::RenderBotGroupsCard => {
+                self.handle_bot_status(thread_id, is_group, cfg).await
+            }
             AdminStep::RequestUpdateThenExit { ack_text, code } => {
                 // Tên bot phải khớp đúng 1 chuẩn: cfg.name_bot — main.rs
                 // đọc báo cáo update-result.json cũng bằng cfg.name_bot
@@ -4320,7 +4316,12 @@ impl Router {
     /// /bot status: thu thập nhóm đang bật rồi vẽ thẻ Canvas "bot-groups"
     /// (port từ plugins/commands/bot.js collectEnabledGroups +
     /// sendStatusCard). Nhóm lấy theo lô 20 như JS collectBotGroupKeys.
-    async fn handle_bot_status(&self, cfg: &Config) -> Reply {
+    async fn handle_bot_status(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        cfg: &Config,
+    ) -> Reply {
         let Some(bot) = self.bot.lock().await.clone() else {
             return Reply::Text(commands::admin::bot_status_error_text(
                 "bot chưa đăng nhập Zalo",
@@ -4430,7 +4431,12 @@ impl Router {
                 });
             }
         }
-        let spec = commands::admin::bot_status_spec(&cfg.name_bot, "", "4.0.0", &groups);
+        // Avatar bot thật cho thẻ (JS: profile.avatar): tra qua
+        // get_user_info như /menu; không lấy được thì "" → renderer vẽ
+        // monogram như trước.
+        let (_, _, bot_avatar) = self.requester_profile(&bot.uid).await;
+        let spec =
+            commands::admin::bot_status_spec(&cfg.name_bot, &bot_avatar, "4.0.0", &groups);
         // Render trên blocking pool (không chặn executor async). Giữ đúng
         // 2 nhánh fallback cũ: ghi file lỗi → câu lỗi; vẽ lỗi → bảng
         // text quyền QTV.
@@ -4449,6 +4455,32 @@ impl Router {
                 match std::fs::write(&path, &png) {
                     Ok(()) => {
                         schedule_cleanup(path.clone());
+                        // JS /bot status gửi 2 tin: thẻ bot-groups rồi 1
+                        // tin text bảng quyền QTV (bot.js). handle_command
+                        // chỉ trả 1 Reply nên thẻ đi qua Reply, bảng QTV
+                        // gửi trực tiếp — nhưng phải chờ thẻ đi trước:
+                        // listen.rs chỉ gửi Reply SAU khi handle_command
+                        // trả về, nên hẹn 2s rồi mới gửi (tiền lệ hẹn
+                        // 1.5s ở schedule_exit). Chỉ gửi khi xác minh được
+                        // quyền ít nhất 1 nhóm (verificationAvailable của
+                        // JS); khi render lỗi thì bảng đã là Reply dự phòng
+                        // nên không gửi thêm.
+                        if summary.unknown_groups.len() < summary.total_groups {
+                            let qtv_text = commands::admin::build_bot_group_key_status(
+                                &summary,
+                            );
+                            let bot_clone = bot.clone();
+                            let tid = thread_id.to_string();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                if let Err(e) = bot_clone
+                                    .send_message(&tid, &qtv_text, is_group)
+                                    .await
+                                {
+                                    eprintln!("[bot] gửi bảng quyền QTV lỗi: {e}");
+                                }
+                            });
+                        }
                         Reply::Attachment {
                             text: String::new(),
                             file: path,
@@ -4459,9 +4491,9 @@ impl Router {
                     }
                 }
             }
-            // canvas chưa có renderer "bot-groups": gửi bảng text quyền
-            // QTV thay vì chỉ báo lỗi (JS khi render lỗi thì báo lỗi;
-            // bảng text vẫn đúng dữ liệu đã thu thập).
+            // Render lỗi: gửi bảng text quyền QTV thay vì chỉ báo lỗi
+            // (JS khi render lỗi thì báo lỗi; bảng text vẫn đúng dữ liệu
+            // đã thu thập).
             Ok(Err(_)) | Err(_) => {
                 Reply::Text(commands::admin::build_bot_group_key_status(&summary))
             }
@@ -5488,6 +5520,56 @@ mod tests {
                 .handle_command("g1", true, "admin1", "/bot status", &fields)
                 .await
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// /bot trần = /bot status như JS (bot.js `args[0] || "status"`):
+    /// ra thẻ bot-groups (ở test chưa login nên là text lỗi status, vẫn
+    /// chứng minh đã đi vào bot_step), KHÔNG ra thẻ thư mục BOT; nhóm
+    /// OFF thì /bot trần của admin lọt qua gate như "status", của người
+    /// thường im lặng hoàn toàn như /bot status.
+    #[tokio::test]
+    async fn bot_tran_vao_status_khong_ra_folder_menu() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-bot-bare-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        let router = Router::new(cfg, store);
+        let fields = commands::EventFields::default();
+        let is_none = |r: &Reply| matches!(r, Reply::None);
+        // Chưa login: đi vào status sẽ trả text lỗi rõ ràng (không phải
+        // thẻ thư mục BOT — thẻ đó là Attachment, text đó là câu khác).
+        let status_err = |r: &Reply| {
+            matches!(r, Reply::Text(t) if t.contains("Không thể tạo danh sách nhóm đang bật"))
+        };
+
+        // Nhóm OFF, /bot trần của admin: lọt gate (coi như "status") →
+        // bot_step → thẻ status (text lỗi vì chưa login).
+        let r = router
+            .handle_command("g1", true, "admin1", "/bot", &fields)
+            .await;
+        assert!(status_err(&r), "bot tran admin OFF phai vao status");
+        // Nhóm OFF, /bot trần của người thường: im lặng hoàn toàn.
+        assert!(is_none(
+            &router.handle_command("g1", true, "u1", "/bot", &fields).await
+        ));
+        // Bật nhóm (chờ qua cooldown 1s của /bot cho admin1).
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let r = router
+            .handle_command("g1", true, "admin1", "/bot on", &fields)
+            .await;
+        assert!(matches!(r, Reply::Text(_)));
+        // Nhóm đã bật, /bot trần vẫn vào status (không ra folder menu).
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let r = router
+            .handle_command("g1", true, "admin1", "/bot", &fields)
+            .await;
+        assert!(status_err(&r), "bot tran admin ON phai vao status");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
