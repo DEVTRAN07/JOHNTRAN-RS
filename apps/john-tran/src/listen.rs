@@ -42,7 +42,9 @@ use commands::eventcmds::{
 use commands::metrics::{
     flush_topchat_to_store, is_countable_topchat_message, shared_metrics,
 };
-use commands::syscmds::{extract_group_name, make_personal_message, vietnam_date_key_now, welcome_card_spec};
+use commands::syscmds::{
+    extract_group_name, make_personal_message, vietnam_date_key_now, welcome_card_spec, CacheStat,
+};
 use commands::EventFields;
 use media::cache::MediaCache;
 use router::{Reply, Router};
@@ -151,6 +153,22 @@ async fn report_attach_failure(
 /// Mỗi lần gửi qua API Zalo chặn 30s (file đính kèm chặn 150s —
 /// xem ATTACH_SEND_TIMEOUT): kết nối Zalo treo thì task này
 /// vẫn thoát (báo lỗi) thay vì kẹt worker nhóm vô hạn.
+/// Đo 1 call API Zalo rồi ghi vào `Metrics` (cho `/stats`: mục
+/// "THỜI GIAN API ZALO" — khớp JS `trackZaloApiLatency` trong
+/// `core/message.js`). Bọc future của call rồi mới đưa vào
+/// `tokio::time::timeout` ở ngoài: đo đúng thời gian call, kể cả
+/// khi timeout cắt (mẫu đó ghi ~30s/150s, đúng bản chất "call chậm").
+async fn api_timed<Fut, T>(method: &'static str, fut: Fut) -> T
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let started = Instant::now();
+    let out = fut.await;
+    shared_metrics()
+        .record_api_call(method, started.elapsed().as_secs_f64() * 1000.0);
+    out
+}
+
 async fn send_reply(
     bot: &ZaloBot,
     panel: &panel::PanelState,
@@ -163,7 +181,10 @@ async fn send_reply(
         Reply::Text(msg) => {
             let r = tokio::time::timeout(
                 Duration::from_secs(30),
-                bot.send_message_track(&job.thread_id, &msg, job.is_group),
+                api_timed(
+                    "sendMessage",
+                    bot.send_message_track(&job.thread_id, &msg, job.is_group),
+                ),
             )
             .await;
             match r {
@@ -221,11 +242,14 @@ async fn send_reply(
         Reply::TextWithMentions { text, mentions } => {
             let r = tokio::time::timeout(
                 Duration::from_secs(30),
-                bot.send_message_with_mentions_track(
-                    &job.thread_id,
-                    &text,
-                    &mentions,
-                    job.is_group,
+                api_timed(
+                    "sendMessageWithMentions",
+                    bot.send_message_with_mentions_track(
+                        &job.thread_id,
+                        &text,
+                        &mentions,
+                        job.is_group,
+                    ),
                 ),
             )
             .await;
@@ -251,12 +275,15 @@ async fn send_reply(
             let path = file.to_string_lossy().to_string();
             let r = tokio::time::timeout(
                 ATTACH_SEND_TIMEOUT,
-                bot.send_attachment_with_caption_track(
-                    &job.thread_id,
-                    &path,
-                    &text,
-                    &[],
-                    job.is_group,
+                api_timed(
+                    "sendAttachment",
+                    bot.send_attachment_with_caption_track(
+                        &job.thread_id,
+                        &path,
+                        &text,
+                        &[],
+                        job.is_group,
+                    ),
                 ),
             )
             .await;
@@ -292,12 +319,15 @@ async fn send_reply(
             let path = file.to_string_lossy().to_string();
             let r = tokio::time::timeout(
                 ATTACH_SEND_TIMEOUT,
-                bot.send_attachment_with_caption_track(
-                    &job.thread_id,
-                    &path,
-                    &text,
-                    &mentions,
-                    job.is_group,
+                api_timed(
+                    "sendAttachment",
+                    bot.send_attachment_with_caption_track(
+                        &job.thread_id,
+                        &path,
+                        &text,
+                        &mentions,
+                        job.is_group,
+                    ),
                 ),
             )
             .await;
@@ -396,7 +426,7 @@ async fn send_voice_file(
     if !text.is_empty() {
         let r = tokio::time::timeout(
             Duration::from_secs(30),
-            bot.send_message(thread_id, text, is_group),
+            api_timed("sendMessage", bot.send_message(thread_id, text, is_group)),
         )
         .await;
         match r {
@@ -413,14 +443,20 @@ async fn send_voice_file(
     }
     match tokio::time::timeout(
         Duration::from_secs(60),
-        bot.upload_voice_url(aac_path, thread_id, is_group),
+        api_timed(
+            "uploadVoice",
+            bot.upload_voice_url(aac_path, thread_id, is_group),
+        ),
     )
     .await
     {
         Ok(Ok(voice_url)) => {
             let r = tokio::time::timeout(
                 Duration::from_secs(30),
-                bot.send_voice(thread_id, &voice_url, None, is_group),
+                api_timed(
+                    "sendVoice",
+                    bot.send_voice(thread_id, &voice_url, None, is_group),
+                ),
             )
             .await;
             match r {
@@ -551,7 +587,11 @@ fn fire_reaction(
     let cid = cid.to_string();
     let tid = thread_id.to_string();
     tokio::spawn(async move {
-        let _ = bot.add_reaction(icon, &mid, &cid, &tid, is_group).await;
+        let _ = api_timed(
+            "addReaction",
+            bot.add_reaction(icon, &mid, &cid, &tid, is_group),
+        )
+        .await;
     });
 }
 
@@ -2686,8 +2726,34 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     let mut cache_flush_tick = tokio::time::interval(CACHE_FLUSH_INTERVAL);
     let mut cleanup_tick = tokio::time::interval(WORKER_CLEANUP_INTERVAL);
 
+    // Sampler độ trễ vòng lặp (tương đương event-loop lag của Node —
+    // JS `core/health.js` dùng histogram `perf_hooks`, Rust/tokio
+    // không có sẵn nên đo bằng timer drift): ngủ 100ms rồi đo thời
+    // gian thực trôi qua, phần vượt là lag. Chạy 1 task nền duy nhất
+    // cho cả tiến trình (serve chỉ gọi 1 lần); ghi vào Metrics dùng
+    // chung để `/stats` đọc P95/P99. Không `await` ở đây nên không
+    // chặn đường nhận event.
+    tokio::spawn(async move {
+        let mut last = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = Instant::now();
+            let elapsed_ms = now.duration_since(last).as_secs_f64() * 1000.0;
+            last = now;
+            shared_metrics().record_event_loop_lag((elapsed_ms - 100.0).max(0.0));
+        }
+    });
+
     'outer: loop {
-        let mut rx = match bot.listen().await {
+        // Giai đoạn SDK "ws_listen": thời gian mở WebSocket listen
+        // (mỗi lần nối lại đều đo 1 mẫu, kể cả lần lỗi).
+        let ws_started = Instant::now();
+        let listen_result = bot.listen().await;
+        shared_metrics().record_sdk_phase(
+            "ws_listen",
+            ws_started.elapsed().as_secs_f64() * 1000.0,
+        );
+        let mut rx = match listen_result {
             Ok(rx) => {
                 // LƯU Ý: KHÔNG reset consecutive_failures ở đây — nối thành
                 // công rồi ngắt ngay (chưa event nào) vẫn tính là 1 failure
@@ -2766,6 +2832,25 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                             }
                         });
                     }
+                    // Số liệu cache thật cho /stats: 1 IPC `stats()` mỗi
+                    // tick 30s (rẻ, chạy blocking riêng, không chặn vòng
+                    // nhận event) — entries + cap 50k của worker (khớp
+                    // `MAX_ENTRIES` trong `crates/cache/src/main.rs`).
+                    // Worker không đếm hit/miss nên `hit_rate` để "—",
+                    // KHÔNG bịa tỉ lệ (xem `record_cache_stats`).
+                    // Lỗi stats thì thôi — giữ số lần trước.
+                    let client2 = cache_client.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let mut client = client2.lock().unwrap();
+                        if let Ok(st) = client.stats() {
+                            shared_metrics().record_cache_stats(vec![CacheStat {
+                                name: "Tin nhắn".to_string(),
+                                size: st.entries as u64,
+                                max: 50_000,
+                                hit_rate: "—".to_string(),
+                            }]);
+                        }
+                    });
                 }
                 _ = cleanup_tick.tick() => {
                     let removed = prune_idle_workers(&mut workers, &mut last_seen, Instant::now());
@@ -2975,6 +3060,17 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                 // dưới — panel đếm "tin đã nhận").
                                 panel.note_message();
                                 shared_metrics().record_message();
+                                // Tuổi tin lúc nhận (JS `trackIncomingMessage`):
+                                // `data.ts` là lúc Zalo tạo tin; so với lúc
+                                // bot nhận để tách "Zalo gửi chậm" khỏi
+                                // "bot xử lý chậm". Cửa sổ hợp lệ + kẹp
+                                // tuổi âm nhẹ về 0 nằm trong
+                                // `record_message_delivery_age`.
+                                if let Some(ts_ms) = message_timestamp_ms(raw) {
+                                    shared_metrics().record_message_delivery_age(
+                                        (now_ms_now as i64 - ts_ms as i64) as f64,
+                                    );
+                                }
                                 if !text.trim().is_empty() {
                                     panel.note_recent(&thread_id, is_group, &uid_from, &text);
                                 }

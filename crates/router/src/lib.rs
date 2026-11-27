@@ -211,6 +211,38 @@ impl Drop for DispatchTimer {
     }
 }
 
+/// Đo thời gian chỉ phần chạy lệnh (handler) rồi ghi vào `Metrics` khi
+/// drop — khớp JS `trackCommandExecutionLatency` (dispatcher đo quanh
+/// `run()` của lệnh). Đặt ngay trước `match cmd` trong
+/// `handle_command_inner` (đã qua chốt bật/tắt, cooldown, đọc store)
+/// nên không gồm các khâu đó; drop chạy trên mọi đường return của
+/// match (kể cả lệnh lỗi/timeout — future bị drop khi quá 25s cũng
+/// ghi 1 mẫu). KHÔNG thêm field `Metrics` vào `Router` — ghi vào
+/// instance dùng chung `shared_metrics()` (xem TÍCH HỢP trong
+/// `commands::metrics`).
+struct HandlerTimer<'a> {
+    name: &'a str,
+    started: Instant,
+}
+
+impl<'a> HandlerTimer<'a> {
+    fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for HandlerTimer<'_> {
+    fn drop(&mut self) {
+        commands::metrics::shared_metrics().record_handler_latency(
+            self.name,
+            self.started.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
+}
+
 /// Số bài nhạc mỗi trang (JS `core/music/command.js`: `perPage = 7`).
 const MUSIC_PAGE_SIZE: usize = 7;
 
@@ -846,6 +878,10 @@ impl Router {
             let (name_opt, _, _) = self.requester_profile(uid_from).await;
             ctx = ctx.with_sender_name(name_opt.unwrap_or_default());
         }
+
+        // Đo thời gian chỉ phần chạy lệnh (xem `HandlerTimer`): từ đây
+        // trở đi mới là handler thật, các khâu cổng vào đã xong.
+        let _handler_timer = HandlerTimer::new(&cmd);
 
         match cmd.as_str() {
             "menu" | "help" => {

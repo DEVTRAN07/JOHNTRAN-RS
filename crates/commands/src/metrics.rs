@@ -24,9 +24,32 @@
 //! - Snapshot `jobs`: Rust chưa có job-queue/worker-pool tương đương JS
 //!   (`core/jobQueue`, worker pool) nên lane/worker để trống — xem
 //!   `syscmds::build_jobs_snapshot` (RAM thật, còn lại chờ nguồn).
-//! - `slow_handlers`, `message_delivery_age`, `event_loop`, `api_calls`,
-//!   `sdk_phases`, `caches`: chưa có nguồn đo — snapshot để trống/None,
-//!   `build_stats_text` in đúng các dòng "Chưa có dữ liệu" như JS.
+//! - `slow_handlers`: router đo thời gian chỉ phần chạy lệnh
+//!   (`handle_command_inner`, từ lúc vào `match cmd` — đã qua chốt
+//!   bật/tắt/cooldown) qua `record_handler_latency`.
+//! - `message_delivery_age`: listen.rs đo tuổi tin lúc nhận
+//!   (`now - data.ts`, cửa sổ hợp lệ như JS) qua
+//!   `record_message_delivery_age`.
+//! - `api_calls`: listen.rs đo quanh từng call API Zalo ở đường gửi
+//!   (`send_reply`/`send_voice_file`/`fire_reaction`) qua
+//!   `record_api_call`.
+//! - `sdk_phases`: giai đoạn vòng đời SDK Zalo — login cookie/QR
+//!   (main.rs) + mở WebSocket listen (listen.rs) — qua
+//!   `record_sdk_phase`. (JS đo phase từng request trong SDK qua
+//!   `onRequestTiming`; Rust không có hook tương đương trong zalo-rs
+//!   nên chỉ đo được các giai đoạn vòng đời mà bot tự điều khiển.)
+//! - `event_loop`: sampler nền trong listen.rs đo timer drift của
+//!   tokio mỗi 100ms (tương đương event-loop lag của Node — JS dùng
+//!   histogram `perf_hooks`, Rust không có sẵn) qua
+//!   `record_event_loop_lag`.
+//! - `caches`: listen.rs lấy `MessageCacheClient::stats()` mỗi tick
+//!   flush cache (30s) rồi ghi qua `record_cache_stats` (size + cap
+//!   50k thật; worker không đếm hit/miss nên `hit_rate` để "—",
+//!   KHÔNG bịa tỉ lệ).
+//! - `ai_requests`: đếm mỗi lần gọi OpenAI Moderations để kiểm duyệt
+//!   ảnh anti-nude (listen.rs ghi qua `record_ai_request` trước mỗi
+//!   lần gọi thật). JS không tăng bộ đếm này ở đâu nên bản JS luôn 0;
+//!   Rust đếm đúng số lần gọi AI thật (không có lệnh chat AI riêng).
 //! - `TopchatHistory`: chưa persist vào `ThreadData` (JS lưu
 //!   `topchatHistoryDate/Complete/Version/Reason` trong thread data)
 //!   và chưa có backfill lịch sử qua `old_messages` (khó — phase sau).
@@ -62,6 +85,17 @@
 //! - Arm `"jobs"`: `run_jobs(ctx, &build_jobs_snapshot_with(...))` —
 //!   xem `syscmds::build_jobs_snapshot` để biết nguồn thật nào điền
 //!   được ngay (RAM) và nguồn nào chưa có (lane/worker).
+//! - Các mục còn lại của `/stats` cũng đã có nguồn thật (không còn
+//!   hardcode rỗng trong `build_stats_snapshot`):
+//!   `record_handler_latency` — router (`HandlerTimer` trước
+//!   `match cmd`); `record_message_delivery_age` — listen.rs (tuổi
+//!   tin lúc qua dedup); `record_api_call` — listen.rs (đường gửi);
+//!   `record_sdk_phase` — main.rs (login) + listen.rs (mở WS);
+//!   `record_event_loop_lag` — sampler nền trong listen.rs;
+//!   `record_cache_stats` — listen.rs (tick flush cache 30s).
+//!   `ai_requests` đếm mỗi lần gọi OpenAI Moderations (anti-nude,
+//!   listen.rs ghi qua `record_ai_request`); JS không tăng bộ đếm này
+//!   nên bản JS luôn 0 — không có lệnh chat AI riêng.
 //! - Lệnh lỗi: listen không phân biệt được lệnh lỗi vì
 //!   `handle_command` trả `Reply`, không trả lỗi — listen ghi
 //!   `record_command` cho MỌI lệnh có prefix. Router chỉ gọi thêm
@@ -74,9 +108,9 @@
 //! đầy đủ, đừng `use` cả hai cùng lúc.
 
 use crate::syscmds::{
-    build_ranking, vietnam_date_key_from_unix, vietnam_date_key_now, CmdLatency, DayStats,
-    LatencyStat, StatsSnapshot, TopchatCounts, TopchatDiagnostics, TopchatHistory, TopchatMember,
-    TopchatState,
+    build_ranking, vietnam_date_key_from_unix, vietnam_date_key_now, CacheStat, CmdLatency,
+    DayStats, EventLoopStat, LatencyStat, StatsSnapshot, TopchatCounts, TopchatDiagnostics,
+    TopchatHistory, TopchatMember, TopchatState,
 };
 use store::{ThreadData, ThreadStore};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -101,6 +135,8 @@ const MAX_SAMPLES_PER_COMMAND: usize = 200;
 const MAX_GLOBAL_SAMPLES: usize = 1000;
 /// Số lệnh tối đa trong bảng top của `/stats`.
 const TOP_COMMANDS_LIMIT: usize = 10;
+/// Số mẫu độ trễ vòng lặp giữ lại (sampler 100ms -> ~60 giây gần nhất).
+const MAX_EVENT_LOOP_SAMPLES: usize = 600;
 
 /// Tổng hợp độ trễ lệnh: trung bình + gần nhất + số mẫu.
 /// (`command_latency_ms` mà task yêu cầu: trung bình/cuối.)
@@ -135,6 +171,24 @@ struct MetricsInner {
     /// Mẫu độ trễ từng chặng listener ("ingest", "dispatch", ...) —
     /// chặng nào chưa từng đo thì vắng mặt (snapshot để trống).
     listener_stages: HashMap<String, VecDeque<f64>>,
+    /// Mẫu độ trễ chỉ phần chạy lệnh, theo từng lệnh (khớp JS
+    /// `commandExecutionLatencies` — `trackCommandExecutionLatency`).
+    handler_latencies: HashMap<String, VecDeque<f64>>,
+    /// Mẫu độ trễ từng call API Zalo, theo tên method (khớp JS
+    /// `zaloApiLatencies` — `trackZaloApiLatency`).
+    api_calls: HashMap<String, VecDeque<f64>>,
+    /// Mẫu độ trễ từng giai đoạn SDK Zalo (khớp JS
+    /// `zaloSdkPhaseLatencies` — `trackZaloSdkPhaseLatency`).
+    sdk_phases: HashMap<String, VecDeque<f64>>,
+    /// Mẫu tuổi tin lúc nhận (now - data.ts), toàn cục (khớp JS
+    /// `messageDeliveryAgeLatencies`, key "zalo-server-to-bot").
+    message_delivery_ages: VecDeque<f64>,
+    /// Mẫu độ trễ vòng lặp (timer drift 100ms), toàn cục — để tính
+    /// P95/P99 cho `event_loop` (khớp JS `getEventLoopMetrics`).
+    event_loop_lags: VecDeque<f64>,
+    /// Số liệu cache mới nhất do listen.rs đẩy vào mỗi tick flush
+    /// (30s) — snapshot đọc thẳng, không gọi IPC lúc chạy `/stats`.
+    caches: Vec<CacheStat>,
     started_at: Instant,
 }
 
@@ -155,6 +209,12 @@ impl MetricsInner {
             first_response: VecDeque::new(),
             first_response_by_command: HashMap::new(),
             listener_stages: HashMap::new(),
+            handler_latencies: HashMap::new(),
+            api_calls: HashMap::new(),
+            sdk_phases: HashMap::new(),
+            message_delivery_ages: VecDeque::new(),
+            event_loop_lags: VecDeque::new(),
+            caches: Vec::new(),
             started_at: Instant::now(),
         }
     }
@@ -326,6 +386,79 @@ impl Metrics {
         MetricsInner::push_stage_sample(&mut inner.listener_stages, name, latency_ms);
     }
 
+    /// Ghi nhận độ trễ chỉ phần chạy lệnh (handler) của 1 lệnh — khớp
+    /// JS `trackCommandExecutionLatency` (dispatcher đo quanh `run()`):
+    /// KHÔNG gồm chốt bật/tắt, cooldown, đọc store ở đầu router hay
+    /// thời gian gửi reply. Router ghi qua guard `HandlerTimer` đặt
+    /// ngay trước `match cmd` trong `handle_command_inner`.
+    pub fn record_handler_latency(&self, name: &str, latency_ms: f64) {
+        if name.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        MetricsInner::push_stage_sample(&mut inner.handler_latencies, name, latency_ms);
+    }
+
+    /// Ghi nhận độ trễ 1 call API Zalo (`method` như `"sendMessage"`,
+    /// `"sendAttachment"`, `"addReaction"` — khớp JS
+    /// `trackZaloApiLatency`). listen.rs đo quanh từng call ở đường
+    /// gửi (`send_reply`/`send_voice_file`/`fire_reaction`).
+    pub fn record_api_call(&self, method: &str, latency_ms: f64) {
+        if method.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        MetricsInner::push_stage_sample(&mut inner.api_calls, method, latency_ms);
+    }
+
+    /// Ghi nhận độ trễ 1 giai đoạn SDK Zalo (`phase` như
+    /// `"login_cookie"`, `"login_qr"`, `"ws_listen"` — khớp JS
+    /// `trackZaloSdkPhaseLatency`). Chỉ các giai đoạn vòng đời mà bot
+    /// tự điều khiển mới đo được (zalo-rs không có hook
+    /// `onRequestTiming` như SDK JS).
+    pub fn record_sdk_phase(&self, phase: &str, latency_ms: f64) {
+        if phase.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        MetricsInner::push_stage_sample(&mut inner.sdk_phases, phase, latency_ms);
+    }
+
+    /// Ghi nhận tuổi của 1 tin lúc bot nhận (`now - data.ts`, ms) —
+    /// khớp JS `trackIncomingMessage` (key `"zalo-server-to-bot"`).
+    /// Tuổi âm quá 60s hoặc quá 24h thì bỏ (tin replay/cũ, sai đồng
+    /// hồ — như cửa sổ của JS); tuổi âm trong 60s thì kẹp về 0.
+    pub fn record_message_delivery_age(&self, age_ms: f64) {
+        if !age_ms.is_finite() || age_ms < -60_000.0 || age_ms > 24.0 * 60.0 * 60.0 * 1000.0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.message_delivery_ages.push_back(age_ms.max(0.0));
+        if inner.message_delivery_ages.len() > MAX_GLOBAL_SAMPLES {
+            inner.message_delivery_ages.pop_front();
+        }
+    }
+
+    /// Ghi nhận 1 mẫu độ trễ vòng lặp (timer drift, ms) — sampler nền
+    /// trong listen.rs đo mỗi 100ms. Giữ tối đa 60 giây gần nhất.
+    pub fn record_event_loop_lag(&self, lag_ms: f64) {
+        if !lag_ms.is_finite() || lag_ms < 0.0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.event_loop_lags.push_back(lag_ms);
+        if inner.event_loop_lags.len() > MAX_EVENT_LOOP_SAMPLES {
+            inner.event_loop_lags.pop_front();
+        }
+    }
+
+    /// Ghi số liệu cache mới nhất (listen.rs đẩy vào mỗi tick flush
+    /// cache 30s từ `MessageCacheClient::stats()`). Ghi đè toàn bộ —
+    /// snapshot luôn đọc bản mới nhất.
+    pub fn record_cache_stats(&self, caches: Vec<CacheStat>) {
+        self.inner.lock().unwrap().caches = caches;
+    }
+
     /// Tổng hợp độ trễ toàn bộ lệnh: trung bình + gần nhất + số mẫu.
     pub fn command_latency_ms(&self) -> LatencyAggregate {
         let inner = self.inner.lock().unwrap();
@@ -430,6 +563,20 @@ fn cmd_latency_list(samples_by_name: &HashMap<String, VecDeque<f64>>) -> Vec<Cmd
     items
 }
 
+/// P95/P99 độ trễ vòng lặp từ mẫu timer drift. Rỗng -> None (để
+/// `stats` in "Chưa có mẫu event-loop" như JS).
+fn event_loop_stat(samples: &VecDeque<f64>) -> Option<EventLoopStat> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<f64> = samples.iter().copied().collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(EventLoopStat {
+        p95_ms: percentile_sorted(&sorted, 95.0),
+        p99_ms: percentile_sorted(&sorted, 99.0),
+    })
+}
+
 /// Dựng `StatsSnapshot` cho `/stats` từ bộ đếm `Metrics`.
 ///
 /// - `daily.commands` = tổng số lệnh đã chạy; `daily.day` = hôm nay
@@ -443,10 +590,17 @@ fn cmd_latency_list(samples_by_name: &HashMap<String, VecDeque<f64>>) -> Vec<Cmd
 ///   từng lệnh theo P95 giảm dần.
 /// - `listener_stages`: từng chặng listener đã đo (`ingest`,
 ///   `dispatch`, ...) theo P95 giảm dần.
-/// - Các trường chưa có nguồn đo (`slow_handlers`,
-///   `message_delivery_age`, `event_loop`, `api_calls`, `sdk_phases`,
-///   `caches`) để trống/None — `build_stats_text` in đúng dòng
-///   "Chưa có dữ liệu".
+/// - `slow_handlers`: từng lệnh theo P95 giảm dần — chỉ phần chạy
+///   lệnh (router ghi qua `record_handler_latency`).
+/// - `message_delivery_age`: P50/P95/TB tuổi tin lúc nhận (listen
+///   ghi qua `record_message_delivery_age`).
+/// - `api_calls` / `sdk_phases`: từng method/giai đoạn Zalo theo P95
+///   giảm dần (listen/main ghi qua `record_api_call` /
+///   `record_sdk_phase`).
+/// - `event_loop`: P95/P99 timer drift tokio (sampler nền ghi qua
+///   `record_event_loop_lag`).
+/// - `caches`: số liệu cache mới nhất (listen đẩy qua
+///   `record_cache_stats` mỗi 30s).
 pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
     let inner = metrics.inner.lock().unwrap();
     let top_commands = {
@@ -467,6 +621,11 @@ pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
     let first_response_start_by_command =
         cmd_latency_list(&inner.first_response_start_by_command);
     let listener_stages = cmd_latency_list(&inner.listener_stages);
+    let slow_handlers = cmd_latency_list(&inner.handler_latencies);
+    let api_calls = cmd_latency_list(&inner.api_calls);
+    let sdk_phases = cmd_latency_list(&inner.sdk_phases);
+    let message_delivery_age = latency_stat(&inner.message_delivery_ages);
+    let event_loop = event_loop_stat(&inner.event_loop_lags);
     StatsSnapshot {
         daily: DayStats {
             day: vietnam_date_key_now(),
@@ -477,20 +636,20 @@ pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
             ai_requests: inner.ai_requests,
             tts_requests: inner.tts_requests,
         },
-        caches: Vec::new(),
+        caches: inner.caches.clone(),
         top_commands,
         latency,
         slow_commands,
-        slow_handlers: Vec::new(),
+        slow_handlers,
         first_response,
         first_response_start,
-        message_delivery_age: None,
+        message_delivery_age,
         listener_stages,
-        api_calls: Vec::new(),
+        api_calls,
         first_response_start_by_command,
         first_response_by_command,
-        sdk_phases: Vec::new(),
-        event_loop: None,
+        sdk_phases,
+        event_loop,
         uptime_minutes: inner.started_at.elapsed().as_secs() / 60,
     }
 }
@@ -1140,6 +1299,114 @@ mod metrics_tests {
         // Chưa đo slow_handlers thì vẫn rỗng/None như trước.
         assert!(snap.slow_handlers.is_empty());
         assert!(snap.message_delivery_age.is_none());
+    }
+
+    #[test]
+    fn snapshot_stats_co_so_lieu_sau_khi_ghi_nhan_lenh_nhac_tts() {
+        // Hồi quy /stats thẻ toàn rỗng: ghi nhận vài lệnh mẫu + nhạc +
+        // TTS + first-response rồi snapshot phải có số liệu khác 0
+        // (số lệnh, top lệnh, latency, nhạc, TTS) thay vì toàn mặc định.
+        let m = Metrics::new();
+        m.record_command("menu", 12.0);
+        m.record_command("stats", 30.0);
+        m.record_command("stats", 40.0);
+        m.record_command_error("tiktok", 100.0);
+        m.record_music_search();
+        m.record_music_download();
+        m.record_ai_request();
+        m.record_tts_request();
+        m.record_first_response_start("stats", 50.0);
+        m.record_first_response("stats", 80.0);
+        m.record_message();
+        let snap = m.snapshot_stats();
+        assert_eq!(snap.daily.commands, 4);
+        assert_eq!(snap.daily.errors, 1);
+        assert_eq!(snap.daily.music_search, 1);
+        assert_eq!(snap.daily.music_download, 1);
+        assert_eq!(snap.daily.ai_requests, 1);
+        assert_eq!(snap.daily.tts_requests, 1);
+        assert_eq!(m.total_messages(), 1);
+        assert_eq!(snap.top_commands[0].0, "stats");
+        assert_eq!(snap.top_commands[0].1, 2);
+        assert!(snap.latency.is_some());
+        assert_eq!(snap.latency.as_ref().unwrap().count, Some(4));
+        assert!(snap.first_response.is_some());
+        assert!(snap.first_response_start.is_some());
+        assert!(!snap.slow_commands.is_empty());
+        assert_eq!(snap.slow_commands[0].command, "tiktok");
+    }
+
+    #[test]
+    fn snapshot_stats_noi_du_6_muc_tung_rong() {
+        // Hồi quy: 6 mục từng hardcode rỗng/None trong
+        // `build_stats_snapshot` (caches, slow_handlers,
+        // message_delivery_age, api_calls, sdk_phases, event_loop)
+        // nay phải có số thật khi đã ghi nhận đủ nguồn.
+        let m = Metrics::new();
+        m.record_handler_latency("menu", 10.0);
+        m.record_handler_latency("menu", 30.0);
+        m.record_handler_latency("stats", 500.0);
+        m.record_api_call("sendMessage", 80.0);
+        m.record_api_call("sendMessage", 120.0);
+        m.record_api_call("addReaction", 40.0);
+        m.record_sdk_phase("login_cookie", 250.0);
+        m.record_sdk_phase("ws_listen", 900.0);
+        m.record_message_delivery_age(150.0);
+        m.record_message_delivery_age(350.0);
+        m.record_event_loop_lag(2.0);
+        m.record_event_loop_lag(8.0);
+        m.record_cache_stats(vec![CacheStat {
+            name: "Tin nhắn".to_string(),
+            size: 123,
+            max: 50_000,
+            hit_rate: "—".to_string(),
+        }]);
+        let snap = m.snapshot_stats();
+        // slow_handlers: stats (P95 500) đứng trước menu.
+        assert_eq!(snap.slow_handlers.len(), 2);
+        assert_eq!(snap.slow_handlers[0].command, "stats");
+        assert!((snap.slow_handlers[0].p95_ms - 500.0).abs() < 1e-9);
+        // api_calls: sendMessage (P95 120) trước addReaction (40).
+        assert_eq!(snap.api_calls.len(), 2);
+        assert_eq!(snap.api_calls[0].command, "sendMessage");
+        assert_eq!(snap.api_calls[1].command, "addReaction");
+        // sdk_phases: ws_listen (900) trước login_cookie (250).
+        assert_eq!(snap.sdk_phases.len(), 2);
+        assert_eq!(snap.sdk_phases[0].command, "ws_listen");
+        // message_delivery_age: 2 mẫu, P50 150.
+        let age = snap
+            .message_delivery_age
+            .expect("message_delivery_age phải có mẫu");
+        assert_eq!(age.count, Some(2));
+        assert!((age.p50_ms - 150.0).abs() < 1e-9);
+        assert!((age.avg_ms - 250.0).abs() < 1e-9);
+        // event_loop: P95/P99 đều có, P99 >= P95.
+        let el = snap.event_loop.expect("event_loop phải có mẫu");
+        assert!(el.p99_ms >= el.p95_ms);
+        assert!(el.p95_ms > 0.0);
+        // caches: 1 dòng thật, đúng số.
+        assert_eq!(snap.caches.len(), 1);
+        assert_eq!(snap.caches[0].name, "Tin nhắn");
+        assert_eq!(snap.caches[0].size, 123);
+        assert_eq!(snap.caches[0].max, 50_000);
+    }
+
+    #[test]
+    fn record_message_delivery_age_loai_tuoi_vo_ly() {
+        // Tin replay quá cũ (>24h) hoặc timestamp lệch tương lai quá
+        // 60s thì bỏ; tuổi âm nhẹ thì kẹp về 0 (như cửa sổ của JS).
+        let m = Metrics::new();
+        m.record_message_delivery_age(25.0 * 60.0 * 60.0 * 1000.0);
+        m.record_message_delivery_age(-61_000.0);
+        m.record_message_delivery_age(f64::NAN);
+        assert!(m.snapshot_stats().message_delivery_age.is_none());
+        m.record_message_delivery_age(-5.0);
+        let age = m
+            .snapshot_stats()
+            .message_delivery_age
+            .expect("tuổi âm nhẹ vẫn ghi (kẹp 0)");
+        assert_eq!(age.count, Some(1));
+        assert!((age.avg_ms - 0.0).abs() < 1e-9);
     }
 
     #[test]

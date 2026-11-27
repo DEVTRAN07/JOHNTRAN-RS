@@ -30,8 +30,11 @@
 //!   first-response; router ghi thêm nhạc/TTS/AI — xem TÍCH HỢP trong
 //!   `metrics.rs`); arm `"stats"` của router truyền
 //!   `build_stats_snapshot(shared_metrics())`. `ai_requests` đếm mỗi lần
-//!   gọi OpenAI Moderations để kiểm duyệt ảnh anti-nude (JS không tăng
-//!   bộ đếm này nên bản JS luôn 0).
+//!   gọi OpenAI Moderations để kiểm duyệt ảnh anti-nude (listen.rs ghi
+//!   qua `record_ai_request`; JS không tăng bộ đếm này nên bản JS luôn 0);
+//!   các mục còn lại (`event_loop`/`caches`/`slow_handlers`/
+//!   `api_calls`/`sdk_phases`/`message_delivery_age`) đã có nguồn đo
+//!   thật (xem TÍCH HỢP trong `metrics.rs`).
 //! - `jobs`: RAM thật qua `build_jobs_snapshot` (đọc `/proc/self/status`);
 //!   lane/worker/cache chưa có nguồn tương đương JS trong Rust — xem ghi
 //!   chú ở `build_jobs_snapshot_with`.
@@ -2247,6 +2250,47 @@ mod tests {
         assert!(text.contains("Chưa có dữ liệu"));
         assert!(text.contains("Chưa có mẫu phản hồi đầu tiên"));
         assert!(text.contains("JOHNTRAN • uptime 0 phút"));
+    }
+
+    #[test]
+    fn stats_spec_mang_so_lieu_that_khi_snapshot_co_du_lieu() {
+        // Hồi quy /stats thẻ toàn rỗng: snapshot có số liệu thật thì spec
+        // JSON cho renderer (và text fallback) phải mang đúng các số đó.
+        let snap = StatsSnapshot {
+            daily: DayStats {
+                day: "2026-11-27".into(),
+                commands: 12,
+                errors: 1,
+                music_search: 3,
+                music_download: 2,
+                ai_requests: 0,
+                tts_requests: 1,
+            },
+            top_commands: vec![("menu".to_string(), 5), ("stats".to_string(), 3)],
+            latency: Some(LatencyStat {
+                p50_ms: 20.0,
+                p95_ms: 90.0,
+                avg_ms: 30.0,
+                last_ms: Some(25.0),
+                count: Some(12),
+            }),
+            uptime_minutes: 42,
+            ..Default::default()
+        };
+        let spec = stats_spec(&snap);
+        assert_eq!(spec["daily"]["commands"].as_u64(), Some(12));
+        assert_eq!(spec["daily"]["errors"].as_u64(), Some(1));
+        assert_eq!(spec["daily"]["musicSearch"].as_u64(), Some(3));
+        assert_eq!(spec["daily"]["musicDownload"].as_u64(), Some(2));
+        assert_eq!(spec["daily"]["ttsRequests"].as_u64(), Some(1));
+        assert_eq!(spec["topCommands"][0][0].as_str(), Some("menu"));
+        assert_eq!(spec["topCommands"][0][1].as_u64(), Some(5));
+        assert_eq!(spec["latency"]["p95Ms"].as_f64(), Some(90.0));
+        assert_eq!(spec["uptime"].as_str(), Some("42 phút"));
+        let text = build_stats_text(&snap);
+        assert!(text.contains("1. menu: 5 lần"));
+        assert!(text.contains("Nhạc: 3 tìm kiếm / 2 tải"));
+        assert!(!text.contains("Chưa có dữ liệu"));
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod listen;
 mod update_report;
 
 use health::HealthState;
+use commands::metrics::shared_metrics;
 use config::Config;
 use router::Router;
 use store::Store;
@@ -18,7 +19,7 @@ use zalo::ZaloBot;
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // --- Banner + log khởi động, chuẩn JS (utils/logger.js + printBanner) ---
 // Màu ANSI khớp mã hex của JS: warn #FFD700, error #FF0000,
@@ -382,7 +383,15 @@ async fn login_with_retry(
 ) -> Result<ZaloBot, String> {
     // Thử cookie trước như JS cũ.
     let self_listen = cfg.zalo_client_config.self_listen;
-    match ZaloBot::login_cookie(&cfg.account_file, self_listen).await {
+    // Giai đoạn SDK "login_cookie" cho /stats (khớp JS
+    // `trackZaloSdkPhaseLatency` — đo cả lần thành công lẫn thất bại).
+    let login_started = Instant::now();
+    let cookie_result = ZaloBot::login_cookie(&cfg.account_file, self_listen).await;
+    shared_metrics().record_sdk_phase(
+        "login_cookie",
+        login_started.elapsed().as_secs_f64() * 1000.0,
+    );
+    match cookie_result {
         Ok(bot) => {
             log.info(&format!("[zalo] Đã đăng nhập bằng cookie, uid={}", bot.uid));
             return Ok(bot);
@@ -402,8 +411,22 @@ async fn login_with_retry(
             let mut msg = health_state.login_message.write().await;
             *msg = "Đang chờ quét mã QR — mở /qr để xem".to_string();
         }
-        match ZaloBot::login_qr(&cfg.user_agent, &cfg.account_file, Some(&cfg.qrcode_path), self_listen).await
-        {
+        // Giai đoạn SDK "login_qr" cho /stats (mỗi lần thử quét đều
+        // đo 1 mẫu — lần chờ user quét có thể kéo dài, đúng bản chất
+        // "giai đoạn login" của JS).
+        let qr_started = Instant::now();
+        let qr_result = ZaloBot::login_qr(
+            &cfg.user_agent,
+            &cfg.account_file,
+            Some(&cfg.qrcode_path),
+            self_listen,
+        )
+        .await;
+        shared_metrics().record_sdk_phase(
+            "login_qr",
+            qr_started.elapsed().as_secs_f64() * 1000.0,
+        );
+        match qr_result {
             Ok(bot) => {
                 log.info(&format!("[zalo] Đã đăng nhập bằng QR, uid={}", bot.uid));
                 return Ok(bot);
