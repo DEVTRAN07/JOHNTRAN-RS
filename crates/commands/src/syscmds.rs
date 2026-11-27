@@ -1813,8 +1813,11 @@ fn utf16_len(s: &str) -> usize {
 
 /// Câu chào/thông báo cá nhân kèm mention — port `makePersonalMessage`
 /// của JS. Trả `(msg, mention)`; mention là `(pos, uid)` — JS gắn mention
-/// `{pos, uid, len: 2}` vào tin nhắn, `CmdReply` không mang mention nên
-/// router tự gắn khi gửi nếu cần.
+/// `{pos, uid, len: 2}` vào tin nhắn. Nhánh test của `run_welcome` gói
+/// mention này thành `CmdReply::AttachmentWithMentions` (xem
+/// `welcome_test_reply`) để router gửi kèm caption; thẻ goodbye thứ hai
+/// router gửi trực tiếp cũng mang mentions (xem
+/// `send_welcome_test_goodbye` trong router).
 pub fn make_personal_message(uid: &str, name: &str, goodbye: bool) -> (String, Option<(usize, String)>) {
     let name = clean_text(name);
     let name = if name.is_empty() { "bạn".to_string() } else { name };
@@ -1926,6 +1929,51 @@ fn render_welcome_error(caption: Option<String>, err: &str) -> CmdReply {
     }
 }
 
+/// Đóng gói kết quả render thẻ test của `/welcome test`: có mention thật
+/// thì trả `AttachmentWithMentions` để Zalo tag tên người gọi trên
+/// caption (JS gắn `{pos, uid, len: 2}` vào tin nhắn); không mention
+/// (uid trống) thì trả `Attachment` thường. Trước đây nhánh test bỏ
+/// mention (`let (caption, _) = ...`) nên caption chỉ còn chữ "@." trơ
+/// — Zalo không tag ai.
+fn welcome_test_reply(
+    caption: String,
+    mention: Option<(usize, String)>,
+    file: PathBuf,
+) -> CmdReply {
+    match mention {
+        Some((pos, uid)) => CmdReply::AttachmentWithMentions {
+            text: caption,
+            file,
+            mentions: vec![zalo::SendMention {
+                uid,
+                pos: pos as i64,
+                len: 2,
+            }],
+        },
+        None => CmdReply::Attachment {
+            text: caption,
+            file,
+        },
+    }
+}
+
+/// Như `render_welcome_or_text` nhưng giữ mention thật của người gọi
+/// cho thẻ test (xem `welcome_test_reply`). Render lỗi thì trả text
+/// caption như JS (`sendPreview` gửi caption dù vẽ lỗi) — tag kèm text
+/// lúc này mất vì `CmdReply::Text` không mang mention, chỉ thẻ render
+/// được mới tag đúng.
+async fn render_welcome_test_or_text(
+    ctx: &CmdCtx<'_>,
+    spec: &Value,
+    caption: String,
+    mention: Option<(usize, String)>,
+) -> CmdReply {
+    match render_png_temp("welcome", ctx.thread_id, spec.clone()).await {
+        Ok(path) => welcome_test_reply(caption, mention, path),
+        Err(e) => render_welcome_error(Some(caption), &e),
+    }
+}
+
 /// Ghi công tắc master của JS: `/welcome on|off` bật/tắt CẢ chào mừng
 /// lẫn tạm biệt — ghi đủ 3 cờ `welcome` + `event_welcome` + `event_bye`
 /// (JS `plugins/commands/welcome.js`: "single master switch"). Giữ
@@ -2026,8 +2074,10 @@ pub async fn run_welcome(ctx: &CmdCtx<'_>) -> CmdReply {
     }
 
     // Xem trước: /welcome test — JS gửi 2 thẻ (welcome + goodbye). CmdReply
-    // chỉ mang 1 tin nên hàm này trả thẻ welcome; router gọi thêm
-    // `welcome_card_spec(..., "goodbye")` + render để gửi thẻ thứ hai.
+    // chỉ mang 1 tin nên hàm này trả thẻ welcome kèm mention thật của
+    // người gọi; router gọi thêm `welcome_card_spec(..., "goodbye")` +
+    // render để gửi thẻ thứ hai (cũng kèm mention — xem
+    // `send_welcome_test_goodbye`).
     if action == "test" || action == "preview" || action == "xem" || action == "demo" {
         let (member_name, member_avatar) = match ctx.bot {
             Some(bot) => match bot.get_user_info(&[ctx.uid_from]).await {
@@ -2064,8 +2114,8 @@ pub async fn run_welcome(ctx: &CmdCtx<'_>) -> CmdReply {
             &member_avatar_path,
             "welcome",
         );
-        let (caption, _) = make_personal_message(ctx.uid_from, &member_name, false);
-        return render_welcome_or_text(ctx, &spec, Some(caption)).await;
+        let (caption, mention) = make_personal_message(ctx.uid_from, &member_name, false);
+        return render_welcome_test_or_text(ctx, &spec, caption, mention).await;
     }
 
     if action == "status" || action == "help" {
@@ -2403,8 +2453,46 @@ mod tests {
         assert!(msg.contains("đến với nhóm!"));
         // pos tính theo đơn vị UTF-16 như JS: "👋 Chào mừng " = 13.
         assert_eq!(mention, Some((13, "100".to_string())));
+        // Thẻ goodbye cũng tag đúng người gọi ở pos 12 ("👋 Tạm biệt ").
+        let (bye_msg, bye_mention) = make_personal_message("100", "An", true);
+        assert!(bye_msg.starts_with("👋 Tạm biệt @."));
+        assert_eq!(bye_mention, Some((12, "100".to_string())));
         let (bye, _) = make_personal_message("", "", true);
         assert!(bye.contains("Tạm biệt bạn"));
+    }
+
+    #[test]
+    fn welcome_test_reply_giu_mention_that() {
+        // Thẻ test phải tag đúng người gọi ở pos 13, len 2 (như JS gắn
+        // `{pos, uid, len: 2}`); không mention thì trả Attachment thường.
+        let path = PathBuf::from("welcome-test.png");
+        match welcome_test_reply(
+            "👋 Chào mừng @. đến với nhóm!".to_string(),
+            Some((13, "100".to_string())),
+            path.clone(),
+        ) {
+            CmdReply::AttachmentWithMentions {
+                text,
+                file,
+                mentions,
+            } => {
+                assert!(text.starts_with("👋 Chào mừng @."));
+                assert_eq!(file, path);
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].uid, "100");
+                assert_eq!(mentions[0].pos, 13);
+                assert_eq!(mentions[0].len, 2);
+            }
+            _ => panic!("thẻ test có mention phải trả AttachmentWithMentions"),
+        }
+        match welcome_test_reply("👋 Chào mừng bạn đến với nhóm!".to_string(), None, path.clone())
+        {
+            CmdReply::Attachment { text, file } => {
+                assert_eq!(file, path);
+                assert!(text.contains("Chào mừng bạn"));
+            }
+            _ => panic!("thẻ test không mention phải trả Attachment thường"),
+        }
     }
 
     #[test]

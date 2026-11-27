@@ -1040,11 +1040,7 @@ impl Router {
                 // /welcome test: JS gửi 2 thẻ (welcome + goodbye).
                 // CmdReply chỉ mang 1 tin nên thẻ welcome đi qua Reply
                 // trả về; thẻ goodbye gửi trực tiếp ngay sau đó.
-                let is_test = matches!(
-                    args.first().map(|a| a.to_lowercase()).as_deref(),
-                    Some("test" | "preview" | "xem" | "demo")
-                );
-                if is_test && matches!(first, Reply::Attachment { .. }) {
+                if welcome_test_needs_goodbye(&args, &first) {
                     self.send_welcome_test_goodbye(
                         thread_id,
                         is_group,
@@ -5217,6 +5213,28 @@ fn noi_voice_reply(mp3_path: PathBuf, text: String, converted: Result<PathBuf, S
     }
 }
 
+/// `/welcome test` có cần gửi thêm thẻ goodbye không: đúng lệnh test
+/// VÀ thẻ welcome đầu đã có — dạng `Attachment` (render được) hoặc
+/// `AttachmentWithMentions` (thẻ test kèm tag người gọi) hoặc `Text`
+/// caption chào (render lỗi, `run_welcome` trả caption fallback
+/// "👋 Chào mừng ..." làm text — JS vẫn gửi lượt goodbye sau đó).
+/// Các Text lỗi khác (không phải nhóm, không đọc được store) thì không
+/// gửi thẻ thứ hai.
+fn welcome_test_needs_goodbye(args: &[String], first: &Reply) -> bool {
+    let is_test = matches!(
+        args.first().map(|a| a.to_lowercase()).as_deref(),
+        Some("test" | "preview" | "xem" | "demo")
+    );
+    if !is_test {
+        return false;
+    }
+    match first {
+        Reply::Attachment { .. } | Reply::AttachmentWithMentions { .. } => true,
+        Reply::Text(t) => t.starts_with("👋 Chào mừng "),
+        _ => false,
+    }
+}
+
 /// Chuyển CmdReply của commands sang Reply của router (dùng cho
 /// /menu, /card — các lệnh trả CmdReply trực tiếp).
 fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
@@ -5712,6 +5730,35 @@ mod tests {
         assert_eq!(d.box_only, Some(false));
         set_thread_bool(&mut d, "key_la", true);
         assert_eq!(d.admin_only, Some(true));
+    }
+
+    #[test]
+    fn welcome_test_gui_the_goodbye_dung_dieu_kien() {
+        // Thẻ welcome đầu dạng nào cũng gửi thẻ goodbye sau đó: thẻ
+        // thường, thẻ kèm tag người gọi, hoặc caption fallback khi vẽ
+        // lỗi. Text lỗi khác và lệnh không phải test thì không gửi.
+        let args = |a: &str| vec![a.to_string()];
+        let att = Reply::Attachment {
+            text: String::new(),
+            file: PathBuf::from("x.png"),
+        };
+        let attm = Reply::AttachmentWithMentions {
+            text: String::new(),
+            file: PathBuf::from("x.png"),
+            mentions: vec![],
+        };
+        assert!(welcome_test_needs_goodbye(&args("test"), &att));
+        assert!(welcome_test_needs_goodbye(&args("test"), &attm));
+        assert!(welcome_test_needs_goodbye(
+            &args("test"),
+            &Reply::Text("👋 Chào mừng @. đến với nhóm!".to_string()),
+        ));
+        assert!(!welcome_test_needs_goodbye(
+            &args("test"),
+            &Reply::Text("Không truy cập được cấu hình nhóm.".to_string()),
+        ));
+        assert!(!welcome_test_needs_goodbye(&args("status"), &att));
+        assert!(!welcome_test_needs_goodbye(&args("test"), &Reply::None));
     }
 
     #[test]

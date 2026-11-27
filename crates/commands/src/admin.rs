@@ -1791,9 +1791,12 @@ pub static EVENT_FIELDS: &[EventField] = &[
 ];
 
 /// Cờ hiện tại của 1 sự kiện trong ThreadData (chưa có cờ → TẮT).
+/// Welcome đọc `event_welcome` rồi fallback `welcome` (dữ liệu cũ chỉ
+/// có `welcome` — như `welcome_display_state` của syscmds): hai lệnh
+/// `/welcome` và `/events` không được lệch nhau chỉ vì record cũ.
 pub fn event_flag(data: &ThreadData, field: EventField) -> bool {
     match field {
-        EventField::Welcome => data.event_welcome.unwrap_or(false),
+        EventField::Welcome => data.event_welcome.or(data.welcome).unwrap_or(false),
         EventField::Bye => data.event_bye.unwrap_or(false),
         EventField::Rank => data.event_rank.unwrap_or(false),
         EventField::Guard => data.event_guard.unwrap_or(false),
@@ -2845,6 +2848,22 @@ mod cmd_events_admin_tests {
         let text = events_status_text(&data2, "/");
         assert!(text.contains("Bật tắt: /events <tên> on|off"));
         assert!(text.contains("• Chào thành viên mới: TẮT ❌"));
+    }
+
+    #[test]
+    fn event_flag_welcome_doc_ca_co_legacy() {
+        // Record cũ chỉ có `welcome` (trước bản ghi đủ 3 cờ của
+        // `/welcome on`): /events vẫn phải hiện BẬT như /welcome
+        // (welcome_display_state) — không lệch cờ.
+        let mut d = ThreadData::default();
+        d.welcome = Some(true);
+        assert!(event_flag(&d, EventField::Welcome));
+        // event_welcome đã ghi thì ưu tiên nó, dù welcome cũ còn true.
+        d.event_welcome = Some(false);
+        assert!(!event_flag(&d, EventField::Welcome));
+        // Cả hai chưa ghi → TẮT.
+        let d2 = ThreadData::default();
+        assert!(!event_flag(&d2, EventField::Welcome));
     }
 
     // --- admin command ---
