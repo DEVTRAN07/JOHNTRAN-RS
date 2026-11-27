@@ -26,7 +26,7 @@
 mod anti_observe;
 
 use config::Config;
-use music::command::{parse_args, parse_options, MusicAction};
+use music::command::{parse_args, MusicAction};
 use music::models::{format_duration, now_playing_card, pick_prompt, track_card, track_header};
 use music::{MusicEngine, Pending};
 use zalo::{SendMention, ZaloBot};
@@ -1177,17 +1177,17 @@ impl Router {
                         return reply;
                     }
                 }
-                self.handle_music(thread_id, is_group, uid_from, &args, &cfg).await
+                self.handle_music(thread_id, is_group, &args, &cfg).await
             }
             "lyric" => {
                 // In-process qua commands::music (không spawn binary nữa).
                 // Không nhập tên bài thì lấy bài SoundCloud vừa tìm gần nhất
-                // của chính người gọi (pending key theo người); không có
-                // thì run_lyric trả đúng câu lỗi của JS.
+                // trong nhóm (pending của engine); không có thì run_lyric
+                // trả đúng câu lỗi của JS.
                 let pending_track = {
                     let pending = self.pending_music.lock().await;
                     pending
-                        .get(&Self::music_pending_key(thread_id, uid_from))
+                        .get(thread_id)
                         .and_then(|p| p.tracks.first().cloned())
                 };
                 // Checkout engine ra khỏi Mutex: run_lyric fetch mạng dưới
@@ -1265,12 +1265,35 @@ impl Router {
                         // JS noi.js `metrics.track("ttsRequest")`: chỉ đếm
                         // khi tổng hợp giọng thành công (ra voice).
                         commands::metrics::shared_metrics().record_tts_request();
-                        // Như khối finally của JS: dọn file mp3 tạm sau khi
-                        // gửi (hẹn 60s như JS dọn ảnh Canvas).
-                        schedule_cleanup(audio_path.clone());
-                        Reply::Attachment {
-                            text,
-                            file: audio_path,
+                        // Đổi mp3 TTS sang AAC (voice note Zalo) bằng
+                        // ffmpeg, như /scl: chạy blocking trong
+                        // spawn_blocking, tối đa 180s. Lỗi từng bước
+                        // báo rõ về nhóm, không im lặng, không gửi
+                        // file mp3 dạng đính kèm như trước (user chỉ
+                        // thấy text + file, không thấy voice note).
+                        let mp3_path = audio_path.clone();
+                        let converted = tokio::time::timeout(
+                            Duration::from_secs(180),
+                            tokio::task::spawn_blocking(move || {
+                                commands::media::mp3_to_aac(&mp3_path)
+                            }),
+                        )
+                        .await;
+                        match converted {
+                            Ok(Ok(r)) => noi_voice_reply(audio_path, text, r),
+                            Ok(Err(e)) => {
+                                schedule_cleanup(audio_path);
+                                Reply::Text(format!(
+                                    "❌ Không đổi được mp3 sang AAC: chuyển đổi lỗi: {e}"
+                                ))
+                            }
+                            Err(_) => {
+                                schedule_cleanup(audio_path);
+                                Reply::Text(
+                                    "❌ Không đổi được mp3 sang AAC: quá thời gian"
+                                        .to_string(),
+                                )
+                            }
                         }
                     }
                 }
@@ -1801,22 +1824,12 @@ impl Router {
 
     /// Điều hướng không cần prefix: số / next / prev / out cho nhạc đang chờ.
     /// Chọn số theo JS `core/music/command.js` (`runMusic` + `sendTrack`):
-    /// số là số thứ tự THEO TRANG (badge trên thẻ lưới cũng vẽ theo
-    /// trang, 1–8): trang 2 gõ `1` là bài thứ 9 trong danh sách
-    /// (`pageOffset + n - 1`), không phải bài thứ 1. Ack
+    /// số là số thứ tự TOÀN CỤC trong danh sách (track_card in số toàn
+    /// cục, 8 bài/trang — giữ nguyên phân trang của main); ack
     /// "⏳ Đã nhận lựa chọn..." trước, tải mp3 → convert AAC → gửi
     /// VOICE message rồi mới gửi thẻ now-playing (không gửi file mp3
     /// đính kèm); 1 nhóm chỉ phát 1 bài/lần (`sendingLock`).
-    /// `quality` (128/320) chỉ áp dụng khi Pick: ưu tiên quality gõ
-    /// kèm lệnh chọn, rồi tới quality lúc tìm kiếm (`pending.quality`).
-    pub async fn handle_nav(
-        &self,
-        thread_id: &str,
-        is_group: bool,
-        uid_from: &str,
-        text: &str,
-        quality: Option<i64>,
-    ) -> Reply {
+    pub async fn handle_nav(&self, thread_id: &str, is_group: bool, text: &str) -> Reply {
         let nav = text.trim().to_lowercase();
         let is_number = !nav.is_empty() && nav.chars().all(|c| c.is_ascii_digit());
         let is_word = matches!(nav.as_str(), "next" | "prev" | "previous" | "back" | "out" | "exit" | "close");
@@ -1824,39 +1837,27 @@ impl Router {
             return Reply::None;
         }
         enum NavAction {
-            Pick(music::Track, usize, usize, Option<i64>),
+            Pick(music::Track, usize, usize),
             Page { query: String, tracks: Vec<music::Track>, page: i64 },
-            OutOfRange(usize, i64),
+            OutOfRange(usize),
             Closed,
         }
-        let key = Self::music_pending_key(thread_id, uid_from);
         let nav_action = {
             let mut pending = self.pending_music.lock().await;
-            let Some(p) = pending.get_mut(&key) else {
+            let Some(p) = pending.get_mut(thread_id) else {
                 return Reply::None;
             };
             let per_page = 8usize;
             let total_pages = ((p.tracks.len() + per_page - 1) / per_page).max(1) as i64;
             match parse_args(&[nav.clone()]) {
                 MusicAction::Pick(idx) => {
-                    // Số theo trang (như JS `pageOffset + n - 1`):
-                    // badge trên thẻ lưới vẽ 1..=số bài của trang.
-                    let page_offset =
-                        ((p.page - 1).max(0) as usize) * per_page;
-                    let page_len = p
-                        .tracks
-                        .len()
-                        .saturating_sub(page_offset)
-                        .min(per_page);
-                    if idx == 0 || idx > page_len {
-                        NavAction::OutOfRange(page_len, p.page)
+                    if idx == 0 || idx > p.tracks.len() {
+                        NavAction::OutOfRange(p.tracks.len())
                     } else {
-                        let global_idx = page_offset + idx;
-                        let track = p.tracks[global_idx - 1].clone();
+                        let track = p.tracks[idx - 1].clone();
                         let total = p.tracks.len();
-                        let pick_quality = quality.or(p.quality);
-                        pending.remove(&key);
-                        NavAction::Pick(track, global_idx, total, pick_quality)
+                        pending.remove(thread_id);
+                        NavAction::Pick(track, idx, total)
                     }
                 }
                 MusicAction::Next => {
@@ -1880,7 +1881,7 @@ impl Router {
                     }
                 }
                 MusicAction::Close => {
-                    pending.remove(&key);
+                    pending.remove(thread_id);
                     NavAction::Closed
                 }
                 _ => return Reply::None,
@@ -1888,16 +1889,14 @@ impl Router {
         };
         let cfg = self.effective_config().await;
         match nav_action {
-            NavAction::OutOfRange(page_len, page) => {
-                Reply::Text(format!(
-                    "⚠️ Số thứ tự không hợp lệ (1 - {page_len}) ở trang {page}."
-                ))
+            NavAction::OutOfRange(len) => {
+                Reply::Text(format!("⚠️ Chọn số từ 1 đến {len}."))
             }
             NavAction::Closed => Reply::Text("👋 Đã đóng kết quả nhạc.".to_string()),
             NavAction::Page { query, tracks, page } => {
                 self.render_music_grid_reply(thread_id, &query, &tracks, page, &cfg.prefix).await
             }
-            NavAction::Pick(track, idx, total, pick_quality) => {
+            NavAction::Pick(track, idx, total) => {
                 // sendingLock (JS): 1 nhóm chỉ phát 1 bài/lần.
                 let lock_key = format!("{thread_id}:scl");
                 {
@@ -1909,7 +1908,7 @@ impl Router {
                     }
                 }
                 let reply = self
-                    .send_picked_track(thread_id, is_group, &track, idx, total, pick_quality)
+                    .send_picked_track(thread_id, is_group, &track, idx, total)
                     .await;
                 self.sending_music.lock().await.remove(&lock_key);
                 reply
@@ -1930,7 +1929,6 @@ impl Router {
         track: &music::Track,
         idx: usize,
         total: usize,
-        quality: Option<i64>,
     ) -> Reply {
         let Some(bot) = self.bot.lock().await.clone() else {
             commands::metrics::shared_metrics().record_error();
@@ -1964,10 +1962,7 @@ impl Router {
             r
         };
         let downloaded = match stream_url {
-            // Quality đã tách từ lệnh (128/320, mặc định 128k ở HLS
-            // nếu None) — trước đây luôn truyền None nên `/scl ... 320`
-            // không bao giờ có tác dụng.
-            Ok(url) => music::soundcloud::download_to_file(&self.http, &url, "mp3", &link, quality)
+            Ok(url) => music::soundcloud::download_to_file(&self.http, &url, "mp3", &link, None)
                 .await
                 .map(PathBuf::from),
             Err(e) => Err(e),
@@ -2163,7 +2158,7 @@ impl Router {
         }
         timer.mark_gate();
         // 1) Điều hướng nhạc không prefix — giữ nguyên hành vi cũ.
-        let nav = self.handle_nav(thread_id, is_group, uid_from, text, None).await;
+        let nav = self.handle_nav(thread_id, is_group, text).await;
         if !matches!(nav, Reply::None) {
             timer.stage("nav");
             return nav;
@@ -2295,23 +2290,10 @@ impl Router {
         *self.music.lock().await = engine;
     }
 
-    /// Key pending nhạc theo NGƯỜI gửi (JS `music.pickKey` =
-    /// `` `{threadId}:{userId}` `` trong `core/music/index.js`): 2
-    /// người cùng tìm nhạc trong 1 nhóm không ghi đè pending của nhau.
-    /// Mọi đường đọc/ghi `pending_music` (cả `/scl` lẫn `/lyric`
-    /// không args) đều phải qua key này, không dùng `thread_id` trần.
-    pub fn music_pending_key(thread_id: &str, uid_from: &str) -> String {
-        format!("{thread_id}:{uid_from}")
-    }
-
-    /// Nhóm này có đang chờ chọn nhạc không (pending /scl của đúng
-    /// người gửi) — listen dùng để quyết định spawn đường tin thường
-    /// thay vì chạy nối tiếp.
-    pub async fn has_pending_music(&self, thread_id: &str, uid_from: &str) -> bool {
-        self.pending_music
-            .lock()
-            .await
-            .contains_key(&Self::music_pending_key(thread_id, uid_from))
+    /// Nhóm này có đang chờ chọn nhạc không (pending /scl) — listen dùng
+    /// để quyết định spawn đường tin thường thay vì chạy nối tiếp.
+    pub async fn has_pending_music(&self, thread_id: &str) -> bool {
+        self.pending_music.lock().await.contains_key(thread_id)
     }
 
     async fn render_music_grid_reply(
@@ -2411,12 +2393,9 @@ impl Router {
                 let path = std::env::temp_dir().join(format!("jt-music-grid-{thread_id}-{ts}.png"));
                 if std::fs::write(&path, &png).is_ok() {
                     schedule_cleanup(path.clone());
-                    // Số chọn bài là số THEO TRANG (badge trên thẻ cũng
-                    // vẽ theo trang 1..=số bài của trang) — không ghi
-                    // tổng số bài toàn danh sách như trước.
                     let caption = format!(
                         "🎵 Kết quả: \"{query}\" (Trang {page}/{total_pages})\nNhắn số 1-{} để tải voice, next/prev để lật trang, out để đóng.",
-                        slice.len()
+                        tracks.len()
                     );
                     return Reply::Attachment { text: caption, file: path };
                 }
@@ -2425,14 +2404,11 @@ impl Router {
             Err(e) => eprintln!("[music] render music-grid task lỗi: {e}"),
         }
 
-        // Fallback khi render Canvas lỗi: chỉ liệt kê ĐÚNG trang hiện
-        // tại, số thứ tự theo trang (khớp badge trên thẻ lưới + Pick
-        // theo trang) — không liệt kê toàn bộ danh sách với số toàn cục.
+        let total = tracks.len();
         let mut text = track_header(query, tracks, "SoundCloud");
-        text.push_str(&format!("\n📄 Trang {page}/{total_pages}"));
-        for (i, t) in slice.iter().enumerate() {
+        for (i, t) in tracks.iter().enumerate() {
             text.push('\n');
-            text.push_str(&track_card(t, i, slice.len()));
+            text.push_str(&track_card(t, i, total));
         }
         text.push('\n');
         text.push_str(&pick_prompt());
@@ -2441,77 +2417,26 @@ impl Router {
         Reply::StyledText { text }
     }
 
-    /// Thẻ hướng dẫn dùng `/scl` (JS `usage()` trong
-    /// `core/music/command.js` dùng `reply.card` theme music) — thẻ
-    /// Canvas Aurora, render lỗi mới fallback text đứng riêng (dạng
-    /// styled text màu ngẫu nhiên, 1 tin). Dùng cho
-    /// `/scl` không args và `/scl` chỉ có quality (vd `/scl 320`).
-    async fn render_music_usage_reply(&self, prefix: &str) -> Reply {
-        let spec = serde_json::json!({
-            "type": "card",
-            "title": "Nhạc • SoundCloud",
-            "subtitle": "Bài nhiều người nghe nhất lên đầu",
-            "theme": "Aurora Cyber",
-            "brand": "JOHNTRAN",
-            "chip": "MUSIC",
-            "sections": [{
-                "title": "CÁCH DÙNG",
-                "lines": [
-                    format!("{prefix}scl <từ khóa> — tìm bài"),
-                    format!("{prefix}scl <số> — tải bài đã tìm"),
-                    format!("{prefix}scl next | prev — chuyển trang"),
-                    format!("{prefix}scl out — đóng danh sách"),
-                    format!("{prefix}scl <từ khóa> 320 — tải chất lượng 320kbps"),
-                ]
-            }],
-            "footer": "JOHNTRAN • MUSIC"
-        });
-        let fallback = music::command::usage_text("scl", "SoundCloud", prefix);
-        match Self::render_png_to_temp(
-            format!(
-                "jt-music-usage-{}.png",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            ),
-            spec,
-        )
-        .await
-        {
-            Ok(path) => {
-                schedule_cleanup(path.clone());
-                Reply::Attachment { text: fallback, file: path }
-            }
-            Err(_) => Reply::StyledText { text: fallback },
-        }
-    }
-
-    async fn handle_music(&self, thread_id: &str, is_group: bool, uid_from: &str, args: &[String], cfg: &Config) -> Reply {
-        // Tách quality (128/320, `-q 128`, `--quality 320`) khỏi args
-        // TRƯỚC mọi nhánh — như JS `parseOptions` ở đầu `runMusic`.
-        // Không tách thì "320" lọt vào query tìm kiếm, còn `/scl 320`
-        // thì rơi vào handle_nav rồi im lặng (`Reply::None`).
-        let (rest, quality) = parse_options(args);
-        if rest.is_empty() {
-            // `/scl`, `/scl 320`, `/scl -q 128`: không có query →
-            // thẻ usage Canvas (JS `usage()`), không trả text thuần.
-            return self.render_music_usage_reply(&cfg.prefix).await;
-        }
+    async fn handle_music(&self, thread_id: &str, is_group: bool, args: &[String], cfg: &Config) -> Reply {
 
         // Nếu đã có pending và args là số/next/prev/out thì xử lý như nav.
-        let first = rest[0].to_lowercase();
-        let is_nav = first.chars().all(|c| c.is_ascii_digit())
-            || matches!(
-                first.as_str(),
-                "next" | "prev" | "previous" | "back" | "out" | "exit" | "close"
-            );
-        if is_nav {
-            return self
-                .handle_nav(thread_id, is_group, uid_from, &first, quality)
-                .await;
+        if !args.is_empty() {
+            let first = args[0].to_lowercase();
+            let is_nav = first.chars().all(|c| c.is_ascii_digit())
+                || matches!(
+                    first.as_str(),
+                    "next" | "prev" | "previous" | "back" | "out" | "exit" | "close"
+                );
+            if is_nav {
+                return self.handle_nav(thread_id, is_group, &first).await;
+            }
         }
-        let query = rest.join(" ");
+        let query = args.join(" ");
+        if query.is_empty() {
+            return Reply::Text(
+                format!("Dùng: {}scl <tên bài> — ví dụ: {}scl see tình\nGõ số để chọn bài (gửi voice + card), next/prev để lật trang, out để đóng.", cfg.prefix, cfg.prefix),
+            );
+        }
         // Checkout engine ra khỏi Mutex: search SoundCloud gồm nhiều
         // request nối tiếp (tới ~40s) — giữ lock cũ sẽ chặn mọi lệnh
         // nhạc toàn bot trong suốt thời gian đó.
@@ -2531,12 +2456,12 @@ impl Router {
                     tracks: tracks.clone(),
                     query: query.clone(),
                     page: 1,
-                    quality,
+                    quality: None,
                 };
                 self.pending_music
                     .lock()
                     .await
-                    .insert(Self::music_pending_key(thread_id, uid_from), pending);
+                    .insert(thread_id.to_string(), pending);
                 self.render_music_grid_reply(thread_id, &query, &tracks, 1, &cfg.prefix).await
             }
             Err(e) => Reply::Text(format!("❌ scl lỗi: {e}")),
@@ -5124,19 +5049,72 @@ impl Router {
 async fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
     match out {
         commands::media::MediaOutcome::Text(t) => Reply::Text(t),
-        commands::media::MediaOutcome::File { text, path, .. } => {
+        commands::media::MediaOutcome::File {
+            text,
+            path,
+            mention_uid,
+        } => {
             schedule_cleanup(path.clone());
-            Reply::Attachment { text, file: path }
+            match mention_uid {
+                Some(uid) => {
+                    // /hon: tên người nhận nằm đầu caption
+                    // ("{name} 𝗕𝗮𝗲 ...") — mention phủ đúng span tên
+                    // (pos 0, len UTF-16 của tên) để Zalo
+                    // highlight/báo tag thật, như menu làm với tag
+                    // "@{name}". Không tách được tên thì giữ
+                    // Attachment thường (không tag sai span).
+                    match text.strip_suffix(" 𝗕𝗮𝗲 𝗰𝗵𝗼 𝗮𝗻𝗵 𝘁𝗵𝗼̛𝗺 𝗺𝗼̣̂𝘁 𝗰𝗮́𝗶 𝗻𝗲̀ 💞") {
+                        Some(name) => {
+                            // Tính len trước khi move `text` vào Reply.
+                            let len = name.encode_utf16().count() as i64;
+                            Reply::AttachmentWithMentions {
+                                text,
+                                file: path,
+                                mentions: vec![SendMention {
+                                    uid,
+                                    pos: 0,
+                                    len,
+                                }],
+                            }
+                        }
+                        None => Reply::Attachment { text, file: path },
+                    }
+                }
+                None => Reply::Attachment { text, file: path },
+            }
         }
         commands::media::MediaOutcome::Voice { path } => {
             schedule_cleanup(path.clone());
-            Reply::Attachment {
+            // Voice note (AAC, /getvoice trích từ video) phải gửi
+            // qua Reply::Voice để listen.rs gửi dạng voice — gửi
+            // như file đính kèm thì user chỉ thấy file, không
+            // thấy voice note (cùng lớp lỗi với /noi).
+            Reply::Voice {
                 text: String::new(),
                 file: path,
             }
         }
         commands::media::MediaOutcome::Card { spec } => {
             render_card_or_fallback(&spec, "Không thể tạo thẻ Canvas.".to_string()).await
+        }
+    }
+}
+
+/// Map kết quả đổi MP3→AAC của /noi sang Reply: đổi được thì gửi
+/// voice note (AAC), lỗi thì báo rõ về nhóm — KHÔNG bao giờ gửi
+/// file mp3 dạng đính kèm như trước (user chỉ thấy text + file,
+/// không thấy voice note). Dọn cả mp3 gốc + aac sau khi gửi
+/// (schedule_cleanup 180s, đủ cho timeout gửi voice).
+fn noi_voice_reply(mp3_path: PathBuf, text: String, converted: Result<PathBuf, String>) -> Reply {
+    match converted {
+        Ok(aac_path) => {
+            schedule_cleanup(mp3_path);
+            schedule_cleanup(aac_path.clone());
+            Reply::Voice { text, file: aac_path }
+        }
+        Err(e) => {
+            schedule_cleanup(mp3_path);
+            Reply::Text(format!("❌ Không đổi được mp3 sang AAC: {e}"))
         }
     }
 }
@@ -5166,10 +5144,10 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
     }
 }
 
-/// Render lại danh sách nhạc của 1 trang cho next/prev và kết quả tìm
-/// kiếm (hàm dự phòng text, hiện chưa có caller): header + số trang +
-/// các thẻ bài của trang đó + hướng dẫn chọn số. Số thứ tự hiển thị là
-/// số THEO TRANG (khớp badge trên thẻ lưới + Pick theo trang).
+/// Render lại danh sách nhạc của 1 trang (7 bài/trang, như JS) cho
+/// next/prev và kết quả tìm kiếm: header + số trang + các thẻ bài của
+/// trang đó + hướng dẫn chọn số. Số thứ tự hiển thị là số toàn cục
+/// (trang 2 bắt đầu từ 8) để gõ số chọn bài khớp với Pick trong trang.
 fn render_music_page(p: &Pending) -> String {
     let total = p.tracks.len();
     let total_pages = total.div_ceil(MUSIC_PAGE_SIZE).max(1);
@@ -6031,7 +6009,7 @@ mod tests {
             })
             .collect();
         router.pending_music.lock().await.insert(
-            Router::music_pending_key("g1", "u1"),
+            "g1".to_string(),
             Pending {
                 provider_name: "scl".to_string(),
                 tracks,
@@ -6058,141 +6036,21 @@ mod tests {
             _ => panic!("nav trang phải trả thẻ lưới (Attachment)"),
         };
         // Trang 2 (8 bài/trang, 12 bài → 2 trang).
-        let t = caption_of(router.handle_nav("g1", true, "u1", "next", None).await);
+        let t = caption_of(router.handle_nav("g1", true, "next").await);
         assert!(t.contains("Trang 2/2"), "kẹp/hiển thị trang sai: {t}");
-        // Caption trang 2 ghi số THEO TRANG (trang 2 chỉ còn 4 bài).
-        assert!(t.contains("Nhắn số 1-4"), "caption phải ghi số theo trang: {t}");
         // next nữa vẫn kẹp ở trang 2.
-        let t = caption_of(router.handle_nav("g1", true, "u1", "next", None).await);
+        let t = caption_of(router.handle_nav("g1", true, "next").await);
         assert!(t.contains("Trang 2/2"), "trang phải kẹp ở 2: {t}");
         // prev về trang 1.
-        let t = caption_of(router.handle_nav("g1", true, "u1", "prev", None).await);
+        let t = caption_of(router.handle_nav("g1", true, "prev").await);
         assert!(t.contains("Trang 1/2"), "phải về trang 1: {t}");
-        assert!(t.contains("Nhắn số 1-8"), "caption trang 1 phải ghi 1-8: {t}");
-        // Chọn số ngoài khoảng trang 1 vẫn báo khoảng theo trang (Text).
-        let t = match router.handle_nav("g1", true, "u1", "99", None).await {
+        // Chọn số ngoài khoảng vẫn báo khoảng đúng (Text).
+        let t = match router.handle_nav("g1", true, "99").await {
             Reply::Text(t) => t,
             _ => panic!("chọn số ngoài khoảng phải trả Text"),
         };
-        assert!(
-            t.contains("Số thứ tự không hợp lệ (1 - 8) ở trang 1"),
-            "sai khoảng chọn theo trang: {t}"
-        );
+        assert!(t.contains("Chọn số từ 1 đến 12"), "sai khoảng chọn: {t}");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Chọn bài theo trang (JS `pageOffset + n - 1`): ở trang 2 của
-    /// 12 bài, số hợp lệ chỉ 1–4; gõ `9` (hợp lệ theo hệ toàn cục cũ)
-    /// phải báo ngoài khoảng, còn gõ `4` thì đi tiếp pipeline phát
-    /// (chưa login bot nên báo lỗi login, không phải ngoài khoảng).
-    #[tokio::test]
-    async fn pick_theo_trang_khong_phai_toan_cuc() {
-        let dir = std::env::temp_dir().join(format!(
-            "jt-router-scl-page2-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let db = dir.join("store.json");
-        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
-        let router = Router::new(config::Config::default(), store);
-        let tracks: Vec<music::Track> =
-            (1..=12).map(scl_test_track).collect();
-        router.pending_music.lock().await.insert(
-            Router::music_pending_key("g1", "u1"),
-            Pending {
-                provider_name: "scl".to_string(),
-                tracks,
-                query: "test".to_string(),
-                page: 2,
-                quality: None,
-            },
-        );
-        // `9` là bài thứ 9 toàn cục nhưng KHÔNG phải số trên trang 2.
-        let t = match router.handle_nav("g1", true, "u1", "9", None).await {
-            Reply::Text(t) => t,
-            _ => panic!("chọn 9 ở trang 2 phải trả Text ngoài khoảng"),
-        };
-        assert!(
-            t.contains("Số thứ tự không hợp lệ (1 - 4) ở trang 2"),
-            "trang 2 chỉ nhận 1-4: {t}"
-        );
-        // `4` là số cuối trang 2 → đi tiếp pipeline (chưa login).
-        let r = router.handle_nav("g1", true, "u1", "4", None).await;
-        match r {
-            Reply::Text(t) => assert!(
-                t.contains("Chưa đăng nhập Zalo"),
-                "pick 4 ở trang 2 phải vào pipeline phát: {t}"
-            ),
-            _ => panic!("pick 4 ở trang 2 phải vào pipeline phát"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Pending nhạc key theo NGƯỜI (`{thread}:{uid}` như JS
-    /// `pickKey`): người khác trong cùng nhóm gõ số không chạm được
-    /// pending của người đã tìm — phải im lặng (`Reply::None`).
-    #[tokio::test]
-    async fn pending_nhac_theo_nguoi_khong_ghi_de_nhau() {
-        let router = scl_test_router_with_pending("g1").await;
-        // Người lạ (u2) gõ số: không có pending của mình → im lặng.
-        assert!(matches!(
-            router.handle_nav("g1", true, "u2", "1", None).await,
-            Reply::None
-        ));
-        assert!(
-            router.has_pending_music("g1", "u1").await,
-            "pending của u1 phải còn sau khi u2 gõ số"
-        );
-        assert!(
-            !router.has_pending_music("g1", "u2").await,
-            "u2 không có pending riêng"
-        );
-        // Chủ pending (u1) gõ số vẫn vào pipeline như thường.
-        match router.handle_nav("g1", true, "u1", "1", None).await {
-            Reply::Text(t) => assert!(
-                t.contains("Chưa đăng nhập Zalo"),
-                "pick của u1 phải vào pipeline: {t}"
-            ),
-            _ => panic!("pick của u1 phải vào pipeline"),
-        }
-    }
-
-    /// `/scl` không args và `/scl 320` / `/scl 128` / `/scl -q 320`
-    /// đều trả THẺ usage Canvas (Attachment PNG), không trả text
-    /// thuần và không im lặng.
-    #[tokio::test]
-    async fn scl_khong_args_va_chi_quality_tra_the_usage_canvas() {
-        let router = scl_test_router_with_pending("g1").await;
-        let cfg = config::Config::default();
-        for args in [
-            Vec::<String>::new(),
-            vec!["320".to_string()],
-            vec!["128".to_string()],
-            vec!["-q".to_string(), "320".to_string()],
-            vec!["--quality".to_string(), "128".to_string()],
-        ] {
-            let r = router
-                .handle_music("g1", true, "u1", &args, &cfg)
-                .await;
-            match r {
-                Reply::Attachment { text, file } => {
-                    assert!(file.exists(), "thẻ usage chưa ghi file");
-                    let bytes = std::fs::read(&file).expect("đọc file thẻ usage");
-                    assert!(
-                        bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
-                        "thẻ usage phải là file PNG"
-                    );
-                    assert!(
-                        text.contains("scl <từ khóa>"),
-                        "caption thẻ usage phải có hướng dẫn: {text}"
-                    );
-                }
-                Reply::Text(t) => panic!(
-                    "/scl {args:?} phải trả thẻ usage Canvas, nhận Text: {t}"
-                ),
-                _ => panic!("/scl {args:?} phải trả thẻ usage Canvas"),
-            }
-        }
     }
 
     fn scl_test_track(i: i64) -> music::Track {
@@ -6225,7 +6083,7 @@ mod tests {
             .lock()
             .await
             .insert(
-                Router::music_pending_key(thread_id, "u1"),
+                thread_id.to_string(),
                 Pending {
                     provider_name: "scl".to_string(),
                     tracks: vec![scl_test_track(1), scl_test_track(2)],
@@ -6242,7 +6100,7 @@ mod tests {
     #[tokio::test]
     async fn pick_khong_bot_bao_loi_chu_khong_gui_attachment_mp3() {
         let router = scl_test_router_with_pending("g1").await;
-        let r = router.handle_nav("g1", true, "u1", "1", None).await;
+        let r = router.handle_nav("g1", true, "1").await;
         match r {
             Reply::Text(t) => assert!(
                 t.contains("Chưa đăng nhập Zalo"),
@@ -6265,7 +6123,7 @@ mod tests {
             .lock()
             .await
             .insert("g1:scl".to_string());
-        let r = router.handle_nav("g1", true, "u1", "1", None).await;
+        let r = router.handle_nav("g1", true, "1").await;
         match r {
             Reply::Text(t) => assert!(
                 t.contains("Đang phát bài khác"),
@@ -6400,6 +6258,83 @@ mod tests {
             file: PathBuf::from("/tmp/a.png"),
         });
         assert!(matches!(r, Reply::Attachment { .. }));
+    }
+
+    /// /noi: đổi mp3→AAC thành công thì trả Reply::Voice (không còn
+    /// gửi voice note thành file mp3 đính kèm như trước); lỗi đổi
+    /// thì trả Text báo rõ, không im lặng.
+    #[tokio::test]
+    async fn noi_voice_map_sang_reply_voice() {
+        let r = noi_voice_reply(
+            PathBuf::from("/tmp/noi-test.mp3"),
+            "xin chào".to_string(),
+            Ok(PathBuf::from("/tmp/noi-test.aac")),
+        );
+        assert!(
+            matches!(r, Reply::Voice { ref text, ref file }
+                if text == "xin chào" && *file == PathBuf::from("/tmp/noi-test.aac")),
+            "đổi AAC được thì /noi phải trả Reply::Voice"
+        );
+        let r = noi_voice_reply(
+            PathBuf::from("/tmp/noi-test.mp3"),
+            "xin chào".to_string(),
+            Err("Không chuyển được MP3 sang AAC".to_string()),
+        );
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("Không đổi được mp3 sang AAC")),
+            "lỗi đổi AAC thì /noi phải trả Text báo rõ"
+        );
+    }
+
+    /// /getvoice: MediaOutcome::Voice map sang Reply::Voice (không
+    /// còn gửi voice note thành file AAC đính kèm).
+    #[tokio::test]
+    async fn media_outcome_voice_map_sang_reply_voice() {
+        let r = media_outcome_to_reply(commands::media::MediaOutcome::Voice {
+            path: PathBuf::from("/tmp/gvo.aac"),
+        })
+        .await;
+        assert!(
+            matches!(r, Reply::Voice { ref file, .. } if *file == PathBuf::from("/tmp/gvo.aac")),
+            "MediaOutcome::Voice phải map sang Reply::Voice"
+        );
+    }
+
+    /// /hon: MediaOutcome::File có mention_uid thì trả
+    /// Reply::AttachmentWithMentions — mention phủ đúng span tên
+    /// đầu caption (pos 0, len UTF-16 của tên); không có
+    /// mention_uid thì vẫn Attachment thường.
+    #[tokio::test]
+    async fn media_outcome_file_mention_map_sang_attachment_with_mentions() {
+        let r = media_outcome_to_reply(commands::media::MediaOutcome::File {
+            text: "Nguyễn Văn A 𝗕𝗮𝗲 𝗰𝗵𝗼 𝗮𝗻𝗵 𝘁𝗵𝗼̛𝗺 𝗺𝗼̣̂𝘁 𝗰𝗮́𝗶 𝗻𝗲̀ 💞".to_string(),
+            path: PathBuf::from("/tmp/hon.gif"),
+            mention_uid: Some("123".to_string()),
+        })
+        .await;
+        match r {
+            Reply::AttachmentWithMentions { mentions, .. } => {
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].uid, "123");
+                assert_eq!(mentions[0].pos, 0);
+                assert_eq!(
+                    mentions[0].len,
+                    "Nguyễn Văn A".encode_utf16().count() as i64,
+                    "len phải bằng độ dài UTF-16 của tên đầu caption"
+                );
+            }
+            _ => panic!("File có mention_uid phải map sang AttachmentWithMentions"),
+        }
+        let r = media_outcome_to_reply(commands::media::MediaOutcome::File {
+            text: "x".to_string(),
+            path: PathBuf::from("/tmp/hon.gif"),
+            mention_uid: None,
+        })
+        .await;
+        assert!(
+            matches!(r, Reply::Attachment { .. }),
+            "File không có mention_uid vẫn là Attachment thường"
+        );
     }
 
     /// uid rỗng không bao giờ là admin/support, kể cả khi config.toml
