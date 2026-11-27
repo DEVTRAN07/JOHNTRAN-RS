@@ -2517,26 +2517,16 @@ async fn handle_recall(
 // ---------------------------------------------------------------------------
 
 struct AutodownHandle {
-    state: tokio::sync::Mutex<AutodownEventState>,
+    /// State dùng chung với Router (`Router::autodown_state`, như
+    /// `topchat_pending`): một instance duy nhất cho cả tiến trình —
+    /// pipeline tải link ở đây và arm `/autodown status` đọc cùng
+    /// config `[autodown]` + stats live.
+    state: Arc<tokio::sync::Mutex<AutodownEventState>>,
     http: reqwest::Client,
     media_cache: Arc<MediaCache>,
     allowed_hosts: Vec<String>,
     tiktok_api_url: String,
     facebook_cookies: String,
-}
-
-fn cmd_autodown_config(cfg: &config::AutodownConfig) -> commands::autocmds::AutodownConfig {
-    commands::autocmds::AutodownConfig {
-        enabled: cfg.enabled,
-        rate_limit_max: cfg.rate_limit_max,
-        rate_limit_window_ms: cfg.rate_limit_window_ms,
-        circuit_fail_threshold: cfg.circuit_fail_threshold,
-        circuit_cooldown_ms: cfg.circuit_cooldown_ms,
-        url_dedup_ttl_ms: cfg.url_dedup_ttl_ms,
-        cache_ttl_ms: cfg.cache_ttl_ms,
-        max_concurrent_downloads: cfg.max_concurrent_downloads,
-        max_video_mb: cfg.max_video_mb,
-    }
 }
 
 async fn run_autodown(
@@ -2559,7 +2549,7 @@ async fn run_autodown(
         prefix,
     };
     let steps =
-        autodown_handle_event_concurrent(&handle.state, &ctx, text, thread_id, true, true)
+        autodown_handle_event_concurrent(handle.state.as_ref(), &ctx, text, thread_id, true, true)
             .await;
     for step in steps {
         match step {
@@ -2857,10 +2847,12 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     ));
     let mut cache_pending: Vec<(String, Value)> = Vec::new();
     let last_cache_error: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    // State autodown dùng chung với Router (một instance duy nhất —
+    // xem `Router::autodown_state`): pipeline tải link ở đây và arm
+    // `/autodown status` đọc cùng config `[autodown]` + stats live.
+    // Sống qua reconnect (lấy 1 lần ở đây, Router giữ Arc gốc).
     let autodown = Arc::new(AutodownHandle {
-        state: tokio::sync::Mutex::new(AutodownEventState::new(cmd_autodown_config(
-            &cfg.autodown,
-        ))),
+        state: router.autodown_state(),
         http: reqwest::Client::new(),
         media_cache: Arc::new(MediaCache::new(MediaCache::default_root())),
         allowed_hosts: cfg.privacy.allowed_hosts.clone(),

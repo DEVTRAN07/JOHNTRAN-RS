@@ -114,6 +114,14 @@ pub struct Router {
     /// `topchat_pending()`), arm `"topchat"` flush + đọc chẩn đoán
     /// realtime qua cùng handle — không tạo instance riêng.
     topchat_pending: Arc<std::sync::Mutex<commands::metrics::TopchatPending>>,
+    /// State pipeline autodown dùng chung với listen.rs: listen tải link
+    /// trong tin thường qua cùng instance; arm `"/autodown" status` đọc
+    /// config `[autodown]` thật + stats live (`active_downloads`,
+    /// circuit OPEN) qua cùng handle thay vì
+    /// `AutodownConfig::default()` / `AutodownStats::default()` (trước
+    /// đây status luôn in số mặc định). Một instance duy nhất cho cả
+    /// tiến trình — không tạo state riêng ở listen hay router.
+    autodown_state: Arc<Mutex<commands::autodown_event::AutodownEventState>>,
     /// Cooldown từng lệnh theo user (JS: `command.config.cooldowns`,
     /// `core/runtime/middleware/cooldown.js`): key `(lệnh, uid)` →
     /// lần chạy gần nhất. Kiểm tra sau rate-limit, trước dispatch.
@@ -513,6 +521,24 @@ impl Router {
         // ThreadStore cần Store riêng; dùng chung backend qua clone ở trên.
         // Lưu ý: Store không Clone, nên thread_store giữ một Store mới
         // cùng backend — mirror Supabase là Arc nên vẫn chung dữ liệu.
+        // State autodown sống xuyên suốt đời bot, config lấy từ
+        // `[autodown]` trong config.toml lúc khởi động (không phải
+        // default) — listen.rs dùng chung qua `autodown_state()`.
+        let autodown_state = Arc::new(Mutex::new(
+            commands::autodown_event::AutodownEventState::new(
+                commands::autocmds::AutodownConfig {
+                    enabled: config.autodown.enabled,
+                    rate_limit_max: config.autodown.rate_limit_max,
+                    rate_limit_window_ms: config.autodown.rate_limit_window_ms,
+                    circuit_fail_threshold: config.autodown.circuit_fail_threshold,
+                    circuit_cooldown_ms: config.autodown.circuit_cooldown_ms,
+                    url_dedup_ttl_ms: config.autodown.url_dedup_ttl_ms,
+                    cache_ttl_ms: config.autodown.cache_ttl_ms,
+                    max_concurrent_downloads: config.autodown.max_concurrent_downloads,
+                    max_video_mb: config.autodown.max_video_mb,
+                },
+            ),
+        ));
         Self {
             config,
             thread_store,
@@ -546,6 +572,7 @@ impl Router {
             topchat_pending: Arc::new(std::sync::Mutex::new(
                 commands::metrics::TopchatPending::new(),
             )),
+            autodown_state,
             cooldowns: Mutex::new(HashMap::new()),
         }
     }
@@ -558,6 +585,17 @@ impl Router {
         &self,
     ) -> Arc<std::sync::Mutex<commands::metrics::TopchatPending>> {
         self.topchat_pending.clone()
+    }
+
+    /// Handle state autodown dùng chung với listen.rs: `serve()` lấy
+    /// handle này cho pipeline tải link trong tin thường; arm
+    /// `"/autodown" status` đọc config + stats live qua cùng handle.
+    /// Một instance duy nhất cho cả tiến trình (không tạo
+    /// `AutodownEventState` riêng ở listen hay router).
+    pub fn autodown_state(
+        &self,
+    ) -> Arc<Mutex<commands::autodown_event::AutodownEventState>> {
+        self.autodown_state.clone()
     }
 
     /// Gắn ZaloBot đã login để các lệnh cần API Zalo (adduser, anti,
@@ -1778,13 +1816,20 @@ impl Router {
             // /autodown — role 0 (plugins/commands/autodown.js, chỉ phần lệnh).
             "autodown" => {
                 let group_enabled = self.raw_autodown_enabled(thread_id).await;
+                // Số liệu thật: config `[autodown]` mà pipeline đang chạy
+                // + stats live (tải đang chạy, circuit OPEN) từ state
+                // dùng chung với listen.rs — không dùng default nữa.
+                let (ad_cfg, ad_stats) = {
+                    let state = self.autodown_state.lock().await;
+                    (state.config.clone(), state.stats())
+                };
                 let step = commands::autocmds::autodown_plan(
                     &args,
                     &cfg.prefix,
                     is_group,
                     group_enabled,
-                    &commands::autocmds::AutodownConfig::default(),
-                    &commands::autocmds::AutodownStats::default(),
+                    &ad_cfg,
+                    &ad_stats,
                 );
                 self.apply_auto_step(thread_id, is_group, step, &cfg).await
             }
@@ -6889,6 +6934,73 @@ mod tests {
                 .copied(),
             Some(3)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/autodown status` phải in config `[autodown]` thật + stats live
+    /// (tải đang chạy, circuit OPEN) từ state dùng chung với listen —
+    /// không còn in số mặc định (Rate 5/300s, Max video 200MB,
+    /// Active downloads 0, tiktok:ok) khi config/stats đã khác.
+    #[tokio::test]
+    async fn autodown_status_in_config_that_va_stats_live() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-autodown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        // Config khác hẳn default: rate 9, video 42MB, ngưỡng circuit 2.
+        let mut cfg = config::Config::default();
+        cfg.autodown.rate_limit_max = 9;
+        cfg.autodown.max_video_mb = 42;
+        cfg.autodown.circuit_fail_threshold = 2;
+        let router = Router::new(cfg, store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi cờ bật");
+        // Stats live trên cùng state mà listen dùng: 1 tải đang chạy +
+        // mạch tiktok OPEN (2 fail = ngưỡng).
+        {
+            let state = router.autodown_state();
+            let mut state = state.lock().await;
+            assert!(state.acquire_slot());
+            state.record_circuit_fail("tiktok");
+            state.record_circuit_fail("tiktok");
+            assert!(state.circuit_open("tiktok"));
+        }
+        let fields = commands::EventFields::default();
+        let r = router
+            .handle_command("g1", true, "u1", "/autodown status", &fields)
+            .await;
+        let text = match r {
+            Reply::Text(t) => t,
+            _ => panic!("/autodown status phải trả Reply::Text"),
+        };
+        assert!(text.contains("Rate: 9/300s"), "status phải in rate thật: {text}");
+        assert!(
+            text.contains("Max video: 42MB"),
+            "status phải in max video thật: {text}"
+        );
+        assert!(
+            text.contains("Circuit: fail 2,"),
+            "status phải in ngưỡng circuit thật: {text}"
+        );
+        assert!(
+            text.contains("Active downloads: 1"),
+            "status phải in số tải live: {text}"
+        );
+        assert!(
+            text.contains("tiktok:OPEN"),
+            "status phải in circuit OPEN live: {text}"
+        );
+        // Nhóm chưa bật autodown (cờ ThreadData) vẫn TẮT — cờ nhóm
+        // không liên quan tới config/stats live.
+        assert!(text.contains("Nhóm: TẮT"), "status phải in cờ nhóm: {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
