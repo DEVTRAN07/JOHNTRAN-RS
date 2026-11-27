@@ -182,6 +182,42 @@ async fn send_reply(
                 }
             }
         }
+        // Chữ riêng chưa hoà vào card (fallback text khi render card lỗi):
+        // gửi qua textProperties với 1 màu Zalo ngẫu nhiên (1-4). Hình dạng
+        // textProperties chưa verify live — Zalo từ chối thì fallback sang
+        // gửi text thường ngay trong arm này, tin vẫn tới nơi (chỉ không
+        // có màu), không im lặng.
+        Reply::StyledText { text } => {
+            let styled = tokio::time::timeout(
+                Duration::from_secs(30),
+                bot.send_styled_message_track(&job.thread_id, &text, job.is_group),
+            )
+            .await;
+            match styled {
+                Ok(Ok(ids)) => (true, Some(ids)),
+                _ => {
+                    eprintln!("[send] styled text bị từ chối, fallback text thường");
+                    let r = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        bot.send_message_track(&job.thread_id, &text, job.is_group),
+                    )
+                    .await;
+                    match r {
+                        Ok(Ok(ids)) => (true, Some(ids)),
+                        Ok(Err(e)) => {
+                            println!("[send] lỗi: {e}");
+                            panel.note_send_error();
+                            (false, None)
+                        }
+                        Err(_) => {
+                            println!("[send] lỗi: gửi text quá 30 giây");
+                            panel.note_send_error();
+                            (false, None)
+                        }
+                    }
+                }
+            }
+        }
         Reply::TextWithMentions { text, mentions } => {
             let r = tokio::time::timeout(
                 Duration::from_secs(30),

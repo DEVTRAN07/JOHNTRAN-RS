@@ -184,7 +184,6 @@ fn draw_profile_avatar(
                 Clip::Circle { cx, cy, r },
             );
         }
-        let seed_name = if raw_name.is_empty() { "?" } else { raw_name };
         let initial = raw_name
             .trim()
             .chars()
@@ -200,7 +199,9 @@ fn draw_profile_avatar(
             cx,
             cy,
             s(48.0),
-            random_text_color(&format!("{seed_name}:profile-initial")),
+            // Chữ cái đầu avatar đổi màu theo từng lần render (seed thời gian),
+            // không cố định theo tên như trước.
+            random_text_color(&render_seed().to_string()),
         );
     }
     // Vòng accent — JS vẽ sau cả hai nhánh.
@@ -214,7 +215,8 @@ fn draw_profile_avatar(
 /// (tên "Người dùng", link "Tài khoản Zalo", rows rỗng, avatar monogram).
 pub fn render_profile_card(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let raw_name = get_str(spec, "name").unwrap_or("");
     let name = if raw_name.is_empty() {
@@ -241,7 +243,7 @@ pub fn render_profile_card(spec: &Value) -> Pixmap {
     paint_aurora_background(&mut pm, w, h);
 
     // Header.
-    label(&mut pm, &fonts, "JOHNTRAN  /  MEMBER IDENTITY", PAD, TITLE_Y, s(10.0), pal.accent, "left");
+    label(&mut pm, &fonts, "JOHNTRAN  /  MEMBER IDENTITY", PAD, TITLE_Y, s(10.0), tc.accent, "left");
     draw_text(
         &mut pm,
         &fonts,
@@ -312,7 +314,7 @@ pub fn render_profile_card(spec: &Value) -> Pixmap {
         text_x + s(66.0),
         HERO_Y + s(148.0),
         s(8.5),
-        pal.accent,
+        tc.accent,
         "center",
     );
     draw_text_fit(
@@ -336,7 +338,7 @@ pub fn render_profile_card(spec: &Value) -> Pixmap {
         PAD,
         DETAILS_Y - s(13.0),
         s(10.0),
-        pal.accent,
+        tc.accent,
         "left",
     );
     for (index, (row_label, row_value)) in rows.iter().enumerate() {

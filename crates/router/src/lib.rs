@@ -54,6 +54,11 @@ pub enum Reply {
     /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
     /// (+ upload_voice_url), không gửi như file đính kèm như trước.
     Voice { text: String, file: PathBuf },
+    /// Chữ riêng chưa hoà vào card (fallback text khi render card lỗi):
+    /// listen.rs gửi qua textProperties với 1 màu Zalo ngẫu nhiên (1-4);
+    /// Zalo từ chối thì fallback text thường. Caption đính kèm ảnh card
+    /// KHÔNG dùng variant này (giữ 1 tin, text thuần — user chốt 06:37).
+    StyledText { text: String },
     None,
 }
 
@@ -1983,10 +1988,10 @@ impl Router {
                             file: path,
                         }
                     }
-                    Err(_) => Reply::Text(card_text),
+                    Err(_) => Reply::StyledText { text: card_text },
                 }
             }
-            Err(_) => Reply::Text(card_text),
+            Err(_) => Reply::StyledText { text: card_text },
         }
     }
 
@@ -2298,7 +2303,9 @@ impl Router {
         }
         text.push('\n');
         text.push_str(&pick_prompt());
-        Reply::Text(text)
+        // Fallback khi render lưới /scl lỗi: danh sách text đứng riêng ngoài
+        // card → gửi dạng styled text màu ngẫu nhiên (1 tin, không tách).
+        Reply::StyledText { text }
     }
 
     async fn handle_music(&self, thread_id: &str, is_group: bool, args: &[String], cfg: &Config) -> Reply {

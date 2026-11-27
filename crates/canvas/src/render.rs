@@ -598,7 +598,8 @@ fn hcm_clock() -> String {
 ///         totalCommands }.
 fn render_menu_grid(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let h = (w as f32 * 900.0 / 1280.0).round() as u32;
     let mut pm = new_pixmap(w, h);
@@ -612,7 +613,6 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
 
     let pad = s(24.0);
     let mut y = s(22.0);
-    let accent = pal.accent;
     let text = pal.ink;
     let muted = pal.mute;
 
@@ -682,7 +682,7 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
         y + s(7.0),
         s(10.0),
         true,
-        &accent,
+        &tc.accent,
     );
     let avail = format!("{total} LỆNH KHẢ DỤNG");
     let aw = measure_text(&fonts, &avail, s(10.0), true);
@@ -775,7 +775,7 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
             gy + s(25.0),
             s(9.0),
             true,
-            &accent,
+            &tc.accent,
         );
         draw_chevron(&mut pm, x + card_w - s(16.0), gy + card_h / 2.0, s(6.0), &muted);
         col += 1;
@@ -849,7 +849,7 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
         fy + s(28.0),
         s(10.0),
         true,
-        &accent,
+        &tc.accent,
     );
     let _ = y;
     pm
@@ -870,7 +870,8 @@ fn draw_chevron(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: &Rgba) {
 /// Spec: { title, subtitle, slug?, requesterName?, requesterAvatarPath?, count?, botVersion?, footer? }.
 fn render_folder_card(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let h = s(260.0) as u32;
     let mut pm = new_pixmap(w, h);
@@ -1053,7 +1054,7 @@ fn render_folder_card(spec: &Value) -> Pixmap {
         card_y + card_h - s(20.0),
         s(10.0),
         true,
-        &accent,
+        &tc.accent,
     );
     let version = get_str(spec, "botVersion").unwrap_or("4.0.0");
     let right_footer = get_str(spec, "footer")
@@ -1116,7 +1117,8 @@ fn draw_vip_word(
 ///         footer? }.
 fn render_vip_card(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let rows = get_arr(spec, "rows");
     let subtitle = get_str(spec, "subtitle").unwrap_or("");
@@ -1138,7 +1140,6 @@ fn render_vip_card(spec: &Value) -> Pixmap {
     paint_aurora_background(&mut pm, w, h);
     let text = pal.ink;
     let muted = pal.mute;
-    let accent = pal.accent;
 
     // Thanh accent trái.
     fill_rect(
@@ -1178,7 +1179,7 @@ fn render_vip_card(spec: &Value) -> Pixmap {
         y + s(36.0),
         s(24.0),
         true,
-        &accent,
+        &tc.accent,
     );
     let theme_name = get_str(spec, "theme").unwrap_or("Aurora Cyber");
     draw_text(
@@ -1189,7 +1190,7 @@ fn render_vip_card(spec: &Value) -> Pixmap {
         y + s(16.0),
         s(9.0),
         true,
-        &accent,
+        &tc.accent,
     );
     let title = get_str(spec, "title").unwrap_or("VIP");
     draw_text_shadowed(
@@ -1224,7 +1225,7 @@ fn render_vip_card(spec: &Value) -> Pixmap {
             y + s(28.0),
             s(16.0),
             true,
-            &accent,
+            &tc.accent,
         );
         let label_txt = get_str(r, "label").unwrap_or("");
         draw_text(
@@ -1235,7 +1236,7 @@ fn render_vip_card(spec: &Value) -> Pixmap {
             y + s(18.0),
             s(8.0),
             true,
-            &accent,
+            &tc.accent,
         );
         let mut ly = y + s(38.0);
         for ln in get_arr(r, "lines") {
@@ -1271,7 +1272,8 @@ fn render_vip_card(spec: &Value) -> Pixmap {
 ///         footer? }.
 fn render_card(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let sections = get_arr(spec, "sections");
     let title = get_str(spec, "title").unwrap_or("JOHNTRAN");
@@ -1295,7 +1297,6 @@ fn render_card(spec: &Value) -> Pixmap {
     paint_aurora_background(&mut pm, w, h);
     let text = pal.ink;
     let muted = pal.mute;
-    let accent = pal.accent;
     let chip = get_str(spec, "chip").unwrap_or("JOHNTRAN");
     let brand = get_str(spec, "brand").unwrap_or("JOHNTRAN");
     let label_txt = format!("{chip} / {brand}");
@@ -1307,7 +1308,7 @@ fn render_card(spec: &Value) -> Pixmap {
         s(40.0),
         s(9.0),
         true,
-        &accent,
+        &tc.accent,
     );
     let mut y = s(52.0);
     for ln in wrap_text_lines(&fonts, title, s(29.0), true, w as f32 - s(60.0)) {
@@ -1334,7 +1335,7 @@ fn render_card(spec: &Value) -> Pixmap {
             y + s(26.0),
             s(11.0),
             true,
-            &accent,
+            &tc.accent,
         );
         let st = get_str(sec, "title").unwrap_or("");
         draw_text(
@@ -1345,7 +1346,7 @@ fn render_card(spec: &Value) -> Pixmap {
             y + s(26.0),
             s(9.0),
             true,
-            &accent,
+            &tc.accent,
         );
         let mut ly = y + s(50.0);
         for ln in lines {
@@ -1453,7 +1454,8 @@ fn draw_fallback_cover(pm: &mut Pixmap, fonts: &Fonts, x: f32, y: f32, size: f32
 ///         page, totalPages, source?, prefix? }.
 fn render_search_grid(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let tracks = get_arr(spec, "tracks");
     let per_page = 9usize;
@@ -1484,7 +1486,7 @@ fn render_search_grid(spec: &Value) -> Pixmap {
         s(44.0),
         s(9.0),
         true,
-        &accent,
+        &tc.accent,
     );
     draw_text_shadowed(
         &mut pm,
@@ -1565,7 +1567,7 @@ fn render_search_grid(spec: &Value) -> Pixmap {
             y + s(28.0),
             s(11.0),
             true,
-            &accent,
+            &tc.accent,
         );
         // Tiêu đề + nghệ sĩ.
         let title = get_str(t, "title").unwrap_or("Không tên");
@@ -1647,7 +1649,8 @@ fn render_search_grid(spec: &Value) -> Pixmap {
 /// Spec: { title, artist, duration?, thumbnailPath?, status? }.
 fn render_now_playing(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let cover = s(280.0);
     let h = s(570.0) as u32;
@@ -1655,7 +1658,6 @@ fn render_now_playing(spec: &Value) -> Pixmap {
     paint_aurora_background(&mut pm, w, h);
     let text = pal.ink;
     let muted = pal.mute;
-    let accent = pal.accent;
     draw_text(
         &mut pm,
         &fonts,
@@ -1664,7 +1666,7 @@ fn render_now_playing(spec: &Value) -> Pixmap {
         s(44.0),
         s(9.0),
         true,
-        &accent,
+        &tc.accent,
     );
     draw_text_shadowed(
         &mut pm,
@@ -1761,7 +1763,7 @@ fn render_now_playing(spec: &Value) -> Pixmap {
             ty + s(100.0),
             s(11.0),
             true,
-            &accent,
+            &tc.accent,
         );
     }
     // Panel dưới: trạng thái chuẩn bị file.
@@ -1838,7 +1840,8 @@ fn draw_member_avatar(pm: &mut Pixmap, fonts: &Fonts, x: f32, y: f32, size: f32,
 ///   prefix?, botName? }.
 fn render_welcome_card(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let mode = get_str(spec, "mode").unwrap_or("welcome");
     let text = pal.ink;
@@ -1883,7 +1886,7 @@ fn render_welcome_card(spec: &Value) -> Pixmap {
             s(47.0),
             s(10.0),
             true,
-            &accent,
+            &tc.accent,
         );
         // Divider.
         let mut pb = PathBuilder::new();
@@ -2000,7 +2003,7 @@ fn render_welcome_card(spec: &Value) -> Pixmap {
             h as f32 - s(20.0),
             s(9.0),
             true,
-            &accent,
+            &tc.accent,
         );
         return pm;
     }
@@ -2085,7 +2088,7 @@ fn render_welcome_card(spec: &Value) -> Pixmap {
         h as f32 - s(12.0),
         s(8.5),
         true,
-        &accent,
+        &tc.accent,
     );
     pm
 }
@@ -2100,14 +2103,14 @@ fn render_welcome_card(spec: &Value) -> Pixmap {
 ///   theme/selection.json), notice? }. current = null → "random".
 fn render_theme_settings(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let h = s(594.0) as u32;
     let mut pm = new_pixmap(w, h);
     paint_aurora_background(&mut pm, w, h);
     let text = pal.ink;
     let muted = pal.mute;
-    let accent = pal.accent;
 
     // Ảnh đang chọn: từ spec, không thì đọc selection.json (manual mới khóa).
     let selected: Option<String> = match spec.get("current") {
@@ -2142,7 +2145,7 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
         header_y + s(30.0),
         s(9.0),
         true,
-        &accent,
+        &tc.accent,
     );
     draw_text(
         &mut pm,
@@ -2167,7 +2170,7 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
         header_y + s(30.0),
         s(9.0),
         true,
-        &accent,
+        &tc.accent,
     );
 
     // 3 thẻ ảnh.
@@ -2263,7 +2266,7 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
             card_y + s(10.0) + s(19.0),
             s(13.0),
             true,
-            &accent,
+            &tc.accent,
         );
         // Tên ảnh: màu ngẫu nhiên theo seed render (JS randomTextColor).
         let name_color = random_text_color(&format!("{}:theme-title:{}", bg.id, seed));
@@ -2290,7 +2293,7 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
         let (action, action_color) = if is_sel {
             ("ĐANG CHỌN".to_string(), Rgba::from_hex("#8dffe8", 1.0))
         } else {
-            (format!("GÕ /theme {}", bg.id), accent)
+            (format!("GÕ /theme {}", bg.id), tc.accent)
         };
         draw_text(
             &mut pm,
@@ -2316,7 +2319,7 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
         footer_y + s(24.0),
         s(10.0),
         true,
-        &accent,
+        &tc.accent,
     );
     draw_text(
         &mut pm,
@@ -2400,7 +2403,8 @@ fn draw_info(pm: &mut Pixmap, fonts: &Fonts, x: f32, y: f32, w: f32, label_txt: 
 /// thiếu key nào thì ô đó "N/A"/"—" (không sai số).
 fn render_status(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let h = s(525.0) as u32;
     let mut pm = new_pixmap(w, h);
@@ -2447,7 +2451,7 @@ fn render_status(spec: &Value) -> Pixmap {
     // Uptime.
     let uptime = format_uptime(get_i64(spec, "uptimeSecs", 0) as u64);
     let up_txt = format!("UPTIME  ·  {uptime}");
-    draw_text(&mut pm, &fonts, &up_txt, pad, s(92.0), s(11.0), true, &accent);
+    draw_text(&mut pm, &fonts, &up_txt, pad, s(92.0), s(11.0), true, &tc.accent);
 
     // 4 ô metric.
     let cols = 4usize;
@@ -2591,12 +2595,12 @@ fn as_arr_n<'a>(v: Option<&'a Value>, n: usize) -> &'a [Value] {
 // ---------------------------------------------------------------------------
 
 /// Header monitoring: "JOHN TRAN / SYSTEM MONITOR" + tiêu đề + phụ + meta phải.
-fn mon_header(pm: &mut Pixmap, fonts: &Fonts, title: &str, subtitle: &str, meta: &str, pal: &Palette) {
+fn mon_header(pm: &mut Pixmap, fonts: &Fonts, title: &str, subtitle: &str, meta: &str, pal: &Palette, tc: &RandomTextColors) {
     let pad = s(28.0);
-    crate::theme::label(pm, fonts, "JOHN TRAN  /  SYSTEM MONITOR", pad, s(30.0), s(10.0), pal.accent, "left");
+    crate::theme::label(pm, fonts, "JOHN TRAN  /  SYSTEM MONITOR", pad, s(30.0), s(10.0), tc.accent, "left");
     draw_text_shadowed(pm, fonts, title, pad, s(61.0), s(26.0), true, &pal.ink);
     draw_text(pm, fonts, subtitle, pad, s(82.0), s(11.0), false, &pal.mute);
-    draw_text_right_max(pm, fonts, meta, WIDTH as f32 - pad, s(36.0), s(250.0), s(11.0), true, &pal.accent);
+    draw_text_right_max(pm, fonts, meta, WIDTH as f32 - pad, s(36.0), s(250.0), s(11.0), true, &tc.accent);
 }
 
 /// 1 ô metric monitoring.js: panel H=82, nhãn + giá trị lớn + ghi chú.
@@ -2755,7 +2759,8 @@ fn cmd_latency_rows(arr: &[Value], prefix: &str) -> Vec<(String, String)> {
  /// caches/uptime). Thiếu dữ liệu → "Chưa có dữ liệu"/"Chưa đủ mẫu" như JS.
 fn render_stats(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let daily = spec.get("daily");
     let latency = spec.get("latency");
@@ -2848,6 +2853,7 @@ fn render_stats(spec: &Value) -> Pixmap {
         &format!("Ngày {day}  ·  Uptime {uptime}"),
         &format!("{count} MẪU"),
         &pal,
+        &tc,
     );
     let pad = s(28.0);
     let gap = s(9.0);
@@ -2872,7 +2878,7 @@ fn render_stats(spec: &Value) -> Pixmap {
         "ĐỘ TRỄ P95",
         &mon_ms(opt_f64(latency, "p95Ms")),
         &format!("P50 {}", mon_ms(opt_f64(latency, "p50Ms"))),
-        &pal.accent,
+        &tc.accent,
     );
     mon_metric(
         &mut pm,
@@ -2949,7 +2955,8 @@ fn parse_lane(v: &Value) -> LaneStat {
  /// caches/media/memory/uptime). Thiếu dữ liệu → hàng trống như JS.
 fn render_jobs(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let global = parse_lane(spec.get("global").unwrap_or(&Value::Null));
     let lanes: Vec<LaneStat> = get_arr(spec, "lanes").iter().take(12).map(parse_lane).collect();
@@ -2982,7 +2989,7 @@ fn render_jobs(spec: &Value) -> Pixmap {
     let mut pm = new_pixmap(w, h);
     paint_aurora_background(&mut pm, w, h);
     let uptime = get_str(spec, "uptime").unwrap_or("LIVE");
-    mon_header(&mut pm, &fonts, "SPEED ENGINE", "Trạng thái hàng đợi, worker và bộ nhớ", uptime, &pal);
+    mon_header(&mut pm, &fonts, "SPEED ENGINE", "Trạng thái hàng đợi, worker và bộ nhớ", uptime, &pal, &tc);
     let pad = s(28.0);
     let gap = s(9.0);
     let cw = (w as f32 - pad * 2.0 - gap * 2.0) / 3.0;
@@ -3006,7 +3013,7 @@ fn render_jobs(spec: &Value) -> Pixmap {
         "ĐANG CHỜ",
         &format!("{}/{}", global.pending, global.max_pending),
         "Tác vụ trong queue",
-        &pal.accent,
+        &tc.accent,
     );
     let rss = opt_f64(memory, "rssMb").unwrap_or(0.0);
     let heap = opt_f64(memory, "heapMb").unwrap_or(0.0);
@@ -3024,7 +3031,7 @@ fn render_jobs(spec: &Value) -> Pixmap {
     let full = w as f32 - pad * 2.0;
     // Hàng đợi tác vụ.
     panel_aurora(&mut pm, pad, s(queue_y), full, queue_h, s(12.0), None);
-    draw_text(&mut pm, &fonts, "HÀNG ĐỢI TÁC VỤ", pad + s(15.0), s(queue_y + 25.0), s(10.0), true, &pal.accent);
+    draw_text(&mut pm, &fonts, "HÀNG ĐỢI TÁC VỤ", pad + s(15.0), s(queue_y + 25.0), s(10.0), true, &tc.accent);
     if lanes.is_empty() {
         let yy = queue_y + 49.0;
         draw_text(&mut pm, &fonts, "Chưa có tác vụ nào được đưa vào queue", pad + s(16.0), s(yy), s(10.0), true, &pal.ink);
@@ -3037,16 +3044,16 @@ fn render_jobs(spec: &Value) -> Pixmap {
             }
             draw_text_max(&mut pm, &fonts, &lane.name, pad + s(16.0), s(yy), full * 0.42, s(10.0), true, &pal.ink);
             let state = format!("{}/{} chạy  ·  {}/{} chờ", lane.active, lane.concurrency, lane.pending, lane.max_pending);
-            draw_text_right_max(&mut pm, &fonts, &state, w as f32 - pad - s(16.0), s(yy), full * 0.5, s(9.0), true, &pal.accent);
+            draw_text_right_max(&mut pm, &fonts, &state, w as f32 - pad - s(16.0), s(yy), full * 0.5, s(9.0), true, &tc.accent);
             let detail = format!("Xong {}  ·  Lỗi {}  ·  Retry {}  ·  Từ chối {}", lane.completed, lane.failed, lane.retried, lane.rejected);
             draw_text_max(&mut pm, &fonts, &detail, pad + s(16.0), s(yy + 15.0), full - s(32.0), s(8.0), false, &pal.mute);
             let timing = format!("Chờ TB {:.1} ms  ·  Xử lý TB {:.1} ms  ·  Max chờ {:.1} ms", lane.avg_wait_ms, lane.avg_run_ms, lane.max_wait_ms);
-            draw_text_max(&mut pm, &fonts, &timing, pad + s(16.0), s(yy + 28.0), full - s(32.0), s(8.0), false, &pal.accent);
+            draw_text_max(&mut pm, &fonts, &timing, pad + s(16.0), s(yy + 28.0), full - s(32.0), s(8.0), false, &tc.accent);
         }
     }
     // Worker pool.
     panel_aurora(&mut pm, pad, s(worker_y), full, worker_h, s(12.0), None);
-    draw_text(&mut pm, &fonts, "WORKER POOL", pad + s(15.0), s(worker_y + 25.0), s(10.0), true, &pal.accent);
+    draw_text(&mut pm, &fonts, "WORKER POOL", pad + s(15.0), s(worker_y + 25.0), s(10.0), true, &tc.accent);
     if workers.is_empty() {
         let yy = worker_y + 49.0;
         draw_text(&mut pm, &fonts, "Worker chưa được khởi tạo", pad + s(16.0), s(yy), s(9.5), true, &pal.ink);
@@ -3108,12 +3115,12 @@ fn render_jobs(spec: &Value) -> Pixmap {
 // ---------------------------------------------------------------------------
 
 /// Header settings: "JOHN TRAN / CONTROL CENTER" + tiêu đề + phụ + meta phải.
-fn settings_header(pm: &mut Pixmap, fonts: &Fonts, title: &str, subtitle: &str, meta: &str, pal: &Palette) {
+fn settings_header(pm: &mut Pixmap, fonts: &Fonts, title: &str, subtitle: &str, meta: &str, pal: &Palette, tc: &RandomTextColors) {
     let pad = s(28.0);
-    crate::theme::label(pm, fonts, "JOHN TRAN  /  CONTROL CENTER", pad, s(30.0), s(10.0), pal.accent, "left");
+    crate::theme::label(pm, fonts, "JOHN TRAN  /  CONTROL CENTER", pad, s(30.0), s(10.0), tc.accent, "left");
     draw_text_shadowed(pm, fonts, title, pad, s(62.0), s(26.0), true, &pal.ink);
     draw_text(pm, fonts, subtitle, pad, s(83.0), s(11.0), false, &pal.mute);
-    draw_text_right_max(pm, fonts, meta, WIDTH as f32 - pad, s(36.0), s(210.0), s(10.0), true, &pal.accent);
+    draw_text_right_max(pm, fonts, meta, WIDTH as f32 - pad, s(36.0), s(210.0), s(10.0), true, &tc.accent);
 }
 
 /// Thẻ events — JS settings.js renderEventSettings.
@@ -3121,7 +3128,8 @@ fn settings_header(pm: &mut Pixmap, fonts: &Fonts, title: &str, subtitle: &str, 
 ///   events:[{key,label,enabled}], hosts:[String] }.
 fn render_events(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let pad = s(28.0);
     let prefix = get_str(spec, "prefix").unwrap_or("/");
@@ -3132,13 +3140,13 @@ fn render_events(spec: &Value) -> Pixmap {
         let body_h = s(182.0 + rows as f32 * 37.0);
         let mut pm = new_pixmap(w, body_h as u32);
         paint_aurora_background(&mut pm, w, body_h as u32);
-        settings_header(&mut pm, &fonts, "HOST ĐƯỢC PHÉP", "Danh sách ngoại lệ cho bộ lọc Guard", &format!("{} HOST", hosts.len()), &pal);
+        settings_header(&mut pm, &fonts, "HOST ĐƯỢC PHÉP", "Danh sách ngoại lệ cho bộ lọc Guard", &format!("{} HOST", hosts.len()), &pal, &tc);
         let x = pad;
         let y = s(105.0);
         let width = w as f32 - pad * 2.0;
         let panel_h = body_h - y - s(22.0);
         panel_aurora(&mut pm, x, y, width, panel_h, s(12.0), None);
-        draw_text(&mut pm, &fonts, "DANH SÁCH AN TOÀN", x + s(16.0), y + s(27.0), s(10.0), true, &pal.accent);
+        draw_text(&mut pm, &fonts, "DANH SÁCH AN TOÀN", x + s(16.0), y + s(27.0), s(10.0), true, &tc.accent);
         let shown: Vec<String> = if hosts.is_empty() {
             vec!["Chưa thêm host nào · bot dùng danh sách mặc định".to_string()]
         } else {
@@ -3150,7 +3158,7 @@ fn render_events(spec: &Value) -> Pixmap {
                 hline(&mut pm, x + s(15.0), x + width - s(15.0), row_y - s(18.0));
             }
             let num = if hosts.is_empty() { "—".to_string() } else { format!("{:02}", i + 1) };
-            draw_text(&mut pm, &fonts, &num, x + s(17.0), row_y, s(9.0), true, &pal.accent);
+            draw_text(&mut pm, &fonts, &num, x + s(17.0), row_y, s(9.0), true, &tc.accent);
             draw_text_max(&mut pm, &fonts, host, x + s(49.0), row_y, width - s(80.0), s(11.0), false, &pal.ink);
         }
         draw_text_max(
@@ -3173,7 +3181,7 @@ fn render_events(spec: &Value) -> Pixmap {
     let body_h = s(178.0 + rows as f32 * 68.0);
     let mut pm = new_pixmap(w, body_h as u32);
     paint_aurora_background(&mut pm, w, body_h as u32);
-    settings_header(&mut pm, &fonts, "SỰ KIỆN NHÓM", "Trạng thái tự động trong nhóm hiện tại", &format!("{} MODULE", events.len()), &pal);
+    settings_header(&mut pm, &fonts, "SỰ KIỆN NHÓM", "Trạng thái tự động trong nhóm hiện tại", &format!("{} MODULE", events.len()), &pal, &tc);
     let x = pad;
     let y = s(105.0);
     let width = w as f32 - pad * 2.0;
@@ -3244,7 +3252,8 @@ fn render_events(spec: &Value) -> Pixmap {
 /// Section rỗng → 1 hàng "Không có dữ liệu" như JS.
 fn render_admin(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let pad = s(28.0);
     let title = get_str(spec, "title").unwrap_or("QUẢN LÝ ADMIN");
@@ -3285,13 +3294,13 @@ fn render_admin(spec: &Value) -> Pixmap {
     let height = y + s(34.0);
     let mut pm = new_pixmap(w, height as u32);
     paint_aurora_background(&mut pm, w, height as u32);
-    settings_header(&mut pm, &fonts, title, subtitle, meta, &pal);
+    settings_header(&mut pm, &fonts, title, subtitle, meta, &pal, &tc);
     for (idx, (sec_title, items, sec_h)) in layouts.iter().enumerate() {
         let x = pad;
         let section_y = positions[idx];
         let width = w as f32 - pad * 2.0;
         panel_aurora(&mut pm, x, section_y, width, *sec_h, s(12.0), None);
-        draw_text(&mut pm, &fonts, sec_title, x + s(15.0), section_y + s(26.0), s(10.0), true, &pal.accent);
+        draw_text(&mut pm, &fonts, sec_title, x + s(15.0), section_y + s(26.0), s(10.0), true, &tc.accent);
         draw_text_right(
             &mut pm,
             &fonts,
@@ -3307,7 +3316,7 @@ fn render_admin(spec: &Value) -> Pixmap {
             if i > 0 {
                 hline(&mut pm, x + s(14.0), x + width - s(14.0), row_y - s(20.0));
             }
-            draw_text(&mut pm, &fonts, &format!("{:02}", i + 1), x + s(16.0), row_y, s(8.0), true, &pal.accent);
+            draw_text(&mut pm, &fonts, &format!("{:02}", i + 1), x + s(16.0), row_y, s(8.0), true, &tc.accent);
             draw_text_max(&mut pm, &fonts, name, x + s(48.0), row_y, width - s(72.0), s(11.0), true, &pal.ink);
             if !uid.is_empty() {
                 draw_text_max(&mut pm, &fonts, uid, x + s(48.0), row_y + s(15.0), width - s(72.0), s(8.5), false, &pal.mute);
@@ -3359,7 +3368,8 @@ fn draw_group_tile(pm: &mut Pixmap, fonts: &Fonts, group: &Value, x: f32, y: f32
 /// Avatar nhóm/bot là URL Zalo → monogram fallback (xem header file).
 fn render_bot_groups(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let pad = s(25.0);
     let gap = s(9.0);
@@ -3379,7 +3389,7 @@ fn render_bot_groups(spec: &Value) -> Pixmap {
     let mut pm = new_pixmap(w, height);
     paint_aurora_background(&mut pm, w, height);
     let bot_name = get_str(spec, "botName").unwrap_or("JOHNTRAN");
-    crate::theme::label(&mut pm, &fonts, "JOHNTRAN  /  GROUP CONTROL", pad, s(38.0), s(11.0), pal.accent, "left");
+    crate::theme::label(&mut pm, &fonts, "JOHNTRAN  /  GROUP CONTROL", pad, s(38.0), s(11.0), tc.accent, "left");
     let bot_avatar = get_str(spec, "botAvatar").filter(|a| !a.is_empty());
     draw_avatar(
         &mut pm,
@@ -3476,7 +3486,8 @@ fn draw_rank_card(pm: &mut Pixmap, fonts: &Fonts, item: &Value, rank: usize, x: 
 /// Avatar thành viên là URL Zalo → monogram fallback (xem header file).
 fn render_topchat(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let pad = s(26.0);
     let gap = s(10.0);
@@ -3502,7 +3513,7 @@ fn render_topchat(spec: &Value) -> Pixmap {
     let mut pm = new_pixmap(w, height);
     paint_aurora_background(&mut pm, w, height);
 
-    crate::theme::label(&mut pm, &fonts, "JOHNTRAN  /  GROUP LEADERBOARD", pad, s(30.0), s(10.0), pal.accent, "left");
+    crate::theme::label(&mut pm, &fonts, "JOHNTRAN  /  GROUP LEADERBOARD", pad, s(30.0), s(10.0), tc.accent, "left");
     let title = get_str(spec, "title").unwrap_or("TOP CHAT HÔM NAY");
     draw_text_max(&mut pm, &fonts, title, pad, s(72.0), w as f32 - pad * 2.0, s(31.0), true, &pal.ink);
     let subtitle = get_str(spec, "subtitle").unwrap_or("BẢNG XẾP HẠNG HOẠT ĐỘNG TRONG NHÓM");
@@ -3525,7 +3536,7 @@ fn render_topchat(spec: &Value) -> Pixmap {
         w as f32 - pad - badge_w / 2.0,
         s(127.0),
         s(8.5),
-        pal.accent,
+        tc.accent,
         "center",
         badge_w - s(10.0),
     );
@@ -4000,7 +4011,7 @@ fn tlmn_combo_label(last_play: &Value) -> String {
     label
 }
 
-fn render_card_table(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPalette, game: CardGame, spec: &Value) {
+fn render_card_table(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPalette, game: CardGame, spec: &Value, tc: &RandomTextColors) {
     let tlmn = game == CardGame::Tlmn;
     let room = spec.get("room").cloned().unwrap_or(Value::Null);
     let players = get_arr(&room, "players");
@@ -4027,7 +4038,7 @@ fn render_card_table(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPal
             format!("BÀN #{room_id} • CƯỢC {} XU • {n_players}/4 NGƯỜI", fmt_vi(bet.max(0) as u64)),
         )
     };
-    draw_text(pm, fonts, "JOHNTRAN / GAME TABLE", gx(58.0), gx(52.0), gx(12.0), true, &pal.accent);
+    draw_text(pm, fonts, "JOHNTRAN / GAME TABLE", gx(58.0), gx(52.0), gx(12.0), true, &tc.accent);
     draw_text_centered(pm, fonts, &title, WIDTH as f32 / 2.0, gx(107.0), gx(if tlmn { 36.0 } else { 39.0 }), true, &pal.ink);
     draw_text_centered(pm, fonts, &subtitle, WIDTH as f32 / 2.0, gx(145.0), gx(13.0), false, &pal.ink2);
 
@@ -4216,7 +4227,7 @@ fn render_card_table(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPal
 
 // --- Bài trên tay (sam.js / tlmn.js renderHand — chung) ------------------------
 
-fn render_card_hand(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPalette, game: CardGame, spec: &Value) {
+fn render_card_hand(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPalette, game: CardGame, spec: &Value, tc: &RandomTextColors) {
     let tlmn = game == CardGame::Tlmn;
     let room = spec.get("room").cloned().unwrap_or(Value::Null);
     let player = spec.get("player").cloned().unwrap_or(Value::Null);
@@ -4239,11 +4250,11 @@ fn render_card_hand(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPale
         )
     };
     let header_color = if tlmn {
-        if is_admin { Rgba::from_hex("#f5d58b", 1.0) } else { pal.accent }
+        if is_admin { Rgba::from_hex("#f5d58b", 1.0) } else { tc.accent }
     } else if is_admin {
         cp.accent2
     } else {
-        pal.accent
+        tc.accent
     };
     let title_color = if tlmn {
         if is_admin { Rgba::from_hex("#ffe4a0", 1.0) } else { pal.ink }
@@ -4320,32 +4331,34 @@ fn render_card_hand(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, cp: &CardPale
 
 fn render_sam(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let cp = card_palette();
     let h = gx(780.0) as u32;
     let mut pm = new_pixmap(WIDTH, h);
     paint_aurora_background(&mut pm, WIDTH, h);
     let view = get_str(spec, "view").unwrap_or("table");
     if view == "hand" {
-        render_card_hand(&mut pm, &fonts, &pal, &cp, CardGame::Sam, spec);
+        render_card_hand(&mut pm, &fonts, &pal, &cp, CardGame::Sam, spec, &tc);
     } else {
-        render_card_table(&mut pm, &fonts, &pal, &cp, CardGame::Sam, spec);
+        render_card_table(&mut pm, &fonts, &pal, &cp, CardGame::Sam, spec, &tc);
     }
     pm
 }
 
 fn render_tlmn(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let cp = card_palette();
     let h = gx(780.0) as u32;
     let mut pm = new_pixmap(WIDTH, h);
     paint_aurora_background(&mut pm, WIDTH, h);
     let view = get_str(spec, "view").unwrap_or("table");
     if view == "hand" {
-        render_card_hand(&mut pm, &fonts, &pal, &cp, CardGame::Tlmn, spec);
+        render_card_hand(&mut pm, &fonts, &pal, &cp, CardGame::Tlmn, spec, &tc);
     } else {
-        render_card_table(&mut pm, &fonts, &pal, &cp, CardGame::Tlmn, spec);
+        render_card_table(&mut pm, &fonts, &pal, &cp, CardGame::Tlmn, spec, &tc);
     }
     pm
 }
@@ -4417,7 +4430,8 @@ fn draw_caro_player(
 
 fn render_caro(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let h = gx(1400.0) as u32;
     let mut pm = new_pixmap(WIDTH, h);
     paint_aurora_background(&mut pm, WIDTH, h);
@@ -4434,7 +4448,7 @@ fn render_caro(spec: &Value) -> Pixmap {
     let po = if player_o.is_null() { None } else { Some(&player_o) };
 
     // Header — JS caro.js renderCaro.
-    draw_text(&mut pm, &fonts, "JOHNTRAN / GAME CENTER", gx(58.0), gx(53.0), gx(12.0), true, &pal.accent);
+    draw_text(&mut pm, &fonts, "JOHNTRAN / GAME CENTER", gx(58.0), gx(53.0), gx(12.0), true, &tc.accent);
     draw_text_centered(&mut pm, &fonts, "CỜ CARO", WIDTH as f32 / 2.0, gx(112.0), gx(38.0), true, &pal.ink);
     let mode_label = if mode == "solo" {
         "ĐẤU VỚI BOT AI • CỜ CARO 16×16"
@@ -4526,7 +4540,7 @@ fn render_caro(spec: &Value) -> Pixmap {
         draw_text_centered(&mut pm, &fonts, &sym.to_string(), item_x + legend_cell / 2.0, footer_y - gx(2.0), gx(17.0), true, color);
         draw_text(&mut pm, &fonts, &format!("{sym} / QUÂN {sym}"), item_x + legend_cell + legend_gap, footer_y - gx(1.0), gx(11.0), true, &pal.ink2);
     }
-    draw_text_right(&mut pm, &fonts, "Ô TRỐNG HIỂN THỊ SỐ 001–256 • GỬI SỐ VÀO CHAT ĐỂ ĐÁNH", WIDTH as f32 - gx(58.0), footer_y + gx(34.0), gx(10.0), true, &pal.accent);
+    draw_text_right(&mut pm, &fonts, "Ô TRỐNG HIỂN THỊ SỐ 001–256 • GỬI SỐ VÀO CHAT ĐỂ ĐÁNH", WIDTH as f32 - gx(58.0), footer_y + gx(34.0), gx(10.0), true, &tc.accent);
     draw_text_centered(&mut pm, &fonts, "JOHNTRAN • CARO BOARD", WIDTH as f32 / 2.0, gx(1368.0), gx(9.0), false, &pal.mute);
     pm
 }
@@ -4825,7 +4839,8 @@ fn draw_noitu_trophy(pm: &mut Pixmap, ox: f32, oy: f32, sc: f32) {
 
 fn render_noitu_guide(_spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH as f32;
     let h = g1280(640.0);
     let mut pm = new_pixmap(WIDTH, h as u32);
@@ -4885,7 +4900,7 @@ fn render_noitu_guide(_spec: &Value) -> Pixmap {
     draw_noitu_trophy(&mut pm, 1114.0, 220.0, 1.12);
     // Tiêu đề.
     draw_text_centered(&mut pm, &fonts, "NỐI TỪ", g1280(830.0), g1280(310.0) + 2.0, g1280(104.0), true, &Rgba(0, 0, 0, 0.55));
-    draw_text_centered(&mut pm, &fonts, "NỐI TỪ", g1280(830.0), g1280(310.0), g1280(104.0), true, &Rgba::from_hex("#d8f2ff", 1.0));
+    draw_text_centered(&mut pm, &fonts, "NỐI TỪ", g1280(830.0), g1280(310.0), g1280(104.0), true, &tc.primary);
     // Biển phụ đề.
     let plate_x = g1280(592.0);
     let plate_y = g1280(370.0);
@@ -4913,8 +4928,8 @@ fn render_noitu_guide(_spec: &Value) -> Pixmap {
         );
         stroke_path(&mut pm, &path, Rgba::from_hex("#2585ff", 1.0), g1280(3.0));
     }
-    draw_text_centered(&mut pm, &fonts, "ĐẠI CHIẾN TỪ VỰNG TIẾNG VIỆT", g1280(829.0), g1280(402.0) + g1280(28.0) * 0.35, g1280(28.0), true, &Rgba::from_hex("#d8f2ff", 1.0));
-    draw_text_centered(&mut pm, &fonts, "JOHNTRAN • VIETNAMESE WORD ARENA", g1280(830.0), g1280(475.0), g1280(15.0), false, &Rgba(150, 203, 255, 0.78));
+    draw_text_centered(&mut pm, &fonts, "ĐẠI CHIẾN TỪ VỰNG TIẾNG VIỆT", g1280(829.0), g1280(402.0) + g1280(28.0) * 0.35, g1280(28.0), true, &tc.primary);
+    draw_text_centered(&mut pm, &fonts, "JOHNTRAN • VIETNAMESE WORD ARENA", g1280(830.0), g1280(475.0), g1280(15.0), false, &tc.secondary.a(0.78));
     let _ = pal;
     pm
 }
@@ -5181,7 +5196,8 @@ fn draw_ghepchu_template(pm: &mut Pixmap, fonts: &Fonts, pal: &Palette, overlay:
 
 fn render_ghepchu(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH as f32;
     let h = g1280(780.0);
     let mut pm = new_pixmap(WIDTH, h as u32);
@@ -5276,8 +5292,8 @@ fn render_ghepchu(spec: &Value) -> Pixmap {
         }
     } else {
         let title = if status == "finished" { "HẾT GIỜ!" } else { "ĐÃ DỪNG VÁN" };
-        draw_text_centered_shadowed(&mut pm, &fonts, title, g1280(640.0), g1280(355.0), g1280(34.0), true, &Rgba::from_hex("#ffc13f", 1.0));
-        draw_text_centered(&mut pm, &fonts, &format!("Đúng {correct} câu • Bỏ qua {skipped} câu"), g1280(640.0), g1280(391.0), g1280(21.0), true, &Rgba::from_hex("#f0f7ff", 1.0));
+        draw_text_centered_shadowed(&mut pm, &fonts, title, g1280(640.0), g1280(355.0), g1280(34.0), true, &tc.primary);
+        draw_text_centered(&mut pm, &fonts, &format!("Đúng {correct} câu • Bỏ qua {skipped} câu"), g1280(640.0), g1280(391.0), g1280(21.0), true, &tc.secondary);
     }
 
     // Avatar + tên người chơi (monogram khi không có file local).
@@ -5289,17 +5305,17 @@ fn render_ghepchu(spec: &Value) -> Pixmap {
     draw_avatar(&mut pm, &fonts, g1280(120.0), g1280(450.0), g1280(84.0), player_name, local_path);
     stroke_circle(&mut pm, g1280(120.0), g1280(450.0), g1280(43.0), &Rgba::from_hex("#f4bd36", 1.0), g1280(4.0));
     fill_rect(&mut pm, g1280(38.0), g1280(500.0), g1280(164.0), g1280(43.0), Rgba(16, 35, 61, 0.46));
-    crate::theme::draw_text_max(&mut pm, &fonts, fam(true), player_name, g1280(120.0), g1280(534.0), g1280(27.0), Rgba::from_hex("#ffffff", 1.0), "center", Some(g1280(170.0)));
+    crate::theme::draw_text_max(&mut pm, &fonts, fam(true), player_name, g1280(120.0), g1280(534.0), g1280(27.0), tc.primary, "center", Some(g1280(170.0)));
     let pill_x = g1280(47.0);
     let pill_y = g1280(548.0);
     fill_round_rect(&mut pm, pill_x, pill_y, g1280(146.0), g1280(36.0), g1280(18.0), Rgba::from_hex("#3b9fe9", 1.0));
-    draw_text_centered(&mut pm, &fonts, "NGƯỜI CHƠI", g1280(120.0), g1280(566.0) + g1280(15.0) * 0.35, g1280(15.0), true, &Rgba::from_hex("#ecf7ff", 1.0));
+    draw_text_centered(&mut pm, &fonts, "NGƯỜI CHƠI", g1280(120.0), g1280(566.0) + g1280(15.0) * 0.35, g1280(15.0), true, &tc.secondary);
 
     // Footer phiên bản.
     fill_rect(&mut pm, g1280(515.0), g1280(729.0), g1280(260.0), g1280(27.0), Rgba(11, 29, 51, 0.42));
-    draw_text_centered(&mut pm, &fonts, &format!("▣ {version}"), g1280(568.0), g1280(750.0), g1280(19.0), true, &Rgba::from_hex("#edf6ff", 1.0));
+    draw_text_centered(&mut pm, &fonts, &format!("▣ {version}"), g1280(568.0), g1280(750.0), g1280(19.0), true, &tc.secondary);
     draw_text_centered(&mut pm, &fonts, "•", g1280(640.0), g1280(749.0), g1280(20.0), true, &Rgba::from_hex("#ffc13f", 1.0));
-    crate::theme::draw_text_max(&mut pm, &fonts, fam(true), &format!("◉ {bot_name}"), g1280(710.0), g1280(750.0), g1280(18.0), Rgba::from_hex("#edf6ff", 1.0), "center", Some(g1280(130.0)));
+    crate::theme::draw_text_max(&mut pm, &fonts, fam(true), &format!("◉ {bot_name}"), g1280(710.0), g1280(750.0), g1280(18.0), tc.secondary, "center", Some(g1280(130.0)));
     let _ = clue;
     let _ = w;
     pm
@@ -6051,5 +6067,32 @@ mod tests {
         assert_eq!(seat_layout(4, false).len(), 4);
         assert_eq!(seat_layout(4, true)[1], (22.0, 378.0, 230.0, 100.0));
         assert_eq!(seat_layout(4, false)[1], (22.0, 380.0, 230.0, 96.0));
+    }
+
+    /// Màu chữ trong card đổi theo từng lần render: cùng 1 spec menu render
+    /// nhiều lần phải cho ra ít nhất 2 PNG khác nhau (chữ đổi màu).
+    /// Render 6 lần để xác suất trùng màu 3/3 ở mọi lần là không đáng kể.
+    #[test]
+    fn menu_render_nhieu_lan_doi_mau_chu() {
+        let spec = json!({
+            "type": "menu",
+            "requesterName": "Quang Tran",
+            "botVersion": "v4.0.0",
+            "prefix": "/",
+            "totalCommands": 64,
+            "commands": [
+                {"name": "Info", "usage": "2 lệnh", "category": "Thông tin tài khoản", "slug": "info"},
+                {"name": "Utility", "usage": "6 lệnh", "category": "Tiện ích dùng chung", "slug": "public"}
+            ]
+        });
+        let mut pngs = Vec::new();
+        for _ in 0..6 {
+            pngs.push(dispatch(&spec).expect("menu"));
+        }
+        let first = &pngs[0];
+        assert!(
+            pngs.iter().any(|p| p != first),
+            "render cùng spec nhiều lần phải đổi màu chữ (PNG khác nhau)"
+        );
     }
 }

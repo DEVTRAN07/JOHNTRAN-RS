@@ -37,7 +37,7 @@ pub fn s(px: f32) -> f32 {
     (px * WIDTH as f32 / DESIGN_WIDTH as f32).round()
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub f32);
 
 impl Rgba {
@@ -199,19 +199,76 @@ pub fn render_seed() -> u64 {
     x.wrapping_mul(0x2545f4914f6cdd1d)
 }
 
+/// Bảng màu chữ sáng cho màu chữ ngẫu nhiên (port JS `randomTextColor`):
+/// tất cả đều tương phản tốt trên nền Aurora tối.
+pub const RANDOM_TEXT_COLORS: [&str; 7] = [
+    "#65e8ff", "#a1d9ff", "#8dffe8", "#c3a5ff", "#ffaddd", "#82b7ff", "#e6f7ff",
+];
+
+/// 3 màu chữ ngẫu nhiên khác nhau cho 1 lần render: primary (chữ chính),
+/// secondary (chữ phụ/mờ), accent (tiêu đề/label accent).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RandomTextColors {
+    pub primary: Rgba,
+    pub secondary: Rgba,
+    pub accent: Rgba,
+}
+
+/// Chọn 3 màu khác nhau từ bảng `RANDOM_TEXT_COLORS` theo seed (xorshift64*).
+pub fn random_text_colors(seed: u64) -> RandomTextColors {
+    let mut x = seed ^ 0x2545f4914f6cdd1d;
+    let mut next = move || {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x2545f4914f6cdd1d);
+        x
+    };
+    // Rejection sampling: 3 chỉ số khác nhau.
+    let mut idx = [0usize; 3];
+    for i in 0..3 {
+        loop {
+            let c = (next() % RANDOM_TEXT_COLORS.len() as u64) as usize;
+            if !idx[..i].contains(&c) {
+                idx[i] = c;
+                break;
+            }
+        }
+    }
+    RandomTextColors {
+        primary: Rgba::from_hex(RANDOM_TEXT_COLORS[idx[0]], 1.0),
+        secondary: Rgba::from_hex(RANDOM_TEXT_COLORS[idx[1]], 1.0),
+        accent: Rgba::from_hex(RANDOM_TEXT_COLORS[idx[2]], 1.0),
+    }
+}
+
+impl Palette {
+    /// Đổi màu chữ chính/phụ/mờ của palette sang 3 màu ngẫu nhiên khác nhau
+    /// (mỗi lần render 1 bộ mới) và trả bộ màu đó để dùng cho chữ accent.
+    /// Khung/nền/viền/accent thương hiệu/màu ngữ nghĩa (xanh lá/đỏ/vàng)
+    /// giữ nguyên — chỉ chữ đổi màu.
+    pub fn randomize_text(&mut self, seed: u64) -> RandomTextColors {
+        let tc = random_text_colors(seed);
+        self.ink = tc.primary;
+        self.ink2 = tc.secondary;
+        self.mute = tc.secondary;
+        tc
+    }
+}
+
 /// Port JS theme.randomTextColor: FNV-1a trên seed, 1 trong 7 màu.
 /// JS còn cộng render seed ngẫu nhiên mỗi lần vẽ nên màu đổi theo từng
 /// render; truyền seed đã chứa `render_seed()` để có cùng hành vi.
 pub fn random_text_color(seed: &str) -> Rgba {
-    const COLORS: [&str; 7] = [
-        "#65e8ff", "#a1d9ff", "#8dffe8", "#c3a5ff", "#ffaddd", "#82b7ff", "#e6f7ff",
-    ];
     let mut hash: u32 = 2166136261;
     for b in seed.bytes() {
         hash ^= b as u32;
         hash = hash.wrapping_mul(16777619);
     }
-    Rgba::from_hex(COLORS[(hash as usize) % COLORS.len()], 1.0)
+    Rgba::from_hex(
+        RANDOM_TEXT_COLORS[(hash as usize) % RANDOM_TEXT_COLORS.len()],
+        1.0,
+    )
 }
 
 pub fn new_pixmap(w: u32, h: u32) -> Pixmap {
@@ -1496,6 +1553,55 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Màu chữ random: 3 màu khác nhau, đều nằm trong bảng cho phép,
+    /// cùng seed cho cùng bộ màu, khác seed cho bộ màu khác nhau.
+    #[test]
+    fn random_text_colors_ba_mau_khac_nhau_trong_bang() {
+        let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+        let tc = random_text_colors(12345);
+        let colors = [hex(tc.primary), hex(tc.secondary), hex(tc.accent)];
+        for c in &colors {
+            assert!(
+                RANDOM_TEXT_COLORS.contains(&c.as_str()),
+                "màu {c} phải nằm trong bảng cho phép"
+            );
+        }
+        assert_ne!(colors[0], colors[1], "primary khác secondary");
+        assert_ne!(colors[0], colors[2], "primary khác accent");
+        assert_ne!(colors[1], colors[2], "secondary khác accent");
+        // Cùng seed → cùng bộ màu (deterministic).
+        assert_eq!(tc, random_text_colors(12345));
+        // Khác seed → bộ màu đổi (quét nhiều seed, phải có hơn 1 bộ khác nhau).
+        let mut distinct = std::collections::HashSet::new();
+        for s in 0..50u64 {
+            let t = random_text_colors(s);
+            distinct.insert((hex(t.primary), hex(t.secondary), hex(t.accent)));
+        }
+        assert!(
+            distinct.len() > 1,
+            "seed khác nhau phải cho bộ màu khác nhau"
+        );
+    }
+
+    /// randomize_text đổi đúng ink/ink2/mute, giữ nguyên accent thương hiệu
+    /// + màu ngữ nghĩa + nền.
+    #[test]
+    fn randomize_text_chi_doi_mau_chu() {
+        let mut pal = aurora_palette();
+        let before = pal.clone();
+        let tc = pal.randomize_text(999);
+        assert_eq!(pal.ink, tc.primary);
+        assert_eq!(pal.ink2, tc.secondary);
+        assert_eq!(pal.mute, tc.secondary);
+        assert_eq!(pal.accent, before.accent, "accent thương hiệu giữ nguyên");
+        assert_eq!(pal.green, before.green, "màu ngữ nghĩa giữ nguyên");
+        assert_eq!(pal.red, before.red, "màu ngữ nghĩa giữ nguyên");
+        assert_eq!(pal.gold, before.gold, "màu ngữ nghĩa giữ nguyên");
+        assert_eq!(pal.bg0, before.bg0, "nền giữ nguyên");
+        assert_eq!(pal.bg1, before.bg1, "nền giữ nguyên");
+        assert_eq!(pal.bg2, before.bg2, "nền giữ nguyên");
+    }
 
     /// Cache ảnh theme không được "nhiễm độc" bởi lần miss: lần đầu
     /// chưa có file → None, sau khi file xuất hiện (download xong hoặc
