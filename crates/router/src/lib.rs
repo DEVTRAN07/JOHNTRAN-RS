@@ -526,6 +526,9 @@ impl Router {
     /// /bot status) hoạt động. Main gọi sau khi login xong; trước đó
     /// các lệnh đó trả text lỗi rõ ràng thay vì panic.
     pub async fn set_bot(&self, bot: Arc<ZaloBot>) {
+        // Timer game nền gửi thông báo hết giờ NGAY qua bot này
+        // (xem `commands::fun::register_game_bot`).
+        commands::fun::register_game_bot(bot.clone());
         *self.bot.lock().await = Some(bot);
     }
 
@@ -4729,6 +4732,15 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
         commands::CmdReply::Attachment { text, file } => {
             Reply::Attachment { text, file }
         }
+        commands::CmdReply::AttachmentWithMentions {
+            text,
+            file,
+            mentions,
+        } => Reply::AttachmentWithMentions {
+            text,
+            file,
+            mentions,
+        },
         // Voice (AAC): giữ nguyên dạng voice để listen.rs gửi qua
         // ZaloBot::send_voice (upload_voice_url + send_voice đã có
         // trong zalo) thay vì gửi như file đính kèm.

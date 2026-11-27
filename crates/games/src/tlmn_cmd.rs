@@ -29,7 +29,11 @@
 //! - Gợi ý (`goiy`) và `auto` của JS gửi RIÊNG (DM); handler trả hiệu ứng
 //!   `SendPrivate`, adapter gửi DM, gửi lỗi thì báo "⚠️ Chưa gửi được gợi ý
 //!   vào bài riêng." như JS.
-//! - Không có Canvas render bàn/bài: bài riêng gửi dạng text (`tlmn::hand_text`).
+//! - Canvas bàn/bài: renderer `render_tlmn` đã có sẵn trong
+//!   `crates/canvas` (cả 2 view `table` + `hand`, kể cả biến thể
+//!   "BÀI HOÀNG GIA" khi `isAdmin`); builder spec `tlmn_canvas_spec`
+//!   + nối render ở adapter `fun.rs` (xem dưới). Bài riêng gửi kèm
+//!   card ảnh, text `tlmn::hand_text` làm caption.
 //! - Hướng dẫn luật chi tiết (JS gửi riêng lần đầu nhận bài) chưa port text
 //!   trong đợt này — adapter hiện không gửi guide (ghi chú để làm sau).
 
@@ -484,6 +488,10 @@ pub enum TlmnEffect {
 pub struct TlmnOutput {
     pub replies: Vec<TlmnReply>,
     pub effects: Vec<TlmnEffect>,
+    /// `true` khi output này là cập nhật bàn (caption bàn + kết quả):
+    /// adapter render card bàn Canvas kèm caption thay vì chỉ gửi text
+    /// (JS `sendGroupRoom` gửi card `"tlmn"` view `"table"` mọi cập nhật).
+    pub show_table: bool,
 }
 
 impl TlmnOutput {
@@ -491,6 +499,16 @@ impl TlmnOutput {
         TlmnOutput {
             replies: vec![TlmnReply::text(s)],
             effects: Vec::new(),
+            show_table: false,
+        }
+    }
+    /// Như `text` nhưng đánh dấu đây là cập nhật bàn → adapter render
+    /// card bàn Canvas (xem `show_table`).
+    pub fn table(s: impl Into<String>) -> Self {
+        TlmnOutput {
+            replies: vec![TlmnReply::text(s)],
+            effects: Vec::new(),
+            show_table: true,
         }
     }
     pub fn empty() -> Self {
@@ -512,6 +530,124 @@ impl TlmnOutput {
 }
 
 /// Handler lớp lệnh Tiến Lên (không giữ state — mọi bàn nằm trong `Games`).
+// ── Spec Canvas (cho canvas, port input của `core/canvas/tlmn.js`) ───────
+
+/// Một lá bài thành JSON cho renderer (`{suit: "b"|"ch"|"r"|"c", rank}`),
+/// đúng shape test `tlmn_hand_renders_750x542` trong `render.rs` dùng.
+fn card_json(card: &crate::cards::Card) -> serde_json::Value {
+    serde_json::json!({ "suit": card.suit.code(), "rank": card.rank })
+}
+
+/// Loại bộ bài thành chuỗi JS cho `lastPlay.type` (renderer
+/// `tlmn_combo_label` dịch: `pairRun` → "ĐÔI THÔNG", `fourKind` → "TỨ QUÝ"...).
+fn combo_kind_str(kind: crate::cards::ComboKind) -> &'static str {
+    use crate::cards::ComboKind::*;
+    match kind {
+        Single => "single",
+        Pair => "pair",
+        Triple => "triple",
+        FourKind => "fourKind",
+        Straight => "straight",
+        PairRun => "pairRun",
+    }
+}
+
+/// Bàn Tiến Lên thành JSON cho view `"table"` (JS `sendGroupRoom`).
+/// - `handCount: null` khi bàn đang chờ (chưa chia bài) để renderer vẽ
+///   "ĐANG CHỜ" thay vì "0 LÁ" (JS `handCount == null`).
+/// - `mode` luôn `"countCards"`: chế độ xếp hạng cũ đã bỏ (JS `mode` trả
+///   đúng câu đó; renderer mặc định cũng là `countCards`).
+/// - `place` lấy từ `results` (chỉ có sau khi kết thúc ván).
+fn tlmn_room_json(room: &TlmnRoom) -> serde_json::Value {
+    let waiting = room.status == crate::tlmn::RoomStatus::Waiting;
+    let players: Vec<serde_json::Value> = room
+        .players
+        .iter()
+        .map(|p| {
+            let place = room
+                .results
+                .iter()
+                .find(|r| r.0 == p.uid)
+                .map(|r| r.2)
+                .unwrap_or(0);
+            serde_json::json!({
+                "uid": p.uid,
+                "name": p.name,
+                "handCount": if waiting {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(room.hand_count(&p.uid))
+                },
+                "place": place,
+                "ai": p.ai,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": room.id,
+        "bet": room.bet,
+        "mode": "countCards",
+        "practice": room.practice,
+        "players": players,
+        "turnUid": room.turn_uid,
+        "waiting": waiting,
+        "playedCount": room.played_count,
+        "previousWinnerUid": room.previous_winner_uid,
+        "lastPlay": match &room.last_play {
+            Some(combo) => serde_json::json!({
+                "name": room.player_name(&room.last_play_uid),
+                "type": combo_kind_str(combo.kind),
+                "cards": combo.cards.iter().map(card_json).collect::<Vec<_>>(),
+            }),
+            None => serde_json::Value::Null,
+        },
+    })
+}
+
+/// Spec JSON cho renderer Canvas `"tlmn"` (`render_tlmn`, render.rs:4337).
+/// - `view = "table"`: card bàn trong nhóm (JS `sendGroupRoom`, kèm
+///   mention người đến lượt do adapter thêm vào caption).
+/// - `view = "hand"`: card bài riêng DM cho `uid` (JS `sendPrivateHand`);
+///   `is_admin` bật biến thể "BÀI HOÀNG GIA CỦA ADMIN" của renderer
+///   (JS `isAdmin(item.uid)` — admin bot).
+/// Renderer đã có sẵn từ trước; trước đợt này không có builder nên
+/// adapter chỉ gửi text (lỗi T1–T3 trong AUDIT-GAME-REPORT.md).
+pub fn tlmn_canvas_spec(
+    room: &TlmnRoom,
+    view: &str,
+    uid: &str,
+    is_admin: bool,
+) -> serde_json::Value {
+    if view == "hand" {
+        let hand = room.hands.get(uid).cloned().unwrap_or_default();
+        let name = room
+            .players
+            .iter()
+            .find(|p| p.uid == uid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| room.player_name(uid));
+        return serde_json::json!({
+            "type": "tlmn",
+            "view": "hand",
+            "room": {
+                "id": room.id,
+                "bet": room.bet,
+                "mode": "countCards",
+                "practice": room.practice,
+            },
+            "player": { "uid": uid, "name": name },
+            "hand": hand.iter().map(card_json).collect::<Vec<_>>(),
+            "isTurn": uid == room.turn_uid,
+            "isAdmin": is_admin,
+        });
+    }
+    serde_json::json!({
+        "type": "tlmn",
+        "view": "table",
+        "room": tlmn_room_json(room),
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct TlmnHandler;
 
@@ -541,6 +677,7 @@ impl TlmnHandler {
         notice: &str,
     ) -> TlmnOutput {
         let mut out = TlmnOutput::empty();
+        out.show_table = true;
         let mut lines = vec![table_caption(room, notice)];
         lines.push(tlmn_settlement_text(room));
         out.replies.push(TlmnReply::text(lines.join("\n")));
@@ -552,7 +689,7 @@ impl TlmnHandler {
 
     /// Caption bàn + hẹn giờ lượt (dùng sau khi chia bài / đánh / bỏ lượt).
     fn caption_with_turn(&self, room: &TlmnRoom, notice: &str) -> TlmnOutput {
-        let mut out = TlmnOutput::text(table_caption(room, notice));
+        let mut out = TlmnOutput::table(table_caption(room, notice));
         if room.status == crate::tlmn::RoomStatus::Playing {
             if let Some(deadline) = room.turn_deadline_ms {
                 out.effects.push(TlmnEffect::ScheduleTurn {
@@ -755,13 +892,13 @@ impl TlmnHandler {
                                         clean_name(&input.name, &input.uid)
                                     )
                                 };
-                                TlmnOutput::text(table_caption(&room, &notice))
+                                TlmnOutput::table(table_caption(&room, &notice))
                             }
                         };
                     }
                     crate::tlmn::RoomStatus::Playing => {
                         if room.is_player(&input.uid) {
-                            return TlmnOutput::text(table_caption(
+                            return TlmnOutput::table(table_caption(
                                 &room,
                                 "✅ Bạn đang ở trong ván này.",
                             ));
@@ -785,7 +922,7 @@ impl TlmnHandler {
                 .create(&input.thread_id, &input.uid, &input.name, "")
             {
                 Err(_) => TlmnOutput::text("⚠️ Nhóm đã có bàn Tiến Lên đang hoạt động."),
-                Ok(room) => TlmnOutput::text(table_caption(
+                Ok(room) => TlmnOutput::table(table_caption(
                     &room,
                     "💡 Chủ phòng có thể đổi mức cược trước khi bấm start.",
                 )),
@@ -832,7 +969,7 @@ impl TlmnHandler {
                     } else {
                         format!("✅ {} đã vào bàn.", clean_name(&input.name, &input.uid))
                     };
-                    TlmnOutput::text(table_caption(&room, &notice))
+                    TlmnOutput::table(table_caption(&room, &notice))
                 }
             };
         }
@@ -911,7 +1048,7 @@ impl TlmnHandler {
                 Err("NOT_OWNER") => TlmnOutput::text("⛔ Chỉ chủ phòng được đổi cược."),
                 Err("INVALID_BET") => TlmnOutput::text("⚠️ Cược phải từ 1K$ đến 10M$."),
                 Err(_) => TlmnOutput::text("⚠️ Ván đã bắt đầu, không thể đổi cược."),
-                Ok(room) => TlmnOutput::text(table_caption(
+                Ok(room) => TlmnOutput::table(table_caption(
                     &room,
                     &format!(
                         "💰 Chủ phòng đã đổi mức cược thành {}.",
@@ -955,7 +1092,7 @@ impl TlmnHandler {
         // status — trạng thái bàn (thêm, như fun.rs cũ).
         if action == "status" {
             return match games.tlmn.get(&input.thread_id) {
-                Some(room) => TlmnOutput::text(table_caption(&room, "")),
+                Some(room) => TlmnOutput::table(table_caption(&room, "")),
                 None => TlmnOutput::text("⚠️ Nhóm chưa có bàn Tiến Lên."),
             };
         }
@@ -1065,7 +1202,7 @@ impl TlmnHandler {
             Err(_) => TlmnOutput::text("⚠️ Bạn chưa ở trong bàn Tiến Lên."),
             Ok(outcome) => {
                 if outcome.cancelled {
-                    let mut out = TlmnOutput::text(table_caption(
+                    let mut out = TlmnOutput::table(table_caption(
                         &outcome.room,
                         "👋 Một người chơi đã rời bàn.",
                     ));
@@ -1547,6 +1684,75 @@ mod tests {
         let mut i = input(thread, uid, args);
         i.is_admin = true;
         i
+    }
+
+    fn start_game(games: &mut Games, wallet: &mut MemTlmnWallet, thread: &str) {
+        let mut h = TlmnHandler::new();
+        h.handle_command(games, wallet, input(thread, "u1", &["go"]));
+        h.handle_command(games, wallet, input(thread, "u2", &["go"]));
+        let out = h.handle_command(games, wallet, input(thread, "u1", &["start"]));
+        assert!(
+            out.joined_text().contains("Đã chia đúng 13 lá"),
+            "{}",
+            out.joined_text()
+        );
+    }
+
+    #[test]
+    fn canvas_spec_table_va_hand_dung_shape_renderer() {
+        // Bàn đang chờ: handCount null (renderer vẽ "ĐANG CHỜ").
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = TlmnHandler::new();
+        h.handle_command(&mut games, &mut wallet, input("t-spec-tlmn", "u1", &["go"]));
+        let room = games.tlmn.get("t-spec-tlmn").unwrap().clone();
+        let spec = tlmn_canvas_spec(&room, "table", "u1", false);
+        assert_eq!(spec["type"], "tlmn");
+        assert_eq!(spec["view"], "table");
+        assert_eq!(spec["room"]["bet"], 5000);
+        assert_eq!(spec["room"]["waiting"], true);
+        assert!(spec["room"]["players"][0]["handCount"].is_null());
+        // Ván đã chia: mỗi người 13 lá, hand đủ lá, biến thể admin.
+        start_game(&mut games, &mut wallet, "t-spec-tlmn-2");
+        let room = games.tlmn.get("t-spec-tlmn-2").unwrap().clone();
+        let spec = tlmn_canvas_spec(&room, "table", "u1", false);
+        assert_eq!(spec["room"]["waiting"], false);
+        assert_eq!(spec["room"]["players"][0]["handCount"], 13);
+        assert_eq!(spec["room"]["players"][1]["handCount"], 13);
+        let turn_uid = spec["room"]["turnUid"].as_str().unwrap().to_string();
+        let hand = tlmn_canvas_spec(&room, "hand", &turn_uid, false);
+        assert_eq!(hand["view"], "hand");
+        assert_eq!(hand["hand"].as_array().unwrap().len(), 13);
+        assert_eq!(hand["isTurn"], true);
+        assert_eq!(hand["isAdmin"], false);
+        let royal = tlmn_canvas_spec(&room, "hand", &turn_uid, true);
+        assert_eq!(royal["isAdmin"], true);
+    }
+
+    #[test]
+    fn start_va_timeout_danh_dau_table_va_gui_dm_moi_nguoi() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        start_game(&mut games, &mut wallet, "t-spec-tlmn-3");
+        let mut h = TlmnHandler::new();
+        // Lỗi (start lại khi đang chơi) không phải cập nhật bàn.
+        let err = h.handle_command(&mut games, &mut wallet, input("t-spec-tlmn-3", "u1", &["start"]));
+        assert!(!err.show_table);
+        // Hết giờ lượt đầu: nhóm nhận caption bàn + DM bài mới cho MỌI
+        // người trong bàn — hồi quy lỗi T6 (timer vứt toàn bộ SendPrivate).
+        let turn_uid = games.tlmn.get("t-spec-tlmn-3").unwrap().turn_uid.clone();
+        let out = h.handle_turn_timeout(&mut games, &mut wallet, "t-spec-tlmn-3", &turn_uid);
+        assert!(out.show_table, "timeout phải là cập nhật bàn");
+        let dms: Vec<&str> = out
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                TlmnEffect::SendPrivate { uid, .. } => Some(uid.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(dms.contains(&"u1"), "thiếu DM cho u1: {dms:?}");
+        assert!(dms.contains(&"u2"), "thiếu DM cho u2: {dms:?}");
     }
 
     #[test]

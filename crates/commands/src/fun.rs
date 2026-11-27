@@ -8,7 +8,10 @@
 //! từ `requester_profile`; chưa điền thì fallback về UID, xem
 //! `CmdCtx::sender_display_name`).
 //!
-//! CHƯA nối: canvas (gửi text thay cho card ảnh), ví xu Users thật
+//! ĐÃ nối: card bàn Sâm/Tiến Lên (`sam_canvas_spec`/`tlmn_canvas_spec`
+//! trong games + render ở adapter dưới đây), card bài riêng DM, tag
+//! người đến lượt trên caption Tiến Lên (JS `buildTurnMentionCaption`).
+//! CHƯA nối: canvas (các game khác vẫn gửi text thay cho card ảnh), ví xu Users thật
 //! (settlement tính sổ vào `MemTlmnWallet` — đã bền qua restart nhờ file
 //! JSON `data/tlmn_wallet.json`, nhưng chưa trừ/cộng ví Users Supabase),
 //! BXH Sâm (JS cũng không có lệnh bxh cho Sâm), tra nghĩa từ điển Nối Từ
@@ -23,7 +26,7 @@
 //! `PENDING_NOTICES` — timer không cầm được `&ZaloBot` để gửi ngay).
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::{CmdCtx, CmdReply};
@@ -144,6 +147,236 @@ fn with_pending_notices(thread_id: &str, msg: String) -> String {
     out
 }
 
+// ── Gửi ngay cho timer (lỗi 5) ────────────────────────────────────────────
+//
+// Timer chạy trên thread nền, trước đây không cầm được `&ZaloBot` nên chỉ
+// xếp text vào `PENDING_NOTICES` (tối đa 3/nhóm, cũ nhất bị bỏ — nhóm im
+// lặng sau hết giờ thì không ai biết ván đã kết thúc) và vứt luôn DM nhắc
+// lượt. Router đăng ký bot 1 lần qua `register_game_bot` (gọi từ
+// `Router::set_bot` sau khi login) kèm runtime handle lúc đó; timer đọc
+// tay gửi này và `spawn` task gửi ngay trên runtime (không block thread
+// timer chờ mạng). Chưa đăng ký bot (vd test) thì giữ hành vi cũ: xếp
+// hàng đợi + ghi log DM bị bỏ.
+
+/// Tay gửi của timer: runtime handle + bot đã login (đăng ký 1 lần).
+#[derive(Clone, Default)]
+struct TimerSender {
+    rt: Option<tokio::runtime::Handle>,
+    bot: Option<Arc<zalo::ZaloBot>>,
+}
+
+static GAME_SENDER: Mutex<Option<TimerSender>> = Mutex::new(None);
+
+/// Router gọi 1 lần sau khi login xong (từ `Router::set_bot`).
+pub fn register_game_bot(bot: Arc<zalo::ZaloBot>) {
+    let sender = TimerSender {
+        rt: tokio::runtime::Handle::try_current().ok(),
+        bot: Some(bot),
+    };
+    *lock_recover(&GAME_SENDER) = Some(sender);
+}
+
+fn game_sender() -> TimerSender {
+    lock_recover(&GAME_SENDER).clone().unwrap_or_default()
+}
+
+/// Danh sách admin bot cho timer nền: đường timer không có `CmdCtx`
+/// nên không đọc được `config.admin_bot`; adapter `/tlmn` làm mới danh
+/// sách này mỗi lần gọi (danh sách đổi chỉ khi đổi config + restart).
+/// Dùng để bật biến thể "BÀI HOÀNG GIA CỦA ADMIN" cho DM bài timeout
+/// (JS `sendPrivateHand`: `isAdmin(item.uid)`).
+static GAME_ADMINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn register_game_admins(admins: Vec<String>) {
+    *lock_recover(&GAME_ADMINS) = admins;
+}
+
+fn game_is_admin(uid: &str) -> bool {
+    lock_recover(&GAME_ADMINS).iter().any(|u| u == uid)
+}
+
+/// Biến thể "BÀI HOÀNG GIA CỦA ADMIN" cho DM bài Tiến Lên
+/// (JS `sendPrivateHand`): caption đổi dòng đầu; spec render với
+/// `isAdmin` do caller truyền. Không phải admin thì giữ nguyên text.
+fn tlmn_royal_hand_dm(text: &str, is_admin: bool) -> String {
+    if is_admin {
+        text.replacen(
+            "🃏 BÀI TRÊN TAY CỦA BẠN",
+            "👑 BÀI HOÀNG GIA CỦA ADMIN",
+            1,
+        )
+    } else {
+        text.to_string()
+    }
+}
+
+/// Đích DM cho 1 người chơi (như `send_private_hand`: acc bot thì gửi
+/// vào Cloud của tôi / My Documents).
+fn private_target(bot: &zalo::ZaloBot, uid: &str) -> String {
+    let is_bot = uid == "0" || uid.is_empty() || uid == bot.uid;
+    if is_bot {
+        bot.send2me_id().unwrap_or_else(|| bot.uid.clone())
+    } else {
+        uid.to_string()
+    }
+}
+
+/// Render spec Canvas thành file PNG tạm, trả đường dẫn (caller xóa sau
+/// khi gửi). Dùng chung cho adapter (qua `spawn_blocking`) và timer
+/// (đã chạy trên thread nền riêng).
+fn render_spec_to_temp(spec: &serde_json::Value, prefix: &str) -> Option<std::path::PathBuf> {
+    let png = canvas::render_png(spec).ok()?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("{prefix}-{ts}.png"));
+    std::fs::write(&path, &png).ok()?;
+    Some(path)
+}
+
+/// Text DM này có phải bài trên tay không (để kèm card ảnh thay vì chỉ
+/// text)? Nhận diện bằng dòng đầu của `sam::hand_text` / `tlmn::hand_text`
+/// (kể cả biến thể "BÀI HOÀNG GIA CỦA ADMIN"). Gợi ý/goiy/auto gửi DM
+/// text riêng — không phải bài — nên không kèm card.
+fn is_hand_dm_text(text: &str) -> bool {
+    text.starts_with("🃏 BÀI SÂM LỐC CỦA BẠN")
+        || text.starts_with("🃏 BÀI TRÊN TAY CỦA BẠN")
+        || text.starts_with("👑 BÀI HOÀNG GIA CỦA ADMIN")
+}
+
+/// Dòng tag người đến lượt kiểu JS `buildTurnMentionCaption` (tlmn.js:773):
+/// caption + "\n\n🎯 @Tên — tới lượt bạn, hãy đánh bài!", pos/len tính
+/// theo đơn vị UTF-16 như JS `String.length`. Chỉ gọi khi ván đang chơi
+/// và người đến lượt là người thật (không phải AI).
+fn tlmn_turn_mention(
+    caption: &str,
+    turn_uid: &str,
+    turn_name: &str,
+) -> (String, Vec<zalo::SendMention>) {
+    let clean = turn_name
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\t'))
+        .collect::<String>();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = if clean.is_empty() {
+        "Người chơi".to_string()
+    } else {
+        clean
+    };
+    let tag = format!("@{clean}");
+    let line = format!("\n\n🎯 {tag} — tới lượt bạn, hãy đánh bài!");
+    let tag_byte = line.find(&tag).unwrap_or(0);
+    let pos = caption.encode_utf16().count() as i64
+        + line[..tag_byte].encode_utf16().count() as i64;
+    let mentions = vec![zalo::SendMention {
+        uid: turn_uid.to_string(),
+        pos,
+        len: tag.encode_utf16().count() as i64,
+    }];
+    (format!("{caption}{line}"), mentions)
+}
+
+/// Một DM gửi khi hết giờ: (uid, text, spec card bài nếu có).
+type TimeoutDm = (String, String, Option<serde_json::Value>);
+
+/// Gửi thông báo hết giờ NGAY qua bot (chạy trên runtime qua `spawn`):
+/// nhóm nhận card bàn (nếu có spec) kèm caption, lỗi render → text;
+/// từng DM nhận card bài riêng (nếu có spec), lỗi → text.
+async fn deliver_timeout_now(
+    bot: Arc<zalo::ZaloBot>,
+    thread_id: String,
+    group_text: String,
+    group_spec: Option<serde_json::Value>,
+    group_mentions: Vec<zalo::SendMention>,
+    dms: Vec<TimeoutDm>,
+) {
+    if !group_text.trim().is_empty() {
+        let sent_card = match &group_spec {
+            Some(spec) => match render_spec_to_temp(spec, "jt-game-table") {
+                Some(path) => {
+                    let r = bot
+                        .send_attachment_with_caption(
+                            &thread_id,
+                            &path.to_string_lossy(),
+                            &group_text,
+                            &group_mentions,
+                            true,
+                        )
+                        .await;
+                    let _ = std::fs::remove_file(&path);
+                    r.is_ok()
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if !sent_card {
+            if let Err(e) = bot.send_message(&thread_id, &group_text, true).await {
+                eprintln!("[game] gui thong bao het gio nhom {thread_id} loi: {e}");
+            }
+        }
+    }
+    for (uid, text, spec) in dms {
+        let target = private_target(&bot, &uid);
+        let sent_card = match &spec {
+            Some(spec) => match render_spec_to_temp(spec, "jt-game-hand") {
+                Some(path) => {
+                    let r = bot
+                        .send_attachment_with_caption(
+                            &target,
+                            &path.to_string_lossy(),
+                            &text,
+                            &[],
+                            false,
+                        )
+                        .await;
+                    let _ = std::fs::remove_file(&path);
+                    r.is_ok()
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if !sent_card {
+            if let Err(e) = bot.send_message(&target, &text, false).await {
+                eprintln!("[game] gui DM het gio uid={uid} loi: {e}");
+            }
+        }
+    }
+}
+
+/// Gửi ngay nếu đã đăng ký bot, không thì xếp hàng đợi cũ (giữ hành vi
+/// cũ khi bot chưa đăng ký — vd test không có bot). DM chỉ xếp được khi
+/// có bot nên khi chưa có bot thì ghi log để không mất dấu lặng lẽ.
+fn deliver_or_queue(
+    thread_id: &str,
+    group_text: String,
+    group_spec: Option<serde_json::Value>,
+    group_mentions: Vec<zalo::SendMention>,
+    dms: Vec<TimeoutDm>,
+) {
+    let sender = game_sender();
+    match (sender.rt, sender.bot) {
+        (Some(rt), Some(bot)) => {
+            rt.spawn(deliver_timeout_now(
+                bot,
+                thread_id.to_string(),
+                group_text,
+                group_spec,
+                group_mentions,
+                dms,
+            ));
+        }
+        _ => {
+            queue_notice(thread_id, group_text);
+            for (uid, _, _) in dms {
+                eprintln!("[game] timeout: chua co bot, bo DM cho {uid}");
+            }
+        }
+    }
+}
+
 // ── Hẹn giờ game (lỗi 1) ────────────────────────────────────────────
 //
 // Mỗi timer là 1 thread nền (`std::thread`, không cần feature
@@ -171,7 +404,7 @@ fn spawn_caro_turn_timer(thread_id: String, ticket: caro::TurnTicket) {
             .collect::<Vec<_>>()
             .join("\n");
         caro_apply_effects(&mut g.caro, &out.effects, &thread_id);
-        queue_notice(&thread_id, text);
+        deliver_or_queue(&thread_id, text, None, Vec::new(), Vec::new());
     });
 }
 
@@ -192,7 +425,7 @@ fn spawn_caro_lobby_timer(thread_id: String, ticket: caro::LobbyTicket) {
             .collect::<Vec<_>>()
             .join("\n");
         caro_apply_effects(&mut g.caro, &out.effects, &thread_id);
-        queue_notice(&thread_id, text);
+        deliver_or_queue(&thread_id, text, None, Vec::new(), Vec::new());
     });
 }
 
@@ -206,7 +439,7 @@ fn spawn_noitu_solo_timer(thread_id: String, deadline_ms: u64) {
         let mut g = lock_recover(games());
         let out = handler.handle_solo_timeout(&mut g, &mut *stats, &thread_id, now_ms());
         noitu_apply_effects(&out.effects, &thread_id);
-        queue_notice(&thread_id, out.joined_text());
+        deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new());
     });
 }
 
@@ -218,7 +451,7 @@ fn spawn_noitu_quick_timer(thread_id: String, deadline_ms: u64) {
         let mut g = lock_recover(games());
         let out = handler.handle_quick_timeout(&mut g, &thread_id, now_ms());
         noitu_apply_effects(&out.effects, &thread_id);
-        queue_notice(&thread_id, out.joined_text());
+        deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new());
     });
 }
 
@@ -245,6 +478,13 @@ fn spawn_sam_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
         let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
         let mut g = lock_recover(games());
         let out = handler.handle_turn_timeout(&mut g, &mut *wallet, &thread_id, &uid);
+        // Snapshot bàn TRƯỚC khi áp RemoveRoom (ván kết thúc vẫn cần
+        // card bàn cuối + bài riêng cập nhật để render).
+        let room = g.sam.get(&thread_id);
+        // DM nhắc lượt / bài mới KHÔNG được vứt (lỗi S5): handler phát
+        // SendPrivate cho người bị đánh hộ + người kế; timer gom lại để
+        // gửi ngay (kèm card bài riêng), không gửi bài vào nhóm.
+        let mut dms: Vec<TimeoutDm> = Vec::new();
         for effect in &out.effects {
             match effect {
                 sam_cmd::SamEffect::RemoveRoom => {
@@ -260,15 +500,29 @@ fn spawn_sam_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
                         next_uid.clone(),
                     );
                 }
-                // SendPrivate: bài trên tay không đổi khi hết giờ (chỉ
-                // đổi lượt/bàn), người chơi đã có bài từ lần chia/đánh
-                // trước nên bỏ qua DM nhắc lại — không gửi bài riêng
-                // vào nhóm (lộ bài).
-                sam_cmd::SamEffect::SendPrivate { .. }
-                | sam_cmd::SamEffect::CancelTurn => {}
+                sam_cmd::SamEffect::SendPrivate { uid: dm_uid, text } => {
+                    let spec = room.as_ref().and_then(|r| {
+                        is_hand_dm_text(text)
+                            .then(|| sam_cmd::sam_canvas_spec(r, "hand", dm_uid))
+                    });
+                    dms.push((dm_uid.clone(), text.clone(), spec));
+                }
+                sam_cmd::SamEffect::CancelTurn => {}
             }
         }
-        queue_notice(&thread_id, out.joined_text());
+        // Card bàn (JS gửi card "sam" view "table" khi hết giờ) — chỉ khi
+        // output này là cập nhật bàn; lỗi/hết ván không còn bàn thì text.
+        let group_spec = match (&room, out.show_table) {
+            (Some(r), true) => Some(sam_cmd::sam_canvas_spec(r, "table", "")),
+            _ => None,
+        };
+        deliver_or_queue(
+            &thread_id,
+            out.joined_text(),
+            group_spec,
+            Vec::new(),
+            dms,
+        );
     });
 }
 
@@ -292,6 +546,12 @@ fn spawn_tlmn_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
         let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
         let mut g = lock_recover(games());
         let out = handler.handle_turn_timeout(&mut g, &mut *wallet, &thread_id, &uid);
+        // Snapshot bàn TRƯỚC khi áp RemoveRoom (như timer Sâm).
+        let room = g.tlmn.get(&thread_id);
+        // DM bài cập nhật KHÔNG được vứt (lỗi T6): handler phát
+        // `deal_hands` cho MỌI người trong bàn; timer gom lại để gửi
+        // ngay (kèm card bài riêng từng người).
+        let mut dms: Vec<TimeoutDm> = Vec::new();
         for effect in &out.effects {
             match effect {
                 tlmn_cmd::TlmnEffect::RemoveRoom => {
@@ -307,15 +567,76 @@ fn spawn_tlmn_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
                         next_uid.clone(),
                     );
                 }
-                // SendPrivate: như Sâm — bài không đổi khi hết giờ, bỏ
-                // qua DM nhắc lại (không lộ bài vào nhóm).
-                tlmn_cmd::TlmnEffect::SendPrivate { .. }
-                | tlmn_cmd::TlmnEffect::CancelTurn
+                tlmn_cmd::TlmnEffect::SendPrivate { uid: dm_uid, text } => {
+                    // Biến thể "BÀI HOÀNG GIA CỦA ADMIN" cũng áp cho DM
+                    // timeout (JS `sendPrivateHand`): caption đổi dòng
+                    // đầu + spec render với `isAdmin` thật, không cứng
+                    // `false` như trước.
+                    let is_admin = game_is_admin(dm_uid);
+                    let text = tlmn_royal_hand_dm(text, is_admin);
+                    let spec = room.as_ref().and_then(|r| {
+                        is_hand_dm_text(&text).then(|| {
+                            tlmn_cmd::tlmn_canvas_spec(r, "hand", dm_uid, is_admin)
+                        })
+                    });
+                    dms.push((dm_uid.clone(), text, spec));
+                }
+                tlmn_cmd::TlmnEffect::CancelTurn
                 | tlmn_cmd::TlmnEffect::SetGameEnabled(_) => {}
             }
         }
-        queue_notice(&thread_id, out.joined_text());
+        // Card bàn + tag người đến lượt (JS `sendGroupRoom` khi hết giờ).
+        let mut group_text = out.joined_text();
+        let mut group_mentions = Vec::new();
+        let group_spec = match (&room, out.show_table) {
+            (Some(r), true) => {
+                if r.status == games::tlmn::RoomStatus::Playing {
+                    let turn = r.players.iter().find(|pl| pl.uid == r.turn_uid);
+                    if let Some(pl) = turn {
+                        if !pl.ai && !games::tlmn::is_ai_uid(&pl.uid) {
+                            let (t, m) =
+                                tlmn_turn_mention(&group_text, &pl.uid, &pl.name);
+                            group_text = t;
+                            group_mentions = m;
+                        }
+                    }
+                }
+                Some(tlmn_cmd::tlmn_canvas_spec(r, "table", "", false))
+            }
+            _ => None,
+        };
+        deliver_or_queue(&thread_id, group_text, group_spec, group_mentions, dms);
     });
+}
+
+/// Gửi bài riêng kèm card ảnh khi có spec (JS gửi card `"sam"`/`"tlmn"`
+/// view `"hand"` qua DM, text làm caption); render/lỗi gửi thì rớt về
+/// text DM như cũ. File PNG tạm xóa ngay sau khi gửi xong.
+async fn send_private_hand_card(
+    ctx: &CmdCtx<'_>,
+    uid: &str,
+    msg: &str,
+    spec: Option<serde_json::Value>,
+) -> bool {
+    let Some(spec) = spec else {
+        return send_private_hand(ctx, uid, msg).await;
+    };
+    let Some(bot) = ctx.bot else {
+        return false;
+    };
+    let path = match tokio::task::spawn_blocking(move || render_spec_to_temp(&spec, "jt-game-hand")).await {
+        Ok(Some(path)) => path,
+        _ => return send_private_hand(ctx, uid, msg).await,
+    };
+    let target = private_target(bot, uid);
+    let r = bot
+        .send_attachment_with_caption(&target, &path.to_string_lossy(), msg, &[], false)
+        .await;
+    let _ = std::fs::remove_file(&path);
+    if r.is_ok() {
+        return true;
+    }
+    send_private_hand(ctx, uid, msg).await
 }
 
 /// Gửi bài riêng cho 1 người chơi (Zalo DM; nếu là tài khoản bot thì gửi vào Cloud của tôi / My Document).
@@ -442,7 +763,9 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
     let board_reply = out.replies.iter().find_map(|r| match r {
         caro_cmd::CaroReply::Board { session, .. } => {
             let spec = caro_cmd::caro_canvas_spec(session);
-            let caption = r.caption_text();
+            // Thông báo timeout đang chờ cũng ghép vào caption card
+            // (trước đây đường card bỏ qua hàng đợi — lỗi C3).
+            let caption = with_pending_notices(ctx.thread_id, r.caption_text());
             Some((spec, caption))
         }
         _ => None,
@@ -685,7 +1008,8 @@ const SAM_COMMAND_ACTIONS: &[&str] = &[
 
 /// Áp dụng effect của `SamOutput` (đường adapter). Trả danh sách uid mà
 /// gửi bài riêng thất bại để adapter báo vào tin nhóm (xem `sam`).
-/// - SendPrivate: gửi qua DM; lỗi thì ghi lại, không làm hỏng lệnh.
+/// - SendPrivate: gửi qua DM kèm card bài riêng (render từ `room`
+///   snapshot trước khi xóa bàn); lỗi thì ghi lại, không làm hỏng lệnh.
 /// - RemoveRoom: xóa bàn khỏi store (ván đã kết thúc/quyết toán).
 /// - ScheduleTurn: hẹn giờ thật (timer nền gọi `handle_turn_timeout`
 ///   khi tới deadline; deadline đã nằm trong room).
@@ -693,12 +1017,16 @@ const SAM_COMMAND_ACTIONS: &[&str] = &[
 async fn sam_apply_effects(
     ctx: &CmdCtx<'_>,
     effects: &[sam_cmd::SamEffect],
+    room: Option<&games::sam::SamRoom>,
 ) -> Vec<String> {
     let mut failed_dm = Vec::new();
     for effect in effects {
         match effect {
             sam_cmd::SamEffect::SendPrivate { uid, text } => {
-                if !send_private_hand(ctx, uid, text).await {
+                let spec = room.and_then(|r| {
+                    is_hand_dm_text(text).then(|| sam_cmd::sam_canvas_spec(r, "hand", uid))
+                });
+                if !send_private_hand_card(ctx, uid, text, spec).await {
                     failed_dm.push(uid.clone());
                 }
             }
@@ -759,9 +1087,12 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
             )
         }
     };
+    // Snapshot bàn TRƯỚC khi áp effect (RemoveRoom xóa bàn khỏi store;
+    // vẫn cần bàn để render card bàn cuối + bài riêng cập nhật).
+    let room = lock_recover(games()).sam.get(ctx.thread_id);
     // Áp dụng effect SAU khi đã thả khóa games (gửi DM là I/O, không được
     // giữ std Mutex qua await — future sẽ thành !Send).
-    let failed_dm = sam_apply_effects(ctx, &out.effects).await;
+    let failed_dm = sam_apply_effects(ctx, &out.effects, room.as_ref()).await;
     let mut msg = out.joined_text();
     if !failed_dm.is_empty() {
         if !msg.is_empty() {
@@ -776,6 +1107,25 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
     msg = with_pending_notices(ctx.thread_id, msg);
     if msg.is_empty() {
         return CmdReply::None;
+    }
+    // Cập nhật bàn → card bàn Canvas kèm caption (JS `sendGroupRoom`
+    // gửi card "sam" view "table" mọi cập nhật bàn); render lỗi thì
+    // rớt về text như cũ.
+    if out.show_table {
+        if let Some(r) = &room {
+            let spec = sam_cmd::sam_canvas_spec(r, "table", "");
+            let caption = msg.clone();
+            if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
+                render_spec_to_temp(&spec, "jt-sam-table")
+            })
+            .await
+            {
+                return CmdReply::Attachment {
+                    text: caption,
+                    file: path,
+                };
+            }
+        }
     }
     text(msg)
 }
@@ -827,12 +1177,21 @@ const TLMN_COMMAND_ACTIONS: &[&str] = &[
 async fn tlmn_apply_effects(
     ctx: &CmdCtx<'_>,
     effects: &[tlmn_cmd::TlmnEffect],
+    room: Option<&games::tlmn::TlmnRoom>,
 ) -> Vec<String> {
     let mut failed_dm = Vec::new();
     for effect in effects {
         match effect {
             tlmn_cmd::TlmnEffect::SendPrivate { uid, text } => {
-                if !send_private_hand(ctx, uid, text).await {
+                // Biến thể "BÀI HOÀNG GIA CỦA ADMIN" (JS `isAdmin(item.uid)`):
+                // text caption đổi dòng đầu, card render với `isAdmin`.
+                let is_admin = ctx.config.admin_bot.iter().any(|u| u == uid);
+                let display = tlmn_royal_hand_dm(text, is_admin);
+                let spec = room.and_then(|r| {
+                    is_hand_dm_text(text)
+                        .then(|| tlmn_cmd::tlmn_canvas_spec(r, "hand", uid, is_admin))
+                });
+                if !send_private_hand_card(ctx, uid, &display, spec).await {
                     failed_dm.push(uid.clone());
                 }
             }
@@ -854,6 +1213,9 @@ async fn tlmn_apply_effects(
 
 pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
     let args: Vec<String> = ctx.args.clone();
+    // Làm mới danh sách admin cho timer nền (DM bài timeout cho admin
+    // phải dùng biến thể hoàng gia — xem `register_game_admins`).
+    register_game_admins(ctx.config.admin_bot.clone());
     // on/off: delegate thẳng cho handler — nó kiểm tra admin bot, off
     // xóa bàn đang chơi và trả đúng câu báo JS ("🟢 Đã bật..." /
     // "🔴 Đã tắt..."); adapter chỉ lưu cờ thật vào ThreadData qua
@@ -920,9 +1282,11 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
     }) {
         persist_failed = !save_game_flag(ctx, GameFlag::Tlmn, flag).await;
     }
+    // Snapshot bàn TRƯỚC khi áp effect (như `sam`).
+    let room = lock_recover(games()).tlmn.get(ctx.thread_id);
     // Áp dụng effect SAU khi đã thả khóa games (gửi DM là I/O, không được
     // giữ std Mutex qua await — future sẽ thành !Send).
-    let failed_dm = tlmn_apply_effects(ctx, &out.effects).await;
+    let failed_dm = tlmn_apply_effects(ctx, &out.effects, room.as_ref()).await;
     let mut msg = out.joined_text();
     if persist_failed {
         if !msg.is_empty() {
@@ -945,6 +1309,42 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
     msg = with_pending_notices(ctx.thread_id, msg);
     if msg.is_empty() {
         return CmdReply::None;
+    }
+    // Cập nhật bàn → card bàn Canvas kèm caption + tag người đến lượt
+    // (JS `sendGroupRoom` + `buildTurnMentionCaption`); render lỗi thì
+    // rớt về text như cũ.
+    if out.show_table {
+        if let Some(r) = &room {
+            let spec = tlmn_cmd::tlmn_canvas_spec(r, "table", "", false);
+            let (caption, mentions) =
+                if r.status == games::tlmn::RoomStatus::Playing {
+                    match r.players.iter().find(|pl| pl.uid == r.turn_uid) {
+                        Some(pl) if !pl.ai && !games::tlmn::is_ai_uid(&pl.uid) => {
+                            tlmn_turn_mention(&msg, &pl.uid, &pl.name)
+                        }
+                        _ => (msg.clone(), Vec::new()),
+                    }
+                } else {
+                    (msg.clone(), Vec::new())
+                };
+            if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
+                render_spec_to_temp(&spec, "jt-tlmn-table")
+            })
+            .await
+            {
+                if mentions.is_empty() {
+                    return CmdReply::Attachment {
+                        text: caption,
+                        file: path,
+                    };
+                }
+                return CmdReply::AttachmentWithMentions {
+                    text: caption,
+                    file: path,
+                    mentions,
+                };
+            }
+        }
     }
     text(msg)
 }
@@ -1004,7 +1404,32 @@ mod tests {
             CmdReply::Text(t) => t,
             CmdReply::None => panic!("mong đợi Text, nhận None"),
             CmdReply::Attachment { .. } => panic!("mong đợi Text, nhận Attachment"),
+            CmdReply::AttachmentWithMentions { .. } => {
+                panic!("mong đợi Text, nhận AttachmentWithMentions")
+            }
             CmdReply::Voice { .. } => panic!("mong đợi Text, nhận Voice"),
+        }
+    }
+
+    /// Tên loại reply để ghi vào panic (CmdReply không derive Debug).
+    fn cmd_reply_kind(reply: &CmdReply) -> &'static str {
+        match reply {
+            CmdReply::Text(_) => "Text",
+            CmdReply::Attachment { .. } => "Attachment",
+            CmdReply::AttachmentWithMentions { .. } => "AttachmentWithMentions",
+            CmdReply::Voice { .. } => "Voice",
+            CmdReply::None => "None",
+        }
+    }
+
+    /// Lấy (caption, file) từ reply card; panic khi không phải Attachment.
+    fn reply_attachment(reply: CmdReply) -> (String, std::path::PathBuf) {
+        match reply {
+            CmdReply::Attachment { text, file } => (text, file),
+            CmdReply::AttachmentWithMentions { text, file, .. } => (text, file),
+            CmdReply::Text(t) => panic!("mong đợi Attachment, nhận Text: {t}"),
+            CmdReply::None => panic!("mong đợi Attachment, nhận None"),
+            CmdReply::Voice { .. } => panic!("mong đợi Attachment, nhận Voice"),
         }
     }
 
@@ -1081,6 +1506,9 @@ mod tests {
             CmdReply::Text(t) => t,
             CmdReply::Attachment { text, .. } => text,
             CmdReply::None => panic!("mong đợi help, nhận None"),
+            CmdReply::AttachmentWithMentions { .. } => {
+                panic!("mong đợi help, nhận AttachmentWithMentions")
+            }
             CmdReply::Voice { .. } => panic!("mong đợi help, nhận Voice"),
         };
         assert!(t.contains("NỐI TỪ"), "help phải có tiêu đề Nối Từ: {t}");
@@ -1157,8 +1585,11 @@ mod tests {
     async fn sam_go_roi_start_roi_stop() {
         let thread = "t-sam-go-stop";
         let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let t = reply_text(sam(&ctx).await);
+        // go mở bàn → card bàn Sâm (không còn text trơ — lỗi S1).
+        let (t, file) = reply_attachment(sam(&ctx).await);
         assert!(t.contains("SÂM"), "go phải mở bàn Sâm: {t}");
+        assert!(file.is_file() && file.metadata().map(|m| m.len()).unwrap_or(0) > 0);
+        let _ = std::fs::remove_file(&file);
         // Tin nhắn thường "start" → handle_incoming → bắt đầu; 1 người
         // thì báo cần thêm người (chứng tỏ đã route đúng, không phải help).
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
@@ -1184,8 +1615,11 @@ mod tests {
     async fn tlmn_go_roi_start_roi_stop() {
         let thread = "t-tlmn-go-stop";
         let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let t = reply_text(tlmn(&ctx).await);
+        // go mở bàn → card bàn Tiến Lên (không còn text trơ — lỗi T1).
+        let (t, file) = reply_attachment(tlmn(&ctx).await);
         assert!(t.contains("TIẾN LÊN"), "go phải mở bàn Tiến Lên: {t}");
+        assert!(file.is_file() && file.metadata().map(|m| m.len()).unwrap_or(0) > 0);
+        let _ = std::fs::remove_file(&file);
         // Tin nhắn thường "start" → handle_incoming → bắt đầu; 1 người
         // thì báo cần thêm người (chứng tỏ đã route đúng, không phải help).
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
@@ -1310,6 +1744,163 @@ mod tests {
         assert!(
             take_notices(thread).is_empty(),
             "timer Sâm/Tiến Lên không có bàn không được xếp thông báo"
+        );
+    }
+
+    // ── Card Sâm/Tiến Lên + mention lượt + timer gửi ngay (đợt 1) ──
+
+    #[test]
+    fn is_hand_dm_text_chi_nhan_bai_tren_tay() {
+        assert!(is_hand_dm_text("🃏 BÀI SÂM LỐC CỦA BẠN (10 lá)"));
+        assert!(is_hand_dm_text("🃏 BÀI TRÊN TAY CỦA BẠN (13 lá):"));
+        assert!(is_hand_dm_text("👑 BÀI HOÀNG GIA CỦA ADMIN (13 lá):"));
+        assert!(!is_hand_dm_text("💡 Gợi ý: đánh 3b để chặn."));
+        assert!(!is_hand_dm_text("🎯 ĐẾN LƯỢT BẠN — hãy đánh bài."));
+    }
+
+    #[test]
+    fn tlmn_royal_hand_dm_chi_doi_dong_dau_khi_admin() {
+        // DM bài timeout cho admin phải đổi đúng dòng đầu sang hoàng gia
+        // (JS `sendPrivateHand`); người thường giữ nguyên.
+        let text = "🃏 BÀI TRÊN TAY CỦA BẠN (13 lá):\n👉 3b  4c";
+        assert_eq!(
+            tlmn_royal_hand_dm(text, true),
+            "👑 BÀI HOÀNG GIA CỦA ADMIN (13 lá):\n👉 3b  4c"
+        );
+        assert_eq!(tlmn_royal_hand_dm(text, false), text);
+        // Gợi ý/goiy không phải bài — không đổi gì kể cả admin.
+        assert_eq!(
+            tlmn_royal_hand_dm("💡 Gợi ý: đánh 3b.", true),
+            "💡 Gợi ý: đánh 3b."
+        );
+    }
+
+    #[test]
+    fn game_admins_dang_ky_tu_adapter_dung_cho_timer() {
+        register_game_admins(vec!["u-admin".to_string()]);
+        assert!(game_is_admin("u-admin"));
+        assert!(!game_is_admin("u-thuong"));
+        register_game_admins(Vec::new());
+        assert!(!game_is_admin("u-admin"));
+    }
+
+    #[test]
+    fn tlmn_turn_mention_tinh_pos_theo_utf16_nhu_js() {
+        // caption "CAP" (3 đơn vị UTF-16) + dòng "\n\n🎯 @An — ..." :
+        // tag @An bắt đầu sau "\n\n🎯 " = 2 + 2 + 1 = 5 đơn vị.
+        let (caption, mentions) = tlmn_turn_mention("CAP", "u9", "An");
+        assert_eq!(
+            caption,
+            "CAP\n\n🎯 @An — tới lượt bạn, hãy đánh bài!"
+        );
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].uid, "u9");
+        assert_eq!(mentions[0].pos, 8);
+        assert_eq!(mentions[0].len, 3);
+        // Tên có khoảng trắng thừa thì gọn lại như JS (replace \s+).
+        let (_, mentions) = tlmn_turn_mention("", "u1", "  Quang   Trần  ");
+        assert_eq!(mentions[0].len, "@Quang Trần".encode_utf16().count() as i64);
+    }
+
+    #[tokio::test]
+    async fn tlmn_start_tra_card_ban_kem_mention_luot() {
+        let thread = "t-tlmn-card-mention";
+        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
+        let _ = reply_attachment(tlmn(&ctx).await);
+        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
+        let _ = reply_attachment(tlmn(&ctx).await);
+        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
+        // Đã chia bài → card bàn + tag người đến lượt (JS buildTurnMentionCaption).
+        match tlmn(&ctx).await {
+            CmdReply::AttachmentWithMentions {
+                text,
+                file,
+                mentions,
+            } => {
+                assert!(text.contains("🎯 @"), "caption phải tag người đến lượt: {text}");
+                assert_eq!(mentions.len(), 1);
+                assert!(
+                    mentions[0].uid == "u1" || mentions[0].uid == "u2",
+                    "mention phải là người đến lượt: {:?}",
+                    mentions[0].uid
+                );
+                assert!(file.is_file());
+                let _ = std::fs::remove_file(&file);
+            }
+            other => panic!(
+                "start Tiến Lên phải trả AttachmentWithMentions, nhận {}",
+                cmd_reply_kind(&other)
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn sam_timer_het_gio_xep_thong_bao_khi_chua_co_bot() {
+        // Chưa đăng ký bot (test) → timer giữ hành vi cũ: xếp thông báo
+        // nhóm để lệnh sau gửi kèm; DM trong fallback chỉ ghi log.
+        let thread = "t-timer-sam-live";
+        assert!(take_notices(thread).is_empty());
+        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        // Dời deadline lượt hiện tại về 300ms tới rồi hẹn timer đúng
+        // deadline đó: timer cũ hẹn deadline=1 luôn bị stale-check loại
+        // (deadline thật của bàn là now+60s) nên test cũ chỉ pass nhờ
+        // timer thật 60s nổ kịp trong lúc test chạy chậm — race.
+        let (turn_uid, deadline) = {
+            let mut g = lock_recover(games());
+            let room = g.sam.get(thread).expect("phải có bàn Sâm sau start");
+            let deadline = now_ms() + 300;
+            assert!(
+                g.sam.set_turn_deadline(thread, deadline),
+                "phải dời được deadline lượt Sâm"
+            );
+            (room.turn_uid.clone(), deadline)
+        };
+        spawn_sam_turn_timer(thread.to_string(), deadline, turn_uid);
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        let notices = take_notices(thread);
+        assert!(
+            notices.iter().any(|n| n.contains("Hết 60 giây")),
+            "timer Sâm phải xếp thông báo hết giờ: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tlmn_timer_het_gio_xep_thong_bao_khi_chua_co_bot() {
+        let thread = "t-timer-tlmn-live";
+        assert!(take_notices(thread).is_empty());
+        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
+        let _ = reply_attachment(tlmn(&ctx).await);
+        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
+        let _ = reply_attachment(tlmn(&ctx).await);
+        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
+        let _ = reply_attachment(tlmn(&ctx).await);
+        // Dời deadline lượt hiện tại về 300ms tới rồi hẹn timer đúng
+        // deadline đó (như test Sâm): deadline=1 cũ luôn bị stale-check
+        // loại nên test cũ chỉ pass nhờ timer thật 60s nổ kịp — race.
+        let (turn_uid, deadline) = {
+            let mut g = lock_recover(games());
+            let room = g
+                .tlmn
+                .get(thread)
+                .expect("phải có bàn Tiến Lên sau start");
+            let deadline = now_ms() + 300;
+            assert!(
+                g.tlmn.set_turn_deadline(thread, deadline),
+                "phải dời được deadline lượt Tiến Lên"
+            );
+            (room.turn_uid.clone(), deadline)
+        };
+        spawn_tlmn_turn_timer(thread.to_string(), deadline, turn_uid);
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        let notices = take_notices(thread);
+        assert!(
+            notices.iter().any(|n| n.contains("Hết 60 giây")),
+            "timer Tiến Lên phải xếp thông báo hết giờ: {notices:?}"
         );
     }
 }

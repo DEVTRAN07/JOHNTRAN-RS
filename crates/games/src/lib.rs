@@ -2482,6 +2482,17 @@ pub mod sam {
         pub fn get(&self, thread_id: &str) -> Option<SamRoom> {
             self.rooms_by_thread.get(thread_id).cloned()
         }
+        /// Dời deadline lượt hiện tại (dùng cho test timer: hẹn deadline
+        /// gần để timer chạy thật mà không phải chờ đủ 60 giây).
+        pub fn set_turn_deadline(&mut self, thread_id: &str, deadline_ms: u64) -> bool {
+            match self.rooms_by_thread.get_mut(thread_id) {
+                Some(room) => {
+                    room.turn_deadline_ms = Some(deadline_ms);
+                    true
+                }
+                None => false,
+            }
+        }
         pub fn get_by_code(&self, code: &str) -> Option<SamRoom> {
             let thread = self.rooms_by_code.get(code)?;
             self.rooms_by_thread.get(thread).cloned()
@@ -3928,6 +3939,17 @@ pub mod tlmn {
     impl TlmnStore {
         pub fn get(&self, thread_id: &str) -> Option<TlmnRoom> {
             self.rooms_by_thread.get(thread_id).cloned()
+        }
+        /// Dời deadline lượt hiện tại (dùng cho test timer: hẹn deadline
+        /// gần để timer chạy thật mà không phải chờ đủ 60 giây).
+        pub fn set_turn_deadline(&mut self, thread_id: &str, deadline_ms: u64) -> bool {
+            match self.rooms_by_thread.get_mut(thread_id) {
+                Some(room) => {
+                    room.turn_deadline_ms = Some(deadline_ms);
+                    true
+                }
+                None => false,
+            }
         }
         pub fn get_by_code(&self, code: &str) -> Option<TlmnRoom> {
             let thread = self.rooms_by_code.get(code)?;

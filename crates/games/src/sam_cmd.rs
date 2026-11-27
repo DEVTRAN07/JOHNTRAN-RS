@@ -25,8 +25,10 @@
 //! - Hướng dẫn luật (`gameGuide`) chỉ có dạng text ở đây (`game_guide_text`);
 //!   JS gửi riêng 1 lần khi người chơi nhận bài lần đầu — adapter/router tự
 //!   quyết định khi nào gửi (chưa có state "đã gửi guide" trong games).
-//! - Không có Canvas render bàn/bài (`canvas` chưa có renderer Sâm):
-//!   bài riêng gửi dạng text (`sam::hand_text`) như fallback của JS.
+//! - Canvas bàn/bài: renderer `render_sam` đã có sẵn trong
+//!   `crates/canvas` (cả 2 view `table` + `hand`); builder spec
+//!   `sam_canvas_spec` + nối render ở adapter `fun.rs` (xem dưới).
+//!   Bài riêng gửi kèm card ảnh, text `sam::hand_text` làm caption.
 //! - Chưa có cờ bật/tắt Sâm theo nhóm trong `ThreadData` (JS cũng không có
 //!   on/off cho Sâm — chỉ Nối Từ/Tiến Lên có).
 
@@ -265,6 +267,10 @@ pub enum SamEffect {
 pub struct SamOutput {
     pub replies: Vec<SamReply>,
     pub effects: Vec<SamEffect>,
+    /// `true` khi output này là cập nhật bàn (caption bàn + kết quả):
+    /// adapter render card bàn Canvas kèm caption thay vì chỉ gửi text
+    /// (JS `sendGroupRoom` gửi card `"sam"` view `"table"` mọi cập nhật).
+    pub show_table: bool,
 }
 
 impl SamOutput {
@@ -272,6 +278,16 @@ impl SamOutput {
         SamOutput {
             replies: vec![SamReply::text(s)],
             effects: Vec::new(),
+            show_table: false,
+        }
+    }
+    /// Như `text` nhưng đánh dấu đây là cập nhật bàn → adapter render
+    /// card bàn Canvas (xem `show_table`).
+    pub fn table(s: impl Into<String>) -> Self {
+        SamOutput {
+            replies: vec![SamReply::text(s)],
+            effects: Vec::new(),
+            show_table: true,
         }
     }
     pub fn empty() -> Self {
@@ -290,6 +306,100 @@ impl SamOutput {
         }
         parts.join("\n")
     }
+}
+
+// ── Spec Canvas (cho canvas, port input của `core/canvas/sam.js`) ────────
+
+/// Một lá bài thành JSON cho renderer (`{suit: "b"|"ch"|"r"|"c", rank}`),
+/// đúng shape test `sam_hand_renders_750x542` trong `render.rs` dùng.
+fn card_json(card: &crate::cards::Card) -> serde_json::Value {
+    serde_json::json!({ "suit": card.suit.code(), "rank": card.rank })
+}
+
+/// Bàn Sâm thành JSON cho view `"table"` (JS `sendGroupRoom` đưa cả `room`).
+/// - `"bet"` lấy từ `room.stake` (mức cược thật; field `bet` của `SamRoom`
+///   là giá trị cũ 1000 không ai đổi, xem `set_bet`).
+/// - `handCount: null` khi bàn đang chờ (chưa chia bài) để renderer vẽ
+///   "ĐANG CHỜ" thay vì "0 LÁ" (JS `handCount == null`).
+/// - `samStatus` chỉ đưa khi đang báo Sâm (`called`/`success`/`failed`).
+fn sam_room_json(room: &SamRoom) -> serde_json::Value {
+    let waiting = room.status == crate::sam::RoomStatus::Waiting;
+    let players: Vec<serde_json::Value> = room
+        .players
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "uid": p.uid,
+                "name": p.name,
+                "handCount": if waiting {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(room.hand_count(&p.uid))
+                },
+                "place": p.place,
+            })
+        })
+        .collect();
+    let mut r = serde_json::json!({
+        "id": room.id,
+        "bet": room.stake,
+        "players": players,
+        "turnUid": room.turn_uid,
+        "waiting": waiting,
+        "playedCount": room.played_count,
+        "previousWinnerUid": room.previous_winner_uid,
+        "lastPlay": match &room.last_play {
+            Some(combo) => serde_json::json!({
+                "name": room.player_name(&room.last_play_uid),
+                "cards": combo.cards.iter().map(card_json).collect::<Vec<_>>(),
+            }),
+            None => serde_json::Value::Null,
+        },
+    });
+    if room.sam_status != SamStatus::None {
+        r["samStatus"] = serde_json::Value::String(
+            match room.sam_status {
+                SamStatus::Called => "called",
+                SamStatus::Success => "success",
+                SamStatus::Failed => "failed",
+                SamStatus::None => unreachable!(),
+            }
+            .to_string(),
+        );
+    }
+    r
+}
+
+/// Spec JSON cho renderer Canvas `"sam"` (`render_sam`, render.rs:4321).
+/// - `view = "table"`: card bàn trong nhóm (JS `sendGroupRoom`).
+/// - `view = "hand"`: card bài riêng DM cho `uid` (JS `sendPrivateHand`;
+///   Sâm JS không có biến thể admin nên `isAdmin` luôn `false`).
+/// Renderer đã có sẵn từ trước; trước đợt này không có builder nên
+/// adapter chỉ gửi text (lỗi S1 trong AUDIT-GAME-REPORT.md).
+pub fn sam_canvas_spec(room: &SamRoom, view: &str, uid: &str) -> serde_json::Value {
+    if view == "hand" {
+        let hand = room.hands.get(uid).cloned().unwrap_or_default();
+        let name = room
+            .players
+            .iter()
+            .find(|p| p.uid == uid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| room.player_name(uid));
+        return serde_json::json!({
+            "type": "sam",
+            "view": "hand",
+            "room": { "id": room.id, "bet": room.stake },
+            "player": { "uid": uid, "name": name },
+            "hand": hand.iter().map(card_json).collect::<Vec<_>>(),
+            "isTurn": uid == room.turn_uid,
+            "isAdmin": false,
+        });
+    }
+    serde_json::json!({
+        "type": "sam",
+        "view": "table",
+        "room": sam_room_json(room),
+    })
 }
 
 /// Handler lớp lệnh Sâm (không giữ state — mọi ván nằm trong `Games`).
@@ -322,6 +432,7 @@ impl SamHandler {
         notice: &str,
     ) -> SamOutput {
         let mut out = SamOutput::empty();
+        out.show_table = true;
         let mut lines = vec![crate::sam::room_caption(room, notice)];
         if !room.winner_uid.is_empty() {
             let winner = room.player_name(&room.winner_uid);
@@ -352,7 +463,7 @@ impl SamHandler {
 
     /// Caption bàn + hẹn giờ lượt (dùng sau khi chia bài / đánh / bỏ lượt).
     fn caption_with_turn(&self, room: &SamRoom, notice: &str) -> SamOutput {
-        let mut out = SamOutput::text(crate::sam::room_caption(room, notice));
+        let mut out = SamOutput::table(crate::sam::room_caption(room, notice));
         if room.status == crate::sam::RoomStatus::Playing {
             if let Some(deadline) = room.turn_deadline_ms {
                 out.effects.push(SamEffect::ScheduleTurn {
@@ -455,7 +566,7 @@ impl SamHandler {
                                         clean_name(&input.name, &input.uid)
                                     )
                                 };
-                                let mut out = SamOutput::text(crate::sam::room_caption(
+                                let mut out = SamOutput::table(crate::sam::room_caption(
                                     &room, &notice,
                                 ));
                                 // Gửi lại bài riêng cho người vừa vào (nếu đã có bài).
@@ -471,7 +582,7 @@ impl SamHandler {
                     }
                     crate::sam::RoomStatus::Playing => {
                         if room.is_player(&input.uid) {
-                            return SamOutput::text(crate::sam::room_caption(
+                            return SamOutput::table(crate::sam::room_caption(
                                 &room,
                                 "✅ Bạn đang ở trong ván Sâm này.",
                             ));
@@ -495,7 +606,7 @@ impl SamHandler {
                 .create(&input.thread_id, &input.uid, &input.name, "")
             {
                 Err(_) => SamOutput::text("⚠️ Nhóm đã có bàn Sâm hoạt động."),
-                Ok(room) => SamOutput::text(crate::sam::room_caption(
+                Ok(room) => SamOutput::table(crate::sam::room_caption(
                     &room,
                     "💡 Gõ!sam go để tham gia hoặc!sam start khi đủ người.",
                 )),
@@ -529,7 +640,7 @@ impl SamHandler {
                     } else {
                         format!("✅ {} đã vào bàn.", clean_name(&input.name, &input.uid))
                     };
-                    SamOutput::text(crate::sam::room_caption(&room, &notice))
+                    SamOutput::table(crate::sam::room_caption(&room, &notice))
                 }
             };
         }
@@ -654,7 +765,7 @@ impl SamHandler {
                 Err(_) => SamOutput::text(
                     "⚠️ Cược Sâm từ 100 đến 1M xu. Ví dụ:!sam cuoc 500.",
                 ),
-                Ok(room) => SamOutput::text(crate::sam::room_caption(
+                Ok(room) => SamOutput::table(crate::sam::room_caption(
                     &room,
                     &format!("💰 Đã đặt cược Sâm: {} xu/người.", format_vi(amount)),
                 )),
@@ -664,7 +775,7 @@ impl SamHandler {
         // info / status — xem bàn.
         if matches!(action.as_str(), "info" | "status") {
             return match games.sam.get(&input.thread_id) {
-                Some(room) => SamOutput::text(crate::sam::room_caption(&room, "")),
+                Some(room) => SamOutput::table(crate::sam::room_caption(&room, "")),
                 None => SamOutput::text("⚠️ Nhóm chưa có bàn Sâm."),
             };
         }
@@ -957,6 +1068,15 @@ impl SamHandler {
                 };
                 let mut out = self.caption_with_turn(&outcome.room, &notice);
                 let room = &outcome.room;
+                // DM bài mới cho người vừa bị bot đánh hộ (JS sam.js:998-1002):
+                // tay bài của họ đã đổi nên phải biết mình vừa bị đánh lá nào.
+                // Chỉ khi bot thực sự đánh bài hộ (pass thì bài không đổi).
+                if outcome.action != "pass" && room.is_player(uid) {
+                    out.effects.push(SamEffect::SendPrivate {
+                        uid: uid.to_string(),
+                        text: crate::sam::hand_text(room, uid, false),
+                    });
+                }
                 out.effects.push(SamEffect::SendPrivate {
                     uid: room.turn_uid.clone(),
                     text: crate::sam::hand_text(room, &room.turn_uid, true),
@@ -1044,6 +1164,64 @@ mod tests {
             "{}",
             out.joined_text()
         );
+    }
+
+    #[test]
+    fn canvas_spec_table_va_hand_dung_shape_renderer() {
+        // Bàn đang chờ: handCount null (renderer vẽ "ĐANG CHỜ"), bet = stake.
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = SamHandler::new();
+        h.handle_command(&mut games, &mut wallet, input("t-spec-sam", "u1", &["go"]));
+        let room = games.sam.get("t-spec-sam").unwrap().clone();
+        let spec = sam_canvas_spec(&room, "table", "u1");
+        assert_eq!(spec["type"], "sam");
+        assert_eq!(spec["view"], "table");
+        assert_eq!(spec["room"]["bet"], 300);
+        assert_eq!(spec["room"]["waiting"], true);
+        assert!(spec["room"]["players"][0]["handCount"].is_null());
+        // Ván đã chia: mỗi người 10 lá, turnUid có người, hand đủ lá.
+        start_game(&mut games, &mut wallet, "t-spec-sam-2");
+        let room = games.sam.get("t-spec-sam-2").unwrap().clone();
+        let spec = sam_canvas_spec(&room, "table", "u1");
+        assert_eq!(spec["room"]["waiting"], false);
+        assert_eq!(spec["room"]["players"][0]["handCount"], 10);
+        assert_eq!(spec["room"]["players"][1]["handCount"], 10);
+        assert!(!spec["room"]["turnUid"].as_str().unwrap().is_empty());
+        let turn_uid = spec["room"]["turnUid"].as_str().unwrap().to_string();
+        let hand = sam_canvas_spec(&room, "hand", &turn_uid);
+        assert_eq!(hand["view"], "hand");
+        assert_eq!(hand["hand"].as_array().unwrap().len(), 10);
+        assert_eq!(hand["isTurn"], true);
+        assert_eq!(hand["hand"][0]["suit"].as_str().unwrap().len(), 1);
+        assert!(hand["hand"][0]["rank"].as_u64().unwrap() >= 3);
+    }
+
+    #[test]
+    fn start_va_timeout_danh_dau_table_va_gui_dm_ca_actor() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        start_game(&mut games, &mut wallet, "t-spec-sam-3");
+        // Lỗi (start lại khi đang chơi) không phải cập nhật bàn.
+        let mut h = SamHandler::new();
+        let err = h.handle_command(&mut games, &mut wallet, input("t-spec-sam-3", "u1", &["start"]));
+        assert!(!err.show_table);
+        // Hết giờ lượt đầu (chưa có bộ bài trên bàn nên bot đánh hộ, không pass):
+        // nhóm nhận caption bàn + DM cho CẢ người bị đánh hộ (bài mới)
+        // lẫn người kế (nhắc lượt) — hồi quy lỗi S5 (timer vứt DM).
+        let turn_uid = games.sam.get("t-spec-sam-3").unwrap().turn_uid.clone();
+        let out = h.handle_turn_timeout(&mut games, &mut wallet, "t-spec-sam-3", &turn_uid);
+        assert!(out.show_table, "timeout phải là cập nhật bàn");
+        let dms: Vec<&str> = out
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                SamEffect::SendPrivate { uid, .. } => Some(uid.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(dms.contains(&turn_uid.as_str()), "thiếu DM cho người bị đánh hộ: {dms:?}");
+        assert!(dms.len() >= 2, "phải có DM cho cả actor lẫn người kế: {dms:?}");
     }
 
     #[test]

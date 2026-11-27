@@ -635,6 +635,14 @@ pub enum CmdReply {
         text: String,
         file: std::path::PathBuf,
     },
+    /// File ảnh kèm caption + tag người đến lượt (vd card bàn Tiến Lên
+    /// kèm mention người tới lượt — JS `buildTurnMentionCaption`).
+    /// Router chuyển sang `Reply::AttachmentWithMentions`.
+    AttachmentWithMentions {
+        text: String,
+        file: std::path::PathBuf,
+        mentions: Vec<zalo::SendMention>,
+    },
     /// File voice (AAC, chuẩn voice Zalo — JS gửi qua api.sendVoice).
     /// Router chuyển sang Reply: hiện tại router map Voice → Attachment
     /// như /noi (xem router, nhánh NoiOutcome::Voice); Reply::Voice
