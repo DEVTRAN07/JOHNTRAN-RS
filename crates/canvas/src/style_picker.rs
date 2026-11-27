@@ -1,0 +1,503 @@
+//! Thẻ picker của lệnh /style — card Canvas liệt kê 6 mẫu menu + 2 mẫu tb
+//! để chọn (user chốt 2026-11-27 ~16:40: "/style sẽ ra card ... mẫu đó vào
+//! trong card").
+//!
+//! Mỗi ô xem trước là ẢNH MẪU THẬT render live bằng renderer Canvas thật
+//! trong `render.rs` (menu: `render_menu_grid`/`render_menu_styled` theo
+//! `"menuStyle"`; tb: `render_tb` theo `"tbStyle"`) — KHÔNG dùng ô
+//! placeholder vẽ primitives, KHÔNG nhúng file PNG mẫu vào repo (push-files
+//! chỉ nhận UTF-8, không đẩy được binary). Thumbnail live luôn khớp code
+//! đang chạy trên main: mẫu nào đổi renderer thì picker tự đổi theo.
+//!
+//! Mapping mẫu (xem style-spec.md):
+//! 1 = Aurora hiện tại (mặc định), 2 = Classic Modern Grid (demo 1),
+//! 3 = Aurora Cyber HUD V2 (demo 2), 4 = Frosted Glass Welcome (demo 3),
+//! 5 = Pastel Neumorphic (demo 4), 6 = Starry Night Cyber Glass (demo 5).
+//! 2 mẫu tb: 1 = Thẻ RTF Hiện Đại, 2 = Minimalist Capsule 1 dòng (mặc định).
+//! Nội dung trong thumbnail: 10 mục tổng thật của /menu (INFO 2, UTILITY 6,
+//! MUSIC 2, GAME 4, TOOLS 4, ANTI 24, GROUP 3, ADMIN 9, BOT 6, SPECIAL 4 =
+//! 64 lệnh); tb dùng ví dụ đã chốt 21:47 (Anti-Link).
+
+use serde_json::Value;
+use tiny_skia::Pixmap;
+
+use crate::render::{menu_pixmap, pixmap_to_rgba_image, tb_pixmap};
+use crate::theme::{
+    Clip, Fonts, Rgba, aurora_palette, blend_image_clipped, draw_text, draw_text_max,
+    encode_png, fill_round_rect, new_pixmap, paint_aurora_background, stroke_round_rect,
+};
+
+/// Kích thước thẻ picker (1280 rộng; cao 1216 để đủ chỗ cho thumbnail
+/// thật 6 mẫu menu + 2 mẫu tb — ô xem trước cao hơn bản placeholder cũ).
+pub const PICKER_WIDTH: u32 = 1280;
+pub const PICKER_HEIGHT: u32 = 1216;
+
+/// Tên + mô tả ngắn của 1 mẫu menu (dùng chung cho thẻ picker và text
+/// fallback khi render lỗi). `None` = số mẫu không hợp lệ.
+pub fn menu_style_meta(id: u8) -> Option<(&'static str, &'static str)> {
+    Some(match id {
+        1 => ("Aurora Cyber", "Mẫu hiện tại · mặc định"),
+        2 => ("Classic Modern Grid", "Lưới hiện đại · nền sáng"),
+        3 => ("Aurora Cyber HUD V2", "HUD cyber · lưới neon"),
+        4 => ("Frosted Glass Welcome", "Kính mờ · chào mừng"),
+        5 => ("Pastel Neumorphic", "Pastel mềm · 10 mục"),
+        6 => ("Starry Night Cyber Glass", "Đêm sao · kính cyber"),
+        _ => return None,
+    })
+}
+
+/// Tên + mô tả ngắn của 1 mẫu tb.
+pub fn tb_style_meta(id: u8) -> Option<(&'static str, &'static str)> {
+    Some(match id {
+        1 => ("Thẻ RTF Hiện Đại", "Thẻ nhiều tầng · hẹn thu hồi 8s"),
+        2 => ("Minimalist Capsule", "1 dòng phẳng · siêu gọn"),
+        _ => return None,
+    })
+}
+
+/// Số mẫu menu hợp lệ (1..=6), sai → mặc định 1 (Aurora hiện tại).
+pub fn clamp_menu_style(v: u8) -> u8 {
+    if (1..=6).contains(&v) {
+        v
+    } else {
+        1
+    }
+}
+
+/// Số mẫu tb hợp lệ (1..=2), sai → mặc định 2 (Minimalist Capsule).
+pub fn clamp_tb_style(v: u8) -> u8 {
+    if (1..=2).contains(&v) {
+        v
+    } else {
+        2
+    }
+}
+
+fn spec_u8(spec: &Value, key: &str, default: u8) -> u8 {
+    spec.get(key)
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u8)
+        .unwrap_or(default)
+}
+
+fn spec_str<'a>(spec: &'a Value, key: &str) -> &'a str {
+    spec.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+fn hex(hex: &str, a: f32) -> Rgba {
+    Rgba::from_hex(hex, a)
+}
+
+/// 10 nhóm thật của /menu (y hệt spec render mẫu menu-style-*.png và
+/// `menu_groups()` trong router): INFO 2, UTILITY 6, MUSIC 2, GAME 4,
+/// TOOLS 4, ANTI 24, GROUP 3, ADMIN 9, BOT 6, SPECIAL 4 = 64 lệnh.
+fn menu_groups_json() -> Value {
+    serde_json::json!([
+        {"name":"Info","usage":"2 lệnh","category":"Thông tin tài khoản & hướng dẫn","slug":"info"},
+        {"name":"Utility","usage":"6 lệnh","category":"Tiện ích dùng chung cho mọi người","slug":"public"},
+        {"name":"Music","usage":"2 lệnh","category":"Tìm kiếm và nghe nhạc","slug":"music"},
+        {"name":"Game","usage":"4 lệnh","category":"Trò chơi giải trí","slug":"game"},
+        {"name":"Tools","usage":"4 lệnh","category":"Tự động hóa tác vụ","slug":"tools"},
+        {"name":"Anti","usage":"24 lệnh","category":"Bảo vệ nhóm và chống spam","slug":"anti"},
+        {"name":"Group","usage":"3 lệnh","category":"Quản lý thành viên và tin nhắn","slug":"manager"},
+        {"name":"Admin","usage":"9 lệnh","category":"Lệnh dành cho quản trị viên","slug":"admin"},
+        {"name":"Bot","usage":"6 lệnh","category":"Theo dõi và điều khiển hoạt động bot","slug":"bot"},
+        {"name":"Special","usage":"4 lệnh","category":"Các lệnh đặc biệt, không hiển thị công khai","slug":"hidden"}
+    ])
+}
+
+/// Spec menu đầy đủ để render thumbnail live của mẫu `style_id`.
+fn menu_thumb_spec(style_id: u8) -> Value {
+    serde_json::json!({
+        "type": "menu",
+        "theme": "Aurora Cyber",
+        "requesterName": "JOHNTRAN",
+        "requesterAvatarPath": "",
+        "botVersion": "4.0.0",
+        "prefix": "/",
+        "page": 1,
+        "commands": menu_groups_json(),
+        "totalCommands": 64,
+        "menuStyle": style_id,
+    })
+}
+
+/// Spec tb đầy đủ để render thumbnail live của mẫu `style_id` — nội dung
+/// ví dụ đã chốt 21:47 (Anti-Link bật thành công).
+fn tb_thumb_spec(style_id: u8) -> Value {
+    if style_id == 1 {
+        serde_json::json!({
+            "type": "tb",
+            "tbStyle": 1,
+            "title": "THÔNG BÁO HỆ THỐNG",
+            "text": "✓ Đã bật thành công chế độ Anti-Link cho nhóm!",
+            "requesterName": "JOHNTRAN",
+        })
+    } else {
+        serde_json::json!({
+            "type": "tb",
+            "tbStyle": 2,
+            "title": "THÔNG BÁO HỆ THỐNG",
+            "text": "[ ✅ THÀNH CÔNG ] Đã bật chế độ Anti-Link.",
+            "requesterName": "JOHNTRAN",
+        })
+    }
+}
+
+/// Resize vừa khung (contain): giữ tỉ lệ ảnh gốc, thu nhỏ vừa w×h,
+/// căn giữa trên nền trong suốt (phần thừa là nền ô picker, không cắt ảnh).
+fn fit_image(img: &image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
+    let (iw, ih) = img.dimensions();
+    if iw == 0 || ih == 0 {
+        return image::RgbaImage::new(w.max(1), h.max(1));
+    }
+    let scale = (w as f32 / iw as f32).min(h as f32 / ih as f32);
+    let nw = ((iw as f32 * scale).round() as u32).max(1);
+    let nh = ((ih as f32 * scale).round() as u32).max(1);
+    let resized = image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle);
+    let mut out = image::RgbaImage::new(w, h);
+    let dx = (w - nw) / 2;
+    let dy = (h - nh) / 2;
+    image::imageops::overlay(&mut out, &resized, dx as i64, dy as i64);
+    out
+}
+
+/// Blend 1 thumbnail thật vào ô xem trước (bo góc + viền mờ).
+fn draw_thumb(pm: &mut Pixmap, img: &image::RgbaImage, x: f32, y: f32, w: f32, h: f32) {
+    let fitted = fit_image(img, w as u32, h as u32);
+    blend_image_clipped(
+        pm,
+        &fitted,
+        x as i32,
+        y as i32,
+        1.0,
+        Clip::RoundRect { x, y, w, h, r: 10.0 },
+    );
+    stroke_round_rect(pm, x, y, w, h, 10.0, hex("#1d3a55", 1.0), 1.0);
+}
+
+/// Badge "ĐANG DÙNG" góc phải trên của ô xem trước (nền accent đặc nên
+/// đọc được trên mọi thumbnail).
+fn draw_selected_badge(pm: &mut Pixmap, fonts: &Fonts, x: f32, y: f32, w: f32) {
+    let pal = aurora_palette();
+    let bw = 138.0;
+    let bx = x + w - 12.0 - bw;
+    fill_round_rect(pm, bx, y + 20.0, bw, 28.0, 14.0, pal.accent);
+    draw_text(
+        pm,
+        fonts,
+        "JT-Bold",
+        "ĐANG DÙNG",
+        bx + bw / 2.0,
+        y + 40.0,
+        15.0,
+        hex("#04101f", 1.0),
+        "center",
+    );
+}
+
+/// Vẽ 1 ô mẫu menu trong picker: thumbnail thật + số + tên + mô tả + badge.
+fn draw_menu_tile(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    id: u8,
+    x: f32,
+    y: f32,
+    selected: bool,
+) {
+    let pal = aurora_palette();
+    let w = 384.0;
+    let h = 330.0;
+    fill_round_rect(pm, x, y, w, h, 16.0, hex("#0d2036", 0.92));
+    if selected {
+        stroke_round_rect(pm, x, y, w, h, 16.0, pal.accent, 3.0);
+    } else {
+        stroke_round_rect(pm, x, y, w, h, 16.0, hex("#1d3a55", 1.0), 1.5);
+    }
+    // Thumbnail thật: render live mẫu menu này (750x527) rồi fit vào ô.
+    let thumb = pixmap_to_rgba_image(&menu_pixmap(&menu_thumb_spec(id)));
+    draw_thumb(pm, &thumb, x + 12.0, y + 12.0, w - 24.0, 232.0);
+    if selected {
+        draw_selected_badge(pm, fonts, x, y, w);
+    }
+    let (name, desc) = menu_style_meta(id).unwrap_or(("?", "?"));
+    draw_text_max(
+        pm,
+        fonts,
+        "JT-Bold",
+        &format!("{id} · {name}"),
+        x + 16.0,
+        y + 272.0,
+        21.0,
+        pal.ink,
+        "left",
+        Some(w - 32.0),
+    );
+    draw_text_max(
+        pm,
+        fonts,
+        "JT-Regular",
+        desc,
+        x + 16.0,
+        y + 300.0,
+        15.0,
+        pal.mute,
+        "left",
+        Some(w - 32.0),
+    );
+}
+
+/// Vẽ 1 ô mẫu tb trong picker: thumbnail thật + số + tên + mô tả + badge.
+fn draw_tb_tile(pm: &mut Pixmap, fonts: &Fonts, id: u8, x: f32, y: f32, selected: bool) {
+    let pal = aurora_palette();
+    let w = 592.0;
+    let h = 270.0;
+    fill_round_rect(pm, x, y, w, h, 16.0, hex("#0d2036", 0.92));
+    if selected {
+        stroke_round_rect(pm, x, y, w, h, 16.0, pal.accent, 3.0);
+    } else {
+        stroke_round_rect(pm, x, y, w, h, 16.0, hex("#1d3a55", 1.0), 1.5);
+    }
+    // Thumbnail thật: render live mẫu tb này rồi fit vào ô.
+    let thumb = pixmap_to_rgba_image(&tb_pixmap(&tb_thumb_spec(id)));
+    draw_thumb(pm, &thumb, x + 12.0, y + 12.0, w - 24.0, 190.0);
+    if selected {
+        draw_selected_badge(pm, fonts, x, y, w);
+    }
+    let (name, desc) = tb_style_meta(id).unwrap_or(("?", "?"));
+    draw_text(
+        pm,
+        fonts,
+        "JT-Bold",
+        &format!("{id} · {name}"),
+        x + 16.0,
+        y + 232.0,
+        20.0,
+        pal.ink,
+        "left",
+    );
+    draw_text(
+        pm,
+        fonts,
+        "JT-Regular",
+        desc,
+        x + 16.0,
+        y + 258.0,
+        14.0,
+        pal.mute,
+        "left",
+    );
+}
+
+/// Vẽ thẻ picker /style từ spec JSON:
+/// `{ "type": "style-picker", "menuStyle": 1-6, "tbStyle": 1-2,
+///    "notice": "..." }` — số ngoài khoảng → về mặc định (1 / 2).
+pub fn render_style_picker(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let pal = aurora_palette();
+    let w = PICKER_WIDTH;
+    let h = PICKER_HEIGHT;
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+
+    let menu_style = clamp_menu_style(spec_u8(spec, "menuStyle", 1));
+    let tb_style = clamp_tb_style(spec_u8(spec, "tbStyle", 2));
+    let notice = spec_str(spec, "notice");
+
+    // Header.
+    draw_text(
+        &mut pm,
+        &fonts,
+        "JT-Bold",
+        "JOHNTRAN · CHỌN STYLE",
+        40.0,
+        64.0,
+        34.0,
+        pal.ink,
+        "left",
+    );
+    draw_text(
+        &mut pm,
+        &fonts,
+        "JT-Regular",
+        "6 mẫu menu + 2 mẫu thông báo · chọn theo nhóm · chỉ QTV Bot và Admin đổi được",
+        40.0,
+        100.0,
+        19.0,
+        pal.mute,
+        "left",
+    );
+
+    // Mục MENU: lưới 3 cột x 2 hàng (ô 384x330).
+    draw_text(
+        &mut pm,
+        &fonts,
+        "JT-Bold",
+        "MENU — 6 MẪU",
+        40.0,
+        150.0,
+        22.0,
+        pal.accent,
+        "left",
+    );
+    draw_text(
+        &mut pm,
+        &fonts,
+        "JT-Regular",
+        "/style menu [1-6 | random | next | reset]",
+        1240.0,
+        150.0,
+        17.0,
+        pal.mute,
+        "right",
+    );
+    for (i, id) in (1u8..=6).enumerate() {
+        let col = (i % 3) as f32;
+        let row = (i / 3) as f32;
+        draw_menu_tile(
+            &mut pm,
+            &fonts,
+            id,
+            40.0 + col * (384.0 + 24.0),
+            170.0 + row * (330.0 + 20.0),
+            id == menu_style,
+        );
+    }
+
+    // Mục THÔNG BÁO: 2 ô cạnh nhau (ô 592x270).
+    draw_text(
+        &mut pm,
+        &fonts,
+        "JT-Bold",
+        "THÔNG BÁO — 2 MẪU",
+        40.0,
+        880.0,
+        22.0,
+        pal.accent,
+        "left",
+    );
+    draw_text(
+        &mut pm,
+        &fonts,
+        "JT-Regular",
+        "/style tb [1 | 2]",
+        1240.0,
+        880.0,
+        17.0,
+        pal.mute,
+        "right",
+    );
+    for (i, id) in (1u8..=2).enumerate() {
+        draw_tb_tile(
+            &mut pm,
+            &fonts,
+            id,
+            40.0 + i as f32 * (592.0 + 16.0),
+            900.0,
+            id == tb_style,
+        );
+    }
+
+    // Footer: notice (sau khi đổi xong) hoặc hướng dẫn ngắn.
+    let footer = if notice.is_empty() {
+        "Gõ /style menu <số> để đổi mẫu menu, /style tb <số> để đổi mẫu thông báo.".to_string()
+    } else {
+        notice.to_string()
+    };
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        "JT-Bold",
+        &footer,
+        640.0,
+        1196.0,
+        18.0,
+        if notice.is_empty() { pal.mute } else { pal.green },
+        "center",
+        Some(1200.0),
+    );
+    pm
+}
+
+/// Vẽ thẻ picker rồi encode PNG — đường gọi từ lệnh /style (không qua
+/// `canvas::render_png`/`render.rs`: render.rs do worker canvas giữ).
+pub fn render_style_picker_png(spec: &Value) -> Result<Vec<u8>, String> {
+    let pm = render_style_picker(spec);
+    encode_png(&pm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn meta_du_6_menu_2_tb() {
+        for id in 1u8..=6 {
+            assert!(menu_style_meta(id).is_some(), "thiếu meta menu {id}");
+        }
+        assert!(menu_style_meta(0).is_none());
+        assert!(menu_style_meta(7).is_none());
+        assert_eq!(menu_style_meta(1).unwrap().0, "Aurora Cyber");
+        assert_eq!(menu_style_meta(5).unwrap().1, "Pastel mềm · 10 mục");
+        assert_eq!(menu_style_meta(6).unwrap().0, "Starry Night Cyber Glass");
+        assert_eq!(tb_style_meta(1).unwrap().0, "Thẻ RTF Hiện Đại");
+        assert_eq!(tb_style_meta(2).unwrap().0, "Minimalist Capsule");
+        assert!(tb_style_meta(3).is_none());
+    }
+
+    #[test]
+    fn clamp_ve_mac_dinh_khi_sai() {
+        assert_eq!(clamp_menu_style(3), 3);
+        assert_eq!(clamp_menu_style(0), 1);
+        assert_eq!(clamp_menu_style(9), 1);
+        assert_eq!(clamp_tb_style(1), 1);
+        assert_eq!(clamp_tb_style(0), 2);
+        assert_eq!(clamp_tb_style(5), 2);
+    }
+
+    #[test]
+    fn live_thumbs_render_du_6_menu_2_tb() {
+        // Đường thumbnail live: mỗi mẫu menu + tb đều render được qua
+        // dispatch (đúng renderer thật, không phải ảnh placeholder).
+        for id in 1u8..=6 {
+            let png = crate::render::dispatch(&menu_thumb_spec(id))
+                .unwrap_or_else(|e| panic!("menu thumb {id} render lỗi: {e}"));
+            assert_eq!(&png[0..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+            assert!(png.len() > 10_000, "menu thumb {id} quá nhỏ: {}", png.len());
+        }
+        for id in 1u8..=2 {
+            let png = crate::render::dispatch(&tb_thumb_spec(id))
+                .unwrap_or_else(|e| panic!("tb thumb {id} render lỗi: {e}"));
+            assert!(png.len() > 5_000, "tb thumb {id} quá nhỏ: {}", png.len());
+        }
+    }
+
+    #[test]
+    fn render_picker_ra_png_khong_loi() {
+        let spec = json!({
+            "type": "style-picker",
+            "menuStyle": 3,
+            "tbStyle": 1,
+            "notice": "✅ Đã chọn Aurora Cyber HUD V2 làm mẫu menu.",
+        });
+        let png = render_style_picker_png(&spec).expect("picker phải render được PNG");
+        // PNG signature + kích thước thật (không phải ảnh rỗng).
+        assert_eq!(&png[0..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        assert!(png.len() > 10_000, "PNG picker quá nhỏ: {}", png.len());
+        let pm = render_style_picker(&spec);
+        assert_eq!(pm.width(), PICKER_WIDTH);
+        assert_eq!(pm.height(), PICKER_HEIGHT);
+    }
+
+    #[test]
+    fn render_picker_mac_dinh_khi_spec_thieu() {
+        let spec = json!({ "type": "style-picker" });
+        let png = render_style_picker_png(&spec).expect("spec thiếu field vẫn render được");
+        assert!(png.len() > 10_000);
+        // Số ngoài khoảng → clamp về mặc định, vẫn render được.
+        let spec = json!({ "type": "style-picker", "menuStyle": 99, "tbStyle": 7 });
+        let png = render_style_picker_png(&spec).expect("số ngoài khoảng vẫn render được");
+        assert!(png.len() > 10_000);
+    }
+}

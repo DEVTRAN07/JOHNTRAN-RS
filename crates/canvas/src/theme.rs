@@ -487,14 +487,18 @@ impl Clip {
         match *self {
             Clip::None => true,
             Clip::Circle { cx, cy, r } => (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r,
-            Clip::RoundRect { x, y, w, h, r } => {
-                if x < x || x >= x + w || y < y || y >= y + h {
+            Clip::RoundRect { x: rx, y: ry, w, h, r } => {
+                // Tên field (rx/ry) khác tên điểm (x/y): bản cũ bind field
+                // thành x/y nên so sánh luôn sai và contains() trả false
+                // với mọi pixel — ảnh blend bằng RoundRect (media-card,
+                // thumbnail picker) không hiện gì cả.
+                if x < rx || x >= rx + w || y < ry || y >= ry + h {
                     return false;
                 }
                 let rr = r.min(w / 2.0).min(h / 2.0).max(0.0);
-                let cx = (x - x).clamp(rr, w - rr);
-                let cy = (y - y).clamp(rr, h - rr);
-                (x - (x + cx)) * (x - (x + cx)) + (y - (y + cy)) * (y - (y + cy)) <= rr * rr
+                let cx = (x - rx).clamp(rr, w - rr);
+                let cy = (y - ry).clamp(rr, h - rr);
+                (x - (rx + cx)) * (x - (rx + cx)) + (y - (ry + cy)) * (y - (ry + cy)) <= rr * rr
             }
         }
     }
@@ -1643,5 +1647,37 @@ mod tests {
             None => std::env::remove_var("THEME_DIR"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clip_round_rect_blend_duoc_anh_vao_trong() {
+        // Hồi quy: bản cũ bind field RoundRect thành x/y (che tên điểm)
+        // nên contains() trả false với mọi pixel — blend_image_clipped
+        // với RoundRect không vẽ gì cả (media-card / thumbnail picker
+        // trống trơn dù có ảnh).
+        let mut pm = new_pixmap(40, 40);
+        let img = image::RgbaImage::from_pixel(20, 20, image::Rgba([255, 0, 0, 255]));
+        blend_image_clipped(
+            &mut pm,
+            &img,
+            10,
+            10,
+            1.0,
+            Clip::RoundRect {
+                x: 10.0,
+                y: 10.0,
+                w: 20.0,
+                h: 20.0,
+                r: 4.0,
+            },
+        );
+        // Tâm vùng blend phải đỏ (ảnh đã vào); góc ngoài bo tròn phải
+        // giữ nguyên (đen, chưa vẽ).
+        let center = pm.pixel(20, 20).expect("pixel giữa");
+        assert_eq!((center.red(), center.green(), center.blue()), (255, 0, 0));
+        let corner = pm.pixel(10, 10).expect("pixel góc");
+        assert_eq!((corner.red(), corner.green(), corner.blue()), (0, 0, 0));
+        let outside = pm.pixel(0, 0).expect("pixel ngoài");
+        assert_eq!((outside.red(), outside.green(), outside.blue()), (0, 0, 0));
     }
 }

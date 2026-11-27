@@ -249,6 +249,15 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         "menu" | "menu_grid" => render_menu_grid(spec),
         // Thẻ folder: 1 danh mục (menu.js renderFolderCard).
         "menu-folder" | "menu_folder" => render_folder_card(spec),
+        // Thẻ thông báo (tb) của /style: 1 = Thẻ RTF Hiện Đại (đa tầng,
+        // tự hủy 8s), 2 = Minimalist Capsule (1 dòng, mặc định).
+        "tb" | "notification" | "tb-card" | "tb_card" => render_tb(spec),
+        // Thẻ picker /style — 6 mẫu menu + 2 mẫu tb, ảnh mẫu thật live.
+        // (Lệnh /style gọi style_picker::render_style_picker_png trực
+        // tiếp; arm này để canvas-render bin và test vẽ được picker.)
+        "style-picker" | "style_picker" => {
+            return crate::style_picker::render_style_picker_png(spec);
+        }
         // Thẻ Bảo vệ nhóm cho /anti trần (ảnh mẫu: lưới toggle 2 cột).
         "anti-panel" | "anti_panel" => render_anti_panel(spec),
         // Thẻ VIP (vip.js renderVipCard).
@@ -704,6 +713,23 @@ fn pixmap_to_rgba(pm: &Pixmap) -> image::RgbaImage {
     image::RgbaImage::from_raw(w, h, raw).unwrap_or_else(|| image::RgbaImage::new(w, h))
 }
 
+/// Pixmap menu (style theo `"menuStyle"` trong spec) — picker /style vẽ
+/// thumbnail live từ renderer thật, không dùng ảnh PNG mẫu.
+pub(crate) fn menu_pixmap(spec: &Value) -> Pixmap {
+    render_menu_grid(spec)
+}
+
+/// Pixmap thẻ tb (theo `"tbStyle"`) — picker /style vẽ thumbnail live.
+pub(crate) fn tb_pixmap(spec: &Value) -> Pixmap {
+    render_tb(spec)
+}
+
+/// Pixmap → RgbaImage (dùng chung với render_media_gif) để picker
+/// resize/blend thumbnail.
+pub(crate) fn pixmap_to_rgba_image(pm: &Pixmap) -> image::RgbaImage {
+    pixmap_to_rgba(pm)
+}
+
 /// Writer gom bytes vào Vec dùng chung — GifEncoder của crate image
 /// không có into_inner nên không lấy lại được buffer sau khi encode.
 struct SharedVec(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
@@ -1100,6 +1126,12 @@ fn hcm_clock() -> String {
 ///         commands: [{ name, usage: "N lệnh", category: desc, slug }],
 ///         totalCommands }.
 fn render_menu_grid(spec: &Value) -> Pixmap {
+    // /style: mẫu khác Aurora (menuStyle 2–6) thì vẽ theo style đó;
+    // code Aurora bên dưới giữ nguyên 100%.
+    let sid = crate::menu_style::menu_style_id(spec);
+    if sid != 1 {
+        return render_menu_styled(spec, sid);
+    }
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
     let tc = pal.randomize_text(render_seed());
@@ -1355,6 +1387,1476 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
         &tc.accent,
     );
     let _ = y;
+    pm
+}
+
+// ---------------------------------------------------------------------------
+// MENU STYLES 2–6 (/style) — lớp 2: renderer vẽ 10 thẻ danh mục theo token
+// trong crate::menu_style. Style 1 (Aurora) giữ nguyên render_menu_grid.
+// Khổ chung 750x527, cùng dữ liệu nhóm/lệnh, chỉ khác cách vẽ.
+// ---------------------------------------------------------------------------
+
+use crate::menu_style::{MenuBg, MenuHeader, MenuStyle};
+
+/// 1 thẻ danh mục trong spec menu (name/usage/category/slug).
+struct MenuTile {
+    slug: String,
+    name: String,
+    usage: String,
+    category: String,
+}
+
+/// Đọc 10 nhóm + tổng lệnh từ spec — cùng logic với render_menu_grid.
+fn menu_tiles(spec: &Value) -> (Vec<MenuTile>, i64) {
+    let groups = get_arr(spec, "commands");
+    let total: i64 = {
+        let t = get_i64(spec, "totalCommands", -1);
+        if t >= 0 {
+            t
+        } else {
+            groups
+                .iter()
+                .map(|g| {
+                    get_str(g, "usage")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<i64>().ok())
+                        .unwrap_or(0)
+                })
+                .sum()
+        }
+    };
+    let tiles = groups
+        .iter()
+        .map(|g| {
+            let slug = get_str(g, "slug").unwrap_or("info").to_string();
+            let name = get_str(g, "name").unwrap_or("Info").to_string();
+            let usage = get_str(g, "usage").unwrap_or("").to_string();
+            let mut category = get_str(g, "category")
+                .unwrap_or_else(|| menu_subtitle(&slug))
+                .to_string();
+            if category.is_empty() {
+                category = menu_subtitle(&slug).to_string();
+            }
+            MenuTile {
+                slug,
+                name,
+                usage,
+                category,
+            }
+        })
+        .collect();
+    (tiles, total)
+}
+
+/// Màu nhấn của thẻ thứ idx — xoay vòng theo accent_cycle của style.
+fn style_accent(st: &MenuStyle, idx: usize) -> Rgba {
+    let n = st.accent_cycle.len().max(1);
+    let hex = st.accent_cycle.get(idx % n).copied().unwrap_or("#62dcff");
+    Rgba::from_hex(hex, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// DỮ LIỆU LỆNH THẬT — chip tag trong thẻ danh mục (demo 1) + badge vai trò
+// của folder (mẫu 3/4/5/6 hiện 10 MỤC TỔNG, không hiện lệnh riêng lẻ).
+// Trích từ COMMAND_REGISTRY (crates/commands/src/admin.rs, đã audit khớp
+// JS gốc) + nhóm menu theo menu_group_for_command; mô tả rút ngắn để vừa
+// 1 dòng. Role: 0 = mọi người, 1 = support, 2 = admin bot. Khi registry
+// đổi, cập nhật bảng này.
+// ---------------------------------------------------------------------------
+
+/// 1 lệnh trong bảng dữ liệu thật: tên (không prefix), mô tả ngắn, role.
+/// `desc` hiện không có layout nào đọc (chip chỉ dùng tên, folder chỉ dùng
+/// role) nhưng giữ lại làm tài liệu cho bảng lệnh thật.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct MenuCmd {
+    name: &'static str,
+    desc: &'static str,
+    role: u8,
+}
+
+/// Lệnh của 1 nhóm menu theo slug (sắp theo tên như collect_menu_groups).
+/// Nhóm "admin" trong menu live đếm 9 lệnh (gồm cả `menu`); registry hiện
+/// có 8 lệnh admin + lệnh /style (stylecmd.rs, role 2, chưa đăng ký
+/// registry) — /style không có trong danh sách này.
+fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
+    match slug {
+        "info" => &[
+            MenuCmd { name: "id", desc: "Lấy userId người dùng / ID nhóm", role: 0 },
+            MenuCmd { name: "card", desc: "Thẻ hồ sơ người dùng", role: 0 },
+        ],
+        "public" => &[
+            MenuCmd { name: "getavt", desc: "Lấy ảnh đại diện người dùng", role: 0 },
+            MenuCmd { name: "getlink", desc: "Lấy link từ tin nhắn reply", role: 0 },
+            MenuCmd { name: "getvd", desc: "Gửi lại bản gốc video reply", role: 0 },
+            MenuCmd { name: "infofb", desc: "Thông tin người dùng Facebook", role: 0 },
+            MenuCmd { name: "getvoice", desc: "Trích audio từ video reply", role: 0 },
+            MenuCmd { name: "tiktok", desc: "Tải video/nhạc TikTok theo link", role: 0 },
+        ],
+        "music" => &[
+            MenuCmd { name: "lyric", desc: "Xem lời bài hát", role: 0 },
+            MenuCmd { name: "scl", desc: "Tìm và tải nhạc SoundCloud", role: 0 },
+        ],
+        "game" => &[
+            MenuCmd { name: "caro", desc: "Cờ Caro 16x16: đấu AI hoặc PvP", role: 0 },
+            MenuCmd { name: "noitu", desc: "Game nối từ theo lượt trong nhóm", role: 0 },
+            MenuCmd { name: "sam", desc: "Sâm Lốc 2–4 người, 10 lá mỗi người", role: 0 },
+            MenuCmd { name: "tlmn", desc: "Tiến Lên Miền Nam 2–4 người", role: 0 },
+        ],
+        "tools" => &[
+            MenuCmd { name: "autodown", desc: "Tự động tải media từ link", role: 0 },
+            MenuCmd { name: "autosend", desc: "Tự động gửi tin 1 tiếng/lần", role: 1 },
+            MenuCmd { name: "stk", desc: "Tạo sticker từ 200 khung Discord", role: 0 },
+            MenuCmd { name: "topchat", desc: "Top thành viên nhắn nhiều nhất", role: 0 },
+        ],
+        "anti" => &[
+            MenuCmd { name: "anti", desc: "", role: 0 },
+            MenuCmd { name: "anticard", desc: "", role: 0 },
+            MenuCmd { name: "antidoodle", desc: "", role: 0 },
+            MenuCmd { name: "antifile", desc: "", role: 0 },
+            MenuCmd { name: "antigif", desc: "", role: 0 },
+            MenuCmd { name: "antiinvite", desc: "", role: 0 },
+            MenuCmd { name: "antijoin", desc: "", role: 0 },
+            MenuCmd { name: "antilink", desc: "", role: 0 },
+            MenuCmd { name: "antilocation", desc: "", role: 0 },
+            MenuCmd { name: "antinude", desc: "", role: 0 },
+            MenuCmd { name: "antiother", desc: "", role: 0 },
+            MenuCmd { name: "antiphoto", desc: "", role: 0 },
+            MenuCmd { name: "antiqr", desc: "", role: 0 },
+            MenuCmd { name: "antireaction", desc: "", role: 0 },
+            MenuCmd { name: "antirecall", desc: "", role: 0 },
+            MenuCmd { name: "antisex", desc: "", role: 0 },
+            MenuCmd { name: "antispam", desc: "", role: 0 },
+            MenuCmd { name: "antistk", desc: "", role: 0 },
+            MenuCmd { name: "antistklag", desc: "", role: 0 },
+            MenuCmd { name: "antitaghide", desc: "", role: 0 },
+            MenuCmd { name: "antivideo", desc: "", role: 0 },
+            MenuCmd { name: "antivoice", desc: "", role: 0 },
+            MenuCmd { name: "antiword", desc: "", role: 0 },
+            MenuCmd { name: "autokick", desc: "", role: 1 },
+        ],
+        "manager" => &[
+            MenuCmd { name: "adduser", desc: "Thêm người vào nhóm bằng ID/SĐT", role: 2 },
+            MenuCmd { name: "delmsg", desc: "Xóa tin nhắn gần nhất của thành viên", role: 0 },
+            MenuCmd { name: "welcome", desc: "Quản lý lời chào thành viên mới", role: 2 },
+        ],
+        "admin" => &[
+            MenuCmd { name: "adc", desc: "Áp dụng code hoặc tải code lên", role: 2 },
+            MenuCmd { name: "admin", desc: "Quản lý admin và support của bot", role: 2 },
+            MenuCmd { name: "menu", desc: "Hiển thị danh mục chức năng dạng Card", role: 0 },
+            MenuCmd { name: "reloadconfig", desc: "Tải lại config", role: 2 },
+            MenuCmd { name: "restart", desc: "Khởi động lại bot", role: 2 },
+            MenuCmd { name: "spam", desc: "Spam tin nhắn có tag người dùng", role: 2 },
+            MenuCmd { name: "spamsticker", desc: "Spam sticker hiệu ứng màn hình", role: 2 },
+            MenuCmd { name: "theme", desc: "Chọn ảnh nền Aurora cho Canvas", role: 2 },
+            MenuCmd { name: "update", desc: "Lấy code mới từ GitHub và restart", role: 2 },
+        ],
+        "bot" => &[
+            MenuCmd { name: "bot", desc: "Bật/tắt bot theo nhóm", role: 2 },
+            MenuCmd { name: "cmd", desc: "Quản lý lệnh theo cấu trúc menu mới", role: 2 },
+            MenuCmd { name: "events", desc: "Bật/tắt sự kiện tự động", role: 2 },
+            MenuCmd { name: "jobs", desc: "Theo dõi queue và worker", role: 1 },
+            MenuCmd { name: "stats", desc: "Thống kê hoạt động bot và cache", role: 0 },
+            MenuCmd { name: "status", desc: "Bảng trạng thái bot và thiết bị", role: 0 },
+        ],
+        "hidden" => &[
+            MenuCmd { name: "girl", desc: "Xem ảnh ngẫu nhiên", role: 0 },
+            MenuCmd { name: "hon", desc: "Hôn người bạn tag", role: 0 },
+            MenuCmd { name: "noi", desc: "Đọc văn bản thành giọng nói", role: 0 },
+            MenuCmd { name: "vdgirl", desc: "Xem video ngẫu nhiên", role: 0 },
+        ],
+        _ => &[],
+    }
+}
+
+/// Vai trò hiển thị của 1 folder = vai trò của lệnh đầu nhóm (sắp theo
+/// tên như collect_menu_groups): folder nào có lệnh đầu là QTV BOT thì
+/// badge QTV BOT, còn lại USER/TRỢ LÝ. Dùng cho badge folder ở mẫu 3/4/5/6
+/// (10 mục tổng, không hiện lệnh riêng lẻ).
+fn folder_role(slug: &str) -> u8 {
+    menu_cmds_for(slug).first().map(|c| c.role).unwrap_or(0)
+}
+
+/// Nhãn badge vai trò của lệnh (như demo: QTV / Admin / User).
+fn role_label(role: u8) -> &'static str {
+    match role {
+        2 => "QTV BOT",
+        1 => "TRỢ LÝ",
+        _ => "USER",
+    }
+}
+
+/// Vẽ pill badge vai trò, cạnh phải kết thúc tại `right_x`.
+/// `fill` = nền đặc; `outline` = chỉ viền + chữ màu (nền trong suốt).
+fn draw_role_badge(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    label: &str,
+    right_x: f32,
+    y: f32,
+    h: f32,
+    fill: Option<Rgba>,
+    fg: Rgba,
+    outline: Option<Rgba>,
+) {
+    let tw = measure_text(fonts, label, s(9.0), true);
+    let pw = tw + s(14.0);
+    let px = right_x - pw;
+    if let Some(bg) = fill {
+        fill_rounded_rect(pm, px, y, pw, h, h / 2.0, &bg);
+    }
+    if let Some(oc) = outline {
+        stroke_rounded_rect(pm, px, y, pw, h, h / 2.0, &oc, s(1.0));
+    }
+    draw_text_centered(pm, fonts, label, px + pw / 2.0, y + h / 2.0 + s(3.5), s(9.0), true, &fg);
+}
+
+/// Vẽ pill badge vai trò, cạnh trái bắt đầu tại `x`.
+fn draw_role_badge_left(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    label: &str,
+    x: f32,
+    y: f32,
+    h: f32,
+    fill: Option<Rgba>,
+    fg: Rgba,
+    outline: Option<Rgba>,
+) {
+    let tw = measure_text(fonts, label, s(9.0), true);
+    let pw = tw + s(14.0);
+    if let Some(bg) = fill {
+        fill_rounded_rect(pm, x, y, pw, h, h / 2.0, &bg);
+    }
+    if let Some(oc) = outline {
+        stroke_rounded_rect(pm, x, y, pw, h, h / 2.0, &oc, s(1.0));
+    }
+    draw_text_centered(pm, fonts, label, x + pw / 2.0, y + h / 2.0 + s(3.5), s(9.0), true, &fg);
+}
+
+/// Giờ + ngày HCM "HH:MM DD/MM/YYYY" (sidebar demo 5).
+fn hcm_datetime() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + 7 * 3600;
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (h, m) = (tod / 3600, (tod / 60) % 60);
+    // Civil from days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{h:02}:{m:02} {d:02}/{mo:02}/{y}")
+}
+
+/// Vẽ nền theo mẫu.
+fn menu_paint_bg(pm: &mut Pixmap, st: &MenuStyle, w: u32, h: u32) {
+    let wf = w as f32;
+    let hf = h as f32;
+    match st.bg {
+        MenuBg::Aurora => {
+            paint_aurora_background_opts(
+                pm,
+                w,
+                h,
+                &BgOptions {
+                    veil_alpha: [0.025, 0.04, 0.055],
+                    vignette_alpha: 0.055,
+                    aurora_strength: 0.22,
+                    ..Default::default()
+                },
+            );
+        }
+        MenuBg::Navy => {
+            fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#0a1122", 1.0));
+            radial_glow(pm, wf * 0.15, hf * 0.10, wf * 0.50, Rgba::from_hex("#2b6cff", 0.20));
+            radial_glow(pm, wf * 0.85, hf * 0.90, wf * 0.50, Rgba::from_hex("#7a5cff", 0.16));
+        }
+        MenuBg::Hud => {
+            // Nền ảnh tối kiểu demo 2: không có ảnh photo thật trên máy
+            // nên vẽ nền tối + quầng ấm ở giữa-phải (gợi ảnh) + quầng
+            // lạnh góc trên-trái + tối viền để chữ nổi.
+            fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#070a13", 1.0));
+            radial_glow(pm, wf * 0.62, hf * 0.48, wf * 0.42, Rgba::from_hex("#6b4a2f", 0.42));
+            radial_glow(pm, wf * 0.30, hf * 0.30, wf * 0.36, Rgba::from_hex("#2b3a5c", 0.45));
+            radial_glow(pm, wf * 0.85, hf * 0.85, wf * 0.30, Rgba::from_hex("#1d2f55", 0.35));
+            linear_gradient_rect(
+                pm,
+                0.0,
+                0.0,
+                wf,
+                hf,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                hf,
+                &[
+                    (0.0, Rgba::from_hex("#05070d", 0.55)),
+                    (0.25, Rgba::from_hex("#05070d", 0.05)),
+                    (0.75, Rgba::from_hex("#05070d", 0.05)),
+                    (1.0, Rgba::from_hex("#05070d", 0.60)),
+                ],
+            );
+        }
+        MenuBg::Frost => {
+            if active_theme_photo().is_some() {
+                paint_aurora_background_opts(
+                    pm,
+                    w,
+                    h,
+                    &BgOptions {
+                        veil_alpha: [0.02, 0.03, 0.04],
+                        vignette_alpha: 0.03,
+                        aurora_strength: 0.10,
+                        ..Default::default()
+                    },
+                );
+            } else {
+                // Chưa có ảnh nền: gradient pastel hồng → lavender.
+                linear_gradient_rect(
+                    pm,
+                    0.0,
+                    0.0,
+                    wf,
+                    hf,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    hf,
+                    &[
+                        (0.0, Rgba::from_hex("#f6dfe0", 1.0)),
+                        (0.55, Rgba::from_hex("#efe3ee", 1.0)),
+                        (1.0, Rgba::from_hex("#dde8f7", 1.0)),
+                    ],
+                );
+            }
+            // Voan trắng làm mờ toàn cảnh → hiệu ứng kính mờ.
+            linear_gradient_rect(
+                pm,
+                0.0,
+                0.0,
+                wf,
+                hf,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                hf,
+                &[
+                    (0.0, Rgba(255, 255, 255, 0.30)),
+                    (1.0, Rgba(255, 255, 255, 0.22)),
+                ],
+            );
+        }
+        MenuBg::Pastel => {
+            linear_gradient_rect(
+                pm,
+                0.0,
+                0.0,
+                wf,
+                hf,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                hf,
+                &[
+                    (0.0, Rgba::from_hex("#fbe9e7", 1.0)),
+                    (0.5, Rgba::from_hex("#f3e9f2", 1.0)),
+                    (1.0, Rgba::from_hex("#e3ecf7", 1.0)),
+                ],
+            );
+            radial_glow(pm, wf * 0.12, hf * 0.12, wf * 0.40, Rgba::from_hex("#ffcdd2", 0.55));
+            radial_glow(pm, wf * 0.88, hf * 0.85, wf * 0.40, Rgba::from_hex("#bbdefb", 0.55));
+        }
+        MenuBg::Starry => {
+            linear_gradient_rect(
+                pm,
+                0.0,
+                0.0,
+                wf,
+                hf,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                hf,
+                &[
+                    (0.0, Rgba::from_hex("#170b38", 1.0)),
+                    (1.0, Rgba::from_hex("#070412", 1.0)),
+                ],
+            );
+            radial_glow(pm, wf * 0.15, hf * 0.10, wf * 0.50, Rgba::from_hex("#7a5cff", 0.30));
+            radial_glow(pm, wf * 0.85, hf * 0.90, wf * 0.45, Rgba::from_hex("#2b6cff", 0.25));
+            menu_stars(pm, wf, hf, 130, 0x9e3779b9);
+        }
+    }
+}
+
+/// Sao xác định (seed cố định → mẫu render ổn định, không nhấp nháy mỗi lần).
+fn menu_stars(pm: &mut Pixmap, w: f32, h: f32, count: usize, seed: u32) {
+    let mut x = if seed == 0 { 0x2545f491 } else { seed };
+    for _ in 0..count {
+        x ^= x.wrapping_shl(13);
+        x ^= x.wrapping_shr(17);
+        x ^= x.wrapping_shl(5);
+        let sx = (x % (w as u32).max(1)) as f32;
+        let sy = ((x >> 8) % (h as u32).max(1)) as f32;
+        let r = 0.6 + ((x >> 16) % 10) as f32 / 10.0;
+        let a = (0.25 + ((x >> 24) % 60) as f32 / 100.0).min(0.85);
+        fill_circle(pm, sx, sy, r, &Rgba(255, 255, 255, a));
+    }
+}
+
+/// Vẽ 1 pill header (nền tối, chữ màu), neo trái tại `x`; trả về x sau pill.
+fn draw_header_pill(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    label: &str,
+    x: f32,
+    y: f32,
+    fg: Rgba,
+    bg: Rgba,
+    outline: Option<Rgba>,
+) -> f32 {
+    let h = s(18.0);
+    let pw = measure_text(fonts, label, s(9.5), true) + s(16.0);
+    fill_rounded_rect(pm, x, y, pw, h, h / 2.0, &bg);
+    if let Some(oc) = outline {
+        stroke_rounded_rect(pm, x, y, pw, h, h / 2.0, &oc, s(1.0));
+    }
+    draw_text_centered(pm, fonts, label, x + pw / 2.0, y + h / 2.0 + s(3.5), s(9.5), true, &fg);
+    x + pw + s(8.0)
+}
+
+/// Header lớn kiểu demo 2: "DANH SÁCH LỆNH" to + số lệnh vàng +
+/// pill AURORA CORE / Prefix / vai trò / JOHNTRAN-RS + pill trang +
+/// "HOẠT ĐỘNG" + dòng phụ. Đọc total/page/totalPages/prefix/role từ spec.
+fn menu_header_big(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    spec: &Value,
+    st: &MenuStyle,
+    pad: f32,
+    y: f32,
+) -> f32 {
+    let total = get_i64(spec, "totalCommands", 64);
+    let folders = get_arr(spec, "commands").len();
+    let prefix = get_str(spec, "prefix").unwrap_or("/");
+    let role = match get_str(spec, "requesterRole").unwrap_or("user") {
+        "owner" => "CHỦ NHÂN",
+        "admin" => "QTV BOT",
+        "support" => "TRỢ LÝ",
+        _ => "USER",
+    };
+    draw_text(
+        pm,
+        fonts,
+        "DANH SÁCH MỤC",
+        pad,
+        y + s(28.0),
+        s(30.0),
+        true,
+        &st.ink,
+    );
+    let gold = Rgba::from_hex("#ffd166", 1.0);
+    let big = format!("{folders}");
+    let bw = measure_text(fonts, &big, s(30.0), true);
+    let lw = measure_text(fonts, "MỤC", s(13.0), true);
+    draw_text(
+        pm,
+        fonts,
+        &big,
+        750.0 - pad - bw - lw - s(6.0),
+        y + s(28.0),
+        s(30.0),
+        true,
+        &gold,
+    );
+    draw_text(
+        pm,
+        fonts,
+        "MỤC",
+        750.0 - pad - lw,
+        y + s(28.0),
+        s(13.0),
+        true,
+        &gold,
+    );
+    // Hàng pill: AURORA CORE / Prefix / vai trò / JOHNTRAN-RS.
+    let pill_bg = Rgba::from_hex("#ffffff", 0.07);
+    let pill_line = Rgba::from_hex("#ffffff", 0.10);
+    let cyan = Rgba::from_hex("#62dcff", 1.0);
+    let pill_fg = Rgba::from_hex("#dfeaff", 1.0);
+    let mut px = pad;
+    px = draw_header_pill(pm, fonts, "AURORA CORE", px, y + s(40.0), cyan, pill_bg, Some(pill_line));
+    px = draw_header_pill(
+        pm,
+        fonts,
+        &format!("Prefix: {prefix}"),
+        px,
+        y + s(40.0),
+        pill_fg,
+        pill_bg,
+        Some(pill_line),
+    );
+    px = draw_header_pill(pm, fonts, role, px, y + s(40.0), pill_fg, pill_bg, Some(pill_line));
+    draw_header_pill(pm, fonts, "JOHNTRAN-RS", px, y + s(40.0), cyan, pill_bg, Some(pill_line));
+    // Phải: chỉ còn chấm xanh + HOẠT ĐỘNG. Chỉ có 1 /menu duy nhất —
+    // không có "TRANG 01/06": 6 mẫu là 6 kiểu hiển thị của cùng 1 menu.
+    let act = "● HOẠT ĐỘNG";
+    let aw = measure_text(fonts, act, s(9.5), true);
+    draw_text(
+        pm,
+        fonts,
+        act,
+        750.0 - pad - aw,
+        y + s(52.5),
+        s(9.5),
+        true,
+        &Rgba::from_hex("#3ddc97", 1.0),
+    );
+    // Dòng phụ như demo — nội dung là 10 mục tổng, không phải danh sách lệnh.
+    let sub = format!("{folders} danh mục · {total} lệnh — nhập trực tiếp lệnh để dùng");
+    draw_text(
+        pm,
+        fonts,
+        &sub,
+        pad,
+        y + s(72.0),
+        s(10.5),
+        false,
+        &st.mute,
+    );
+    y + s(84.0)
+}
+
+/// Tiêu đề mục kiểu demo 2: vạch dọc cyan + "DANH MỤC <TÊN>".
+fn menu_section_title(pm: &mut Pixmap, fonts: &Fonts, title: &str, pad: f32, y: f32) -> f32 {
+    fill_rounded_rect(
+        pm,
+        pad,
+        y,
+        s(4.0),
+        s(16.0),
+        s(2.0),
+        &Rgba::from_hex("#62dcff", 1.0),
+    );
+    draw_text(
+        pm,
+        fonts,
+        title,
+        pad + s(12.0),
+        y + s(13.0),
+        s(12.0),
+        true,
+        &Rgba::from_hex("#f4f9ff", 1.0),
+    );
+    y + s(26.0)
+}
+
+/// Header "WELCOME" căn giữa kiểu demo 3.
+/// Header WELCOME kiểu demo 3: chữ "WELCOME" khổng lồ góc trái, dưới là
+/// "JOHNTRAN-RS" nhỏ. Demo 3 KHÔNG có
+/// dòng phụ dưới tiêu đề và KHÔNG có thanh footer dưới cùng.
+fn menu_header_welcome(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    _spec: &Value,
+    st: &MenuStyle,
+    pad: f32,
+    y: f32,
+) -> f32 {
+    draw_text(
+        pm,
+        fonts,
+        "WELCOME",
+        pad,
+        y + s(44.0),
+        s(46.0),
+        true,
+        &st.ink,
+    );
+    // "JOHNTRAN-RS" nhỏ dưới WELCOME.
+    draw_text(
+        pm,
+        fonts,
+        "JOHNTRAN-RS",
+        pad,
+        y + s(62.0),
+        s(11.0),
+        true,
+        &Rgba::from_hex("#2f5b66", 0.9),
+    );
+    y + s(74.0)
+}
+
+/// Header Pastel kiểu demo 4: tên người gọi lớn góc trái, dưới là
+/// "JOHNTRAN-RS" nhỏ.
+fn menu_header_pastel(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    spec: &Value,
+    st: &MenuStyle,
+    pad: f32,
+    y: f32,
+) -> f32 {
+    let name = get_str(spec, "requesterName").unwrap_or("JOHNTRAN");
+    draw_text(
+        pm,
+        fonts,
+        name,
+        pad,
+        y + s(38.0),
+        s(34.0),
+        true,
+        &st.ink,
+    );
+    draw_text(
+        pm,
+        fonts,
+        "JOHNTRAN-RS",
+        pad,
+        y + s(56.0),
+        s(11.0),
+        true,
+        &Rgba::from_hex("#7a7f8a", 1.0),
+    );
+    y + s(68.0)
+}
+
+/// Header kiểu demo 1 (Classic Modern Grid): "JOHNTRAN-RS" trái,
+/// dòng "— BẢNG CHỌN 10 DANH MỤC CHỨC NĂNG —" giữa, "PREFIX / · v4.0.0" phải,
+/// dải màu trên cùng như demo.
+fn menu_header_demo1(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    st: &MenuStyle,
+    pad: f32,
+    y: f32,
+) -> f32 {
+    let mid = "— BẢNG CHỌN 10 DANH MỤC CHỨC NĂNG —";
+    // Chỉ có 1 /menu duy nhất — không có "/menu [số]".
+    let hint = "PREFIX / · v4.0.0";
+    let hint_w = measure_text(fonts, hint, s(10.0), false);
+    draw_text(pm, fonts, "JOHNTRAN-RS", pad, y + s(14.0), s(11.0), true, &st.ink);
+    draw_text_centered(
+        pm,
+        fonts,
+        mid,
+        750.0 / 2.0,
+        y + s(14.0),
+        s(11.0),
+        true,
+        &st.ink,
+    );
+    draw_text(
+        pm,
+        fonts,
+        hint,
+        750.0 - pad - hint_w,
+        y + s(14.0),
+        s(10.0),
+        false,
+        &st.mute,
+    );
+    // Dải màu trên cùng của thẻ (như demo 1): 1 đường 3px.
+    fill_rect(pm, pad, y + s(24.0), 750.0 - pad * 2.0, s(3.0), Rgba::from_hex("#7c6cff", 1.0));
+    y + s(36.0)
+}
+
+/// Lưới 3 cột kiểu demo 1: thẻ danh mục có số, icon, tên, mô tả,
+/// CHIP TAG lệnh (3 lệnh đầu của nhóm) và chân thẻ "menu: slug".
+/// Chỉ có 1 /menu duy nhất — không có "menu 1/2/3" nên không ghi "hoặc: menu n".
+fn menu_layout_classic(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    tiles: &[MenuTile],
+    st: &MenuStyle,
+    pad: f32,
+    y: f32,
+) {
+    let cols = 3usize;
+    let gap = st.gap;
+    let card_w = (750.0 - 2.0 * pad - (cols as f32 - 1.0) * gap) / cols as f32;
+    let card_h = st.card_h;
+    for (i, t) in tiles.iter().enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let x = pad + col as f32 * (card_w + gap);
+        let gy = y + row as f32 * (card_h + gap);
+        let ac = style_accent(st, i);
+        fill_rounded_rect(pm, x, gy, card_w, card_h, st.radius, &st.tile);
+        stroke_rounded_rect(pm, x, gy, card_w, card_h, st.radius, &st.tile_stroke, s(1.0));
+        // Dải màu trên cùng của thẻ.
+        fill_rounded_rect(pm, x, gy, card_w, s(3.0), s(1.5), &ac);
+        // Số thứ tự + icon danh mục + pill số lệnh góc phải.
+        let num = format!("{:02}", i + 1);
+        draw_text(pm, fonts, &num, x + s(14.0), gy + s(22.0), s(13.0), true, &ac);
+        draw_category_icon(
+            pm,
+            menu_icon_slug(&t.slug),
+            x + s(46.0),
+            gy + s(18.0),
+            s(20.0),
+        );
+        let pill = t.usage.to_uppercase();
+        let pw = measure_text(fonts, &pill, s(9.0), true) + s(12.0);
+        let px = x + card_w - s(14.0) - pw;
+        fill_rounded_rect(pm, px, gy + s(10.0), pw, s(16.0), s(8.0), &ac.a(0.16));
+        draw_text_centered(pm, fonts, &pill, px + pw / 2.0, gy + s(21.0), s(9.0), true, &ac);
+        // Tên + mô tả.
+        draw_text(
+            pm,
+            fonts,
+            &t.name.to_uppercase(),
+            x + s(14.0),
+            gy + s(44.0),
+            s(13.0),
+            true,
+            &st.ink,
+        );
+        draw_text_max(
+            pm,
+            fonts,
+            &t.category,
+            x + s(14.0),
+            gy + s(60.0),
+            card_w - s(28.0),
+            s(10.5),
+            false,
+            &st.mute,
+        );
+        // Chip tag: 3 lệnh đầu của nhóm (dữ liệu thật).
+        let cmds = menu_cmds_for(&t.slug);
+        let mut cx = x + s(14.0);
+        let cy = gy + s(72.0);
+        for cmd in cmds.iter().take(3) {
+            let tw = measure_text(fonts, cmd.name, s(9.0), true);
+            let cw2 = tw + s(12.0);
+            if cx + cw2 > x + card_w - s(14.0) {
+                break;
+            }
+            fill_rounded_rect(pm, cx, cy, cw2, s(16.0), s(8.0), &ac.a(0.14));
+            draw_text_centered(pm, fonts, cmd.name, cx + cw2 / 2.0, cy + s(11.0), s(9.0), true, &ac);
+            cx += cw2 + s(5.0);
+        }
+        // Chân thẻ như demo 1.
+        draw_text(
+            pm,
+            fonts,
+            &format!("menu: {}", t.slug),
+            x + s(14.0),
+            gy + card_h - s(6.0),
+            s(8.5),
+            false,
+            &st.mute,
+        );
+    }
+}
+
+/// Màu badge vai trò (badge nền đặc): QTV BOT cam, TRỢ LÝ cyan, USER xanh lá.
+fn badge_colors(role: u8) -> (Option<Rgba>, Rgba, Option<Rgba>) {
+    match role {
+        2 => (
+            Some(Rgba::from_hex("#ff9f43", 1.0)),
+            Rgba::from_hex("#1a1206", 1.0),
+            None,
+        ),
+        1 => (
+            Some(Rgba::from_hex("#62dcff", 1.0)),
+            Rgba::from_hex("#06222c", 1.0),
+            None,
+        ),
+        _ => (
+            Some(Rgba::from_hex("#3ddc97", 1.0)),
+            Rgba::from_hex("#062b1a", 1.0),
+            None,
+        ),
+    }
+}
+
+/// TRANG DANH SÁCH MỤC kiểu demo 2: 2 cột × 5 hàng folder — icon danh mục,
+/// tên folder + pill số lệnh, mô tả, số #01 vàng góc phải, badge vai trò
+/// dưới phải. 10 folder nên hàng thấp hơn bản lệnh cũ (68 thay vì 108).
+fn menu_layout_hud_folders(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    tiles: &[MenuTile],
+    st: &MenuStyle,
+    pad: f32,
+    y: f32,
+) {
+    let cols = 2usize;
+    let gap = st.gap;
+    let card_w = (750.0 - 2.0 * pad - gap) / cols as f32;
+    let card_h = st.card_h;
+    for (i, t) in tiles.iter().enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let x = pad + col as f32 * (card_w + gap);
+        let gy = y + row as f32 * (card_h + gap);
+        let ac = style_accent(st, i);
+        fill_rounded_rect(pm, x, gy, card_w, card_h, st.radius, &st.tile);
+        stroke_rounded_rect(pm, x, gy, card_w, card_h, st.radius, &st.tile_stroke, s(1.0));
+        // Icon danh mục (tự vẽ chip nền như demo 1).
+        draw_category_icon(
+            pm,
+            menu_icon_slug(&t.slug),
+            x + s(31.0),
+            gy + s(31.0),
+            s(34.0),
+        );
+        // Tên folder + pill số lệnh.
+        let tx = x + s(60.0);
+        let name = t.name.to_uppercase();
+        draw_text(pm, fonts, &name, tx, gy + s(28.0), s(13.0), true, &st.ink);
+        let pill = t.usage.to_uppercase();
+        let nw = measure_text(fonts, &name, s(13.0), true);
+        let pw = measure_text(fonts, &pill, s(9.0), true) + s(12.0);
+        let px = tx + nw + s(8.0);
+        fill_rounded_rect(pm, px, gy + s(17.0), pw, s(16.0), s(8.0), &ac.a(0.16));
+        draw_text_centered(pm, fonts, &pill, px + pw / 2.0, gy + s(28.0), s(9.0), true, &ac);
+        // Mô tả.
+        draw_text_max(
+            pm,
+            fonts,
+            &t.category,
+            tx,
+            gy + s(46.0),
+            card_w - s(150.0),
+            s(10.5),
+            false,
+            &st.mute,
+        );
+        // Số #01 vàng góc phải trên (như demo 2).
+        let num = format!("#{:02}", i + 1);
+        draw_text_right(
+            pm,
+            fonts,
+            &num,
+            x + card_w - s(14.0),
+            gy + s(24.0),
+            s(11.0),
+            true,
+            &Rgba::from_hex("#ffd166", 1.0),
+        );
+        // Badge vai trò dưới phải.
+        let role = folder_role(&t.slug);
+        let (fill, fg, outline) = badge_colors(role);
+        draw_role_badge(
+            pm,
+            fonts,
+            role_label(role),
+            x + card_w - s(14.0),
+            gy + card_h - s(28.0),
+            s(18.0),
+            fill,
+            fg,
+            outline,
+        );
+    }
+}
+
+/// Lưới 4 cột Ô FOLDER kiểu demo 3/4: tên folder + pill số lệnh, mô tả
+/// 2 dòng, badge vai trò dưới trái. `shadow` = bóng mềm dưới thẻ (Pastel);
+/// `badge_outline` = badge viền đỏ/xanh (Pastel) thay vì badge nền đặc
+/// (Frosted). 10 folder → 3 hàng (4+4+2); demo không có số thứ tự góc phải.
+fn menu_layout_folder_grid(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    tiles: &[MenuTile],
+    st: &MenuStyle,
+    pad: f32,
+    y: f32,
+    shadow: bool,
+    badge_outline: bool,
+) {
+    let cols = 4usize;
+    let gap = st.gap;
+    let card_w = (750.0 - 2.0 * pad - (cols as f32 - 1.0) * gap) / cols as f32;
+    let card_h = st.card_h;
+    for (i, t) in tiles.iter().enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let x = pad + col as f32 * (card_w + gap);
+        let gy = y + row as f32 * (card_h + gap);
+        let ac = style_accent(st, i);
+        if shadow {
+            fill_rounded_rect(
+                pm,
+                x,
+                gy + s(3.0),
+                card_w,
+                card_h,
+                st.radius,
+                &Rgba::from_hex("#d9c9d9", 0.55),
+            );
+        }
+        fill_rounded_rect(pm, x, gy, card_w, card_h, st.radius, &st.tile);
+        stroke_rounded_rect(pm, x, gy, card_w, card_h, st.radius, &st.tile_stroke, s(1.0));
+        // Tên folder + pill số lệnh (demo không có số thứ tự góc phải).
+        let name = t.name.to_uppercase();
+        draw_text(
+            pm,
+            fonts,
+            &name,
+            x + s(12.0),
+            gy + s(24.0),
+            s(13.0),
+            true,
+            &st.ink,
+        );
+        let pill = t.usage.to_uppercase();
+        let nw = measure_text(fonts, &name, s(13.0), true);
+        let pw = measure_text(fonts, &pill, s(9.0), true) + s(12.0);
+        let px = x + s(12.0) + nw + s(6.0);
+        fill_rounded_rect(pm, px, gy + s(13.0), pw, s(16.0), s(8.0), &ac.a(0.16));
+        draw_text_centered(pm, fonts, &pill, px + pw / 2.0, gy + s(24.0), s(9.0), true, &ac);
+        // Mô tả 2 dòng.
+        let lines = wrap_text_lines(fonts, &t.category, s(10.5), false, card_w - s(24.0));
+        for (li, ln) in lines.iter().take(2).enumerate() {
+            draw_text(
+                pm,
+                fonts,
+                ln,
+                x + s(12.0),
+                gy + s(42.0) + li as f32 * s(14.0),
+                s(10.5),
+                false,
+                &st.mute,
+            );
+        }
+        // Badge vai trò dưới trái.
+        let role = folder_role(&t.slug);
+        let label = role_label(role);
+        if badge_outline {
+            let (fg, oc) = if role == 0 {
+                (
+                    Rgba::from_hex("#4a7ddb", 1.0),
+                    Rgba::from_hex("#4a7ddb", 1.0),
+                )
+            } else {
+                (
+                    Rgba::from_hex("#e5484d", 1.0),
+                    Rgba::from_hex("#e5484d", 1.0),
+                )
+            };
+            draw_role_badge_left(
+                pm,
+                fonts,
+                label,
+                x + s(12.0),
+                gy + card_h - s(28.0),
+                s(18.0),
+                None,
+                fg,
+                Some(oc),
+            );
+        } else {
+            let (fill, fg, outline) = badge_colors(role);
+            draw_role_badge_left(
+                pm,
+                fonts,
+                label,
+                x + s(12.0),
+                gy + card_h - s(28.0),
+                s(18.0),
+                fill,
+                fg,
+                outline,
+            );
+        }
+    }
+}
+
+/// Kiểu demo 5: sidebar trái (avatar + tên + UID + ngày giờ +
+/// "DANH SÁCH LỆNH 64" + panel TRẠNG THÁI NHÓM) + danh sách
+/// 10 folder thật bên phải (vạch nhấn trái + tên + pill số lệnh + mô tả
+/// + #N + badge vai trò). Anti mặc định TẮT hết (cờ mặc định false) nên
+/// 24 chấm đều đỏ; khi nhóm bật tính năng nào, chấm đó xanh.
+/// Nhãn rút gọn cho panel anti mẫu 6: bỏ tiền tố "anti", viết hoa
+/// ("antilink" → "LINK", "anti" → "ANTI", "autokick" → "AUTOKICK").
+fn anti_short_label(name: &str) -> String {
+    let short = name.strip_prefix("anti").unwrap_or(name);
+    if short.is_empty() {
+        "ANTI".to_string()
+    } else {
+        short.to_ascii_uppercase()
+    }
+}
+
+fn menu_layout_starry(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    spec: &Value,
+    tiles: &[MenuTile],
+    total: i64,
+    st: &MenuStyle,
+) {
+    let w = 750.0f32;
+    let h = 527.0f32;
+    let side_w = 208.0f32;
+    let side_x = s(12.0);
+    // Panel sidebar.
+    fill_rounded_rect(
+        pm,
+        side_x,
+        s(12.0),
+        side_w,
+        h - s(24.0),
+        s(16.0),
+        &Rgba::from_hex("#1a1033", 0.85),
+    );
+    stroke_rounded_rect(
+        pm,
+        side_x,
+        s(12.0),
+        side_w,
+        h - s(24.0),
+        s(16.0),
+        &Rgba::from_hex("#b69cff", 0.25),
+        s(1.0),
+    );
+    let cx = side_x + side_w / 2.0;
+    // Thương hiệu + avatar + tên người gọi + UID + ngày giờ.
+    draw_text_centered(
+        pm,
+        fonts,
+        "JOHNTRAN-RS",
+        cx,
+        s(28.0),
+        s(11.0),
+        true,
+        &style_accent(st, 2),
+    );
+    let name = get_str(spec, "requesterName").unwrap_or("Người dùng");
+    let avatar = get_str(spec, "requesterAvatarPath");
+    draw_avatar(pm, fonts, cx, s(70.0), s(64.0), name, avatar);
+    draw_text_centered(pm, fonts, name, cx, s(124.0), s(14.0), true, &st.ink);
+    let uid = get_str(spec, "requesterUid").unwrap_or("");
+    if !uid.is_empty() {
+        draw_text_centered(
+            pm,
+            fonts,
+            &format!("UID {uid}"),
+            cx,
+            s(140.0),
+            s(9.0),
+            false,
+            &st.mute,
+        );
+    }
+    draw_text_centered(
+        pm,
+        fonts,
+        &hcm_datetime(),
+        cx,
+        s(156.0),
+        s(9.5),
+        false,
+        &st.mute,
+    );
+    hline(pm, side_x + s(16.0), side_x + side_w - s(16.0), s(170.0));
+    // "DANH SÁCH LỆNH" + số lệnh lớn.
+    draw_text_centered(
+        pm,
+        fonts,
+        "DANH SÁCH LỆNH",
+        cx,
+        s(188.0),
+        s(10.0),
+        true,
+        &st.ink,
+    );
+    draw_text_centered(
+        pm,
+        fonts,
+        &format!("{total}"),
+        cx,
+        s(224.0),
+        s(30.0),
+        true,
+        &style_accent(st, 2),
+    );
+    // Không ghi "1/6": chỉ có 1 /menu duy nhất, 6 mẫu là 6 kiểu hiển thị.
+    hline(pm, side_x + s(16.0), side_x + side_w - s(16.0), s(256.0));
+    // Panel TRẠNG THÁI NHÓM: đủ 24 lệnh ANTI thật, 2 cột × 12 hàng.
+    draw_text(
+        pm,
+        fonts,
+        "TRẠNG THÁI NHÓM",
+        side_x + s(16.0),
+        s(274.0),
+        s(10.0),
+        true,
+        &st.ink,
+    );
+    let anti = menu_cmds_for("anti");
+    let dot_on = Rgba::from_hex("#3ddc97", 1.0);
+    let dot_off = Rgba::from_hex("#ff5c5c", 1.0);
+    for (i, cmd) in anti.iter().enumerate() {
+        let label = anti_short_label(cmd.name);
+        let col = i % 2;
+        let row = i / 2;
+        let ax = side_x + s(16.0) + col as f32 * s(92.0);
+        let ay = s(288.0) + row as f32 * s(16.0);
+        // Mặc định tắt hết → chấm đỏ.
+        fill_circle(pm, ax + s(4.0), ay + s(3.5), s(3.0), &dot_off);
+        let _ = dot_on;
+        draw_text(pm, fonts, &label, ax + s(12.0), ay + s(7.5), s(8.0), true, &st.mute);
+    }
+    // Version dưới sidebar.
+    let version = version_display(get_str(spec, "botVersion").unwrap_or("4.0.0"));
+    draw_text_centered(
+        pm,
+        fonts,
+        &format!("PREFIX / · {version}"),
+        cx,
+        h - s(28.0),
+        s(9.0),
+        true,
+        &style_accent(st, 2),
+    );
+    // Danh sách phải: tiêu đề + đồng hồ + 10 hàng folder thật.
+    let lx = side_x + side_w + s(16.0);
+    let lw = w - s(12.0) - lx;
+    draw_text(
+        pm,
+        fonts,
+        "DANH SÁCH MỤC",
+        lx,
+        s(38.0),
+        s(13.0),
+        true,
+        &st.ink,
+    );
+    let clock = hcm_clock();
+    let cw = measure_text(fonts, &clock, s(13.0), false);
+    draw_text(
+        pm,
+        fonts,
+        &clock,
+        w - s(12.0) - cw,
+        s(38.0),
+        s(13.0),
+        false,
+        &st.ink,
+    );
+    let row_h = st.card_h;
+    let y = s(50.0);
+    for (i, t) in tiles.iter().enumerate() {
+        let gy = y + i as f32 * (row_h + st.gap);
+        let ac = style_accent(st, i);
+        fill_rounded_rect(pm, lx, gy, lw, row_h, st.radius, &st.tile);
+        stroke_rounded_rect(
+            pm,
+            lx,
+            gy,
+            lw,
+            row_h,
+            st.radius,
+            &st.tile_stroke,
+            s(1.0),
+        );
+        // Vạch nhấn trái.
+        fill_rounded_rect(pm, lx, gy, s(4.0), row_h, s(2.0), &ac);
+        let num = format!("#{}", i + 1);
+        draw_text(
+            pm,
+            fonts,
+            &num,
+            lx + s(16.0),
+            gy + s(26.0),
+            s(12.0),
+            true,
+            &ac,
+        );
+        // Tên folder + pill số lệnh.
+        let name = t.name.to_uppercase();
+        let nx = lx + s(52.0);
+        draw_text(pm, fonts, &name, nx, gy + s(20.0), s(12.0), true, &st.ink);
+        let pill = t.usage.to_uppercase();
+        let nw = measure_text(fonts, &name, s(12.0), true);
+        let pw = measure_text(fonts, &pill, s(9.0), true) + s(12.0);
+        let px = nx + nw + s(8.0);
+        fill_rounded_rect(pm, px, gy + s(9.0), pw, s(15.0), s(7.5), &ac.a(0.16));
+        draw_text_centered(pm, fonts, &pill, px + pw / 2.0, gy + s(20.0), s(9.0), true, &ac);
+        draw_text_max(
+            pm,
+            fonts,
+            &t.category,
+            nx,
+            gy + s(34.0),
+            lw - s(150.0),
+            s(9.5),
+            false,
+            &st.mute,
+        );
+        let role = folder_role(&t.slug);
+        let (fill, fg, outline) = badge_colors(role);
+        draw_role_badge(
+            pm,
+            fonts,
+            role_label(role),
+            lx + lw - s(12.0),
+            gy + s(12.0),
+            s(18.0),
+            fill,
+            fg,
+            outline,
+        );
+    }
+}
+
+/// Điểm vào chung cho menu style 2–6 (style 1 đã xử lý ở render_menu_grid).
+fn render_menu_styled(spec: &Value, sid: u8) -> Pixmap {
+    let fonts = Fonts::load();
+    let st = crate::menu_style::menu_style(sid);
+    let w = WIDTH;
+    let h = (w as f32 * 900.0 / 1280.0).round() as u32;
+    let mut pm = new_pixmap(w, h);
+    menu_paint_bg(&mut pm, &st, w, h);
+    let (tiles, total) = menu_tiles(spec);
+    let pad = s(24.0);
+    match st.header {
+        MenuHeader::Standard => {
+            // Demo 1: lưới danh mục có chip tag + chân thẻ; demo không có
+            // thanh footer dưới cùng nên không vẽ footer bar.
+            let mut y = s(18.0);
+            y = menu_header_demo1(&mut pm, &fonts, &st, pad, y);
+            menu_layout_classic(&mut pm, &fonts, &tiles, &st, pad, y);
+        }
+        MenuHeader::BigTitle => {
+            // Demo 2: TRANG DANH SÁCH MỤC — 10 dòng folder thật (không hiện
+            // lệnh riêng lẻ); demo không có thanh footer dưới cùng.
+            let mut y = s(18.0);
+            y = menu_header_big(&mut pm, &fonts, spec, &st, pad, y);
+            y = menu_section_title(&mut pm, &fonts, "10 DANH MỤC CHỨC NĂNG", pad, y);
+            menu_layout_hud_folders(&mut pm, &fonts, &tiles, &st, pad, y);
+            draw_text(
+                &mut pm,
+                &fonts,
+                "Nhập /<tên lệnh> để dùng · /menu để xem tất cả danh mục",
+                pad,
+                h as f32 - s(12.0),
+                s(10.0),
+                false,
+                &st.mute,
+            );
+        }
+        MenuHeader::Welcome => {
+            // Demo 3: WELCOME + lưới 4 cột 10 Ô FOLDER thật; demo không có
+            // thanh footer dưới cùng.
+            let mut y = s(16.0);
+            y = menu_header_welcome(&mut pm, &fonts, spec, &st, pad, y);
+            menu_layout_folder_grid(&mut pm, &fonts, &tiles, &st, pad, y, false, false);
+        }
+        MenuHeader::Light => {
+            // Demo 4: tên người gọi + lưới 4 cột 10 Ô FOLDER thật; demo
+            // không có thanh footer dưới cùng.
+            let mut y = s(22.0);
+            y = menu_header_pastel(&mut pm, &fonts, spec, &st, pad, y);
+            menu_layout_folder_grid(&mut pm, &fonts, &tiles, &st, pad, y, true, true);
+        }
+        MenuHeader::Sidebar => {
+            menu_layout_starry(&mut pm, &fonts, spec, &tiles, total, &st);
+        }
+    }
+    pm
+}
+
+/// Thẻ thông báo (tb) của /style — 2 mẫu, tự thiết kế bằng code Canvas
+/// thật (xem style-spec.md: tb do tôi tự thiết kế, không dùng ảnh AI).
+/// Spec: `{ "type": "tb", "tbStyle": 1|2, "text": "...", "title": "...",
+///         "requesterName": "JOHNTRAN" }`.
+/// Thiết kế user chốt 2026-11-27 ~21:47: tb 1 = Thẻ RTF Hiện Đại (đổ
+/// màu phong phú chuẩn RTF Zalo, tiêu đề in đậm viền màu nổi bật, thân
+/// rõ ràng, chữ ký bot sang trọng, tự hủy 8s); tb 2 = Minimalist
+/// Capsule Terminal (gọn tối đa, đúng 1 dòng).
+/// Kính mờ (user 2026-11-27 ~21:42): nền thẻ BÁN TRONG SUỐT để thấy rõ
+/// theme (ảnh nền Aurora) xuyên qua thẻ. Lưu ý: máy render không có
+/// 3 ảnh theme JPG nên nền hiện là gradient dự phòng — trên máy user có
+/// ảnh thật thì hiệu ứng mờ mới thấy rõ.
+fn render_tb(spec: &Value) -> Pixmap {
+    match crate::menu_style::tb_style_id(spec) {
+        1 => render_tb_rtf(spec),
+        _ => render_tb_capsule(spec),
+    }
+}
+
+/// tb 1 — Thẻ RTF Hiện Đại: đổ màu phong phú chuẩn định dạng RTF Zalo
+/// (user chốt 2026-11-27 ~21:47): tiêu đề in đậm viền màu nổi bật,
+/// thân rõ ràng (✓ xanh + nội dung), chữ ký bot sang trọng, footer đếm
+/// ngược tự hủy 8s. Ví dụ: "THÔNG BÁO HỆ THỐNG / ✓ Đã bật thành công
+/// chế độ Anti-Link cho nhóm!".
+fn render_tb_rtf(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let pal = aurora_palette();
+    let w = WIDTH;
+    let h = 320u32;
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+
+    let text = get_str(spec, "text").unwrap_or("Bạn không có quyền dùng lệnh này.");
+    let title = get_str(spec, "title").unwrap_or("THÔNG BÁO");
+    let name = get_str(spec, "requesterName").unwrap_or("JOHNTRAN");
+    let accent = pal.accent;
+    let green = pal.green;
+    let gold = pal.gold;
+    let ink = pal.ink;
+    let mute = pal.mute;
+
+    // Lớp 1 — thẻ ngoài kính mờ (bán trong suốt, nền Aurora xuyên qua).
+    let cx0 = 28.0;
+    let cy0 = 24.0;
+    let cw = w as f32 - 56.0;
+    let ch = 272.0;
+    fill_rounded_rect(
+        &mut pm,
+        cx0,
+        cy0,
+        cw,
+        ch,
+        20.0,
+        &Rgba::from_hex("#0d2036", 0.55),
+    );
+    stroke_rounded_rect(&mut pm, cx0, cy0, cw, ch, 20.0, &accent.a(0.40), 1.5);
+
+    // Dải tiêu đề: viền màu nổi bật + icon "i" + tiêu đề in đậm.
+    fill_rounded_rect(&mut pm, 44.0, 40.0, 662.0, 48.0, 12.0, &accent.a(0.14));
+    stroke_rounded_rect(&mut pm, 44.0, 40.0, 662.0, 48.0, 12.0, &accent, 2.0);
+    fill_circle(&mut pm, 76.0, 64.0, 14.0, &accent);
+    draw_text_centered(&mut pm, &fonts, "i", 76.0, 70.0, 16.0, true, &Rgba(4, 16, 31, 1.0));
+    draw_text(&mut pm, &fonts, title, 100.0, 71.0, 20.0, true, &accent);
+    draw_text_right(&mut pm, &fonts, "JOHNTRAN-RS", 682.0, 71.0, 13.0, true, &mute);
+
+    // Lớp 2 — thân thẻ: ✓ xanh + nội dung, vạch nhấn trái màu vàng.
+    let px = 44.0;
+    let py = 104.0;
+    let pw = 662.0;
+    let ph = 76.0;
+    fill_rounded_rect(&mut pm, px, py, pw, ph, 12.0, &Rgba::from_hex("#ffffff", 0.07));
+    stroke_rounded_rect(&mut pm, px, py, pw, ph, 12.0, &Rgba(255, 255, 255, 0.10), 1.2);
+    fill_rounded_rect(&mut pm, px, py, 5.0, ph, 2.5, &gold);
+    // Tách "✓" đầu câu để tô xanh, phần còn lại màu chữ thường.
+    let (mark, rest) = match text.strip_prefix('✓') {
+        Some(r) => ("✓", r.trim_start()),
+        None => ("", text),
+    };
+    let mut tx = px + 24.0;
+    let ty = py + ph / 2.0 + 7.0;
+    if !mark.is_empty() {
+        draw_text(&mut pm, &fonts, mark, tx, ty, 20.0, true, &green);
+        tx += measure_text(&fonts, mark, 20.0, true) + 10.0;
+    }
+    let lines = wrap_text_lines(&fonts, rest, 19.0, false, px + pw - 24.0 - tx);
+    let n = lines.len().max(1) as f32;
+    let first = ty - (n - 1.0) * 13.0;
+    for (i, line) in lines.iter().enumerate() {
+        draw_text(
+            &mut pm,
+            &fonts,
+            line,
+            tx,
+            first + i as f32 * 26.0,
+            19.0,
+            false,
+            &ink,
+        );
+    }
+
+    // Tag + chữ ký bot: avatar "J" + @Tên, JOHNTRAN (màu accent) ngay dưới.
+    fill_circle(&mut pm, 62.0, 214.0, 18.0, &accent.a(0.22));
+    stroke_circle(&mut pm, 62.0, 214.0, 18.0, &accent, 1.5);
+    draw_text_centered(&mut pm, &fonts, "J", 62.0, 221.0, 18.0, true, &ink);
+    draw_text(
+        &mut pm,
+        &fonts,
+        &format!("@{name}"),
+        90.0,
+        214.0,
+        19.0,
+        true,
+        &ink,
+    );
+    draw_text(&mut pm, &fonts, "JOHNTRAN", 90.0, 236.0, 14.0, true, &accent);
+    hline(&mut pm, 56.0, 694.0, 254.0);
+
+    // Footer: đếm ngược tự hủy 8s + thanh tiến trình (đầy = còn đủ 8s
+    // lúc thẻ mới hiện; bot tự thu hồi sau 8s — nối dây sau khi chốt mẫu).
+    stroke_circle(&mut pm, 52.0, 272.0, 7.0, &mute, 1.5);
+    draw_text(&mut pm, &fonts, "Tự hủy sau 8 giây", 66.0, 277.0, 14.0, false, &mute);
+    draw_text_right(&mut pm, &fonts, "8s", 694.0, 277.0, 15.0, true, &accent);
+    fill_rounded_rect(&mut pm, 44.0, 284.0, 662.0, 6.0, 3.0, &Rgba(255, 255, 255, 0.12));
+    fill_rounded_rect(&mut pm, 44.0, 284.0, 662.0, 6.0, 3.0, &accent.a(0.90));
+    pm
+}
+
+/// tb 2 — Minimalist Capsule Terminal: gọn tối đa, đúng 1 dòng
+/// (user chốt 2026-11-27 ~21:47). Ví dụ:
+/// "[ ✅ THÀNH CÔNG ] Đã bật chế độ Anti-Link."
+/// Nhãn trạng thái trong [ ] tô xanh đậm, nội dung màu chữ thường.
+/// Giữ tag @Tên + JOHNTRAN-RS như bản 21:43 (quy tắc chung của bot).
+fn render_tb_capsule(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let pal = aurora_palette();
+    let w = WIDTH;
+    let h = 120u32;
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+
+    let text = get_str(spec, "text").unwrap_or("Bạn không có quyền dùng lệnh này.");
+    let name = get_str(spec, "requesterName").unwrap_or("JOHNTRAN");
+    let accent = pal.accent;
+    let green = pal.green;
+    let ink = pal.ink;
+    let mute = pal.mute;
+
+    // Viên nang kính mờ (bán trong suốt, nền Aurora xuyên qua).
+    fill_rounded_rect(&mut pm, 28.0, 36.0, 694.0, 48.0, 24.0, &accent.a(0.16));
+    stroke_rounded_rect(&mut pm, 28.0, 36.0, 694.0, 48.0, 24.0, &accent.a(0.70), 1.5);
+
+    // 1 dòng duy nhất: tag @Tên + "[ ... ]" xanh đậm + nội dung +
+    // JOHNTRAN-RS cuối phải.
+    let mut tx = 52.0;
+    let tag = format!("@{name}");
+    draw_text(&mut pm, &fonts, &tag, tx, 66.0, 17.0, true, &accent);
+    tx += measure_text(&fonts, &tag, 17.0, true) + 12.0;
+    let (label, rest) = match text.find(']') {
+        Some(end) if text.starts_with('[') => (&text[..=end], text[end + 1..].trim_start()),
+        _ => ("", text),
+    };
+    if !label.is_empty() {
+        draw_text(&mut pm, &fonts, label, tx, 66.0, 17.0, true, &green);
+        tx += measure_text(&fonts, label, 17.0, true) + 10.0;
+    }
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        rest,
+        tx,
+        66.0,
+        694.0 - tx - 96.0,
+        17.0,
+        false,
+        &ink,
+    );
+    draw_text_right(&mut pm, &fonts, "JOHNTRAN-RS", 694.0, 64.0, 12.0, true, &mute);
     pm
 }
 
@@ -2865,6 +4367,7 @@ fn render_stk_category(spec: &Value) -> Pixmap {
     );
     pm
 }
+
 
 /// Đang phát — JS renderNowPlaying.
 /// Spec: { title, artist, duration?, thumbnailPath?, status? }.
@@ -7690,5 +9193,24 @@ mod tests {
             pngs.iter().any(|p| p != first),
             "render cùng spec nhiều lần phải đổi màu chữ (PNG khác nhau)"
         );
+    }
+
+    /// 2 mẫu tb của /style đều render ra PNG thật; tbStyle lạ → về
+    /// mặc định 2 (Minimalist Capsule), vẫn render được.
+    #[test]
+    fn tb_hai_mau_render_ra_png() {
+        for sid in [1u8, 2] {
+            let spec = json!({
+                "type": "tb",
+                "tbStyle": sid,
+                "text": "Bạn không có quyền dùng lệnh này.",
+                "requesterName": "JOHNTRAN",
+            });
+            let png = dispatch(&spec).expect("tb");
+            assert!(png.len() > 1000, "tb style {sid} phải render ra PNG thật");
+            assert_eq!(&png[1..4], b"PNG", "tb style {sid} phải là PNG");
+        }
+        let spec = json!({"type": "tb", "tbStyle": 9, "text": "x"});
+        assert!(dispatch(&spec).is_ok(), "tbStyle lạ phải về mặc định 2");
     }
 }
