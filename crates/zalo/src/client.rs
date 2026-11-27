@@ -953,6 +953,51 @@ impl ZaloBot {
         Ok((resp.msg_id, 0))
     }
 
+    /// Như `send_styled_message_track` nhưng kèm mentions (tag người gọi):
+    /// `mention_info` + `text_properties` (màu ngẫu nhiên) gửi cùng trong
+    /// 1 tin. Dùng cho chữ riêng fallback khi render card lỗi — vừa giữ
+    /// màu ngẫu nhiên (quyết định 06:37), vừa tag thật người gọi (quy tắc
+    /// tag 2026-11-27). `mentions` rỗng thì gửi như styled thường.
+    pub async fn send_styled_message_with_mentions_track(
+        &self,
+        thread_id: &str,
+        msg: &str,
+        mentions: &[SendMention],
+        is_group: bool,
+    ) -> Result<(i64, i64), String> {
+        let style = Self::random_zalo_style();
+        let text_properties = Self::styled_text_properties(msg, style);
+        let opts = SendMessageOptions {
+            message: msg.to_string(),
+            thread_id: thread_id.to_string(),
+            thread_type: thread_type(is_group),
+            mention_info: if mentions.is_empty() {
+                None
+            } else {
+                Some(mention_info_value(mentions))
+            },
+            quote_msg_id: None,
+            quote_owner_id: None,
+            quote_cli_id: None,
+            quote_type: None,
+            quote_ts: None,
+            quote_data: None,
+            quote_ttl: None,
+            attachments: None,
+            text_properties: Some(text_properties),
+            urgency: None,
+            meta_data: None,
+            ttl: None,
+            visibility: None,
+        };
+        let resp = self
+            .api
+            .send_message_options(opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((resp.msg_id, 0))
+    }
+
     pub async fn send_attachment(
         &self,
         thread_id: &str,

@@ -56,15 +56,32 @@ pub enum Reply {
     /// gửi file đầu kèm caption, các file sau gửi tiếp trong cùng
     /// luồng (Zalo Rust chỉ nhận 1 file/tin, không gom được như
     /// `attachments: [video, audio]` của JS).
-    Attachments { text: String, files: Vec<PathBuf> },
+    /// `mentions`: như Voice — listen.rs gắn tag người gọi (caption file
+    /// đầu mang mention thật, xem tag_caller_reply).
+    Attachments {
+        text: String,
+        files: Vec<PathBuf>,
+        mentions: Vec<SendMention>,
+    },
     /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
     /// (+ upload_voice_url), không gửi như file đính kèm như trước.
-    Voice { text: String, file: PathBuf },
+    /// `mentions`: mention người gọi do listen.rs gắn (tag G1–G2, quy tắc
+    /// tag 2026-11-27) — router để rỗng, text kèm gửi qua
+    /// send_message_with_mentions (voice note tự nó không mang mention).
+    Voice {
+        text: String,
+        file: PathBuf,
+        mentions: Vec<SendMention>,
+    },
     /// Chữ riêng chưa hoà vào card (fallback text khi render card lỗi):
     /// listen.rs gửi qua textProperties với 1 màu Zalo ngẫu nhiên (1-4);
     /// Zalo từ chối thì fallback text thường. Caption đính kèm ảnh card
     /// KHÔNG dùng variant này (giữ 1 tin, text thuần — user chốt 06:37).
-    StyledText { text: String },
+    /// `mentions`: như Voice — listen.rs gắn tag người gọi.
+    StyledText {
+        text: String,
+        mentions: Vec<SendMention>,
+    },
     None,
 }
 
@@ -2293,11 +2310,20 @@ impl Router {
                             file: path,
                         }
                     }
-                    Err(_) => Reply::StyledText { text: card_text },
+                    Err(_) => Reply::StyledText {
+                        text: card_text,
+                        mentions: vec![],
+                    },
                 }
             }
-            Ok(Err(_)) => Reply::StyledText { text: card_text },
-            Err(_) => Reply::StyledText { text: card_text },
+            Ok(Err(_)) => Reply::StyledText {
+                text: card_text,
+                mentions: vec![],
+            },
+            Err(_) => Reply::StyledText {
+                text: card_text,
+                mentions: vec![],
+            },
         }
     }
 
@@ -2720,7 +2746,10 @@ impl Router {
         text.push_str(&pick_prompt());
         // Fallback khi render lưới /scl lỗi: danh sách text đứng riêng ngoài
         // card → gửi dạng styled text màu ngẫu nhiên (1 tin, không tách).
-        Reply::StyledText { text }
+        Reply::StyledText {
+            text,
+            mentions: vec![],
+        }
     }
 
     /// Thẻ hướng dẫn dùng `/scl` (JS `usage()` trong
@@ -2765,7 +2794,10 @@ impl Router {
                 schedule_cleanup(path.clone());
                 Reply::Attachment { text: fallback, file: path }
             }
-            Err(_) => Reply::StyledText { text: fallback },
+            Err(_) => Reply::StyledText {
+                text: fallback,
+                mentions: vec![],
+            },
         }
     }
 
@@ -5717,6 +5749,7 @@ async fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
             Reply::Voice {
                 text: String::new(),
                 file: path,
+                mentions: vec![],
             }
         }
         commands::media::MediaOutcome::Card { spec } => {
@@ -5757,7 +5790,11 @@ fn noi_voice_reply(mp3_path: PathBuf, text: String, converted: Result<PathBuf, S
         Ok(aac_path) => {
             schedule_cleanup(mp3_path);
             schedule_cleanup(aac_path.clone());
-            Reply::Voice { text, file: aac_path }
+            Reply::Voice {
+                text,
+                file: aac_path,
+                mentions: vec![],
+            }
         }
         Err(e) => {
             schedule_cleanup(mp3_path);
@@ -5808,7 +5845,11 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
         // Voice (AAC): giữ nguyên dạng voice để listen.rs gửi qua
         // ZaloBot::send_voice (upload_voice_url + send_voice đã có
         // trong zalo) thay vì gửi như file đính kèm.
-        commands::CmdReply::Voice { text, file } => Reply::Voice { text, file },
+        commands::CmdReply::Voice { text, file } => Reply::Voice {
+            text,
+            file,
+            mentions: vec![],
+        },
         commands::CmdReply::None => Reply::None,
     }
 }
@@ -6017,7 +6058,11 @@ fn tiktok_outcome_to_reply(outcome: commands::tiktok::TiktokOutcome) -> Reply {
                     schedule_cleanup_after(f.clone(), 180 + (i as u64) * 180);
                 }
                 let _ = temp_dir;
-                Reply::Attachments { text, files }
+                Reply::Attachments {
+                    text,
+                    files,
+                    mentions: vec![],
+                }
             }
         }
     }
@@ -7321,7 +7366,7 @@ mod tests {
             Ok(PathBuf::from("/tmp/noi-test.aac")),
         );
         assert!(
-            matches!(r, Reply::Voice { ref text, ref file }
+            matches!(r, Reply::Voice { ref text, ref file, .. }
                 if text == "xin chào" && *file == PathBuf::from("/tmp/noi-test.aac")),
             "đổi AAC được thì /noi phải trả Reply::Voice"
         );
@@ -8213,7 +8258,7 @@ mod tests {
             temp_dir: dir.clone(),
         });
         match reply {
-            Reply::Attachments { text, files } => {
+            Reply::Attachments { text, files, .. } => {
                 assert_eq!(text, caption, "caption giu nguyen");
                 assert_eq!(
                     files,

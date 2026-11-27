@@ -152,6 +152,174 @@ async fn report_attach_failure(
     }
 }
 
+/// Gắn tag @tên người gọi cho 1 Reply (quy tắc tag 2026-11-27: mọi câu
+/// trả lời của mọi lệnh đều @mention người gọi bằng mention thật qua API,
+/// không chỉ gõ chữ @Tên) + chữ JOHNTRAN đứng ngay dưới tag (quyết định
+/// 2026-11-27 ~19:00: "@Tên\nJOHNTRAN\n<nội dung>"). Dùng ở cả 3 điểm gửi
+/// (đường lệnh, music-nav, tin thường) để không sót đường nào — thay cho
+/// khối inline chỉ xử lý đường lệnh ở head (99441b4f).
+/// - Text/Attachment: prepend `"@Tên\nJOHNTRAN\n"`, mention pos 0.
+/// - TextWithMentions/AttachmentWithMentions: đã có uid người gọi thì giữ
+///   nguyên, chỉ chèn JOHNTRAN dưới dòng tag nếu chưa có; chưa có thì
+///   prepend tag + JOHNTRAN và DỜI các mention cũ theo độ dài UTF-16
+///   của `"@Tên\nJOHNTRAN\n"` — giữ đúng span mention người đến lượt
+///   (/tlmn) và người được hôn (/hon).
+/// - Voice: điền mentions (text rỗng → text = tag + JOHNTRAN, như caption
+///   rỗng của Attachment ở head); file voice tự nó không mang mention.
+/// - StyledText: điền mentions (gửi styled kèm mention, xem send_reply).
+/// - Attachments: điền mentions (caption file đầu mang tag thật).
+/// - None: giữ nguyên. Text rỗng: giữ nguyên (không có gì để tag).
+/// `display_name` rỗng thì dùng uid làm tên hiển thị (mention vẫn thật
+/// vì uid mới là thứ Zalo cần; tên chỉ là chữ hiển thị).
+fn tag_caller_reply(reply: Reply, uid_from: &str, display_name: &str) -> Reply {
+    let name = if display_name.trim().is_empty() {
+        uid_from
+    } else {
+        display_name.trim()
+    };
+    let tag = format!("@{name}");
+    let tag_len = tag.encode_utf16().count() as i64;
+    let caller = SendMention {
+        uid: uid_from.to_string(),
+        pos: 0,
+        len: tag_len,
+    };
+    // Chèn "JOHNTRAN" ngay dưới dòng tag đầu ("@Tên\nJOHNTRAN\n...").
+    // Idempotent: dòng 2 đã là JOHNTRAN, hoặc text không bắt đầu bằng
+    // tag thì trả None. Chỉ chèn khi dòng đầu đúng là tag người gọi.
+    fn insert_johntran(text: &str, tag: &str) -> Option<String> {
+        if !text.starts_with(tag) {
+            return None;
+        }
+        let mut lines = text.splitn(2, '\n');
+        let first = lines.next().unwrap_or("");
+        match lines.next() {
+            Some(r) if r == "JOHNTRAN" || r.starts_with("JOHNTRAN\n") => None,
+            Some(r) => Some(format!("{first}\nJOHNTRAN\n{r}")),
+            None => Some(format!("{text}\nJOHNTRAN")),
+        }
+    }
+    // Đảm bảo JOHNTRAN đã nằm dưới dòng tag; mention bắt đầu từ sau
+    // dòng đầu thì dời +9 ("JOHNTRAN\n", đơn vị UTF-16), mention
+    // trong dòng đầu không đổi.
+    fn ensure_johntran(
+        text: String,
+        mut mentions: Vec<SendMention>,
+        tag: &str,
+    ) -> (String, Vec<SendMention>) {
+        let Some(new_text) = insert_johntran(&text, tag) else {
+            return (text, mentions);
+        };
+        let first_len = text
+            .lines()
+            .next()
+            .map(|l| l.encode_utf16().count())
+            .unwrap_or(0) as i64;
+        let at = first_len + 1; // vị trí chèn: ngay sau "\n" dòng đầu
+        for m in mentions.iter_mut() {
+            if m.pos >= at {
+                m.pos += 9; // "JOHNTRAN\n"
+            }
+        }
+        (new_text, mentions)
+    }
+    // Prepend tag + JOHNTRAN, thêm mention người gọi, dời các mention cũ.
+    fn merge_caller(
+        text: String,
+        mut mentions: Vec<SendMention>,
+        tag: &str,
+        tag_len: i64,
+        caller: SendMention,
+        uid_from: &str,
+    ) -> (String, Vec<SendMention>) {
+        if mentions.iter().any(|m| m.uid == uid_from) {
+            return ensure_johntran(text, mentions, tag);
+        }
+        if text.starts_with(tag) {
+            // Text đã có "@Tên" ở đầu nhưng thiếu mention thật (trạng thái
+            // lệch) — chỉ thêm mention đúng span, không prepend nữa.
+            mentions.insert(0, caller);
+            return ensure_johntran(text, mentions, tag);
+        }
+        let shift = tag_len + 10; // "@Tên" + "\nJOHNTRAN\n", đơn vị UTF-16
+        for m in mentions.iter_mut() {
+            m.pos += shift;
+        }
+        mentions.insert(0, caller);
+        (format!("{tag}\nJOHNTRAN\n{text}"), mentions)
+    }
+    match reply {
+        Reply::None => Reply::None,
+        Reply::Text(msg) => {
+            if msg.trim().is_empty() {
+                Reply::Text(msg)
+            } else if msg.starts_with(&tag) {
+                Reply::Text(insert_johntran(&msg, &tag).unwrap_or(msg))
+            } else {
+                Reply::TextWithMentions {
+                    text: format!("{tag}\nJOHNTRAN\n{msg}"),
+                    mentions: vec![caller],
+                }
+            }
+        }
+        Reply::Attachment { text, file } => {
+            if text.starts_with(&tag) {
+                Reply::Attachment {
+                    text: insert_johntran(&text, &tag).unwrap_or(text),
+                    file,
+                }
+            } else {
+                let tagged = if text.trim().is_empty() {
+                    format!("{tag}\nJOHNTRAN")
+                } else {
+                    format!("{tag}\nJOHNTRAN\n{text}")
+                };
+                Reply::AttachmentWithMentions {
+                    text: tagged,
+                    file,
+                    mentions: vec![caller],
+                }
+            }
+        }
+        Reply::TextWithMentions { text, mentions } => {
+            let (text, mentions) =
+                merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
+            Reply::TextWithMentions { text, mentions }
+        }
+        Reply::AttachmentWithMentions { text, file, mentions } => {
+            let (text, mentions) =
+                merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
+            Reply::AttachmentWithMentions { text, file, mentions }
+        }
+        Reply::Voice { text, file, mentions } => {
+            if text.trim().is_empty() && !mentions.iter().any(|m| m.uid == uid_from) {
+                // /getvoice: text rỗng → chỉ gửi tin tag trần rồi voice
+                // note (như caption rỗng của Attachment ở head).
+                let mut mentions = mentions;
+                mentions.insert(0, caller);
+                Reply::Voice {
+                    text: format!("{tag}\nJOHNTRAN"),
+                    file,
+                    mentions,
+                }
+            } else {
+                let (text, mentions) =
+                    merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
+                Reply::Voice { text, file, mentions }
+            }
+        }
+        Reply::StyledText { text, mentions } => {
+            let (text, mentions) =
+                merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
+            Reply::StyledText { text, mentions }
+        }
+        Reply::Attachments { text, files, mentions } => {
+            let (text, mentions) =
+                merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
+            Reply::Attachments { text, files, mentions }
+        }
+    }
+}
 /// Gửi 1 Reply của router về đúng nhóm (dùng chung cho đường lệnh chạy
 /// trong task con và đường tin thường chạy nối tiếp trong worker).
 /// Trả về (gửi_ok, id đã gửi): id để hẹn tự thu hồi tin bot (tính năng
@@ -214,10 +382,18 @@ async fn send_reply(
         // textProperties chưa verify live — Zalo từ chối thì fallback sang
         // gửi text thường ngay trong arm này, tin vẫn tới nơi (chỉ không
         // có màu), không im lặng.
-        Reply::StyledText { text } => {
+        Reply::StyledText { text, mentions } => {
+            // Gửi styled kèm mention người gọi (đã gắn ở tag_caller_reply);
+            // Zalo từ chối (styled + mention chưa hỗ trợ) thì fallback
+            // text thường NHƯNG vẫn kèm mention thật, không mất tag.
             let styled = tokio::time::timeout(
                 Duration::from_secs(30),
-                bot.send_styled_message_track(&job.thread_id, &text, job.is_group),
+                bot.send_styled_message_with_mentions_track(
+                    &job.thread_id,
+                    &text,
+                    &mentions,
+                    job.is_group,
+                ),
             )
             .await;
             match styled {
@@ -226,7 +402,15 @@ async fn send_reply(
                     eprintln!("[send] styled text bị từ chối, fallback text thường");
                     let r = tokio::time::timeout(
                         Duration::from_secs(30),
-                        bot.send_message_track(&job.thread_id, &text, job.is_group),
+                        api_timed(
+                            "sendMessageWithMentions",
+                            bot.send_message_with_mentions_track(
+                                &job.thread_id,
+                                &text,
+                                &mentions,
+                                job.is_group,
+                            ),
+                        ),
                     )
                     .await;
                     match r {
@@ -317,7 +501,11 @@ async fn send_reply(
                 }
             }
         }
-        Reply::Attachments { text, files } => {
+        Reply::Attachments {
+            text,
+            files,
+            mentions,
+        } => {
             // /tiktok: file đầu (video) kèm caption, các file sau
             // (nhạc gốc) gửi tiếp trong cùng luồng — JS gom cả hai
             // trong 1 tin (`attachments: [video, audio]`), Zalo Rust
@@ -328,7 +516,12 @@ async fn send_reply(
             if files.is_empty() {
                 let r = tokio::time::timeout(
                     Duration::from_secs(30),
-                    bot.send_message_track(&job.thread_id, &text, job.is_group),
+                    bot.send_message_with_mentions_track(
+                        &job.thread_id,
+                        &text,
+                        &mentions,
+                        job.is_group,
+                    ),
                 )
                 .await;
                 match r {
@@ -358,13 +551,17 @@ async fn send_reply(
                     // Chỉ file đầu mang caption; file sau gửi kèm
                     // caption rỗng (send_attachment cũng dùng "").
                     let caption = if i == 0 { text.as_str() } else { "" };
+                    // Chỉ file đầu mang mention người gọi (đã gắn ở
+                    // tag_caller_reply); file sau không tag lại.
+                    let caption_mentions: &[SendMention] =
+                        if i == 0 { &mentions } else { &[] };
                     let r = tokio::time::timeout(
                         ATTACH_SEND_TIMEOUT,
                         bot.send_attachment_with_caption_track(
                             &job.thread_id,
                             &path,
                             caption,
-                            &[],
+                            caption_mentions,
                             job.is_group,
                         ),
                     )
@@ -452,15 +649,17 @@ async fn send_reply(
                 }
             }
         }
-        Reply::Voice { text, file } => {
-            // Voice note: text gửi trước như Attachment, file .aac đi qua
-            // upload + send_voice (không gửi như file đính kèm).
+        Reply::Voice { text, file, mentions } => {
+            // Voice note: text gửi trước kèm mention người gọi (đã gắn ở
+            // tag_caller_reply), file .aac đi qua upload + send_voice
+            // (không gửi như file đính kèm).
             let ok = send_voice_file(
                 bot,
                 panel,
                 &job.thread_id,
                 job.is_group,
                 &text,
+                &mentions,
                 &file.to_string_lossy(),
             )
             .await;
@@ -518,12 +717,18 @@ async fn send_voice_file(
     thread_id: &str,
     is_group: bool,
     text: &str,
+    mentions: &[SendMention],
     aac_path: &str,
 ) -> bool {
     if !text.is_empty() {
+        // Text kèm voice note gửi dạng mention thật (tag người gọi đã
+        // gắn ở tag_caller_reply); mentions rỗng thì gửi như thường.
         let r = tokio::time::timeout(
             Duration::from_secs(30),
-            api_timed("sendMessage", bot.send_message(thread_id, text, is_group)),
+            api_timed(
+                "sendMessageWithMentions",
+                bot.send_message_with_mentions_track(thread_id, text, mentions, is_group),
+            ),
         )
         .await;
         match r {
@@ -811,84 +1016,14 @@ fn spawn_thread_worker(
                         reply
                     };
                     // Gắn tag @tên người gọi cho mọi phản hồi lệnh trong
-                    // nhóm (tính năng nhánh).
+                    // nhóm (quy tắc tag 2026-11-27).
                     let reply = if job.is_group && !matches!(reply, Reply::None) {
                         let display_name = if let Some(ref name) = job.sender_name {
                             name.clone()
                         } else {
                             router2.requester_name(&job.uid_from).await
                         };
-                        let tag = format!("@{display_name}");
-                        let mention = SendMention {
-                            uid: job.uid_from.clone(),
-                            pos: 0,
-                            len: tag.encode_utf16().count() as i64,
-                        };
-                        match reply {
-                            Reply::Text(msg)
-                                if !msg.trim().is_empty() && !msg.starts_with(&tag) =>
-                            {
-                                Reply::TextWithMentions {
-                                    text: format!("{tag}\nJOHNTRAN\n{msg}"),
-                                    mentions: vec![mention],
-                                }
-                            }
-                            // Text đã mang tag người gọi ở dòng đầu (lệnh
-                            // tự gắn) — chỉ chèn JOHNTRAN dưới dòng tag,
-                            // giữ nguyên variant (không thêm mention mới).
-                            Reply::Text(msg) if msg.starts_with(&tag) => {
-                                Reply::Text(router::insert_johntran_under_tag(&msg))
-                            }
-                            Reply::Attachment { text, file } if !text.starts_with(&tag) => {
-                                let tagged = if text.trim().is_empty() {
-                                    format!("{tag}\nJOHNTRAN")
-                                } else {
-                                    format!("{tag}\nJOHNTRAN\n{text}")
-                                };
-                                Reply::AttachmentWithMentions {
-                                    text: tagged,
-                                    file,
-                                    mentions: vec![mention],
-                                }
-                            }
-                            // Caption/text đã kèm mention thật (menu, anti,
-                            // stk, game...): chèn JOHNTRAN dưới dòng tag
-                            // đầu, mention giữ nguyên vị trí (chèn sau span
-                            // tag nên pos/len không đổi) — chỉ khi mọi
-                            // mention đều nằm trong dòng đầu, tránh lệch
-                            // span ở dòng sau.
-                            Reply::TextWithMentions { text, mentions }
-                                if router::mentions_within_first_line(&text, &mentions) =>
-                            {
-                                Reply::TextWithMentions {
-                                    text: router::insert_johntran_under_tag(&text),
-                                    mentions,
-                                }
-                            }
-                            Reply::AttachmentWithMentions {
-                                text,
-                                file,
-                                mentions,
-                            } if router::mentions_within_first_line(&text, &mentions) => {
-                                Reply::AttachmentWithMentions {
-                                    text: router::insert_johntran_under_tag(&text),
-                                    file,
-                                    mentions,
-                                }
-                            }
-                            // Voice / StyledText đã có tag ở dòng đầu thì
-                            // chèn JOHNTRAN; không có tag thì giữ nguyên
-                            // (không tự thêm tag mới — việc gắn tag cho
-                            // đường này thuộc track audit tag).
-                            Reply::Voice { text, file } => Reply::Voice {
-                                text: router::insert_johntran_under_tag(&text),
-                                file,
-                            },
-                            Reply::StyledText { text } => Reply::StyledText {
-                                text: router::insert_johntran_under_tag(&text),
-                            },
-                            other => other,
-                        }
+                        tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
                         reply
                     };
@@ -961,6 +1096,19 @@ fn spawn_thread_worker(
                             &job.event_fields,
                         )
                         .await;
+                    // Gắn tag @tên người gọi như đường lệnh (chọn nhạc
+                    // bằng số/next/prev không prefix cũng là câu trả lời
+                    // của lệnh /scl — trước đây đi thẳng không tag).
+                    let reply = if job.is_group && !matches!(reply, Reply::None) {
+                        let display_name = if let Some(ref name) = job.sender_name {
+                            name.clone()
+                        } else {
+                            router2.requester_name(&job.uid_from).await
+                        };
+                        tag_caller_reply(reply, &job.uid_from, &display_name)
+                    } else {
+                        reply
+                    };
                     // First response của JS metrics: lệnh → bắt đầu gửi /
                     // gửi xong reply đầu tiên (tính từ lúc nhận event).
                     shared_metrics().record_first_response_start(
@@ -1009,6 +1157,19 @@ fn spawn_thread_worker(
                         settings.invalidate(&job.thread_id);
                     }
                     reply
+                } else {
+                    reply
+                };
+                // Gắn tag @tên người gọi như đường lệnh (nước đi game
+                // bằng tin thường + lệnh đi qua lưới retry fallback cũng
+                // là câu trả lời của lệnh — trước đây đi thẳng không tag).
+                let reply = if job.is_group && !matches!(reply, Reply::None) {
+                    let display_name = if let Some(ref name) = job.sender_name {
+                        name.clone()
+                    } else {
+                        router.requester_name(&job.uid_from).await
+                    };
+                    tag_caller_reply(reply, &job.uid_from, &display_name)
                 } else {
                     reply
                 };
@@ -4509,6 +4670,211 @@ mod tests {
         drop(guard);
         h.await.expect("task 2 phai xong sau khi nha khoa");
         assert!(done.load(Ordering::SeqCst));
+    }
+
+    // tag_caller_reply (quy tắc tag 2026-11-27): mọi Reply đều phải
+    // mang mention thật của người gọi.
+    fn caller_mention(r: &Reply) -> Vec<SendMention> {
+        match r {
+            Reply::TextWithMentions { mentions, .. }
+            | Reply::AttachmentWithMentions { mentions, .. }
+            | Reply::Voice { mentions, .. }
+            | Reply::StyledText { mentions, .. }
+            | Reply::Attachments { mentions, .. } => mentions.clone(),
+            _ => vec![],
+        }
+    }
+
+    fn reply_text(r: &Reply) -> String {
+        match r {
+            Reply::Text(t)
+            | Reply::TextWithMentions { text: t, .. }
+            | Reply::Attachment { text: t, .. }
+            | Reply::AttachmentWithMentions { text: t, .. }
+            | Reply::Voice { text: t, .. }
+            | Reply::StyledText { text: t, .. }
+            | Reply::Attachments { text: t, .. } => t.clone(),
+            Reply::None => String::new(),
+        }
+    }
+
+    #[test]
+    fn tag_text_prepends_caller_tag() {
+        let r = tag_caller_reply(Reply::Text("xin chào".to_string()), "u1", "Quang");
+        assert_eq!(reply_text(&r), "@Quang\nJOHNTRAN\nxin chào");
+        assert_eq!(
+            caller_mention(&r),
+            vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
+        );
+    }
+
+    #[test]
+    fn tag_attachments_prepends_caller_tag() {
+        // /tiktok trả Attachments (video + nhạc): caption file đầu phải
+        // mang tag + mention thật của người gọi.
+        let r = tag_caller_reply(
+            Reply::Attachments {
+                text: "cap".to_string(),
+                files: vec![PathBuf::from("v.mp4")],
+                mentions: vec![],
+            },
+            "u1",
+            "Quang",
+        );
+        assert_eq!(reply_text(&r), "@Quang\nJOHNTRAN\ncap");
+        assert_eq!(
+            caller_mention(&r),
+            vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
+        );
+    }
+
+    #[test]
+    fn tag_text_empty_and_already_tagged_stay_text() {
+        let r = tag_caller_reply(Reply::Text(String::new()), "u1", "Quang");
+        assert!(matches!(r, Reply::Text(ref t) if t.is_empty()));
+        let r = tag_caller_reply(
+            Reply::Text("@Quang\nxin chào".to_string()),
+            "u1",
+            "Quang",
+        );
+        assert_eq!(reply_text(&r), "@Quang\nJOHNTRAN\nxin chào");
+    }
+
+    #[test]
+    fn tag_attachment_empty_caption_becomes_tag_only() {
+        let r = tag_caller_reply(
+            Reply::Attachment { text: String::new(), file: PathBuf::from("/tmp/a.png") },
+            "u1",
+            "Quang",
+        );
+        assert_eq!(reply_text(&r), "@Quang\nJOHNTRAN");
+        assert_eq!(
+            caller_mention(&r),
+            vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
+        );
+    }
+
+    #[test]
+    fn tag_with_mentions_keeps_caller_when_present() {
+        // /menu, /anti đã tự tag người gọi — giữ nguyên, không tag đúp.
+        let r = tag_caller_reply(
+            Reply::AttachmentWithMentions {
+                text: "@Quang\n🛡️ Bảo vệ nhóm".to_string(),
+                file: PathBuf::from("/tmp/a.png"),
+                mentions: vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }],
+            },
+            "u1",
+            "Quang",
+        );
+        assert_eq!(reply_text(&r), "@Quang\nJOHNTRAN\n🛡️ Bảo vệ nhóm");
+        assert_eq!(caller_mention(&r).len(), 1);
+    }
+
+    #[test]
+    fn tag_johntran_not_duplicated_when_present() {
+        // Text đã có "@Tên\nJOHNTRAN" + mention người gọi thì giữ nguyên,
+        // không chèn JOHNTRAN lần nữa.
+        let r = tag_caller_reply(
+            Reply::TextWithMentions {
+                text: "@Quang\nJOHNTRAN\n🛡️ Bảo vệ nhóm".to_string(),
+                mentions: vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }],
+            },
+            "u1",
+            "Quang",
+        );
+        assert_eq!(reply_text(&r), "@Quang\nJOHNTRAN\n🛡️ Bảo vệ nhóm");
+        assert_eq!(caller_mention(&r).len(), 1);
+    }
+
+    #[test]
+    fn tag_with_mentions_merges_caller_and_shifts_turn_mention() {
+        // /tlmn: mention người đến lượt phải giữ đúng span sau khi
+        // prepend "@Quang\n" (dời theo UTF-16).
+        let caption = "BÀN 1\n\n🎯 @An — tới lượt bạn, hãy đánh bài!".to_string();
+        let turn_pos = "BÀN 1\n\n🎯 ".encode_utf16().count() as i64;
+        let r = tag_caller_reply(
+            Reply::AttachmentWithMentions {
+                text: caption,
+                file: PathBuf::from("/tmp/a.png"),
+                mentions: vec![SendMention { uid: "u2".to_string(), pos: turn_pos, len: 3 }],
+            },
+            "u1",
+            "Quang",
+        );
+        assert!(reply_text(&r).starts_with("@Quang\nJOHNTRAN\nBÀN 1"));
+        assert_eq!(
+            caller_mention(&r),
+            vec![
+                SendMention { uid: "u1".to_string(), pos: 0, len: 6 },
+                SendMention { uid: "u2".to_string(), pos: turn_pos + 16, len: 3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn tag_hon_shifts_target_mention_after_caller() {
+        // /hon: mention người được hôn ở pos 0 phải dời xuống sau tag
+        // người gọi, giữ nguyên len (UTF-16 của tên).
+        let r = tag_caller_reply(
+            Reply::AttachmentWithMentions {
+                text: "Nguyễn Văn A 𝗕𝗮𝗲 𝗰𝗵𝗼 𝗮𝗻𝗵 𝘁𝗵𝗼̛𝗺 𝗺𝗼̣̂𝘁 𝗰𝗮́𝗶 𝗻𝗲̀ 💞".to_string(),
+                file: PathBuf::from("/tmp/hon.gif"),
+                mentions: vec![SendMention { uid: "u3".to_string(), pos: 0, len: 12 }],
+            },
+            "u1",
+            "Quang",
+        );
+        assert!(reply_text(&r).starts_with("@Quang\nJOHNTRAN\nNguyễn Văn A"));
+        assert_eq!(
+            caller_mention(&r),
+            vec![
+                SendMention { uid: "u1".to_string(), pos: 0, len: 6 },
+                SendMention { uid: "u3".to_string(), pos: 16, len: 12 },
+            ]
+        );
+    }
+
+    #[test]
+    fn tag_voice_empty_text_becomes_tag_only() {
+        // /getvoice: text rỗng → chỉ gửi tin tag trần rồi voice note.
+        let r = tag_caller_reply(
+            Reply::Voice { text: String::new(), file: PathBuf::from("/tmp/g.aac"), mentions: vec![] },
+            "u1",
+            "Quang",
+        );
+        assert_eq!(reply_text(&r), "@Quang\nJOHNTRAN");
+        assert_eq!(
+            caller_mention(&r),
+            vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
+        );
+    }
+
+    #[test]
+    fn tag_voice_and_styled_prepend_caller_tag() {
+        let r = tag_caller_reply(
+            Reply::Voice { text: "xin chào".to_string(), file: PathBuf::from("/tmp/n.aac"), mentions: vec![] },
+            "u1",
+            "Quang",
+        );
+        assert_eq!(reply_text(&r), "@Quang\nJOHNTRAN\nxin chào");
+        assert_eq!(caller_mention(&r).len(), 1);
+        let r = tag_caller_reply(
+            Reply::StyledText { text: "danh sách nhạc".to_string(), mentions: vec![] },
+            "u1",
+            "Quang",
+        );
+        assert_eq!(reply_text(&r), "@Quang\nJOHNTRAN\ndanh sách nhạc");
+        assert_eq!(caller_mention(&r).len(), 1);
+    }
+
+    #[test]
+    fn tag_empty_display_name_falls_back_to_uid() {
+        let r = tag_caller_reply(Reply::Text("hi".to_string()), "u1", "");
+        assert_eq!(reply_text(&r), "@u1\nJOHNTRAN\nhi");
+        assert_eq!(
+            caller_mention(&r),
+            vec![SendMention { uid: "u1".to_string(), pos: 0, len: 3 }]
+        );
     }
 }
 
