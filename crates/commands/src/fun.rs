@@ -11,12 +11,17 @@
 //! ĐÃ nối: card bàn Sâm/Tiến Lên (`sam_canvas_spec`/`tlmn_canvas_spec`
 //! trong games + render ở adapter dưới đây), card bài riêng DM, tag
 //! người đến lượt trên caption Tiến Lên (JS `buildTurnMentionCaption`).
+//! ĐÃ nối: Ghép Chữ (`nt gc` — state machine `games::ghepchu`, thẻ Canvas
+//! `ghepchu`, câu đố từ API `dict.minhqnd.com` qua `crate::dict` rồi rơi
+//! về kho dự phòng 30 từ), tra nghĩa từ điển Nối Từ online (`nt check`
+//! tra API trước rồi handler tra offline; `nt words` nạp pool nền),
+//! lượt bot solo bí thì tra API động (`findDynamicReply`, 700ms).
+//! Điểm Nối Từ + sao Caro bền qua restart (`PersistentGameStats`,
+//! file `data/game_stats.json`, migrate 1 lần từ `data/store.json`).
 //! CHƯA nối: canvas (các game khác vẫn gửi text thay cho card ảnh), ví xu Users thật
 //! (settlement tính sổ vào `MemTlmnWallet` — đã bền qua restart nhờ file
 //! JSON `data/tlmn_wallet.json`, nhưng chưa trừ/cộng ví Users Supabase),
-//! BXH Sâm (JS cũng không có lệnh bxh cho Sâm), tra nghĩa từ điển Nối Từ
-//! online, Ghép Chữ (`nt gc`), `nt check/words` (handler trả câu báo chưa
-//! port — xem các nhánh của nó).
+//! BXH Sâm (JS cũng không có lệnh bxh cho Sâm).
 //! ĐÃ nối: cờ bật/tắt game theo nhóm (`caro_enabled` / `noitu_enabled` /
 //! `tlmn_enabled` trong `ThreadData`, mặc định bật như JS `!== false`;
 //! Sâm không có on/off nên không có cờ); hẹn giờ hết lượt — effect
@@ -32,6 +37,8 @@ use std::time::Duration;
 use crate::{CmdCtx, CmdReply};
 use games::caro;
 use games::caro_cmd;
+use games::game_stats;
+use games::ghepchu;
 use games::noitu_cmd;
 use games::sam_cmd;
 use games::tlmn_cmd;
@@ -390,7 +397,7 @@ fn spawn_caro_turn_timer(thread_id: String, ticket: caro::TurnTicket) {
     std::thread::spawn(move || {
         std::thread::sleep(ms_until(ticket.deadline_ms));
         let mut handler = lock_recover(caro_cmd::caro_handler());
-        let mut stats = lock_recover(caro_cmd::mem_user_stats());
+        let mut stats = lock_recover(game_stats::persistent_game_stats());
         let mut g = lock_recover(games());
         let Some(out) =
             handler.handle_turn_timeout(&mut g.caro, &mut *stats, &thread_id, ticket, now_ms())
@@ -435,7 +442,7 @@ fn spawn_noitu_solo_timer(thread_id: String, deadline_ms: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(ms_until(deadline_ms));
         let mut handler = lock_recover(noitu_cmd::noitu_handler());
-        let mut stats = lock_recover(noitu_cmd::mem_noitu_stats());
+        let mut stats = lock_recover(game_stats::persistent_game_stats());
         let mut g = lock_recover(games());
         let out = handler.handle_solo_timeout(&mut g, &mut *stats, &thread_id, now_ms());
         noitu_apply_effects(&out.effects, &thread_id);
@@ -452,6 +459,38 @@ fn spawn_noitu_quick_timer(thread_id: String, deadline_ms: u64) {
         let out = handler.handle_quick_timeout(&mut g, &thread_id, now_ms());
         noitu_apply_effects(&out.effects, &thread_id);
         deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new());
+    });
+}
+
+/// Hết 90 giây ván Ghép Chữ: handler trả thẻ kết quả cuối; gửi thẻ
+/// ngay nếu bot đã đăng ký (`deliver_or_queue` kèm spec), không thì
+/// xếp text (caption + fallback) vào hàng đợi như các game khác.
+fn spawn_ghepchu_expiry_timer(thread_id: String, deadline_ms: u64, token: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(deadline_ms));
+        let mut handler = lock_recover(noitu_cmd::noitu_handler());
+        let mut g = lock_recover(games());
+        let out = handler.handle_ghepchu_timeout(&mut g, &thread_id, deadline_ms, token, now_ms());
+        if out.replies.is_empty() {
+            return;
+        }
+        let card = out.replies.iter().find_map(|r| match r {
+            noitu_cmd::NoituReply::GhepchuCard { spec, caption, .. } => {
+                Some((spec.clone(), caption.clone()))
+            }
+            _ => None,
+        });
+        match card {
+            Some((spec, caption)) => {
+                let sender = game_sender();
+                if sender.rt.is_some() && sender.bot.is_some() {
+                    deliver_or_queue(&thread_id, caption, Some(spec), Vec::new(), Vec::new());
+                } else {
+                    queue_notice(&thread_id, out.joined_text());
+                }
+            }
+            None => deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new()),
+        }
     });
 }
 
@@ -899,6 +938,16 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
     // câu báo JS ("✅ Đã bật..." / "🚫 Đã tắt..."); adapter chỉ lưu cờ
     // thật vào ThreadData qua effect SetGameEnabled (xem dưới).
     let enabled = game_flag_enabled(ctx, GameFlag::Caro).await;
+    // other_game_busy thật (JS chặn mở Caro khi nhóm đang có Nối Từ /
+    // Ghép Chữ): đọc state game thật, không hardcode.
+    let other_game_busy = {
+        let g = lock_recover(games());
+        let now = now_ms() as i64;
+        g.noitu.is_active(ctx.thread_id)
+            || g.noitu_quick.is_active(ctx.thread_id)
+            || g.noitu_rooms.get(ctx.thread_id).is_some()
+            || g.ghepchu.is_busy(ctx.thread_id, now)
+    };
     let input = caro_cmd::CaroInput {
         thread_id: ctx.thread_id,
         uid: ctx.uid_from,
@@ -907,7 +956,7 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
         prefix: &ctx.config.prefix,
         is_admin: is_admin(ctx),
         game_enabled: enabled,
-        other_game_busy: false, // router kiểm tra Nối Từ/Ghép Chữ sau
+        other_game_busy,
         now_ms: now_ms(),
     };
     // Thứ tự khóa cố định: handler → stats → games (tránh deadlock;
@@ -922,7 +971,7 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
     // block như `noitu`/`sam`/`tlmn`).
     let out = {
         let mut handler = lock_recover(caro_cmd::caro_handler());
-        let mut stats = lock_recover(caro_cmd::mem_user_stats());
+        let mut stats = lock_recover(game_stats::persistent_game_stats());
         let mut g = lock_recover(games());
         handler.handle_command(&mut g.caro, &mut *stats, input)
     };
@@ -1009,9 +1058,9 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
 // "lose"/"thua" KHÔNG phải action lệnh trong handler (chúng là tin nhắn
 // thường — xem noitu_cmd.rs:667) nên đi qua `handle_incoming` khi đang có ván.
 // "skip" cũng không đưa vào action lệnh: trong ván tốc độ nó nộp lại cụm
-// hiện tại, trong classic nó bỏ lượt (xem `handle_incoming`); ngoài ván thì
-// rơi về `handle_command` và nhận câu Ghép Chữ chưa port (đúng nhánh `skip`
-// của handler — skip thuộc về Ghép Chữ, chưa port).
+// hiện tại, trong classic nó bỏ lượt (xem `handle_incoming`); trong ván
+// Ghép Chữ nó bỏ qua câu đố (xem nhánh `skip` của handler); ngoài ván thì
+// rơi về `handle_command` và nhận help (đúng JS).
 //
 // CHƯA nối ở đường adapter này:
 // - Hẹn giờ thật: effect ScheduleSoloTurn/ScheduleQuickExpiry spawn
@@ -1024,8 +1073,13 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
 //   `save_game_flag`); lần gọi sau đọc lại cờ từ store.
 // - Tên hiển thị ĐÃ nối: `NoituInput`/`NoituIncoming.name` lấy từ
 //   `ctx.sender_display_name()` (router điền dName; chưa điền thì UID).
-// - Ghép Chữ (`nt gc`) và tra từ điển (`nt check`/`words`): handler trả câu
-//   báo chưa port (xem các nhánh của nó).
+// - Ghép Chữ (`nt gc`) và tra từ điển (`nt check`/`words`) ĐÃ nối:
+//   `nt gc` giữ chỗ rồi adapter chuẩn bị câu đố qua effect
+//   `GhepchuNeedsPuzzle` (API trước, kho dự phòng sau); `nt check` tra
+//   API trước rồi handler tra offline; `nt words` nạp pool nền rồi báo
+//   số từ; hết 90s thì timer nền gửi thẻ kết quả (`ScheduleGhepchuExpiry`).
+//   Lượt bot solo bí trong kho curated thì adapter tra API động
+//   (`SoloBotNeedsDynamicReply` → `complete_solo_bot_reply`).
 
 /// Action lệnh mà `NoituHandler::handle_command` xử lý (xem các nhánh của nó).
 /// "lose"/"thua"/"skip" cố tình vắng mặt — xem ghi chú định tuyến ở trên.
@@ -1039,7 +1093,13 @@ const NOITU_COMMAND_ACTIONS: &[&str] = &[
 ///   `handle_solo_timeout` / `handle_quick_timeout` khi tới deadline;
 ///   deadline đã được handler ghi vào store qua `begin_solo_turn` /
 ///   `QuickStore::start`).
-/// - CancelSoloTurn/CancelQuickExpiry: không có timer thật ở đường này.
+/// - ScheduleGhepchuExpiry: hẹn hết 90s ván Ghép Chữ (timer nền gọi
+///   `handle_ghepchu_timeout` rồi gửi thẻ kết quả).
+/// - CancelSoloTurn/CancelQuickExpiry/CancelGhepchuExpiry: không có
+///   timer thật ở đường này (timer tự vô hiệu khi ván đã kết thúc).
+/// - GhepchuNeedsPuzzle/SoloBotNeedsDynamicReply: không áp dụng ở đây —
+///   adapter xử lý trực tiếp trong `noitu` (chuẩn bị câu đố / tra API
+///   động) trước khi trả `CmdReply`.
 /// - SetGameEnabled: không áp dụng ở đây — adapter lưu cờ vào
 ///   ThreadData ở đường lệnh (`noitu`, qua `save_game_flag`); timer
 ///   hết giờ không phát effect này nên cứ bỏ qua.
@@ -1052,8 +1112,14 @@ fn noitu_apply_effects(effects: &[noitu_cmd::NoituEffect], thread_id: &str) {
             noitu_cmd::NoituEffect::ScheduleQuickExpiry { deadline_ms } => {
                 spawn_noitu_quick_timer(thread_id.to_string(), *deadline_ms);
             }
+            noitu_cmd::NoituEffect::ScheduleGhepchuExpiry { deadline_ms, token } => {
+                spawn_ghepchu_expiry_timer(thread_id.to_string(), *deadline_ms, *token);
+            }
             noitu_cmd::NoituEffect::CancelSoloTurn
-            | noitu_cmd::NoituEffect::CancelQuickExpiry => {}
+            | noitu_cmd::NoituEffect::CancelQuickExpiry
+            | noitu_cmd::NoituEffect::CancelGhepchuExpiry => {}
+            noitu_cmd::NoituEffect::GhepchuNeedsPuzzle { .. }
+            | noitu_cmd::NoituEffect::SoloBotNeedsDynamicReply { .. } => {}
             noitu_cmd::NoituEffect::SetGameEnabled(_) => {}
         }
     }
@@ -1067,17 +1133,43 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
     // effect SetGameEnabled (xem dưới).
     let enabled = game_flag_enabled(ctx, GameFlag::Noitu).await;
     let raw = args.join(" ");
+    let action = args
+        .first()
+        .map(|a| a.to_lowercase())
+        .unwrap_or_default();
     let is_command = args.is_empty()
-        || args
-            .first()
-            .map(|a| a.to_lowercase())
-            .is_some_and(|a| NOITU_COMMAND_ACTIONS.contains(&a.as_str()));
-    let out = {
+        || NOITU_COMMAND_ACTIONS.contains(&action.as_str());
+    // `nt check`: tra API từ điển trước (JS `checkNoituWord`); có nghĩa
+    // thì trả thẳng, không có / lỗi mạng thì rơi xuống handler tra offline
+    // (kho nghĩa curated + kho dự phòng + pool đã nạp).
+    if action == "check" {
+        let term = args[1..].join(" ").trim().to_string();
+        if !term.is_empty() && term.chars().count() <= 80 {
+            if let Some(entry) = crate::dict::lookup_term(&term).await {
+                return text(format!(
+                    "📖 TRA CỨU TỪ VỰNG\n🔤 {}\n💡 {}\n📚 Nguồn: {}",
+                    entry.answer, entry.definition, entry.dictionary_source
+                ));
+            }
+        }
+    }
+    // `nt words`: nạp thêm pool API ở chế độ nền rồi báo số từ (JS
+    // `refreshApiWordPool` chạy nền trước khi trả stats).
+    if action == "words" {
+        tokio::spawn(crate::dict::refresh_api_pool());
+    }
+    // Ghép Chữ đang chạy không — đọc state thật (cờ này chỉ dùng cho
+    // nhánh help; ván gc chặn nhau bằng store trong handler).
+    let ghepchu_busy = {
+        let g = lock_recover(games());
+        g.ghepchu.is_busy(ctx.thread_id, now_ms() as i64)
+    };
+    let mut out = {
         // Thứ tự khóa cố định: handler → stats → games (tránh deadlock;
         // handler không tự khóa lại các mutex này trong lúc xử lý).
         // Khóa tự phục hồi khi poisoned (lỗi 2) — xem `lock_recover`.
         let mut handler = lock_recover(noitu_cmd::noitu_handler());
-        let mut stats = lock_recover(noitu_cmd::mem_noitu_stats());
+        let mut stats = lock_recover(game_stats::persistent_game_stats());
         let mut g = lock_recover(games());
         let via_incoming =
             !is_command && handler.is_noitu_message(&g, ctx.thread_id, ctx.uid_from);
@@ -1106,12 +1198,90 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
                     prefix: ctx.config.prefix.clone(),
                     is_admin: is_admin(ctx),
                     game_enabled: enabled,
-                    ghepchu_busy: false, // engine chưa có store Ghép Chữ
+                    ghepchu_busy,
                     now_ms: now_ms(),
                 },
             )
         }
     };
+    // Ghép Chữ cần câu đố (mở ván / trả lời đúng / bỏ qua): chuẩn bị
+    // câu đố đồng bộ (pool API → kho dự phòng) rồi đưa vào ván; token
+    // phải khớp phiên hiện tại, không thì ván đã bị thay — giữ nguyên
+    // output cũ (handler đã trả text chờ, không gửi thẻ sai ván).
+    if let Some((token, caption)) = out.effects.iter().find_map(|e| match e {
+        noitu_cmd::NoituEffect::GhepchuNeedsPuzzle { token, caption } => {
+            Some((*token, caption.clone()))
+        }
+        _ => None,
+    }) {
+        let (token_ok, puzzle) = {
+            let g = lock_recover(games());
+            let session = g.ghepchu.get(ctx.thread_id);
+            let token_ok = session
+                .as_ref()
+                .map(|s| s.session_token == token)
+                .unwrap_or(false);
+            let used = session
+                .map(|s| s.used_answers.clone())
+                .unwrap_or_default();
+            let puzzle = ghepchu::prepare_puzzle(&used, &mut rand::thread_rng());
+            (token_ok, puzzle)
+        };
+        if token_ok {
+            let completed = {
+                let mut handler = lock_recover(noitu_cmd::noitu_handler());
+                let mut g = lock_recover(games());
+                handler.complete_ghepchu_puzzle(
+                    &mut g,
+                    ctx.thread_id,
+                    puzzle,
+                    &caption,
+                    now_ms(),
+                )
+            };
+            out = completed;
+        }
+    }
+    // Lượt bot solo bí trong kho curated: tra API động (JS
+    // `findDynamicReply` + `getPhraseMeaning`, 700ms); có cụm có nghĩa
+    // thì đánh nước đó, không thì người thắng Bot (+5⭐).
+    if let Some(need) = out.effects.iter().find_map(|e| match e {
+        noitu_cmd::NoituEffect::SoloBotNeedsDynamicReply { need } => Some(need.clone()),
+        _ => None,
+    }) {
+        let used = {
+            let g = lock_recover(games());
+            g.noitu
+                .get(ctx.thread_id)
+                .map(|s| s.used.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let entry = crate::dict::find_dynamic_reply(&need, &used).await;
+        let completed = {
+            let mut handler = lock_recover(noitu_cmd::noitu_handler());
+            let mut stats = lock_recover(game_stats::persistent_game_stats());
+            let mut g = lock_recover(games());
+            match &entry {
+                Some(entry) => handler.complete_solo_bot_reply(
+                    &mut g,
+                    &mut *stats,
+                    ctx.thread_id,
+                    &entry.answer,
+                    Some(&entry.definition),
+                    now_ms(),
+                ),
+                None => handler.complete_solo_bot_reply(
+                    &mut g,
+                    &mut *stats,
+                    ctx.thread_id,
+                    "",
+                    None,
+                    now_ms(),
+                ),
+            }
+        };
+        out = completed;
+    }
     // Lưu cờ bật/tắt thật (effect chỉ xuất hiện ở nhánh on/off).
     let mut persist_failed = false;
     if let Some(flag) = out.effects.iter().find_map(|e| match e {
@@ -1121,6 +1291,31 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
         persist_failed = !save_game_flag(ctx, GameFlag::Noitu, flag).await;
     }
     noitu_apply_effects(&out.effects, ctx.thread_id);
+    // Thẻ Canvas Ghép Chữ (JS `sendGhepChuCard`): render spec → ảnh
+    // đính kèm + caption; render lỗi thì gửi text (caption + fallback).
+    if let Some((spec, caption)) = out.replies.iter().find_map(|r| match r {
+        noitu_cmd::NoituReply::GhepchuCard { spec, caption, .. } => {
+            Some((spec.clone(), caption.clone()))
+        }
+        _ => None,
+    }) {
+        let caption = with_pending_notices(ctx.thread_id, caption);
+        if let Ok(Ok(png)) =
+            tokio::task::spawn_blocking(move || canvas::render_png(&spec)).await
+        {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!("ghepchu-{ts}.png"));
+            if std::fs::write(&path, &png).is_ok() {
+                return CmdReply::Attachment {
+                    text: caption,
+                    file: path,
+                };
+            }
+        }
+    }
     // Thông báo timeout đang chờ (nếu timer nổ từ lệnh trước) gửi kèm.
     let mut msg = with_pending_notices(ctx.thread_id, out.joined_text());
     if persist_failed {

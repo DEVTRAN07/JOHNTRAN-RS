@@ -18,17 +18,27 @@
 //! cho router/adapter (timer, gửi riêng, ghi cờ nhóm).
 //!
 //! Giới hạn honest (ghi như caro — không giấu):
-//! - `gc` (Ghép Chữ) CHƯA port: engine `NoituStore`/`QuickStore`/`NoituRoomStore`
-//!   không có store Ghép Chữ; lệnh trả stub rõ ràng, không giả vờ chơi.
-//! - `check`/`words` CHƯA port: cần API từ điển online (`lookupVietnameseTerm`,
-//!   `ghepChu.refreshApiWordPool`) — chưa có client HTTP từ điển trong Rust.
-//! - Solo với Bot dùng kho cụm offline `SOLO_BOT_PHRASES` (~150 cụm) thay cho
-//!   `noituBotAI.chooseReplyWithMeaning` — Bot không tra nghĩa online, nên các
-//!   dòng "📖 Ý nghĩa: ..." của JS không có trong bản Rust.
+//! - `gc` (Ghép Chữ) ĐÃ port: state machine trong `crate::ghepchu`
+//!   (port `native/game-core-rs/src/ghepchu_service.rs`); thẻ Canvas
+//!   `ghepchu` vẽ qua renderer đã có (`render_ghepchu`); từ điển API
+//!   (`dict.minhqnd.com`) do adapter (`commands::dict`) nạp vào pool,
+//!   hết pool thì rơi về kho dự phòng 30 từ (như JS).
+//! - `check`/`words` ĐÃ port: adapter tra API từ điển trước (timeout
+//!   1800ms), lỗi/không có mạng thì handler tra offline (kho nghĩa
+//!   curated + kho dự phòng); `words` báo số từ trong pool + kho.
+//! - Solo với Bot dùng kho cụm offline `SOLO_BOT_PHRASES` + nghĩa
+//!   curated port từ `native/game-core-rs/src/noitu_ai.rs`
+//!   (`choose_reply_with_meaning`): Bot ưu tiên cụm có nghĩa curated,
+//!   bí thì adapter tra API động (`findDynamicReply`, hiệu ứng
+//!   `SoloBotNeedsDynamicReply`) — chỉ khi API cũng không có cụm có
+//!   nghĩa thì người thắng +5⭐ như JS. Cụm của NGƯỜI chơi không kiểm tra
+//!   nghĩa qua API (handler đồng bộ, không gọi HTTP) — khác JS ở điểm
+//!   này, nhưng không tính sai oan cụm hợp lệ khi offline.
 //! - BXH/điểm dùng trait `NoituUserStats` (port logic từ
-//!   `native/game-core-rs/src/noitu_ranking.rs`): adapter dùng `MemNoituStats`
-//!   (trong bộ nhớ, restart mất); router sau này cài trait lên Users store thật
-//!   (Supabase/JSON) thì BXH mới bền.
+//!   `native/game-core-rs/src/noitu_ranking.rs`): adapter dùng
+//!   `PersistentGameStats` (file `data/game_stats.json`, bền qua
+//!   restart, migrate 1 lần từ `data/store.json` kiểu JS);
+//!   `MemNoituStats` chỉ dùng trong test.
 //! - Card hướng dẫn `renderCanvas("noitu-guide")` của JS chưa có renderer trong
 //!   canvas → lệnh help trả text như JS fallback.
 //! - State ván chỉ trong bộ nhớ (`Games`); restart bot mất ván. Cờ
@@ -45,6 +55,9 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::caro_cmd::current_month_key;
+use crate::ghepchu::{
+    self, GhepchuPuzzle, GhepchuSkip, GhepchuStatus, GhepchuSubmit,
+};
 use crate::noitu::{
     NoituMode, NoituSession, NoituStatus, QuickSession, RoomStatus, SoloOutcome,
 };
@@ -400,6 +413,13 @@ pub struct NoituIncoming {
 pub enum NoituReply {
     /// Text gửi vào nhóm.
     Text(String),
+    /// Thẻ Canvas Ghép Chữ (adapter render spec → Attachment; render
+    /// lỗi thì gửi `caption` + `fallback` như JS `sendGhepChuCard`).
+    GhepchuCard {
+        spec: serde_json::Value,
+        caption: String,
+        fallback: String,
+    },
 }
 
 impl NoituReply {
@@ -421,6 +441,16 @@ pub enum NoituEffect {
     CancelQuickExpiry,
     /// Ghi cờ `noitu_enabled` vào ThreadData (router viết store).
     SetGameEnabled(bool),
+    /// Solo: bot bí trong kho curated → adapter tra API động (JS `findDynamicReply`).
+    SoloBotNeedsDynamicReply { need: String },
+    /// Ghép Chữ đã giữ chỗ / đang chờ câu đố tiếp theo: adapter chuẩn
+    /// bị câu đố (API/kho dự phòng) rồi gọi `complete_ghepchu_puzzle`
+    /// với `caption` này làm caption thẻ.
+    GhepchuNeedsPuzzle { token: u64, caption: String },
+    /// Hẹn hết 90s ván Ghép Chữ: tới hạn gọi `handle_ghepchu_timeout`.
+    ScheduleGhepchuExpiry { deadline_ms: u64, token: u64 },
+    /// Hủy timer hết giờ Ghép Chữ đang chờ (ván đã kết thúc sớm).
+    CancelGhepchuExpiry,
 }
 
 /// Kết quả của 1 lần xử lý (lệnh hoặc tin nhắn thường).
@@ -445,11 +475,24 @@ impl NoituOutput {
         self
     }
     /// Ghép các reply text thành 1 chuỗi (adapter fun.rs gửi 1 tin).
+    /// Thẻ Ghép Chữ đóng góp caption + text dự phòng (như JS nối
+    /// `[caption, fallback]` khi render lỗi).
     pub fn joined_text(&self) -> String {
         let mut parts = Vec::new();
         for r in &self.replies {
-            let NoituReply::Text(t) = r;
-            parts.push(t.clone());
+            match r {
+                NoituReply::Text(t) => parts.push(t.clone()),
+                NoituReply::GhepchuCard {
+                    caption, fallback, ..
+                } => {
+                    if !caption.is_empty() {
+                        parts.push(caption.clone());
+                    }
+                    if !fallback.is_empty() {
+                        parts.push(fallback.clone());
+                    }
+                }
+            }
         }
         parts.join("\n")
     }
@@ -477,6 +520,16 @@ impl NoituHandler {
     /// → mọi tin nhắn của họ đều là input của game (kể cả chat thường).
     /// Không có ván → false (router để tin nhắn đi tiếp bình thường).
     pub fn is_noitu_message(&self, games: &Games, thread_id: &str, uid: &str) -> bool {
+        // Ván Ghép Chữ: mọi tin của người chơi đều là đáp án/lệnh gc.
+        if let Some(gc) = games.ghepchu.get(thread_id) {
+            if matches!(
+                gc.status,
+                GhepchuStatus::Active | GhepchuStatus::Starting
+            ) && gc.player_id == uid
+            {
+                return true;
+            }
+        }
         if let Some(room) = games.noitu_rooms.get(thread_id) {
             if room.status == RoomStatus::Active {
                 return room.players.iter().any(|p| p.uid == uid);
@@ -619,7 +672,10 @@ impl NoituHandler {
 
     /// Bot solo trả lời sau nước đúng của người chơi — port JS `playSoloBotTurn`.
     ///
-    /// Không có cụm trả lời → người thắng Bot (+5⭐). Bot đánh lỗi → `ai_error`.
+    /// Ưu tiên cụm CÓ nghĩa curated (`choose_reply_with_meaning`); bí thì
+    /// nhờ adapter tra API động (`findDynamicReply`, effect
+    /// `SoloBotNeedsDynamicReply`) — chỉ khi API cũng không có cụm có
+    /// nghĩa thì người thắng Bot (+5⭐). Bot đánh lỗi → `ai_error`.
     /// Thành công → text lượt Bot + hẹn giờ lượt solo mới.
     fn solo_bot_turn(
         &mut self,
@@ -634,18 +690,39 @@ impl NoituHandler {
         if session.mode != NoituMode::SoloBot || session.status != NoituStatus::Active {
             return NoituOutput::text("⚠️ Ván Solo đã kết thúc.");
         }
-        let Some(reply) = crate::noitu::NoituStore::bot_reply(&session) else {
-            return self.finish_solo_text(games, users, thread_id, SoloOutcome::AiWin, None, now_ms);
+        let Some((reply, meaning)) =
+            crate::noitu::NoituStore::bot_reply_with_meaning(&session)
+        else {
+            // Bí trong kho curated → adapter tra API động (JS `findDynamicReply`).
+            let mut out = NoituOutput::empty();
+            out.effects.push(NoituEffect::SoloBotNeedsDynamicReply {
+                need: session.current.last.clone(),
+            });
+            return out;
         };
-        match games.noitu.bot_play(thread_id, &reply) {
+        self.apply_bot_reply(games, users, thread_id, &reply, &meaning, now_ms)
+    }
+
+    /// Đánh nước của bot solo (cụm + nghĩa đã có, từ kho curated hoặc
+    /// từ API động) rồi trả text lượt Bot + hẹn giờ lượt người chơi.
+    fn apply_bot_reply(
+        &mut self,
+        games: &mut Games,
+        users: &mut dyn NoituUserStats,
+        thread_id: &str,
+        reply: &crate::noitu::Phrase,
+        meaning: &str,
+        now_ms: u64,
+    ) -> NoituOutput {
+        match games.noitu.bot_play(thread_id, reply) {
             Ok(result) => {
                 let deadline = games
                     .noitu
                     .begin_solo_turn(thread_id, now_ms)
                     .map(|(d, _)| d);
                 let mut out = NoituOutput::text(format!(
-                    "🤖 JOHNTRAN AI: **{}**\n\n👉 Đến lượt bạn, hãy nối từ bắt đầu bằng **{}**.\n⏱️ Còn **60 giây**.\n✅ Đúng **+1⭐** | ❌ Sai **3 lần thì thua**. Gõ **lose** để chịu thua.",
-                    result.phrase.display, result.phrase.last
+                    "🤖 JOHNTRAN AI: **{}**\n📖 Ý nghĩa: {}\n\n👉 Đến lượt bạn, hãy nối từ bắt đầu bằng **{}**.\n⏱️ Còn **60 giây**.\n✅ Đúng **+1⭐** | ❌ Sai **3 lần thì thua**. Gõ **lose** để chịu thua.",
+                    result.phrase.display, meaning, result.phrase.last
                 ));
                 if let Some(d) = deadline {
                     out.effects.push(NoituEffect::ScheduleSoloTurn { deadline_ms: d });
@@ -655,6 +732,338 @@ impl NoituHandler {
             Err(_) => {
                 self.finish_solo_text(games, users, thread_id, SoloOutcome::AiError, None, now_ms)
             }
+        }
+    }
+
+    /// Adapter gọi sau khi tra API động cho lượt bot solo: có cụm + nghĩa
+    /// thì đánh nước đó, không thì người thắng Bot (+5⭐) như JS.
+    pub fn complete_solo_bot_reply(
+        &mut self,
+        games: &mut Games,
+        users: &mut dyn NoituUserStats,
+        thread_id: &str,
+        phrase: &str,
+        meaning: Option<&str>,
+        now_ms: u64,
+    ) -> NoituOutput {
+        let Some(session) = games.noitu.get(thread_id) else {
+            return NoituOutput::empty();
+        };
+        if session.mode != NoituMode::SoloBot || session.status != NoituStatus::Active {
+            return NoituOutput::empty();
+        }
+        // Cụm API phải parse được, nối đúng tiếng cuối và chưa dùng;
+        // không đạt thì coi như API không tìm được cụm có nghĩa.
+        let parsed = crate::noitu::parse_phrase(phrase).filter(|p| {
+            p.first == session.current.last && !session.used.contains(&p.normalized)
+        });
+        match (parsed, meaning) {
+            (Some(phrase), Some(meaning)) => {
+                self.apply_bot_reply(games, users, thread_id, &phrase, meaning, now_ms)
+            }
+            _ => self.finish_solo_text(
+                games,
+                users,
+                thread_id,
+                SoloOutcome::AiWin,
+                None,
+                now_ms,
+            ),
+        }
+    }
+
+    /// Tên bot in trên thẻ Ghép Chữ (khớp `botName` mặc định của renderer).
+    const GHEPCHU_BOT_NAME: &str = "JOHNTRAN";
+
+    /// Tra nghĩa offline cho `nt check`: kho nghĩa curated rồi kho dự
+    /// phòng Ghép Chữ rồi pool API đã nạp (adapter thử API trước).
+    fn lookup_offline(term: &str) -> Option<(String, String, String)> {
+        let normalized = ghepchu::normalize_phrase(term);
+        if normalized.is_empty() {
+            return None;
+        }
+        if let Some(definition) = crate::noitu::NoituStore::curated_meaning(&normalized) {
+            return Some((
+                normalized,
+                definition.to_string(),
+                "Kho ngữ nghĩa JOHNTRAN".to_string(),
+            ));
+        }
+        for (answer, definition) in ghepchu::FALLBACK_WORD_BANK {
+            if ghepchu::normalize_phrase(answer) == normalized {
+                return Some((
+                    answer.to_string(),
+                    definition.to_string(),
+                    "Kho dự phòng JOHNTRAN".to_string(),
+                ));
+            }
+        }
+        for entry in ghepchu::api_pool_entries() {
+            if ghepchu::normalize_phrase(&entry.answer) == normalized {
+                return Some((
+                    entry.answer.clone(),
+                    entry.definition.clone(),
+                    entry.dictionary_source.clone(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Dựng output thẻ Canvas Ghép Chữ từ session.
+    fn ghepchu_card_output(
+        &self,
+        session: &ghepchu::GhepchuSession,
+        caption: &str,
+        now_ms: u64,
+    ) -> NoituOutput {
+        let spec = ghepchu::ghepchu_canvas_spec(session, now_ms as i64, Self::GHEPCHU_BOT_NAME);
+        let fallback = ghepchu::ghepchu_fallback_text(session, now_ms as i64);
+        NoituOutput {
+            replies: vec![NoituReply::GhepchuCard {
+                spec,
+                caption: caption.to_string(),
+                fallback,
+            }],
+            effects: Vec::new(),
+        }
+    }
+
+    /// Mở ván Ghép Chữ — port `startGhepChu` của JS (giữ chỗ rồi nhờ
+    /// adapter chuẩn bị câu đố qua effect `GhepchuNeedsPuzzle`).
+    fn start_ghepchu(&mut self, games: &mut Games, input: &NoituInput) -> NoituOutput {
+        let thread_id = input.thread_id.as_str();
+        if games.noitu.is_active(thread_id) {
+            return NoituOutput::text(
+                "⚠️ Nhóm đang có ván Nối Từ. Hãy dừng ván đó trước khi mở Ghép Chữ.",
+            );
+        }
+        if games.caro.is_busy(thread_id) {
+            return NoituOutput::text(
+                "⚠️ Nhóm đang có ván Caro. Hãy kết thúc ván đó trước khi mở Ghép Chữ.",
+            );
+        }
+        if games.noitu_quick.is_active(thread_id) {
+            return NoituOutput::text(
+                "⚠️ Nhóm đang có ván Nối Từ Tốc Độ. Hãy dừng ván đó trước.",
+            );
+        }
+        if games.noitu_rooms.get(thread_id).is_some() {
+            return NoituOutput::text(
+                "⚠️ Nhóm đang có phòng Nối Từ. Hãy kết thúc phòng trước.",
+            );
+        }
+        if let Some(existing) = games.ghepchu.get(thread_id) {
+            match existing.status {
+                GhepchuStatus::Starting => {
+                    return NoituOutput::text(
+                        "⏳ Ván Ghép Chữ đang khởi tạo. Chờ card câu đố xuất hiện nhé!",
+                    );
+                }
+                GhepchuStatus::Active
+                    if existing.remaining_seconds(input.now_ms as i64) > 0 =>
+                {
+                    let mut out = self.ghepchu_card_output(
+                        &existing,
+                        "🎮 Ván Ghép Chữ đang diễn ra — tiếp tục thử sức nhé!",
+                        input.now_ms,
+                    );
+                    if let Some((deadline, token)) =
+                        games.ghepchu.schedule_expiry(thread_id)
+                    {
+                        out.effects.push(NoituEffect::ScheduleGhepchuExpiry {
+                            deadline_ms: deadline as u64,
+                            token,
+                        });
+                    }
+                    return out;
+                }
+                _ => {}
+            }
+        }
+        match games.ghepchu.reserve_start(
+            thread_id,
+            &input.uid,
+            &input.name,
+            input.now_ms as i64,
+        ) {
+            Err(_) => NoituOutput::text("⚠️ Không thể bắt đầu ván Ghép Chữ lúc này."),
+            Ok(session) => NoituOutput::empty().with_effect(NoituEffect::GhepchuNeedsPuzzle {
+                token: session.session_token,
+                caption: "✅ 🎮 Trò chơi Ghép Chữ đã bắt đầu!\n👉 Gõ đáp án trực tiếp vào chat, gõ skip để bỏ qua (-5s), gõ stop để dừng ván chơi!\n📚 Từ điển: dict.minhqnd.com (@minhqnd) · CC BY-SA 4.0"
+                    .to_string(),
+            }),
+        }
+    }
+
+    /// Đưa câu đố đã chuẩn bị vào ván Ghép Chữ (adapter gọi sau khi
+    /// effect `GhepchuNeedsPuzzle`): `starting` → kích hoạt ván,
+    /// `active` + đang chờ → sang vòng mới. Trả thẻ câu đố mới.
+    pub fn complete_ghepchu_puzzle(
+        &mut self,
+        games: &mut Games,
+        thread_id: &str,
+        puzzle: GhepchuPuzzle,
+        caption: &str,
+        now_ms: u64,
+    ) -> NoituOutput {
+        let Some(session) = games.ghepchu.get(thread_id) else {
+            return NoituOutput::text("⚠️ Ván Ghép Chữ đã kết thúc hoặc không còn hợp lệ.");
+        };
+        let token = session.session_token;
+        let was_starting = session.status == GhepchuStatus::Starting;
+        let result = match session.status {
+            GhepchuStatus::Starting => games.ghepchu.activate(thread_id, token, puzzle),
+            GhepchuStatus::Active if session.processing => {
+                games.ghepchu.advance(thread_id, token, puzzle)
+            }
+            _ => {
+                return NoituOutput::text(
+                    "⚠️ Ván Ghép Chữ đã kết thúc hoặc không còn hợp lệ.",
+                )
+            }
+        };
+        match result {
+            Err(_) => {
+                // Chuẩn bị câu đố lỗi: mở khóa ván để người chơi thử lại.
+                games.ghepchu.abort_processing(thread_id, token);
+                if was_starting {
+                    games.ghepchu.fail_start(thread_id, token);
+                }
+                NoituOutput::text("⚠️ Không thể bắt đầu ván Ghép Chữ lúc này.")
+            }
+            Ok(session) => {
+                let mut out = self.ghepchu_card_output(&session, caption, now_ms);
+                if let Some((deadline, token)) = games.ghepchu.schedule_expiry(thread_id) {
+                    out.effects.push(NoituEffect::ScheduleGhepchuExpiry {
+                        deadline_ms: deadline as u64,
+                        token,
+                    });
+                }
+                out
+            }
+        }
+    }
+
+    /// Bỏ qua câu đố Ghép Chữ (lệnh `skip` và tin `skip` trong ván).
+    fn handle_ghepchu_skip(
+        &mut self,
+        games: &mut Games,
+        thread_id: &str,
+        uid: &str,
+        now_ms: u64,
+    ) -> NoituOutput {
+        match games
+            .ghepchu
+            .begin_skip(thread_id, uid, now_ms as i64)
+        {
+            GhepchuSkip::NoGame | GhepchuSkip::NotPlayer | GhepchuSkip::Busy => {
+                NoituOutput::empty()
+            }
+            GhepchuSkip::TimeUp {
+                session,
+                skipped_answer,
+            } => self
+                .ghepchu_card_output(
+                    &session,
+                    &format!("⌛ Hết giờ sau khi bỏ qua. Đáp án vừa rồi: {skipped_answer}"),
+                    now_ms,
+                )
+                .with_effect(NoituEffect::CancelGhepchuExpiry),
+            GhepchuSkip::Next {
+                session,
+                skipped_answer,
+                ..
+            } => NoituOutput::empty().with_effect(NoituEffect::GhepchuNeedsPuzzle {
+                token: session.session_token,
+                caption: format!("⏭️ Đã bỏ qua: {skipped_answer}. Trừ 5 giây!"),
+            }),
+        }
+    }
+
+    /// Tin nhắn thường trong ván Ghép Chữ — port `handleGhepChuText`.
+    fn handle_ghepchu_text(
+        &mut self,
+        games: &mut Games,
+        users: &mut dyn NoituUserStats,
+        thread_id: &str,
+        uid: &str,
+        name: &str,
+        text: &str,
+        now_ms: u64,
+    ) -> NoituOutput {
+        let lower = text.trim().to_lowercase();
+        if matches!(lower.as_str(), "stop" | "cancel" | "thua" | "lose") {
+            return match games.ghepchu.stop(thread_id, uid, now_ms as i64) {
+                Ok(session) => self
+                    .ghepchu_card_output(&session, "🛑 Bạn đã dừng ván Ghép Chữ.", now_ms)
+                    .with_effect(NoituEffect::CancelGhepchuExpiry),
+                Err(_) => NoituOutput::empty(),
+            };
+        }
+        if lower == "skip" {
+            return self.handle_ghepchu_skip(games, thread_id, uid, now_ms);
+        }
+        match games
+            .ghepchu
+            .begin_submit(thread_id, uid, text, now_ms as i64)
+        {
+            GhepchuSubmit::NoGame | GhepchuSubmit::NotPlayer | GhepchuSubmit::Busy => {
+                NoituOutput::empty()
+            }
+            GhepchuSubmit::TimeUp { session } => self
+                .ghepchu_card_output(
+                    &session,
+                    "⌛ Hết giờ! Đây là kết quả ván Ghép Chữ của bạn.",
+                    now_ms,
+                )
+                .with_effect(NoituEffect::CancelGhepchuExpiry),
+            GhepchuSubmit::Wrong { session, .. } => {
+                if games.ghepchu.note_wrong_notice(thread_id, session.round) {
+                    NoituOutput::text("❌ Chưa đúng rồi, thử sắp xếp lại nhé!")
+                } else {
+                    NoituOutput::empty()
+                }
+            }
+            GhepchuSubmit::Correct {
+                session,
+                completed_answer,
+                points,
+            } => {
+                let saved =
+                    self.record_score(users, uid, name, points as f64, "gc", true, false, now_ms);
+                let mut caption =
+                    format!("✅ Chính xác: {completed_answer}! +{points} điểm.");
+                if !saved {
+                    caption.push_str("\n⚠️ Điểm ván này chưa đồng bộ được lên BXH.");
+                }
+                NoituOutput::empty().with_effect(NoituEffect::GhepchuNeedsPuzzle {
+                    token: session.session_token,
+                    caption,
+                })
+            }
+        }
+    }
+
+    /// Timer trong fun.rs gọi khi tới hạn 90s ván Ghép Chữ.
+    pub fn handle_ghepchu_timeout(
+        &mut self,
+        games: &mut Games,
+        thread_id: &str,
+        deadline_ms: u64,
+        token: u64,
+        now_ms: u64,
+    ) -> NoituOutput {
+        match games
+            .ghepchu
+            .expire(thread_id, deadline_ms as i64, token, now_ms as i64)
+        {
+            None => NoituOutput::empty(),
+            Some(session) => self.ghepchu_card_output(
+                &session,
+                "⌛ Hết giờ! Đây là kết quả ván Ghép Chữ của bạn.",
+                now_ms,
+            ),
         }
     }
 
@@ -699,6 +1108,11 @@ impl NoituHandler {
             games.noitu.stop(&input.thread_id);
             games.noitu_quick.remove(&input.thread_id);
             games.noitu_rooms.finish(&input.thread_id);
+            if let Some(gc) = games.ghepchu.get(&input.thread_id) {
+                let _ = games
+                    .ghepchu
+                    .stop(&input.thread_id, &gc.player_id, input.now_ms as i64);
+            }
             let mut out = NoituOutput::text(
                 "🚫 Đã tắt Nối Từ trong nhóm hiện tại. Các ván đang chạy đã được hủy.",
             );
@@ -708,7 +1122,9 @@ impl NoituHandler {
             return out;
         }
 
-        // check <từ> — cần API từ điển online (chưa port).
+        // check <từ> — tra nghĩa (khớp JS `checkNoituWord`: API trước
+        // rồi kho dự phòng; adapter đã thử API ở fun.rs, handler tra
+        // offline: kho nghĩa curated rồi kho dự phòng Ghép Chữ).
         if action == "check" {
             let term = rest.join(" ").trim().to_string();
             if term.is_empty() {
@@ -719,16 +1135,32 @@ impl NoituHandler {
             if term.chars().count() > 80 {
                 return NoituOutput::text("⚠️ Từ cần tra cứu quá dài.");
             }
-            return NoituOutput::text(
-                "⚠️ Tra cứu từ điển (nt check) cần API từ điển online, chưa được port (xem báo cáo).",
-            );
+            return match Self::lookup_offline(&term) {
+                Some((answer, definition, source)) => NoituOutput::text(format!(
+                    "📖 TRA CỨU TỪ VỰNG\n🔤 {answer}\n💡 {definition}\n📚 Nguồn: {source}"
+                )),
+                None => NoituOutput::text(format!(
+                    "🔎 Không tìm thấy nghĩa tiếng Việt cho: {term}"
+                )),
+            };
         }
 
-        // words — cần API từ điển online (chưa port).
+        // words — số từ trong kho (khớp JS nhánh `words`).
         if action == "words" {
-            return NoituOutput::text(
-                "⚠️ Kho từ vựng (nt words) cần API từ điển online, chưa được port (xem báo cáo).",
+            let stats = ghepchu::dictionary_stats();
+            let api_cached = stats["apiCached"].as_u64().unwrap_or(0);
+            let api_limit = stats["apiPoolLimit"].as_u64().unwrap_or(0);
+            let fallback_words = stats["fallbackWords"].as_u64().unwrap_or(0);
+            let total_cached = stats["totalCached"].as_u64().unwrap_or(0);
+            let source = stats["source"].as_str().unwrap_or("dict.minhqnd.com");
+            let mut text = format!(
+                "📚 KHO TỪ VỰNG JOHNTRAN\n⚡ Từ API đã nạp: {api_cached}/{api_limit}\n🛟 Từ dự phòng: {fallback_words}\n📦 Tổng mục từ đang có trong cache: {total_cached}\n🌐 Nguồn tra cứu: {source}\n"
             );
+            if api_cached < api_limit {
+                text.push_str("🔄 API đang được nạp thêm ở chế độ nền.\n");
+            }
+            text.push_str("ℹ️ Đây là số từ đang nạp trong bộ nhớ, không phải tổng quy mô toàn bộ từ điển API.");
+            return NoituOutput::text(text);
         }
 
         // reset [mode] — Admin bot.
@@ -771,11 +1203,9 @@ impl NoituHandler {
             ));
         }
 
-        // gc — Ghép Chữ chưa port.
+        // gc — Ghép Chữ (port `startGhepChu` của JS).
         if action == "gc" {
-            return NoituOutput::text(
-                "⚠️ Ghép Chữ (nt gc) chưa được port trong đợt này (xem báo cáo).",
-            );
+            return self.start_ghepchu(games, &input);
         }
 
         // q — Nối Từ Tốc Độ.
@@ -846,11 +1276,14 @@ impl NoituHandler {
             };
         }
 
-        // skip — chỉ dùng trong Ghép Chữ (chưa port).
+        // skip — bỏ qua câu đố Ghép Chữ (chỉ có nghĩa khi đang có ván gc).
         if action == "skip" {
-            return NoituOutput::text(
-                "⚠️ Ghép Chữ (nt gc) chưa được port trong đợt này (xem báo cáo).",
-            );
+            if let Some(gc) = games.ghepchu.get(&input.thread_id) {
+                if gc.status == GhepchuStatus::Active && gc.player_id == input.uid {
+                    return self.handle_ghepchu_skip(games, &input.thread_id, &input.uid, input.now_ms);
+                }
+            }
+            return NoituOutput::text(help_text(&prefix, input.game_enabled));
         }
 
         // start — bắt đầu phòng PvP đang chờ.
@@ -916,9 +1349,17 @@ impl NoituHandler {
                         .noitu
                         .begin_solo_turn(&input.thread_id, input.now_ms)
                         .map(|(d, _)| d);
+                    // Nghĩa từ mở màn (port `getPhraseMeaning` — tra kho
+                    // curated trước; cả 15 cụm mở màn đều có nghĩa nên
+                    // không rơi vào nhánh hủy ván như JS khi thiếu nghĩa).
+                    let meaning_line = crate::noitu::NoituStore::curated_meaning(
+                        &session.current.display,
+                    )
+                    .map(|m| format!("\n📖 Ý nghĩa: {m}"))
+                    .unwrap_or_default();
                     let mut out = NoituOutput::text(format!(
-                        "🎮 VÁN MỚI NỐI TỪ CÙNG BOT!\n\n🔤 Từ khởi đầu: **{}**\n\n👉 Bạn ghép tiếp từ bắt đầu bằng **{}** nhé!\n⏱️ Bạn có **60 giây** cho mỗi lượt.\n✅ Đúng **+1⭐** | ❌ Sai **3 lần thì thua**.\n🏳️ Gõ **lose** để chịu thua bất cứ lúc nào.",
-                        session.current.display, session.current.last
+                        "🎮 VÁN MỚI NỐI TỪ CÙNG BOT!\n\n🔤 Từ khởi đầu: **{}**{}\n\n👉 Bạn ghép tiếp từ bắt đầu bằng **{}** nhé!\n⏱️ Bạn có **60 giây** cho mỗi lượt.\n✅ Đúng **+1⭐** | ❌ Sai **3 lần thì thua**.\n🏳️ Gõ **lose** để chịu thua bất cứ lúc nào.",
+                        session.current.display, meaning_line, session.current.last
                     ));
                     if let Some(d) = deadline {
                         out.effects.push(NoituEffect::ScheduleSoloTurn { deadline_ms: d });
@@ -1133,6 +1574,22 @@ impl NoituHandler {
                     None => NoituOutput::text("⚠️ Chỉ người mở ván mới được dừng."),
                 };
             }
+            // Ghép Chữ đang chạy thì dừng ván gc (thứ tự JS: room → quick → gc → solo/classic).
+            if let Some(gc) = games.ghepchu.get(&input.thread_id) {
+                if gc.status == GhepchuStatus::Active && gc.player_id == input.uid {
+                    return match games
+                        .ghepchu
+                        .stop(&input.thread_id, &input.uid, input.now_ms as i64)
+                    {
+                        Ok(session) => self
+                            .ghepchu_card_output(&session, "🛑 Bạn đã dừng ván Ghép Chữ.", input.now_ms)
+                            .with_effect(NoituEffect::CancelGhepchuExpiry),
+                        Err(_) => {
+                            NoituOutput::text("⚠️ Không có ván Ghép Chữ đang chạy.")
+                        }
+                    };
+                }
+            }
             let Some(session) = games.noitu.get(&input.thread_id) else {
                 return NoituOutput::text("⚠️ Không có ván nào đang chạy.");
             };
@@ -1222,6 +1679,19 @@ impl NoituHandler {
         let uid = incoming.uid.clone();
         let name = incoming.name.clone();
         let now = incoming.now_ms;
+
+        // --- Ghép Chữ đang chạy (người chơi gửi đáp án trực tiếp) ---
+        if let Some(gc) = games.ghepchu.get(&thread_id) {
+            if matches!(
+                gc.status,
+                GhepchuStatus::Active | GhepchuStatus::Starting
+            ) && gc.player_id == uid
+            {
+                return self.handle_ghepchu_text(
+                    games, users, &thread_id, &uid, &name, &text, now,
+                );
+            }
+        }
 
         // --- Phòng PvP đang chơi ---
         if let Some(room) = games.noitu_rooms.get(&thread_id) {
@@ -1768,7 +2238,7 @@ mod tests {
     }
 
     #[test]
-    fn command_on_off_check_words_gc_stub() {
+    fn command_on_off_check_words_gc() {
         let mut games = Games::default();
         let mut users = MemNoituStats::default();
         let mut h = NoituHandler::new();
@@ -1781,22 +2251,215 @@ mod tests {
             .effects
             .iter()
             .any(|e| matches!(e, NoituEffect::SetGameEnabled(false))));
-        // gc / check / words là stub rõ ràng.
+        // gc giữ chỗ → adapter chuẩn bị câu đố (effect, không phải stub).
         let out = h.handle_command(&mut games, &mut users, input("t5", "u1", &["gc"]));
-        assert!(out.joined_text().contains("chưa được port"));
+        assert!(out.replies.is_empty());
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, NoituEffect::GhepchuNeedsPuzzle { .. })));
+        // check: thiếu từ → hướng dẫn; có trong kho curated → nghĩa.
         let out = h.handle_command(&mut games, &mut users, input("t5", "u1", &["check"]));
         assert!(out.joined_text().contains("Cách dùng"));
         let out = h.handle_command(
             &mut games,
             &mut users,
-            input("t5", "u1", &["check", "từ", "điển"]),
+            input("t5", "u1", &["check", "học", "sinh"]),
         );
-        assert!(out.joined_text().contains("chưa được port"));
+        assert!(out.joined_text().contains("TRA CỨU TỪ VỰNG"));
+        assert!(out.joined_text().contains("Người học tập tại trường phổ thông"));
+        let out = h.handle_command(
+            &mut games,
+            &mut users,
+            input("t5", "u1", &["check", "từ", "không", "có", "thật"]),
+        );
+        assert!(out.joined_text().contains("Không tìm thấy nghĩa tiếng Việt"));
+        // check: từ quá dài.
+        let out = h.handle_command(
+            &mut games,
+            &mut users,
+            input("t5", "u1", &["check", &"a".repeat(81)]),
+        );
+        assert!(out.joined_text().contains("quá dài"));
+        // words: báo số từ kho dự phòng 30 + pool.
         let out = h.handle_command(&mut games, &mut users, input("t5", "u1", &["words"]));
-        assert!(out.joined_text().contains("chưa được port"));
+        assert!(out.joined_text().contains("KHO TỪ VỰNG JOHNTRAN"));
+        assert!(out.joined_text().contains("Từ dự phòng: 30"));
         // bxh rỗng.
         let out = h.handle_command(&mut games, &mut users, input("t5", "u1", &["bxh"]));
         assert!(out.joined_text().contains("Chưa có dữ liệu BXH"));
+    }
+
+    fn incoming(thread: &str, uid: &str, text: &str, now_ms: u64) -> NoituIncoming {
+        NoituIncoming {
+            thread_id: thread.to_string(),
+            uid: uid.to_string(),
+            name: format!("Người {uid}"),
+            text: text.to_string(),
+            is_admin: false,
+            now_ms,
+        }
+    }
+
+    #[test]
+    fn ghepchu_choi_tron_vong_dung_sai_bo_qua_dung() {
+        let mut games = Games::default();
+        let mut users = MemNoituStats::default();
+        let mut h = NoituHandler::new();
+        let t0 = 1_700_000_000_000u64;
+        // Mở ván → effect chuẩn bị câu đố.
+        let out = h.handle_command(&mut games, &mut users, input("tg", "u1", &["gc"]));
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, NoituEffect::GhepchuNeedsPuzzle { .. })));
+        // Chuẩn bị câu đố (kho dự phòng, không cần mạng) → thẻ vòng 1.
+        let used: HashSet<String> = HashSet::new();
+        let puzzle = ghepchu::prepare_puzzle(&used, &mut rand::thread_rng());
+        let out = h.complete_ghepchu_puzzle(&mut games, "tg", puzzle, "Bắt đầu!", t0 + 1_000);
+        assert!(
+            matches!(&out.replies[..], [NoituReply::GhepchuCard { spec, .. }] if spec["type"] == "ghepchu"),
+            "{}",
+            out.joined_text()
+        );
+        assert!(out.joined_text().contains("Bắt đầu!"));
+        let answer = games
+            .ghepchu
+            .get("tg")
+            .unwrap()
+            .puzzle
+            .clone()
+            .unwrap()
+            .answer;
+        // Đáp sai → báo 1 lần; đáp sai nữa cùng vòng → im.
+        let out = h.handle_incoming(&mut games, &mut users, incoming("tg", "u1", "sai bét", t0 + 2_000));
+        assert!(out.joined_text().contains("Chưa đúng rồi"));
+        let out = h.handle_incoming(&mut games, &mut users, incoming("tg", "u1", "sai nữa", t0 + 3_000));
+        assert!(out.replies.is_empty());
+        // Người khác gõ đáp án đúng cũng không tính.
+        let out = h.handle_incoming(&mut games, &mut users, incoming("tg", "u2", &answer, t0 + 4_000));
+        assert!(out.replies.is_empty());
+        // Đáp đúng → +10 điểm, effect chuẩn bị câu tiếp.
+        let out = h.handle_incoming(&mut games, &mut users, incoming("tg", "u1", &answer, t0 + 5_000));
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, NoituEffect::GhepchuNeedsPuzzle { .. })));
+        assert_eq!(users.load("u1").points, 10.0);
+        assert_eq!(users.load("u1").modes.get("gc").copied().unwrap_or(0.0), 10.0);
+        // Câu tiếp → skip trừ 5s rồi hoàn tất vòng mới.
+        let mut used2 = HashSet::new();
+        used2.insert(answer.clone());
+        let puzzle2 = ghepchu::prepare_puzzle(&used2, &mut rand::thread_rng());
+        let out = h.complete_ghepchu_puzzle(&mut games, "tg", puzzle2, "Vòng 2!", t0 + 6_000);
+        assert!(out.joined_text().contains("Vòng 2!"));
+        let out = h.handle_command(&mut games, &mut users, {
+            let mut i = input("tg", "u1", &["skip"]);
+            i.now_ms = t0 + 7_000;
+            i
+        });
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, NoituEffect::GhepchuNeedsPuzzle { .. })));
+        // Dừng ván bằng tin "stop" → thẻ kết thúc.
+        let out = h.handle_incoming(&mut games, &mut users, incoming("tg", "u1", "stop", t0 + 8_000));
+        assert!(
+            matches!(&out.replies[..], [NoituReply::GhepchuCard { spec, .. }] if spec["status"] == "stopped"),
+            "{}",
+            out.joined_text()
+        );
+        assert!(out.joined_text().contains("đã dừng ván Ghép Chữ"));
+        assert!(!games.ghepchu.is_busy("tg", (t0 + 9_000) as i64));
+    }
+
+    #[test]
+    fn ghepchu_het_gio_90s_ra_the_ket_thuc() {
+        let mut games = Games::default();
+        let mut users = MemNoituStats::default();
+        let mut h = NoituHandler::new();
+        let t0 = 1_700_000_000_000u64;
+        h.handle_command(&mut games, &mut users, input("tt", "u1", &["gc"]));
+        let puzzle = ghepchu::prepare_puzzle(&HashSet::new(), &mut rand::thread_rng());
+        let out = h.complete_ghepchu_puzzle(&mut games, "tt", puzzle, "Bắt đầu!", t0 + 1_000);
+        let (deadline, token) = games.ghepchu.schedule_expiry("tt").unwrap();
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, NoituEffect::ScheduleGhepchuExpiry { .. })));
+        // Token sai → không làm gì.
+        let out =
+            h.handle_ghepchu_timeout(&mut games, "tt", deadline as u64, token + 99, deadline as u64);
+        assert!(out.replies.is_empty());
+        // Tới hạn đúng → thẻ kết thúc.
+        let out =
+            h.handle_ghepchu_timeout(&mut games, "tt", deadline as u64, token, deadline as u64);
+        assert!(
+            matches!(&out.replies[..], [NoituReply::GhepchuCard { spec, .. }] if spec["status"] == "finished"),
+            "{}",
+            out.joined_text()
+        );
+        assert!(out.joined_text().contains("Hết giờ!"));
+    }
+
+    #[test]
+    fn solo_mo_man_co_nghia_va_bot_bi_thi_can_api() {
+        let mut games = Games::default();
+        let mut users = MemNoituStats::default();
+        let mut h = NoituHandler::new();
+        let out = h.handle_command(&mut games, &mut users, input("ts", "u1", &["go"]));
+        // Từ mở màn luôn kèm nghĩa (15/15 từ mở có nghĩa curated).
+        assert!(out.joined_text().contains("📖 Ý nghĩa:"), "{}", out.joined_text());
+        // Bot trả cụm có nghĩa → text kèm nghĩa; nếu bí curated thì
+        // handler trả effect nhờ adapter tra API động (không tự thua).
+        let session = games.noitu.get("ts").unwrap();
+        match crate::noitu::NoituStore::bot_reply_with_meaning(&session) {
+            Some((reply, meaning)) => {
+                assert!(!reply.display.is_empty());
+                assert!(!meaning.is_empty());
+            }
+            None => {
+                // Chơi 1 nước đúng để kích lượt bot: tìm cụm bắt đầu bằng
+                // tiếng nối của từ mở màn trong kho bot.
+                let need = session.current.last.clone();
+                let human = crate::noitu::SOLO_BOT_PHRASES
+                    .iter()
+                    .find(|p| {
+                        p.split_whitespace().next().map(|f| crate::noitu::normalize_phrase(f))
+                            == Some(crate::noitu::normalize_phrase(&need))
+                    })
+                    .copied();
+                if let Some(human) = human {
+                    let out = h.handle_incoming(
+                        &mut games,
+                        &mut users,
+                        incoming("ts", "u1", human, 1_700_000_001_000),
+                    );
+                    assert!(
+                        out.joined_text().contains("📖 Ý nghĩa:")
+                            || out.effects.iter().any(|e| matches!(
+                                e,
+                                NoituEffect::SoloBotNeedsDynamicReply { .. }
+                            )),
+                        "{}",
+                        out.joined_text()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solo_bot_dynamic_reply_khong_co_nghia_thi_nguoi_thang() {
+        let mut games = Games::default();
+        let mut users = MemNoituStats::default();
+        let mut h = NoituHandler::new();
+        h.handle_command(&mut games, &mut users, input("td", "u1", &["go"]));
+        // API động cũng không có cụm có nghĩa → người thắng +5⭐.
+        let out = h.complete_solo_bot_reply(&mut games, &mut users, "td", "", None, 1_700_000_001_000);
+        assert!(out.joined_text().contains("BẠN ĐÃ THẮNG JOHNTRAN AI!"));
+        assert!(out.joined_text().contains("+5⭐") || out.joined_text().contains("5⭐"));
+        assert!(!games.noitu.is_active("td"));
     }
 
     #[test]

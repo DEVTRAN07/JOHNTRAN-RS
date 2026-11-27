@@ -26,6 +26,8 @@ use std::sync::{Mutex, OnceLock};
 /// Lớp lệnh `/caro` — xem [`caro_cmd`]: parse lệnh/tin nhắn thường,
 /// menu chọn chế độ, thống kê sao/BXH, và hợp đồng nối dây cho router.
 pub mod caro_cmd;
+pub mod game_stats;
+pub mod ghepchu;
 pub mod noitu_cmd;
 pub mod sam_cmd;
 pub mod tlmn_cmd;
@@ -66,6 +68,7 @@ pub struct Games {
     pub noitu_rooms: noitu::NoituRoomStore,
     pub sam: sam::SamStore,
     pub tlmn: tlmn::TlmnStore,
+    pub ghepchu: ghepchu::GhepchuStore,
 }
 
 /// Store game toàn cục (một instance duy nhất cho cả process).
@@ -636,6 +639,15 @@ pub mod caro {
     #[derive(Default)]
     pub struct CaroStore {
         sessions: HashMap<String, CaroSession>,
+        /// Bàn cuối cùng của mỗi nhóm sau khi ván kết thúc (rời/hủy/
+        /// hết giờ/thắng thua) — JS nhớ bàn theo nhóm qua `boardCards`
+        /// (`plugins/commands/caro.js`); Rust trước đây xóa hẳn trong
+        /// `finish()` nên người chơi quay lại nhóm sau khi rời chỉ còn
+        /// thấy "Nhóm hiện không có ván Caro". `finish()` chuyển bàn
+        /// vào đây thay vì vứt; `/caro board` và menu `/caro` trần
+        /// hiển thị lại bàn này khi không còn ván đang chạy. Ván mới
+        /// mở ra thì xóa bàn nhớ (bàn mới thay thế).
+        last_boards: HashMap<String, CaroSession>,
         next_generation: u64,
     }
 
@@ -649,9 +661,23 @@ pub mod caro {
         pub fn is_playing(&self, thread_id: &str) -> bool {
             self.sessions.get(thread_id).is_some_and(|s| s.status == Status::Active)
         }
-        /// Xóa session khỏi bộ nhớ (sau khi ván kết thúc và đã thông báo).
+        /// Kết thúc ván: dời session khỏi bàn đang chơi nhưng GIỮ lại
+        /// làm "bàn cũ" của nhóm (xem `last_boards`) để `/caro board`
+        /// vẫn xem lại được sau khi người chơi rời/quay lại.
         pub fn finish(&mut self, thread_id: &str) -> bool {
-            self.sessions.remove(thread_id).is_some()
+            match self.sessions.remove(thread_id) {
+                Some(session) => {
+                    self.last_boards.insert(thread_id.to_string(), session);
+                    true
+                }
+                None => false,
+            }
+        }
+
+        /// Bàn cũ đã kết thúc của nhóm (nếu có) — `/caro board` dùng
+        /// khi không còn ván đang chạy.
+        pub fn last_board(&self, thread_id: &str) -> Option<CaroSession> {
+            self.last_boards.get(thread_id).cloned()
         }
 
         fn generation(&mut self) -> u64 {
@@ -703,6 +729,7 @@ pub mod caro {
                 lobby_token: 0,
                 generation: self.generation(),
             };
+            self.last_boards.remove(thread_id);
             self.sessions.insert(thread_id.to_string(), session.clone());
             Ok(session)
         }
@@ -739,6 +766,7 @@ pub mod caro {
                 lobby_token: 0,
                 generation: self.generation(),
             };
+            self.last_boards.remove(thread_id);
             self.sessions.insert(thread_id.to_string(), session.clone());
             Ok(session)
         }
@@ -1447,6 +1475,134 @@ pub mod noitu {
             self.sessions.insert(thread_id.to_string(), session.clone());
             Some(SoloFinish { session, outcome, score })
         }
+
+const CURATED_MEANINGS: &[(&str, &str)] = &[
+    ("từ chức", "Rời bỏ chức vụ hoặc vị trí công tác mà mình đang đảm nhiệm."),
+    ("học sinh", "Người học tập tại trường phổ thông."),
+    ("bông hoa", "Bộ phận của cây, thường có màu sắc và hương thơm, dùng để sinh sản."),
+    ("bầu trời", "Khoảng không gian rộng lớn nhìn thấy phía trên mặt đất."),
+    ("trường học", "Nơi tổ chức việc dạy và học."),
+    ("bóng đá", "Môn thể thao mà hai đội dùng chân đưa bóng vào khung thành đối phương."),
+    ("nước biển", "Nước mặn tạo thành biển và đại dương."),
+    ("cây xanh", "Cây cối có lá chứa diệp lục và thường có màu xanh."),
+    ("cá voi", "Động vật có vú sống ở biển, có thân hình lớn."),
+    ("mưa rào", "Cơn mưa thường đến nhanh, hạt mưa lớn và kéo dài không lâu."),
+    ("bàn học", "Chiếc bàn dùng để ngồi học hoặc làm việc."),
+    ("sinh viên", "Người đang theo học tại trường cao đẳng hoặc đại học."),
+    ("sinh nhật", "Ngày kỷ niệm ngày một người được sinh ra."),
+    ("sinh học", "Ngành khoa học nghiên cứu về sự sống và sinh vật."),
+    ("sinh giới", "Toàn bộ thế giới sinh vật, bao gồm các sinh vật sống trên Trái Đất."),
+    ("hoa hồng", "Loài hoa có cánh mềm, thường có gai ở thân và nhiều màu sắc."),
+    ("hoa quả", "Cách gọi chung các loại quả dùng làm thực phẩm."),
+    ("hoa lá", "Cây cỏ, hoa và lá nói chung."),
+    ("trời xanh", "Bầu trời có màu xanh khi thời tiết quang đãng."),
+    ("trời mưa", "Hiện tượng nước từ khí quyển rơi xuống mặt đất."),
+    ("trời nắng", "Thời tiết có ánh sáng và nhiệt từ Mặt Trời chiếu xuống."),
+    ("học tập", "Quá trình tiếp thu kiến thức và rèn luyện kỹ năng."),
+    ("học hành", "Việc học tập, trau dồi kiến thức."),
+    ("học phí", "Khoản tiền phải nộp cho cơ sở giáo dục để được học."),
+    ("đá bóng", "Hoạt động chơi bóng đá."),
+    ("đá cầu", "Môn thể thao dùng chân tâng và chuyền quả cầu."),
+    ("đá quý", "Khoáng vật hiếm có vẻ đẹp, thường dùng làm trang sức."),
+    ("biển cả", "Vùng biển rộng lớn."),
+    ("biển xanh", "Biển có màu xanh do ánh sáng và đặc điểm của nước biển."),
+    ("biển đảo", "Các vùng biển và đảo thuộc một khu vực."),
+    ("xanh mát", "Có màu xanh và tạo cảm giác dịu, dễ chịu."),
+    ("xanh tươi", "Có màu xanh non, tràn đầy sức sống."),
+    ("xanh biếc", "Có màu xanh đậm và trong."),
+    ("voi rừng", "Voi sống trong môi trường tự nhiên."),
+    ("voi con", "Voi còn nhỏ."),
+    ("voi châu á", "Loài voi sinh sống chủ yếu ở Nam Á và Đông Nam Á."),
+    ("rào chắn", "Vật hoặc kết cấu dùng để ngăn cách, bảo vệ."),
+    ("rào cản", "Điều gây trở ngại cho một hoạt động hoặc quá trình."),
+    ("rào giậu", "Hàng rào làm bằng cây, tre hoặc vật liệu khác để bao quanh."),
+    ("viên chức", "Công dân được tuyển dụng vào vị trí việc làm tại đơn vị sự nghiệp công lập."),
+    ("viên mãn", "Đầy đủ, trọn vẹn và đạt trạng thái như mong muốn."),
+    ("viên ngọc", "Viên đá quý có giá trị, thường được chế tác làm trang sức."),
+    ("chức năng", "Vai trò hoặc công dụng của một người, vật hay bộ phận."),
+    ("chức vụ", "Vị trí hoặc vai trò được giao trong một tổ chức."),
+    ("chức trách", "Nhiệm vụ và trách nhiệm gắn với một vị trí."),
+    ("năng lượng", "Đại lượng vật lý đặc trưng cho khả năng sinh công."),
+    ("năng suất", "Lượng sản phẩm hoặc kết quả tạo ra trong một đơn vị thời gian."),
+    ("năng động", "Chủ động, linh hoạt và tích cực trong hoạt động."),
+    ("lượng tử", "Một đơn vị rời rạc của đại lượng vật lý trong lý thuyết lượng tử."),
+    ("lượng giác", "Nhánh toán học nghiên cứu quan hệ giữa góc và cạnh của tam giác."),
+    ("tử tế", "Có cách cư xử tốt, biết quan tâm và tôn trọng người khác."),
+    ("tử vi", "Hình thức luận đoán vận mệnh dựa trên ngày giờ sinh theo quan niệm dân gian."),
+    ("tử số", "Số nằm ở phía trên của vạch phân số."),
+    ("tế nhị", "Khéo léo, ý tứ trong cách cư xử."),
+    ("tế bào", "Đơn vị cấu trúc và chức năng cơ bản của cơ thể sống."),
+    ("nhịp điệu", "Sự lặp lại có quy luật của âm thanh hoặc chuyển động."),
+    ("nhị phân", "Hệ đếm cơ số hai, chỉ sử dụng hai chữ số 0 và 1."),
+    ("điệu nhạc", "Giai điệu hoặc nét nhạc có đặc điểm riêng."),
+    ("điệu bộ", "Cử chỉ và dáng vẻ thể hiện qua hành động."),
+    ("điệu nhảy", "Chuỗi động tác cơ thể theo nhạc."),
+    ("nhạc cụ", "Dụng cụ dùng để tạo ra âm thanh trong âm nhạc."),
+    ("nhạc sĩ", "Người sáng tác hoặc hoạt động chuyên môn về âm nhạc."),
+    ("cụ thể", "Rõ ràng, xác định, không chung chung."),
+    ("cụ già", "Người đã cao tuổi."),
+    ("thể thao", "Hoạt động vận động có quy tắc nhằm rèn luyện sức khỏe hoặc thi đấu."),
+    ("thể chất", "Những đặc điểm và năng lực về cơ thể của con người."),
+    ("thao trường", "Nơi tổ chức luyện tập quân sự."),
+    ("thao tác", "Động tác hoặc cách thực hiện một công việc."),
+    ("trường đời", "Môi trường xã hội nơi con người trải nghiệm và học hỏi."),
+    ("tập trung", "Dồn sự chú ý hoặc nguồn lực vào một việc."),
+    ("tập luyện", "Thực hành lặp lại để nâng cao kỹ năng hoặc thể lực."),
+    ("trung tâm", "Phần hoặc điểm ở giữa; nơi tập trung hoạt động."),
+    ("trung thực", "Ngay thẳng, tôn trọng sự thật."),
+    ("tâm lý", "Những hiện tượng và quá trình diễn ra trong đời sống tinh thần."),
+    ("tâm hồn", "Đời sống tình cảm và tinh thần của con người."),
+    ("lý tưởng", "Mục tiêu cao đẹp mà con người hướng tới."),
+    ("lý do", "Điều giải thích nguyên nhân của một sự việc."),
+    ("tưởng tượng", "Tạo ra hình ảnh hoặc ý tưởng trong trí óc."),
+    ("tượng trưng", "Dùng hình ảnh hoặc sự vật để đại diện cho ý nghĩa khác."),
+    ("thực tế", "Những gì tồn tại hoặc diễn ra trong đời sống thực."),
+    ("thực hành", "Áp dụng kiến thức vào hoạt động hoặc công việc cụ thể."),
+    ("hành động", "Việc làm có chủ ý của con người."),
+    ("hành trình", "Quá trình di chuyển hoặc trải qua một chặng đường."),
+    // 5 cụm mở màn của bản Rust không có trong map native (START_PHRASES
+    // rộng hơn OPENING_PHRASES của JS) — viết thêm cùng giọng để mọi cụm
+    // mở màn đều có nghĩa, ván solo không bao giờ thiếu nghĩa mở màn.
+    ("máy tính", "Thiết bị điện tử dùng để xử lý thông tin và dữ liệu."),
+    ("mặt trời", "Ngôi sao ở trung tâm hệ Mặt Trời, chiếu sáng và sưởi ấm Trái Đất."),
+    ("đường phố", "Con đường trong khu dân cư hoặc đô thị."),
+    ("sách vở", "Sách và vở dùng cho việc học tập."),
+    ("điện thoại", "Thiết bị dùng để liên lạc bằng giọng nói và tin nhắn."),
+];
+
+    /// Nghĩa curated cho 1 cụm — port `curated_definition` của
+    /// `native/game-core-rs/src/noitu_ai.rs` (JS `getCuratedMeaning`:
+    /// tra map này TRƯỚC khi gọi API từ điển). So khớp sau khi chuẩn
+    /// hóa (bỏ dấu) nên "HỌC SINH!" vẫn trúng.
+    pub fn curated_meaning(phrase: &str) -> Option<&'static str> {
+        let normalized = normalize_phrase(phrase);
+        if normalized.is_empty() {
+            return None;
+        }
+        Self::CURATED_MEANINGS
+            .iter()
+            .find(|(key, _)| normalize_phrase(key) == normalized)
+            .map(|(_, definition)| *definition)
+    }
+
+    /// Bot chọn cụm nối tiếp tiếng cuối hiện tại, chưa dùng, và PHẢI có
+    /// nghĩa curated — port `choose_reply_with_meaning` của native
+    /// (JS `chooseReplyWithMeaning`: không có cụm kèm nghĩa thì Bot bí,
+    /// người chơi thắng +5⭐). Khác `bot_reply` (chỉ cần nối được):
+    /// hàm này đảm bảo lượt Bot luôn in được dòng "📖 Ý nghĩa".
+    pub fn bot_reply_with_meaning(session: &NoituSession) -> Option<(Phrase, &'static str)> {
+        let need = session.current.last.clone();
+        for raw in SOLO_BOT_PHRASES {
+            let Some(p) = parse_phrase(raw) else { continue };
+            if p.first != need || session.used.contains(&p.normalized) {
+                continue;
+            }
+            if let Some(meaning) = Self::curated_meaning(&p.display) {
+                return Some((p, meaning));
+            }
+        }
+        None
+    }
 
         /// Bot chọn cụm nối tiếp tiếng cuối hiện tại, chưa dùng.
         /// Trả None khi Bot không nối được → người chơi thắng (+5⭐).

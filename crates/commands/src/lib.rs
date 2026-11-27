@@ -9,6 +9,7 @@
 pub mod admin;
 pub mod autocmds;
 pub mod autodown_event;
+pub mod dict;
 pub mod eventcmds;
 pub mod fun;
 pub mod media;
@@ -701,7 +702,7 @@ mod tests {
     fn ctx_for_test() -> CmdCtx<'static> {
         let config = Box::leak(Box::new(config::Config::default()));
         let thread_store = Box::leak(Box::new(store::ThreadStore {
-            store: store::Store::new_json("/tmp/lib-test-store.json"),
+            store: store::Store::new_json("/tmp/jt-lib-test-store.json"),
         }));
         CmdCtx::new(
             "123",
@@ -996,7 +997,7 @@ mod tests {
             vec!["a".into()],
             Box::leak(Box::new(config::Config::default())),
             Box::leak(Box::new(store::ThreadStore {
-                store: store::Store::new_json("/tmp/lib-test-store.json"),
+                store: store::Store::new_json("/tmp/jt-lib-test-store.json"),
             })),
             None,
             std::time::Instant::now(),

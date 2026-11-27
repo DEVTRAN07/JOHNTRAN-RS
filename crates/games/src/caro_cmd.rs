@@ -1215,7 +1215,14 @@ impl CaroHandler {
         }
 
         if action == "board" || action == "status" {
-            return match store.get(thread_id) {
+            // Không còn ván đang chạy thì hiện BÀN CŨ đã nhớ (người chơi
+            // quay lại nhóm sau khi rời vẫn xem lại được bàn vừa chơi —
+            // JS nhớ bàn theo nhóm qua `boardCards`; Rust trước đây xóa
+            // hẳn trong `finish()` nên chỉ còn câu báo không có ván).
+            return match store
+                .get(thread_id)
+                .or_else(|| store.last_board(thread_id))
+            {
                 None => CaroOutput::text("⚠️ Nhóm hiện không có ván Caro."),
                 Some(session) => CaroOutput::board(session, "⚔️ BÀN CỜ CARO HIỆN TẠI", vec![]),
             };
@@ -1758,5 +1765,54 @@ mod tests {
         // Không có ván: "125" không làm gì.
         assert!(h.handle_incoming(&mut store, &mut users, incoming("125")).is_none());
         assert!(h.handle_incoming(&mut store, &mut users, incoming("lose")).is_none());
+    }
+
+    #[test]
+    fn ban_cu_duoc_nho_sau_khi_roi_va_xem_lai_duoc_bang_board() {
+        let mut h = CaroHandler::new();
+        let mut store = CaroStore::default();
+        let mut users = FakeUsers::default();
+        // Mở ván solo, đánh 1 nước rồi rời (hủy ván).
+        let out = h.handle_command(
+            &mut store,
+            &mut users,
+            input("t9", "u1", "An", vec!["solo"]),
+        );
+        assert!(!out.replies.is_empty());
+        let moved = h
+            .handle_command(&mut store, &mut users, input("t9", "u1", "An", vec!["1"]))
+            .replies;
+        assert!(!moved.is_empty());
+        let leave = h.handle_command(
+            &mut store,
+            &mut users,
+            input("t9", "u1", "An", vec!["leave"]),
+        );
+        assert!(leave
+            .effects
+            .iter()
+            .any(|e| matches!(e, CaroEffect::FinishGame)));
+        // Adapter áp FinishGame -> finish(): bàn rời khỏi bàn chơi...
+        assert!(store.get("t9").is_none() || store.get("t9").unwrap().status == Status::Ended);
+        store.finish("t9");
+        assert!(store.get("t9").is_none());
+        // ...nhưng vẫn nhớ bàn cũ: /caro board hiện lại bàn đó.
+        let board = h.handle_command(
+            &mut store,
+            &mut users,
+            input("t9", "u1", "An", vec!["board"]),
+        );
+        assert_eq!(board.replies.len(), 1);
+        assert!(matches!(
+            board.replies[0],
+            CaroReply::Board { .. }
+        ));
+        // Ván mới mở ra thì bàn cũ bị thay thế.
+        let _ = h.handle_command(
+            &mut store,
+            &mut users,
+            input("t9", "u1", "An", vec!["solo"]),
+        );
+        assert!(store.last_board("t9").is_none());
     }
 }
