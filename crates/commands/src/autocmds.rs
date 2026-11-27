@@ -1379,6 +1379,22 @@ pub fn autosend_tick_message_at(unix_secs: u64) -> Option<String> {
     ))
 }
 
+/// Quyết định tick gửi theo giờ cho 1 nhóm (port điều kiện trong
+/// `onLoad` của autosend.js): nhóm phải bật (`auto_send=true`), chưa
+/// gửi giờ này (`auto_send_hour` khác khóa giờ hiện tại), và giờ hiện
+/// tại phải có câu theo giờ. Trả `Some(text)` khi tick này phải gửi,
+/// `None` khi bỏ qua — tắt, đã gửi giờ này, hoặc giờ im lặng 1–5h sáng.
+pub fn autosend_tick_due(state: &AutosendState, now_unix_secs: u64) -> Option<String> {
+    if !state.enabled {
+        return None;
+    }
+    let current = autosend_hour_key_at(now_unix_secs);
+    if state.last_hour_key.as_deref() == Some(current.as_str()) {
+        return None;
+    }
+    autosend_tick_message_at(now_unix_secs)
+}
+
 /// Tin nhắn gửi ngay khi bật autosend lần đầu (port nhánh bật trong run):
 /// tin theo giờ hiện tại, hoặc fallback khi giờ im lặng.
 pub fn autosend_welcome_message_at(unix_secs: u64) -> String {
@@ -1898,6 +1914,60 @@ mod tests {
         assert!(msg.contains("Buổi sáng đầy năng lượng"));
         // 2026-11-25 18:00 UTC = 01:00 VN → giờ im lặng.
         assert!(autosend_tick_message_at(1_795_629_600).is_none());
+    }
+
+    #[test]
+    fn autosend_tick_due_gui_dung_gio_chua_gui() {
+        // Bật, chưa gửi giờ 7h → gửi 1 tin câu 7h.
+        let state = AutosendState {
+            enabled: true,
+            last_hour_key: Some("2026-11-25-06".to_string()),
+        };
+        let msg = autosend_tick_due(&state, 1_795_564_800).expect("7h, chưa gửi giờ này");
+        assert!(msg.contains("Bây Giờ Là: 07:00"));
+        assert!(msg.contains("Buổi sáng đầy năng lượng"));
+    }
+
+    #[test]
+    fn autosend_tick_due_khong_gui_trung_gio() {
+        // Bật nhưng đã gửi giờ 7h rồi → không gửi lại trong cùng giờ.
+        let state = AutosendState {
+            enabled: true,
+            last_hour_key: Some("2026-11-25-07".to_string()),
+        };
+        assert!(autosend_tick_due(&state, 1_795_564_800).is_none());
+    }
+
+    #[test]
+    fn autosend_tick_due_gui_lai_gio_moi() {
+        // Đã gửi 7h, sang 8h → gửi lại 1 tin mới (câu 8h).
+        let state = AutosendState {
+            enabled: true,
+            last_hour_key: Some("2026-11-25-07".to_string()),
+        };
+        let msg = autosend_tick_due(&state, 1_795_568_400).expect("8h phải gửi lại");
+        assert!(msg.contains("Bây Giờ Là: 08:00"));
+    }
+
+    #[test]
+    fn autosend_tick_due_tat_thi_khong_gui() {
+        let state = AutosendState {
+            enabled: false,
+            last_hour_key: None,
+        };
+        assert!(autosend_tick_due(&state, 1_795_564_800).is_none());
+    }
+
+    #[test]
+    fn autosend_tick_due_im_lang_1_den_5h_sang() {
+        // Bật, chưa gửi — nhưng 01:00 và 03:00 giờ VN không có câu
+        // theo giờ → im lặng.
+        let state = AutosendState {
+            enabled: true,
+            last_hour_key: None,
+        };
+        assert!(autosend_tick_due(&state, 1_795_629_600).is_none()); // 01:00
+        assert!(autosend_tick_due(&state, 1_795_636_800).is_none()); // 03:00
     }
 
     #[test]

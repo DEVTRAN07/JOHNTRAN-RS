@@ -2871,6 +2871,9 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     let mut flush_tick = tokio::time::interval(Duration::from_millis(topchat_flush_ms()));
     let mut cache_flush_tick = tokio::time::interval(CACHE_FLUSH_INTERVAL);
     let mut cleanup_tick = tokio::time::interval(WORKER_CLEANUP_INTERVAL);
+    // Tick autosend mỗi phút (JS: TICK_INTERVAL 60s trong onLoad
+    // autosend.js) — quét nhóm bật autosend rồi gửi tin theo giờ.
+    let mut autosend_tick = tokio::time::interval(Duration::from_secs(60));
 
     // Sampler độ trễ vòng lặp (tương đương event-loop lag của Node —
     // JS `core/health.js` dùng histogram `perf_hooks`, Rust/tokio
@@ -3003,6 +3006,15 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                     if removed > 0 {
                         println!("[listen] dọn {removed} worker nhóm im lặng");
                     }
+                }
+                _ = autosend_tick.tick() => {
+                    // Tick autosend: quét nhóm bật autosend rồi gửi tin
+                    // theo giờ — chạy task nền, không chặn vòng nhận
+                    // event; tick chồng nhau bị chặn trong router.
+                    let router2 = router.clone();
+                    tokio::spawn(async move {
+                        router2.run_autosend_tick().await;
+                    });
                 }
                 event = rx.recv() => {
                     let Some(event) = event else {

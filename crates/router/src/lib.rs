@@ -98,6 +98,11 @@ pub struct Router {
     sticker_pool: Mutex<Option<StickerPoolCache>>,
     /// URL GIF autosend (assets/autosend.json) — nạp lười 1 lần.
     autosend_gifs: Mutex<Option<Vec<String>>>,
+    /// Khóa chống tick autosend chạy chồng nhau (JS: biến `sending`
+    /// trong `onLoad` autosend.js): tick trước chưa xong thì tick sau
+    /// bỏ qua — tick chạy trong task nền, `try_lock` không bao giờ
+    /// chặn đường nhận event.
+    autosend_tick_lock: Mutex<()>,
     /// Cache hồ sơ + đường dẫn avatar local của người dùng (TTL 15 phút)
     /// để không gọi `get_user_info` + tải ảnh lặp lại mỗi lệnh (<1s).
     user_cache: Mutex<HashMap<String, CachedProfile>>,
@@ -535,6 +540,7 @@ impl Router {
             sticker_jobs: Arc::new(Mutex::new(HashMap::new())),
             sticker_pool: Mutex::new(None),
             autosend_gifs: Mutex::new(None),
+            autosend_tick_lock: Mutex::new(()),
             user_cache: Mutex::new(HashMap::new()),
             group_info_cache: Mutex::new(HashMap::new()),
             topchat_pending: Arc::new(std::sync::Mutex::new(
@@ -3586,6 +3592,149 @@ impl Router {
         }
     }
 
+/// Tải 1 GIF ngẫu nhiên từ danh sách rồi gửi làm file đính kèm
+/// (best-effort, đúng JS: tải lỗi thì chỉ mất ảnh trang trí, tin nhắn
+/// vẫn gửi). File tạm dọn sau 180s như các file tạm khác.
+async fn send_autosend_gif(
+    http: &reqwest::Client,
+    bot: &ZaloBot,
+    thread_id: &str,
+    is_group: bool,
+    gif_urls: &[String],
+) {
+    let Some(url) = gif_urls.choose(&mut rand::thread_rng()) else {
+        return;
+    };
+    let Ok(resp) = http
+        .get(url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return;
+    };
+    let Ok(bytes) = resp.bytes().await else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!(
+        "jt-autosend-{}.gif",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    if std::fs::write(&path, &bytes).is_ok() {
+        let p = path.to_string_lossy().to_string();
+        let _ = bot.send_attachment(thread_id, &p, is_group).await;
+        schedule_cleanup(path);
+    }
+}
+
+    /// Tick gửi tin autosend theo giờ (port `onLoad` trong
+    /// plugins/commands/autosend.js): quét mọi nhóm, nhóm nào
+    /// `auto_send=true` (và bot đang BẬT trong nhóm đó) mà chưa gửi
+    /// giờ này thì gửi tin theo giờ + GIF ngẫu nhiên, rồi ghi
+    /// `auto_send_hour`. Im lặng 1–5h sáng; chỉ đánh dấu giờ đã gửi
+    /// khi tin nhắn đã gửi thành công (gửi lỗi thì tick sau thử lại,
+    /// không mất lượt cũng không gửi trùng). Chống tick chồng nhau
+    /// bằng `autosend_tick_lock` như JS (`sending`). Lỗi từng nhóm
+    /// chỉ log, không dừng quét nhóm khác. Chạy trong task nền của
+    /// listen.rs, không chặn đường nhận event.
+    pub async fn run_autosend_tick(&self) {
+        let Ok(_guard) = self.autosend_tick_lock.try_lock() else {
+            return;
+        };
+        let sent = self.run_autosend_tick_inner().await;
+        if sent > 0 {
+            println!("[autosend] tick đã gửi {sent} nhóm");
+        }
+    }
+
+    async fn run_autosend_tick_inner(&self) -> usize {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return 0;
+        };
+        let all = match tokio::time::timeout(Duration::from_secs(10), bot.get_all_groups()).await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                println!("[autosend] tick: không lấy được danh sách nhóm: {e}");
+                return 0;
+            }
+            Err(_) => {
+                println!("[autosend] tick: lấy danh sách nhóm quá 10 giây");
+                return 0;
+            }
+        };
+        // Đọc 1 lần toàn bộ record thread thô (`Store::all` đọc cache
+        // RAM/mirror, không gọi mạng) thay vì đọc store theo từng nhóm.
+        let stored = match self.thread_store.store.all().await {
+            Ok(m) => m,
+            Err(e) => {
+                println!("[autosend] tick: không đọc được dữ liệu nhóm: {e}");
+                return 0;
+            }
+        };
+        let now = commands::autocmds::vn_now_unix_secs();
+        let hour_key = commands::autocmds::autosend_hour_key_at(now);
+        let gifs = self.autosend_gif_urls().await;
+        let mut sent = 0;
+        for gid in all.grid_ver_map.keys() {
+            let raw: serde_json::Value = stored
+                .get(gid)
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(serde_json::Value::Object(Default::default()));
+            // Bot TẮT trong nhóm → im lặng hoàn toàn (chỉ /bot on và
+            // /bot status lọt, như chốt bật/tắt của router).
+            if !commands::admin::is_group_bot_enabled(
+                raw.get("bot_enabled").and_then(|x| x.as_bool()),
+            ) {
+                continue;
+            }
+            let state = commands::autocmds::AutosendState {
+                enabled: raw
+                    .get("auto_send")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                last_hour_key: raw
+                    .get("auto_send_hour")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string()),
+            };
+            let Some(text) = commands::autocmds::autosend_tick_due(&state, now) else {
+                continue;
+            };
+            match bot.send_message(gid, &text, true).await {
+                Ok(_) => {
+                    // Chỉ đánh dấu giờ đã gửi khi tin đã gửi thành
+                    // công (đúng JS: `sendOk` rồi mới ghi
+                    // `auto_send_hour`); ghi lỗi thì tick sau gửi lại
+                    // giờ này thay vì im luôn tới giờ kế tiếp.
+                    if let Err(e) = self
+                        .set_raw_thread_key(gid, "auto_send_hour", serde_json::json!(hour_key))
+                        .await
+                    {
+                        println!(
+                            "[autosend] tick: gửi xong tới {gid} nhưng không ghi được giờ đã gửi: {e}"
+                        );
+                    } else {
+                        sent += 1;
+                    }
+                    // GIF trang trí best-effort, không ảnh hưởng giờ
+                    // đã gửi (tin nhắn đã tới tay người dùng).
+                    Self::send_autosend_gif(&self.http, &bot, gid, true, &gifs).await;
+                }
+                Err(e) => {
+                    println!("[autosend] tick: không gửi được tới nhóm {gid}: {e}");
+                }
+            }
+        }
+        sent
+    }
+
     /// Gửi tin chào mừng khi bật autosend lần đầu (JS: autosend on gửi
     /// ngay 1 tin để user THẤY nó chạy). Gửi sau 1s để tin "đã bật"
     /// (Reply trả về trước) tới trước; kèm GIF ngẫu nhiên nếu tải được,
@@ -3605,31 +3754,7 @@ impl Router {
             tokio::time::sleep(Duration::from_millis(1000)).await;
             let _ = bot.send_message(&thread_id, &send.text, is_group).await;
             if let Some(url) = send.gif_url {
-                if let Ok(resp) = http
-                    .get(&url)
-                    .timeout(Duration::from_secs(8))
-                    .send()
-                    .await
-                {
-                    if let Ok(bytes) = resp.bytes().await {
-                        if !bytes.is_empty() {
-                            let path = std::env::temp_dir().join(format!(
-                                "jt-autosend-{}.gif",
-                                SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_millis())
-                                    .unwrap_or(0)
-                            ));
-                            if std::fs::write(&path, &bytes).is_ok() {
-                                let p = path.to_string_lossy().to_string();
-                                let _ = bot
-                                    .send_attachment(&thread_id, &p, is_group)
-                                    .await;
-                                schedule_cleanup(path);
-                            }
-                        }
-                    }
-                }
+                Self::send_autosend_gif(&http, &bot, &thread_id, is_group, &[url]).await;
             }
         });
     }
