@@ -1060,7 +1060,7 @@ mod tests {
         cfg.admin_bot = admin_bot;
         let config = Box::leak(Box::new(cfg));
         let thread_store = Box::leak(Box::new(store::ThreadStore {
-            store: store::Store::new_json("/tmp/jt-eventcmds-test-store.json"),
+            store: store::Store::new_json("/tmp/eventcmds-test-store.json"),
         }));
         CmdCtx::new(
             "123",

@@ -27,16 +27,16 @@
 //! hợp để main chat quyết; xem báo cáo).
 //!
 //! Biến môi trường:
-//! - `JT_REPO_DIR` — thư mục repo (mặc định: thư mục làm việc hiện tại;
+//! - `REPO_DIR` — thư mục repo (mặc định: thư mục làm việc hiện tại;
 //!   tham số dòng lệnh đầu tiên cũng được nhận làm repo dir).
-//! - `JT_BOT_BIN` — đường dẫn binary bot (mặc định: `target/release/john-tran`,
+//! - `BOT_BIN` — đường dẫn binary bot (mặc định: `target/release/john-tran`,
 //!   rồi `target/debug/john-tran`, rồi `john-tran` trên PATH).
-//! - `JT_BOT_ARGS` — tham số thêm cho bot, tách bằng khoảng trắng.
-//! - `JT_GIT_BIN` (mặc định `git`), `JT_CARGO_BIN` (mặc định `cargo`).
-//! - `JT_SUPERVISOR_PULL_TIMEOUT_SECS` (mặc định 120),
-//!   `JT_SUPERVISOR_BUILD_TIMEOUT_SECS` (mặc định 600).
+//! - `BOT_ARGS` — tham số thêm cho bot, tách bằng khoảng trắng.
+//! - `GIT_BIN` (mặc định `git`), `CARGO_BIN` (mặc định `cargo`).
+//! - `SUPERVISOR_PULL_TIMEOUT_SECS` (mặc định 120),
+//!   `SUPERVISOR_BUILD_TIMEOUT_SECS` (mặc định 600).
 //!
-//! Supervisor đặt `JT_UPDATE_SUPERVISOR=1` cho tiến trình con để lệnh
+//! Supervisor đặt `UPDATE_SUPERVISOR=1` cho tiến trình con để lệnh
 //! `/update` của bot được phép chạy (router kiểm tra biến này + `.git`).
 //! LƯU Ý: supervisor chỉ có ý nghĩa ở deployment git-clone (VPS/máy
 //! local). Trên Docker/Render, runtime image không có git/cargo nên
@@ -327,8 +327,8 @@ pub async fn run_command(
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         COUNTER.fetch_add(1, Ordering::SeqCst)
     });
-    let out_path = std::env::temp_dir().join(format!("jt-sup-out-{tag}.log"));
-    let err_path = std::env::temp_dir().join(format!("jt-sup-err-{tag}.log"));
+    let out_path = std::env::temp_dir().join(format!("sup-out-{tag}.log"));
+    let err_path = std::env::temp_dir().join(format!("sup-err-{tag}.log"));
     let out_file = std::fs::File::create(&out_path)
         .map_err(|e| format!("không tạo được file tạm output: {e}"))?;
     let err_file = std::fs::File::create(&err_path)
@@ -579,7 +579,7 @@ pub async fn do_update(cfg: &SupervisorConfig) -> UpdateOutcome {
 }
 
 /// Build lại bot sau khi pull có thay đổi. Chỉ có ý nghĩa khi bot chạy
-/// bằng binary do cargo build ra trong `<repo>/target` — nếu JT_BOT_BIN
+/// bằng binary do cargo build ra trong `<repo>/target` — nếu BOT_BIN
 /// trỏ ra ngoài thì build không đổi được binary đang chạy nên bỏ qua.
 pub fn bot_is_cargo_built(cfg: &SupervisorConfig) -> bool {
     cfg.bot_bin.starts_with(cfg.repo_dir.join("target"))
@@ -619,7 +619,10 @@ pub struct SupervisorConfig {
 }
 
 fn env_secs(name: &str, default: u64) -> Duration {
+    // Tên cũ `JT_<name>` vẫn được chấp nhận (fallback) để máy cũ
+    // đã export `JT_*` không vỡ.
     std::env::var(name)
+        .or_else(|_| std::env::var(format!("JT_{name}")))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
@@ -628,14 +631,14 @@ fn env_secs(name: &str, default: u64) -> Duration {
 }
 
 impl SupervisorConfig {
-    /// Repo dir: tham số dòng lệnh đầu tiên, rồi `JT_REPO_DIR`, rồi
+    /// Repo dir: tham số dòng lệnh đầu tiên, rồi `REPO_DIR`, rồi
     /// thư mục làm việc hiện tại. Luôn đổi thành đường dẫn tuyệt đối để
     /// binary con (cwd = repo) và đường dẫn target/ không lệch nhau.
     pub fn from_env() -> Self {
         let mut repo_dir = std::env::args()
             .nth(1)
             .map(PathBuf::from)
-            .or_else(|| std::env::var("JT_REPO_DIR").ok().map(PathBuf::from))
+            .or_else(|| std::env::var("REPO_DIR").or_else(|_| std::env::var("JT_REPO_DIR")).ok().map(PathBuf::from))
             .unwrap_or_else(|| {
                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
             });
@@ -644,7 +647,7 @@ impl SupervisorConfig {
                 repo_dir = cwd.join(repo_dir);
             }
         }
-        let bot_bin = std::env::var("JT_BOT_BIN").ok().map(|p| {
+        let bot_bin = std::env::var("BOT_BIN").or_else(|_| std::env::var("JT_BOT_BIN")).ok().map(|p| {
             let pb = PathBuf::from(p);
             // Tuyệt đối, hoặc tên trần (1 component, vd "john-tran") thì
             // giữ nguyên để PATH resolve; đường dẫn tương đối có `/`
@@ -656,7 +659,7 @@ impl SupervisorConfig {
             }
         });
         let bot_bin = bot_bin.unwrap_or_else(|| resolve_bot_bin(&repo_dir));
-        let bot_args = std::env::var("JT_BOT_ARGS")
+        let bot_args = std::env::var("BOT_ARGS").or_else(|_| std::env::var("JT_BOT_ARGS"))
             .ok()
             .map(|s| s.split_whitespace().map(str::to_string).collect())
             .unwrap_or_default();
@@ -664,10 +667,10 @@ impl SupervisorConfig {
             repo_dir,
             bot_bin,
             bot_args,
-            git_bin: std::env::var("JT_GIT_BIN").unwrap_or_else(|_| "git".to_string()),
-            cargo_bin: std::env::var("JT_CARGO_BIN").unwrap_or_else(|_| "cargo".to_string()),
-            pull_timeout: env_secs("JT_SUPERVISOR_PULL_TIMEOUT_SECS", 120),
-            build_timeout: env_secs("JT_SUPERVISOR_BUILD_TIMEOUT_SECS", 600),
+            git_bin: std::env::var("GIT_BIN").or_else(|_| std::env::var("JT_GIT_BIN")).unwrap_or_else(|_| "git".to_string()),
+            cargo_bin: std::env::var("CARGO_BIN").or_else(|_| std::env::var("JT_CARGO_BIN")).unwrap_or_else(|_| "cargo".to_string()),
+            pull_timeout: env_secs("SUPERVISOR_PULL_TIMEOUT_SECS", 120),
+            build_timeout: env_secs("SUPERVISOR_BUILD_TIMEOUT_SECS", 600),
         }
     }
 }
@@ -708,7 +711,7 @@ pub async fn run_iteration(
     cmd.args(&cfg.bot_args)
         .current_dir(&cfg.repo_dir)
         // Để /update của bot được phép chạy (router kiểm tra biến này).
-        .env("JT_UPDATE_SUPERVISOR", "1");
+        .env("UPDATE_SUPERVISOR", "1");
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -852,7 +855,7 @@ mod tests {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "jt-sup-test-{}-{}-{}",
+            "sup-test-{}-{}-{}",
             std::process::id(),
             n,
             name

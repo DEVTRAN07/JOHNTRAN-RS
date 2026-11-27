@@ -70,6 +70,7 @@ fn set_negative() {
 fn configured_client_id() -> Option<String> {
     for key in [
         "SOUNDCLOUD_CLIENT_ID",
+        "MUSIC_SOUNDCLOUD_CLIENT_ID",
         "JT_MUSIC_SOUNDCLOUD_CLIENT_ID",
         "JT_SOUNDCLOUD_CLIENT_ID",
     ] {

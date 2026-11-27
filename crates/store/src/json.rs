@@ -287,7 +287,7 @@ mod tests {
     fn test_path() -> PathBuf {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         std::env::temp_dir().join(format!(
-            "jt-json-store-{}-{}.json",
+            "json-store-{}-{}.json",
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ))

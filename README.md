@@ -114,7 +114,7 @@ cấu hình mới, không cần khởi động lại.
 Biến môi trường ghi đè file (viết hoa, nối bằng `__`). Ví dụ:
 
 ```bash
-JT_PREFIX="!"                     # đổi tiền tố thành !
+PREFIX="!"                     # đổi tiền tố thành !
 OPENAI_API_KEY="sk-..."           # bật AI quét ảnh cho /antinude, /antisex
 SUPABASE_URL="https://xxx.supabase.co"
 SUPABASE_SERVICE_KEY="..."        # bật lưu dữ liệu lên Supabase

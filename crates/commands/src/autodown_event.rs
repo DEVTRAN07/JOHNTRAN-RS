@@ -1257,7 +1257,8 @@ impl IfEmpty for String {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Thư mục tạm duy nhất cho 1 lần tải (JS: `fs.mkdtempSync("jt_autodown_")`).
+/// Thư mục tạm duy nhất cho 1 lần tải (JS dùng tiền tố "jt_autodown_",
+/// bản Rust dùng "autodown_").
 fn make_temp_dir() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1265,7 +1266,7 @@ fn make_temp_dir() -> PathBuf {
         .unwrap_or(0);
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "jt_autodown_{}_{n}",
+        "autodown_{}_{n}",
         std::process::id() + (nanos as u32 % 100000)
     ));
     let _ = std::fs::create_dir_all(&dir);
@@ -1586,7 +1587,7 @@ mod tests {
 
     fn test_cache(tag: &str) -> (MediaCache, PathBuf) {
         let root = std::env::temp_dir().join(format!(
-            "jt_autodown_test_{}_{tag}",
+            "autodown_test_{}_{tag}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);

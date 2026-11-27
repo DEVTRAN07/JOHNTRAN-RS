@@ -48,9 +48,9 @@ user_agent = "" # ví dụ macOS: Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; 
 enabled = false # bật panel quản lý bot + bot con
 host = "0.0.0.0"
 port = 3000
-token = "" # đặt qua JT_PANEL__TOKEN; public Panel bắt buộc token mạnh tối thiểu 32 ký tự
+token = "" # đặt qua PANEL__TOKEN; public Panel bắt buộc token mạnh tối thiểu 32 ký tự
 bridge_token = "" # secret riêng cho bridge nội bộ; để trống sẽ tự sinh
-allowed_origins = [] # origin dashboard ngoài (vd https://devtran07.github.io), phân tách bằng dấu phẩy qua JT_PANEL__ALLOWED_ORIGINS
+allowed_origins = [] # origin dashboard ngoài (vd https://devtran07.github.io), phân tách bằng dấu phẩy qua PANEL__ALLOWED_ORIGINS
 
 # cấu hình của zalo-client
 [zalo_client_config]
@@ -125,7 +125,7 @@ media_downloader_url = "" # endpoint tải media genergic (autodown)
 tiktok_api_url = "" # endpoint lấy VIDEO tiktok/douyin (autodown). ĐỂ TRỐNG = dùng tikwm.com mặc định
 # --- Facebook (cardfb) ---
 facebook_api_url = "https://graph.facebook.com/v19.0" # endpoint Graph API cho /cardfb
-facebook_access_token = "" # token Graph API (lấy ở developers.facebook.com). ĐỂ TRỐNG = /cardfb báo cách bật. Set via env JT_SERVICES__FACEBOOK_ACCESS_TOKEN or paste locally (do not commit)
+facebook_access_token = "" # token Graph API (lấy ở developers.facebook.com). ĐỂ TRỐNG = /cardfb báo cách bật. Set via env SERVICES__FACEBOOK_ACCESS_TOKEN or paste locally (do not commit)
 # --- Tiện ích ---
 dpaste_url = "https://dpaste.com/api/v2/" # paste text trực tuyến (adc)
 
@@ -144,17 +144,17 @@ quality = 100 # chất lượng PNG lossless (giữ original, không nén)
 max_results = 5 # số kết quả hiển thị mỗi lần tìm
 cache_ttl = 300000 # thời gian nhớ danh sách chọn bài (ms)
 soundcloud_client_id = "" # để trống = bot tự lấy client_id từ asset chính chủ SoundCloud
-soundcloud_client_secret = "" # API chính thức: set JT_MUSIC__SOUNDCLOUD_CLIENT_SECRET, không commit secret
+soundcloud_client_secret = "" # API chính thức: set MUSIC__SOUNDCLOUD_CLIENT_SECRET, không commit secret
 
 # ===== TẢI MEDIA (autodown — pure JS, không cần Python/yt-dlp) =====
 [media]
 # Cookie TikTok để qua anti-bot khi lấy thông tin profile/video.
 # Lấy: đăng nhập tiktok.com trên trình duyệt → F12 Console → document.cookie → copy chuỗi.
 # Hoặc set env TIKTOK_COOKIES.
-tiktok_cookies = "" # set via env JT_MEDIA__TIKTOK_COOKIES or paste locally (do not commit)
+tiktok_cookies = "" # set via env MEDIA__TIKTOK_COOKIES or paste locally (do not commit)
 # Cookie Facebook (nếu cần lấy nội dung yêu cầu đăng nhập) — tương tự, env FACEBOOK_COOKIES.
-facebook_cookies = "" # set via env JT_MEDIA__FACEBOOK_COOKIES or paste locally (do not commit)
-youtube_cookies = "" # set via env JT_MEDIA__YOUTUBE_COOKIES or paste locally (do not commit)
+facebook_cookies = "" # set via env MEDIA__FACEBOOK_COOKIES or paste locally (do not commit)
+youtube_cookies = "" # set via env MEDIA__YOUTUBE_COOKIES or paste locally (do not commit)
 
 # ===== AUTODOWN (tự động tải media trong nhóm) =====
 [autodown]

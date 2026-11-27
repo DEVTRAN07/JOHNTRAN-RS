@@ -82,7 +82,7 @@ mod tests {
 
     #[tokio::test]
     async fn link_observations_follow_persisted_group_settings_without_writes() {
-        let db = std::env::temp_dir().join(format!("jt-audit-{}.json", std::process::id()));
+        let db = std::env::temp_dir().join(format!("audit-{}.json", std::process::id()));
         let store = Arc::new(store::Store::new_json(db.to_str().unwrap()));
         let router = Router::new(config::Config::default(), store.clone());
         let mut enabled = ThreadData {

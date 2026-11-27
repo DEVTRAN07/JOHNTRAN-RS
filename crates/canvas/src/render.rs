@@ -6374,7 +6374,7 @@ mod tests {
         }))
         .expect("png mẫu");
         let dir = std::env::temp_dir().join(format!(
-            "jt-canvas-thumb-{}",
+            "canvas-thumb-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);

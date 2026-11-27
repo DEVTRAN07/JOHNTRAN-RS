@@ -1748,7 +1748,7 @@ mod tests {
     // ---------- spam ----------
     fn write_spam_dir() -> (tempfile_path::TempDir, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "jt_spam_test_{}",
+            "spam_test_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

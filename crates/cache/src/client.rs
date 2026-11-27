@@ -607,7 +607,7 @@ mod tests {
 
     fn test_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "jt-cache-client-{label}-{}",
+            "cache-client-{label}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

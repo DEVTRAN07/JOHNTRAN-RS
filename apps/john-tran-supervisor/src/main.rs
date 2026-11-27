@@ -2,8 +2,8 @@
 //!
 //! Cách chạy:
 //!   cargo run -p john-tran-supervisor -- /path/to/repo
-//!   JT_REPO_DIR=/path/to/repo john-tran-supervisor
-//!   JT_BOT_BIN=/path/to/john-tran john-tran-supervisor
+//!   REPO_DIR=/path/to/repo john-tran-supervisor
+//!   BOT_BIN=/path/to/john-tran john-tran-supervisor
 //!
 //! Supervisor chạy `john-tran` làm tiến trình con, khởi động lại khi
 //! bot thoát code 2, `git pull` + build lại khi bot thoát code 3

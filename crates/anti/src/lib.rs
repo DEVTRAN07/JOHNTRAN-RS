@@ -21,7 +21,7 @@
 //! 1. Router đọc ThreadData qua `ThreadStore::get_data(thread_id)`.
 //! 2. Router tra cứu `is_group_admin` (`getGroupAdminState`) và `bot_role`
 //!    (`getBotGroupRole`), `has_ai_key` từ env
-//!    `OPENAI_API_KEY`/`JT_ANTINUDE_OPENAI_API_KEY`.
+//!    `OPENAI_API_KEY`/`ANTINUDE_OPENAI_API_KEY`.
 //! 3. Router gọi [`toggle::plan_toggle`] (hoặc [`hub::plan_hub` cho lệnh `anti`).
 //! 4. Nếu kết quả là `Save` thì ghi cờ vào ThreadData rồi gọi
 //!    `ThreadStore::set_data`, sau đó gửi thẻ thông báo (`notice`).

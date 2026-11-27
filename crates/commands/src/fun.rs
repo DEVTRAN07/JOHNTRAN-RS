@@ -293,7 +293,7 @@ async fn deliver_timeout_now(
 ) {
     if !group_text.trim().is_empty() {
         let sent_card = match &group_spec {
-            Some(spec) => match render_spec_to_temp(spec, "jt-game-table") {
+            Some(spec) => match render_spec_to_temp(spec, "game-table") {
                 Some(path) => {
                     let r = bot
                         .send_attachment_with_caption(
@@ -320,7 +320,7 @@ async fn deliver_timeout_now(
     for (uid, text, spec) in dms {
         let target = private_target(&bot, &uid);
         let sent_card = match &spec {
-            Some(spec) => match render_spec_to_temp(spec, "jt-game-hand") {
+            Some(spec) => match render_spec_to_temp(spec, "game-hand") {
                 Some(path) => {
                     let r = bot
                         .send_attachment_with_caption(
@@ -803,7 +803,7 @@ async fn send_private_hand_card(
     let Some(bot) = ctx.bot else {
         return false;
     };
-    let path = match tokio::task::spawn_blocking(move || render_spec_to_temp(&spec, "jt-game-hand")).await {
+    let path = match tokio::task::spawn_blocking(move || render_spec_to_temp(&spec, "game-hand")).await {
         Ok(Some(path)) => path,
         _ => return send_private_hand(ctx, uid, msg).await,
     };
@@ -962,7 +962,7 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!("jt-caro-{}-{ts}.png", ctx.thread_id));
+            let path = std::env::temp_dir().join(format!("caro-{}-{ts}.png", ctx.thread_id));
             if std::fs::write(&path, &png).is_ok() {
                 return CmdReply::Attachment {
                     text: caption,
@@ -1152,7 +1152,7 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!("jt-noitu-guide-{ts}.png"));
+            let path = std::env::temp_dir().join(format!("noitu-guide-{ts}.png"));
             if std::fs::write(&path, &png).is_ok() {
                 return CmdReply::Attachment {
                     text: msg.clone(),
@@ -1314,7 +1314,7 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
             let spec = sam_cmd::sam_canvas_spec(r, "table", "");
             let caption = msg.clone();
             if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
-                render_spec_to_temp(&spec, "jt-sam-table")
+                render_spec_to_temp(&spec, "sam-table")
             })
             .await
             {
@@ -1534,7 +1534,7 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
                     (msg.clone(), Vec::new())
                 };
             if let Ok(Some(path)) = tokio::task::spawn_blocking(move || {
-                render_spec_to_temp(&spec, "jt-tlmn-table")
+                render_spec_to_temp(&spec, "tlmn-table")
             })
             .await
             {
@@ -1567,7 +1567,7 @@ mod tests {
         args: Vec<String>,
         admin: bool,
     ) -> CmdCtx<'static> {
-        ctx_for_test_full(thread_id, uid, args, admin, "/tmp/jt-fun-test-store.json", "")
+        ctx_for_test_full(thread_id, uid, args, admin, "/tmp/fun-test-store.json", "")
     }
 
     /// ctx_for_test với tên người gửi + file store riêng: test on/off
@@ -1647,7 +1647,7 @@ mod tests {
     async fn caro_on_off_luu_co_that_va_chan_game_khi_tat() {
         let thread = "t-110-caro-onoff";
         let store_path: &'static str =
-            Box::leak(format!("/tmp/jt-fun-110-caro-store-{}.json", std::process::id()).into_boxed_str());
+            Box::leak(format!("/tmp/fun-110-caro-store-{}.json", std::process::id()).into_boxed_str());
         // Bật: câu báo JS + cờ lưu thật.
         let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
         let t = reply_text(caro(&ctx).await);
@@ -1673,7 +1673,7 @@ mod tests {
     async fn caro_off_huy_van_dang_chay() {
         let thread = "t-110-caro-off-huy";
         let store_path: &'static str =
-            Box::leak(format!("/tmp/jt-fun-110-caro-off-store-{}.json", std::process::id()).into_boxed_str());
+            Box::leak(format!("/tmp/fun-110-caro-off-store-{}.json", std::process::id()).into_boxed_str());
         // Mở ván solo rồi tắt: phải trả lại bàn cờ "CARO ĐÃ HỦY".
         let ctx = ctx_for_test_full(thread, "u1", vec!["solo".to_string()], false, store_path, "");
         let t = reply_text(caro(&ctx).await);
@@ -1690,7 +1690,7 @@ mod tests {
     async fn caro_hien_ten_nguoi_choi_thay_uid() {
         let thread = "t-110-caro-ten";
         let store_path: &'static str =
-            Box::leak(format!("/tmp/jt-fun-110-caro-ten-store-{}.json", std::process::id()).into_boxed_str());
+            Box::leak(format!("/tmp/fun-110-caro-ten-store-{}.json", std::process::id()).into_boxed_str());
         // u1 (tên An) mở phòng pvp, u2 (tên Bình) join: câu báo phải
         // hiện tên Bình, không hiện UID u2.
         let ctx = ctx_for_test_full(thread, "u1", vec!["pvp".to_string()], false, store_path, "An");
@@ -1756,7 +1756,7 @@ mod tests {
     async fn noitu_on_off_luu_co_that() {
         let thread = "t-110-nt-onoff";
         let store_path: &'static str =
-            Box::leak(format!("/tmp/jt-fun-110-nt-store-{}.json", std::process::id()).into_boxed_str());
+            Box::leak(format!("/tmp/fun-110-nt-store-{}.json", std::process::id()).into_boxed_str());
         let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
         let t = reply_text(noitu(&ctx).await);
         assert!(t.contains("✅ Đã bật Nối Từ"), "{t}");
@@ -1855,7 +1855,7 @@ mod tests {
     async fn tlmn_on_off_luu_co_that() {
         let thread = "t-110-tlmn-onoff";
         let store_path: &'static str =
-            Box::leak(format!("/tmp/jt-fun-110-tlmn-store-{}.json", std::process::id()).into_boxed_str());
+            Box::leak(format!("/tmp/fun-110-tlmn-store-{}.json", std::process::id()).into_boxed_str());
         let ctx = ctx_for_test_full(thread, "u1", vec!["off".to_string()], true, store_path, "");
         let t = reply_text(tlmn(&ctx).await);
         assert!(t.contains("🔴 Đã tắt Tiến Lên"), "{t}");

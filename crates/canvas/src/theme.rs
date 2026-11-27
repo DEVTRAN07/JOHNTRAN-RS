@@ -636,12 +636,12 @@ pub fn read_selection(dir: &Path) -> String {
     }
 }
 
-/// Tìm thư mục `theme/` — biến môi trường `JT_THEME_DIR` trước, rồi đi
+/// Tìm thư mục `theme/` — biến môi trường `THEME_DIR` trước, rồi đi
 /// ngược từ thư mục làm việc và từ thư mục chứa binary (tối đa 8 cấp);
 /// không thấy thư mục nào có sẵn thì dùng `<cwd>/theme` (ghi selection
 /// sẽ tạo thư mục này).
 pub fn theme_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("JT_THEME_DIR") {
+    if let Ok(d) = std::env::var("THEME_DIR").or_else(|_| std::env::var("JT_THEME_DIR")) {
         let d = d.trim();
         if !d.is_empty() {
             return PathBuf::from(d);
@@ -719,7 +719,7 @@ fn iso_now_utc() -> String {
 
 fn theme_dir_candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    if let Ok(d) = std::env::var("JT_THEME_DIR") {
+    if let Ok(d) = std::env::var("THEME_DIR").or_else(|_| std::env::var("JT_THEME_DIR")) {
         if !d.is_empty() {
             // Override tường minh (test cô lập thư mục theme): chỉ tìm
             // trong đó, không rơi sang theme/ của repo — nếu không ảnh
@@ -1610,14 +1610,14 @@ mod tests {
     fn load_theme_photo_miss_roi_hit_khong_can_restart() {
         let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "jt-theme-cache-test-{}-{}",
+            "theme-cache-test-{}-{}",
             std::process::id(),
             n
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("tạo thư mục test");
-        let prev = std::env::var("JT_THEME_DIR").ok();
-        std::env::set_var("JT_THEME_DIR", dir.to_str().unwrap());
+        let prev = std::env::var("THEME_DIR").or_else(|_| std::env::var("JT_THEME_DIR")).ok();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
         // Dọn cache từ test khác (nếu có) để miss đầu là thật.
         invalidate_theme_photo_cache("1");
         assert!(load_theme_photo("1").is_none(), "chưa có file thì miss");
@@ -1639,8 +1639,8 @@ mod tests {
             "invalidate xong phải miss lại"
         );
         match prev {
-            Some(v) => std::env::set_var("JT_THEME_DIR", v),
-            None => std::env::remove_var("JT_THEME_DIR"),
+            Some(v) => std::env::set_var("THEME_DIR", v),
+            None => std::env::remove_var("THEME_DIR"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

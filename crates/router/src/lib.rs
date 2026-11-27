@@ -82,7 +82,7 @@ pub struct Router {
     /// HTTP client dùng chung cho lyric/noi (LRCLIB, Google TTS).
     http: reqwest::Client,
     /// Đường dẫn config.toml để /reloadconfig đọc lại (mặc định
-    /// "config.toml"; main có thể đổi qua set_config_path theo JT_CONFIG).
+    /// "config.toml"; main có thể đổi qua set_config_path theo CONFIG).
     config_path: Mutex<String>,
     /// Cờ chống /update chạy chồng (JS: biến `requested` trong update.js).
     update_requested: Mutex<bool>,
@@ -510,10 +510,10 @@ async fn resolve_avatar_path(url: &str) -> String {
 /// Thư mục lưu khung Discord local (quyết định user 2026-11-27 ~07:52:
 /// "Lưu khung local, tải 1 lần rồi dùng lại"). Đúng DECOR_DIR trong
 /// code Python gốc (`../data/discord_decor`); override bằng env
-/// `JT_STK_DECOR_DIR` nếu đặt. `data/*` đã chặn trong .gitignore nên
+/// `STK_DECOR_DIR` nếu đặt (tên cũ `JT_STK_DECOR_DIR` vẫn được chấp nhận). `data/*` đã chặn trong .gitignore nên
 /// 200 khung không bao giờ lọt vào commit.
 fn decor_cache_dir() -> std::path::PathBuf {
-    std::env::var("JT_STK_DECOR_DIR")
+    std::env::var("STK_DECOR_DIR").or_else(|_| std::env::var("JT_STK_DECOR_DIR"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("data/discord_decor"))
 }
@@ -691,7 +691,7 @@ impl Router {
     }
 
     /// Đổi đường dẫn config.toml cho /reloadconfig (mặc định "config.toml";
-    /// main nên gọi với giá trị JT_CONFIG nếu có).
+    /// main nên gọi với giá trị CONFIG nếu có).
     pub async fn set_config_path(&self, path: String) {
         *self.config_path.lock().await = path;
     }
@@ -1258,7 +1258,7 @@ impl Router {
                 // Render trên blocking pool (không chặn executor async).
                 match Self::render_png_to_temp(
                     format!(
-                        "jt-status-{thread_id}-{}.png",
+                        "status-{thread_id}-{}.png",
                         SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_millis())
@@ -1743,14 +1743,14 @@ impl Router {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
                 let already = *self.update_requested.lock().await;
-                // JS: JT_UPDATE_SUPERVISOR=1 hoặc JT_PANEL_CHILD=1 (kèm
+                // JS: UPDATE_SUPERVISOR=1 hoặc PANEL_CHILD=1 (kèm
                 // process.send). Rust không có IPC tới giám sát nên chỉ
                 // kiểm tra được biến môi trường; file update-request.json
                 // là kênh thật để giám sát đọc (xem apply_admin_step).
-                let supervisor_managed = std::env::var("JT_UPDATE_SUPERVISOR")
+                let supervisor_managed = std::env::var("UPDATE_SUPERVISOR").or_else(|_| std::env::var("JT_UPDATE_SUPERVISOR"))
                     .map(|v| v == "1")
                     .unwrap_or(false)
-                    || std::env::var("JT_PANEL_CHILD")
+                    || std::env::var("PANEL_CHILD").or_else(|_| std::env::var("JT_PANEL_CHILD"))
                         .map(|v| v == "1")
                         .unwrap_or(false);
                 let git_dir_exists = std::path::Path::new(".git").exists();
@@ -2223,7 +2223,7 @@ impl Router {
         match rendered {
             Ok(Ok(png)) => {
                 let path = std::env::temp_dir().join(format!(
-                    "jt-nowplaying-{thread_id}-{}.png",
+                    "nowplaying-{thread_id}-{}.png",
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis())
@@ -2518,7 +2518,7 @@ impl Router {
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
                     .collect();
-                let path = std::env::temp_dir().join(format!("jt-mthumb-{safe_id}.jpg"));
+                let path = std::env::temp_dir().join(format!("mthumb-{safe_id}.jpg"));
                 if path.exists() {
                     return (i, Some(path.to_string_lossy().to_string()));
                 }
@@ -2584,7 +2584,7 @@ impl Router {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
                     .unwrap_or(0);
-                let path = std::env::temp_dir().join(format!("jt-music-grid-{thread_id}-{ts}.png"));
+                let path = std::env::temp_dir().join(format!("music-grid-{thread_id}-{ts}.png"));
                 if std::fs::write(&path, &png).is_ok() {
                     schedule_cleanup(path.clone());
                     // Số chọn bài là số THEO TRANG (badge trên thẻ cũng
@@ -2645,7 +2645,7 @@ impl Router {
         let fallback = music::command::usage_text("scl", "SoundCloud", prefix);
         match Self::render_png_to_temp(
             format!(
-                "jt-music-usage-{}.png",
+                "music-usage-{}.png",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -2917,7 +2917,7 @@ impl Router {
         match canvas::render_png(&spec) {
             Ok(png) => {
                 let path = std::env::temp_dir().join(format!(
-                    "jt-welcome-goodbye-{thread_id}-{}.png",
+                    "welcome-goodbye-{thread_id}-{}.png",
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis())
@@ -3409,7 +3409,7 @@ impl Router {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let source_path =
-            std::env::temp_dir().join(format!("jt-stk-src-{decoration_id}-{ts}.bin"));
+            std::env::temp_dir().join(format!("stk-src-{decoration_id}-{ts}.bin"));
         if let Err(e) = std::fs::write(&source_path, &source_bytes) {
             return Reply::Text(format!("❌ Ghi file ảnh gốc lỗi: {e}"));
         }
@@ -3439,7 +3439,7 @@ impl Router {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("jt-stk-{decoration_id}-{ts}.webp"));
+        let path = std::env::temp_dir().join(format!("stk-{decoration_id}-{ts}.webp"));
         if let Err(e) = std::fs::write(&path, &composited.bytes) {
             return Reply::Text(format!("❌ Ghi file sticker lỗi: {e}"));
         }
@@ -3916,7 +3916,7 @@ impl Router {
         let mut timer = DispatchTimer::new("stk-table", thread_id);
         let spec = Self::stk_categories_spec();
         let path = match Self::render_png_to_temp(
-            format!("jt-stk-cats-{}.png", _now_ms()),
+            format!("stk-cats-{}.png", _now_ms()),
             spec,
         )
         .await
@@ -4013,7 +4013,7 @@ impl Router {
                         continue;
                     };
                     let path = std::env::temp_dir()
-                        .join(format!("jt-stk-prev-{id}-{ts}.png"));
+                        .join(format!("stk-prev-{id}-{ts}.png"));
                     if std::fs::write(&path, &png).is_ok() {
                         schedule_cleanup(path.clone());
                         out.push((id, path.to_string_lossy().to_string()));
@@ -4060,7 +4060,7 @@ impl Router {
             "footerRight": "Xem các mục khác: stk dis",
         });
         let path = match Self::render_png_to_temp(
-            format!("jt-stk-muc{category_id}-{ts}.png",),
+            format!("stk-muc{category_id}-{ts}.png",),
             spec,
         )
         .await
@@ -4110,7 +4110,7 @@ async fn send_autosend_gif(
         return;
     }
     let path = std::env::temp_dir().join(format!(
-        "jt-autosend-{}.gif",
+        "autosend-{}.gif",
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -4511,7 +4511,7 @@ async fn send_autosend_gif(
         // Render trên blocking pool (không chặn executor async).
         match Self::render_png_to_temp(
             format!(
-                "jt-anti-{}.png",
+                "anti-{}.png",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -4548,7 +4548,7 @@ async fn send_autosend_gif(
         let has_ai_key = std::env::var("OPENAI_API_KEY")
             .map(|v| !v.is_empty())
             .unwrap_or(false)
-            || std::env::var("JT_ANTINUDE_OPENAI_API_KEY")
+            || std::env::var("ANTINUDE_OPENAI_API_KEY").or_else(|_| std::env::var("JT_ANTINUDE_OPENAI_API_KEY"))
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
         // Không phải nhóm: plan_toggle trả ngay câu "chỉ sử dụng được
@@ -4760,7 +4760,7 @@ async fn send_autosend_gif(
                 // Tên bot phải khớp đúng 1 chuẩn: cfg.name_bot — main.rs
                 // đọc báo cáo update-result.json cũng bằng cfg.name_bot
                 // (update_report.rs so sánh botName, khác là bỏ qua).
-                // Trước đây router ghi env JT_BOT_NAME hoặc "main" nên
+                // Trước đây router ghi env BOT_NAME hoặc "main" nên
                 // báo cáo không bao giờ khớp và không được gửi về nhóm.
                 match write_update_request(&cfg.name_bot, thread_id, is_group) {
                     Ok(()) => {
@@ -5161,7 +5161,7 @@ async fn send_autosend_gif(
         match rendered {
             Ok(Ok(png)) => {
                 let path = std::env::temp_dir().join(format!(
-                    "jt-bot-groups-{}.png",
+                    "bot-groups-{}.png",
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis())
@@ -5240,7 +5240,7 @@ fn schedule_exit(code: i32) {
 /// admin, Anti-Guard. Async: render chạy trên blocking pool.
 async fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply {
     let file_name = format!(
-        "jt-card-{}.png",
+        "card-{}.png",
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -5391,7 +5391,7 @@ async fn render_folder_menu(
 
     match Router::render_png_to_temp(
         format!(
-            "jt-folder-{}-{}.png",
+            "folder-{}-{}.png",
             found.group.slug,
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -5494,7 +5494,7 @@ impl Router {
         }];
         match Self::render_png_to_temp(
             format!(
-                "jt-anti-{}.png",
+                "anti-{}.png",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -5859,7 +5859,7 @@ async fn download_thumbnail(http: &reqwest::Client, url: &str) -> Option<PathBuf
             Ok(r) if r.status().is_success() => match r.bytes().await {
                 Ok(bytes) if !bytes.is_empty() => {
                     let path = std::env::temp_dir().join(format!(
-                        "jt-scl-thumb-{}-{}.{}",
+                        "scl-thumb-{}-{}.{}",
                         std::process::id(),
                         SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -5881,12 +5881,12 @@ async fn download_thumbnail(http: &reqwest::Client, url: &str) -> Option<PathBuf
 }
 
 /// Thư mục repo tuyệt đối — cùng quy tắc supervisor dùng
-/// (JT_REPO_DIR, rồi thư mục làm việc hiện tại; tương đối thì tính từ
+/// (REPO_DIR, rồi thư mục làm việc hiện tại; tương đối thì tính từ
 /// cwd). Dùng cho mọi đường dẫn file mà tiến trình khác phải đọc
 /// (update-request/result) để bot chạy từ thư mục khác repo vẫn thấy
 /// nhau. main.rs cũng dùng hàm này khi đọc báo cáo cập nhật.
 pub fn repo_dir() -> PathBuf {
-    let from_env = std::env::var("JT_REPO_DIR")
+    let from_env = std::env::var("REPO_DIR").or_else(|_| std::env::var("JT_REPO_DIR"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -5901,14 +5901,14 @@ pub fn repo_dir() -> PathBuf {
 
 /// Ghi data/update-request.json cho giám sát đọc (port từ
 /// core/runtime/updateReport.js writeUpdateRequest): ghi qua file tạm
-/// rồi rename (atomic). id dạng jt-<millis>-<pid>.
+/// rồi rename (atomic). id dạng <millis>-<pid>.
 fn write_update_request(bot_name: &str, thread_id: &str, is_group: bool) -> Result<(), String> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let req = serde_json::json!({
-        "id": format!("jt-{millis}-{}", std::process::id()),
+        "id": format!("{millis}-{}", std::process::id()),
         "botName": bot_name,
         "threadId": thread_id,
         "threadType": if is_group { 1 } else { 0 },
@@ -6276,7 +6276,7 @@ mod tests {
         // Ghi cờ ThreadData trước, rồi ghi key thô (auto_kick) — cả hai
         // phải còn trong record JSON (mẫu merge của SetThreadFlag).
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-raw-test-{}",
+            "router-raw-test-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -6387,7 +6387,7 @@ mod tests {
     #[tokio::test]
     async fn gate_bot_off_nhom_chua_bat_chi_bot_on_status_lot() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-gate-cmd-{}",
+            "router-gate-cmd-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -6465,7 +6465,7 @@ mod tests {
     #[tokio::test]
     async fn bot_tran_vao_status_khong_ra_folder_menu() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-bot-bare-{}",
+            "router-bot-bare-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -6514,7 +6514,7 @@ mod tests {
     #[tokio::test]
     async fn nav_next_prev_render_lai_danh_sach_the_luoi_va_kep_trang() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-nav-{}",
+            "router-nav-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -6593,7 +6593,7 @@ mod tests {
     #[tokio::test]
     async fn pick_theo_trang_khong_phai_toan_cuc() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-scl-page2-{}",
+            "router-scl-page2-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -6717,7 +6717,7 @@ mod tests {
 
     async fn scl_test_router_with_pending(thread_id: &str) -> Router {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-scl-{}-{}",
+            "router-scl-{}-{}",
             std::process::id(),
             thread_id
         ));
@@ -6889,7 +6889,7 @@ mod tests {
     #[tokio::test]
     async fn decor_frame_fetch_download_once_then_reads_local() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-decor-once-{}",
+            "router-decor-once-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6925,7 +6925,7 @@ mod tests {
     #[tokio::test]
     async fn decor_frame_fetch_corrupt_local_redownloads() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-decor-hong-{}",
+            "router-decor-hong-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6951,7 +6951,7 @@ mod tests {
     #[tokio::test]
     async fn decor_frame_fetch_download_failure_reports_clear_error() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-decor-loi-{}",
+            "router-decor-loi-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6972,7 +6972,7 @@ mod tests {
     #[test]
     fn decor_local_cache_roundtrip_and_corrupt() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-decor-cache-{}",
+            "router-decor-cache-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7149,7 +7149,7 @@ mod tests {
     #[tokio::test]
     async fn spam_tinh_rieng_theo_nhom() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-spam-{}",
+            "router-spam-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7172,7 +7172,7 @@ mod tests {
     #[tokio::test]
     async fn bon_lenh_theme_welcome_topchat_jobs_vao_dispatch() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-4cmd-{}",
+            "router-4cmd-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7209,7 +7209,7 @@ mod tests {
     #[tokio::test]
     async fn cooldown_tung_lenh_theo_js_va_lenh_la() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-cooldown-{}",
+            "router-cooldown-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7274,7 +7274,7 @@ mod tests {
     #[tokio::test]
     async fn admin_group_gate_chan_lenh_role_2() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-admingroup-{}",
+            "router-admingroup-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7317,7 +7317,7 @@ mod tests {
     #[tokio::test]
     async fn admin_tran_va_theme_chan_role_2() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-admin-theme-{}",
+            "router-admin-theme-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7374,7 +7374,7 @@ mod tests {
     #[tokio::test]
     async fn topchat_arm_flush_dem_cho_truoc_khi_doc() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-topchat-{}",
+            "router-topchat-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7429,7 +7429,7 @@ mod tests {
     #[tokio::test]
     async fn autodown_status_in_config_that_va_stats_live() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-autodown-{}",
+            "router-autodown-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7495,13 +7495,13 @@ mod tests {
     #[test]
     fn write_update_request_dung_ten_bot_va_duong_dan_tuyet_doi() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-updreq-{}",
+            "router-updreq-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(dir.join("data"));
-        std::env::set_var("JT_REPO_DIR", dir.to_str().unwrap());
+        std::env::set_var("REPO_DIR", dir.to_str().unwrap());
         write_update_request("ᴶᴼᴴᴺ ᵀᴿᴬᴺ", "g1", true).unwrap();
-        std::env::remove_var("JT_REPO_DIR");
+        std::env::remove_var("REPO_DIR");
         let text =
             std::fs::read_to_string(dir.join("data").join("update-request.json"))
                 .unwrap();
@@ -7518,7 +7518,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_observation_dong_bo_observer_sau_khi_panel_ghi() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-refresh-{}",
+            "router-refresh-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7560,7 +7560,7 @@ mod tests {
     #[tokio::test]
     async fn gate_bot_off_tin_thuong_khong_chay_game() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-gate-plain-{}",
+            "router-gate-plain-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7662,7 +7662,7 @@ mod tests {
         // /stk → thẻ Canvas bảng mục (10 mục thật) + text đúng mẫu
         // user chốt 09:18 (số theo thực tế, kèm @mention người gọi).
         // Không chạm mạng: chỉ render local.
-        let (router, _dir) = router_bat_san("jt-router-stk-table");
+        let (router, _dir) = router_bat_san("router-stk-table");
         bat_bot(&router).await;
         let fields = commands::EventFields::default();
         let r = router.handle_command("g1", true, "u1", "/stk", &fields).await;
@@ -7692,10 +7692,10 @@ mod tests {
     #[tokio::test]
     async fn stk_chi_tiet_muc_dung_anh_xem_truoc_that() {
         // Chuẩn bị 20 file khung (PNG thật — vẽ bằng chính renderer
-        // Canvas) vào thư mục cache tạm, trỏ JT_STK_DECOR_DIR tới đó:
+        // Canvas) vào thư mục cache tạm, trỏ STK_DECOR_DIR tới đó:
         // chi tiết mục 1 phải ra thẻ Attachment 750x878 mà không
         // chạm mạng; caption đúng tên mục + khoảng khung.
-        let (router, dir) = router_bat_san("jt-router-stk-muc1");
+        let (router, dir) = router_bat_san("router-stk-muc1");
         bat_bot(&router).await;
         let decor_dir = dir.join("discord_decor");
         let _ = std::fs::create_dir_all(&decor_dir);
@@ -7710,12 +7710,12 @@ mod tests {
             let d = commands::autocmds::stk_decoration(id).unwrap();
             std::fs::write(decor_dir.join(d.file), &png).expect("ghi khung mẫu");
         }
-        std::env::set_var("JT_STK_DECOR_DIR", &decor_dir);
+        std::env::set_var("STK_DECOR_DIR", &decor_dir);
         let fields = commands::EventFields::default();
         let r = router
             .handle_command("g1", true, "u1", "/stk dis muc 1", &fields)
             .await;
-        std::env::remove_var("JT_STK_DECOR_DIR");
+        std::env::remove_var("STK_DECOR_DIR");
         match r {
             Reply::Attachment { text, file } => {
                 assert!(text.contains("Mục 1: Anime & Biểu Cảm"), "got: {text}");
@@ -7748,7 +7748,7 @@ mod tests {
         assert_eq!(Router::bare_stk_args("hello"), None);
         assert_eq!(Router::bare_stk_args(""), None);
 
-        let (router, _dir) = router_bat_san("jt-router-stk-plain");
+        let (router, _dir) = router_bat_san("router-stk-plain");
         bat_bot(&router).await;
         let fields = commands::EventFields::default();
         let r = router
@@ -7860,7 +7860,7 @@ mod tests {
     #[tokio::test]
     async fn anti_panel_renders_image_with_real_flags() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-anti-{}",
+            "router-anti-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7903,7 +7903,7 @@ mod tests {
     #[tokio::test]
     async fn music_checkout_khong_chan_task_khac() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-music-{}",
+            "router-music-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -7942,7 +7942,7 @@ mod tests {
     #[tokio::test]
     async fn lenh_nhanh_chay_song_song_khong_nghen() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-router-parallel-{}",
+            "router-parallel-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);

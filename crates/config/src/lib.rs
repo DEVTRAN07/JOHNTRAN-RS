@@ -9,7 +9,7 @@
 // zalo_client_config, ai, media, autodown.
 // Thiếu field → giá trị mặc định (xem Default từng struct), không lỗi.
 // Key lạ được bỏ qua, không crash.
-// Env override kiểu JS: mọi biến JT_<SECTION>__<KEY> / JT_<KEY> thắng
+// Env override kiểu JS: mọi biến <SECTION>__<KEY> / <KEY> thắng
 // giá trị trong file; file .env cạnh config.toml được đọc như JS loadDotEnv
 // (chỉ khi env thật chưa có key đó).
 
@@ -387,7 +387,7 @@ fn env_or_dotenv(key: &str, dotenv: &[(String, String)]) -> Option<String> {
 }
 
 /// Gán một giá trị env vào đúng field theo đường dẫn đã lowercase, tách
-/// theo `__` (JS: `JT_MUSIC__MAX_RESULTS` → music.max_results).
+/// theo `__` (JS: `MUSIC__MAX_RESULTS` → music.max_results).
 /// Đường dẫn không biết → bỏ qua (key lạ không crash).
 fn apply_env_value(cfg: &mut Config, path: &[String], raw: &str) {
     let seg = |i: usize| path.get(i).map(|s| s.as_str()).unwrap_or("");
@@ -530,31 +530,77 @@ fn apply_env_value(cfg: &mut Config, path: &[String], raw: &str) {
     }
 }
 
-/// Áp dụng mọi biến `JT_*` trong env thật + các cặp từ .env (chỉ khi env
-/// thật chưa có key đó), kiểu JS applyEnvOverrides. Chạy sau khi parse file
-/// nên env thắng file — đúng thứ tự của JS.
+/// Áp dụng mọi biến env override trong env thật + các cặp từ .env (chỉ
+/// khi env thật chưa có key đó), kiểu JS applyEnvOverrides. Chạy sau khi
+/// parse file nên env thắng file — đúng thứ tự của JS.
+///
+/// Tên MỚI không tiền tố (vd `PANEL__TOKEN`, `PREFIX`, `LOGGING_LEVEL`)
+/// thắng tên cũ `JT_*` (vd `JT_PANEL__TOKEN`): máy cũ đã export `JT_*`
+/// vẫn chạy nhờ fallback. Tên mới dạng `SECTION__KEY` (chứa `__`) hoặc
+/// key đơn trong danh sách đã biết mới được nhận — hẹp để không nuốt
+/// nhầm biến của phần mềm khác (vd `PATH`).
 fn apply_env_overrides(cfg: &mut Config, dotenv: &[(String, String)]) {
-    let mut vars: Vec<(String, String)> =
-        std::env::vars().filter(|(k, _)| k.starts_with("JT_")).collect();
+    use std::collections::HashMap;
+    // Đường dẫn (đã lowercase, tách theo `__`) -> giá trị; tên mới ghi
+    // đè tên cũ khi cả hai cùng tồn tại.
+    let mut by_path: HashMap<String, String> = HashMap::new();
+    // 1. Tên cũ `JT_*` (fallback).
+    for (k, v) in std::env::vars().filter(|(k, _)| k.starts_with("JT_")) {
+        if let Some(rest) = k.strip_prefix("JT_") {
+            if !rest.is_empty() {
+                by_path.insert(rest.to_lowercase(), v);
+            }
+        }
+    }
     for (k, v) in dotenv {
         if std::env::var(k).is_err() {
-            vars.push((k.clone(), v.clone()));
+            if let Some(rest) = k.strip_prefix("JT_") {
+                if !rest.is_empty() {
+                    by_path.entry(rest.to_lowercase()).or_insert_with(|| v.clone());
+                }
+            }
         }
     }
-    for (k, v) in &vars {
-        let Some(rest) = k.strip_prefix("JT_") else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue;
-        }
-        let path: Vec<String> = rest
-            .to_lowercase()
-            .split("__")
-            .map(|s| s.to_string())
-            .collect();
-        apply_env_value(cfg, &path, v);
+    // 2. Tên mới không tiền tố thắng tên cũ.
+    for (k, v) in std::env::vars().filter(|(k, _)| is_bare_config_env(k)) {
+        by_path.insert(k.to_lowercase(), v);
     }
+    for (k, v) in dotenv {
+        if std::env::var(k).is_err() && is_bare_config_env(k) {
+            // Tên mới trong .env cũng thắng tên cũ (ghi đè, không or_insert).
+            by_path.insert(k.to_lowercase(), v.clone());
+        }
+    }
+    for (path, v) in &by_path {
+        let segments: Vec<String> = path.split("__").map(|s| s.to_string()).collect();
+        apply_env_value(cfg, &segments, v);
+    }
+}
+
+/// Biến env không tiền tố có được coi là override config không: dạng
+/// `SECTION__KEY` (chứa `__`, toàn chữ hoa/số/`_`) hoặc key đơn nằm
+/// trong danh sách đã biết (các key 1 đoạn mà `apply_env_value` nhận).
+fn is_bare_config_env(k: &str) -> bool {
+    if k.contains("__") {
+        return !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    }
+    matches!(
+        k,
+        "PREFIX"
+            | "NAME_BOT"
+            | "ACCOUNT_FILE"
+            | "QRCODE_PATH"
+            | "LOGIN_QRCODE"
+            | "SAVE_COOKIE"
+            | "ALLOW_PRIVATE_COMMAND"
+            | "ALLOW_SELF_COMMAND"
+            | "ALLOW_SELF_ANTI"
+            | "HOT_RELOAD"
+            | "CHECK_UPDATE"
+            | "LOGGING_LEVEL"
+    )
 }
 
 /// Giá trị TOML tối thiểu mà config dùng: chuỗi, bool, số nguyên,
@@ -570,7 +616,7 @@ enum TomlValue {
 /// Tìm file config thật: dùng đúng đường dẫn nếu file có; nếu không,
 /// thử file anh em đổi đuôi (.toml ↔ .yml/.yaml) để máy đang chạy
 /// config.yml cũ vẫn chạy được sau khi repo chuyển sang config.toml
-/// (và ngược lại nếu ai đó trỏ JT_CONFIG sang file .yml cũ).
+/// (và ngược lại nếu ai đó trỏ CONFIG sang file .yml cũ).
 fn resolve_config_path(path: &str) -> PathBuf {
     let p = PathBuf::from(path);
     if p.exists() {
@@ -1061,16 +1107,16 @@ fn is_toml_path_or_text(path: &std::path::Path, raw: &str) -> bool {
     false
 }
 
-/// Đọc .env + áp dụng env override (JT_*) lên cfg đã parse xong.
+/// Đọc .env + áp dụng env override (*) lên cfg đã parse xong.
 /// Dùng chung cho cả hai định dạng (đường dẫn là file đã resolve).
 fn finish_load(mut cfg: Config, resolved: &std::path::Path) -> Config {
     // Env override kiểu JS (core/config/index.js applyEnvOverrides + loadDotEnv):
     // - File .env cạnh config được đọc trước (chỉ có tác dụng khi env thật
     //   chưa có key đó, như JS loadDotEnv).
-    // - Mọi biến JT_<SECTION>__<KEY> / JT_<KEY> thắng giá trị trong file
-    //   (JS chạy applyEnvOverrides sau khi nạp file; trước đây JT_PREFIX bị
+    // - Mọi biến <SECTION>__<KEY> / <KEY> thắng giá trị trong file
+    //   (JS chạy applyEnvOverrides sau khi nạp file; trước đây PREFIX bị
     //   file ghi đè do áp dụng trước khi parse — đã sửa).
-    // - Cookie không có tiền tố JT_ (TIKTOK_COOKIES...) vẫn được chấp nhận
+    // - Cookie không có tiền tố  (TIKTOK_COOKIES...) vẫn được chấp nhận
     //   như cũ, kể cả khi khai trong .env.
     let config_dir = resolved
         .parent()
@@ -1306,7 +1352,7 @@ mod tests {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir().join(format!(
-            "jt-config-test-{}-{}.yml",
+            "config-test-{}-{}.yml",
             std::process::id(),
             n
         ))
@@ -1496,7 +1542,7 @@ mod tests {
         static COUNTER: AtomicUsize = AtomicUsize::new(1000);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "jt-config-testdir-{}-{}",
+            "config-testdir-{}-{}",
             std::process::id(),
             n
         ));
@@ -1554,11 +1600,11 @@ mod tests {
         let dir = tempdir_path();
         std::fs::write(
             dir.join(".env"),
-            "# comment\nJT_LOGGING_LEVEL=debug\nQUOTED='a b'\nEMPTY=\n",
+            "# comment\nLOGGING_LEVEL=debug\nQUOTED='a b'\nEMPTY=\n",
         )
         .unwrap();
         let pairs = read_dotenv(&dir);
-        assert!(pairs.contains(&("JT_LOGGING_LEVEL".to_string(), "debug".to_string())));
+        assert!(pairs.contains(&("LOGGING_LEVEL".to_string(), "debug".to_string())));
         assert!(pairs.contains(&("QUOTED".to_string(), "a b".to_string())));
         assert!(pairs.contains(&("EMPTY".to_string(), String::new())));
         // load() áp dụng .env khi env thật chưa có key đó.
@@ -1567,5 +1613,22 @@ mod tests {
         assert_eq!(cfg.prefix, "/");
         assert_eq!(cfg.logging_level, "debug");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn env_override_ten_moi_thang_ten_cu_jt() {
+        // Tên mới không tiền tố thắng tên cũ JT_*; chỉ có tên cũ thì
+        // tên cũ vẫn áp dụng (fallback cho máy đã export JT_*).
+        let mut cfg = Config::default();
+        apply_env_overrides(
+            &mut cfg,
+            &[
+                ("PANEL__TOKEN".to_string(), "moi".to_string()),
+                ("JT_PANEL__TOKEN".to_string(), "cu".to_string()),
+                ("JT_LOGGING_LEVEL".to_string(), "warn".to_string()),
+            ],
+        );
+        assert_eq!(cfg.panel.token, "moi");
+        assert_eq!(cfg.logging_level, "warn");
     }
 }

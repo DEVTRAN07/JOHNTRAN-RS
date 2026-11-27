@@ -11,8 +11,8 @@
 //! - Ghi file kiểu temp + rename nên reader không bao giờ thấy file dở;
 //!   lỗi cache (đĩa đầy, quyền...) không bao giờ làm hỏng lệnh gọi —
 //!   `store` nuốt lỗi và vẫn trả đường dẫn dữ liệu.
-//! - Thư mục mặc định: `$JT_MEDIA_CACHE_DIR` nếu đặt, nếu không thì
-//!   `temp_dir()/jt_media_cache`.
+//! - Thư mục mặc định: `$MEDIA_CACHE_DIR` nếu đặt, nếu không thì
+//!   `temp_dir()/media_cache`.
 //! - Đồng thời: nhiều task cùng store/lookup 1 URL chỉ ghi đè cùng 1
 //!   file qua rename nguyên tử; dọn dẹp khi vượt giới hạn là best-effort.
 
@@ -77,12 +77,12 @@ impl MediaCache {
         &self.root
     }
 
-    /// Thư mục cache mặc định: `$JT_MEDIA_CACHE_DIR` nếu đặt, nếu không
-    /// thì `temp_dir()/jt_media_cache`.
+    /// Thư mục cache mặc định: `$MEDIA_CACHE_DIR` nếu đặt, nếu không
+    /// thì `temp_dir()/media_cache`.
     pub fn default_root() -> PathBuf {
-        match std::env::var("JT_MEDIA_CACHE_DIR") {
+        match std::env::var("MEDIA_CACHE_DIR").or_else(|_| std::env::var("JT_MEDIA_CACHE_DIR")) {
             Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
-            _ => std::env::temp_dir().join("jt_media_cache"),
+            _ => std::env::temp_dir().join("media_cache"),
         }
     }
 
@@ -264,7 +264,7 @@ mod tests {
 
     fn tmp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "jt_media_cache_test_{}_{tag}",
+            "media_cache_test_{}_{tag}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -390,8 +390,8 @@ mod tests {
 
     #[test]
     fn default_root_ton_trong_env() {
-        // JT_MEDIA_CACHE_DIR không đặt trong test → về temp_dir.
+        // MEDIA_CACHE_DIR không đặt trong test → về temp_dir.
         let root = MediaCache::default_root();
-        assert!(root.ends_with("jt_media_cache"));
+        assert!(root.ends_with("media_cache"));
     }
 }

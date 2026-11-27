@@ -90,7 +90,7 @@ mod tests {
 
     fn temp_store(name: &str) -> (Store, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "jt-threads-test-{}-{}",
+            "threads-test-{}-{}",
             std::process::id(),
             name
         ));

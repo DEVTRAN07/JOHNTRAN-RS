@@ -232,7 +232,7 @@ fn temp_file(prefix: &str, ext: &str) -> PathBuf {
         .unwrap_or(0);
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "jt_{prefix}_{}_{n}.{ext}",
+        "{prefix}_{}_{n}.{ext}",
         std::process::id() + (nanos as u32 % 100000)
     ))
 }
@@ -1602,7 +1602,7 @@ mod tests {
         assert!(a
             .file_name()
             .and_then(|n| n.to_str())
-            .map(|n| n.starts_with("jt_vdgirl_"))
+            .map(|n| n.starts_with("vdgirl_"))
             .unwrap_or(false));
     }
 
@@ -1683,7 +1683,7 @@ mod tests {
             return;
         }
         let dir = std::env::temp_dir().join(format!(
-            "jt-mp3-to-aac-{}",
+            "mp3-to-aac-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -1729,7 +1729,7 @@ mod tests {
     #[test]
     fn mp3_to_aac_file_thieu_bao_loi_ro() {
         let missing = std::env::temp_dir().join(format!(
-            "jt-mp3-missing-{}-khong-co.mp3",
+            "mp3-missing-{}-khong-co.mp3",
             std::process::id()
         ));
         let err = mp3_to_aac(&missing).expect_err("file thiếu phải lỗi");

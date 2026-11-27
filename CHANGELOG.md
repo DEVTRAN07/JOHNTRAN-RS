@@ -36,9 +36,9 @@
 ## [4.0.0] — 2026-11-11
 
 ### Security
-- Removed the committed default Panel credential; public binds now fail closed unless `JT_PANEL__TOKEN` is configured with at least 32 characters.
+- Removed the committed default Panel credential; public binds now fail closed unless `PANEL__TOKEN` is configured with at least 32 characters.
 - Panel API, QR and Prometheus metrics require `Authorization: Bearer`; query-string token authentication is removed.
-- Dashboard tokens are session-scoped in the browser; the internal bot bridge now uses a separate `JT_BRIDGE_TOKEN`.
+- Dashboard tokens are session-scoped in the browser; the internal bot bridge now uses a separate `BRIDGE_TOKEN`.
 - Replaced wildcard CORS with an explicit `panel.allowed_origins` allowlist.
 
 ### Runtime & cache

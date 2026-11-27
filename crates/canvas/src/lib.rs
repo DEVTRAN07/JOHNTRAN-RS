@@ -4,7 +4,7 @@
 //   ui_core    — helper UI/text (từ ui-core cũ): styled text Zalo + danh sách
 //                nhạc. ui-core không phải Canvas thuần, nhưng là helper UI
 //                dùng chung cho phần hiển thị nên đặt ở đây là hợp lý nhất;
-//                chưa có crate jt-ui riêng.
+//                chưa có crate ui riêng.
 // Binary `canvas-render` (src/bin/) giữ giao diện stdin JSON -> PNG stdout
 // để card/menu/upt/bridge vẫn spawn được tạm thời; phase sau gọi
 // render_png() in-process (xem docs/ARCHITECTURE.md mục Hiệu năng).

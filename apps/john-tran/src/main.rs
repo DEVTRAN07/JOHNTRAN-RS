@@ -201,8 +201,10 @@ fn redact(input: &str) -> String {
         }
     }
     // 2. Biến nhạy cảm dạng KEY=value / KEY: value
-    const ENV_KEYS: [&str; 7] = [
+    const ENV_KEYS: [&str; 9] = [
         "SUPABASE_SERVICE_KEY",
+        "BRIDGE_TOKEN",
+        "PANEL__TOKEN",
         "JT_BRIDGE_TOKEN",
         "JT_PANEL__TOKEN",
         "API_KEY",
@@ -361,7 +363,7 @@ fn make_store(log: &StartupLog) -> Arc<Store> {
     let supabase_key = std::env::var("SUPABASE_SERVICE_KEY")
         .or_else(|_| std::env::var("SUPABASE_ANON_KEY"))
         .unwrap_or_default();
-    let force_json = std::env::var("JT_DB_DRIVER")
+    let force_json = std::env::var("DB_DRIVER").or_else(|_| std::env::var("JT_DB_DRIVER"))
         .map(|v| v.to_lowercase() == "json")
         .unwrap_or(false)
         || std::env::var("SUPABASE_DISABLE")
@@ -371,7 +373,7 @@ fn make_store(log: &StartupLog) -> Arc<Store> {
         log.info("[db] Database: Supabase");
         return Arc::new(Store::new_supabase(&supabase_url, &supabase_key));
     }
-    let db_file = std::env::var("JT_DB_FILE").unwrap_or_else(|_| "data/store.json".to_string());
+    let db_file = std::env::var("DB_FILE").or_else(|_| std::env::var("JT_DB_FILE")).unwrap_or_else(|_| "data/store.json".to_string());
     log.info(&format!("[db] Database: JSON store ({db_file})"));
     Arc::new(Store::new_json(&db_file))
 }
@@ -450,7 +452,7 @@ async fn main() {
     // Kiểm tra version mới ở nền (như JS) — lỗi/mất mạng thì im lặng.
     tokio::spawn(check_new_version());
 
-    let config_path = std::env::var("JT_CONFIG").unwrap_or_else(|_| "config.toml".to_string());
+    let config_path = std::env::var("CONFIG").or_else(|_| std::env::var("JT_CONFIG")).unwrap_or_else(|_| "config.toml".to_string());
     let cfg = config::load(&config_path);
     // Debug chỉ in khi logging_level: debug hoặc DEBUG=1 — khớp JS.
     let log = StartupLog::new(
@@ -577,7 +579,7 @@ async fn main() {
     let bot = Arc::new(bot);
     // Gắn bot đã login vào router để các lệnh cần API Zalo (adduser,
     // /bot status, anti, spam, delmsg...) hoạt động; đồng thời cho
-    // router biết đường dẫn config.toml (JT_CONFIG) để /reloadconfig
+    // router biết đường dẫn config.toml (CONFIG) để /reloadconfig
     // đọc đúng file.
     router.set_bot(bot.clone()).await;
     router.set_config_path(config_path).await;
@@ -598,7 +600,7 @@ async fn main() {
     // ghi data/update-result.json): gửi về đúng nhóm rồi xóa file.
     // Best-effort — gửi lỗi thì chỉ log, không làm hỏng boot.
     // Gọi TRƯỚC listen::serve để báo cáo gửi ngay khi bot lên.
-    // repo_dir() (JT_REPO_DIR rồi cwd, tuyệt đối) — cùng chuẩn với
+    // repo_dir() (REPO_DIR rồi cwd, tuyệt đối) — cùng chuẩn với
     // router::write_update_request, để bot chạy từ thư mục khác repo
     // vẫn đọc được file supervisor ghi.
     let repo_dir = router::repo_dir();

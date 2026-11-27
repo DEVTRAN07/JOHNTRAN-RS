@@ -474,7 +474,7 @@ mod tests {
     fn fresh_theme_dir() -> PathBuf {
         let n = TEST_DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "jt-theme-test-{}-{}",
+            "theme-test-{}-{}",
             std::process::id(),
             n
         ));
@@ -486,7 +486,7 @@ mod tests {
     fn ctx_for_test(args: Vec<String>) -> CmdCtx<'static> {
         let config = Box::leak(Box::new(config::Config::default()));
         let thread_store = Box::leak(Box::new(store::ThreadStore {
-            store: store::Store::new_json("/tmp/jt-theme-test-store.json"),
+            store: store::Store::new_json("/tmp/theme-test-store.json"),
         }));
         CmdCtx::new(
             "123",
@@ -755,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn run_theme_gallery_va_chon_anh() {
         let dir = fresh_theme_dir();
-        std::env::set_var("JT_THEME_DIR", dir.to_str().unwrap());
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
         // Đặt sẵn 3 ảnh JPEG giả hợp lệ để renderer có ảnh thật.
         for bg in BACKGROUNDS {
             let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0];
@@ -819,7 +819,7 @@ mod tests {
             _ => panic!("theme sai phải trả Text"),
         }
 
-        std::env::remove_var("JT_THEME_DIR");
+        std::env::remove_var("THEME_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

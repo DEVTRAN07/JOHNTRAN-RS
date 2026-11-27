@@ -5,7 +5,7 @@
 //! Crate này thuần logic, không gọi Zalo API hay store trực tiếp: caller
 //! (router) cung cấp đầu vào đã tra cứu (`is_group_admin` qua
 //! `getGroupAdminState`, `bot_role` qua `getBotGroupRole`, `has_ai_key` từ
-//! env `OPENAI_API_KEY`/`JT_ANTINUDE_OPENAI_API_KEY`, `enabled_before` từ
+//! env `OPENAI_API_KEY`/`ANTINUDE_OPENAI_API_KEY`, `enabled_before` từ
 //! ThreadData) rồi áp dụng kết quả `Save` vào `ThreadStore::set_data`.
 
 use crate::features::AntiFeature;

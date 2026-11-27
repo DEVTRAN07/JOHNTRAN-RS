@@ -456,7 +456,7 @@ pub const UPDATE_REQUEST_FILE: &str = "data/update-request.json";
 /// - `already_requested`: đã có yêu cầu cập nhật đang xử lý (cờ `requested`
 ///   của JS — router giữ bằng AtomicBool).
 /// - `supervisor_managed`: chạy dưới tiến trình giám sát — JS kiểm tra
-///   `JT_UPDATE_SUPERVISOR=1` hoặc `JT_PANEL_CHILD=1` (kèm process.send).
+///   `UPDATE_SUPERVISOR=1` hoặc `PANEL_CHILD=1` (kèm process.send).
 /// - `git_dir_exists`: thư mục bot có `.git` không.
 ///
 /// Trả về bước tiếp theo; trường hợp đủ điều kiện thì gửi ack rồi thoát

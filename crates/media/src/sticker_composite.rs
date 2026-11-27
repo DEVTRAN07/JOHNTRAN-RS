@@ -449,7 +449,7 @@ fn decode_source(
             "không đọc được định dạng ảnh hoặc video được reply".to_string(),
         ));
     };
-    let out = std::env::temp_dir().join(format!("jt-stk-vid-{}.png", std::process::id()));
+    let out = std::env::temp_dir().join(format!("stk-vid-{}.png", std::process::id()));
     let args = vec![
         "-y".to_string(),
         "-ss".to_string(),

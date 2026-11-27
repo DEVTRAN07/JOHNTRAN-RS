@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn profile_card_local_avatar_photo() {
         // Ảnh 16x16 thật trên đĩa → nhánh ảnh chạy, không fallback.
-        let dir = std::env::temp_dir().join("jt-profile-card-test");
+        let dir = std::env::temp_dir().join("profile-card-test");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("avatar.png");
         let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 120, 200, 255]));

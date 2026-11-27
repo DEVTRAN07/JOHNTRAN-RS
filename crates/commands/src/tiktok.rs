@@ -267,7 +267,8 @@ pub fn format_result_text(
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Thư mục tạm duy nhất cho 1 lần chạy lệnh (JS: `fs.mkdtempSync("jt_tk_")`).
+/// Thư mục tạm duy nhất cho 1 lần chạy lệnh (JS dùng tiền tố "jt_tk_",
+/// bản Rust dùng "tk_").
 fn make_temp_dir() -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -275,7 +276,7 @@ fn make_temp_dir() -> PathBuf {
         .unwrap_or(0);
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "jt_tk_{}_{n}",
+        "tk_{}_{n}",
         std::process::id() + (nanos as u32 % 100000)
     ));
     let _ = std::fs::create_dir_all(&dir);
@@ -870,7 +871,7 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let addr = serve_tiktok_routes(hits.clone());
         let cache_dir = std::env::temp_dir()
-            .join(format!("jt_tk_cache_test_{}", std::process::id()));
+            .join(format!("tk_cache_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache_dir);
         let cache = MediaCache::with_config(
             cache_dir.clone(),

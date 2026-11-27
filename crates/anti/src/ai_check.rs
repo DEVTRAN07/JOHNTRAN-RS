@@ -7,12 +7,12 @@
 //! [`crate::handle::apply_ai_verdict`].
 //!
 //! Khớp JS:
-//! - Key: env `OPENAI_API_KEY`, fallback `JT_ANTINUDE_OPENAI_API_KEY`
+//! - Key: env `OPENAI_API_KEY`, fallback `ANTINUDE_OPENAI_API_KEY`
 //!   (chuỗi rỗng tính là thiếu, giống `||` của JS; key chỉ trim khoảng
 //!   trắng đầu/cuối).
 //! - Model `omni-moderation-latest`, endpoint
 //!   `https://api.openai.com/v1/moderations`, timeout 8000ms, không retry.
-//! - Ngưỡng sexual: env `JT_ANTINUDE_SEXUAL_THRESHOLD`, mặc định 0.9,
+//! - Ngưỡng sexual: env `ANTINUDE_SEXUAL_THRESHOLD`, mặc định 0.9,
 //!   clamp [0.5, 0.99], parse lỗi/NaN/vô cực → 0.9.
 //! - `explicit` = điểm `category_scores.sexual` ≥ ngưỡng VÀ
 //!   `category_applied_input_types.sexual` (nếu là mảng) chứa `"image"`.
@@ -97,15 +97,15 @@ pub struct AiCheckConfig {
 
 impl AiCheckConfig {
     /// Đọc cấu hình từ env như JS: key `OPENAI_API_KEY` rồi
-    /// `JT_ANTINUDE_OPENAI_API_KEY`; ngưỡng
-    /// `JT_ANTINUDE_SEXUAL_THRESHOLD`. Thiếu key → `Err("Thiếu
+    /// `ANTINUDE_OPENAI_API_KEY`; ngưỡng
+    /// `ANTINUDE_SEXUAL_THRESHOLD`. Thiếu key → `Err("Thiếu
     /// OPENAI_API_KEY")` đúng message JS.
     pub fn from_env() -> Result<Self, AiCheckError> {
         let api_key = api_key_from_env()
             .ok_or_else(|| AiCheckError::new("Thiếu OPENAI_API_KEY"))?;
         Ok(Self {
             api_key,
-            threshold: parse_threshold(std::env::var("JT_ANTINUDE_SEXUAL_THRESHOLD").ok()),
+            threshold: parse_threshold(std::env::var("ANTINUDE_SEXUAL_THRESHOLD").or_else(|_| std::env::var("JT_ANTINUDE_SEXUAL_THRESHOLD")).ok()),
             endpoint: OPENAI_MODERATION_URL.to_string(),
             timeout: Duration::from_millis(AI_CHECK_TIMEOUT_MS),
         })
@@ -143,14 +143,19 @@ pub fn has_ai_key() -> bool {
     api_key_from_env().is_some()
 }
 
-/// Đọc key từ env: `OPENAI_API_KEY` trước, `JT_ANTINUDE_OPENAI_API_KEY`
-/// sau; chuỗi rỗng/trắng tính là thiếu (giống `||` của JS).
+/// Đọc key từ env: `OPENAI_API_KEY` trước, `ANTINUDE_OPENAI_API_KEY`
+/// sau, tên cũ `JT_ANTINUDE_OPENAI_API_KEY` cuối (fallback); chuỗi
+/// rỗng/trắng tính là thiếu (giống `||` của JS).
 pub fn api_key_from_env() -> Option<String> {
     resolve_api_key(|name| std::env::var(name).ok())
 }
 
 fn resolve_api_key(get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    for name in ["OPENAI_API_KEY", "JT_ANTINUDE_OPENAI_API_KEY"] {
+    for name in [
+        "OPENAI_API_KEY",
+        "ANTINUDE_OPENAI_API_KEY",
+        "JT_ANTINUDE_OPENAI_API_KEY",
+    ] {
         if let Some(value) = get(name) {
             let value = value.trim().to_string();
             if !value.is_empty() {
@@ -352,7 +357,7 @@ mod tests {
     fn resolve_api_key_uu_tien_openai_api_key() {
         let get = |name: &str| match name {
             "OPENAI_API_KEY" => Some("key-chinh".to_string()),
-            "JT_ANTINUDE_OPENAI_API_KEY" => Some("key-phu".to_string()),
+            "ANTINUDE_OPENAI_API_KEY" => Some("key-phu".to_string()),
             _ => None,
         };
         assert_eq!(resolve_api_key(get).as_deref(), Some("key-chinh"));
@@ -362,6 +367,7 @@ mod tests {
     fn resolve_api_key_chuoi_rong_tinh_la_thieu() {
         let get = |name: &str| match name {
             "OPENAI_API_KEY" => Some("   ".to_string()),
+            // Tên cũ JT_* vẫn được chấp nhận (fallback).
             "JT_ANTINUDE_OPENAI_API_KEY" => Some("key-phu".to_string()),
             _ => None,
         };

@@ -374,7 +374,7 @@ table.cmd code{color:var(--accent-hi)}
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-function token(){ return sessionStorage.getItem("jt_panel_token") || new URLSearchParams(location.search).get("token") || ""; }
+function token(){ return sessionStorage.getItem("panel_token") || new URLSearchParams(location.search).get("token") || ""; }
 async function api(path, opts){
   opts = opts || {};
   const t = token();
@@ -420,7 +420,7 @@ $("#tokenCancel").addEventListener("click", () => { $("#tokenOverlay").hidden = 
 $("#tokenSave").addEventListener("click", () => {
   const t = $("#tokenInput").value.trim();
   if (!t) return;
-  sessionStorage.setItem("jt_panel_token", t);
+  sessionStorage.setItem("panel_token", t);
   $("#tokenOverlay").hidden = true;
   showView(currentView);
 });

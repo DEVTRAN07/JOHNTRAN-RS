@@ -148,11 +148,12 @@ pub trait TlmnWallet {
 }
 
 /// File mặc định lưu ví xu (cùng thư mục `data/` với `data/store.json` —
-/// xem `JT_DB_FILE` trong `apps/john-tran/src/main.rs`). `.gitignore` đã
+/// xem `DB_FILE` trong `apps/john-tran/src/main.rs`). `.gitignore` đã
 /// chặn `data/*` nên file ví không bao giờ lọt lên GitHub.
 pub const TLMN_WALLET_FILE: &str = "data/tlmn_wallet.json";
 /// Biến môi trường đổi đường dẫn file ví (vd test / chạy nhiều bot).
-pub const TLMN_WALLET_FILE_ENV: &str = "JT_TLMN_WALLET_FILE";
+/// Tên cũ `JT_TLMN_WALLET_FILE` vẫn được chấp nhận (fallback).
+pub const TLMN_WALLET_FILE_ENV: &str = "TLMN_WALLET_FILE";
 
 /// Ví trong bộ nhớ + bền qua restart nhờ file JSON.
 ///
@@ -190,10 +191,11 @@ impl MemTlmnWallet {
         }
     }
 
-    /// Ví bền với đường dẫn từ `JT_TLMN_WALLET_FILE`
+    /// Ví bền với đường dẫn từ `TLMN_WALLET_FILE`
     /// (mặc định `data/tlmn_wallet.json`).
     pub fn persisted() -> Self {
         let path = std::env::var(TLMN_WALLET_FILE_ENV)
+            .or_else(|_| std::env::var("JT_TLMN_WALLET_FILE"))
             .unwrap_or_else(|_| TLMN_WALLET_FILE.to_string());
         Self::with_file(path)
     }
@@ -1906,7 +1908,7 @@ mod tests {
         // Ghi ví vào file tạm rồi dựng ví mới từ cùng file (mô phỏng
         // restart bot): số dư + thống kê phải còn nguyên.
         let dir = std::env::temp_dir().join(format!(
-            "jt-wallet-test-{}",
+            "wallet-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -1936,7 +1938,7 @@ mod tests {
     #[test]
     fn wallet_file_hong_thi_giu_ban_hong_khong_crash() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-wallet-bad-{}",
+            "wallet-bad-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())

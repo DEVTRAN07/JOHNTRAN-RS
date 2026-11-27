@@ -516,7 +516,7 @@ fn settings_changing_command(text: &str, prefix: &str) -> bool {
 }
 
 fn auto_recall_secs() -> u64 {
-    std::env::var("JT_AUTO_RECALL_SECS")
+    std::env::var("AUTO_RECALL_SECS").or_else(|_| std::env::var("JT_AUTO_RECALL_SECS"))
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(60)
@@ -1117,9 +1117,9 @@ fn event_keys_summary(event: &ListenerEvent) -> String {
 
 /// Chu kỳ flush đếm topchat (ms) — khớp JS `DEFAULT_FLUSH_DELAY_MS`
 /// trong `plugins/events/topchatCounter.js` (2.5s, env
-/// `JT_TOPCHAT_FLUSH_MS` ghi đè, kẹp 100–10000ms).
+/// `TOPCHAT_FLUSH_MS` ghi đè, kẹp 100–10000ms).
 fn topchat_flush_ms() -> u64 {
-    std::env::var("JT_TOPCHAT_FLUSH_MS")
+    std::env::var("TOPCHAT_FLUSH_MS").or_else(|_| std::env::var("JT_TOPCHAT_FLUSH_MS"))
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map(|ms| ms.clamp(100, 10_000))
@@ -1685,7 +1685,7 @@ async fn download_to_temp(url: &str, hint: &str) -> Result<PathBuf, String> {
         .take(40)
         .collect();
     let path = std::env::temp_dir().join(format!(
-        "jt-restore-{}-{}-{}",
+        "restore-{}-{}-{}",
         std::process::id(),
         now_ms(),
         if safe_hint.is_empty() { "file" } else { &safe_hint }
@@ -2412,7 +2412,7 @@ async fn handle_group_event(
         let sent_card = match canvas::render_png(&spec) {
             Ok(png) => {
                 let path = std::env::temp_dir().join(format!(
-                    "jt-welcome-{mode}-{thread_id}-{uid}-{}.png",
+                    "welcome-{mode}-{thread_id}-{uid}-{}.png",
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis())
@@ -2709,12 +2709,12 @@ async fn run_autokick(
 // Cache tin nhắn — worker message-cache (binary riêng) + map bộ nhớ.
 // ---------------------------------------------------------------------------
 
-/// Đường dẫn binary message-cache: env JT_MESSAGE_CACHE_BIN → cạnh binary
+/// Đường dẫn binary message-cache: env MESSAGE_CACHE_BIN → cạnh binary
 /// john-tran (Docker build copy kèm, xem Dockerfile) → tên trên PATH
 /// (cargo build --workspace cũng đặt ở target/<profile>/message-cache).
 /// Trả (đường dẫn, có tồn tại cạnh binary không) để log rõ khi thiếu.
 fn resolve_message_cache_bin() -> PathBuf {
-    if let Ok(v) = std::env::var("JT_MESSAGE_CACHE_BIN") {
+    if let Ok(v) = std::env::var("MESSAGE_CACHE_BIN").or_else(|_| std::env::var("JT_MESSAGE_CACHE_BIN")) {
         if !v.trim().is_empty() {
             return PathBuf::from(v.trim());
         }
@@ -3844,7 +3844,7 @@ mod tests {
     #[tokio::test]
     async fn settings_cache_invalidate_doc_lai_store_ngay() {
         let dir = std::env::temp_dir().join(format!(
-            "jt-listen-settings-test-{}",
+            "listen-settings-test-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);

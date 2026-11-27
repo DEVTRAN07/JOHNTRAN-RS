@@ -23,7 +23,7 @@ button{width:100%;height:38px;border:0;border-radius:8px;background:#62dcff;colo
 <button type="submit">Mở panel</button></form></div>
 <script>document.getElementById('f').onsubmit=function(e){e.preventDefault();
 var t=document.getElementById('t').value.trim();if(!t)return;
-sessionStorage.setItem('jt_panel_token',t);location.href='/panel?token='+encodeURIComponent(t);};</script>
+sessionStorage.setItem('panel_token',t);location.href='/panel?token='+encodeURIComponent(t);};</script>
 </body></html>"#
         .to_string()
 }

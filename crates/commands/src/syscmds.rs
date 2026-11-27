@@ -112,7 +112,7 @@ fn now_millis() -> u128 {
 /// như khối `finally` của JS).
 fn write_png_temp(prefix: &str, thread_id: &str, png: &[u8]) -> Result<PathBuf, String> {
     let path =
-        std::env::temp_dir().join(format!("jt-{}-{}-{}.png", prefix, thread_id, now_millis()));
+        std::env::temp_dir().join(format!("{}-{}-{}.png", prefix, thread_id, now_millis()));
     std::fs::write(&path, png).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -1737,7 +1737,7 @@ pub async fn run_card(
 
     let mut spec = card_spec(&user);
     if user.avatar_url.starts_with("http://") || user.avatar_url.starts_with("https://") {
-        let avt_path = std::env::temp_dir().join(format!("jt-avt-{uid}.img"));
+        let avt_path = std::env::temp_dir().join(format!("avt-{uid}.img"));
         let need_download = !avt_path.exists()
             || std::fs::metadata(&avt_path)
                 .and_then(|m| m.modified())
@@ -2141,7 +2141,7 @@ mod tests {
         let config = Box::leak(Box::new(config::Config::default()));
         // Store::new_json chỉ giữ đường dẫn, không chạm đĩa khi khởi tạo.
         let thread_store = Box::leak(Box::new(store::ThreadStore {
-            store: store::Store::new_json("/tmp/jt-syscmds-test-store.json"),
+            store: store::Store::new_json("/tmp/syscmds-test-store.json"),
         }));
         CmdCtx {
             thread_id: "123",
