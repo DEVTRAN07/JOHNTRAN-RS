@@ -68,6 +68,38 @@ pub enum Reply {
     None,
 }
 
+/// Chèn dòng `JOHNTRAN` ngay dưới dòng tag đầu tiên của `text`
+/// ("@Tên\nJOHNTRAN\n...") — user chốt 2026-11-27: mọi câu bot gửi
+/// đi đều có chữ JOHNTRAN đứng dưới tag. Tin không bắt đầu bằng dòng
+/// tag (`@...` ở dòng đầu) thì trả nguyên — không tự thêm tag mới.
+pub fn insert_johntran_under_tag(text: &str) -> String {
+    if !text.starts_with('@') {
+        return text.to_string();
+    }
+    match text.find('\n') {
+        Some(idx) => {
+            let (first, rest) = text.split_at(idx);
+            format!("{first}\nJOHNTRAN{rest}")
+        }
+        None => format!("{text}\nJOHNTRAN"),
+    }
+}
+
+/// Mọi mention có nằm gọn trong dòng đầu của `text` không (pos/len
+/// tính theo UTF-16 như Zalo) — dùng để quyết định có chèn
+/// "JOHNTRAN" dưới dòng tag mà không làm lệch span mention nào
+/// không (chèn sau dòng đầu thì span nằm trong dòng đầu giữ nguyên).
+pub fn mentions_within_first_line(text: &str, mentions: &[SendMention]) -> bool {
+    let first_len = text
+        .lines()
+        .next()
+        .map(|l| l.encode_utf16().count())
+        .unwrap_or(0) as i64;
+    mentions
+        .iter()
+        .all(|m| m.pos >= 0 && m.pos + m.len <= first_len)
+}
+
 pub struct Router {
     /// Config lúc khởi động (listen.rs đọc trực tiếp field này).
     pub config: Config,
@@ -3577,8 +3609,10 @@ impl Router {
         } else {
             format!("{} - {}", decor.name, decor.vi)
         };
-        let succ_text = format!("{tag}\nSUCCESS\nĐã thêm khung Discord [{decor_display}]");
-        let off_success = tag.encode_utf16().count() + 1; // sau "@tag\n"
+        let succ_text = format!("{tag}\nJOHNTRAN\nSUCCESS\nĐã thêm khung Discord [{decor_display}]");
+        // JOHNTRAN chèn dưới dòng tag nên span SUCCESS dịch xuống thêm
+        // "JOHNTRAN\n" = 9 đơn vị UTF-16.
+        let off_success = tag.encode_utf16().count() + 1 + 9; // sau "@tag\nJOHNTRAN\n"
         let style_json = serde_json::json!({
             "styles": [{ "start": off_success, "len": 7, "st": "c_15a85f,b,u" }],
             "ver": 0,
@@ -8279,5 +8313,59 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
 
+    }
+
+    // ── JOHNTRAN dưới tag (user chốt 2026-11-27) ──
+
+    #[test]
+    fn johntran_chen_duoi_dong_tag() {
+        // Tag + nội dung: chèn giữa dòng tag và nội dung.
+        assert_eq!(
+            insert_johntran_under_tag("@An\n🤖 Chào bạn!\n👉 Chọn đi"),
+            "@An\nJOHNTRAN\n🤖 Chào bạn!\n👉 Chọn đi"
+        );
+        // Chỉ có dòng tag: thêm JOHNTRAN xuống dòng dưới.
+        assert_eq!(insert_johntran_under_tag("@An"), "@An\nJOHNTRAN");
+        // Tag + tiêu đề cùng dòng đầu (vd bảng /stk): JOHNTRAN xuống
+        // dưới cả dòng đầu, không chẻ dòng tiêu đề.
+        assert_eq!(
+            insert_johntran_under_tag("@u1 ✨ BẢNG MỤC (200 KHUNG) ✨\n━━━"),
+            "@u1 ✨ BẢNG MỤC (200 KHUNG) ✨\nJOHNTRAN\n━━━"
+        );
+    }
+
+    #[test]
+    fn johntran_khong_dong_tin_khong_co_tag() {
+        // Không bắt đầu bằng dòng tag thì giữ nguyên.
+        assert_eq!(
+            insert_johntran_under_tag("👋 Chào mừng @. đến với nhóm!"),
+            "👋 Chào mừng @. đến với nhóm!"
+        );
+        assert_eq!(
+            insert_johntran_under_tag("⏳ Bot đang xử lý lệnh..."),
+            "⏳ Bot đang xử lý lệnh..."
+        );
+        assert_eq!(insert_johntran_under_tag(""), "");
+    }
+
+    #[test]
+    fn johntran_mention_trong_dong_dau_moi_chen() {
+        let tag = "@An";
+        let m = vec![SendMention {
+            uid: "1".to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        }];
+        // Mention phủ đúng dòng tag đầu → chèn được.
+        assert!(mentions_within_first_line("@An\nChào bạn!", &m));
+        // Mention trỏ sang dòng sau → không chèn (tránh lệch span).
+        let m2 = vec![SendMention {
+            uid: "1".to_string(),
+            pos: 4,
+            len: 2,
+        }];
+        assert!(!mentions_within_first_line("@An\nChào bạn!", &m2));
+        // Không có mention nào → chèn được (không span nào để lệch).
+        assert!(mentions_within_first_line("@An\nChào bạn!", &[]));
     }
 }

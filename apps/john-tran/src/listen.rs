@@ -824,15 +824,21 @@ fn spawn_thread_worker(
                                 if !msg.trim().is_empty() && !msg.starts_with(&tag) =>
                             {
                                 Reply::TextWithMentions {
-                                    text: format!("{tag}\n{msg}"),
+                                    text: format!("{tag}\nJOHNTRAN\n{msg}"),
                                     mentions: vec![mention],
                                 }
                             }
+                            // Text đã mang tag người gọi ở dòng đầu (lệnh
+                            // tự gắn) — chỉ chèn JOHNTRAN dưới dòng tag,
+                            // giữ nguyên variant (không thêm mention mới).
+                            Reply::Text(msg) if msg.starts_with(&tag) => {
+                                Reply::Text(router::insert_johntran_under_tag(&msg))
+                            }
                             Reply::Attachment { text, file } if !text.starts_with(&tag) => {
                                 let tagged = if text.trim().is_empty() {
-                                    tag
+                                    format!("{tag}\nJOHNTRAN")
                                 } else {
-                                    format!("{tag}\n{text}")
+                                    format!("{tag}\nJOHNTRAN\n{text}")
                                 };
                                 Reply::AttachmentWithMentions {
                                     text: tagged,
@@ -840,6 +846,42 @@ fn spawn_thread_worker(
                                     mentions: vec![mention],
                                 }
                             }
+                            // Caption/text đã kèm mention thật (menu, anti,
+                            // stk, game...): chèn JOHNTRAN dưới dòng tag
+                            // đầu, mention giữ nguyên vị trí (chèn sau span
+                            // tag nên pos/len không đổi) — chỉ khi mọi
+                            // mention đều nằm trong dòng đầu, tránh lệch
+                            // span ở dòng sau.
+                            Reply::TextWithMentions { text, mentions }
+                                if router::mentions_within_first_line(&text, &mentions) =>
+                            {
+                                Reply::TextWithMentions {
+                                    text: router::insert_johntran_under_tag(&text),
+                                    mentions,
+                                }
+                            }
+                            Reply::AttachmentWithMentions {
+                                text,
+                                file,
+                                mentions,
+                            } if router::mentions_within_first_line(&text, &mentions) => {
+                                Reply::AttachmentWithMentions {
+                                    text: router::insert_johntran_under_tag(&text),
+                                    file,
+                                    mentions,
+                                }
+                            }
+                            // Voice / StyledText đã có tag ở dòng đầu thì
+                            // chèn JOHNTRAN; không có tag thì giữ nguyên
+                            // (không tự thêm tag mới — việc gắn tag cho
+                            // đường này thuộc track audit tag).
+                            Reply::Voice { text, file } => Reply::Voice {
+                                text: router::insert_johntran_under_tag(&text),
+                                file,
+                            },
+                            Reply::StyledText { text } => Reply::StyledText {
+                                text: router::insert_johntran_under_tag(&text),
+                            },
                             other => other,
                         }
                     } else {
