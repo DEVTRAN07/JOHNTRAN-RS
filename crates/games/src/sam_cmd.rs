@@ -8,9 +8,16 @@
 //! ứng cho router/adapter (gửi bài riêng, hẹn giờ lượt, xóa bàn, cộng/trừ xu).
 //!
 //! Giới hạn honest (ghi như caro — không giấu):
-//! - Không có đếm ngược 10s khi bấm start như JS (`START_COUNTDOWN_MS`):
-//!   engine `SamStore::start` chia bài ngay. Router muốn đếm ngược thì phải
-//!   giữ trạng thái chờ riêng — chưa có trong đợt này.
+//! - Đếm ngược 10s khi bấm start (JS `START_COUNTDOWN_MS`): `start`
+//!   chỉ đặt `start_countdown_at_ms`, hết 10s timer nền mới gọi
+//!   `handle_countdown_complete` để chia bài. Trong lúc đếm ngược
+//!   không vào/rời được bàn (trừ `stop` của chủ bàn). Tick reaction
+//!   đồng hồ 🕙…⏰ của JS chưa port được: Rust chưa có API gửi
+//!   reaction (chỉ có phát hiện reaction ở anti); đồng hồ đếm ngược
+//!   hiện trong caption card bàn ("TRẬN ĐẤU BẮT ĐẦU SAU: X GIÂY").
+//! - Sảnh chờ tự hủy sau 5 phút (JS `LOBBY_TIMEOUT_MS`): mở bàn là
+//!   hẹn vé `ScheduleLobby`; hết hạn mà vẫn đang chờ thì hủy bàn +
+//!   báo "⌛ Bàn Sâm #… tự hủy do chờ quá lâu…".
 //! - Không có ký quỹ ví thật (`wallet.reserveRoomWallets`): engine không kiểm
 //!   tra xu khi bắt đầu. Xu chỉ được cộng/trừ KHI KẾT THÚC ván, vào ví trong
 //!   bộ nhớ `TlmnWallet` (ví chung với Tiến Lên, như JS) — adapter dùng
@@ -37,7 +44,7 @@ use std::sync::Mutex;
 use crate::cards::format_cards;
 use crate::format_vi;
 use crate::sam::{
-    white_hand_label, SamRoom, SamStatus,
+    white_hand_label, SamLobbyTicket, SamRoom, SamStatus,
 };
 use crate::tlmn_cmd::{TlmnWallet, TlmnWalletData};
 use crate::{clean_name, Games};
@@ -260,6 +267,12 @@ pub enum SamEffect {
     ScheduleTurn { deadline_ms: u64, uid: String },
     /// Hủy timer lượt đang chờ (ván đã kết thúc sớm).
     CancelTurn,
+    /// Hẹn đếm ngược 10s sau khi bấm start: tới hạn gọi
+    /// `handle_countdown_complete` để chia bài (JS `scheduleStartCountdown`).
+    ScheduleCountdown { deadline_ms: u64 },
+    /// Hẹn hủy sảnh chờ 5 phút: tới hạn gọi `handle_lobby_timeout`
+    /// (JS `scheduleLobbyCleanup` khi mở bàn).
+    ScheduleLobby(SamLobbyTicket),
 }
 
 /// Kết quả của 1 lần xử lý (lệnh hoặc tin nhắn thường).
@@ -543,6 +556,23 @@ impl SamHandler {
             return SamOutput::text(sam_help(&prefix));
         }
 
+        // Đang đếm ngược 10s: JS `runCommand` chỉ cho `stop`/`info`/
+        // `status`/`help` (các nhánh `go`/`join`/`start`/`leave` dưới
+        // đây có câu báo riêng từng trường hợp — xem từng nhánh).
+        // Mọi hành động khác (baosam/pass/cuoc/đánh bài...) đều bị chặn.
+        if !matches!(
+            action.as_str(),
+            "go" | "open" | "create" | "join" | "start" | "leave" | "stop" | "info" | "status"
+        ) {
+            if let Some(room) = games.sam.get(&input.thread_id) {
+                if room.start_countdown_at_ms.is_some() {
+                    return SamOutput::text(
+                        "⏱️ Bàn Sâm đang đếm ngược. Chỉ chủ phòng có thể dùng !sam stop để hủy.",
+                    );
+                }
+            }
+        }
+
         // go / open / create — mở bàn hoặc vào bàn đang chờ.
         if matches!(action.as_str(), "go" | "open" | "create") {
             if !input.is_group {
@@ -556,6 +586,9 @@ impl SamHandler {
                             &input.uid,
                             &input.name,
                         ) {
+                            Err("STARTING") => SamOutput::text(
+                                "⏱️ Bàn Sâm đang đếm ngược, không thể tham gia giữa chừng.",
+                            ),
                             Err(_) => SamOutput::text("⚠️ Không thể vào bàn Sâm."),
                             Ok((room, already)) => {
                                 let notice = if already {
@@ -606,10 +639,20 @@ impl SamHandler {
                 .create(&input.thread_id, &input.uid, &input.name, "")
             {
                 Err(_) => SamOutput::text("⚠️ Nhóm đã có bàn Sâm hoạt động."),
-                Ok(room) => SamOutput::table(crate::sam::room_caption(
-                    &room,
-                    "💡 Gõ!sam go để tham gia hoặc!sam start khi đủ người.",
-                )),
+                Ok(room) => {
+                    // Hẹn hủy sảnh chờ sau 5 phút (JS `scheduleLobbyCleanup`
+                    // khi mở bàn) — vé đi theo effect để adapter hẹn timer.
+                    let mut out = SamOutput::table(crate::sam::room_caption(
+                        &room,
+                        "💡 Gõ!sam go để tham gia hoặc!sam start khi đủ người.",
+                    ));
+                    if let Some(ticket) =
+                        games.sam.schedule_lobby_timeout(&input.thread_id)
+                    {
+                        out.effects.push(SamEffect::ScheduleLobby(ticket));
+                    }
+                    out
+                }
             };
         }
 
@@ -629,6 +672,9 @@ impl SamHandler {
                 Err("WRONG_GROUP") => {
                     SamOutput::text(format!("⚠️ Bàn Sâm {code} không thuộc nhóm này."))
                 }
+                Err("STARTING") => SamOutput::text(
+                    "⏱️ Bàn Sâm đang đếm ngược, không thể tham gia giữa chừng.",
+                ),
                 Err("NOT_WAITING") => SamOutput::text(format!(
                     "⚠️ Bàn Sâm {code} đã bắt đầu hoặc đã kết thúc."
                 )),
@@ -645,9 +691,11 @@ impl SamHandler {
             };
         }
 
-        // start — bắt đầu bàn đang chờ.
+        // start — bắt đầu đếm ngược 10s (JS `startRoom` đặt
+        // `startCountdownAt`; chia bài chỉ khi hết giờ — xem
+        // `handle_countdown_complete`). Không chia bài ngay như trước.
         if action == "start" {
-            return match games.sam.start(&input.thread_id, &input.uid) {
+            return match games.sam.begin_countdown(&input.thread_id, &input.uid) {
                 Err("NO_GAME") | Err("NOT_WAITING") => {
                     SamOutput::text("⚠️ Không có bàn Sâm đang chờ.")
                 }
@@ -655,16 +703,19 @@ impl SamHandler {
                 Err("NEED_TWO_PLAYERS") => {
                     SamOutput::text("⚠️ Cần ít nhất 2 người chơi.")
                 }
+                Err("COUNTING_DOWN") => SamOutput::text(
+                    "⏱️ Bàn Sâm đang đếm ngược. Vui lòng chờ đồng hồ về 0.",
+                ),
                 Err(_) => SamOutput::text("⚠️ Không thể bắt đầu bàn Sâm."),
-                Ok((room, finished)) => {
-                    if finished {
-                        return self.finish_output(wallet, &room, "");
-                    }
-                    let mut out = self.caption_with_turn(
+                Ok(room) => {
+                    let deadline = room.start_countdown_at_ms.unwrap_or(0);
+                    let mut out = SamOutput::table(crate::sam::room_caption(
                         &room,
-                        "🎮 Đã chia đúng 10 lá cho mỗi người.",
-                    );
-                    out.effects.extend(self.deal_hands(&room));
+                        "⏱️ CHỦ PHÒNG ĐÃ BẤM START! Bàn đã mở, trận đấu bắt đầu sau 10 giây. Đồng hồ reaction sẽ đếm ngược; hãy chuẩn bị nhận bài.",
+                    ));
+                    out.effects.push(SamEffect::ScheduleCountdown {
+                        deadline_ms: deadline,
+                    });
                     out
                 }
             };
@@ -700,8 +751,16 @@ impl SamHandler {
             return self.do_pass(games, wallet, &input.thread_id, &input.uid, &input.name);
         }
 
-        // leave — rời bàn.
+        // leave — rời bàn. Đang đếm ngược thì không rời được
+        // (JS `leaveRoom` — chỉ chủ phòng `stop` mới hủy được).
         if action == "leave" {
+            if let Some(room) = games.sam.get(&input.thread_id) {
+                if room.start_countdown_at_ms.is_some() {
+                    return SamOutput::text(
+                        "⏱️ Bàn Sâm đang đếm ngược. Không thể rời bàn lúc này; chủ phòng có thể dùng !sam stop để hủy.",
+                    );
+                }
+            }
             return match games.sam.leave(&input.thread_id, &input.uid) {
                 Err(_) => SamOutput::text("⚠️ Bạn không có trong bàn Sâm."),
                 Ok(outcome) => {
@@ -772,10 +831,21 @@ impl SamHandler {
             };
         }
 
-        // info / status — xem bàn.
+        // info / status — xem bàn. Đang đếm ngược thì JS `info` trả
+        // text báo còn bao nhiêu giây (không gửi card bàn).
         if matches!(action.as_str(), "info" | "status") {
             return match games.sam.get(&input.thread_id) {
-                Some(room) => SamOutput::table(crate::sam::room_caption(&room, "")),
+                Some(room) => {
+                    let secs = room.countdown_remaining_secs();
+                    if secs > 0 {
+                        SamOutput::text(format!(
+                            "⏱️ Bàn Sâm #{} đang chuẩn bị bắt đầu. Còn {} giây.",
+                            room.id, secs
+                        ))
+                    } else {
+                        SamOutput::table(crate::sam::room_caption(&room, ""))
+                    }
+                }
                 None => SamOutput::text("⚠️ Nhóm chưa có bàn Sâm."),
             };
         }
@@ -1085,6 +1155,62 @@ impl SamHandler {
             }
         }
     }
+
+    /// Timer trong fun.rs gọi khi hết 10s đếm ngược (hiệu ứng
+    /// `ScheduleCountdown`): chia bài như `start` cũ — hoặc kết thúc
+    /// ngay nếu tới trắng. Vé sai (bàn đã hủy / đếm ngược khác) thì im.
+    pub fn handle_countdown_complete(
+        &mut self,
+        games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        thread_id: &str,
+        deadline_ms: u64,
+    ) -> SamOutput {
+        match games.sam.complete_countdown(thread_id, deadline_ms) {
+            Err(_) => SamOutput::empty(),
+            Ok((room, finished)) => {
+                if finished {
+                    return self.finish_output(wallet, &room, "");
+                }
+                // JS `completeStartCountdown`: "Đã chia đúng 10 lá…"
+                // + ai mở đầu (người thắng ván trước / ngẫu nhiên).
+                let opener = if !room.previous_winner_uid.is_empty()
+                    && room.players.iter().any(|p| p.uid == room.previous_winner_uid)
+                {
+                    "Người thắng ván trước được mở đầu."
+                } else {
+                    "Người mở đầu được chọn ngẫu nhiên."
+                };
+                let mut out = self.caption_with_turn(
+                    &room,
+                    &format!("🎮 Đã chia đúng 10 lá cho mỗi người. {opener}"),
+                );
+                out.effects.extend(self.deal_hands(&room));
+                out
+            }
+        }
+    }
+
+    /// Timer trong fun.rs gọi khi hết 5 phút sảnh chờ (hiệu ứng
+    /// `ScheduleLobby`): hủy bàn + báo vào nhóm (JS
+    /// `scheduleLobbyCleanup` — "⌛ Bàn Sâm #… tự hủy do chờ quá lâu.
+    /// Khoản cược chờ (nếu có) đã được hoàn."). Vé sai (bàn đã bắt
+    /// đầu đếm ngược / đã chơi / vé cũ) thì im.
+    pub fn handle_lobby_timeout(
+        &mut self,
+        games: &mut Games,
+        thread_id: &str,
+        ticket: SamLobbyTicket,
+        now_ms: u64,
+    ) -> SamOutput {
+        match games.sam.expire_lobby(thread_id, ticket, now_ms) {
+            None => SamOutput::empty(),
+            Some(room) => SamOutput::text(format!(
+                "⌛ Bàn Sâm #{} tự hủy do chờ quá lâu. Khoản cược chờ (nếu có) đã được hoàn.",
+                room.id
+            )),
+        }
+    }
 }
 
 /// Handler Sâm toàn cục trong bộ nhớ (adapter dùng).
@@ -1158,7 +1284,20 @@ mod tests {
         let mut h = SamHandler::new();
         h.handle_command(games, wallet, input(thread, "u1", &["go"]));
         h.handle_command(games, wallet, input(thread, "u2", &["go"]));
+        // `start` chỉ bắt đầu đếm ngược 10s (JS `startRoom`) — chia bài
+        // khi hết giờ qua `handle_countdown_complete`.
         let out = h.handle_command(games, wallet, input(thread, "u1", &["start"]));
+        assert!(
+            out.joined_text().contains("bắt đầu sau 10 giây"),
+            "{}",
+            out.joined_text()
+        );
+        let deadline = games
+            .sam
+            .get(thread)
+            .and_then(|r| r.start_countdown_at_ms)
+            .expect("phải đang đếm ngược sau start");
+        let out = h.handle_countdown_complete(games, wallet, thread, deadline);
         assert!(
             out.joined_text().contains("Đã chia đúng 10 lá"),
             "{}",
@@ -1237,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn command_go_join_start_chia_bai() {
+    fn command_go_join_start_dem_nguoc_roi_moi_chia_bai() {
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
         let mut h = SamHandler::new();
@@ -1245,7 +1384,23 @@ mod tests {
         assert!(out.joined_text().contains("SÂM LỐC"), "{}", out.joined_text());
         let out = h.handle_command(&mut games, &mut wallet, input("t1", "u2", &["go"]));
         assert!(out.joined_text().contains("đã tham gia"), "{}", out.joined_text());
+        // `start` chỉ đếm ngược 10s, chưa chia bài (JS `startRoom`).
         let out = h.handle_command(&mut games, &mut wallet, input("t1", "u1", &["start"]));
+        let text = out.joined_text();
+        assert!(text.contains("bắt đầu sau 10 giây"), "{text}");
+        assert!(text.contains("ĐANG ĐẾM NGƯỢC"), "{text}");
+        assert!(text.contains("TRẬN ĐẤU BẮT ĐẦU SAU"), "{text}");
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, SamEffect::ScheduleCountdown { .. })));
+        let room = games.sam.get("t1").unwrap();
+        assert_eq!(room.hand_count("u1"), 0);
+        assert_eq!(room.hand_count("u2"), 0);
+        assert!(room.start_countdown_at_ms.is_some());
+        // Hết 10s mới chia bài (JS `completeStartCountdown`).
+        let deadline = room.start_countdown_at_ms.unwrap();
+        let out = h.handle_countdown_complete(&mut games, &mut wallet, "t1", deadline);
         let text = out.joined_text();
         assert!(text.contains("Đã chia đúng 10 lá"), "{text}");
         assert!(out
@@ -1255,6 +1410,128 @@ mod tests {
         let room = games.sam.get("t1").unwrap();
         assert_eq!(room.hand_count("u1"), 10);
         assert_eq!(room.hand_count("u2"), 10);
+        assert!(room.start_countdown_at_ms.is_none());
+    }
+
+    #[test]
+    fn dem_nguoc_chan_vao_roi_va_start_lai() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = SamHandler::new();
+        h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["go"]));
+        h.handle_command(&mut games, &mut wallet, input("t-cd", "u2", &["go"]));
+        h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["start"]));
+        // Vào giữa chừng (go/join) bị chặn như JS `STARTING`.
+        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u3", &["go"]));
+        assert!(
+            out.joined_text().contains("đang đếm ngược, không thể tham gia giữa chừng"),
+            "{}",
+            out.joined_text()
+        );
+        let code = games.sam.get("t-cd").unwrap().id.clone();
+        let out = h.handle_command(
+            &mut games,
+            &mut wallet,
+            input("t-cd", "u3", &["join", &code]),
+        );
+        assert!(
+            out.joined_text().contains("đang đếm ngược, không thể tham gia giữa chừng"),
+            "{}",
+            out.joined_text()
+        );
+        // Bấm start lại khi đang đếm ngược.
+        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["start"]));
+        assert!(
+            out.joined_text().contains("đang đếm ngược. Vui lòng chờ đồng hồ về 0"),
+            "{}",
+            out.joined_text()
+        );
+        // Rời bàn lúc đếm ngược bị chặn; chỉ chủ phòng `stop` được.
+        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u2", &["leave"]));
+        assert!(
+            out.joined_text().contains("Không thể rời bàn lúc này"),
+            "{}",
+            out.joined_text()
+        );
+        // Hành động khác (baosam/cuoc) cũng bị chặn bằng câu chung JS.
+        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["baosam"]));
+        assert!(
+            out.joined_text().contains("Chỉ chủ phòng có thể dùng !sam stop để hủy"),
+            "{}",
+            out.joined_text()
+        );
+        // `info` lúc đếm ngược báo còn bao nhiêu giây (JS `info`).
+        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["info"]));
+        assert!(
+            out.joined_text().contains("đang chuẩn bị bắt đầu. Còn"),
+            "{}",
+            out.joined_text()
+        );
+        // Vé đếm ngược sai thì không chia bài (timer cũ tự vô hiệu).
+        let out = h.handle_countdown_complete(&mut games, &mut wallet, "t-cd", 1);
+        assert!(out.joined_text().is_empty());
+        assert_eq!(games.sam.get("t-cd").unwrap().hand_count("u1"), 0);
+    }
+
+    #[test]
+    fn lobby_5_phut_het_han_huy_ban() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = SamHandler::new();
+        // Mở bàn là có vé lobby 5 phút (JS `scheduleLobbyCleanup`).
+        let out = h.handle_command(&mut games, &mut wallet, input("t-lb", "u1", &["go"]));
+        let ticket = out
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                SamEffect::ScheduleLobby(t) => Some(*t),
+                _ => None,
+            })
+            .expect("mở bàn phải hẹn hủy sảnh chờ");
+        let room = games.sam.get("t-lb").unwrap();
+        let wait = ticket.deadline_ms - room.created_at_ms;
+        assert!(
+            (crate::sam::LOBBY_TIMEOUT_MS..=crate::sam::LOBBY_TIMEOUT_MS + 5_000)
+                .contains(&wait),
+            "hạn sảnh chờ Sâm phải đúng ~5 phút, nhận {wait}ms"
+        );
+        // Chưa hết hạn thì không hủy (gọi sớm với now < deadline).
+        let out =
+            h.handle_lobby_timeout(&mut games, "t-lb", ticket, ticket.deadline_ms - 1);
+        assert!(out.joined_text().is_empty());
+        assert!(games.sam.get("t-lb").is_some());
+        // Hết hạn → hủy bàn + báo đúng câu JS.
+        let out = h.handle_lobby_timeout(&mut games, "t-lb", ticket, ticket.deadline_ms);
+        let text = out.joined_text();
+        assert!(text.contains("tự hủy do chờ quá lâu"), "{text}");
+        assert!(text.contains("Khoản cược chờ (nếu có) đã được hoàn"), "{text}");
+        assert!(games.sam.get("t-lb").is_none());
+        // Vé cũ gọi lại cũng im (bàn đã mất).
+        let out = h.handle_lobby_timeout(&mut games, "t-lb", ticket, ticket.deadline_ms);
+        assert!(out.joined_text().is_empty());
+    }
+
+    #[test]
+    fn lobby_khong_huy_ban_dang_dem_nguoc() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = SamHandler::new();
+        let out = h.handle_command(&mut games, &mut wallet, input("t-lb2", "u1", &["go"]));
+        let ticket = out
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                SamEffect::ScheduleLobby(t) => Some(*t),
+                _ => None,
+            })
+            .expect("phải có vé lobby");
+        h.handle_command(&mut games, &mut wallet, input("t-lb2", "u2", &["go"]));
+        h.handle_command(&mut games, &mut wallet, input("t-lb2", "u1", &["start"]));
+        // Bắt đầu đếm ngược thì vé lobby cũ vô hiệu (ván sắp chia bài).
+        let out =
+            h.handle_lobby_timeout(&mut games, "t-lb2", ticket, ticket.deadline_ms);
+        assert!(out.joined_text().is_empty());
+        assert!(games.sam.get("t-lb2").is_some());
     }
 
     #[test]

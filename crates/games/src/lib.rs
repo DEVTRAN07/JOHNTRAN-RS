@@ -1943,6 +1943,11 @@ pub mod sam {
     pub const HAND_SIZE: usize = 10;
     pub const DEFAULT_STAKE: i64 = 300;
     pub const TURN_TIMEOUT_MS: u64 = 60_000;
+    /// Đếm ngược khi chủ bàn bấm start (JS `START_COUNTDOWN_MS`, sam.js:18).
+    pub const START_COUNTDOWN_MS: u64 = 10_000;
+    /// Sảnh chờ tự hủy sau 5 phút không đủ người (JS `LOBBY_TIMEOUT_MS`,
+    /// `samRustAdapter.js:23` — `scheduleLobbyCleanup` khi mở bàn).
+    pub const LOBBY_TIMEOUT_MS: u64 = 5 * 60_000;
     pub const CHOP_BET_MULTIPLIER: i64 = 15;
     pub const WHITE_SAM_MULTIPLIER: i64 = 20;
 
@@ -2419,11 +2424,31 @@ pub mod sam {
         pub game_token: String,
         pub previous_winner_uid: String,
         pub created_at_ms: u64,
+        /// Hạn đếm ngược bắt đầu ván (ms epoch) — `Some` khi chủ bàn đã
+        /// bấm start và đang đếm ngược 10s (JS `room.startCountdownAt`).
+        /// Trong lúc này không ai được vào/rời bàn (JS `scheduleStartCountdown`).
+        pub start_countdown_at_ms: Option<u64>,
+        /// Người đã bấm start (để `complete_countdown` chia bài đúng chủ bàn).
+        pub start_countdown_by: String,
+        /// Hạn hủy sảnh chờ (ms epoch) — `Some` từ lúc mở bàn tới khi
+        /// bắt đầu đếm ngược; hết hạn mà chưa đủ người thì hủy bàn.
+        pub lobby_deadline_ms: Option<u64>,
+        /// Token vé sảnh chờ — timer cũ tự vô hiệu khi token/hạn đổi.
+        pub lobby_token: u64,
     }
 
     impl SamRoom {
         pub fn hand_count(&self, uid: &str) -> usize {
             self.hands.get(uid).map(|h| h.len()).unwrap_or(0)
+        }
+        /// Số giây đếm ngược còn lại (làm tròn lên như JS
+        /// `Math.ceil((startCountdownAt - Date.now()) / 1000)`); 0 khi
+        /// không đếm ngược.
+        pub fn countdown_remaining_secs(&self) -> u64 {
+            match self.start_countdown_at_ms {
+                Some(deadline) => deadline.saturating_sub(now_ms()).div_ceil(1000),
+                None => 0,
+            }
         }
         pub fn player_name(&self, uid: &str) -> String {
             self.players.iter().find(|p| p.uid == uid).map(|p| p.name.clone()).unwrap_or_else(|| "Người chơi".to_string())
@@ -2466,6 +2491,15 @@ pub mod sam {
         pub finished: bool,
     }
 
+    /// Vé hẹn hủy sảnh chờ Sâm — theo mẫu `caro::LobbyTicket` (không có
+    /// `generation`: Sâm không có trường đó; token + hạn là đủ để timer
+    /// cũ tự vô hiệu).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SamLobbyTicket {
+        pub deadline_ms: u64,
+        pub token: u64,
+    }
+
     #[derive(Default)]
     pub struct SamStore {
         rooms_by_thread: HashMap<String, SamRoom>,
@@ -2488,6 +2522,28 @@ pub mod sam {
             match self.rooms_by_thread.get_mut(thread_id) {
                 Some(room) => {
                     room.turn_deadline_ms = Some(deadline_ms);
+                    true
+                }
+                None => false,
+            }
+        }
+        /// Dời hạn đếm ngược bắt đầu ván (dùng cho test timer: hẹn hạn
+        /// gần để timer đếm ngược chạy thật mà không chờ đủ 10 giây).
+        pub fn set_countdown_deadline(&mut self, thread_id: &str, deadline_ms: u64) -> bool {
+            match self.rooms_by_thread.get_mut(thread_id) {
+                Some(room) => {
+                    room.start_countdown_at_ms = Some(deadline_ms);
+                    true
+                }
+                None => false,
+            }
+        }
+        /// Dời hạn hủy sảnh chờ (dùng cho test timer: hẹn hạn gần để
+        /// timer lobby chạy thật mà không chờ đủ 5 phút).
+        pub fn set_lobby_deadline(&mut self, thread_id: &str, deadline_ms: u64) -> bool {
+            match self.rooms_by_thread.get_mut(thread_id) {
+                Some(room) => {
+                    room.lobby_deadline_ms = Some(deadline_ms);
                     true
                 }
                 None => false,
@@ -2558,17 +2614,103 @@ pub mod sam {
                 game_token: format!("sam-{}-{}", thread_id, now_ms()),
                 previous_winner_uid: previous_winner_uid.to_string(),
                 created_at_ms: now_ms(),
+                start_countdown_at_ms: None,
+                start_countdown_by: String::new(),
+                lobby_deadline_ms: None,
+                lobby_token: 0,
             };
             self.save(room.clone());
             Ok(room)
         }
 
+        /// Hẹn hủy sảnh chờ sau 5 phút (JS `scheduleLobbyCleanup` khi mở
+        /// bàn). Handler gọi ngay sau `create` và giữ vé trong effect
+        /// `ScheduleLobby`; timer hết hạn gọi `expire_lobby` với vé này.
+        /// Gọi lại sẽ cấp vé mới (vé cũ tự vô hiệu).
+        pub fn schedule_lobby_timeout(&mut self, thread_id: &str) -> Option<SamLobbyTicket> {
+            let mut room = self.rooms_by_thread.get(thread_id).cloned()?;
+            if room.status != RoomStatus::Waiting {
+                return None;
+            }
+            room.lobby_token += 1;
+            let deadline = now_ms().saturating_add(LOBBY_TIMEOUT_MS);
+            room.lobby_deadline_ms = Some(deadline);
+            let ticket = SamLobbyTicket { deadline_ms: deadline, token: room.lobby_token };
+            self.save(room);
+            Some(ticket)
+        }
+
+        /// Hủy sảnh chờ đã hết hạn: chỉ khi bàn vẫn đang chờ, chưa đếm
+        /// ngược, vé khớp (token + hạn) và đã quá hạn. Trả bàn đã xóa
+        /// để handler báo vào nhóm; `None` = vé cũ/bàn đã bắt đầu chơi
+        /// (timer thừa tự vô hiệu, không bắn nhầm).
+        pub fn expire_lobby(&mut self, thread_id: &str, ticket: SamLobbyTicket, now: u64) -> Option<SamRoom> {
+            let room = self.rooms_by_thread.get(thread_id).cloned()?;
+            if room.status != RoomStatus::Waiting
+                || room.start_countdown_at_ms.is_some()
+                || room.lobby_deadline_ms != Some(ticket.deadline_ms)
+                || room.lobby_token != ticket.token
+                || now < ticket.deadline_ms
+            {
+                return None;
+            }
+            self.remove(thread_id);
+            Some(room)
+        }
+
+        /// Bắt đầu đếm ngược 10s (JS `startRoom`: đặt `startCountdownAt`
+        /// rồi mới chia bài khi hết giờ). Mã lỗi: NO_GAME / NOT_WAITING /
+        /// NOT_OWNER / NEED_TWO_PLAYERS / COUNTING_DOWN (đã đếm ngược).
+        /// Bắt đầu đếm ngược thì sảnh chờ hết hiệu lực (vé lobby cũ vô
+        /// hiệu — ván sắp chia bài, không hủy nữa).
+        pub fn begin_countdown(&mut self, thread_id: &str, uid: &str) -> Result<SamRoom, &'static str> {
+            let mut room = self.rooms_by_thread.get(thread_id).cloned().ok_or("NO_GAME")?;
+            if room.status != RoomStatus::Waiting {
+                return Err("NOT_WAITING");
+            }
+            if room.owner_id != uid {
+                return Err("NOT_OWNER");
+            }
+            if room.start_countdown_at_ms.is_some() {
+                return Err("COUNTING_DOWN");
+            }
+            if room.players.len() < MIN_PLAYERS {
+                return Err("NEED_TWO_PLAYERS");
+            }
+            room.start_countdown_at_ms = Some(now_ms().saturating_add(START_COUNTDOWN_MS));
+            room.start_countdown_by = uid.to_string();
+            room.lobby_deadline_ms = None;
+            room.lobby_token += 1;
+            self.save(room.clone());
+            Ok(room)
+        }
+
+        /// Hết 10s đếm ngược: kiểm tra vé (deadline phải đúng hạn đã hẹn
+        /// — timer cũ/bàn đã hủy tự vô hiệu), xóa trạng thái đếm ngược
+        /// rồi chia bài như `start`. Mã lỗi: NO_GAME / NOT_COUNTING_DOWN.
+        /// Trả (room, finished_ngay_do_toi_trang) như `start`.
+        pub fn complete_countdown(&mut self, thread_id: &str, deadline_ms: u64) -> Result<(SamRoom, bool), &'static str> {
+            let mut room = self.rooms_by_thread.get(thread_id).cloned().ok_or("NO_GAME")?;
+            if room.status != RoomStatus::Waiting || room.start_countdown_at_ms != Some(deadline_ms) {
+                return Err("NOT_COUNTING_DOWN");
+            }
+            let starter = room.start_countdown_by.clone();
+            room.start_countdown_at_ms = None;
+            room.start_countdown_by = String::new();
+            self.save(room);
+            self.start(thread_id, &starter)
+        }
+
         /// Vào bàn đang chờ (cùng nhóm). Mã lỗi: NO_GAME / NOT_WAITING /
-        /// FULL / ALREADY_JOINED.
+        /// FULL / ALREADY_JOINED / STARTING (đang đếm ngược 10s — JS
+        /// `joinWaiting` trả code `STARTING`, không cho vào giữa chừng).
         pub fn join_waiting(&mut self, thread_id: &str, uid: &str, name: &str) -> Result<(SamRoom, bool), &'static str> {
             let mut room = self.rooms_by_thread.get(thread_id).cloned().ok_or("NO_GAME")?;
             if room.status != RoomStatus::Waiting {
                 return Err("NOT_WAITING");
+            }
+            if room.start_countdown_at_ms.is_some() {
+                return Err("STARTING");
             }
             if room.is_player(uid) {
                 return Ok((room, true));
@@ -3141,15 +3283,22 @@ pub mod sam {
 
     /// Caption bàn Sâm (text), theo `roomCaption` trong sam.js.
     pub fn room_caption(room: &SamRoom, notice: &str) -> String {
+        // JS `roomCaption` (sam.js): khi đang đếm ngược thì trạng thái
+        // là "ĐANG ĐẾM NGƯỢC" + dòng "TRẬN ĐẤU BẮT ĐẦU SAU: X GIÂY".
+        let countdown_secs = room.countdown_remaining_secs();
         let mut lines = vec![
             "🃏 SÂM LỐC  •  JOHNTRAN".to_string(),
             format!(
                 "Bàn #{}  |  {}",
                 room.id,
-                match room.status {
-                    RoomStatus::Waiting => "ĐANG CHỜ",
-                    RoomStatus::Playing => "ĐANG CHƠI",
-                    RoomStatus::Finished => "KẾT THÚC",
+                if countdown_secs > 0 {
+                    "ĐANG ĐẾM NGƯỢC"
+                } else {
+                    match room.status {
+                        RoomStatus::Waiting => "ĐANG CHỜ",
+                        RoomStatus::Playing => "ĐANG CHƠI",
+                        RoomStatus::Finished => "KẾT THÚC",
+                    }
                 }
             ),
             format!("Cược: {} xu/người", room.stake),
@@ -3191,11 +3340,20 @@ pub mod sam {
                 room.player_name(&room.sam_blocked_by_uid)
             ));
         }
+        if countdown_secs > 0 {
+            lines.push(String::new());
+            lines.push(format!(
+                "⏱️ TRẬN ĐẤU BẮT ĐẦU SAU: {countdown_secs} GIÂY"
+            ));
+            lines.push(
+                "Không thể vào/rời bàn trong thời gian đếm ngược.".to_string(),
+            );
+        }
         if !notice.is_empty() {
             lines.push(String::new());
             lines.push(notice.to_string());
         }
-        if room.status == RoomStatus::Waiting {
+        if room.status == RoomStatus::Waiting && countdown_secs == 0 {
             lines.push(String::new());
             lines.push(format!("Vào bàn: !sam go hoặc !sam join {}", room.id));
             lines.push("Chủ bàn gõ !sam start khi đủ người.".to_string());
@@ -3260,6 +3418,11 @@ pub mod tlmn {
     pub const MIN_BET: i64 = 1_000;
     pub const MAX_BET: i64 = 10_000_000;
     pub const TURN_TIMEOUT_MS: u64 = 60_000;
+    /// Đếm ngược khi chủ phòng bấm start (JS `START_COUNTDOWN_MS`, tlmn.js:42).
+    pub const START_COUNTDOWN_MS: u64 = 10_000;
+    /// Sảnh chờ tự hủy sau 60 giây không đủ người (JS `LOBBY_TIMEOUT_MS`,
+    /// `tlmnService.js:19-20` — `scheduleLobbyCleanup` khi mở bàn).
+    pub const LOBBY_TIMEOUT_MS: u64 = 60_000;
     pub const AI_UID_PREFIX: &str = "tlmn-ai:";
 
     pub fn is_ai_uid(uid: &str) -> bool {
@@ -3878,11 +4041,30 @@ pub mod tlmn {
         pub game_token: String,
         pub previous_winner_uid: String,
         pub created_at_ms: u64,
+        /// Hạn đếm ngược bắt đầu ván (ms epoch) — `Some` khi chủ phòng đã
+        /// bấm start và đang đếm ngược 10s (JS `room.startCountdownAt`).
+        pub start_countdown_at_ms: Option<u64>,
+        /// Người đã bấm start (để `complete_countdown` chia bài đúng chủ phòng).
+        pub start_countdown_by: String,
+        /// Hạn hủy sảnh chờ (ms epoch) — `Some` từ lúc mở bàn tới khi
+        /// bắt đầu đếm ngược; hết hạn mà chưa đủ người thì hủy bàn.
+        pub lobby_deadline_ms: Option<u64>,
+        /// Token vé sảnh chờ — timer cũ tự vô hiệu khi token/hạn đổi.
+        pub lobby_token: u64,
     }
 
     impl TlmnRoom {
         pub fn hand_count(&self, uid: &str) -> usize {
             self.hands.get(uid).map(|h| h.len()).unwrap_or(0)
+        }
+        /// Số giây đếm ngược còn lại (làm tròn lên như JS
+        /// `Math.ceil((startCountdownAt - Date.now()) / 1000)`); 0 khi
+        /// không đếm ngược.
+        pub fn countdown_remaining_secs(&self) -> u64 {
+            match self.start_countdown_at_ms {
+                Some(deadline) => deadline.saturating_sub(now_ms()).div_ceil(1000),
+                None => 0,
+            }
         }
         pub fn player_name(&self, uid: &str) -> String {
             self.players.iter().find(|p| p.uid == uid).map(|p| p.name.clone()).unwrap_or_else(|| "Người chơi".to_string())
@@ -3924,6 +4106,14 @@ pub mod tlmn {
         pub finished: bool,
     }
 
+    /// Vé hẹn hủy sảnh chờ Tiến Lên — theo mẫu `caro::LobbyTicket`
+    /// (không có `generation`; token + hạn là đủ để timer cũ vô hiệu).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct TlmnLobbyTicket {
+        pub deadline_ms: u64,
+        pub token: u64,
+    }
+
     #[derive(Default)]
     pub struct TlmnStore {
         rooms_by_thread: HashMap<String, TlmnRoom>,
@@ -3946,6 +4136,28 @@ pub mod tlmn {
             match self.rooms_by_thread.get_mut(thread_id) {
                 Some(room) => {
                     room.turn_deadline_ms = Some(deadline_ms);
+                    true
+                }
+                None => false,
+            }
+        }
+        /// Dời hạn đếm ngược bắt đầu ván (dùng cho test timer: hẹn hạn
+        /// gần để timer đếm ngược chạy thật mà không chờ đủ 10 giây).
+        pub fn set_countdown_deadline(&mut self, thread_id: &str, deadline_ms: u64) -> bool {
+            match self.rooms_by_thread.get_mut(thread_id) {
+                Some(room) => {
+                    room.start_countdown_at_ms = Some(deadline_ms);
+                    true
+                }
+                None => false,
+            }
+        }
+        /// Dời hạn hủy sảnh chờ (dùng cho test timer: hẹn hạn gần để
+        /// timer lobby chạy thật mà không chờ đủ 60 giây).
+        pub fn set_lobby_deadline(&mut self, thread_id: &str, deadline_ms: u64) -> bool {
+            match self.rooms_by_thread.get_mut(thread_id) {
+                Some(room) => {
+                    room.lobby_deadline_ms = Some(deadline_ms);
                     true
                 }
                 None => false,
@@ -4007,7 +4219,84 @@ pub mod tlmn {
                 game_token: format!("tlmn-{}-{}", thread_id, now_ms()),
                 previous_winner_uid: previous_winner_uid.to_string(),
                 created_at_ms: now_ms(),
+                start_countdown_at_ms: None,
+                start_countdown_by: String::new(),
+                lobby_deadline_ms: None,
+                lobby_token: 0,
             }
+        }
+
+        /// Hẹn hủy sảnh chờ sau 60 giây (JS `scheduleLobbyCleanup` khi
+        /// mở bàn). Handler gọi ngay sau `create` và giữ vé trong effect
+        /// `ScheduleLobby`; timer hết hạn gọi `expire_lobby` với vé này.
+        pub fn schedule_lobby_timeout(&mut self, thread_id: &str) -> Option<TlmnLobbyTicket> {
+            let mut room = self.rooms_by_thread.get(thread_id).cloned()?;
+            if room.status != RoomStatus::Waiting {
+                return None;
+            }
+            room.lobby_token += 1;
+            let deadline = now_ms().saturating_add(LOBBY_TIMEOUT_MS);
+            room.lobby_deadline_ms = Some(deadline);
+            let ticket = TlmnLobbyTicket { deadline_ms: deadline, token: room.lobby_token };
+            self.save(room);
+            Some(ticket)
+        }
+
+        /// Hủy sảnh chờ đã hết hạn: chỉ khi bàn vẫn đang chờ, chưa đếm
+        /// ngược, vé khớp (token + hạn) và đã quá hạn. Trả bàn đã xóa
+        /// để handler báo vào nhóm; `None` = vé cũ/bàn đã bắt đầu chơi.
+        pub fn expire_lobby(&mut self, thread_id: &str, ticket: TlmnLobbyTicket, now: u64) -> Option<TlmnRoom> {
+            let room = self.rooms_by_thread.get(thread_id).cloned()?;
+            if room.status != RoomStatus::Waiting
+                || room.start_countdown_at_ms.is_some()
+                || room.lobby_deadline_ms != Some(ticket.deadline_ms)
+                || room.lobby_token != ticket.token
+                || now < ticket.deadline_ms
+            {
+                return None;
+            }
+            self.remove(thread_id);
+            Some(room)
+        }
+
+        /// Bắt đầu đếm ngược 10s (JS `startRoom`). Mã lỗi: NO_GAME /
+        /// NOT_WAITING / NOT_OWNER / NEED_TWO_PLAYERS / COUNTING_DOWN.
+        /// Bắt đầu đếm ngược thì sảnh chờ hết hiệu lực (vé lobby cũ vô hiệu).
+        pub fn begin_countdown(&mut self, thread_id: &str, uid: &str) -> Result<TlmnRoom, &'static str> {
+            let mut room = self.rooms_by_thread.get(thread_id).cloned().ok_or("NO_GAME")?;
+            if room.status != RoomStatus::Waiting {
+                return Err("NOT_WAITING");
+            }
+            if room.owner_id != uid {
+                return Err("NOT_OWNER");
+            }
+            if room.start_countdown_at_ms.is_some() {
+                return Err("COUNTING_DOWN");
+            }
+            if room.players.len() < MIN_PLAYERS {
+                return Err("NEED_TWO_PLAYERS");
+            }
+            room.start_countdown_at_ms = Some(now_ms().saturating_add(START_COUNTDOWN_MS));
+            room.start_countdown_by = uid.to_string();
+            room.lobby_deadline_ms = None;
+            room.lobby_token += 1;
+            self.save(room.clone());
+            Ok(room)
+        }
+
+        /// Hết 10s đếm ngược: kiểm tra vé (deadline phải đúng hạn đã hẹn),
+        /// xóa trạng thái đếm ngược rồi chia bài như `start`. Mã lỗi:
+        /// NO_GAME / NOT_COUNTING_DOWN. Trả (room, finished) như `start`.
+        pub fn complete_countdown(&mut self, thread_id: &str, deadline_ms: u64) -> Result<(TlmnRoom, bool), &'static str> {
+            let mut room = self.rooms_by_thread.get(thread_id).cloned().ok_or("NO_GAME")?;
+            if room.status != RoomStatus::Waiting || room.start_countdown_at_ms != Some(deadline_ms) {
+                return Err("NOT_COUNTING_DOWN");
+            }
+            let starter = room.start_countdown_by.clone();
+            room.start_countdown_at_ms = None;
+            room.start_countdown_by = String::new();
+            self.save(room);
+            self.start(thread_id, &starter)
         }
 
         /// Mở bàn. Mã lỗi: RUNNING.
@@ -4038,6 +4327,9 @@ pub mod tlmn {
             let mut room = self.rooms_by_thread.get(thread_id).cloned().ok_or("NO_GAME")?;
             if room.status != RoomStatus::Waiting {
                 return Err("NOT_WAITING");
+            }
+            if room.start_countdown_at_ms.is_some() {
+                return Err("STARTING");
             }
             if room.practice {
                 return Err("NOT_WAITING");
@@ -4563,6 +4855,10 @@ pub mod tlmn {
 
     /// Caption bàn TLMN (text), theo `tableCaption` trong tlmn.js.
     pub fn table_caption(room: &TlmnRoom, notice: &str) -> String {
+        // JS `tableCaption` (tlmn.js): khi đang đếm ngược thì dòng lượt
+        // là "Trận đấu bắt đầu sau X giây..." + dòng khóa vào/rời bàn;
+        // dòng "Bàn tự hủy sau 60 giây" chỉ hiện khi đang chờ thường.
+        let countdown_secs = room.countdown_remaining_secs();
         let mut lines = vec![
             format!("🃏 BÀN CHƠI TIẾN LÊN MIỀN NAM #{}", room.id),
             String::new(),
@@ -4572,14 +4868,24 @@ pub mod tlmn {
             } else {
                 format!("💰 Mức cược: {} • 📜 Chế độ: Về nhất • các nhà còn lại thua", format_money(room.bet))
             },
-            match room.status {
-                RoomStatus::Waiting => format!("⏳ Đang chờ người chơi tham gia ({}/4 người)...", room.players.len()),
-                RoomStatus::Playing => format!("🎯 Đến lượt: {} (60s)", room.player_name(&room.turn_uid)),
-                RoomStatus::Finished => "🏁 Ván đã kết thúc.".to_string(),
+            if countdown_secs > 0 {
+                format!("⏱️ Trận đấu bắt đầu sau {countdown_secs} giây...")
+            } else {
+                match room.status {
+                    RoomStatus::Waiting => format!("⏳ Đang chờ người chơi tham gia ({}/4 người)...", room.players.len()),
+                    RoomStatus::Playing => format!("🎯 Đến lượt: {} (60s)", room.player_name(&room.turn_uid)),
+                    RoomStatus::Finished => "🏁 Ván đã kết thúc.".to_string(),
+                }
             },
         ];
-        if room.status == RoomStatus::Waiting {
+        if room.status == RoomStatus::Waiting && countdown_secs == 0 {
             lines.push("⏱️ Bàn tự hủy sau 60 giây nếu chưa đủ người.".to_string());
+        }
+        if countdown_secs > 0 {
+            lines.push(
+                "⏱️ Chủ phòng đã xác nhận bắt đầu. Không thể vào/rời bàn trong lúc đếm ngược."
+                    .to_string(),
+            );
         }
         lines.push(String::new());
         for (i, p) in room.players.iter().enumerate() {
@@ -4601,8 +4907,10 @@ pub mod tlmn {
         if !notice.is_empty() {
             lines.push(notice.to_string());
         }
-        if room.status == RoomStatus::Waiting {
+        if room.status == RoomStatus::Waiting && countdown_secs == 0 {
             lines.push(format!("👉 Nhắn join {} để vào bàn ngay!", room.id));
+        } else if room.status == RoomStatus::Waiting {
+            // Đang đếm ngược: JS không hiện dòng mời vào bàn nữa.
         } else {
             lines.push("💡 Gửi lá bài trong nhóm để đánh • chon 1,2 chọn theo số trên ảnh • goiy/auto hỗ trợ đánh nhanh • bo để bỏ lượt.".to_string());
         }

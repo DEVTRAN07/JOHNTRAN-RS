@@ -14,8 +14,17 @@
 //! store thật thì xu mới vào Supabase.
 //!
 //! Giới hạn honest (ghi như caro — không giấu):
-//! - Không có đếm ngược 10s khi bấm start như JS: engine `TlmnStore::start`
-//!   chia bài ngay. Không có ký quỹ ví thật (`reserveRoomWallets`): engine
+//! - Đếm ngược 10s khi bấm start (JS `START_COUNTDOWN_MS`): `start`
+//!   chỉ đặt `start_countdown_at_ms`, hết 10s timer nền mới gọi
+//!   `handle_countdown_complete` để chia bài (cả bàn luyện tập AI).
+//!   Trong lúc đếm ngược không vào/rời được bàn (trừ `stop` của chủ
+//!   phòng). Tick reaction đồng hồ 🕙…⏰ của JS chưa port được: Rust
+//!   chưa có API gửi reaction; đồng hồ hiện trong caption card bàn
+//!   ("Trận đấu bắt đầu sau X giây...").
+//! - Sảnh chờ tự hủy sau 60 giây (JS `LOBBY_TIMEOUT_MS`): mở bàn là
+//!   hẹn vé `ScheduleLobby`; hết hạn mà vẫn đang chờ thì hủy bàn +
+//!   báo "⌛ Bàn Tiến Lên #… tự hủy sau thời gian chờ…".
+//! - Không có ký quỹ ví thật (`reserveRoomWallets`): engine
 //!   không kiểm tra xu khi bắt đầu. Xu chỉ cộng/trừ KHI KẾT THÚC ván vào ví
 //!   trong bộ nhớ; hoàn cược khi hủy bàn không trừ xu vì chưa từng trừ.
 //! - Không có persist/restore bàn (`onLoad` của JS): bàn chỉ trong bộ nhớ,
@@ -46,7 +55,7 @@ use serde::{Deserialize, Serialize};
 use crate::cards::format_cards;
 use crate::format_vi;
 use crate::tlmn::{
-    format_money, is_ai_uid, table_caption, white_hand_label, TlmnRoom,
+    format_money, is_ai_uid, table_caption, white_hand_label, TlmnLobbyTicket, TlmnRoom,
 };
 use crate::{clean_name, Games};
 
@@ -479,6 +488,12 @@ pub enum TlmnEffect {
     ScheduleTurn { deadline_ms: u64, uid: String },
     /// Hủy timer lượt đang chờ (ván đã kết thúc sớm).
     CancelTurn,
+    /// Hẹn đếm ngược 10s sau khi bấm start: tới hạn gọi
+    /// `handle_countdown_complete` để chia bài (JS `scheduleStartCountdown`).
+    ScheduleCountdown { deadline_ms: u64 },
+    /// Hẹn hủy sảnh chờ 60 giây: tới hạn gọi `handle_lobby_timeout`
+    /// (JS `scheduleLobbyCleanup` khi mở bàn).
+    ScheduleLobby(TlmnLobbyTicket),
     /// Ghi cờ `tlmn_enabled` vào ThreadData (router viết store).
     SetGameEnabled(bool),
 }
@@ -812,6 +827,25 @@ impl TlmnHandler {
             return TlmnOutput::text(tlmn_help(&prefix));
         }
 
+        // Đang đếm ngược 10s: JS `runCommand` chỉ cho `stop`/`info`/
+        // `help` (các nhánh `go`/`join`/`start`/`leave` dưới đây có câu
+        // báo riêng từng trường hợp; `status` là phần mở rộng của Rust
+        // nên cũng cho xem — caption lúc này hiện đồng hồ đếm ngược).
+        // Mọi hành động khác (cuoc/mode/on/off/bxh/pay/goiy/auto/pass/
+        // đánh bài...) đều bị chặn.
+        if !matches!(
+            action.as_str(),
+            "go" | "join" | "start" | "leave" | "stop" | "info" | "status"
+        ) {
+            if let Some(room) = games.tlmn.get(&input.thread_id) {
+                if room.start_countdown_at_ms.is_some() {
+                    return TlmnOutput::text(
+                        "⏱️ Bàn Tiến Lên đang đếm ngược. Chỉ chủ phòng có thể dùng !tlmn stop để hủy.",
+                    );
+                }
+            }
+        }
+
         // ai / vsai / bot — luyện tập với 3 AI (chỉ Admin bot, JS).
         if matches!(action.as_str(), "ai" | "vsai" | "bot") {
             if !input.is_group {
@@ -842,24 +876,20 @@ impl TlmnHandler {
                 .create_practice(&input.thread_id, &input.uid, &input.name)
             {
                 Err(_) => TlmnOutput::text("⚠️ Không thể tạo bàn luyện tập với AI."),
-                Ok(_room) => match games.tlmn.start(&input.thread_id, &input.uid) {
+                // JS `createAiPractice` gọi `startRoom` nên bàn luyện tập
+                // cũng đếm ngược 10s như bàn thường; chia bài khi hết giờ
+                // (xem `handle_countdown_complete`).
+                Ok(_room) => match games.tlmn.begin_countdown(&input.thread_id, &input.uid) {
                     Err(_) => TlmnOutput::text("⚠️ Không thể bắt đầu bàn luyện tập."),
-                    Ok((room, finished)) => {
-                        if finished {
-                            return self.finish_output(wallet, &room, "");
-                        }
-                        let (room, finished) = self.advance_ai(games, &input.thread_id);
-                        let Some(room) = room else {
-                            return TlmnOutput::text("⚠️ Không thể bắt đầu bàn luyện tập.");
-                        };
-                        if finished {
-                            return self.finish_output(wallet, &room, "");
-                        }
-                        let mut out = self.caption_with_turn(
+                    Ok(room) => {
+                        let deadline = room.start_countdown_at_ms.unwrap_or(0);
+                        let mut out = TlmnOutput::table(table_caption(
                             &room,
-                            "🧠 Đã chia 13 lá. Luyện tập với 3 AI, không cược xu.",
-                        );
-                        out.effects.extend(self.deal_hands(&room));
+                            "⏱️ CHỦ PHÒNG ĐÃ BẤM START! Bàn đã mở, trận đấu bắt đầu sau 10 giây. Đồng hồ reaction sẽ đếm ngược; hãy chuẩn bị nhận bài.",
+                        ));
+                        out.effects.push(TlmnEffect::ScheduleCountdown {
+                            deadline_ms: deadline,
+                        });
                         out
                     }
                 },
@@ -882,6 +912,9 @@ impl TlmnHandler {
                             &input.uid,
                             &input.name,
                         ) {
+                            Err("STARTING") => TlmnOutput::text(
+                                "⏱️ Bàn Tiến Lên đang đếm ngược, không thể vào giữa chừng.",
+                            ),
                             Err(_) => TlmnOutput::text("⚠️ Không thể vào bàn đang chờ."),
                             Ok((room, already)) => {
                                 let notice = if already {
@@ -922,10 +955,20 @@ impl TlmnHandler {
                 .create(&input.thread_id, &input.uid, &input.name, "")
             {
                 Err(_) => TlmnOutput::text("⚠️ Nhóm đã có bàn Tiến Lên đang hoạt động."),
-                Ok(room) => TlmnOutput::table(table_caption(
-                    &room,
-                    "💡 Chủ phòng có thể đổi mức cược trước khi bấm start.",
-                )),
+                Ok(room) => {
+                    // Hẹn hủy sảnh chờ sau 60 giây (JS `scheduleLobbyCleanup`
+                    // khi mở bàn) — vé đi theo effect để adapter hẹn timer.
+                    let mut out = TlmnOutput::table(table_caption(
+                        &room,
+                        "💡 Chủ phòng có thể đổi mức cược trước khi bấm start.",
+                    ));
+                    if let Some(ticket) =
+                        games.tlmn.schedule_lobby_timeout(&input.thread_id)
+                    {
+                        out.effects.push(TlmnEffect::ScheduleLobby(ticket));
+                    }
+                    out
+                }
             };
         }
 
@@ -961,6 +1004,9 @@ impl TlmnHandler {
                 Err("NOT_WAITING") => TlmnOutput::text(format!(
                     "⚠️ Bàn Tiến Lên {code} đã bắt đầu hoặc đã kết thúc."
                 )),
+                Err("STARTING") => TlmnOutput::text(
+                    "⏱️ Bàn đang đếm ngược, không thể tham gia giữa chừng.",
+                ),
                 Err("FULL") => TlmnOutput::text(format!("⚠️ Bàn Tiến Lên {code} đã đầy.")),
                 Err(_) => TlmnOutput::text("⚠️ Không thể tham gia bàn Tiến Lên."),
                 Ok((room, already)) => {
@@ -974,9 +1020,11 @@ impl TlmnHandler {
             };
         }
 
-        // start — bắt đầu bàn đang chờ.
+        // start — bắt đầu đếm ngược 10s (JS `startRoom` đặt
+        // `startCountdownAt`; chia bài chỉ khi hết giờ — xem
+        // `handle_countdown_complete`). Không chia bài ngay như trước.
         if action == "start" {
-            return match games.tlmn.start(&input.thread_id, &input.uid) {
+            return match games.tlmn.begin_countdown(&input.thread_id, &input.uid) {
                 Err("NO_GAME") | Err("NOT_WAITING") => {
                     TlmnOutput::text("⚠️ Không có bàn đang chờ trong nhóm.")
                 }
@@ -984,23 +1032,19 @@ impl TlmnHandler {
                 Err("NEED_TWO_PLAYERS") => {
                     TlmnOutput::text("⚠️ Cần ít nhất 2 người chơi mới bắt đầu được.")
                 }
+                Err("COUNTING_DOWN") => {
+                    TlmnOutput::text("⏱️ Bàn đang đếm ngược. Vui lòng đợi đồng hồ về 0.")
+                }
                 Err(_) => TlmnOutput::text("⚠️ Không thể bắt đầu bàn Tiến Lên."),
-                Ok((room, finished)) => {
-                    if finished {
-                        return self.finish_output(wallet, &room, "");
-                    }
-                    let (room, finished) = self.advance_ai(games, &input.thread_id);
-                    let Some(room) = room else {
-                        return TlmnOutput::text("⚠️ Không thể bắt đầu bàn Tiến Lên.");
-                    };
-                    if finished {
-                        return self.finish_output(wallet, &room, "");
-                    }
-                    let mut out = self.caption_with_turn(
+                Ok(room) => {
+                    let deadline = room.start_countdown_at_ms.unwrap_or(0);
+                    let mut out = TlmnOutput::table(table_caption(
                         &room,
-                        "🎮 Đã chia đúng 13 lá cho mỗi người.",
-                    );
-                    out.effects.extend(self.deal_hands(&room));
+                        "⏱️ CHỦ PHÒNG ĐÃ BẤM START! Bàn đã mở, trận đấu bắt đầu sau 10 giây. Đồng hồ reaction sẽ đếm ngược; hãy chuẩn bị nhận bài.",
+                    ));
+                    out.effects.push(TlmnEffect::ScheduleCountdown {
+                        deadline_ms: deadline,
+                    });
                     out
                 }
             };
@@ -1183,7 +1227,8 @@ impl TlmnHandler {
         TlmnOutput::text(tlmn_help(&prefix))
     }
 
-    /// Rời bàn — port JS `doLeave`.
+    /// Rời bàn — port JS `doLeave`. Đang đếm ngược thì không rời được
+    /// (JS `doLeave` — chỉ chủ phòng `stop` mới hủy được).
     fn do_leave(
         &mut self,
         games: &mut Games,
@@ -1194,6 +1239,11 @@ impl TlmnHandler {
         let Some(room) = games.tlmn.get(thread_id) else {
             return TlmnOutput::text("⚠️ Bạn chưa ở trong bàn Tiến Lên.");
         };
+        if room.start_countdown_at_ms.is_some() {
+            return TlmnOutput::text(
+                "⏱️ Bàn Tiến Lên đang đếm ngược. Không thể rời bàn lúc này; chủ phòng có thể dùng !tlmn stop để hủy.",
+            );
+        }
         if !room.is_player(uid) {
             return TlmnOutput::text("⚠️ Bạn không có trong bàn Tiến Lên này.");
         }
@@ -1604,6 +1654,64 @@ impl TlmnHandler {
             }
         }
     }
+
+    /// Timer trong fun.rs gọi khi hết 10s đếm ngược (hiệu ứng
+    /// `ScheduleCountdown`): chia bài như `start` cũ — hoặc kết thúc
+    /// ngay nếu tới trắng. Vé sai (bàn đã hủy / đếm ngược khác) thì im.
+    /// Câu báo chia bài lấy đúng JS `completeStartCountdown` (khác câu
+    /// cũ của Rust: "Đã chia bài cho từng người…" / luyện tập).
+    pub fn handle_countdown_complete(
+        &mut self,
+        games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        thread_id: &str,
+        deadline_ms: u64,
+    ) -> TlmnOutput {
+        match games.tlmn.complete_countdown(thread_id, deadline_ms) {
+            Err(_) => TlmnOutput::empty(),
+            Ok((room, finished)) => {
+                if finished {
+                    return self.finish_output(wallet, &room, "");
+                }
+                let (room, finished) = self.advance_ai(games, thread_id);
+                let Some(room) = room else {
+                    return TlmnOutput::text("⚠️ Không thể bắt đầu bàn Tiến Lên.");
+                };
+                if finished {
+                    return self.finish_output(wallet, &room, "");
+                }
+                let notice = if room.practice {
+                    "🎮 Đã chia bài luyện tập cho Admin. AI sẽ tự tìm nước đánh hợp lệ, không tự động nhường lượt."
+                } else {
+                    "🎮 Đã chia bài cho từng người. Người mở đầu được chọn ngẫu nhiên hoặc là người thắng ván trước."
+                };
+                let mut out = self.caption_with_turn(&room, notice);
+                out.effects.extend(self.deal_hands(&room));
+                out
+            }
+        }
+    }
+
+    /// Timer trong fun.rs gọi khi hết 60 giây sảnh chờ (hiệu ứng
+    /// `ScheduleLobby`): hủy bàn + báo vào nhóm (JS
+    /// `scheduleLobbyCleanup` — "⌛ Bàn Tiến Lên #… tự hủy sau thời
+    /// gian chờ. Khoản cược chờ (nếu có) đã được hoàn."). Vé sai
+    /// (bàn đã bắt đầu đếm ngược / đã chơi / vé cũ) thì im.
+    pub fn handle_lobby_timeout(
+        &mut self,
+        games: &mut Games,
+        thread_id: &str,
+        ticket: TlmnLobbyTicket,
+        now_ms: u64,
+    ) -> TlmnOutput {
+        match games.tlmn.expire_lobby(thread_id, ticket, now_ms) {
+            None => TlmnOutput::empty(),
+            Some(room) => TlmnOutput::text(format!(
+                "⌛ Bàn Tiến Lên #{} tự hủy sau thời gian chờ. Khoản cược chờ (nếu có) đã được hoàn.",
+                room.id
+            )),
+        }
+    }
 }
 
 /// Handler Tiến Lên toàn cục trong bộ nhớ (adapter dùng).
@@ -1690,9 +1798,23 @@ mod tests {
         let mut h = TlmnHandler::new();
         h.handle_command(games, wallet, input(thread, "u1", &["go"]));
         h.handle_command(games, wallet, input(thread, "u2", &["go"]));
+        // `start` chỉ bắt đầu đếm ngược 10s (JS `startRoom`) — chia bài
+        // khi hết giờ qua `handle_countdown_complete` (câu báo chia bài
+        // đúng JS `completeStartCountdown`).
         let out = h.handle_command(games, wallet, input(thread, "u1", &["start"]));
         assert!(
-            out.joined_text().contains("Đã chia đúng 13 lá"),
+            out.joined_text().contains("bắt đầu sau 10 giây"),
+            "{}",
+            out.joined_text()
+        );
+        let deadline = games
+            .tlmn
+            .get(thread)
+            .and_then(|r| r.start_countdown_at_ms)
+            .expect("phải đang đếm ngược sau start");
+        let out = h.handle_countdown_complete(games, wallet, thread, deadline);
+        assert!(
+            out.joined_text().contains("Đã chia bài cho từng người"),
             "{}",
             out.joined_text()
         );
@@ -1835,7 +1957,7 @@ mod tests {
     }
 
     #[test]
-    fn command_go_start_choi_1_nuoc() {
+    fn command_go_start_dem_nguoc_roi_moi_chia_bai() {
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
         let mut h = TlmnHandler::new();
@@ -1843,13 +1965,36 @@ mod tests {
         assert!(out.joined_text().contains("BÀN CHƠI TIẾN LÊN"), "{}", out.joined_text());
         let out = h.handle_command(&mut games, &mut wallet, input("t1", "u2", &["go"]));
         assert!(out.joined_text().contains("đã tham gia bàn"), "{}", out.joined_text());
+        // `start` chỉ đếm ngược 10s, chưa chia bài (JS `startRoom`).
         let out = h.handle_command(&mut games, &mut wallet, input("t1", "u1", &["start"]));
         let text = out.joined_text();
-        assert!(text.contains("Đã chia đúng 13 lá"), "{text}");
+        assert!(text.contains("bắt đầu sau 10 giây"), "{text}");
+        assert!(text.contains("Trận đấu bắt đầu sau"), "{text}");
+        assert!(text.contains("Không thể vào/rời bàn trong lúc đếm ngược"), "{text}");
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, TlmnEffect::ScheduleCountdown { .. })));
+        let room = games.tlmn.get("t1").unwrap();
+        assert_eq!(room.hand_count("u1"), 0);
+        assert_eq!(room.hand_count("u2"), 0);
+        assert!(room.start_countdown_at_ms.is_some());
+        // Hết 10s mới chia bài (JS `completeStartCountdown`).
+        let deadline = room.start_countdown_at_ms.unwrap();
+        let out = h.handle_countdown_complete(&mut games, &mut wallet, "t1", deadline);
+        let text = out.joined_text();
+        assert!(text.contains("Đã chia bài cho từng người"), "{text}");
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, TlmnEffect::SendPrivate { .. })));
+        let room = games.tlmn.get("t1").unwrap();
+        assert_eq!(room.hand_count("u1"), 13);
+        assert_eq!(room.hand_count("u2"), 13);
+        assert!(room.start_countdown_at_ms.is_none());
         // Lượt đầu: người giữ 3♠ đi trước (hoặc người ngẫu nhiên nếu 3♠
         // không được chia — engine tự chọn). Đánh lá đầu tay: hợp lệ thì
         // qua, không thì engine bắt lỗi 3♠.
-        let room = games.tlmn.get("t1").unwrap();
         let turn_uid = room.turn_uid.clone();
         let hand = room.hands.get(&turn_uid).unwrap().clone();
         assert_eq!(hand.len(), 13);
@@ -1875,6 +2020,141 @@ mod tests {
             text.contains("vừa đánh") || text.contains("phải đánh 3♠"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn dem_nguoc_chan_vao_roi_va_start_lai() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = TlmnHandler::new();
+        h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["go"]));
+        h.handle_command(&mut games, &mut wallet, input("t-cd", "u2", &["go"]));
+        h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["start"]));
+        // Vào giữa chừng (go/join) bị chặn như JS `STARTING`.
+        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u3", &["go"]));
+        assert!(
+            out.joined_text().contains("đang đếm ngược, không thể vào giữa chừng"),
+            "{}",
+            out.joined_text()
+        );
+        let code = games.tlmn.get("t-cd").unwrap().id.clone();
+        let out = h.handle_command(
+            &mut games,
+            &mut wallet,
+            input("t-cd", "u3", &["join", &code]),
+        );
+        assert!(
+            out.joined_text().contains("đang đếm ngược, không thể tham gia giữa chừng"),
+            "{}",
+            out.joined_text()
+        );
+        // Bấm start lại khi đang đếm ngược.
+        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["start"]));
+        assert!(
+            out.joined_text().contains("đang đếm ngược. Vui lòng đợi đồng hồ về 0"),
+            "{}",
+            out.joined_text()
+        );
+        // Rời bàn lúc đếm ngược bị chặn; chỉ chủ phòng `stop` được.
+        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u2", &["leave"]));
+        assert!(
+            out.joined_text().contains("Không thể rời bàn lúc này"),
+            "{}",
+            out.joined_text()
+        );
+        // Hành động khác (cuoc) cũng bị chặn bằng câu chung JS.
+        let out =
+            h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["cuoc", "5k"]));
+        assert!(
+            out.joined_text().contains("Chỉ chủ phòng có thể dùng !tlmn stop để hủy"),
+            "{}",
+            out.joined_text()
+        );
+        // Vé đếm ngược sai thì không chia bài (timer cũ tự vô hiệu).
+        let out = h.handle_countdown_complete(&mut games, &mut wallet, "t-cd", 1);
+        assert!(out.joined_text().is_empty());
+        assert_eq!(games.tlmn.get("t-cd").unwrap().hand_count("u1"), 0);
+    }
+
+    #[test]
+    fn lobby_60_giay_het_han_huy_ban() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = TlmnHandler::new();
+        // Mở bàn là có vé lobby 60 giây (JS `scheduleLobbyCleanup`).
+        let out = h.handle_command(&mut games, &mut wallet, input("t-lb", "u1", &["go"]));
+        let ticket = out
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                TlmnEffect::ScheduleLobby(t) => Some(*t),
+                _ => None,
+            })
+            .expect("mở bàn phải hẹn hủy sảnh chờ");
+        let room = games.tlmn.get("t-lb").unwrap();
+        let wait = ticket.deadline_ms - room.created_at_ms;
+        assert!(
+            (crate::tlmn::LOBBY_TIMEOUT_MS..=crate::tlmn::LOBBY_TIMEOUT_MS + 5_000)
+                .contains(&wait),
+            "hạn sảnh chờ TLMN phải đúng ~60 giây, nhận {wait}ms"
+        );
+        // Chưa hết hạn thì không hủy (gọi sớm với now < deadline).
+        let out =
+            h.handle_lobby_timeout(&mut games, "t-lb", ticket, ticket.deadline_ms - 1);
+        assert!(out.joined_text().is_empty());
+        assert!(games.tlmn.get("t-lb").is_some());
+        // Hết hạn → hủy bàn + báo đúng câu JS.
+        let out = h.handle_lobby_timeout(&mut games, "t-lb", ticket, ticket.deadline_ms);
+        let text = out.joined_text();
+        assert!(text.contains("tự hủy sau thời gian chờ"), "{text}");
+        assert!(text.contains("Khoản cược chờ (nếu có) đã được hoàn"), "{text}");
+        assert!(games.tlmn.get("t-lb").is_none());
+        // Vé cũ gọi lại cũng im (bàn đã mất).
+        let out = h.handle_lobby_timeout(&mut games, "t-lb", ticket, ticket.deadline_ms);
+        assert!(out.joined_text().is_empty());
+    }
+
+    #[test]
+    fn lobby_khong_huy_ban_dang_dem_nguoc_va_ai_dem_nguoc() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut h = TlmnHandler::new();
+        let out = h.handle_command(&mut games, &mut wallet, input("t-lb2", "u1", &["go"]));
+        let ticket = out
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                TlmnEffect::ScheduleLobby(t) => Some(*t),
+                _ => None,
+            })
+            .expect("phải có vé lobby");
+        h.handle_command(&mut games, &mut wallet, input("t-lb2", "u2", &["go"]));
+        h.handle_command(&mut games, &mut wallet, input("t-lb2", "u1", &["start"]));
+        // Bắt đầu đếm ngược thì vé lobby cũ vô hiệu (ván sắp chia bài).
+        let out =
+            h.handle_lobby_timeout(&mut games, "t-lb2", ticket, ticket.deadline_ms);
+        assert!(out.joined_text().is_empty());
+        assert!(games.tlmn.get("t-lb2").is_some());
+        // Bàn luyện tập AI cũng đếm ngược 10s như JS `createAiPractice`
+        // gọi `startRoom` (không chia bài ngay).
+        let out = h.handle_command(
+            &mut games,
+            &mut wallet,
+            admin_input("t-ai", "a1", &["ai"]),
+        );
+        let text = out.joined_text();
+        assert!(text.contains("bắt đầu sau 10 giây"), "{text}");
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, TlmnEffect::ScheduleCountdown { .. })));
+        let room = games.tlmn.get("t-ai").unwrap();
+        assert_eq!(room.hand_count("a1"), 0);
+        let deadline = room.start_countdown_at_ms.unwrap();
+        let out = h.handle_countdown_complete(&mut games, &mut wallet, "t-ai", deadline);
+        let text = out.joined_text();
+        assert!(text.contains("Đã chia bài luyện tập cho Admin"), "{text}");
+        assert_eq!(games.tlmn.get("t-ai").unwrap().hand_count("a1"), 13);
     }
 
     #[test]
@@ -1925,10 +2205,12 @@ mod tests {
         let out = h.handle_command(&mut games, &mut wallet, admin_input("t3", "a1", &["ai"]));
         let text = out.joined_text();
         assert!(text.contains("Luyện tập với 3 AI") || text.contains("Đã chia 13 lá"), "{text}");
-        // on/off cần admin.
-        let out = h.handle_command(&mut games, &mut wallet, input("t3", "u1", &["off"]));
+        // on/off cần admin — kiểm tra trên thread chưa đếm ngược (thread
+        // t3 đang đếm ngược sau `ai` nên `off` bị chặn bằng câu đếm ngược
+        // của JS trước khi tới nhánh kiểm tra quyền).
+        let out = h.handle_command(&mut games, &mut wallet, input("t3-off", "u1", &["off"]));
         assert!(out.joined_text().contains("Chỉ Spadmin/Admin bot"));
-        let out = h.handle_command(&mut games, &mut wallet, admin_input("t3", "a1", &["off"]));
+        let out = h.handle_command(&mut games, &mut wallet, admin_input("t3-off", "a1", &["off"]));
         assert!(out.joined_text().contains("Đã tắt Tiến Lên"));
         assert!(out
             .effects

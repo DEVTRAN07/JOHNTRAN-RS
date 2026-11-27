@@ -507,7 +507,9 @@ fn spawn_sam_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
                     });
                     dms.push((dm_uid.clone(), text.clone(), spec));
                 }
-                sam_cmd::SamEffect::CancelTurn => {}
+                sam_cmd::SamEffect::CancelTurn
+                | sam_cmd::SamEffect::ScheduleCountdown { .. }
+                | sam_cmd::SamEffect::ScheduleLobby(_) => {}
             }
         }
         // Card bàn (JS gửi card "sam" view "table" khi hết giờ) — chỉ khi
@@ -523,6 +525,84 @@ fn spawn_sam_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
             Vec::new(),
             dms,
         );
+    });
+}
+
+/// Hết 10s đếm ngược Sâm: chia bài + gửi card bàn + DM bài riêng cho
+/// cả bàn (JS `completeStartCountdown`). Timer tự kiểm tra deadline
+/// trước (bàn đã hủy / đếm ngược khác thì im — như timer lượt).
+fn spawn_sam_countdown_timer(thread_id: String, deadline_ms: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(deadline_ms));
+        {
+            let g = lock_recover(games());
+            let stale = match g.sam.get(&thread_id) {
+                Some(room) => room.start_countdown_at_ms != Some(deadline_ms),
+                None => true,
+            };
+            if stale {
+                return;
+            }
+        }
+        let mut handler = lock_recover(sam_cmd::sam_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut g = lock_recover(games());
+        let out =
+            handler.handle_countdown_complete(&mut g, &mut *wallet, &thread_id, deadline_ms);
+        if out.replies.is_empty() && out.effects.is_empty() {
+            return;
+        }
+        // Snapshot bàn TRƯỚC khi áp RemoveRoom (tới trắng kết thúc ngay
+        // vẫn cần card bàn cuối + bài riêng để render).
+        let room = g.sam.get(&thread_id);
+        let mut dms: Vec<TimeoutDm> = Vec::new();
+        for effect in &out.effects {
+            match effect {
+                sam_cmd::SamEffect::RemoveRoom => {
+                    g.sam.remove(&thread_id);
+                }
+                sam_cmd::SamEffect::ScheduleTurn {
+                    deadline_ms: next_deadline,
+                    uid: next_uid,
+                } => {
+                    spawn_sam_turn_timer(
+                        thread_id.clone(),
+                        *next_deadline,
+                        next_uid.clone(),
+                    );
+                }
+                sam_cmd::SamEffect::SendPrivate { uid: dm_uid, text } => {
+                    let spec = room.as_ref().and_then(|r| {
+                        is_hand_dm_text(text).then(|| sam_cmd::sam_canvas_spec(r, "hand", dm_uid))
+                    });
+                    dms.push((dm_uid.clone(), text.clone(), spec));
+                }
+                sam_cmd::SamEffect::CancelTurn
+                | sam_cmd::SamEffect::ScheduleCountdown { .. }
+                | sam_cmd::SamEffect::ScheduleLobby(_) => {}
+            }
+        }
+        // Card bàn (JS gửi card "sam" view "table" khi chia bài xong).
+        let group_spec = match (&room, out.show_table) {
+            (Some(r), true) => Some(sam_cmd::sam_canvas_spec(r, "table", "")),
+            _ => None,
+        };
+        deliver_or_queue(&thread_id, out.joined_text(), group_spec, Vec::new(), dms);
+    });
+}
+
+/// Hết 5 phút sảnh chờ Sâm: hủy bàn + báo vào nhóm (JS
+/// `scheduleLobbyCleanup`). Vé sai thì handler trả rỗng → im.
+fn spawn_sam_lobby_timer(thread_id: String, ticket: games::sam::SamLobbyTicket) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(ticket.deadline_ms));
+        let mut handler = lock_recover(sam_cmd::sam_handler());
+        let mut g = lock_recover(games());
+        let out = handler.handle_lobby_timeout(&mut g, &thread_id, ticket, now_ms());
+        if out.replies.is_empty() {
+            return;
+        }
+        deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new());
     });
 }
 
@@ -582,7 +662,9 @@ fn spawn_tlmn_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
                     dms.push((dm_uid.clone(), text, spec));
                 }
                 tlmn_cmd::TlmnEffect::CancelTurn
-                | tlmn_cmd::TlmnEffect::SetGameEnabled(_) => {}
+                | tlmn_cmd::TlmnEffect::SetGameEnabled(_)
+                | tlmn_cmd::TlmnEffect::ScheduleCountdown { .. }
+                | tlmn_cmd::TlmnEffect::ScheduleLobby(_) => {}
             }
         }
         // Card bàn + tag người đến lượt (JS `sendGroupRoom` khi hết giờ).
@@ -606,6 +688,103 @@ fn spawn_tlmn_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
             _ => None,
         };
         deliver_or_queue(&thread_id, group_text, group_spec, group_mentions, dms);
+    });
+}
+
+/// Hết 10s đếm ngược Tiến Lên: chia bài + gửi card bàn + DM bài riêng
+/// cho cả bàn (JS `completeStartCountdown`). Timer tự kiểm tra deadline
+/// trước (bàn đã hủy / đếm ngược khác thì im — như timer lượt).
+fn spawn_tlmn_countdown_timer(thread_id: String, deadline_ms: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(deadline_ms));
+        {
+            let g = lock_recover(games());
+            let stale = match g.tlmn.get(&thread_id) {
+                Some(room) => room.start_countdown_at_ms != Some(deadline_ms),
+                None => true,
+            };
+            if stale {
+                return;
+            }
+        }
+        let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut g = lock_recover(games());
+        let out =
+            handler.handle_countdown_complete(&mut g, &mut *wallet, &thread_id, deadline_ms);
+        if out.replies.is_empty() && out.effects.is_empty() {
+            return;
+        }
+        // Snapshot bàn TRƯỚC khi áp RemoveRoom (như timer lượt).
+        let room = g.tlmn.get(&thread_id);
+        let mut dms: Vec<TimeoutDm> = Vec::new();
+        for effect in &out.effects {
+            match effect {
+                tlmn_cmd::TlmnEffect::RemoveRoom => {
+                    g.tlmn.remove(&thread_id);
+                }
+                tlmn_cmd::TlmnEffect::ScheduleTurn {
+                    deadline_ms: next_deadline,
+                    uid: next_uid,
+                } => {
+                    spawn_tlmn_turn_timer(
+                        thread_id.clone(),
+                        *next_deadline,
+                        next_uid.clone(),
+                    );
+                }
+                tlmn_cmd::TlmnEffect::SendPrivate { uid: dm_uid, text } => {
+                    let is_admin = game_is_admin(dm_uid);
+                    let text = tlmn_royal_hand_dm(text, is_admin);
+                    let spec = room.as_ref().and_then(|r| {
+                        is_hand_dm_text(&text).then(|| {
+                            tlmn_cmd::tlmn_canvas_spec(r, "hand", dm_uid, is_admin)
+                        })
+                    });
+                    dms.push((dm_uid.clone(), text, spec));
+                }
+                tlmn_cmd::TlmnEffect::CancelTurn
+                | tlmn_cmd::TlmnEffect::SetGameEnabled(_)
+                | tlmn_cmd::TlmnEffect::ScheduleCountdown { .. }
+                | tlmn_cmd::TlmnEffect::ScheduleLobby(_) => {}
+            }
+        }
+        // Card bàn + tag người đến lượt (JS `sendGroupRoom` khi chia bài).
+        let mut group_text = out.joined_text();
+        let mut group_mentions = Vec::new();
+        let group_spec = match (&room, out.show_table) {
+            (Some(r), true) => {
+                if r.status == games::tlmn::RoomStatus::Playing {
+                    let turn = r.players.iter().find(|pl| pl.uid == r.turn_uid);
+                    if let Some(pl) = turn {
+                        if !pl.ai && !games::tlmn::is_ai_uid(&pl.uid) {
+                            let (t, m) =
+                                tlmn_turn_mention(&group_text, &pl.uid, &pl.name);
+                            group_text = t;
+                            group_mentions = m;
+                        }
+                    }
+                }
+                Some(tlmn_cmd::tlmn_canvas_spec(r, "table", "", false))
+            }
+            _ => None,
+        };
+        deliver_or_queue(&thread_id, group_text, group_spec, group_mentions, dms);
+    });
+}
+
+/// Hết 60 giây sảnh chờ Tiến Lên: hủy bàn + báo vào nhóm (JS
+/// `scheduleLobbyCleanup`). Vé sai thì handler trả rỗng → im.
+fn spawn_tlmn_lobby_timer(thread_id: String, ticket: games::tlmn::TlmnLobbyTicket) {
+    std::thread::spawn(move || {
+        std::thread::sleep(ms_until(ticket.deadline_ms));
+        let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
+        let mut g = lock_recover(games());
+        let out = handler.handle_lobby_timeout(&mut g, &thread_id, ticket, now_ms());
+        if out.replies.is_empty() {
+            return;
+        }
+        deliver_or_queue(&thread_id, out.joined_text(), None, Vec::new(), Vec::new());
     });
 }
 
@@ -1003,7 +1182,9 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
 // CHƯA nối ở đường adapter này:
 // - Hẹn giờ thật: effect ScheduleTurn spawn timer nền trong fun.rs
 //   (`spawn_sam_turn_timer`); deadline đã nằm trong room (engine đã
-//   ghi khi chia/đánh bài).
+//   ghi khi chia/đánh bài). Effect ScheduleCountdown hẹn đếm ngược
+//   10s (`spawn_sam_countdown_timer` → chia bài khi hết giờ) và
+//   ScheduleLobby hẹn hủy sảnh chờ 5 phút (`spawn_sam_lobby_timer`).
 // - Ví xu Users thật: settlement tính sổ vào ví `MemTlmnWallet` (đã bền
 //   qua restart nhờ file JSON, chưa trừ/cộng ví Users Supabase);
 //   BXH Sâm chưa có (JS cũng không có lệnh bxh cho Sâm).
@@ -1046,6 +1227,12 @@ async fn sam_apply_effects(
             }
             sam_cmd::SamEffect::ScheduleTurn { deadline_ms, uid } => {
                 spawn_sam_turn_timer(ctx.thread_id.to_string(), *deadline_ms, uid.clone());
+            }
+            sam_cmd::SamEffect::ScheduleCountdown { deadline_ms } => {
+                spawn_sam_countdown_timer(ctx.thread_id.to_string(), *deadline_ms);
+            }
+            sam_cmd::SamEffect::ScheduleLobby(ticket) => {
+                spawn_sam_lobby_timer(ctx.thread_id.to_string(), *ticket);
             }
             sam_cmd::SamEffect::CancelTurn => {}
         }
@@ -1162,7 +1349,9 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
 //   `save_game_flag`); lần gọi sau đọc lại cờ từ store.
 // - Hẹn giờ thật: effect ScheduleTurn spawn timer nền trong fun.rs
 //   (`spawn_tlmn_turn_timer`); deadline đã nằm trong room (engine đã
-//   ghi khi chia/đánh bài).
+//   ghi khi chia/đánh bài). Effect ScheduleCountdown hẹn đếm ngược
+//   10s (`spawn_tlmn_countdown_timer` → chia bài khi hết giờ) và
+//   ScheduleLobby hẹn hủy sảnh chờ 60 giây (`spawn_tlmn_lobby_timer`).
 // - Ví xu Users thật: pay/nap/bxh/cược tính sổ vào ví `MemTlmnWallet`
 //   (đã bền qua restart nhờ file JSON, chưa trừ/cộng ví Users Supabase).
 // - Tên hiển thị người chơi lấy từ `ctx.sender_display_name()`
@@ -1211,6 +1400,12 @@ async fn tlmn_apply_effects(
             }
             tlmn_cmd::TlmnEffect::ScheduleTurn { deadline_ms, uid } => {
                 spawn_tlmn_turn_timer(ctx.thread_id.to_string(), *deadline_ms, uid.clone());
+            }
+            tlmn_cmd::TlmnEffect::ScheduleCountdown { deadline_ms } => {
+                spawn_tlmn_countdown_timer(ctx.thread_id.to_string(), *deadline_ms);
+            }
+            tlmn_cmd::TlmnEffect::ScheduleLobby(ticket) => {
+                spawn_tlmn_lobby_timer(ctx.thread_id.to_string(), *ticket);
             }
             tlmn_cmd::TlmnEffect::CancelTurn => {}
             // SetGameEnabled: adapter đã lưu cờ vào ThreadData ở đường
@@ -1814,14 +2009,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tlmn_start_tra_card_ban_kem_mention_luot() {
+    async fn tlmn_start_tra_card_dem_nguoc_roi_moi_tag_luot() {
         let thread = "t-tlmn-card-mention";
         let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
+        defuse_lobby_timer(thread);
         let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
+        // `start` chỉ đếm ngược 10s (JS `startRoom`): card bàn đang chờ,
+        // chưa chia bài nên chưa có tag người đến lượt. Nếu timer thật
+        // nổ trong lúc render card start (máy tải nặng) thì bàn đã chia
+        // bài rồi — bỏ qua assert đếm ngược, đi thẳng tới assert status.
+        let dealt_early = match tlmn(&ctx).await {
+            CmdReply::Attachment { text, file } => {
+                let dealt = !text.contains("bắt đầu sau 10 giây")
+                    && lock_recover(games())
+                        .tlmn
+                        .get(thread)
+                        .map(|r| r.hand_count("u1"))
+                        == Some(13);
+                if !dealt {
+                    assert!(text.contains("bắt đầu sau 10 giây"), "{text}");
+                    assert!(text.contains("Trận đấu bắt đầu sau"), "{text}");
+                    assert!(!text.contains("🎯 @"), "chưa chia bài thì chưa tag lượt: {text}");
+                    assert!(file.is_file());
+                }
+                let _ = std::fs::remove_file(&file);
+                dealt
+            }
+            other => panic!(
+                "start Tiến Lên phải trả card đếm ngược (Attachment), nhận {}",
+                cmd_reply_kind(&other)
+            ),
+        };
+        // Hết 10s đếm ngược → chia bài qua handler (như timer nền làm).
+        if !dealt_early {
+            let deadline = {
+                let g = lock_recover(games());
+                g.tlmn
+                    .get(thread)
+                    .expect("phải có bàn Tiến Lên sau start")
+                    .start_countdown_at_ms
+            };
+            if let Some(deadline) = deadline {
+                let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
+                let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+                let mut g = lock_recover(games());
+                let out =
+                    handler.handle_countdown_complete(&mut g, &mut *wallet, thread, deadline);
+                assert!(out.show_table, "hết đếm ngược phải chia bài: {}", out.joined_text());
+            } else {
+                let room = lock_recover(games())
+                    .tlmn
+                    .get(thread)
+                    .expect("phải có bàn Tiến Lên sau start");
+                assert_eq!(room.hand_count("u1"), 13, "timer thật đã nổ thì bài phải chia rồi");
+            }
+        }
         // Đã chia bài → card bàn + tag người đến lượt (JS buildTurnMentionCaption).
+        let ctx = ctx_for_test(thread, "u1", vec!["status".to_string()], false);
         match tlmn(&ctx).await {
             CmdReply::AttachmentWithMentions {
                 text,
@@ -1839,10 +2086,42 @@ mod tests {
                 let _ = std::fs::remove_file(&file);
             }
             other => panic!(
-                "start Tiến Lên phải trả AttachmentWithMentions, nhận {}",
+                "status Tiến Lên sau khi chia bài phải trả AttachmentWithMentions, nhận {}",
                 cmd_reply_kind(&other)
             ),
         }
+    }
+
+    /// Đẩy hạn sảnh chờ ra xa (1 giờ) để timer lobby thật (60s TLMN /
+    /// 5 phút Sâm) không nổ giữa chừng khi máy tải nặng render card
+    /// chậm: timer thật tỉnh dậy thấy deadline lệch vé → stale → im.
+    /// Gọi ngay sau `go` đầu tiên, trước các render card chậm sau đó.
+    fn defuse_lobby_timer(thread: &str) {
+        let mut g = lock_recover(games());
+        let far = now_ms() + 3_600_000;
+        let _ = g.sam.set_lobby_deadline(thread, far);
+        let _ = g.tlmn.set_lobby_deadline(thread, far);
+    }
+
+    /// Chờ tối đa `timeout_ms` để thông báo chứa `needle` xuất hiện
+    /// trong hàng đợi test (máy tải nặng, thread timer có thể bị đói
+    /// CPU nên sleep cố định 2s không đủ — như test timer TLMN từng
+    /// fail chỉ vì thread timer chưa kịp chạy). Gom mọi thông báo đã
+    /// xếp trong lúc chờ (vì `take_notices` rút cạn hàng đợi).
+    fn wait_notices_containing(thread: &str, needle: &str, timeout_ms: u64) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        let step = std::time::Duration::from_millis(200);
+        let mut waited = 0;
+        while waited <= timeout_ms {
+            all.extend(take_notices(thread));
+            if all.iter().any(|n| n.contains(needle)) {
+                return all;
+            }
+            std::thread::sleep(step);
+            waited += 200;
+        }
+        all.extend(take_notices(thread));
+        all
     }
 
     #[tokio::test]
@@ -1853,10 +2132,43 @@ mod tests {
         assert!(take_notices(thread).is_empty());
         let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
         let _ = reply_attachment(sam(&ctx).await);
+        defuse_lobby_timer(thread);
         let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
         let _ = reply_attachment(sam(&ctx).await);
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
         let _ = reply_attachment(sam(&ctx).await);
+        // `start` chỉ đếm ngược 10s — hoàn tất đếm ngược qua handler để
+        // chia bài rồi mới hẹn giờ lượt (đợt 2). Nếu timer đếm ngược
+        // thật đã nổ trước khi test đọc deadline (máy tải nặng, render
+        // card chậm hơn 10s) thì bàn đã chia bài rồi, khỏi hoàn tất nữa.
+        let countdown = {
+            let g = lock_recover(games());
+            g.sam
+                .get(thread)
+                .expect("phải có bàn Sâm sau start")
+                .start_countdown_at_ms
+        };
+        if let Some(countdown) = countdown {
+            let mut handler = lock_recover(sam_cmd::sam_handler());
+            let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+            let mut g = lock_recover(games());
+            let out = handler.handle_countdown_complete(&mut g, &mut *wallet, thread, countdown);
+            assert!(
+                out.show_table,
+                "hết đếm ngược phải chia bài: {}",
+                out.joined_text()
+            );
+        } else {
+            let room = lock_recover(games())
+                .sam
+                .get(thread)
+                .expect("phải có bàn Sâm sau start");
+            assert_eq!(
+                room.hand_count("u1"),
+                10,
+                "timer thật đã nổ thì bài phải chia rồi"
+            );
+        }
         // Dời deadline lượt hiện tại về 300ms tới rồi hẹn timer đúng
         // deadline đó: timer cũ hẹn deadline=1 luôn bị stale-check loại
         // (deadline thật của bàn là now+60s) nên test cũ chỉ pass nhờ
@@ -1872,8 +2184,7 @@ mod tests {
             (room.turn_uid.clone(), deadline)
         };
         spawn_sam_turn_timer(thread.to_string(), deadline, turn_uid);
-        std::thread::sleep(std::time::Duration::from_millis(2000));
-        let notices = take_notices(thread);
+        let notices = wait_notices_containing(thread, "Hết 60 giây", 10_000);
         assert!(
             notices.iter().any(|n| n.contains("Hết 60 giây")),
             "timer Sâm phải xếp thông báo hết giờ: {notices:?}"
@@ -1886,10 +2197,42 @@ mod tests {
         assert!(take_notices(thread).is_empty());
         let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
+        defuse_lobby_timer(thread);
         let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
+        // `start` chỉ đếm ngược 10s — hoàn tất đếm ngược qua handler để
+        // chia bài rồi mới hẹn giờ lượt (đợt 2). Timer thật đã nổ trước
+        // thì bàn đã chia bài rồi (như test Sâm), khỏi hoàn tất nữa.
+        let countdown = {
+            let g = lock_recover(games());
+            g.tlmn
+                .get(thread)
+                .expect("phải có bàn Tiến Lên sau start")
+                .start_countdown_at_ms
+        };
+        if let Some(countdown) = countdown {
+            let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
+            let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+            let mut g = lock_recover(games());
+            let out = handler.handle_countdown_complete(&mut g, &mut *wallet, thread, countdown);
+            assert!(
+                out.show_table,
+                "hết đếm ngược phải chia bài: {}",
+                out.joined_text()
+            );
+        } else {
+            let room = lock_recover(games())
+                .tlmn
+                .get(thread)
+                .expect("phải có bàn Tiến Lên sau start");
+            assert_eq!(
+                room.hand_count("u1"),
+                13,
+                "timer thật đã nổ thì bài phải chia rồi"
+            );
+        }
         // Dời deadline lượt hiện tại về 300ms tới rồi hẹn timer đúng
         // deadline đó (như test Sâm): deadline=1 cũ luôn bị stale-check
         // loại nên test cũ chỉ pass nhờ timer thật 60s nổ kịp — race.
@@ -1907,11 +2250,180 @@ mod tests {
             (room.turn_uid.clone(), deadline)
         };
         spawn_tlmn_turn_timer(thread.to_string(), deadline, turn_uid);
-        std::thread::sleep(std::time::Duration::from_millis(2000));
-        let notices = take_notices(thread);
+        let notices = wait_notices_containing(thread, "Hết 60 giây", 10_000);
         assert!(
             notices.iter().any(|n| n.contains("Hết 60 giây")),
             "timer Tiến Lên phải xếp thông báo hết giờ: {notices:?}"
+        );
+    }
+
+    // ── Đếm ngược 10s + timeout sảnh chờ (đợt 2) — timer chạy thật ──
+
+    #[tokio::test]
+    async fn sam_countdown_timer_chia_bai_khi_het_10_giay() {
+        // Dời hạn đếm ngược về 300ms tới để timer chạy thật mà không
+        // chờ đủ 10 giây (mẫu `set_turn_deadline` của timer lượt).
+        let thread = "t-timer-sam-countdown";
+        assert!(take_notices(thread).is_empty());
+        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        defuse_lobby_timer(thread);
+        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        let deadline = {
+            let mut g = lock_recover(games());
+            let deadline = now_ms() + 300;
+            if !g.sam.set_countdown_deadline(thread, deadline) {
+                // Timer đếm ngược thật đã nổ trong lúc render card
+                // start (máy tải nặng): bàn đã chia bài rồi, cơ chế
+                // đếm ngược đã được chứng minh, khỏi hẹn timer rút ngắn.
+                let room = g.sam.get(thread).expect("phải có bàn Sâm sau start");
+                assert_eq!(room.hand_count("u1"), 10);
+                assert_eq!(room.hand_count("u2"), 10);
+                return;
+            }
+            deadline
+        };
+        spawn_sam_countdown_timer(thread.to_string(), deadline);
+        let notices = wait_notices_containing(thread, "Đã chia đúng 10 lá", 10_000);
+        let room = lock_recover(games()).sam.get(thread);
+        assert!(room.is_some(), "hết đếm ngược bàn Sâm vẫn phải còn");
+        assert_eq!(room.as_ref().unwrap().hand_count("u1"), 10);
+        assert_eq!(room.as_ref().unwrap().hand_count("u2"), 10);
+        assert!(
+            notices.iter().any(|n| n.contains("Đã chia đúng 10 lá")),
+            "timer đếm ngược Sâm phải xếp thông báo chia bài: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tlmn_countdown_timer_chia_bai_khi_het_10_giay() {
+        let thread = "t-timer-tlmn-countdown";
+        assert!(take_notices(thread).is_empty());
+        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
+        let _ = reply_attachment(tlmn(&ctx).await);
+        defuse_lobby_timer(thread);
+        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
+        let _ = reply_attachment(tlmn(&ctx).await);
+        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
+        let _ = reply_attachment(tlmn(&ctx).await);
+        let deadline = {
+            let mut g = lock_recover(games());
+            let deadline = now_ms() + 300;
+            if !g.tlmn.set_countdown_deadline(thread, deadline) {
+                // Timer đếm ngược thật đã nổ trong lúc render card
+                // start (máy tải nặng): bàn đã chia bài rồi.
+                let room = g.tlmn.get(thread).expect("phải có bàn Tiến Lên sau start");
+                assert_eq!(room.hand_count("u1"), 13);
+                assert_eq!(room.hand_count("u2"), 13);
+                return;
+            }
+            deadline
+        };
+        spawn_tlmn_countdown_timer(thread.to_string(), deadline);
+        let notices = wait_notices_containing(thread, "Đã chia bài cho từng người", 10_000);
+        let room = lock_recover(games()).tlmn.get(thread);
+        assert!(room.is_some(), "hết đếm ngược bàn Tiến Lên vẫn phải còn");
+        assert_eq!(room.as_ref().unwrap().hand_count("u1"), 13);
+        assert_eq!(room.as_ref().unwrap().hand_count("u2"), 13);
+        assert!(
+            notices.iter().any(|n| n.contains("Đã chia bài cho từng người")),
+            "timer đếm ngược Tiến Lên phải xếp thông báo chia bài: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sam_lobby_timer_huy_ban_khi_het_5_phut() {
+        // Dời hạn lobby về 300ms tới để timer chạy thật mà không chờ
+        // đủ 5 phút (vé giữ nguyên token nên vẫn hợp lệ).
+        let thread = "t-timer-sam-lobby";
+        assert!(take_notices(thread).is_empty());
+        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        let ticket = {
+            let mut g = lock_recover(games());
+            let room = g.sam.get(thread).expect("phải có bàn Sâm sau go");
+            let deadline = now_ms() + 300;
+            assert!(
+                g.sam.set_lobby_deadline(thread, deadline),
+                "phải dời được hạn sảnh chờ Sâm"
+            );
+            games::sam::SamLobbyTicket {
+                deadline_ms: deadline,
+                token: room.lobby_token,
+            }
+        };
+        spawn_sam_lobby_timer(thread.to_string(), ticket);
+        let notices = wait_notices_containing(thread, "tự hủy do chờ quá lâu", 10_000);
+        assert!(
+            lock_recover(games()).sam.get(thread).is_none(),
+            "hết hạn sảnh chờ bàn Sâm phải bị hủy"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("tự hủy do chờ quá lâu")),
+            "timer lobby Sâm phải xếp thông báo hủy bàn: {notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tlmn_lobby_timer_huy_ban_khi_het_60_giay() {
+        let thread = "t-timer-tlmn-lobby";
+        assert!(take_notices(thread).is_empty());
+        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
+        let _ = reply_attachment(tlmn(&ctx).await);
+        let ticket = {
+            let mut g = lock_recover(games());
+            let room = g.tlmn.get(thread).expect("phải có bàn Tiến Lên sau go");
+            let deadline = now_ms() + 300;
+            assert!(
+                g.tlmn.set_lobby_deadline(thread, deadline),
+                "phải dời được hạn sảnh chờ Tiến Lên"
+            );
+            games::tlmn::TlmnLobbyTicket {
+                deadline_ms: deadline,
+                token: room.lobby_token,
+            }
+        };
+        spawn_tlmn_lobby_timer(thread.to_string(), ticket);
+        let notices = wait_notices_containing(thread, "tự hủy sau thời gian chờ", 10_000);
+        assert!(
+            lock_recover(games()).tlmn.get(thread).is_none(),
+            "hết hạn sảnh chờ bàn Tiến Lên phải bị hủy"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("tự hủy sau thời gian chờ")),
+            "timer lobby Tiến Lên phải xếp thông báo hủy bàn: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn sam_tlmn_countdown_lobby_timer_het_han_khong_co_ban_thi_im_lang() {
+        // Vé đếm ngược/lobby quá hạn, không có bàn: timer nổ ngay
+        // (sleep 0) nhưng validate từ chối → không xếp thông báo.
+        let thread = "t-timer-sam-tlmn-cd-lb-no-game";
+        assert!(take_notices(thread).is_empty());
+        spawn_sam_countdown_timer(thread.to_string(), 1);
+        spawn_tlmn_countdown_timer(thread.to_string(), 1);
+        spawn_sam_lobby_timer(
+            thread.to_string(),
+            games::sam::SamLobbyTicket {
+                deadline_ms: 1,
+                token: 999,
+            },
+        );
+        spawn_tlmn_lobby_timer(
+            thread.to_string(),
+            games::tlmn::TlmnLobbyTicket {
+                deadline_ms: 1,
+                token: 999,
+            },
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            take_notices(thread).is_empty(),
+            "timer đếm ngược/lobby không có bàn không được xếp thông báo"
         );
     }
 }
