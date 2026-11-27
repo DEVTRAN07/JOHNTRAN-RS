@@ -1,27 +1,21 @@
-# CI mới cho DEVTRAN07/JOHNTRAN-JS — dùng SAU KHI xóa cây JS cũ.
+# CI cho DEVTRAN07/JOHNTRAN-RS (bot Rust thuần).
 # Thay toàn bộ nội dung .github/workflows/ci.yml trên web GitHub
 # (app GitHub không có quyền workflows nên phải sửa tay).
 #
-# Vì sao phải thay cả file, không chỉ sửa 1 bước:
-# - CI hiện tại chạy `npm ci` + hàng loạt smoke test bằng `node ...`
-#   trỏ vào core/, plugins/, native/ — tất cả đều biến mất khi xóa JS.
-# - Bản sửa 1 bước (message-cache -> crates/jt-cache) chỉ cứu được cây
-#   hiện tại; sau khi xóa JS, `npm ci` fail ngay từ đầu và mọi job
-#   Node phía sau cũng fail theo.
-# - Không còn job deploy Render: user đã quyết không dùng Render nữa
-#   (2026-11-25), bot chạy trên macOS / Android (Termux) hoặc máy
-#   free-tier sau này — nên file này chỉ check + test.
+# CI cũ chạy `npm ci` + smoke test bằng `node ...` trỏ vào core/,
+# plugins/, native/ — tất cả đã biến mất khi xóa cây code cũ,
+# nên phải thay cả file.
+# Không còn job deploy Render: bot chạy trên macOS / Android (Termux).
+# File này chỉ check + test.
 #
-# Điều kiện đã biết lúc viết (2026-11-25 ~16:27 +07:00):
-# - Workspace Rust ở root: apps/john-tran, apps/john-tran-supervisor,
-#   crates/jt-* (13 thành viên, xem Cargo.toml).
-# - `cargo check --workspace` đã PASS 0 lỗi lúc ~16:25 (theo ghi chú
-#   của main agent); `cargo test --workspace` đang chạy, chưa có kết quả.
-# - JT_CANVAS_DISABLE_REMOTE_BACKGROUNDS=1 giữ lại từ CI cũ để test
-#   Canvas không tải ảnh nền từ host ngoài.
+# Workspace Rust ở root (14 thành viên): apps/john-tran,
+# apps/john-tran-supervisor, crates/zalo, config, router, store, cache,
+# music, media, canvas, commands, anti, games, panel.
+# JT_CANVAS_DISABLE_REMOTE_BACKGROUNDS=1 giữ lại từ CI cũ để test
+# Canvas không tải ảnh nền từ host ngoài.
 # Chưa kiểm chứng: `cargo test --workspace` có xanh trên runner
 # ubuntu-latest không (có thể cần thêm apt libs cho libwebp-sys /
-# ffmpeg ở jt-canvas, jt-media). Nếu job test fail vì thiếu lib hệ
+# ffmpeg ở canvas, media). Nếu job test fail vì thiếu lib hệ
 # thống, thêm bước `sudo apt-get install ...` trước khi kết luận code lỗi.
 name: CI
 
