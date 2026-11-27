@@ -49,17 +49,17 @@
 //!    record thread dưới key `"auto_kick"` (ghi ở mức JSON —
 //!    `ThreadData` trong store CHƯA có field `auto_kick`, giống
 //!    pattern `AutoStep::SetThreadFlag` của autocmds.rs) rồi gửi text.
-//! 5. autokick event (phase sau): mỗi tin nhắn nhóm → bỏ qua tin của bot,
-//!    admin/support bot, QTV nhóm (xác minh qua getGroupInfo, chỉ gọi
-//!    SAU khi tin khớp từ cấm như JS) → [`autokick_event_action`] quyết
-//!    định Warn/Kick → bước [`EventStep::WarnAutoKickUser`] /
-//!    [`EventStep::KickAutoKickUser`]. Kick cần wrapper zalo
-//!    `remove_user_from_group` (chưa có; upstream đã có, response
-//!    `error_members` giống `add_user_to_group`). Vi phạm: cảnh cáo
-//!    1–3, lần thứ 4 kick; kick thành công thì xóa vi phạm của uid,
-//!    kick lỗi thì giữ 3 lần và gửi [`autokick_kick_failed_text`].
-//!    Toàn bộ đoạn đổi violations + kick phải chạy tuần tự theo thread
-//!    (tương đương `runThreadQueue` của JS).
+//! 5. autokick event (listen.rs): mỗi tin nhắn nhóm → khớp từ cấm trước
+//!    rồi mới bỏ qua tin của bot, admin/support bot, QTV nhóm (xác minh
+//!    qua getGroupInfo đã cache, chỉ gọi SAU khi tin khớp từ cấm như JS;
+//!    xem [`autokick_exempt`]) → [`autokick_event_action`] quyết định
+//!    Warn/Kick → listen.rs warn/kick trực tiếp. Kick dùng wrapper zalo
+//!    `remove_user_from_group` (response `error_members` giống
+//!    `add_user_to_group`). Vi phạm: cảnh cáo 1–3, lần thứ 4 kick; kick
+//!    thành công thì xóa vi phạm của uid, kick lỗi thì giữ 3 lần và gửi
+//!    [`autokick_kick_failed_text`]. Toàn bộ đoạn đổi violations + kick
+//!    chạy tuần tự theo thread (khóa riêng từng nhóm trong listen.rs,
+//!    tương đương `runThreadQueue` của JS).
 
 use crate::{CmdCtx, Mention};
 use serde::{Deserialize, Serialize};
@@ -961,11 +961,12 @@ pub fn find_matching_word(words: &[String], content: &str) -> Option<String> {
 }
 
 /// Quyết định của pipeline event cho 1 tin nhắn (thuần, chưa gửi/kick).
-/// Pipeline phải kiểm tra TRƯỚC khi gọi: tin không phải của bot,
-/// người gửi không phải admin/support bot, không phải QTV nhóm
-/// (xem mục 5 ở header). `violations` trả về là map MỚI sau khi cập
-/// nhật: Warn → uid tăng 1; Kick → uid giữ 3 (router xóa uid khỏi map
-/// chỉ khi kick thành công, giữ 3 khi kick lỗi — đúng JS).
+/// Pipeline phải kiểm tra TRƯỚC khi gọi (xem [`autokick_exempt`]:
+/// tin không phải của bot, người gửi không phải admin/support bot,
+/// không phải QTV nhóm — listen.rs tra QTV qua cache `group_info` sau
+/// khi tin đã khớp từ cấm, như JS). `violations` trả về là map MỚI sau
+/// khi cập nhật: Warn → uid tăng 1; Kick → uid giữ 3 (router xóa uid
+/// khỏi map chỉ khi kick thành công, giữ 3 khi kick lỗi — đúng JS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoKickEventAction {
     /// Không khớp / chưa bật / hết từ — bỏ qua im lặng.
@@ -1008,6 +1009,17 @@ pub fn autokick_event_action(
         violations.insert(uid.to_string(), 3);
         AutoKickEventAction::Kick { word, violations }
     }
+}
+
+/// Miễn trừ autokick (JS `handleEvent` autokick.js:133-203): bỏ qua tin
+/// của chính bot (`is_self`), admin/support bot (`is_privileged`), hoặc
+/// QTV nhóm. `group_admin` là kết quả `getGroupAdminState` (port
+/// core/runtime/groupAdmin.js): `Some(true)` = QTV → bỏ qua;
+/// `Some(false)` = chắc chắn không phải QTV → xử lý; `None` = không
+/// xác minh được → theo JS (`!== false`) cũng bỏ qua: thà bỏ lọt 1 tin
+/// vi phạm còn hơn kick nhầm QTV/admin.
+pub fn autokick_exempt(is_self: bool, is_privileged: bool, group_admin: Option<bool>) -> bool {
+    is_self || is_privileged || group_admin != Some(false)
 }
 
 /// Text cảnh cáo: `⚠️ Cảnh cáo {tên}: dùng từ cấm "{từ}" (lần {n}/3). ...`
@@ -1613,5 +1625,51 @@ mod tests {
             autokick_kick_failed_text("An", "Zalo từ chối"),
             "⚠️ Không thể kick An. Đã đủ 3 cảnh cáo; bot sẽ thử lại khi tái phạm. Zalo từ chối"
         );
+    }
+
+    #[test]
+    fn autokick_exempt_mien_tru_bot_admin_qtv() {
+        // Tin của chính bot → bỏ qua (kể cả khi chắc chắn không phải QTV).
+        assert!(autokick_exempt(true, false, Some(false)));
+        // Admin/support bot → bỏ qua.
+        assert!(autokick_exempt(false, true, Some(false)));
+        // QTV nhóm → bỏ qua.
+        assert!(autokick_exempt(false, false, Some(true)));
+        // Không xác minh được QTV → theo JS (`!== false`) cũng bỏ qua.
+        assert!(autokick_exempt(false, false, None));
+        // Thành viên thường, xác minh chắc chắn không phải QTV → xử lý.
+        assert!(!autokick_exempt(false, false, Some(false)));
+    }
+
+    #[test]
+    fn autokick_hai_tin_doc_chung_map_cu_deu_canh_cao_lan_1() {
+        // Hồi quy cho race đã sửa ở listen.rs: 2 tin vi phạm liên tiếp
+        // mà cùng đọc 1 map violations cũ thì CẢ HAI đều ra Warn 1/3
+        // (tin thứ 2 ghi đè tin thứ nhất, đếm không tăng). Vì vậy đường
+        // chạy thật phải đọc lại config tươi trong khóa tuần tự theo
+        // thread rồi mới quyết định — lúc đó tin thứ 2 thấy violations
+        // = 1 và ra Warn 2/3.
+        let cfg = AutoKickConfig {
+            enabled: true,
+            words: vec!["ngu".to_string()],
+            violations: HashMap::new(),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                autokick_event_action(&cfg, "u1", "ngu"),
+                AutoKickEventAction::Warn { warnings: 1, .. }
+            ));
+        }
+        // Đọc lại map mới sau tin thứ nhất → tin thứ 2 đếm tuần tự.
+        let mut fresh = cfg.clone();
+        if let AutoKickEventAction::Warn { violations, .. } =
+            autokick_event_action(&cfg, "u1", "ngu")
+        {
+            fresh.violations = violations;
+        }
+        assert!(matches!(
+            autokick_event_action(&fresh, "u1", "ngu"),
+            AutoKickEventAction::Warn { warnings: 2, .. }
+        ));
     }
 }

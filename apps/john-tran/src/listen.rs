@@ -37,8 +37,8 @@ use commands::autodown_event::{
     AutodownStep,
 };
 use commands::eventcmds::{
-    autokick_event_action, autokick_kick_failed_text, autokick_kick_text, autokick_warn_text,
-    AutoKickConfig, AutoKickEventAction,
+    autokick_event_action, autokick_exempt, autokick_kick_failed_text, autokick_kick_text,
+    autokick_warn_text, AutoKickConfig, AutoKickEventAction,
 };
 use commands::metrics::{
     flush_topchat_to_store, is_countable_topchat_message, shared_metrics,
@@ -1335,6 +1335,12 @@ struct AntiRuntimeInner {
     /// Kết quả get_group_info đã bóc gridInfoMap (cache để khỏi gọi lại
     /// mỗi tin: dùng chung cho role bot + kiểm tra QTV nhóm).
     group_info: HashMap<String, (Value, Instant)>,
+    /// Khóa tuần tự theo nhóm cho autokick (tương đương `runThreadQueue`
+    /// của JS): 2 tin vi phạm liên tiếp trong 1 nhóm phải đọc violations
+    /// nối tiếp nhau, không cùng đọc map cũ rồi cùng cảnh cáo lần 1/3.
+    /// Map chỉ tăng theo số nhóm từng vi phạm; khóa lấy ra rồi giữ ngoài
+    /// lock inner nên không chặn nhóm khác.
+    autokick_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 struct AntiRuntime {
@@ -1352,9 +1358,22 @@ impl AntiRuntime {
                 recall: anti::IntentionalRecall::default(),
                 roles: HashMap::new(),
                 group_info: HashMap::new(),
+                autokick_locks: HashMap::new(),
             }),
             badwords: anti::handle::load_badwords_file("assets/spam/badwords.txt"),
         }
+    }
+
+    /// Lấy (hoặc tạo) khóa tuần tự autokick của 1 nhóm. Chỉ giữ lock
+    /// inner lúc lấy handle; task gọi mới giữ khóa nhóm qua await mạng.
+    async fn autokick_lock(&self, thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner
+            .lock()
+            .await
+            .autokick_locks
+            .entry(thread_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// Chạy 1 lần pipeline với state/rates/echo/recall của nhóm (giữ lock
@@ -1472,6 +1491,88 @@ fn bot_role_of(info: Option<&Value>, bot_uid: &str) -> anti::BotRole {
         return anti::BotRole::Member;
     }
     anti::BotRole::Unknown
+}
+
+/// Admin/support bot theo config — bản sao `Router::is_admin` /
+/// `is_support` trong router (hai hàm đó private). Uid rỗng không bao
+/// giờ là admin (config ship sẵn "" trong admin_bot).
+fn is_privileged_uid(cfg: &config::Config, uid: &str) -> bool {
+    !uid.is_empty()
+        && (cfg.admin_bot.iter().any(|x| x == uid) || cfg.support_bot.iter().any(|x| x == uid))
+}
+
+/// So khớp id Zalo (chuỗi hoặc số) — bản sao `json_id_matches` trong router.
+fn json_id_matches(v: &Value, target: &str) -> bool {
+    if v.as_str() == Some(target) {
+        return true;
+    }
+    if let Some(n) = v.as_u64() {
+        return n.to_string() == target;
+    }
+    if let Some(n) = v.as_i64() {
+        return n.to_string() == target;
+    }
+    false
+}
+
+/// Id có giá trị rỗng không — bản sao `json_id_nonempty` trong router.
+fn json_id_nonempty(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(_)) => true,
+        _ => false,
+    }
+}
+
+/// Trạng thái QTV box của một uid — bản sao `group_admin_state` trong
+/// router (port core/runtime/groupAdmin.js getGroupAdminState): creator
+/// hoặc trong adminIds/admins → true; creator + danh sách admin đều có
+/// mà không khớp → false (thành viên thường); thiếu dữ liệu → None
+/// (không xác minh được; autokick theo JS `!== false` nên bỏ qua).
+fn group_admin_state_of(info: Option<&Value>, uid: &str) -> Option<bool> {
+    let info = info?;
+    let creator = info.get("creatorId");
+    let admins = info.get("adminIds").and_then(|v| v.as_array());
+    let admins_obj = info.get("admins").and_then(|v| v.as_array());
+    if let Some(c) = creator {
+        if json_id_nonempty(Some(c)) && json_id_matches(c, uid) {
+            return Some(true);
+        }
+    }
+    if let Some(list) = admins {
+        if list.iter().any(|x| json_id_matches(x, uid)) {
+            return Some(true);
+        }
+    }
+    if let Some(list) = admins_obj {
+        if list.iter().any(|x| {
+            json_id_matches(x, uid)
+                || x.get("id").is_some_and(|id| json_id_matches(id, uid))
+                || x.get("uid").is_some_and(|id| json_id_matches(id, uid))
+        }) {
+            return Some(true);
+        }
+    }
+    if json_id_nonempty(creator) && (admins.is_some() || admins_obj.is_some()) {
+        return Some(false);
+    }
+    None
+}
+
+/// Quyết định call-site autokick (đường chạy thật trong listen.rs, sau
+/// khi tin đã khớp từ cấm): chỉ xử lý khi `action` khác NoAction VÀ
+/// người gửi không được miễn trừ (xem [`autokick_exempt`]). Tách riêng
+/// thành hàm thuần để test hồi quy được: QTV/admin/bot → false (bỏ qua,
+/// không cảnh cáo, không kick); thành viên thường đã xác minh chắc chắn
+/// không phải QTV → true.
+fn autokick_should_process(
+    is_self: bool,
+    is_privileged: bool,
+    group_admin: Option<bool>,
+    action: &AutoKickEventAction,
+) -> bool {
+    !matches!(action, AutoKickEventAction::NoAction)
+        && !autokick_exempt(is_self, is_privileged, group_admin)
 }
 
 /// Thông tin nhóm đã cache (5 phút); lỗi thì trả None (caller fail-closed:
@@ -2566,11 +2667,15 @@ async fn run_autokick(
             }
         }
         AutoKickEventAction::Kick { word, violations } => {
+            // JS: kick thành công → xóa violations của uid (được add lại thì
+            // đếm lại từ 0); kick lỗi → giữ 3 lần, thử lại khi tái phạm.
+            let mut kicked = false;
             match bot
                 .remove_user_from_group(vec![uid_from.to_string()], thread_id)
                 .await
             {
                 Ok(resp) if resp.error_members.is_empty() => {
+                    kicked = true;
                     let text = autokick_kick_text(display_name, &word);
                     if let Err(e) = bot.send_message(thread_id, &text, true).await {
                         println!("[autokick] gửi thông báo kick lỗi: {e}");
@@ -2592,11 +2697,15 @@ async fn run_autokick(
                     }
                 }
             }
+            let mut persist = violations.clone();
+            if kicked {
+                persist.remove(uid_from);
+            }
             if let Err(e) = save_raw_thread_key(
                 router,
                 thread_id,
                 "auto_kick",
-                autokick_persist_value(&config, &violations),
+                autokick_persist_value(&config, &persist),
             )
             .await
             {
@@ -3234,6 +3343,10 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                                 });
                                             }
                                             if gs.auto_kick.enabled {
+                                                // Lọc nhanh bằng config cache: chỉ tin
+                                                // khớp từ cấm mới đi tiếp (đúng thứ
+                                                // tự JS — get_group_info chỉ gọi
+                                                // SAU khi khớp, tránh gọi cho mọi tin).
                                                 let action = autokick_event_action(
                                                     &gs.auto_kick,
                                                     &uid_from,
@@ -3241,20 +3354,79 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                                 );
                                                 if !matches!(action, AutoKickEventAction::NoAction)
                                                 {
-                                                    let router2 = router.clone();
-                                                    let bot2 = bot.clone();
-                                                    let tid2 = thread_id.clone();
-                                                    let uid2 = uid_from.clone();
-                                                    let name2 =
-                                                        display_name_of(raw, &uid_from);
-                                                    let cfg2 = gs.auto_kick.clone();
-                                                    tokio::spawn(async move {
-                                                        run_autokick(
-                                                            &router2, &bot2, &tid2, &uid2,
-                                                            &name2, cfg2, action,
+                                                    // Miễn trừ (JS handleEvent
+                                                    // autokick.js:133-203): bỏ qua
+                                                    // tin của chính bot, admin/support
+                                                    // bot, QTV nhóm. Không xác minh
+                                                    // được QTV thì theo JS (`!== false`)
+                                                    // cũng bỏ qua — thà bỏ lọt 1 tin vi
+                                                    // phạm còn hơn kick nhầm QTV/admin.
+                                                    let privileged =
+                                                        is_privileged_uid(&cfg, &uid_from);
+                                                    let group_admin = if is_self || privileged {
+                                                        // Đã miễn trừ, khỏi gọi
+                                                        // get_group_info.
+                                                        None
+                                                    } else {
+                                                        group_admin_state_of(
+                                                            cached_group_info(
+                                                                &anti_rt, &bot, &thread_id,
+                                                            )
+                                                            .await
+                                                            .as_ref(),
+                                                            &uid_from,
                                                         )
-                                                        .await;
-                                                    });
+                                                    };
+                                                    if autokick_should_process(
+                                                        is_self,
+                                                        privileged,
+                                                        group_admin,
+                                                        &action,
+                                                    ) {
+                                                        let router2 = router.clone();
+                                                        let bot2 = bot.clone();
+                                                        let tid2 = thread_id.clone();
+                                                        let uid2 = uid_from.clone();
+                                                        let name2 =
+                                                            display_name_of(raw, &uid_from);
+                                                        let text2 = text_trim.clone();
+                                                        let prefix2 = gs.prefix.clone();
+                                                        let rt2 = anti_rt.clone();
+                                                        tokio::spawn(async move {
+                                                            // Tuần tự theo thread (tương
+                                                            // đương runThreadQueue của JS):
+                                                            // khóa giữ xuyên suốt đọc-lại-
+                                                            // config → quyết định → warn/kick
+                                                            // → lưu, để 2 tin vi phạm liên
+                                                            // tiếp không cùng đọc map
+                                                            // violations cũ rồi cùng cảnh
+                                                            // cáo lần 1/3.
+                                                            let lock =
+                                                                rt2.autokick_lock(&tid2).await;
+                                                            let _guard = lock.lock().await;
+                                                            let fresh =
+                                                                load_group_settings(
+                                                                    &router2, &tid2, &prefix2,
+                                                                )
+                                                                .await;
+                                                            let fresh_action =
+                                                                autokick_event_action(
+                                                                    &fresh.auto_kick,
+                                                                    &uid2,
+                                                                    &text2,
+                                                                );
+                                                            run_autokick(
+                                                                &router2,
+                                                                &bot2,
+                                                                &tid2,
+                                                                &uid2,
+                                                                &name2,
+                                                                fresh.auto_kick,
+                                                                fresh_action,
+                                                            )
+                                                            .await;
+                                                        });
+                                                    }
                                                 }
                                             }
                                         }
@@ -3704,6 +3876,90 @@ mod tests {
         assert!(!fresh.bot_enabled);
         assert!(!fresh.flags.anti_link);
         let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn group_admin_state_of_creator_admin_member_va_thieu_du_lieu() {
+        let info = json!({"creatorId": "111", "adminIds": ["222", "333"]});
+        // Trưởng nhóm + QTV → true.
+        assert_eq!(group_admin_state_of(Some(&info), "111"), Some(true));
+        assert_eq!(group_admin_state_of(Some(&info), "222"), Some(true));
+        // Thành viên thường, đủ dữ liệu → false (chắc chắn không phải QTV).
+        assert_eq!(group_admin_state_of(Some(&info), "999"), Some(false));
+        // Không có info → None (không xác minh được → autokick bỏ qua).
+        assert_eq!(group_admin_state_of(None, "111"), None);
+        // Chỉ có creator, không có danh sách admin → không kết luận được.
+        let no_admins = json!({"creatorId": "111"});
+        assert_eq!(group_admin_state_of(Some(&no_admins), "111"), Some(true));
+        assert_eq!(group_admin_state_of(Some(&no_admins), "999"), None);
+        // Dạng admins object {id}/{uid} + id số.
+        let obj_admins = json!({"creatorId": "111", "admins": [{"id": "444"}, {"uid": 555}]});
+        assert_eq!(group_admin_state_of(Some(&obj_admins), "444"), Some(true));
+        assert_eq!(group_admin_state_of(Some(&obj_admins), "555"), Some(true));
+        assert_eq!(group_admin_state_of(Some(&obj_admins), "999"), Some(false));
+    }
+
+    #[test]
+    fn is_privileged_uid_chi_admin_support_bot() {
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["111".to_string()];
+        cfg.support_bot = vec!["222".to_string()];
+        assert!(is_privileged_uid(&cfg, "111"));
+        assert!(is_privileged_uid(&cfg, "222"));
+        assert!(!is_privileged_uid(&cfg, "999"));
+        // Uid rỗng không bao giờ là admin (tránh "" trong config lọt qua).
+        assert!(!is_privileged_uid(&cfg, ""));
+    }
+
+    #[test]
+    fn autokick_should_process_mien_tru_qtv_admin_bot() {
+        // Hồi quy call-site: quyết định xử lý = khớp từ cấm + không miễn trừ.
+        let cfg = AutoKickConfig {
+            enabled: true,
+            words: vec!["ngu".to_string()],
+            ..Default::default()
+        };
+        let warn = autokick_event_action(&cfg, "u1", "ngu");
+        assert!(matches!(warn, AutoKickEventAction::Warn { .. }));
+        let none = autokick_event_action(&cfg, "u1", "chào mọi người");
+        assert!(matches!(none, AutoKickEventAction::NoAction));
+        // Tin của chính bot / admin-support bot / QTV → bỏ qua, dù khớp từ cấm.
+        assert!(!autokick_should_process(true, false, Some(false), &warn));
+        assert!(!autokick_should_process(false, true, Some(false), &warn));
+        assert!(!autokick_should_process(false, false, Some(true), &warn));
+        // Không xác minh được QTV → theo JS (`!== false`) cũng bỏ qua.
+        assert!(!autokick_should_process(false, false, None, &warn));
+        // Thành viên thường, xác minh chắc chắn không phải QTV → xử lý.
+        assert!(autokick_should_process(false, false, Some(false), &warn));
+        // Không khớp từ cấm → không xử lý, kể cả thành viên thường.
+        assert!(!autokick_should_process(false, false, Some(false), &none));
+    }
+
+    #[tokio::test]
+    async fn autokick_lock_chan_task_thu_hai_den_khi_task_dau_xong() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let rt = AntiRuntime::new();
+        // Cùng nhóm → cùng 1 khóa.
+        let lock = rt.autokick_lock("g1").await;
+        assert!(Arc::ptr_eq(&lock, &rt.autokick_lock("g1").await));
+        // Nhóm khác → khóa khác, không bị chặn.
+        let other = rt.autokick_lock("g2").await;
+        assert!(!Arc::ptr_eq(&lock, &other));
+        assert!(other.try_lock().is_ok());
+        // Giữ khóa nhóm g1: task thứ 2 cùng nhóm không vào được.
+        let guard = lock.lock().await;
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        let lock2 = rt.autokick_lock("g1").await;
+        let h = tokio::spawn(async move {
+            let _g = lock2.lock().await;
+            done2.store(true, Ordering::SeqCst);
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!done.load(Ordering::SeqCst), "task 2 phai cho khoa g1");
+        drop(guard);
+        h.await.expect("task 2 phai xong sau khi nha khoa");
+        assert!(done.load(Ordering::SeqCst));
     }
 }
 
