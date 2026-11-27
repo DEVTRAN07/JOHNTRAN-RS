@@ -279,6 +279,10 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         "bot-groups" | "bot_groups" => render_bot_groups(spec),
         // Bảng xếp hạng chat (topchat.js).
         "topchat" | "top_chat" => render_topchat(spec),
+        // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
+        // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
+        "stk-categories" | "stk_categories" => render_stk_categories(spec),
+        "stk-category" | "stk_category" => render_stk_category(spec),
         // Game (caro.js / sam.js / tlmn.js / noituGuide.js / ghepchu.js).
         "caro" => render_caro(spec),
         "sam" => render_sam(spec),
@@ -1953,6 +1957,418 @@ fn render_search_grid(spec: &Value) -> Pixmap {
         };
         button(&mut pm, &fonts, x, by, btn_w, btn_h, lab, col);
     }
+    pm
+}
+
+/// Bảng mục khung Discord /stk — layout ảnh mẫu 1 user gửi 2026-11-27:
+/// tiêu đề + phụ đề giữa, lưới 3 cột các thẻ mục (ô số + "Mục N: Tên"
+/// + pill "#a-#b" + tên khung ví dụ), chân bảng 2 ô hướng dẫn.
+/// Spec: { "type": "stk-categories", "totalFrames": 200,
+///   "categories": [{ "id", "name", "first", "last", "examples" }],
+///   "footerLeft", "footerRight" }.
+/// Ô icon vẽ SỐ mục đậm trên nền accent: emoji không vẽ được vì font
+/// hệ thống không có glyph emoji (fontdue bỏ ký tự thiếu — xem ghi chú
+/// đầu file); text caption kèm theo vẫn giữ đủ emoji.
+fn render_stk_categories(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let pal = aurora_palette();
+    let w = WIDTH;
+    let cats = get_arr(spec, "categories");
+    let cols = 3usize;
+    let gap = s(12.0);
+    let pad = s(24.0);
+    let card_w = (w as f32 - 2.0 * pad - (cols as f32 - 1.0) * gap) / cols as f32;
+    let card_h = s(74.0);
+    let rows = (cats.len() + cols - 1) / cols;
+    let header_h = s(96.0);
+    let footer_h = s(66.0);
+    let h = (header_h + rows as f32 * (card_h + gap) + footer_h) as u32;
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+    let text = pal.ink;
+    let muted = pal.mute;
+    let accent = pal.accent;
+    // Tiêu đề gradient xanh-tím trong ảnh mẫu: tiny-skia không tô
+    // gradient cho chữ nên dùng màu xanh-tím đặc gần nhất.
+    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+
+    let total = get_i64(spec, "totalFrames", 200);
+    let title = format!("BẢNG MỤC KHUNG AVATAR DISCORD ({total} KHUNG)");
+    draw_text_centered_shadowed(
+        &mut pm,
+        &fonts,
+        &title,
+        w as f32 / 2.0,
+        s(38.0),
+        s(19.0),
+        true,
+        &title_color,
+    );
+    let subtitle = format!(
+        "Bộ sưu tập {total} khung động độc quyền Discord chia theo {} chủ đề thịnh hành",
+        cats.len()
+    );
+    draw_text_centered(
+        &mut pm,
+        &fonts,
+        &subtitle,
+        w as f32 / 2.0,
+        s(62.0),
+        s(11.0),
+        false,
+        &muted,
+    );
+
+    for (i, c) in cats.iter().enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let x = pad + col as f32 * (card_w + gap);
+        let gy = header_h + row as f32 * (card_h + gap);
+        let tile = Rgba::from_hex("#0c2038", 0.72);
+        fill_rounded_rect(&mut pm, x, gy, card_w, card_h, s(10.0), &tile);
+        stroke_rounded_rect(
+            &mut pm,
+            x,
+            gy,
+            card_w,
+            card_h,
+            s(10.0),
+            &Rgba::from_hex("#62dcff", 0.20),
+            s(1.0),
+        );
+        let id = get_i64(c, "id", 0);
+        let name = get_str(c, "name").unwrap_or("");
+        let first = get_i64(c, "first", 0);
+        let last = get_i64(c, "last", 0);
+        let examples = get_str(c, "examples").unwrap_or("");
+        // Ô số mục (thay icon emoji).
+        let tile_s = s(40.0);
+        let tx = x + s(12.0);
+        let ty = gy + (card_h - tile_s) / 2.0;
+        fill_rounded_rect(
+            &mut pm,
+            tx,
+            ty,
+            tile_s,
+            tile_s,
+            s(10.0),
+            &Rgba::from_hex("#123a5e", 0.9),
+        );
+        stroke_rounded_rect(
+            &mut pm,
+            tx,
+            ty,
+            tile_s,
+            tile_s,
+            s(10.0),
+            &Rgba::from_hex("#62dcff", 0.35),
+            s(1.0),
+        );
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            &format!("{id}"),
+            tx + tile_s / 2.0,
+            ty + tile_s / 2.0 + s(6.0),
+            s(16.0),
+            true,
+            &accent,
+        );
+        // Pill "#a-#b" góc phải trên.
+        let pill = format!("#{first}-#{last}");
+        let pw = measure_text(&fonts, &pill, s(9.0), true) + s(12.0);
+        let px = x + card_w - s(10.0) - pw;
+        fill_rounded_rect(
+            &mut pm,
+            px,
+            gy + s(10.0),
+            pw,
+            s(16.0),
+            s(8.0),
+            &Rgba::from_hex("#2b7fff", 1.0),
+        );
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            &pill,
+            px + pw / 2.0,
+            gy + s(21.0),
+            s(9.0),
+            true,
+            &Rgba::from_hex("#ffffff", 1.0),
+        );
+        // Tên mục + tên khung ví dụ.
+        let nx = tx + tile_s + s(10.0);
+        let title = format!("Mục {id}: {name}");
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            &title,
+            nx,
+            gy + s(26.0),
+            px - nx - s(6.0),
+            s(12.5),
+            true,
+            &text,
+        );
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            examples,
+            nx,
+            gy + s(46.0),
+            card_w - (nx - x) - s(10.0),
+            s(10.5),
+            false,
+            &muted,
+        );
+    }
+
+    // Chân bảng: thanh kính mờ, 2 ô hướng dẫn (trái / phải).
+    let fy = h as f32 - s(56.0);
+    let footer = Rgba::from_hex("#0c2038", 0.78);
+    fill_rounded_rect(&mut pm, pad, fy, w as f32 - 2.0 * pad, s(46.0), s(12.0), &footer);
+    stroke_rounded_rect(
+        &mut pm,
+        pad,
+        fy,
+        w as f32 - 2.0 * pad,
+        s(46.0),
+        s(12.0),
+        &Rgba::from_hex("#62dcff", 0.20),
+        s(1.0),
+    );
+    let left = get_str(spec, "footerLeft").unwrap_or("");
+    let right = get_str(spec, "footerRight").unwrap_or("");
+    let half = (w as f32 - 2.0 * pad - s(24.0)) / 2.0;
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        left,
+        pad + s(12.0),
+        fy + s(28.0),
+        half,
+        s(10.5),
+        false,
+        &text,
+    );
+    let rw = measure_text(&fonts, right, s(10.5), false).min(half);
+    draw_text(
+        &mut pm,
+        &fonts,
+        right,
+        w as f32 - pad - s(12.0) - rw,
+        fy + s(28.0),
+        s(10.5),
+        false,
+        &text,
+    );
+    pm
+}
+
+/// Chi tiết 1 mục khung Discord — layout ảnh mẫu 2 user gửi 2026-11-27:
+/// tiêu đề + phụ đề, lưới 5×4 ô khung (ảnh xem trước THẬT của khung
+/// trên nền tròn tối + pill "#số" + tên khung), chân bảng 2 ô.
+/// Spec: { "type": "stk-category", "categoryId", "categoryName",
+///   "first", "last", "page", "totalPages",
+///   "frames": [{ "id", "name", "previewPath" }],
+///   "footerLeft", "footerRight" }.
+/// `previewPath` là file PNG tạm của frame đầu APNG (router chuẩn bị
+/// từ local cache); thiếu ảnh thì vẽ số khung lớn trong vòng tròn
+/// (không bịa ảnh minh họa).
+fn render_stk_category(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let pal = aurora_palette();
+    let w = WIDTH;
+    let frames = get_arr(spec, "frames");
+    let per_page = 20usize;
+    let shown = frames.len().min(per_page);
+    let cols = 5usize;
+    let gap = s(10.0);
+    let pad = s(24.0);
+    let cell_w = (w as f32 - 2.0 * pad - (cols as f32 - 1.0) * gap) / cols as f32;
+    let cell_h = s(168.0);
+    let rows = (shown + cols - 1) / cols;
+    let header_h = s(100.0);
+    let footer_h = s(66.0);
+    let h = (header_h + rows as f32 * (cell_h + gap) + footer_h) as u32;
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+    let text = pal.ink;
+    let muted = pal.mute;
+    let accent = pal.accent;
+    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+
+    let cat_id = get_i64(spec, "categoryId", 0);
+    let name = get_str(spec, "categoryName").unwrap_or("");
+    let first = get_i64(spec, "first", 0);
+    let last = get_i64(spec, "last", 0);
+    let page = get_i64(spec, "page", 1);
+    let total_pages = get_i64(spec, "totalPages", 1);
+    let title = format!("DISCORD DECORATION — MỤC {cat_id}: {}", name.to_uppercase());
+    draw_text_centered_shadowed(
+        &mut pm,
+        &fonts,
+        &title,
+        w as f32 / 2.0,
+        s(38.0),
+        s(18.0),
+        true,
+        &title_color,
+    );
+    let subtitle = format!(
+        "Bộ sưu tập khung #{first} đến #{last} • Gõ stk dis <số> để ghép vào avatar"
+    );
+    draw_text_centered(
+        &mut pm,
+        &fonts,
+        &subtitle,
+        w as f32 / 2.0,
+        s(62.0),
+        s(11.0),
+        false,
+        &muted,
+    );
+    if total_pages > 1 {
+        let pt = format!("TRANG {page}/{total_pages}");
+        let pw = measure_text(&fonts, &pt, s(10.0), true);
+        draw_text(
+            &mut pm,
+            &fonts,
+            &pt,
+            w as f32 - pad - pw,
+            s(20.0),
+            s(10.0),
+            true,
+            &muted,
+        );
+    }
+
+    for (i, f) in frames.iter().take(per_page).enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let x = pad + col as f32 * (cell_w + gap);
+        let y = header_h + row as f32 * (cell_h + gap);
+        panel_aurora(&mut pm, x, y, cell_w, cell_h, s(12.0), None);
+        // Vòng tròn tối + ảnh xem trước thật của khung.
+        let r = (cell_w - s(28.0)) / 2.0;
+        let cx = x + cell_w / 2.0;
+        let cy = y + s(14.0) + r;
+        fill_circle(&mut pm, cx, cy, r, &Rgba::from_hex("#16283f", 1.0));
+        stroke_circle(
+            &mut pm,
+            cx,
+            cy,
+            r,
+            &Rgba::from_hex("#62dcff", 0.25),
+            s(1.0),
+        );
+        let preview = get_str(f, "previewPath").unwrap_or("");
+        let drew = if preview.is_empty() {
+            false
+        } else {
+            draw_cover_image(
+                &mut pm,
+                preview,
+                cx - r,
+                cy - r,
+                r * 2.0,
+                r * 2.0,
+                Clip::Circle { cx, cy, r },
+            )
+        };
+        if !drew {
+            let id_txt = format!("#{}", get_i64(f, "id", 0));
+            draw_text_centered(
+                &mut pm,
+                &fonts,
+                &id_txt,
+                cx,
+                cy + s(6.0),
+                s(16.0),
+                true,
+                &accent,
+            );
+        }
+        // Pill "#n" + tên khung.
+        let id = get_i64(f, "id", 0);
+        let pill = format!("#{id}");
+        let pw = measure_text(&fonts, &pill, s(10.0), true) + s(14.0);
+        let px = cx - pw / 2.0;
+        let py = cy + r + s(8.0);
+        fill_rounded_rect(
+            &mut pm,
+            px,
+            py,
+            pw,
+            s(18.0),
+            s(9.0),
+            &Rgba::from_hex("#2b7fff", 1.0),
+        );
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            &pill,
+            cx,
+            py + s(13.0),
+            s(10.0),
+            true,
+            &Rgba::from_hex("#ffffff", 1.0),
+        );
+        let fname = get_str(f, "name").unwrap_or("");
+        let fitted =
+            crate::theme::truncate_text(&fonts, "JT-Bold", fname, s(11.5), cell_w - s(16.0));
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            &fitted,
+            cx,
+            py + s(32.0),
+            s(11.5),
+            true,
+            &text,
+        );
+    }
+
+    // Chân bảng: thanh kính mờ, 2 ô hướng dẫn (trái / phải).
+    let fy = h as f32 - s(56.0);
+    let footer = Rgba::from_hex("#0c2038", 0.78);
+    fill_rounded_rect(&mut pm, pad, fy, w as f32 - 2.0 * pad, s(46.0), s(12.0), &footer);
+    stroke_rounded_rect(
+        &mut pm,
+        pad,
+        fy,
+        w as f32 - 2.0 * pad,
+        s(46.0),
+        s(12.0),
+        &Rgba::from_hex("#62dcff", 0.20),
+        s(1.0),
+    );
+    let left = get_str(spec, "footerLeft").unwrap_or("");
+    let right = get_str(spec, "footerRight").unwrap_or("");
+    let half = (w as f32 - 2.0 * pad - s(24.0)) / 2.0;
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        left,
+        pad + s(12.0),
+        fy + s(28.0),
+        half,
+        s(10.5),
+        false,
+        &text,
+    );
+    let rw = measure_text(&fonts, right, s(10.5), false).min(half);
+    draw_text(
+        &mut pm,
+        &fonts,
+        right,
+        w as f32 - pad - s(12.0) - rw,
+        fy + s(28.0),
+        s(10.5),
+        false,
+        &text,
+    );
     pm
 }
 
@@ -5666,6 +6082,47 @@ mod tests {
         });
         let png = dispatch(&spec).expect("menu");
         assert_eq!(png_size(&png), (750, 527));
+    }
+
+    #[test]
+    fn stk_categories_renders_10_muc_750x506() {
+        let cats: Vec<_> = (1..=10u32)
+            .map(|i| {
+                let (first, last) = ((i - 1) * 20 + 1, i * 20);
+                json!({"id": i, "name": format!("Mục {i}"), "first": first, "last": last,
+                       "examples": "Tai mèo, Tức giận, …"})
+            })
+            .collect();
+        let spec = json!({
+            "type": "stk-categories",
+            "totalFrames": 200,
+            "categories": cats,
+            "footerLeft": "Xem chi tiết mục: stk dis muc <1-10> (Ví dụ: stk dis muc 1)",
+            "footerRight": "Ghép khung: stk dis <1-200> (Ví dụ: stk dis 1)"
+        });
+        let png = dispatch(&spec).expect("stk-categories");
+        // header 96 + 4 hàng × (74+12) + footer 66 = 506.
+        assert_eq!(png_size(&png), (750, 506));
+    }
+
+    #[test]
+    fn stk_category_renders_5x4_750x878_va_thieu_preview() {
+        let frames: Vec<_> = (1..=20u32)
+            .map(|i| json!({"id": i, "name": format!("Khung {i}"), "previewPath": ""}))
+            .collect();
+        let spec = json!({
+            "type": "stk-category",
+            "categoryId": 1,
+            "categoryName": "Anime & Biểu Cảm",
+            "first": 1, "last": 20, "page": 1, "totalPages": 1,
+            "frames": frames,
+            "footerLeft": "Ghép khung: stk dis <số> (Ví dụ: stk dis 1)",
+            "footerRight": "Xem các mục khác: stk dis"
+        });
+        let png = dispatch(&spec).expect("stk-category");
+        // header 100 + 4 hàng × (168+10) + footer 66 = 878. Thiếu
+        // previewPath vẫn render (số khung thay ảnh) — không crash.
+        assert_eq!(png_size(&png), (750, 878));
     }
 
     #[test]

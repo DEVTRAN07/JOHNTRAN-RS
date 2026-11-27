@@ -2155,6 +2155,8 @@ mod tests {
             mentions: vec![],
             quoted: None,
             quoted_uid: None,
+            msg_id: None,
+            cli_msg_id: None,
             // Chỉ test helper: thêm field mới của CmdCtx (sender_name)
             // để literal đủ field — không đổi hành vi test nào.
             sender_name: String::new(),

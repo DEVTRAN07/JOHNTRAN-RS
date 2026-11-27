@@ -240,9 +240,14 @@ pub enum AutoStep {
         text: String,
         immediate: Option<AutosendSend>,
     },
-    /// Gửi menu khung Discord: router tải ảnh menu từ `menu_url`
-    /// (GitHub raw) về file tạm rồi gửi kèm `text`.
-    SendStkMenu { text: String, menu_url: String },
+    /// Hiện bảng mục khung Discord: router vẽ thẻ Canvas Aurora
+    /// (lưới 3 cột × N hàng, 10 mục thật) rồi gửi kèm text mẫu
+    /// (kèm @mention người gọi) — thay ảnh menu.jpg cũ.
+    SendStkCategoryTable,
+    /// Hiện chi tiết 1 mục: router tải ảnh xem trước từng khung
+    /// trong mục (local cache trước, tải 1 lần rồi dùng lại), vẽ
+    /// thẻ Canvas Aurora (lưới 5×4, mỗi trang 20 khung) rồi gửi.
+    SendStkCategoryDetail { category_id: u32, page: u32 },
     /// Tạo sticker Discord khung `decoration_id`: router resolve nguồn
     /// media (URL ảnh/sticker/video được reply, hoặc avatar Zalo của
     /// người gửi lệnh nếu không reply media), rồi xử lý qua service
@@ -1015,23 +1020,117 @@ pub fn stk_frame_url(id: u32) -> Option<String> {
     stk_decoration(id).map(|d| format!("{}/{}", STK_RAW_BASE_URL, d.file))
 }
 
-/// URL ảnh menu 200 khung trên GitHub raw.
-pub fn stk_menu_url() -> String {
-    format!("{STK_RAW_BASE_URL}/menu.jpg")
+/// Tổng số khung thật đang có (đếm từ `STK_CATALOG`, khớp file
+/// trong repo DEVTRAN07/Discord-decor — KHÔNG hardcode 708 như ảnh
+/// mẫu của user, ảnh đó chỉ là mẫu layout).
+pub const STK_TOTAL_FRAMES: usize = 200;
+
+/// 1 mục (danh mục) khung theo chủ đề — tên mục lấy từ ảnh mẫu
+/// user gửi 2026-11-27 ~09:21 (36 mục tham chiếu), chỉ giữ các mục
+/// có khung thật; mục không có khung thật thì bỏ, đánh số lại liên
+/// tục. Hiện 200 khung thật → 10 mục, mỗi mục 20 khung liên tiếp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StkCategory {
+    pub id: u32,
+    pub name: &'static str,
+    pub icon: &'static str,
+    pub first_frame: u32,
+    pub last_frame: u32,
 }
 
-/// Kết quả tách tham số /stk (port y hệt `parseArguments`).
+/// Bảng mục thật (10 mục × 20 khung = 200 khung).
+pub const STK_CATEGORIES: &[StkCategory] = &[
+    StkCategory { id: 1, name: "Anime & Biểu Cảm", icon: "🌸", first_frame: 1, last_frame: 20 },
+    StkCategory { id: 2, name: "Ma Thuật & Nguyên Tố", icon: "🔮", first_frame: 21, last_frame: 40 },
+    StkCategory { id: 3, name: "Tình Yêu & Huyền Bí", icon: "💖", first_frame: 41, last_frame: 60 },
+    StkCategory { id: 4, name: "Cosplay & Dễ Thương", icon: "🐾", first_frame: 61, last_frame: 80 },
+    StkCategory { id: 5, name: "Cảm Xúc & Năng Lượng", icon: "⚡", first_frame: 81, last_frame: 100 },
+    StkCategory { id: 6, name: "Halloween & Lễ Hội", icon: "🎃", first_frame: 101, last_frame: 120 },
+    StkCategory { id: 7, name: "Gaming & Quái Thú", icon: "🎮", first_frame: 121, last_frame: 140 },
+    StkCategory { id: 8, name: "Chiến Binh & Cổ Tích", icon: "⚔️", first_frame: 141, last_frame: 160 },
+    StkCategory { id: 9, name: "Thiên Nhiên & Ánh Trăng", icon: "🌙", first_frame: 161, last_frame: 180 },
+    StkCategory { id: 10, name: "Động Vật & Mùa Hè", icon: "🍩", first_frame: 181, last_frame: 200 },
+];
+
+/// Tra mục theo số thứ tự 1–10. Ngoài khoảng → None.
+pub fn stk_category(id: u32) -> Option<&'static StkCategory> {
+    STK_CATEGORIES.iter().find(|c| c.id == id)
+}
+
+/// Tra mục chứa khung `frame_id` (1–200). Ngoài khoảng → None.
+pub fn stk_category_of(frame_id: u32) -> Option<&'static StkCategory> {
+    STK_CATEGORIES
+        .iter()
+        .find(|c| frame_id >= c.first_frame && frame_id <= c.last_frame)
+}
+
+/// Toàn bộ khung trong 1 mục (theo thứ tự số tăng dần).
+pub fn stk_frames_in_category(category_id: u32) -> Vec<&'static StkDecoration> {
+    let Some(c) = stk_category(category_id) else {
+        return Vec::new();
+    };
+    (c.first_frame..=c.last_frame)
+        .filter_map(stk_decoration)
+        .collect()
+}
+
+/// Chuỗi ví dụ tên khung của 1 mục ("Tai mèo, Tức giận, …") — lấy
+/// 4 tên đầu trong mục, dùng cho thẻ Canvas bảng mục.
+pub fn stk_category_examples(category_id: u32) -> String {
+    let frames = stk_frames_in_category(category_id);
+    let names: Vec<&str> = frames.iter().take(4).map(|d| d.vi).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!("{}, …", names.join(", "))
+}
+
+/// Text kèm thẻ Canvas bảng mục — đúng mẫu user chốt 2026-11-27
+/// ~09:18, chỉ đổi các con số theo SỐ THẬT (200 khung, mục 1-10).
+/// Dòng cuối mẫu bị cắt cụt ("stk dis 1") được hoàn thiện theo dạng
+/// đầy đủ ở chân bảng ảnh mẫu 1 ("(Ví dụ: stk dis 1)").
+/// `tag` là "@tên" của người gọi (router điền + gắn mention).
+pub fn stk_category_table_text(tag: &str) -> String {
+    format!(
+        "{tag} ✨ BẢNG MỤC KHUNG AVATAR DISCORD (200 KHUNG) ✨\n\
+         ━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\
+         📖 Xem chi tiết danh sách khung: stk dis muc <1-10>\n\
+         👉 Ví dụ: stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)\n\
+         🖼️ Ghép khung vào Avatar: stk dis <số_khung> (Ví dụ: stk dis 1)"
+    )
+}
+
+/// Kết quả tách tham số /stk (port `parseArguments` + luồng `stk dis`
+/// của code Python gốc: `stk dis <số>` ghép khung, `stk dis muc <m>`
+/// xem chi tiết mục).
 #[derive(Debug, Clone, Default)]
 pub struct StkArgs {
-    /// Không tham số / menu / help / list → hiện menu.
+    /// Không tham số / menu / help / list / `dis` trần → hiện bảng mục.
     pub menu: bool,
     /// Số khung 1–200 (nếu hợp lệ).
     pub decoration_id: Option<u32>,
+    /// Số mục 1–10 khi xem chi tiết mục (`stk dis muc <m> [trang]`).
+    pub category_id: Option<u32>,
+    /// Trang chi tiết mục (mặc định 1; mỗi trang 20 khung).
+    pub category_page: u32,
     /// Lỗi cú pháp (gửi kèm "⚠️ " như JS).
     pub error: Option<String>,
 }
 
-/// Tách tham số /stk: không tham số → menu; 1 số 1–200 → khung đó.
+impl StkArgs {
+    fn err(msg: impl Into<String>) -> Self {
+        StkArgs {
+            error: Some(msg.into()),
+            ..Default::default()
+        }
+    }
+}
+
+/// Tách tham số /stk:
+/// - không tham số / menu / help / list / `dis` → bảng mục.
+/// - `dis muc <1-10> [trang]` → chi tiết mục.
+/// - `dis <1-200>` hoặc `<1-200>` → ghép khung số đó.
+/// - còn lại → lỗi cú pháp.
 pub fn parse_stk_args(args: &[String]) -> StkArgs {
     let tokens: Vec<String> = args
         .iter()
@@ -1044,27 +1143,80 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
     {
         return StkArgs {
             menu: true,
+            category_page: 1,
             ..Default::default()
         };
     }
 
     if tokens[0].to_lowercase() == "dis" {
+        if tokens.len() == 1 {
+            return StkArgs {
+                menu: true,
+                category_page: 1,
+                ..Default::default()
+            };
+        }
+        // `stk dis muc <m> [trang]`.
+        if tokens[1].to_lowercase() == "muc" {
+            if tokens.len() < 3 || tokens.len() > 4 {
+                return StkArgs::err(
+                    "Cú pháp: /stk dis muc <1-10> (ví dụ: /stk dis muc 1).",
+                );
+            }
+            let Some(m) = tokens[2].parse::<u32>().ok() else {
+                return StkArgs::err(
+                    "Cú pháp: /stk dis muc <1-10> (ví dụ: /stk dis muc 1).",
+                );
+            };
+            if stk_category(m).is_none() {
+                return StkArgs::err(format!(
+                    "Mục #{m} không tồn tại. Vui lòng chọn từ 1 đến {}.",
+                    STK_CATEGORIES.len()
+                ));
+            }
+            let mut page = 1u32;
+            if tokens.len() == 4 {
+                match tokens[3].parse::<u32>() {
+                    Ok(p) if p >= 1 => page = p,
+                    _ => {
+                        return StkArgs::err(
+                            "Cú pháp: /stk dis muc <1-10> [trang] (ví dụ: /stk dis muc 1 2).",
+                        );
+                    }
+                }
+            }
+            return StkArgs {
+                category_id: Some(m),
+                category_page: page,
+                ..Default::default()
+            };
+        }
+        // `stk dis <số>`.
+        if tokens.len() != 2 || !is_stk_number(&tokens[1]) {
+            return StkArgs::err(
+                "Cú pháp: /stk dis <1-200> để ghép khung, /stk dis muc <1-10> để xem chi tiết mục.",
+            );
+        }
+        let decoration_id = tokens[1].parse::<u32>().unwrap_or(0);
+        if !(1..=200).contains(&decoration_id) {
+            return StkArgs {
+                decoration_id: Some(decoration_id),
+                error: Some(format!(
+                    "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến 200."
+                )),
+                ..Default::default()
+            };
+        }
         return StkArgs {
-            error: Some(
-                "Cú pháp /stk dis đã bỏ. Dùng /stk để xem menu hoặc /stk 12 để tạo khung số 12."
-                    .to_string(),
-            ),
+            decoration_id: Some(decoration_id),
             ..Default::default()
         };
     }
 
     if tokens.len() != 1 || !is_stk_number(&tokens[0]) {
-        return StkArgs {
-            error: Some(
-                "Cú pháp: /stk để xem menu hoặc /stk <1-200> để tạo sticker.".to_string(),
-            ),
-            ..Default::default()
-        };
+        return StkArgs::err(
+            "Cú pháp: /stk để xem bảng mục, /stk dis muc <1-10> để xem chi tiết mục, /stk dis <1-200> để ghép khung.",
+        );
     }
 
     let decoration_id = tokens[0].parse::<u32>().unwrap_or(0);
@@ -1089,37 +1241,41 @@ fn is_stk_number(s: &str) -> bool {
     !s.is_empty() && s.len() <= 3 && s.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Text hướng dẫn /stk (port y hệt `helpText`).
+/// Text hướng dẫn /stk (port `helpText`, cập nhật theo luồng mục mới).
 pub fn stk_help_text(prefix: &str) -> String {
     format!(
         "✨ DISCORD AVATAR DECORATION — 200 KHUNG ✨\n\
          \n\
-         Xem danh sách khung: {prefix}stk\n\
+         Xem bảng mục: {prefix}stk\n\
+         Xem chi tiết mục: {prefix}stk dis muc <1-10>\n\
          1. Reply vào ảnh, sticker, GIF hoặc video.\n\
-         2. Gõ: {prefix}stk <1-200>\n\
+         2. Gõ: {prefix}stk dis <1-200> (hoặc {prefix}stk <1-200>)\n\
          \n\
-         Ví dụ: {prefix}stk 12\n\
+         Ví dụ: {prefix}stk dis 12\n\
          Không reply media? Bot sẽ thử dùng avatar Zalo của người gửi lệnh."
     )
 }
 
 /// Chạy lệnh /stk: trả về bước tiếp theo cho router.
-/// - Không tham số / menu / help / list → tải ảnh menu từ GitHub raw
-///   rồi gửi kèm text (lỗi tải → router gửi helpText + cảnh báo nguồn,
-///   dùng [`stk_menu_error_text`]).
+/// - Không tham số / menu / help / list / `dis` trần → bảng mục
+///   (thẻ Canvas Aurora + text mẫu kèm @mention).
+/// - `dis muc <1-10> [trang]` → chi tiết mục (thẻ Canvas Aurora).
 /// - Lỗi cú pháp → text "⚠️ ..." y hệt JS.
 /// - Khung hợp lệ → [`AutoStep::ProcessStk`] (router resolve media rồi
 ///   xử lý qua service Discord — xem mục 4 đầu file).
 pub fn stk_plan(args: &[String], prefix: &str) -> AutoStep {
     let options = parse_stk_args(args);
     if options.menu {
-        return AutoStep::SendStkMenu {
-            text: "✨ AVATAR DECORATION — DISCORD (200 KHUNG) ✨".to_string(),
-            menu_url: stk_menu_url(),
-        };
+        return AutoStep::SendStkCategoryTable;
     }
     if let Some(err) = options.error {
         return AutoStep::Reply(format!("⚠️ {err}"));
+    }
+    if let Some(category_id) = options.category_id {
+        return AutoStep::SendStkCategoryDetail {
+            category_id,
+            page: options.category_page.max(1),
+        };
     }
     if let Some(id) = options.decoration_id {
         if stk_decoration(id).is_none() {
@@ -1128,16 +1284,6 @@ pub fn stk_plan(args: &[String], prefix: &str) -> AutoStep {
         return AutoStep::ProcessStk { decoration_id: id };
     }
     AutoStep::Reply(stk_help_text(prefix))
-}
-
-/// Text khi không tải/gửi được menu Discord (port nhánh catch của
-/// `sendMenu` trong core/stk/command.js).
-pub fn stk_menu_error_text(prefix: &str, err: &str) -> String {
-    let err_short: String = err.chars().take(260).collect();
-    format!(
-        "{}\n\n⚠️ Không gửi được menu Discord từ kho raw GitHub.\nNguồn ảnh: {STK_RAW_BASE_URL}\nLỗi: {err_short}",
-        stk_help_text(prefix)
-    )
 }
 
 /// Text lỗi khi tạo sticker Discord thất bại (port nhánh catch của job
@@ -1826,12 +1972,68 @@ mod tests {
         assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
         let a = parse_stk_args(&args(&["201"]));
         assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
+        // `dis` trần → bảng mục (không còn là lỗi như bản cũ).
         let a = parse_stk_args(&args(&["dis"]));
-        assert!(a.error.as_deref().unwrap().contains("/stk dis đã bỏ"));
+        assert!(a.menu && a.error.is_none());
+        // `dis <số>` → ghép khung; `dis muc <m> [trang]` → chi tiết mục.
+        let a = parse_stk_args(&args(&["dis", "12"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert!(a.error.is_none());
+        let a = parse_stk_args(&args(&["dis", "muc", "1"]));
+        assert_eq!(a.category_id, Some(1));
+        assert_eq!(a.category_page, 1);
+        let a = parse_stk_args(&args(&["dis", "muc", "3", "2"]));
+        assert_eq!(a.category_id, Some(3));
+        assert_eq!(a.category_page, 2);
+        let a = parse_stk_args(&args(&["dis", "muc", "11"]));
+        assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
+        let a = parse_stk_args(&args(&["dis", "muc"]));
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+        let a = parse_stk_args(&args(&["dis", "999"]));
+        assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
         let a = parse_stk_args(&args(&["12", "34"]));
         assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
         let a = parse_stk_args(&args(&["abc"]));
         assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+    }
+
+    #[test]
+    fn stk_categories_du_10_muc_bao_tron_200_khung() {
+        assert_eq!(STK_CATEGORIES.len(), 10);
+        assert_eq!(STK_TOTAL_FRAMES, 200);
+        // Các mục liên tiếp, không chồng, không hở: 1-20, 21-40, …, 181-200.
+        let mut next = 1u32;
+        for c in STK_CATEGORIES {
+            assert_eq!(c.first_frame, next);
+            assert_eq!(c.last_frame, c.first_frame + 19);
+            assert!(!c.name.is_empty() && !c.icon.is_empty());
+            next = c.last_frame + 1;
+        }
+        assert_eq!(next, 201);
+        // Mỗi khung thuộc đúng 1 mục; tên mục 1 + mục 10 đúng mẫu user.
+        for id in 1..=200u32 {
+            assert!(stk_category_of(id).is_some(), "khung #{id} thiếu mục");
+        }
+        assert!(stk_category_of(0).is_none());
+        assert!(stk_category_of(201).is_none());
+        assert_eq!(stk_category(1).unwrap().name, "Anime & Biểu Cảm");
+        assert_eq!(stk_category(10).unwrap().name, "Động Vật & Mùa Hè");
+        assert_eq!(stk_category(11), None);
+        assert_eq!(stk_frames_in_category(1).len(), 20);
+        assert_eq!(stk_frames_in_category(1).first().unwrap().id, 1);
+        assert_eq!(stk_frames_in_category(1).last().unwrap().id, 20);
+        assert_eq!(stk_frames_in_category(10).first().unwrap().id, 181);
+        assert!(stk_frames_in_category(99).is_empty());
+        // Ví dụ tên khung lấy từ tên Việt thật trong catalog.
+        let ex = stk_category_examples(1);
+        assert!(ex.contains("Tai mèo") && ex.contains("Tức giận"));
+        // Text bảng mục đúng mẫu user chốt, số theo thực tế.
+        let t = stk_category_table_text("@Quang");
+        assert!(t.starts_with("@Quang ✨ BẢNG MỤC KHUNG AVATAR DISCORD (200 KHUNG) ✨"));
+        assert!(t.contains("stk dis muc <1-10>"));
+        assert!(t.contains("stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)"));
+        assert!(t.contains("stk dis <số_khung> (Ví dụ: stk dis 1)"));
+        assert!(!t.contains("708") && !t.contains("1-36"));
     }
 
     #[test]
@@ -1849,19 +2051,28 @@ mod tests {
     #[test]
     fn stk_plan_menu_va_loi() {
         let step = stk_plan(&[], "/");
-        match step {
-            AutoStep::SendStkMenu { menu_url, .. } => {
-                assert!(menu_url.ends_with("/menu.jpg"));
-                assert!(menu_url.starts_with("https://raw.githubusercontent.com/"));
+        assert!(matches!(step, AutoStep::SendStkCategoryTable));
+        let step = stk_plan(&args(&["dis", "muc", "1"]), "/");
+        assert!(matches!(
+            step,
+            AutoStep::SendStkCategoryDetail {
+                category_id: 1,
+                page: 1
             }
-            _ => panic!("mong SendStkMenu, got {step:?}"),
-        }
+        ));
+        let step = stk_plan(&args(&["dis", "12"]), "/");
+        assert!(matches!(step, AutoStep::ProcessStk { decoration_id: 12 }));
         let step = stk_plan(&args(&["12"]), "/");
         assert!(matches!(step, AutoStep::ProcessStk { decoration_id: 12 }));
         let step = stk_plan(&args(&["999"]), "/");
         match step {
             AutoStep::Reply(t) => assert!(t.starts_with("⚠️ Khung #999 không tồn tại")),
             _ => panic!("mong Reply lỗi, got {step:?}"),
+        }
+        let step = stk_plan(&args(&["dis", "muc", "11"]), "/");
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("Mục #11 không tồn tại")),
+            _ => panic!("mong Reply lỗi mục, got {step:?}"),
         }
     }
 

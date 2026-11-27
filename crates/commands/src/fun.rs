@@ -1602,6 +1602,8 @@ mod tests {
             mentions: vec![],
             quoted: None,
             quoted_uid: None,
+            msg_id: None,
+            cli_msg_id: None,
         }
     }
 

@@ -39,6 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::{Store, ThreadData, ThreadStore};
 use tokio::sync::{Mutex, RwLock};
 
+#[derive(Debug)]
 pub enum Reply {
     Text(String),
     TextWithMentions {
@@ -504,6 +505,87 @@ async fn resolve_avatar_path(url: &str) -> String {
         .flatten()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+
+/// Thư mục lưu khung Discord local (quyết định user 2026-11-27 ~07:52:
+/// "Lưu khung local, tải 1 lần rồi dùng lại"). Đúng DECOR_DIR trong
+/// code Python gốc (`../data/discord_decor`); override bằng env
+/// `JT_STK_DECOR_DIR` nếu đặt. `data/*` đã chặn trong .gitignore nên
+/// 200 khung không bao giờ lọt vào commit.
+fn decor_cache_dir() -> std::path::PathBuf {
+    std::env::var("JT_STK_DECOR_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("data/discord_decor"))
+}
+
+/// Khung Discord phải là PNG (APNG) hợp lệ: magic PNG + đủ lớn.
+/// File tải dở/hỏng không qua được kiểm tra này.
+fn is_valid_decor_bytes(bytes: &[u8]) -> bool {
+    bytes.len() > 100 && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// Đọc khung từ ổ cứng (local cache). Trả None khi chưa có hoặc hỏng
+/// → caller tải lại từ GitHub.
+fn read_local_decor_frame(dir: &std::path::Path, file: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(dir.join(file)).ok()?;
+    is_valid_decor_bytes(&bytes).then_some(bytes)
+}
+
+/// Lưu khung xuống ổ cứng (ghi file tạm rồi rename để không ai đọc
+/// phải file tải dở). Lỗi ghi chỉ bỏ qua, không chặn gửi sticker.
+fn save_local_decor_frame(dir: &std::path::Path, file: &str, bytes: &[u8]) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!(".{file}.tmp"));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(file));
+    }
+}
+
+/// Lấy bytes khung Discord: có file local thì đọc từ ổ cứng luôn;
+/// chưa có/hỏng thì tải 1 lần từ `url` rồi lưu local (ghi đè file hỏng).
+/// Nội dung khung ghim theo commit cố định (STK_RAW_BASE_URL) nên
+/// cache không bao giờ cũ. Tải lỗi → báo lỗi rõ; tải về mà vẫn hỏng
+/// (không phải PNG) → báo lỗi, không đưa bytes hỏng đi ghép.
+async fn fetch_decor_frame_bytes(
+    http: &reqwest::Client,
+    dir: &std::path::Path,
+    file: &str,
+    url: &str,
+    decoration_id: u32,
+) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = read_local_decor_frame(dir, file) {
+        return Ok(bytes);
+    }
+    if dir.join(file).exists() {
+        eprintln!("[stk] khung local hỏng, tải lại: {}", dir.join(file).display());
+    }
+    let downloaded = match http
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => return Err(format!("Đọc khung #{decoration_id} lỗi: {e}")),
+        },
+        Ok(resp) => {
+            return Err(format!(
+                "Tải khung #{decoration_id} lỗi HTTP {}.",
+                resp.status()
+            ));
+        }
+        Err(e) => return Err(format!("Tải khung #{decoration_id} lỗi: {e}")),
+    };
+    if !is_valid_decor_bytes(&downloaded) {
+        return Err(format!(
+            "Tải khung #{decoration_id} lỗi: dữ liệu tải về không phải file PNG hợp lệ."
+        ));
+    }
+    save_local_decor_frame(dir, file, &downloaded);
+    Ok(downloaded)
 }
 
 impl Router {
@@ -1786,19 +1868,18 @@ impl Router {
             }
             // /stk — role 0 (plugins/commands/stk.js → core/stk/command.js).
             "stk" => {
-                let step = commands::autocmds::stk_plan(&args, &cfg.prefix);
-                if let commands::autocmds::AutoStep::ProcessStk { decoration_id } = step {
-                    return self
-                        .process_stk(
-                            thread_id,
-                            is_group,
-                            uid_from,
-                            ctx.quoted.as_ref(),
-                            decoration_id,
-                        )
-                        .await;
-                }
-                self.apply_auto_step(thread_id, is_group, step, &cfg).await
+                return self
+                    .run_stk(
+                        thread_id,
+                        is_group,
+                        uid_from,
+                        ctx.quoted.as_ref(),
+                        &args,
+                        ctx.msg_id.as_deref(),
+                        ctx.cli_msg_id.as_deref(),
+                        &cfg,
+                    )
+                    .await;
             }
             // /delmsg — role 0 (plugins/commands/delmsg.js).
             "delmsg" => {
@@ -2233,6 +2314,24 @@ impl Router {
             return nav;
         }
         timer.stage("nav-none");
+        // 1b) Lệnh stk không prefix ("stk", "stk dis 12",
+        // "stk dis muc 1") — chạy y như /stk. Token đầu phải đúng
+        // là "stk" (không phân biệt hoa/thường).
+        if let Some(stk_args) = Self::bare_stk_args(text) {
+            let cfg = self.effective_config().await;
+            return self
+                .run_stk(
+                    thread_id,
+                    is_group,
+                    uid_from,
+                    event_fields.quoted.as_ref(),
+                    &stk_args,
+                    event_fields.msg_id.as_deref(),
+                    event_fields.cli_msg_id.as_deref(),
+                    &cfg,
+                )
+                .await;
+        }
         // 2) Nước đi game bằng tin nhắn thường.
         let Some(game) = Self::active_game_for_message(thread_id, uid_from, text) else {
             return Reply::None;
@@ -2260,6 +2359,19 @@ impl Router {
             "sam" => cmd_reply_to_reply(commands::fun::sam(&ctx).await),
             _ => cmd_reply_to_reply(commands::fun::tlmn(&ctx).await),
         }
+    }
+
+    /// Tin thường có phải lệnh stk không prefix ("stk", "stk dis 12",
+    /// "stk dis muc 1")? Trả args sau từ "stk" (rỗng = bảng mục).
+    /// Chỉ khớp khi token đầu đúng là "stk" — không chạm nước đi
+    /// game (số ô Caro, từ Nối Từ, mã lá bài) hay điều hướng nhạc.
+    fn bare_stk_args(text: &str) -> Option<Vec<String>> {
+        let mut parts = text.split_whitespace();
+        let first = parts.next()?;
+        if !first.eq_ignore_ascii_case("stk") {
+            return None;
+        }
+        Some(parts.map(|s| s.to_string()).collect())
     }
 
     /// Tin nhắn thường có phải nước đi của 1 ván game đang active không.
@@ -3065,12 +3177,22 @@ impl Router {
                     }
                     return Reply::Text(text);
                 }
-                AutoStep::SendStkMenu { text, menu_url } => {
-                    return self.send_stk_menu(text, &menu_url, &cfg.prefix).await;
+                AutoStep::SendStkCategoryTable => {
+                    // Đường dự phòng (nhánh "stk" đã chặn 2 variant này
+                    // trước): gửi bảng mục không kèm mention (không có uid).
+                    return self.send_stk_category_table(thread_id, "").await;
+                }
+                AutoStep::SendStkCategoryDetail {
+                    category_id,
+                    page,
+                } => {
+                    return self
+                        .send_stk_category_detail(thread_id, category_id, page)
+                        .await;
                 }
                 AutoStep::ProcessStk { decoration_id } => {
                     return self
-                        .process_stk(thread_id, is_group, "", None, decoration_id)
+                        .process_stk(thread_id, is_group, "", None, decoration_id, None, None)
                         .await;
                 }
             }
@@ -3118,8 +3240,60 @@ impl Router {
         Ok((bytes, content_type))
     }
 
-    /// Ghép khung Discord vào ảnh/sticker được reply (hoặc avatar người gửi)
-    /// rồi upload & gửi custom sticker WebP lên Zalo (/stk <1-200>).
+    /// Chạy 1 lệnh stk — dùng chung cho đường "/stk" (có prefix) và
+    /// tin thường "stk ..." (không prefix, qua `handle_plain_message`).
+    async fn run_stk(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        quoted: Option<&commands::QuotedMedia>,
+        args: &[String],
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
+        cfg: &Config,
+    ) -> Reply {
+        let step = commands::autocmds::stk_plan(args, &cfg.prefix);
+        match step {
+            commands::autocmds::AutoStep::ProcessStk { decoration_id } => {
+                self.process_stk(
+                    thread_id,
+                    is_group,
+                    uid_from,
+                    quoted,
+                    decoration_id,
+                    msg_id,
+                    cli_msg_id,
+                )
+                .await
+            }
+            commands::autocmds::AutoStep::SendStkCategoryTable => {
+                self.send_stk_category_table(thread_id, uid_from).await
+            }
+            commands::autocmds::AutoStep::SendStkCategoryDetail {
+                category_id,
+                page,
+            } => {
+                self.send_stk_category_detail(thread_id, category_id, page)
+                    .await
+            }
+            other => {
+                self.apply_auto_step(thread_id, is_group, other, cfg)
+                    .await
+            }
+        }
+    }
+
+    /// Ghép khung Discord vào ảnh/sticker được reply (hoặc avatar người
+    /// gửi) rồi upload & gửi custom sticker WebP lên Zalo (/stk <1-200>).
+    ///
+    /// Viết lại GỌN theo code Python gốc của user (`handle_stk_dis` +
+    /// `process_discord_decor`): reaction ⏳ ngay → lấy URL media từ
+    /// tin reply (không có thì avatar người gọi) → 404 thì fallback
+    /// avatar → ghép khung (khung APNG động giữ nguyên animation,
+    /// nền trong suốt) → upload lấy `fileUrl` gốc + watermark →
+    /// `sendCustomSticker` (animation = static, 512x512) → reply
+    /// SUCCESS (xanh đậm gạch chân) + reaction ✅. Lỗi báo rõ về nhóm.
     async fn process_stk(
         &self,
         thread_id: &str,
@@ -3127,42 +3301,50 @@ impl Router {
         uid_from: &str,
         quoted: Option<&commands::QuotedMedia>,
         decoration_id: u32,
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
     ) -> Reply {
         let Some(bot) = self.bot.lock().await.clone() else {
             return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
+        };
+        let Some(decor) = commands::autocmds::stk_decoration(decoration_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy khung #{decoration_id}."));
         };
         let Some(frame_url) = commands::autocmds::stk_frame_url(decoration_id) else {
             return Reply::Text(format!("❌ Không tìm thấy khung #{decoration_id}."));
         };
 
-        // Nguồn media: đúng thứ tự JS `getQuotedMediaUrl` (webpUrl →
-        // video → image → file — `url_for_sticker` đã khớp thứ tự này).
-        // Bản cũ tự viết lại thứ tự khác (webp → image → thumb → file):
-        // reply video bị bỏ qua rồi lặng lẽ ghép avatar thay cho video.
+        // Reaction ⏳ ngay như Python (best-effort, không có msg id thì thôi).
+        if let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) {
+            let _ = bot.add_reaction("⏳", mid, cid, thread_id, is_group).await;
+        }
+
+        // Nguồn media: đúng thứ tự Python `extract_media_url_from_quote`
+        // (webp → video → image → file — `url_for_sticker` đã khớp).
         let quoted_url = quoted
             .and_then(|q| q.url_for_sticker())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let mut source_url = quoted_url.clone();
-
+        let mut using_avatar = false;
         if source_url.is_none() && !uid_from.is_empty() {
             let (_, avatar, _) = self.requester_profile(uid_from).await;
             if !avatar.trim().is_empty() {
                 source_url = Some(avatar);
+                using_avatar = true;
             }
         }
-
         let Some(source_url) = source_url else {
             return Reply::Text(
-                "❌ Không tìm thấy ảnh hoặc avatar để ghép khung. Hãy reply vào ảnh/sticker rồi gõ /stk <1-200>."
+                "⚠️ Không tìm thấy ảnh hoặc sticker trong tin nhắn được reply!\n👉 Hãy Reply vào ảnh/sticker của bạn rồi gõ: /stk <1-200>."
                     .to_string(),
             );
         };
 
-        // Tải ảnh gốc + khung SONG SONG (trước đây tuần tự 15s+15s).
+        // Tải ảnh gốc + khung SONG SONG (timeout 10s như Python).
         // Ảnh được reply hết hạn/không còn (HTTP 404) thì fallback sang
-        // avatar người gọi như JS `processWithAvatarFallback` (trước đây
-        // lỗi 404 là dừng luôn dù avatar vẫn lấy được).
+        // avatar người gọi như Python (trước đây lỗi 404 là dừng luôn
+        // dù avatar vẫn lấy được).
         let mut timer = DispatchTimer::new(&format!("stk#{decoration_id}"), thread_id);
         let source_fut = async {
             match self.download_stk_source(&bot, &source_url).await {
@@ -3187,29 +3369,31 @@ impl Router {
                 }
             }
         };
-        let frame_fut = async {
-            match self
-                .http
-                .get(&frame_url)
-                .timeout(Duration::from_secs(15))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(b) => Ok(b.to_vec()),
-                    Err(e) => Err(format!("Đọc khung #{decoration_id} lỗi: {e}")),
-                },
-                Ok(resp) => Err(format!(
-                    "Tải khung #{decoration_id} lỗi HTTP {}.",
-                    resp.status()
-                )),
-                Err(e) => Err(format!("Tải khung #{decoration_id} lỗi: {e}")),
-            }
-        };
+        // Khung Discord lưu LOCAL (quyết định user 2026-11-27 ~07:52:
+        // tải 1 lần rồi dùng lại — xem `fetch_decor_frame_bytes`).
+        // Giữ `decor_dir` sống qua `join!` (mượn tạm sẽ bị drop).
+        let decor_dir = decor_cache_dir();
+        let decor_file = decor.file.to_string();
+        let frame_fut = fetch_decor_frame_bytes(
+            &self.http,
+            &decor_dir,
+            &decor_file,
+            &frame_url,
+            decoration_id,
+        );
         let (source_bytes, frame_bytes) = tokio::join!(source_fut, frame_fut);
-        let (source_bytes, source_content_type) = match source_bytes {
+        let (source_bytes, _source_content_type) = match source_bytes {
             Ok(v) => v,
-            Err(e) => return Reply::Text(format!("❌ {e}")),
+            Err(e) => {
+                // Hết hạn mà avatar cũng không lấy được → báo rõ như Python.
+                if is_stk_not_found_error(&e) && !using_avatar {
+                    return Reply::Text(
+                        "⚠️ Ảnh/Sticker này đã hết hạn lưu trữ trên máy chủ Zalo (404 Not Found do cache đã bị xóa).\n👉 Vui lòng gửi lại ảnh mới vào nhóm rồi Reply lại để tạo khung!"
+                            .to_string(),
+                    );
+                }
+                return Reply::Text(format!("❌ {e}"));
+            }
         };
         let frame_bytes = match frame_bytes {
             Ok(b) => b,
@@ -3217,83 +3401,27 @@ impl Router {
         };
         timer.stage("fetch");
 
-        // Chọn đường ghép như JS `processDiscordSticker`: nguồn tĩnh
-        // (PNG/JPG) + khung tĩnh (PNG) → đường tĩnh nhanh; nguồn/khung
-        // động (GIF/WebP động/video) → FFmpeg `createWebp`. Bản cũ chỉ
-        // có đường tĩnh nên reply video/sticker động là lỗi decode —
-        // 1 nhánh của /stk "không tạo được khung".
-        let source_ext = media::sticker_composite::source_extension(
-            &source_url,
-            &source_content_type,
-            &source_bytes,
-        );
-        if source_ext == ".bin" {
-            return Reply::Text(
-                "❌ Không nhận diện được định dạng ảnh/video. Hãy gửi PNG, JPG, GIF, WebP, MP4 hoặc MOV."
-                    .to_string(),
-            );
-        }
-        let frame_ext = media::sticker_composite::source_extension("", "", &frame_bytes);
-        let source_animated =
-            media::sticker_composite::is_animated_buffer(&source_bytes, source_ext);
-        let frame_animated = media::sticker_composite::is_animated_buffer(&frame_bytes, frame_ext);
-        let static_fast_path = matches!(source_ext, ".png" | ".jpg")
-            && !source_animated
-            && frame_ext == ".png"
-            && !frame_animated;
-
-        // FFmpeg cần file nguồn/khung trên đĩa — ghi file tạm trước rồi
-        // mới vào spawn_blocking (cả 2 đường đều chạy trong đó để không
-        // chặn đường trả lời).
+        // Ghi file tạm cho nguồn (chỉ dùng khi nguồn là video: ffmpeg
+        // lấy 1 frame) rồi ghép trong spawn_blocking để không chặn
+        // đường trả lời (Python chạy trong daemon thread).
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let source_ext_no_dot = source_ext.trim_start_matches('.');
         let source_path =
-            std::env::temp_dir().join(format!("jt-stk-src-{decoration_id}-{ts}.{source_ext_no_dot}"));
-        let frame_path =
-            std::env::temp_dir().join(format!("jt-stk-frame-{decoration_id}-{ts}.png"));
+            std::env::temp_dir().join(format!("jt-stk-src-{decoration_id}-{ts}.bin"));
         if let Err(e) = std::fs::write(&source_path, &source_bytes) {
             return Reply::Text(format!("❌ Ghi file ảnh gốc lỗi: {e}"));
         }
-        if let Err(e) = std::fs::write(&frame_path, &frame_bytes) {
-            return Reply::Text(format!("❌ Ghi file khung lỗi: {e}"));
-        }
         schedule_cleanup(source_path.clone());
-        schedule_cleanup(frame_path.clone());
 
         let composited = match tokio::task::spawn_blocking(move || {
-            if static_fast_path {
-                match media::sticker_composite::compose_static_sticker_profiles(
-                    &source_bytes,
-                    &frame_bytes,
-                    &media::sticker_composite::ComposeOptions::default(),
-                ) {
-                    // Đường tĩnh nén không xuống dưới giới hạn → FFmpeg
-                    // thử thang profile thấp dần (như JS `createStaticRust`
-                    // trả null → `createWebp`).
-                    Ok(c) => Ok(c),
-                    Err(media::sticker_composite::StickerCompositeError::OutputTooLarge {
-                        ..
-                    }) => media::sticker_composite::compose_via_ffmpeg(
-                        &source_path,
-                        source_ext,
-                        source_animated,
-                        &frame_path,
-                        frame_animated,
-                    ),
-                    Err(e) => Err(e),
-                }
-            } else {
-                media::sticker_composite::compose_via_ffmpeg(
-                    &source_path,
-                    source_ext,
-                    source_animated,
-                    &frame_path,
-                    frame_animated,
-                )
-            }
+            media::sticker_composite::compose_sticker(
+                &source_bytes,
+                &frame_bytes,
+                decoration_id,
+                Some(&source_path),
+            )
         })
         .await
         {
@@ -3331,11 +3459,17 @@ impl Router {
             Err(_) => return Reply::Text("❌ Upload sticker quá 30 giây.".to_string()),
         };
         timer.stage("upload");
-        let Some(cdn_url) = zalo::client::pick_sticker_cdn_url(&uploaded) else {
+        // Python dùng thẳng fileUrl gốc + watermark (KHÔNG lấy biến thể
+        // normalUrl/hdUrl đã qua xử lý — đó là nguồn gốc nền trắng và
+        // mất animation ở bản cũ).
+        let Some(file_url) = zalo::client::pick_sticker_original_url(&uploaded) else {
             return Reply::Text("❌ Server không trả về URL sticker sau khi upload.".to_string());
         };
-        let sticker_url = zalo::client::build_sticker_url(&cdn_url, true);
-        eprintln!("[stk] cdn_url={cdn_url} -> sticker_url={sticker_url}");
+        let sticker_url = format!(
+            "{}{}",
+            file_url,
+            media::sticker_composite::STK_WATERMARK
+        );
         match tokio::time::timeout(
             Duration::from_secs(30),
             bot.send_custom_sticker_url(
@@ -3344,8 +3478,8 @@ impl Router {
                 thread_id,
                 is_group,
                 None,
-                composited.width as i64,
-                composited.height as i64,
+                512,
+                512,
                 0,
             ),
         )
@@ -3356,7 +3490,45 @@ impl Router {
             Err(_) => return Reply::Text("❌ Gửi sticker quá 30 giây.".to_string()),
         }
         timer.stage("send");
-        Reply::None
+
+        // Báo SUCCESS như Python: "@tag\nSUCCESS\nĐã thêm khung Discord
+        // [Tên - tên Việt]", SUCCESS tô xanh đậm gạch chân. Reaction ✅
+        // trước khi báo như Python.
+        if let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) {
+            let _ = bot.add_reaction("✅", mid, cid, thread_id, is_group).await;
+        }
+        let (name_opt, _, _) = self.requester_profile(uid_from).await;
+        let name = name_opt
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "Bạn".to_string());
+        let tag = format!("@{name}");
+        let decor_display = if decor.vi.is_empty() {
+            decor.name.to_string()
+        } else {
+            format!("{} - {}", decor.name, decor.vi)
+        };
+        let succ_text = format!("{tag}\nSUCCESS\nĐã thêm khung Discord [{decor_display}]");
+        let off_success = tag.encode_utf16().count() + 1; // sau "@tag\n"
+        let style_json = serde_json::json!({
+            "styles": [{ "start": off_success, "len": 7, "st": "c_15a85f,b,u" }],
+            "ver": 0,
+        })
+        .to_string();
+        let mention = zalo::SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        };
+        match bot
+            .send_styled_text(thread_id, &succ_text, &[mention.clone()], &style_json, is_group)
+            .await
+        {
+            Ok(_) => Reply::None,
+            Err(_) => Reply::TextWithMentions {
+                text: succ_text,
+                mentions: vec![mention],
+            },
+        }
     }
 
     /// Dừng job spam đang chạy của nhóm (JS: /spam off).
@@ -3709,39 +3881,204 @@ impl Router {
         Ok(picked)
     }
 
-    /// Tải ảnh menu khung Discord (GitHub raw) về file tạm rồi gửi kèm
-    /// text — port `sendMenu` trong core/stk/command.js. Lỗi tải →
-    /// text lỗi đúng JS (kèm hướng dẫn).
-    async fn send_stk_menu(&self, text: String, menu_url: &str, prefix: &str) -> Reply {
-        let err_text = |e: &str| {
-            Reply::Text(commands::autocmds::stk_menu_error_text(prefix, e))
-        };
-        let resp = match self
-            .http
-            .get(menu_url)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
+    /// Spec thẻ Canvas bảng mục /stk (10 mục thật) — router dựng từ
+    /// `STK_CATEGORIES` + tên khung ví dụ thật trong catalog.
+    fn stk_categories_spec() -> serde_json::Value {
+        let cats: Vec<serde_json::Value> = commands::autocmds::STK_CATEGORIES
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.id,
+                    "name": c.name,
+                    "first": c.first_frame,
+                    "last": c.last_frame,
+                    "examples": commands::autocmds::stk_category_examples(c.id),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "type": "stk-categories",
+            "totalFrames": commands::autocmds::STK_TOTAL_FRAMES,
+            "categories": cats,
+            "footerLeft": "Xem chi tiết mục: stk dis muc <1-10> (Ví dụ: stk dis muc 1)",
+            "footerRight": "Ghép khung: stk dis <1-200> (Ví dụ: stk dis 1)",
+        })
+    }
+
+    /// Gửi bảng mục khung Discord: thẻ Canvas Aurora (lưới 3 cột, 10
+    /// mục thật) + text đúng mẫu user chốt 2026-11-27 ~09:18 (kèm
+    /// @mention người gọi). Thay ảnh menu.jpg cũ.
+    async fn send_stk_category_table(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+    ) -> Reply {
+        let mut timer = DispatchTimer::new("stk-table", thread_id);
+        let spec = Self::stk_categories_spec();
+        let path = match Self::render_png_to_temp(
+            format!("jt-stk-cats-{}.png", _now_ms()),
+            spec,
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(e) => return err_text(&e.to_string()),
+            Ok(p) => p,
+            Err(e) => return Reply::Text(format!("❌ Vẽ bảng mục khung lỗi: {e}")),
         };
-        match resp.bytes().await {
-            Ok(bytes) if !bytes.is_empty() => {
-                let path = std::env::temp_dir().join(format!(
-                    "jt-stk-menu-{}.jpg",
-                    _now_ms()
-                ));
-                match std::fs::write(&path, &bytes) {
-                    Ok(()) => {
-                        schedule_cleanup(path.clone());
-                        Reply::Attachment { text, file: path }
-                    }
-                    Err(e) => err_text(&e.to_string()),
+        schedule_cleanup(path.clone());
+        timer.stage("render");
+        let (name_opt, _, _) = self.requester_profile(uid_from).await;
+        let name = name_opt
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| {
+                if uid_from.trim().is_empty() {
+                    "Bạn".to_string()
+                } else {
+                    uid_from.to_string()
                 }
+            });
+        let tag = format!("@{name}");
+        let text = commands::autocmds::stk_category_table_text(&tag);
+        // Không có uid người gọi (đường dự phòng qua apply_auto_step)
+        // thì gửi thẻ không kèm mention thay vì mention rỗng.
+        if uid_from.trim().is_empty() {
+            return Reply::Attachment { text, file: path };
+        }
+        let mention = zalo::SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        };
+        Reply::AttachmentWithMentions {
+            text,
+            file: path,
+            mentions: vec![mention],
+        }
+    }
+
+    /// Gửi chi tiết 1 mục khung Discord: tải ảnh xem trước THẬT của
+    /// từng khung trong mục (local cache trước, tải 1 lần rồi dùng lại
+    /// — dùng chung `fetch_decor_frame_bytes` với /stk ghép khung),
+    /// lấy frame đầu APNG làm ảnh xem trước, vẽ thẻ Canvas Aurora
+    /// (lưới 5×4, mỗi trang 20 khung) rồi gửi kèm caption ngắn.
+    /// Khung nào tải/decode lỗi thì ô đó chỉ hiện số (không bịa ảnh);
+    /// tất cả đều lỗi → báo text rõ.
+    async fn send_stk_category_detail(
+        &self,
+        thread_id: &str,
+        category_id: u32,
+        page: u32,
+    ) -> Reply {
+        let Some(cat) = commands::autocmds::stk_category(category_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy mục #{category_id}."));
+        };
+        let frames = commands::autocmds::stk_frames_in_category(category_id);
+        let per_page = 20usize;
+        let total_pages = ((frames.len() + per_page - 1) / per_page).max(1);
+        let page = (page as usize).clamp(1, total_pages);
+        let start = (page - 1) * per_page;
+        let page_frames: Vec<&commands::autocmds::StkDecoration> =
+            frames.iter().skip(start).take(per_page).copied().collect();
+        let mut timer = DispatchTimer::new(&format!("stk-muc{category_id}"), thread_id);
+        // Tải song song các khung trong trang (cache local trước).
+        let decor_dir = decor_cache_dir();
+        let mut set = tokio::task::JoinSet::new();
+        for d in &page_frames {
+            let http = self.http.clone();
+            let dir = decor_dir.clone();
+            let file = d.file.to_string();
+            let url = commands::autocmds::stk_frame_url(d.id).unwrap_or_default();
+            let id = d.id;
+            set.spawn(async move {
+                (
+                    id,
+                    fetch_decor_frame_bytes(&http, &dir, &file, &url, id).await,
+                )
+            });
+        }
+        let mut by_id: std::collections::HashMap<u32, Vec<u8>> =
+            std::collections::HashMap::new();
+        while let Some(r) = set.join_next().await {
+            if let Ok((id, Ok(bytes))) = r {
+                by_id.insert(id, bytes);
             }
-            Ok(_) => err_text("ảnh menu rỗng"),
-            Err(e) => err_text(&e.to_string()),
+        }
+        timer.stage("fetch");
+        // Decode frame đầu từng khung (spawn_blocking) → file PNG tạm.
+        let ts = _now_ms();
+        let previews: Vec<(u32, String)> =
+            match tokio::task::spawn_blocking(move || {
+                let mut out: Vec<(u32, String)> = Vec::new();
+                for (id, bytes) in by_id {
+                    let Ok(png) = media::sticker_composite::first_frame_png(&bytes) else {
+                        continue;
+                    };
+                    let path = std::env::temp_dir()
+                        .join(format!("jt-stk-prev-{id}-{ts}.png"));
+                    if std::fs::write(&path, &png).is_ok() {
+                        schedule_cleanup(path.clone());
+                        out.push((id, path.to_string_lossy().to_string()));
+                    }
+                }
+                out
+            })
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return Reply::Text(format!("❌ Lỗi xử lý ảnh xem trước: {e}"));
+                }
+            };
+        if previews.is_empty() {
+            return Reply::Text(format!(
+                "❌ Không tải được ảnh khung nào của mục #{category_id} ({}). Thử lại sau ít phút.",
+                cat.name
+            ));
+        }
+        let preview_map: std::collections::HashMap<u32, String> =
+            previews.into_iter().collect();
+        timer.stage("preview");
+        let frames_json: Vec<serde_json::Value> = page_frames
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "name": d.vi,
+                    "previewPath": preview_map.get(&d.id).cloned().unwrap_or_default(),
+                })
+            })
+            .collect();
+        let spec = serde_json::json!({
+            "type": "stk-category",
+            "categoryId": cat.id,
+            "categoryName": cat.name,
+            "first": cat.first_frame,
+            "last": cat.last_frame,
+            "page": page,
+            "totalPages": total_pages,
+            "frames": frames_json,
+            "footerLeft": "Ghép khung: stk dis <số> (Ví dụ: stk dis 1)",
+            "footerRight": "Xem các mục khác: stk dis",
+        });
+        let path = match Self::render_png_to_temp(
+            format!("jt-stk-muc{category_id}-{ts}.png",),
+            spec,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                return Reply::Text(format!("❌ Vẽ chi tiết mục #{category_id} lỗi: {e}"));
+            }
+        };
+        schedule_cleanup(path.clone());
+        timer.stage("render");
+        let caption = format!(
+            "🌸 Mục {}: {} — khung #{}–#{} • Gõ stk dis <số> để ghép vào avatar",
+            cat.id, cat.name, cat.first_frame, cat.last_frame
+        );
+        Reply::Attachment {
+            text: caption,
+            file: path,
         }
     }
 
@@ -6510,6 +6847,154 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Bytes PNG giả (magic PNG + đủ lớn) để test cache khung local —
+    /// chỉ cần qua được `is_valid_decor_bytes`, không cần ảnh thật.
+    fn fake_decor_png_bytes() -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.extend(std::iter::repeat(0xAB).take(200));
+        v
+    }
+
+    /// Server HTTP giả: trả `body` cho mọi request, đếm số request.
+    fn spawn_counting_png_server(
+        body: Vec<u8>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+        let addr = listener.local_addr().expect("addr");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/frame.png"), hits)
+    }
+
+    /// Khung local: lần 1 tải từ "GitHub" (server giả) và lưu file xuống
+    /// data/discord_decor; lần 2 đọc từ ổ cứng, không gọi mạng nữa.
+    #[tokio::test]
+    async fn decor_frame_fetch_download_once_then_reads_local() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-decor-once-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let png = fake_decor_png_bytes();
+        let (url, hits) = spawn_counting_png_server(png.clone());
+        let http = reqwest::Client::new();
+        let b1 = fetch_decor_frame_bytes(&http, &dir, "12_test.png", &url, 12)
+            .await
+            .expect("lần 1 phải tải được khung");
+        assert_eq!(b1, png);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            dir.join("12_test.png").exists(),
+            "lần 1 phải lưu file khung xuống ổ cứng"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("12_test.png")).expect("đọc file khung đã lưu"),
+            png
+        );
+        let b2 = fetch_decor_frame_bytes(&http, &dir, "12_test.png", &url, 12)
+            .await
+            .expect("lần 2 phải đọc được từ ổ cứng");
+        assert_eq!(b2, png);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "lần 2 không được gọi mạng nữa"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// File local hỏng → tải lại từ GitHub và ghi đè bằng file tốt.
+    #[tokio::test]
+    async fn decor_frame_fetch_corrupt_local_redownloads() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-decor-hong-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục test");
+        std::fs::write(dir.join("12_test.png"), b"du lieu hong").expect("ghi file hỏng");
+        let png = fake_decor_png_bytes();
+        let (url, hits) = spawn_counting_png_server(png.clone());
+        let http = reqwest::Client::new();
+        let got = fetch_decor_frame_bytes(&http, &dir, "12_test.png", &url, 12)
+            .await
+            .expect("file hỏng phải tải lại được");
+        assert_eq!(got, png);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read(dir.join("12_test.png")).expect("đọc file sau khi tải lại"),
+            png,
+            "file hỏng phải được ghi đè bằng file tốt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tải lỗi (không có server) → báo lỗi rõ, không tạo file rỗng.
+    #[tokio::test]
+    async fn decor_frame_fetch_download_failure_reports_clear_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-decor-loi-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let http = reqwest::Client::new();
+        let err = fetch_decor_frame_bytes(&http, &dir, "99_test.png", "http://127.0.0.1:9/x.png", 99)
+            .await
+            .expect_err("tải lỗi phải trả Err");
+        assert!(
+            err.contains("Tải khung #99"),
+            "lỗi phải nêu rõ khung nào: {err}"
+        );
+        assert!(!dir.join("99_test.png").exists(), "tải lỗi không được tạo file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Helper lưu/đọc local: roundtrip đúng bytes, không còn file .tmp,
+    /// file hỏng và file chưa có đều trả None để caller tải lại.
+    #[test]
+    fn decor_local_cache_roundtrip_and_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-decor-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let png = fake_decor_png_bytes();
+        save_local_decor_frame(&dir, "1_a.png", &png);
+        assert_eq!(
+            read_local_decor_frame(&dir, "1_a.png").expect("đọc lại file vừa lưu"),
+            png
+        );
+        assert!(
+            !dir.join(".1_a.png.tmp").exists(),
+            "lưu xong không được còn file tạm"
+        );
+        std::fs::write(dir.join("1_a.png"), b"hong").expect("ghi đè file hỏng");
+        assert!(
+            read_local_decor_frame(&dir, "1_a.png").is_none(),
+            "file hỏng phải trả None để tải lại"
+        );
+        assert!(read_local_decor_frame(&dir, "chua-co.png").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Lưới /scl: spec builder lấy đúng 9 bài đầu, kèm thumbnailPath
     /// khi có ảnh, bỏ qua khi thiếu (renderer vẽ cover fallback); và
     /// render_png với spec đó phải ra PNG thật (không fallback text).
@@ -7141,6 +7626,149 @@ mod tests {
         assert!(!is_stk_not_found_error("Tải ảnh gốc lỗi HTTP 500."));
         assert!(!is_stk_not_found_error("timeout"));
         assert!(!is_stk_not_found_error(""));
+    }
+
+    /// Đọc kích thước PNG từ chunk IHDR (không cần crate image).
+    fn png_dims(bytes: &[u8]) -> (u32, u32) {
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']), "phải là PNG");
+        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        (w, h)
+    }
+
+    fn router_bat_san(dir_name: &str) -> (Router, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "{dir_name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        (Router::new(config::Config::default(), store), dir)
+    }
+
+    async fn bat_bot(router: &Router) {
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi cờ bật");
+    }
+
+    #[tokio::test]
+    async fn stk_bang_muc_tra_card_va_text_dung_mau() {
+        // /stk → thẻ Canvas bảng mục (10 mục thật) + text đúng mẫu
+        // user chốt 09:18 (số theo thực tế, kèm @mention người gọi).
+        // Không chạm mạng: chỉ render local.
+        let (router, _dir) = router_bat_san("jt-router-stk-table");
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        let r = router.handle_command("g1", true, "u1", "/stk", &fields).await;
+        match r {
+            Reply::AttachmentWithMentions {
+                text,
+                file,
+                mentions,
+            } => {
+                assert!(text.starts_with(
+                    "@u1 ✨ BẢNG MỤC KHUNG AVATAR DISCORD (200 KHUNG) ✨"
+                ));
+                assert!(text.contains("stk dis muc <1-10>"));
+                assert!(text.contains("stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)"));
+                assert!(text.contains("stk dis <số_khung> (Ví dụ: stk dis 1)"));
+                assert!(!text.contains("708") && !text.contains("1-36"));
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].uid, "u1");
+                assert_eq!(mentions[0].pos, 0);
+                let bytes = std::fs::read(&file).expect("đọc file thẻ");
+                assert_eq!(png_dims(&bytes), (750, 506));
+            }
+            other => panic!("mong AttachmentWithMentions, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stk_chi_tiet_muc_dung_anh_xem_truoc_that() {
+        // Chuẩn bị 20 file khung (PNG thật — vẽ bằng chính renderer
+        // Canvas) vào thư mục cache tạm, trỏ JT_STK_DECOR_DIR tới đó:
+        // chi tiết mục 1 phải ra thẻ Attachment 750x878 mà không
+        // chạm mạng; caption đúng tên mục + khoảng khung.
+        let (router, dir) = router_bat_san("jt-router-stk-muc1");
+        bat_bot(&router).await;
+        let decor_dir = dir.join("discord_decor");
+        let _ = std::fs::create_dir_all(&decor_dir);
+        let png = canvas::render_png(&serde_json::json!({
+            "type": "stk-categories", "totalFrames": 200,
+            "categories": [{"id": 1, "name": "Anime & Biểu Cảm", "first": 1, "last": 20, "examples": "x"}],
+            "footerLeft": "a", "footerRight": "b"
+        }))
+        .expect("render PNG mẫu");
+        assert!(png.len() > 100);
+        for id in 1..=20u32 {
+            let d = commands::autocmds::stk_decoration(id).unwrap();
+            std::fs::write(decor_dir.join(d.file), &png).expect("ghi khung mẫu");
+        }
+        std::env::set_var("JT_STK_DECOR_DIR", &decor_dir);
+        let fields = commands::EventFields::default();
+        let r = router
+            .handle_command("g1", true, "u1", "/stk dis muc 1", &fields)
+            .await;
+        std::env::remove_var("JT_STK_DECOR_DIR");
+        match r {
+            Reply::Attachment { text, file } => {
+                assert!(text.contains("Mục 1: Anime & Biểu Cảm"), "got: {text}");
+                assert!(text.contains("khung #1–#20"));
+                let bytes = std::fs::read(&file).expect("đọc file thẻ");
+                assert_eq!(png_dims(&bytes), (750, 878));
+            }
+            other => panic!("mong Attachment chi tiết mục, got {other:?}"),
+        }
+        // Mục không tồn tại → text lỗi, không chạm mạng.
+        let r = router
+            .handle_command("g1", true, "u1", "/stk dis muc 99", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("Mục #99 không tồn tại")),
+            "got: {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stk_khong_prefix_chay_nhu_co_prefix() {
+        // Tin thường "stk ..." (không dấu /) chạy y như /stk; token
+        // đầu khác "stk" thì không chạm đường stk.
+        assert_eq!(Router::bare_stk_args("stk"), Some(vec![]));
+        assert_eq!(
+            Router::bare_stk_args("STK dis muc 1"),
+            Some(vec!["dis".to_string(), "muc".to_string(), "1".to_string()])
+        );
+        assert_eq!(Router::bare_stk_args("stkfoo"), None);
+        assert_eq!(Router::bare_stk_args("hello"), None);
+        assert_eq!(Router::bare_stk_args(""), None);
+
+        let (router, _dir) = router_bat_san("jt-router-stk-plain");
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        let r = router
+            .handle_plain_message("g1", true, "u1", "stk", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::AttachmentWithMentions { .. }),
+            "tin 'stk' trần phải ra bảng mục, got: {r:?}"
+        );
+        let r = router
+            .handle_plain_message("g1", true, "u1", "stk dis muc 99", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("Mục #99 không tồn tại")),
+            "got: {r:?}"
+        );
+        let r = router
+            .handle_plain_message("g1", true, "u1", "stkfoo", &fields)
+            .await;
+        assert!(matches!(r, Reply::None), "got: {r:?}");
     }
 
     #[tokio::test]

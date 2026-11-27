@@ -146,6 +146,30 @@ pub struct EventFields {
     pub mentions: Vec<Mention>,
     pub quoted: Option<QuotedMedia>,
     pub quoted_uid: Option<String>,
+    /// msgId của chính tin nhắn lệnh (để react ⏳/✅ như Python).
+    pub msg_id: Option<String>,
+    /// cliMsgId của chính tin nhắn lệnh.
+    pub cli_msg_id: Option<String>,
+}
+
+/// Lấy id tin nhắn (chuỗi hoặc số, bỏ "" và "0") từ 1 field của event.
+fn event_msg_id(event: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let v = event.pointer(&format!("/data/{key}")).or_else(|| event.get(*key))?;
+        match v {
+            Value::String(s) if !s.trim().is_empty() && s.trim() != "0" => {
+                return Some(s.trim().to_string());
+            }
+            Value::Number(n) => {
+                let n = n.as_u64()?;
+                if n != 0 {
+                    return Some(n.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_http_url(s: &str) -> bool {
@@ -546,6 +570,8 @@ pub fn parse_event_fields(event: &Value, text: &str) -> EventFields {
         mentions: parse_mentions(event, text),
         quoted: parse_quote(event),
         quoted_uid: parse_quoted_uid(event),
+        msg_id: event_msg_id(event, &["msgId"]),
+        cli_msg_id: event_msg_id(event, &["cliMsgId"]),
     }
 }
 
@@ -570,6 +596,10 @@ pub struct CmdCtx<'a> {
     pub quoted: Option<QuotedMedia>,
     /// UID người gửi tin được reply (None = không reply / không rõ).
     pub quoted_uid: Option<String>,
+    /// msgId của chính tin nhắn lệnh (để react ⏳/✅ như Python).
+    pub msg_id: Option<String>,
+    /// cliMsgId của chính tin nhắn lệnh.
+    pub cli_msg_id: Option<String>,
 }
 
 impl<'a> CmdCtx<'a> {
@@ -602,6 +632,8 @@ impl<'a> CmdCtx<'a> {
             mentions: fields.mentions,
             quoted: fields.quoted,
             quoted_uid: fields.quoted_uid,
+            msg_id: fields.msg_id,
+            cli_msg_id: fields.cli_msg_id,
         }
     }
 
@@ -610,6 +642,8 @@ impl<'a> CmdCtx<'a> {
         self.mentions = fields.mentions;
         self.quoted = fields.quoted;
         self.quoted_uid = fields.quoted_uid;
+        self.msg_id = fields.msg_id;
+        self.cli_msg_id = fields.cli_msg_id;
         self
     }
 
@@ -952,6 +986,8 @@ mod tests {
                 ..Default::default()
             }),
             quoted_uid: Some("9".into()),
+            msg_id: None,
+            cli_msg_id: None,
         };
         let ctx = CmdCtx::new(
             "t",
@@ -980,6 +1016,8 @@ mod tests {
             }],
             quoted: None,
             quoted_uid: Some("8".into()),
+            msg_id: None,
+            cli_msg_id: None,
         });
         assert_eq!(ctx2.mentions[0].name, "Bình");
         assert_eq!(ctx2.quoted_uid.as_deref(), Some("8"));

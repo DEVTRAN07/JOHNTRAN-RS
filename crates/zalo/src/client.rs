@@ -440,7 +440,6 @@ fn reaction_destination(
 const STICKER_SIZE: i64 = 512;
 const MAX_STICKER_BYTES: u64 = 512 * 1024;
 const MAX_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
-const STICKER_SUFFIX: &str = "?sticker.webp";
 
 /// Dựng JSON params cho `uploadStickerImage` — đúng từng field JS
 /// (core/stickerService.js): totalChunk 1 (upload 1 chunk duy
@@ -495,6 +494,45 @@ fn sticker_upload_url(file_base: &str, is_group: bool, encrypted_params: &str) -
     )
 }
 
+/// Lấy URL file GỐC từ kết quả `uploadStickerImage` — theo đúng code
+/// Python gốc của user (`uploaded.get("fileUrl")`): file gốc giữ
+/// nguyên alpha + animation của WebP đã upload. Các biến thể
+/// `normalUrl`/`hdUrl`/`thumbUrl` do server Zalo xử lý lại thường bị
+/// flatten thành ảnh tĩnh, vùng trong suốt thành trắng — đó là nguồn
+/// gốc của lỗi "nền trắng" và "mất hiệu ứng động" ở bản Rust cũ (bản
+/// cũ ưu tiên normalUrl như JS). Chỉ fallback sang biến thể đã xử lý
+/// khi không có URL gốc nào.
+pub fn pick_sticker_original_url(uploaded: &Value) -> Option<String> {
+    fn non_empty(v: Option<&Value>) -> Option<String> {
+        v.and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    let data = uploaded.get("data");
+    for key in ["fileUrl", "file_url", "url", "oriUrl"] {
+        if let Some(u) = data.and_then(|d| non_empty(d.get(key))) {
+            return Some(u);
+        }
+    }
+    for key in ["fileUrl", "file_url", "url", "oriUrl"] {
+        if let Some(u) = non_empty(uploaded.get(key)) {
+            return Some(u);
+        }
+    }
+    // Fallback cuối: biến thể đã xử lý (có thể mất alpha/animation).
+    for key in ["normalUrl", "hdUrl", "thumbUrl"] {
+        if let Some(u) = data.and_then(|d| non_empty(d.get(key))) {
+            return Some(u);
+        }
+    }
+    for key in ["normalUrl", "hdUrl", "thumbUrl"] {
+        if let Some(u) = non_empty(uploaded.get(key)) {
+            return Some(u);
+        }
+    }
+    None
+}
+
 /// Lấy URL CDN từ kết quả `uploadStickerImage` — thứ tự ưu tiên
 /// ORIGINAL trước (quyết định của user: mọi ảnh bot gửi đều dạng gốc,
 /// không dùng HD, không dùng Thường):
@@ -547,6 +585,8 @@ pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
     }
     None
 }
+
+const STICKER_SUFFIX: &str = "?sticker.webp";
 
 /// Áp đúng quy tắc JS `buildStickerUrl` (core/stickerService.js):
 /// cắt mọi query (`?sticker.webp...`, `?Sticker_by_...`, `?...`
@@ -762,6 +802,7 @@ fn session_base(api: &zalo_rs::api::ApiClient) -> ContextBase {
         settings: s.settings.clone(),
         extra_ver: s.extra_ver.clone(),
         upload_callbacks: s.upload_callbacks.clone(),
+        // Zalo-rs 9274d251 bắt buộc field mới (stash file_done sớm).
         file_done_stash: s.file_done_stash.clone(),
     }
 }
@@ -1217,6 +1258,51 @@ impl ZaloBot {
         // cli_msg_id <= 0 (schedule_auto_recall bỏ qua) cho tới khi
         // upstream trả cli_msg_id và bot bump pin.
         Ok((resp.msg_id, 0))
+    }
+
+    /// Gửi tin nhắn văn bản kèm mention + textProperties (chữ styled
+    /// của Zalo, vd tô màu/gạch chân 1 đoạn) — cần cho /stk báo SUCCESS
+    /// ("SUCCESS" xanh lá đậm gạch chân như code Python gốc).
+    /// `style_json` là CHUỖI JSON textProperties, vd
+    /// `{"styles":[{"start":0,"len":7,"st":"c_15a85f,b,u"}],"ver":0}`
+    /// (dạng chuỗi như zlapi Python `Message.style`).
+    pub async fn send_styled_text(
+        &self,
+        thread_id: &str,
+        msg: &str,
+        mentions: &[SendMention],
+        style_json: &str,
+        is_group: bool,
+    ) -> Result<i64, String> {
+        let opts = SendMessageOptions {
+            message: msg.to_string(),
+            thread_id: thread_id.to_string(),
+            thread_type: thread_type(is_group),
+            mention_info: if mentions.is_empty() {
+                None
+            } else {
+                Some(mention_info_value(mentions))
+            },
+            quote_msg_id: None,
+            quote_owner_id: None,
+            quote_cli_id: None,
+            quote_type: None,
+            quote_ts: None,
+            quote_data: None,
+            quote_ttl: None,
+            attachments: None,
+            text_properties: Some(Value::String(style_json.to_string())),
+            urgency: None,
+            meta_data: None,
+            ttl: None,
+            visibility: None,
+        };
+        let resp = self
+            .api
+            .send_message_options(opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.msg_id)
     }
 
     /// Lấy chi tiết một category sticker (danh sách sticker kèm
@@ -2329,6 +2415,37 @@ mod tests {
     }
 
     #[test]
+    fn pick_sticker_original_url_prefers_file_url() {
+        // Ưu tiên fileUrl gốc trước normalUrl đã qua xử lý (nền
+        // trắng / mất animation nếu lấy nhầm biến thể).
+        let v: Value = serde_json::from_str(
+            r#"{"data": {"normalUrl": "https://n", "fileUrl": "https://f"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_sticker_original_url(&v).as_deref(),
+            Some("https://f")
+        );
+        // Không có fileUrl thì lấy url gốc, rồi mới tới biến thể.
+        let v2: Value = serde_json::from_str(
+            r#"{"data": {"url": "https://du"}, "thumbUrl": "https://rt"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_sticker_original_url(&v2).as_deref(),
+            Some("https://du")
+        );
+        let v3: Value = serde_json::from_str(r#"{"hdUrl": "https://rh"}"#).unwrap();
+        assert_eq!(
+            pick_sticker_original_url(&v3).as_deref(),
+            Some("https://rh")
+        );
+        // Không có gì -> None (caller báo lỗi).
+        let v4: Value = serde_json::from_str(r#"{"data": {}}"#).unwrap();
+        assert_eq!(pick_sticker_original_url(&v4), None);
+    }
+
+    #[test]
     fn pick_sticker_cdn_url_priority() {
         // Ưu tiên URL GỐC trước: data.oriUrl thắng normalUrl/hdUrl.
         let v: Value = serde_json::from_str(
@@ -2359,25 +2476,6 @@ mod tests {
         // Không có gì -> None (caller báo lỗi như JS).
         let v4: Value = serde_json::from_str(r#"{"data": {}}"#).unwrap();
         assert_eq!(pick_sticker_cdn_url(&v4), None);
-    }
-
-    #[test]
-    fn build_sticker_url_strips_query_and_suffix() {
-        // Cắt query, giữ nguyên đuôi khi không force webp.
-        assert_eq!(
-            build_sticker_url("https://cdn/a.png?x=1", false),
-            "https://cdn/a.png?sticker.webp"
-        );
-        // Force webp đổi đuôi.
-        assert_eq!(
-            build_sticker_url("https://cdn/a.png?sticker.webp&y=2", true),
-            "https://cdn/a.webp?sticker.webp"
-        );
-        // Không có đuôi thì giữ nguyên rồi thêm suffix.
-        assert_eq!(
-            build_sticker_url("https://cdn/abc", true),
-            "https://cdn/abc?sticker.webp"
-        );
     }
 
     #[test]

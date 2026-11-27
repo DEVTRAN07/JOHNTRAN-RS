@@ -8,8 +8,8 @@ pub mod client;
 pub mod login;
 
 pub use client::{
-    build_sticker_url, expand_group_messages, is_zalo_media_url, parse_message_event,
-    parse_recall_event, pick_sticker_cdn_url, AddUserToGroupResponse, DeleteMessageResponse,
+    expand_group_messages, is_zalo_media_url, parse_message_event,
+    parse_recall_event, pick_sticker_original_url, AddUserToGroupResponse, DeleteMessageResponse,
     GetAllGroupsResponse, GetStickerCategoryDetailResponse, RecallInfo,
     RemoveUserFromGroupResponse, ScanUrlResponse, SendCardResponse, SendLinkResponse,
     SendMention, SendStickerResponse, SendVideoResponse, SendVoiceResponse, StickerEntry,
