@@ -96,8 +96,6 @@ Một workspace Cargo duy nhất. Mỗi phần là một crate riêng:
 | `crates/anti/` | 22 công tắc bảo vệ nhóm + kiểm tra tin nhắn vi phạm. |
 | `crates/games/` | Luật chơi caro, nối từ, sâm lốc, tiến lên. |
 
-Sơ đồ chi tiết xem `docs/ARCHITECTURE.md`.
-
 ## Cấu hình
 
 File `config.toml` ở gốc repo. Những mục hay sửa nhất:
@@ -129,7 +127,7 @@ File `.env.example` có đủ ví dụ. **Không commit file `.env` thật.**
 - Mặc định: file JSON `data/store.json` trên máy chạy bot.
 - Nếu có `SUPABASE_URL` + `SUPABASE_SERVICE_KEY`: bot lưu lên Supabase
   (5 bảng: `bot_threads`, `bot_users`, `bot_metrics`, `bot_stats`,
-  `bot_media_cache`). Cách tạo bảng xem `docs/SUPABASE_SETUP.md`.
+  `bot_media_cache`).
 - Ảnh nền thẻ: 3 ảnh trong `theme/`. Lựa chọn đang dùng lưu ở
   `theme/selection.json` (mặc định ngẫu nhiên).
 - Tin nhắn vừa qua: worker `message-cache` giữ tối đa 50.000 tin trong RAM
@@ -144,13 +142,7 @@ Trong nhóm, quản trị bot gõ `/update`. Bot làm 3 việc:
 3. Supervisor chạy lại bot, bot gửi tin báo kết quả về đúng nhóm đã gọi.
 
 Muốn tự cập nhật tay: `git pull` rồi `cargo build --release -p john-tran`
-rồi chạy lại. Chi tiết xem `docs/AUTO-UPDATE.md`.
-
-## Panel web
-
-Trang quản lý tĩnh ở `docs/panel.html` (mở bằng trình duyệt).
-Panel bản Rust chưa làm xong nên trang này chưa nối được với bot đang chạy.
-Khi nào xong sẽ báo sau.
+rồi chạy lại.
 
 ## Lỗi thường gặp
 
@@ -166,12 +158,6 @@ Khi nào xong sẽ báo sau.
 
 ## Tài liệu khác
 
-- `docs/ARCHITECTURE.md` — sơ đồ cấu trúc, luồng chạy, cách thêm lệnh mới.
-- `docs/ANTI_MODERATION.md` — chi tiết 22 công tắc Anti.
-- `docs/SUPABASE_SETUP.md` — nối Supabase.
-- `docs/AUTO-UPDATE.md` — tự cập nhật trên Mac/Android.
-- `docs/DATA_MODEL.md` — dữ liệu bot lưu những gì, ở đâu.
-- `docs/STK-DECORATIONS-API.md` — lệnh `/stk` ghép khung sticker.
 - `CHANGELOG.md` — thay đổi theo phiên bản.
 
 ## Tham khảo (số liệu kỹ thuật)
@@ -185,7 +171,7 @@ Khi nào xong sẽ báo sau.
   `vdgirl`, `girl`, `hon`, `adc`, `getlink`. Đang nối dần sang chạy thẳng.
 - Anti đang ở **chế độ quan sát**: trong nhóm đã `/bot on`, bật `/antilink on`
   để ghi log khi tin nhắn khớp quy tắc. Không xóa tin, gửi cảnh cáo hay kick.
-  Xem [phạm vi kiểm tra](docs/ANTI_MODERATION.md). Cache tin nhắn và lịch
+  Cache tin nhắn và lịch
   tự gửi `autosend` chưa nối vào luồng nghe tin.
 - Thư viện Zalo dùng là `zalo-rs` trên GitHub `DEVTRAN07/Zalo-rs`
   (pin `d2ba2818`), gói trong crate `crates/zalo/`.
