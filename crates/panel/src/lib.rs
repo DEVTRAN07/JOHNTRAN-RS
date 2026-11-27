@@ -82,6 +82,10 @@ pub struct RecentMessage {
     pub text: String,
     /// Epoch giây lúc nhận tin.
     pub at_secs: u64,
+    /// Tên lệnh nếu tin là lệnh (vd "menu") — điền sau khi lệnh chạy xong.
+    pub command: Option<String>,
+    /// Độ trễ xử lý lệnh đó (ms) — chỉ khi là lệnh.
+    pub latency_ms: Option<f64>,
 }
 
 /// Trạng thái dùng chung giữa vòng listen và panel HTTP.
@@ -230,10 +234,108 @@ impl PanelState {
             uid_from: uid_from.to_string(),
             text: text.chars().take(500).collect(),
             at_secs,
+            command: None,
+            latency_ms: None,
         });
         while recent.len() > MAX_RECENT_MESSAGES {
             recent.pop_front();
         }
+    }
+
+    /// Điền tên lệnh + độ trễ vào tin gần đây nhất khớp (cùng nhóm, cùng
+    /// người gửi, cùng nội dung) — listen.rs gọi sau khi lệnh chạy xong.
+    /// Tin ghi ở note_recent (lúc nhận tin) chưa biết nó có phải lệnh
+    /// không, vì lệnh chạy bất đồng bộ trong task con.
+    pub fn note_command_for_message(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+        text: &str,
+        name: &str,
+        latency_ms: f64,
+    ) {
+        if name.is_empty() {
+            return;
+        }
+        let needle: String = text.chars().take(500).collect();
+        let mut recent = self.recent.lock().unwrap();
+        if let Some(m) = recent.iter_mut().rev().find(|m| {
+            m.thread_id == thread_id && m.uid_from == uid_from && m.text == needle
+        }) {
+            m.command = Some(name.to_string());
+            m.latency_ms = Some((latency_ms * 10.0).round() / 10.0);
+        }
+    }
+
+    /// Loại tin: "command" nếu mở đầu bằng prefix lệnh, ngược lại "text".
+    fn message_kind(&self, text: &str) -> &'static str {
+        let p = if self.prefix.is_empty() {
+            "/"
+        } else {
+            self.prefix.as_str()
+        };
+        if text.starts_with(p) {
+            "command"
+        } else {
+            "text"
+        }
+    }
+
+    /// 1 tin nhắn dạng JSON đầy đủ cho khung chi tiết: ai gửi, tin gì,
+    /// ở nhóm nào, lúc nào, loại tin, tên lệnh + độ trễ nếu có.
+    /// `group_name`: tên nhóm đã tra được (None → frontend hiện group ID).
+    fn message_json(&self, m: &RecentMessage, group_name: Option<&str>) -> Value {
+        let bot_uid = self.uid.lock().unwrap().clone().unwrap_or_default();
+        let is_self = !bot_uid.is_empty() && m.uid_from == bot_uid;
+        // Tên lệnh: ưu tiên giá trị đã điền sau khi lệnh chạy xong; tin
+        // lệnh đang chạy (chưa điền) thì suy ra từ nội dung.
+        let command = m.command.clone().or_else(|| {
+            if self.message_kind(&m.text) == "command" {
+                let p = if self.prefix.is_empty() {
+                    "/"
+                } else {
+                    self.prefix.as_str()
+                };
+                m.text
+                    .strip_prefix(p)
+                    .and_then(|s| s.split_whitespace().next())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            }
+        });
+        json!({
+            "thread_id": m.thread_id,
+            "group_name": group_name,
+            "is_group": m.is_group,
+            "uid_from": m.uid_from,
+            "is_self": is_self,
+            "text": m.text,
+            "at_secs": m.at_secs,
+            "kind": self.message_kind(&m.text),
+            "command": command,
+            "latency_ms": m.latency_ms,
+        })
+    }
+
+    /// Feed tin nhắn gần đây từ TẤT CẢ nhóm (mới nhất trước) cho trang
+    /// chính — mỗi tin kèm tên nhóm (tra qua cache 60s, fallback null).
+    pub async fn recent_feed_json(&self, limit: usize) -> Value {
+        let (msgs, ids): (Vec<RecentMessage>, Vec<String>) = {
+            let recent = self.recent.lock().unwrap();
+            let msgs: Vec<RecentMessage> = recent.iter().rev().take(limit).cloned().collect();
+            let mut ids: Vec<String> = msgs.iter().map(|m| m.thread_id.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            (msgs, ids)
+        };
+        let names = self.resolve_group_names(&ids).await;
+        let feed: Vec<Value> = msgs
+            .iter()
+            .map(|m| self.message_json(m, names.get(&m.thread_id).map(|s| s.as_str())))
+            .collect();
+        json!({ "messages": feed })
     }
 
     /// Gắn bot đã login (main gọi sau khi login xong) để panel tra tên
@@ -592,6 +694,7 @@ impl PanelState {
     }
 
     /// Tin gần đây của 1 nhóm (mới nhất cuối), từ lúc bot chạy.
+    /// Mỗi tin kèm loại tin, tên lệnh + độ trễ nếu có (như feed trang chính).
     pub fn thread_messages_json(&self, thread_id: &str, limit: usize) -> Value {
         let recent = self.recent.lock().unwrap();
         let filtered: Vec<&RecentMessage> = recent
@@ -601,15 +704,7 @@ impl PanelState {
         let start = filtered.len().saturating_sub(limit);
         let msgs: Vec<Value> = filtered[start..]
             .iter()
-            .map(|m| {
-                json!({
-                    "thread_id": m.thread_id,
-                    "is_group": m.is_group,
-                    "uid_from": m.uid_from,
-                    "text": m.text,
-                    "at_secs": m.at_secs,
-                })
-            })
+            .map(|m| self.message_json(m, None))
             .collect();
         json!({ "thread_id": thread_id, "messages": msgs })
     }
@@ -930,6 +1025,55 @@ mod tests {
                 .len(),
             0
         );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn lenh_dien_vao_tin_gan_day_dung_tin() {
+        let (st, path) = state_for_test("cmdmsg");
+        st.note_recent("123456", true, "999", "/menu");
+        st.note_recent("123456", true, "999", "xin chào");
+        // Chỉ tin /menu được điền lệnh + độ trễ.
+        st.note_command_for_message("123456", "999", "/menu", "menu", 12.34);
+        let v = st.thread_messages_json("123456", 10);
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["command"], "menu");
+        assert_eq!(msgs[0]["latency_ms"], 12.3);
+        assert_eq!(msgs[0]["kind"], "command");
+        assert_eq!(msgs[1]["command"], Value::Null);
+        assert_eq!(msgs[1]["kind"], "text");
+        assert!(msgs[1]["latency_ms"].is_null());
+        // Tin khác nhóm không bị điền nhầm.
+        st.note_command_for_message("999999", "999", "/menu", "menu", 1.0);
+        let v = st.thread_messages_json("123456", 10);
+        assert_eq!(v["messages"][0]["latency_ms"], 12.3);
+        // Tên lệnh rỗng thì không điền gì.
+        st.note_command_for_message("123456", "999", "xin chào", "", 5.0);
+        let v = st.thread_messages_json("123456", 10);
+        assert!(v["messages"][1]["command"].is_null());
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn feed_moi_nhat_truoc_va_co_ten_nhom() {
+        let (st, path) = state_for_test("feed");
+        st.note_recent("111111", true, "999", "/menu");
+        st.note_recent("222222", true, "888", "chào");
+        let v = st.recent_feed_json(10).await;
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        // Mới nhất trước.
+        assert_eq!(msgs[0]["text"], "chào");
+        assert_eq!(msgs[0]["thread_id"], "222222");
+        assert_eq!(msgs[1]["text"], "/menu");
+        assert_eq!(msgs[1]["kind"], "command");
+        // Tin lệnh chưa chạy xong vẫn suy được tên lệnh từ nội dung.
+        assert_eq!(msgs[1]["command"], "menu");
+        // Không có bot login → tên nhóm null (frontend hiện group ID).
+        assert!(msgs[0]["group_name"].is_null());
+        // Giới hạn số tin.
+        let v = st.recent_feed_json(1).await;
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
         cleanup(&path);
     }
 

@@ -600,7 +600,17 @@ fn spawn_thread_worker(
                         .next()
                         .unwrap_or("")
                         .to_string();
-                    panel2.note_command(&name, started.elapsed().as_secs_f64() * 1000.0);
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    panel2.note_command(&name, elapsed_ms);
+                    // Điền tên lệnh + độ trễ vào tin vừa chạy (panel
+                    // hiển thị trong khung chi tiết trang chính).
+                    panel2.note_command_for_message(
+                        &job.thread_id,
+                        &job.uid_from,
+                        &job.text_trim,
+                        &name,
+                        elapsed_ms,
+                    );
                     // Lưới an toàn: prefix vừa đổi mà cache chưa kịp
                     // refresh → handle_command trả None, thử đường tin
                     // thường (nav/game) thay vì im lặng.

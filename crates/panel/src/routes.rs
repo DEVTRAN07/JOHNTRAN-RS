@@ -100,6 +100,15 @@ pub async fn handle_request(
                 .clamp(1, 300);
             Some(Response::json(200, state.logs_json(lines)))
         }
+        // Feed tin nhắn gần đây từ tất cả nhóm (mới nhất trước) — trang
+        // chính hiển thị mỗi tin là 1 khung chi tiết riêng.
+        ("GET", "/api/recent") => {
+            let limit = query_param(query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(30)
+                .clamp(1, 100);
+            Some(Response::json(200, state.recent_feed_json(limit).await))
+        }
         ("GET", r) if r.starts_with("/api/groups/") => {
             let id = r.trim_start_matches("/api/groups/");
             if id.contains('/') || id.is_empty() {
@@ -249,6 +258,44 @@ mod tests {
         assert!(html.contains("msg-self"), "thiếu khung tin của bot");
         assert!(html.contains("msg-other"), "thiếu khung tin của người khác");
         assert!(html.contains("msg-head"), "thiếu đầu khung (tên + giờ)");
+    }
+
+    #[tokio::test]
+    async fn trang_chinh_co_feed_tin_nhan_tung_khung() {
+        let st = state_for_test("");
+        let r = handle_request("GET", "/panel", "", None, &[], &st)
+            .await
+            .unwrap();
+        let html = String::from_utf8(r.body).unwrap();
+        // Trang chính: mỗi tin là 1 khung chi tiết riêng.
+        assert!(html.contains("msg-card"), "thiếu khung tin chi tiết trang chính");
+        assert!(html.contains("feedList"), "thiếu danh sách feed tin nhắn");
+        assert!(html.contains("/panel/api/recent"), "trang chính chưa gọi API feed");
+    }
+
+    #[tokio::test]
+    async fn api_recent_tra_feed_tung_tin_1_khung() {
+        let st = state_for_test("");
+        st.note_recent("123456", true, "999", "/menu");
+        st.note_recent("123456", true, "111", "hello");
+        st.note_command_for_message("123456", "999", "/menu", "menu", 12.34);
+        let r = handle_request("GET", "/panel/api/recent", "limit=10", None, &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        // Mới nhất trước.
+        assert_eq!(msgs[0]["text"], "hello");
+        assert_eq!(msgs[0]["kind"], "text");
+        assert_eq!(msgs[1]["text"], "/menu");
+        assert_eq!(msgs[1]["kind"], "command");
+        assert_eq!(msgs[1]["command"], "menu");
+        assert_eq!(msgs[1]["latency_ms"], 12.3);
+        // Chưa tra được tên nhóm (không có bot login) → null, frontend
+        // hiện group ID thay thế.
+        assert!(msgs[1]["group_name"].is_null());
     }
 
     #[tokio::test]

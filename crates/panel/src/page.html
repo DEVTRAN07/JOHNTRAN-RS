@@ -113,6 +113,23 @@ pre.log{background:#0a0f14;border:1px solid var(--line);border-radius:10px;paddi
 .msg-self{align-self:flex-end;border-bottom-right-radius:4px;background:linear-gradient(145deg,rgba(98,220,255,.16),rgba(98,220,255,.06));border-color:rgba(98,220,255,.45)}
 .msg-self .who{color:var(--accent-hi)}
 .msg-self .dot{background:var(--accent);box-shadow:0 0 8px rgba(98,220,255,.6)}
+/* Feed tin nhắn trang chính: MỖI TIN = 1 KHUNG RIÊNG, chi tiết đầy đủ
+   (ai gửi, tin gì, ở nhóm nào, lúc nào) — dễ đọc hơn bong bóng chat. */
+.feed-list{display:grid;gap:10px}
+.msg-card{border:1px solid var(--line);border-radius:13px;background:linear-gradient(145deg,rgba(255,255,255,.035),rgba(255,255,255,.01));padding:14px 16px;box-shadow:0 2px 10px rgba(0,0,0,.18)}
+.msg-card.self{border-color:rgba(98,220,255,.45);background:linear-gradient(145deg,rgba(98,220,255,.14),rgba(98,220,255,.04))}
+.msg-card-head{display:flex;align-items:flex-start;gap:11px}
+.msg-avatar{width:38px;height:38px;border-radius:11px;background:var(--accent-dim);color:var(--accent-hi);display:grid;place-items:center;font-size:13px;font-weight:800;flex-shrink:0}
+.msg-card.self .msg-avatar{background:linear-gradient(145deg,#a5e8ff,#1d9ec9);color:#06222b}
+.msg-who{flex:1;min-width:0}
+.msg-who b{font-size:13px;display:block}
+.msg-who small{font-size:10px;color:var(--muted-2);display:block;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.msg-time{font-size:10px;color:var(--muted-2);text-align:right;flex-shrink:0;font-variant-numeric:tabular-nums;line-height:1.5}
+.msg-body{font-size:13px;line-height:1.65;margin:11px 0 0;word-break:break-word;white-space:pre-wrap}
+.msg-meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:11px}
+.msg-tag{font-size:10px;padding:3px 8px;border-radius:99px;border:1px solid var(--line-strong);color:var(--muted);white-space:nowrap}
+.msg-tag.accent{color:var(--accent-hi);border-color:rgba(98,220,255,.45);background:var(--accent-dim)}
+.msg-tag.green{color:var(--green);border-color:rgba(82,214,160,.4)}
 .composer{display:flex;gap:8px;margin-top:12px}
 .composer input{flex:1;height:38px;border-radius:9px;border:1px solid var(--line-strong);background:rgba(255,255,255,.03);padding:0 12px;font-size:12px}
 .filter-row{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap}
@@ -228,6 +245,11 @@ table.cmd code{color:var(--accent-hi)}
   <div class="overview-bottom">
     <div class="surface"><div class="section-heading"><div><span class="eyebrow">ACTIVITY</span><h3>Top lệnh</h3></div></div><div class="top-command-list" id="topCommands"><div class="empty-state">Chưa có dữ liệu</div></div></div>
     <div class="surface"><div class="section-heading"><div><span class="eyebrow">AUDIT TRAIL</span><h3>Nhật ký gần đây</h3></div><button class="button button-quiet" id="reloadLogs">↻</button></div><pre class="log" id="auditLog">Đang tải nhật ký…</pre></div>
+  </div>
+  <div class="surface" style="margin-top:16px">
+    <div class="section-heading"><div><span class="eyebrow">MESSAGE FEED</span><h3>Tin nhắn gần đây</h3></div><button class="button button-quiet" id="reloadFeed">↻</button></div>
+    <p style="font-size:11px;color:var(--muted);margin:0 0 14px;line-height:1.6">Mỗi tin nhắn là một khung riêng: ai gửi, tin gì, ở nhóm nào, lúc nào — mới nhất lên trước, tự làm mới cùng trang chính.</p>
+    <div class="feed-list" id="feedList"><div class="empty-state">Đang tải tin nhắn…</div></div>
   </div>
 </section>
 
@@ -391,6 +413,8 @@ async function loadOverview(){
       return '<div class="top-command"><span class="rank">' + (i+1) + '</span><code>/' + esc(c.name) + '</code><span class="bar"><i style="width:' + Math.round(c.count/max*100) + '%"></i></span><b>' + c.count + ' lần · ' + c.avg_ms + 'ms</b></div>';
     }).join("") : '<div class="empty-state">Chưa có lệnh nào chạy từ lúc bot khởi động.</div>';
     $("#auditLog").textContent = (logs.lines || []).join("\n") || "Chưa có nhật ký.";
+    const feed = await api("/panel/api/recent?limit=30");
+    renderFeed(feed.messages || []);
     $("#lastSync").textContent = "Đồng bộ lúc " + new Date().toLocaleTimeString("vi-VN");
   }catch(e){ setConn(false, "Chưa kết nối"); }
 }
@@ -398,6 +422,37 @@ $("#reloadOverview").addEventListener("click", loadOverview);
 $("#reloadLogs").addEventListener("click", async () => {
   const logs = await api("/panel/api/logs?lines=30");
   $("#auditLog").textContent = (logs.lines || []).join("\n") || "Chưa có nhật ký.";
+});
+
+// ── Feed tin nhắn trang chính: MỖI TIN = 1 KHUNG RIÊNG ──
+function feedSender(m){ return m.is_self ? "Bot · JOHNTRAN" : ("UID " + m.uid_from); }
+function feedAvatar(m){ return m.is_self ? "JT" : String(m.uid_from || "?").slice(-2); }
+function feedTime(secs){
+  const d = new Date(secs * 1000);
+  return d.toLocaleDateString("vi-VN", {day:"2-digit", month:"2-digit"}) + " · " + d.toLocaleTimeString("vi-VN");
+}
+function renderFeed(msgs){
+  const el = $("#feedList");
+  if (!msgs.length){ el.innerHTML = '<div class="empty-state">Chưa có tin nhắn nào từ lúc bot chạy.</div>'; return; }
+  el.innerHTML = msgs.map(m => {
+    const group = m.group_name || ("Nhóm " + m.thread_id);
+    const kindTag = m.kind === "command"
+      ? '<span class="msg-tag accent">Lệnh' + (m.command ? " /" + esc(m.command) : "") + '</span>'
+      : '<span class="msg-tag">Tin thường</span>';
+    const latTag = (m.latency_ms != null) ? '<span class="msg-tag green">' + m.latency_ms + ' ms</span>' : "";
+    const scopeTag = m.is_group ? '<span class="msg-tag">Nhóm</span>' : '<span class="msg-tag">Chat riêng</span>';
+    return '<article class="msg-card' + (m.is_self ? " self" : "") + '">'
+      + '<div class="msg-card-head"><div class="msg-avatar">' + esc(feedAvatar(m)) + '</div>'
+      + '<div class="msg-who"><b>' + esc(feedSender(m)) + '</b><small>' + esc(group) + ' · ' + esc(m.thread_id) + '</small></div>'
+      + '<div class="msg-time">' + esc(feedTime(m.at_secs)) + '</div></div>'
+      + '<p class="msg-body">' + esc(m.text) + '</p>'
+      + '<div class="msg-meta">' + kindTag + latTag + scopeTag + '</div>'
+      + '</article>';
+  }).join("");
+}
+$("#reloadFeed").addEventListener("click", async () => {
+  try{ const f = await api("/panel/api/recent?limit=30"); renderFeed(f.messages || []); }
+  catch(e){ toast("Không tải được tin nhắn: " + e.message); }
 });
 
 // ── Zalo Chat ──
@@ -437,7 +492,9 @@ async function openThread(id){
     $("#messageList").innerHTML = msgs.length ? msgs.map(m => {
       const self = botUid !== "" && m.uid_from === botUid;
       const who = self ? "Bot · JOHNTRAN" : ("UID " + m.uid_from);
-      return '<div class="msg ' + (self ? "msg-self" : "msg-other") + '"><div class="msg-head"><span class="dot"></span><span class="who">' + esc(who) + '</span><time>' + new Date(m.at_secs * 1000).toLocaleString("vi-VN") + '</time></div>' + esc(m.text) + '</div>';
+      const extra = (m.kind === "command" ? " · Lệnh" + (m.command ? " /" + m.command : "") : "")
+        + ((m.latency_ms != null) ? " · " + m.latency_ms + " ms" : "");
+      return '<div class="msg ' + (self ? "msg-self" : "msg-other") + '"><div class="msg-head"><span class="dot"></span><span class="who">' + esc(who) + '</span><time>' + new Date(m.at_secs * 1000).toLocaleString("vi-VN") + esc(extra) + '</time></div>' + esc(m.text) + '</div>';
     }).join("") : '<div class="empty-state">Chưa có tin nhắn nào từ lúc bot chạy.</div>';
     $("#messageList").scrollTop = $("#messageList").scrollHeight;
   }catch(e){ $("#messageList").innerHTML = '<div class="empty-state">Không tải được tin nhắn: ' + esc(e.message) + '</div>'; }
