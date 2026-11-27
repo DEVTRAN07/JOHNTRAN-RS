@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0a0b0e"><meta name="color-scheme" content="dark">
-<title>JOHNTRAN · Control Center V4</title><link rel="stylesheet" href="panel.css"><link rel="stylesheet" href="panel.v4.css">
+<title>JOHNTRAN · Control Center V4</title><link rel="stylesheet" href="/panel/panel.css"><link rel="stylesheet" href="/panel/panel.v4.css">
 </head>
 <body>
 <div class="shell">
@@ -192,5 +192,5 @@
 <aside class="settings-drawer" id="settingsDrawer" aria-label="Cấu hình kết nối" aria-hidden="true"><div class="drawer-head"><div><span class="eyebrow">PANEL SETTINGS</span><h2>Kết nối</h2></div><button class="icon-btn" id="closeSettings">×</button></div><form id="settingsForm" class="settings-form"><label>REMOTE PANEL URL<input id="remoteUrl" type="url" placeholder="https://your-panel.onrender.com" autocomplete="url" required></label><label>PANEL TOKEN<input id="panelToken" type="password" placeholder="Bearer token (để trống nếu localhost)" autocomplete="current-password"></label><p>Token chỉ được lưu trong phiên trình duyệt hiện tại. Không chia sẻ token hoặc commit token lên GitHub.</p><div class="drawer-actions"><button type="button" class="button button-quiet" id="clearToken">Xoá token</button><button type="submit" class="button button-primary">Lưu & kết nối</button></div></form><div class="drawer-status" id="settingsStatus">Chưa kiểm tra kết nối.</div></aside>
 <div class="modal-backdrop" id="modalBackdrop" hidden><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><header class="modal-head"><div><span class="eyebrow" id="modalEyebrow">JOHNTRAN</span><h2 id="modalTitle">Chi tiết</h2></div><div class="modal-actions" id="modalActions"></div><button class="icon-btn" id="closeModal">×</button></header><div class="modal-content" id="modalContent"></div></section></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
-<script src="panel.js" defer></script>
+<script src="/panel/panel.js" defer></script>
 </body></html>

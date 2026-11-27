@@ -77,6 +77,24 @@ pub async fn start(port: u16, state: Arc<HealthState>) {
                     .map(|v| v.trim().to_string())
             });
 
+            // /panel (không slash cuối) -> redirect 301 sang /panel/ để các
+            // tham chiếu asset tương đối trong HTML phân giải đúng (RFC 3986:
+            // từ /panel thì "panel.css" thành /panel.css ở root, health server
+            // trả nhầm trang trạng thái text/html -> panel chỉ còn khung tĩnh,
+            // CSS bị bỏ qua + JS lỗi cú pháp). Giữ query (?token=...) khi có.
+            if path == "/panel" {
+                let location = if query.is_empty() {
+                    "/panel/".to_string()
+                } else {
+                    format!("/panel/?{query}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                return;
+            }
+
             // Panel: /panel và /panel/api/* (chung cổng với health).
             if path == "/panel" || path.starts_with("/panel/") {
                 let panel_state = state.panel.read().await.clone();
@@ -134,6 +152,26 @@ pub async fn start(port: u16, state: Arc<HealthState>) {
                         b"QR chua co - bot dang cho login hoac da login xong".to_vec(),
                     ),
                 },
+                // Asset panel ở root: trình duyệt mở /panel (không slash cuối)
+                // phân giải ref tương đối thành /panel.css, /panel.js ở root
+                // (RFC 3986). Phục vụ đúng file tĩnh thay vì rơi xuống trang
+                // trạng thái text/html bên dưới. File tĩnh công khai, không
+                // cần token panel.
+                "/panel.css" => (
+                    "200 OK",
+                    "text/css; charset=utf-8",
+                    panel::page::CSS.as_bytes().to_vec(),
+                ),
+                "/panel.v4.css" => (
+                    "200 OK",
+                    "text/css; charset=utf-8",
+                    panel::page::V4_CSS.as_bytes().to_vec(),
+                ),
+                "/panel.js" => (
+                    "200 OK",
+                    "text/javascript; charset=utf-8",
+                    panel::page::JS.as_bytes().to_vec(),
+                ),
                 _ => {
                     let logged_in = state.logged_in.load(Ordering::SeqCst);
                     let msg = state.login_message.read().await.clone();

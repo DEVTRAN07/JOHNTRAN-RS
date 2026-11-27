@@ -521,6 +521,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn asset_panel_phan_giai_dung_tu_slash_panel() {
+        // Hồi quy lỗi panel chỉ hiện khung: trình duyệt mở /panel (không
+        // slash cuối) phân giải ref tương đối theo RFC 3986 — "panel.css"
+        // thành /panel.css ở root, health server trả nhầm trang trạng thái
+        // text/html nên CSS bị bỏ qua + JS lỗi cú pháp, panel đứng yên ở
+        // khung tĩnh "Đang tải dữ liệu". Test này mô phỏng đúng cách trình
+        // duyệt phân giải: lấy HTML ở /panel, trích các ref asset .css/.js,
+        // phân giải theo base /panel, rồi assert route phân giải được phục vụ
+        // đúng loại (không phải None hay text/html).
+        let st = state_for_test("");
+        let r = handle_request("GET", "/panel", "", None, &[], &st)
+            .await
+            .unwrap();
+        let html = String::from_utf8(r.body).unwrap();
+        // Ref trong HTML phải là tuyệt đối dưới /panel (không còn tương đối).
+        assert!(html.contains("/panel/panel.css"), "thiếu ref tuyệt đối css");
+        assert!(
+            html.contains("/panel/panel.v4.css"),
+            "thiếu ref tuyệt đối v4 css"
+        );
+        assert!(html.contains("/panel/panel.js"), "thiếu ref tuyệt đối js");
+        assert!(!html.contains("href=\"panel.css\""), "còn ref tương đối css");
+        assert!(
+            !html.contains("href=\"panel.v4.css\""),
+            "còn ref tương đối v4 css"
+        );
+        assert!(!html.contains("src=\"panel.js\""), "còn ref tương đối js");
+        // Trích mọi href="/src=" rồi phân giải theo base "/panel".
+        let mut refs: Vec<String> = Vec::new();
+        for needle in ["href=\"", "src=\""] {
+            let mut rest = html.as_str();
+            while let Some(i) = rest.find(needle) {
+                let after = &rest[i + needle.len()..];
+                if let Some(end) = after.find('"') {
+                    let v = &after[..end];
+                    if v.ends_with(".css") || v.ends_with(".js") {
+                        refs.push(v.to_string());
+                    }
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+        assert!(!refs.is_empty(), "không trích được ref asset nào");
+        for r in refs {
+            // RFC 3986: base "/panel" không có slash cuối nên thư mục của nó
+            // là "/", ref tương đối thành "/<ref>", ref tuyệt đối giữ nguyên.
+            let resolved = if r.starts_with('/') {
+                r.clone()
+            } else {
+                format!("/{r}")
+            };
+            let got = handle_request("GET", &resolved, "", None, &[], &st).await;
+            assert!(
+                got.is_some(),
+                "asset {r} phân giải thành {resolved} nhưng không có route"
+            );
+            let got = got.unwrap();
+            let want = if resolved.ends_with(".css") {
+                "text/css; charset=utf-8"
+            } else {
+                "text/javascript; charset=utf-8"
+            };
+            assert_eq!(
+                got.content_type, want,
+                "asset {resolved} trả sai loại: {}",
+                got.content_type
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn api_bots_tra_1_bot() {
         let st = state_for_test("");
         let r = handle_request("GET", "/panel/api/bots", "", None, &[], &st)
