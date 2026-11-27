@@ -495,14 +495,21 @@ fn sticker_upload_url(file_base: &str, is_group: bool, encrypted_params: &str) -
     )
 }
 
-/// Lấy URL CDN từ kết quả `uploadStickerImage` — đúng thứ tự ưu
-/// tiên của JS (core/stickerService.js processSticker + stkDiscordService.js
-/// extractUploadedUrl):
-/// data.normalUrl || data.hdUrl || data.thumbUrl || data.fileUrl ||
-/// data.url || data.oriUrl || root.normalUrl || root.hdUrl || root.thumbUrl
-/// || root.fileUrl || root.url. `fileUrl` là fallback khi chunk response
-/// tự mang URL file trực tiếp (upstream `RawUploadResponse::file_url`:
-/// dùng khi event `file_done` không tới — thiếu nó là mất URL oan).
+/// Lấy URL CDN từ kết quả `uploadStickerImage` — thứ tự ưu tiên
+/// ORIGINAL trước (quyết định của user: mọi ảnh bot gửi đều dạng gốc,
+/// không dùng HD, không dùng Thường):
+/// data.oriUrl || data.fileUrl || data.file_url || data.normalUrl ||
+/// data.hdUrl || data.thumbUrl || data.url || root.oriUrl ||
+/// root.fileUrl || root.file_url || root.normalUrl || root.hdUrl ||
+/// root.thumbUrl || root.url.
+/// `oriUrl` là URL ảnh gốc Zalo trả về (không nén — cũng là thứ sửa
+/// nghi vấn nền trắng /stk: normalUrl đã flatten nền trong suốt);
+/// `fileUrl` là fallback khi chunk response tự mang URL file trực
+/// tiếp (upstream `RawUploadResponse::file_url`: dùng khi event
+/// `file_done` không tới — thiếu nó là mất URL oan). `normalUrl` /
+/// `hdUrl` / `thumbUrl` chỉ là fallback khi server không trả URL gốc.
+/// Cờ `is_original` trong params custom sticker GIỮ NGUYÊN 0 (JS gốc
+/// hardcode 0, không điều khiển chất lượng) — không động vào.
 /// Public để router (luồng /stk `ProcessStk`)
 /// dùng sau khi gọi `upload_sticker_image`.
 pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
@@ -513,24 +520,25 @@ pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
     }
     let data = uploaded.get("data");
     for key in [
+        "oriUrl",
+        "fileUrl",
+        "file_url",
         "normalUrl",
         "hdUrl",
         "thumbUrl",
-        "fileUrl",
-        "file_url",
         "url",
-        "oriUrl",
     ] {
         if let Some(u) = data.and_then(|d| non_empty(d.get(key))) {
             return Some(u);
         }
     }
     for key in [
+        "oriUrl",
+        "fileUrl",
+        "file_url",
         "normalUrl",
         "hdUrl",
         "thumbUrl",
-        "fileUrl",
-        "file_url",
         "url",
     ] {
         if let Some(u) = non_empty(uploaded.get(key)) {
@@ -2322,7 +2330,19 @@ mod tests {
 
     #[test]
     fn pick_sticker_cdn_url_priority() {
-        // Ưu tiên data.normalUrl trước.
+        // Ưu tiên URL GỐC trước: data.oriUrl thắng normalUrl/hdUrl.
+        let v: Value = serde_json::from_str(
+            r#"{"data": {"oriUrl": "https://o", "normalUrl": "https://n", "hdUrl": "https://h"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pick_sticker_cdn_url(&v).as_deref(), Some("https://o"));
+        // Không có oriUrl thì fileUrl (URL gốc trực tiếp) thắng normalUrl.
+        let v: Value = serde_json::from_str(
+            r#"{"data": {"fileUrl": "https://f", "normalUrl": "https://n"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pick_sticker_cdn_url(&v).as_deref(), Some("https://f"));
+        // Chỉ có normalUrl/hdUrl -> vẫn lấy được (fallback).
         let v: Value = serde_json::from_str(
             r#"{"data": {"normalUrl": "https://n", "hdUrl": "https://h"}}"#,
         )
@@ -2413,12 +2433,12 @@ mod tests {
         // -> vẫn lấy được, như JS extractUploadedUrl.
         let v: Value = serde_json::from_str(r#"{"data": {"fileUrl": "https://f"}}"#).unwrap();
         assert_eq!(pick_sticker_cdn_url(&v).as_deref(), Some("https://f"));
-        // fileUrl đứng sau thumbUrl nhưng trước url.
+        // fileUrl (URL gốc) đứng trước thumbUrl và url.
         let v2: Value = serde_json::from_str(
             r#"{"data": {"fileUrl": "https://f", "url": "https://u", "thumbUrl": "https://t"}}"#,
         )
         .unwrap();
-        assert_eq!(pick_sticker_cdn_url(&v2).as_deref(), Some("https://t"));
+        assert_eq!(pick_sticker_cdn_url(&v2).as_deref(), Some("https://f"));
         let v3: Value =
             serde_json::from_str(r#"{"data": {"fileUrl": "https://f", "url": "https://u"}}"#)
                 .unwrap();

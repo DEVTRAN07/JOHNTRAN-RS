@@ -304,11 +304,16 @@ pub fn parse_quote(event: &Value) -> Option<QuotedMedia> {
     let image = pick_url(
         &merged,
         &[
-            "photoUrl", "imageUrl", "normalUrl", "oriUrl", "hdUrl", "thumbUrl", "thumb", "url",
+            // ORIGINAL trước: ảnh quote gửi lại phải lấy bản gốc, không
+            // lấy bản Thường/HD đã nén (quyết định: mọi ảnh bot gửi đều
+            // dạng gốc). normalUrl/hdUrl/thumbUrl chỉ là fallback.
+            "photoUrl", "imageUrl", "oriUrl", "normalUrl", "hdUrl", "thumbUrl", "thumb", "url",
             "href",
         ],
     );
-    let file = pick_url(&merged, &["fileUrl", "normalUrl", "file", "href", "url"]);
+    // File đính kèm: fileUrl (URL file trực tiếp) rồi oriUrl (gốc),
+    // normalUrl chỉ là fallback khi không có bản gốc.
+    let file = pick_url(&merged, &["fileUrl", "oriUrl", "normalUrl", "file", "href", "url"]);
     let thumb = pick_url(&merged, &["thumbUrl", "thumbnailUrl", "thumb", "previewUrl"]);
     let webp_url = parse_webp(merged.get("webp"));
 
@@ -917,6 +922,20 @@ mod tests {
             Some("https://cdn.example/a.jpg")
         );
         assert_eq!(f.quoted_uid.as_deref(), Some("555"));
+        // Ảnh quote có cả oriUrl (gốc) lẫn normalUrl (Thường) -> lấy gốc.
+        let ev2 = json!({
+            "threadId": "t1",
+            "data": {
+                "uidFrom": "999",
+                "content": "x",
+                "quote": {"ownerId": "555", "attach": {"normalUrl": "https://cdn.example/n.jpg", "oriUrl": "https://cdn.example/o.jpg", "hdUrl": "https://cdn.example/h.jpg"}, "msg": "gốc"}
+            }
+        });
+        let f2 = parse_event_fields(&ev2, "x");
+        assert_eq!(
+            f2.quoted.as_ref().unwrap().image.as_deref(),
+            Some("https://cdn.example/o.jpg")
+        );
     }
 
     #[test]
