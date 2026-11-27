@@ -24,13 +24,16 @@
 //! - Sảnh chờ tự hủy sau 60 giây (JS `LOBBY_TIMEOUT_MS`): mở bàn là
 //!   hẹn vé `ScheduleLobby`; hết hạn mà vẫn đang chờ thì hủy bàn +
 //!   báo "⌛ Bàn Tiến Lên #… tự hủy sau thời gian chờ…".
-//! - Không có ký quỹ ví thật (`reserveRoomWallets`): engine
-//!   không kiểm tra xu khi bắt đầu. Xu chỉ cộng/trừ KHI KẾT THÚC ván vào ví
-//!   trong bộ nhớ; hoàn cược khi hủy bàn không trừ xu vì chưa từng trừ.
-//! - Không có persist/restore bàn (`onLoad` của JS): bàn chỉ trong bộ nhớ,
-//!   restart bot mất bàn.
-//! - `pay` không có hàng chờ đồng bộ (`pendingTransfers` của JS): chuyển xu
-//!   áp dụng ngay trong bộ nhớ.
+//! - Ký quỹ ví thật (`escrow::reserve_room`/`refund_room`/`settle_room`,
+//!   port JS `reserveRoomWallets`/`refundRoomWallets`/`settleRoomWallets`):
+//!   `start` giữ 100×cược/người trước khi đếm ngược (bàn luyện tập giữ 0);
+//!   thắng/thua quyết toán từ tiền giữ, idempotent qua `TxLedger`;
+//!   hủy bàn hoàn tiền giữ.
+//! - Persist/restore bàn: snapshot bền qua `room_persist` + `ThreadData.tlmn_room`
+//!   (adapter `fun.rs` lưu/khôi phục sau restart, port JS `persistRoom`/`onLoad`).
+//! - `pay`/`nap` idempotent qua `TxLedger` (`escrow::begin_pay`/
+//!   `complete_pay`/`nap` + `pendingTransfers` của JS): cùng `msg_id`
+//!   gửi 2 lần chỉ trừ/cộng 1 lần; chuyển dở được đối soát lại.
 //! - Tên AI luyện tập của engine là "AI An"/"AI Bình"/"AI Chi" (JS: "🤖 AI •
 //!   Tân thủ"/"Chiến thuật"/"Cao thủ") — khác tên hiển thị, cùng vai trò.
 //! - `info` của JS là THÔNG TIN VÍ (số dư/hạng), KHÔNG phải trạng thái bàn
@@ -53,6 +56,11 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::cards::format_cards;
+use crate::escrow::{
+    begin_pay, complete_pay, nap, refund_room, reserve_room, settle_room, EscrowPlayer,
+    PayBeginOutcome, PayCompleteError, ReserveOutcome, SettleError, SettleRow,
+    TxLedger,
+};
 use crate::format_vi;
 use crate::tlmn::{
     format_money, is_ai_uid, table_caption, white_hand_label, TlmnLobbyTicket, TlmnRoom,
@@ -364,9 +372,9 @@ pub fn tlmn_leaderboard_text(rows: &[(String, TlmnWalletData)]) -> String {
 
 /// Text kết quả + quyết toán — port `tlmn_settlement_text` của fun.rs.
 ///
-/// Khác fun.rs ở dòng cuối: ví trong bộ nhớ ĐÃ được cộng/trừ thật (xem
-/// `apply_settlement`) nên ghi rõ là "trong bộ nhớ", không nói "khi ví được nối".
-pub fn tlmn_settlement_text(room: &TlmnRoom) -> String {
+/// `rows` là kết quả quyết toán từ ký quỹ (JS `finishGame` in số dư sau
+/// ván mỗi người); `None` = chưa quyết toán (chỉ in net như trước).
+pub fn tlmn_settlement_text(room: &TlmnRoom, rows: Option<&[SettleRow]>) -> String {
     let Some(settlement) = &room.settlement else {
         return String::new();
     };
@@ -397,40 +405,47 @@ pub fn tlmn_settlement_text(room: &TlmnRoom) -> String {
     }
     lines.push(String::new());
     lines.push(format!("💰 MỨC CƯỢC: {}", format_money(room.bet)));
-    for (uid, net) in &settlement.net {
-        lines.push(format!(
-            "{} {} xu • {}",
-            if *net >= 0 { "🟢 +" } else { "🔴 -" },
-            format_vi(net.abs()),
-            room.player_name(uid)
-        ));
+    match rows {
+        Some(rows) => {
+            for row in rows {
+                lines.push(format!(
+                    "{} {} xu • {} • Số dư {}",
+                    if row.change >= 0 { "🟢 +" } else { "🔴 -" },
+                    format_vi(row.change.abs()),
+                    row.name,
+                    format_vi(row.coins)
+                ));
+            }
+        }
+        None => {
+            for (uid, net) in &settlement.net {
+                lines.push(format!(
+                    "{} {} xu • {}",
+                    if *net >= 0 { "🟢 +" } else { "🔴 -" },
+                    format_vi(net.abs()),
+                    room.player_name(uid)
+                ));
+            }
+        }
     }
     lines.push(String::new());
-    lines.push("💰 Xu đã cộng/trừ trong bộ nhớ (ví thật chưa nối).".to_string());
+    lines.push(if rows.is_some() {
+        "💰 Xu đã cộng/trừ vào ví chung (ký quỹ + quyết toán).".to_string()
+    } else {
+        "💰 Xu đã cộng/trừ trong bộ nhớ (ví thật chưa nối).".to_string()
+    });
     lines.push("👉 Gõ !tlmn go để mở bàn mới.".to_string());
     lines.join("\n")
 }
 
-/// Cộng/trừ xu quyết toán vào ví. Người thắng +1 ván/+1 thắng, người thua
-/// +1 ván/+1 thua; net = 0 vẫn tính 1 ván. Xu kẹp >= 0 (không âm).
-fn apply_settlement(wallet: &mut dyn TlmnWallet, room: &TlmnRoom) {
-    let Some(settlement) = &room.settlement else {
-        return;
-    };
-    for (uid, net) in &settlement.net {
-        let mut data: TlmnWalletData = wallet.load(uid);
-        if data.name.is_empty() {
-            data.name = room.player_name(uid);
-        }
-        data.coins = (data.coins + net).max(0);
-        data.games += 1;
-        if *net > 0 {
-            data.wins += 1;
-        } else if *net < 0 {
-            data.losses += 1;
-        }
-        wallet.save(uid, &data);
-    }
+
+/// Hậu tố ngẫu nhiên cho `transfer_id` khi tin gốc không có msgId
+/// (port JS fallback `crypto.randomUUID()` — games không có dep uuid
+/// nên dùng `rand` sẵn có, 16 byte hex).
+fn random_transfer_suffix() -> String {
+    use rand::Rng;
+    let bytes: [u8; 16] = rand::thread_rng().gen();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Đầu vào của lệnh `/tlmn` (đã qua prefix + alias).
@@ -450,6 +465,9 @@ pub struct TlmnInput {
     pub game_enabled: bool,
     /// Mention trong lệnh (uid, tên) — dùng cho `pay`/`nap`.
     pub mentions: Vec<(String, String)>,
+    /// ID tin nhắn gốc (msgId/cliMsgId) — khóa idempotency cho `pay`/`nap`
+    /// (`uid:msg_id`, port JS `transferId`); rỗng thì dùng hậu tố ngẫu nhiên.
+    pub msg_id: String,
     pub now_ms: u64,
 }
 
@@ -689,16 +707,68 @@ impl TlmnHandler {
     /// + cộng/trừ xu vào ví chung.
     fn finish_output(
         &self,
+        games: &mut Games,
         wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         room: &TlmnRoom,
         notice: &str,
     ) -> TlmnOutput {
         let mut out = TlmnOutput::empty();
         out.show_table = true;
         let mut lines = vec![table_caption(room, notice)];
-        lines.push(tlmn_settlement_text(room));
+        // Quyết toán từ ký quỹ (idempotent, port JS `settleRoomWallets`):
+        // thắng/thua tính từ tiền đã giữ + top-up phần thối/chặt vượt
+        // mức giữ; không trừ lặp. Bàn luyện tập AI không cược xu
+        // (reserve 0) và ván chưa có settlement thì không chạm ví.
+        let settle_rows: Option<Vec<SettleRow>> =
+            if room.practice || room.settlement.is_none() {
+                None
+            } else {
+                let players: Vec<EscrowPlayer> = room
+                    .players
+                    .iter()
+                    .map(|p| EscrowPlayer { uid: p.uid.clone(), name: p.name.clone() })
+                    .collect();
+                let token = if room.game_token.is_empty() {
+                    room.id.clone()
+                } else {
+                    room.game_token.clone()
+                };
+                let net = room
+                    .settlement
+                    .as_ref()
+                    .map(|s| s.net.clone())
+                    .unwrap_or_default();
+                let mut escrow = room.escrow.clone();
+                match settle_room(
+                    wallet,
+                    ledger,
+                    &mut escrow,
+                    &token,
+                    &players,
+                    &net,
+                    &room.winner_uid,
+                    "tlmn-settle-rules-v2",
+                    Some("tlmn-settlement-topup"),
+                ) {
+                    Ok(rows) => {
+                        games.tlmn.set_escrow(&room.thread_id, escrow);
+                        Some(rows)
+                    }
+                    // Đã quyết toán rồi (gọi lại sau restore): vẫn dọn bàn,
+                    // không trừ lặp — số dư không còn nên in net như cũ.
+                    Err(SettleError::AlreadySettled) => None,
+                    Err(_) => {
+                        // Giữ bàn để đối soát (đúng JS `finishGame`):
+                        // không RemoveRoom, không tự trừ lặp.
+                        return TlmnOutput::text(
+                            "⚠️ Chưa thể chốt xu Tiến Lên an toàn. Bot giữ nguyên dữ liệu bàn để tự đối soát, không tự trừ lặp.",
+                        );
+                    }
+                }
+            };
+        lines.push(tlmn_settlement_text(room, settle_rows.as_deref()));
         out.replies.push(TlmnReply::text(lines.join("\n")));
-        apply_settlement(wallet, room);
         out.effects.push(TlmnEffect::RemoveRoom);
         out.effects.push(TlmnEffect::CancelTurn);
         out
@@ -814,6 +884,7 @@ impl TlmnHandler {
         &mut self,
         games: &mut Games,
         wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         input: TlmnInput,
     ) -> TlmnOutput {
         let prefix = input.prefix.clone();
@@ -1022,10 +1093,58 @@ impl TlmnHandler {
             };
         }
 
-        // start — bắt đầu đếm ngược 10s (JS `startRoom` đặt
+        // start — giữ cược trước khi đếm ngược (JS `startRoom` đặt
         // `startCountdownAt`; chia bài chỉ khi hết giờ — xem
         // `handle_countdown_complete`). Không chia bài ngay như trước.
         if action == "start" {
+            let Some(room) = games.tlmn.get(&input.thread_id) else {
+                return TlmnOutput::text("⚠️ Không có bàn đang chờ trong nhóm.");
+            };
+            if room.status != crate::tlmn::RoomStatus::Waiting {
+                return TlmnOutput::text("⚠️ Không có bàn đang chờ trong nhóm.");
+            }
+            if room.owner_id != input.uid {
+                return TlmnOutput::text("⛔ Chỉ chủ phòng mới được bắt đầu.");
+            }
+            if room.start_countdown_at_ms.is_some() {
+                return TlmnOutput::text("⏱️ Bàn đang đếm ngược. Vui lòng đợi đồng hồ về 0.");
+            }
+            if room.players.len() < 2 {
+                return TlmnOutput::text("⚠️ Cần ít nhất 2 người chơi mới bắt đầu được.");
+            }
+            // JS: giữ 100×cược/người; bàn luyện tập giữ 0 (không ký quỹ).
+            let reserve = crate::escrow::tlmn_reserve_per_player(room.bet, room.practice);
+            if reserve > 0 {
+                let mut room = room;
+                let lock_id = if room.game_token.is_empty() {
+                    room.id.clone()
+                } else {
+                    room.game_token.clone()
+                };
+                let players: Vec<EscrowPlayer> = room
+                    .players
+                    .iter()
+                    .map(|p| EscrowPlayer { uid: p.uid.clone(), name: p.name.clone() })
+                    .collect();
+                match reserve_room(wallet, ledger, &mut room.escrow, &room.id, &players, reserve, &lock_id) {
+                    ReserveOutcome::Ok { .. } => {
+                        games.tlmn.set_escrow(&input.thread_id, room.escrow.clone());
+                    }
+                    ReserveOutcome::Insufficient { player_name, coins, required, refund_pending, .. } => {
+                        games.tlmn.set_escrow(&input.thread_id, room.escrow.clone());
+                        return TlmnOutput::text(if refund_pending {
+                            "⚠️ Không thể xác nhận hoặc hoàn khoản giữ cược an toàn. Bàn chưa bắt đầu; dữ liệu đối soát được giữ lại.".to_string()
+                        } else {
+                            format!("💸 {player_name} chưa đủ xu. Cần giữ trước {} (hiện có {}).",
+                                format_money(required), format_money(coins))
+                        });
+                    }
+                    ReserveOutcome::StorageError { .. } => {
+                        games.tlmn.set_escrow(&input.thread_id, room.escrow.clone());
+                        return TlmnOutput::text("⚠️ Không thể xác nhận hoặc hoàn khoản giữ cược an toàn. Bàn chưa bắt đầu; dữ liệu đối soát được giữ lại.");
+                    }
+                }
+            }
             return match games.tlmn.begin_countdown(&input.thread_id, &input.uid) {
                 Err("NO_GAME") | Err("NOT_WAITING") => {
                     TlmnOutput::text("⚠️ Không có bàn đang chờ trong nhóm.")
@@ -1054,7 +1173,7 @@ impl TlmnHandler {
 
         // leave — rời bàn.
         if action == "leave" {
-            return self.do_leave(games, wallet, &input.thread_id, &input.uid);
+            return self.do_leave(games, wallet, ledger, &input.thread_id, &input.uid);
         }
 
         // stop — hủy bàn (chủ phòng).
@@ -1067,8 +1186,18 @@ impl TlmnHandler {
             }
             return match games.tlmn.stop(&input.thread_id, &input.uid) {
                 Err(_) => TlmnOutput::text("⚠️ Không có bàn Tiến Lên."),
-                Ok(room) => TlmnOutput::text(format!("🛑 Đã hủy bàn #{}.", room.id))
-                    .with_effect(TlmnEffect::CancelTurn),
+                Ok(mut room) => {
+                    if !refund_room(wallet, ledger, &mut room.escrow, &room.id) {
+                        // Giữ bàn + ký quỹ để đối soát (đúng JS doLeave):
+                        // bàn restore lại RAM, persist ghi snapshot dở.
+                        games.tlmn.restore(room);
+                        return TlmnOutput::text(
+                            "⚠️ Bàn đang có khoản cược chờ chưa hoàn an toàn. Bàn vẫn được giữ để đối soát, chưa bị xóa.",
+                        );
+                    }
+                    TlmnOutput::text(format!("🛑 Đã hủy bàn #{}.", room.id))
+                        .with_effect(TlmnEffect::CancelTurn)
+                }
             };
         }
 
@@ -1164,50 +1293,75 @@ impl TlmnHandler {
             if action == "nap" && !input.is_admin {
                 return TlmnOutput::text("⛔ Chỉ Spadmin/Admin bot mới được nạp xu.");
             }
-            if action == "pay" {
-                let mut sender = wallet.load(&input.uid);
-                if sender.coins < amount {
-                    return TlmnOutput::text(format!(
-                        "💸 Bạn không đủ xu để chuyển {}.",
-                        format_money(amount)
-                    ));
-                }
-                sender.coins -= amount;
-                if !wallet.save(&input.uid, &sender) {
-                    return TlmnOutput::text(
-                        "⏳ Giao dịch đã lưu chờ xử lý. Không gửi lại lệnh.",
-                    );
-                }
+            // transferId = uid + ":" + msgId (JS) — rỗng thì hậu tố
+            // ngẫu nhiên như JS fallback (crypto.randomUUID).
+            let transfer_id = if input.msg_id.is_empty() {
+                format!("{}:{}", input.uid, random_transfer_suffix())
+            } else {
+                format!("{}:{}", input.uid, input.msg_id)
+            };
+            // Giữ tên người nhận như bản Rust cũ (set khi tên rỗng) để
+            // BXH hiển thị tên — JS pay không set tên người nhận.
+            {
                 let mut receiver = wallet.load(&target_uid);
                 if receiver.name.is_empty() {
-                    receiver.name = target_name;
+                    receiver.name = target_name.clone();
+                    wallet.save(&target_uid, &receiver);
                 }
-                receiver.coins += amount;
-                if !wallet.save(&target_uid, &receiver) {
-                    return TlmnOutput::text(
-                        "⏳ Người nhận đã được cộng xu; bot đang hoàn tất biên nhận, không cần gửi lại lệnh.",
-                    );
+            }
+            if action == "pay" {
+                match begin_pay(wallet, ledger, &input.uid, &target_uid, amount, &transfer_id) {
+                    PayBeginOutcome::Ok => {}
+                    PayBeginOutcome::Insufficient { .. } => {
+                        return TlmnOutput::text(format!(
+                            "💸 Bạn không đủ xu để chuyển {}.",
+                            format_money(amount)
+                        ))
+                    }
+                    PayBeginOutcome::HasPending => {
+                        return TlmnOutput::text(
+                            "⏳ Bạn đang có giao dịch chờ đồng bộ. Vui lòng đợi bot xử lý xong trước khi chuyển tiếp.",
+                        )
+                    }
+                    PayBeginOutcome::StorageFailed => {
+                        return TlmnOutput::text(
+                            "⏳ Giao dịch đã lưu chờ xử lý. Không gửi lại lệnh.",
+                        )
+                    }
                 }
-                return TlmnOutput::text(format!(
-                    "✅ Đã chuyển {} cho người chơi.",
-                    format_money(amount)
-                ));
+                match complete_pay(wallet, ledger, &input.uid, &target_uid, amount, &transfer_id) {
+                    Ok(()) => {
+                        return TlmnOutput::text(format!(
+                            "✅ Đã chuyển {} cho người chơi.",
+                            format_money(amount)
+                        ))
+                    }
+                    Err(PayCompleteError::TargetFailed) => {
+                        return TlmnOutput::text(
+                            "⏳ Giao dịch đã lưu chờ xử lý. Không gửi lại lệnh.",
+                        )
+                    }
+                    Err(PayCompleteError::FinalizeFailed) => {
+                        return TlmnOutput::text(
+                            "⏳ Người nhận đã được cộng xu; bot đang hoàn tất biên nhận, không cần gửi lại lệnh.",
+                        )
+                    }
+                }
             }
             // nap
-            let mut receiver = wallet.load(&target_uid);
-            if receiver.name.is_empty() {
-                receiver.name = target_name;
+            match nap(wallet, ledger, &target_uid, amount, &transfer_id) {
+                Ok(_) => {
+                    return TlmnOutput::text(format!(
+                        "✅ Đã nạp {} cho người chơi.",
+                        format_money(amount)
+                    ))
+                }
+                Err(()) => {
+                    return TlmnOutput::text(
+                        "❌ Không thể cập nhật ví người nhận; vui lòng thử lại sau.",
+                    )
+                }
             }
-            receiver.coins += amount;
-            if !wallet.save(&target_uid, &receiver) {
-                return TlmnOutput::text(
-                    "❌ Không thể cập nhật ví người nhận; vui lòng thử lại sau.",
-                );
-            }
-            return TlmnOutput::text(format!(
-                "✅ Đã nạp {} cho người chơi.",
-                format_money(amount)
-            ));
         }
 
         // goiy / hint / suggest — gợi ý nước đi (gửi RIÊNG như JS).
@@ -1217,12 +1371,12 @@ impl TlmnHandler {
 
         // auto — bot đánh giúp (nước gợi ý) hoặc tự bỏ lượt.
         if action == "auto" {
-            return self.do_auto(games, wallet, &input.thread_id, &input.uid, &input.name);
+            return self.do_auto(games, wallet, ledger, &input.thread_id, &input.uid, &input.name);
         }
 
         // pass / bo — bỏ lượt.
         if matches!(action.as_str(), "pass" | "bo") {
-            return self.do_pass(games, wallet, &input.thread_id, &input.uid, &input.name);
+            return self.do_pass(games, wallet, ledger, &input.thread_id, &input.uid, &input.name);
         }
 
         // Không khớp nhánh nào → help như JS.
@@ -1235,6 +1389,7 @@ impl TlmnHandler {
         &mut self,
         games: &mut Games,
         wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         thread_id: &str,
         uid: &str,
     ) -> TlmnOutput {
@@ -1254,14 +1409,23 @@ impl TlmnHandler {
             Err(_) => TlmnOutput::text("⚠️ Bạn chưa ở trong bàn Tiến Lên."),
             Ok(outcome) => {
                 if outcome.cancelled {
+                    // Chủ rời / hết người → hủy bàn chờ: hoàn ký quỹ
+                    // (thường chưa giữ gì vì reserve chỉ ở `start`).
+                    let mut room = outcome.room;
+                    if !refund_room(wallet, ledger, &mut room.escrow, &room.id) {
+                        games.tlmn.restore(room);
+                        return TlmnOutput::text(
+                            "⚠️ Bàn đang có khoản cược chờ chưa hoàn an toàn. Bàn vẫn được giữ để đối soát, chưa bị xóa.",
+                        );
+                    }
                     let mut out = TlmnOutput::table(table_caption(
-                        &outcome.room,
+                        &room,
                         "👋 Một người chơi đã rời bàn.",
                     ));
                     out.replies.push(TlmnReply::text("👋 Bạn đã rời bàn chờ."));
                     out
                 } else if outcome.finished {
-                    self.finish_output(wallet, &outcome.room, "")
+                    self.finish_output(games, wallet, ledger, &outcome.room, "")
                 } else {
                     let mut out =
                         self.caption_with_turn(&outcome.room, "👋 Một người chơi đã rời bàn.");
@@ -1317,6 +1481,7 @@ impl TlmnHandler {
         &mut self,
         games: &mut Games,
         wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         thread_id: &str,
         uid: &str,
         _name: &str,
@@ -1345,14 +1510,14 @@ impl TlmnHandler {
             Err(_) => TlmnOutput::text("⚠️ Bot không đánh được nước gợi ý."),
             Ok(outcome) => {
                 if outcome.finished {
-                    return self.finish_output(wallet, &outcome.room, "");
+                    return self.finish_output(games, wallet, ledger, &outcome.room, "");
                 }
                 let (room, finished) = self.advance_ai(games, thread_id);
                 let Some(room) = room else {
                     return TlmnOutput::text("⚠️ Ván Tiến Lên đã kết thúc.");
                 };
                 if finished {
-                    return self.finish_output(wallet, &room, "");
+                    return self.finish_output(games, wallet, ledger, &room, "");
                 }
                 let mut out = self.caption_with_turn(
                     &room,
@@ -1372,6 +1537,7 @@ impl TlmnHandler {
         &mut self,
         games: &mut Games,
         wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         thread_id: &str,
         uid: &str,
         name: &str,
@@ -1393,7 +1559,7 @@ impl TlmnHandler {
                     return TlmnOutput::text("⚠️ Ván Tiến Lên đã kết thúc.");
                 };
                 if finished {
-                    return self.finish_output(wallet, &room, "");
+                    return self.finish_output(games, wallet, ledger, &room, "");
                 }
                 let notice = if outcome.round_cleared {
                     format!("↪️ {name} đã bỏ lượt • Vòng mới bắt đầu.")
@@ -1412,6 +1578,7 @@ impl TlmnHandler {
         &mut self,
         games: &mut Games,
         wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         thread_id: &str,
         uid: &str,
         name: &str,
@@ -1464,7 +1631,7 @@ impl TlmnHandler {
             Err(_) => TlmnOutput::text("⚠️ Không thể đánh bộ bài này."),
             Ok(outcome) => {
                 if outcome.finished {
-                    return self.finish_output(wallet, &outcome.room, "");
+                    return self.finish_output(games, wallet, ledger, &outcome.room, "");
                 }
                 let hand_count = outcome.room.hand_count(uid);
                 let mut notice = format!(
@@ -1481,7 +1648,7 @@ impl TlmnHandler {
                     return TlmnOutput::text("⚠️ Ván Tiến Lên đã kết thúc.");
                 };
                 if finished {
-                    return self.finish_output(wallet, &room, "");
+                    return self.finish_output(games, wallet, ledger, &room, "");
                 }
                 let mut out = self.caption_with_turn(&room, &notice);
                 out.effects.extend(self.deal_hands(&room));
@@ -1498,6 +1665,7 @@ impl TlmnHandler {
         &mut self,
         games: &mut Games,
         wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         incoming: TlmnIncoming,
     ) -> TlmnOutput {
         let text = incoming.text.trim().to_string();
@@ -1519,9 +1687,10 @@ impl TlmnHandler {
                     is_group: incoming.is_group,
                     game_enabled: incoming.game_enabled,
                     mentions: Vec::new(),
+                    msg_id: String::new(),
                     now_ms: incoming.now_ms,
                 };
-                return self.handle_command(games, wallet, input);
+                return self.handle_command(games, wallet, ledger, input);
             }
             return TlmnOutput::empty();
         }
@@ -1538,12 +1707,13 @@ impl TlmnHandler {
                 is_group: incoming.is_group,
                 game_enabled: incoming.game_enabled,
                 mentions: Vec::new(),
+                msg_id: String::new(),
                 now_ms: incoming.now_ms,
             };
-            return self.handle_command(games, wallet, input);
+            return self.handle_command(games, wallet, ledger, input);
         }
         if lower == "leave" {
-            return self.do_leave(games, wallet, &thread_id, &uid);
+            return self.do_leave(games, wallet, ledger, &thread_id, &uid);
         }
 
         let Some(room) = games.tlmn.get(&thread_id) else {
@@ -1561,9 +1731,10 @@ impl TlmnHandler {
                     is_group: incoming.is_group,
                     game_enabled: incoming.game_enabled,
                     mentions: Vec::new(),
+                    msg_id: String::new(),
                     now_ms: incoming.now_ms,
                 };
-                return self.handle_command(games, wallet, input);
+                return self.handle_command(games, wallet, ledger, input);
             }
             if lower == "start" {
                 let input = TlmnInput {
@@ -1576,9 +1747,10 @@ impl TlmnHandler {
                     is_group: incoming.is_group,
                     game_enabled: incoming.game_enabled,
                     mentions: Vec::new(),
+                    msg_id: String::new(),
                     now_ms: incoming.now_ms,
                 };
-                return self.handle_command(games, wallet, input);
+                return self.handle_command(games, wallet, ledger, input);
             }
             if lower.starts_with("join ") {
                 let code = lower[5..].trim().to_string();
@@ -1592,9 +1764,10 @@ impl TlmnHandler {
                     is_group: incoming.is_group,
                     game_enabled: incoming.game_enabled,
                     mentions: Vec::new(),
+                    msg_id: String::new(),
                     now_ms: incoming.now_ms,
                 };
-                return self.handle_command(games, wallet, input);
+                return self.handle_command(games, wallet, ledger, input);
             }
             return TlmnOutput::empty();
         }
@@ -1608,13 +1781,13 @@ impl TlmnHandler {
             lower.as_str(),
             "auto" | "danh nhanh" | "ra nhanh" | "tu dong"
         ) {
-            return self.do_auto(games, wallet, &thread_id, &uid, &name);
+            return self.do_auto(games, wallet, ledger, &thread_id, &uid, &name);
         }
         if matches!(lower.as_str(), "bo" | "pass" | "skip") {
-            return self.do_pass(games, wallet, &thread_id, &uid, &name);
+            return self.do_pass(games, wallet, ledger, &thread_id, &uid, &name);
         }
         if looks_like_tlmn_play(&lower) {
-            return self.do_play(games, wallet, &thread_id, &uid, &name, &text);
+            return self.do_play(games, wallet, ledger, &thread_id, &uid, &name, &text);
         }
         TlmnOutput::empty()
     }
@@ -1624,6 +1797,7 @@ impl TlmnHandler {
         &mut self,
         games: &mut Games,
         wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         thread_id: &str,
         uid: &str,
     ) -> TlmnOutput {
@@ -1631,14 +1805,14 @@ impl TlmnHandler {
             Err(_) => TlmnOutput::empty(),
             Ok(outcome) => {
                 if outcome.finished {
-                    return self.finish_output(wallet, &outcome.room, "");
+                    return self.finish_output(games, wallet, ledger, &outcome.room, "");
                 }
                 let (room, finished) = self.advance_ai(games, thread_id);
                 let Some(room) = room else {
                     return TlmnOutput::text("⚠️ Ván Tiến Lên đã kết thúc.");
                 };
                 if finished {
-                    return self.finish_output(wallet, &room, "");
+                    return self.finish_output(games, wallet, ledger, &room, "");
                 }
                 let notice = if outcome.action == "pass" {
                     "⏰ Hết 60 giây, Bot tự bỏ lượt.".to_string()
@@ -1666,6 +1840,7 @@ impl TlmnHandler {
         &mut self,
         games: &mut Games,
         wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         thread_id: &str,
         deadline_ms: u64,
     ) -> TlmnOutput {
@@ -1673,14 +1848,14 @@ impl TlmnHandler {
             Err(_) => TlmnOutput::empty(),
             Ok((room, finished)) => {
                 if finished {
-                    return self.finish_output(wallet, &room, "");
+                    return self.finish_output(games, wallet, ledger, &room, "");
                 }
                 let (room, finished) = self.advance_ai(games, thread_id);
                 let Some(room) = room else {
                     return TlmnOutput::text("⚠️ Không thể bắt đầu bàn Tiến Lên.");
                 };
                 if finished {
-                    return self.finish_output(wallet, &room, "");
+                    return self.finish_output(games, wallet, ledger, &room, "");
                 }
                 let notice = if room.practice {
                     "🎮 Đã chia bài luyện tập cho Admin. AI sẽ tự tìm nước đánh hợp lệ, không tự động nhường lượt."
@@ -1702,16 +1877,26 @@ impl TlmnHandler {
     pub fn handle_lobby_timeout(
         &mut self,
         games: &mut Games,
+        wallet: &mut dyn TlmnWallet,
+        ledger: &mut TxLedger,
         thread_id: &str,
         ticket: TlmnLobbyTicket,
         now_ms: u64,
     ) -> TlmnOutput {
         match games.tlmn.expire_lobby(thread_id, ticket, now_ms) {
             None => TlmnOutput::empty(),
-            Some(room) => TlmnOutput::text(format!(
-                "⌛ Bàn Tiến Lên #{} tự hủy sau thời gian chờ. Khoản cược chờ (nếu có) đã được hoàn.",
-                room.id
-            )),
+            Some(mut room) => {
+                if !refund_room(wallet, ledger, &mut room.escrow, &room.id) {
+                    games.tlmn.restore(room);
+                    return TlmnOutput::text(
+                        "⚠️ Bàn Tiến Lên chờ quá lâu nhưng chưa hoàn được khoản cược đang chờ; bàn vẫn được giữ để đối soát.",
+                    );
+                }
+                TlmnOutput::text(format!(
+                    "⌛ Bàn Tiến Lên #{} tự hủy sau thời gian chờ. Khoản cược chờ (nếu có) đã được hoàn.",
+                    room.id
+                ))
+            }
         }
     }
 }
@@ -1786,7 +1971,18 @@ mod tests {
             is_group: true,
             game_enabled: true,
             mentions: Vec::new(),
+            msg_id: String::new(),
             now_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// Nạp xu cho test start (giữ 100×cược = 500k/người, ví mặc định
+    /// 100k không đủ — đúng JS `reserveRoomWallets`).
+    fn fund(wallet: &mut MemTlmnWallet, uids: &[&str]) {
+        for uid in uids {
+            let mut d = wallet.load(uid);
+            d.coins = 10_000_000;
+            wallet.save(uid, &d);
         }
     }
 
@@ -1796,14 +1992,20 @@ mod tests {
         i
     }
 
-    fn start_game(games: &mut Games, wallet: &mut MemTlmnWallet, thread: &str) {
+    fn start_game(
+        games: &mut Games,
+        wallet: &mut MemTlmnWallet,
+        mut ledger: &mut crate::escrow::TxLedger,
+        thread: &str,
+    ) {
         let mut h = TlmnHandler::new();
-        h.handle_command(games, wallet, input(thread, "u1", &["go"]));
-        h.handle_command(games, wallet, input(thread, "u2", &["go"]));
+        h.handle_command(games, wallet, &mut ledger, input(thread, "u1", &["go"]));
+        h.handle_command(games, wallet, &mut ledger, input(thread, "u2", &["go"]));
         // `start` chỉ bắt đầu đếm ngược 10s (JS `startRoom`) — chia bài
         // khi hết giờ qua `handle_countdown_complete` (câu báo chia bài
         // đúng JS `completeStartCountdown`).
-        let out = h.handle_command(games, wallet, input(thread, "u1", &["start"]));
+        fund(wallet, &["u1", "u2"]);
+        let out = h.handle_command(games, wallet, &mut ledger, input(thread, "u1", &["start"]));
         assert!(
             out.joined_text().contains("bắt đầu sau 10 giây"),
             "{}",
@@ -1814,7 +2016,7 @@ mod tests {
             .get(thread)
             .and_then(|r| r.start_countdown_at_ms)
             .expect("phải đang đếm ngược sau start");
-        let out = h.handle_countdown_complete(games, wallet, thread, deadline);
+        let out = h.handle_countdown_complete(games, wallet, &mut ledger, thread, deadline);
         assert!(
             out.joined_text().contains("Đã chia bài cho từng người"),
             "{}",
@@ -1827,8 +2029,9 @@ mod tests {
         // Bàn đang chờ: handCount null (renderer vẽ "ĐANG CHỜ").
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
         let mut h = TlmnHandler::new();
-        h.handle_command(&mut games, &mut wallet, input("t-spec-tlmn", "u1", &["go"]));
+        h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-spec-tlmn", "u1", &["go"]));
         let room = games.tlmn.get("t-spec-tlmn").unwrap().clone();
         let spec = tlmn_canvas_spec(&room, "table", "u1", false);
         assert_eq!(spec["type"], "tlmn");
@@ -1837,7 +2040,7 @@ mod tests {
         assert_eq!(spec["room"]["waiting"], true);
         assert!(spec["room"]["players"][0]["handCount"].is_null());
         // Ván đã chia: mỗi người 13 lá, hand đủ lá, biến thể admin.
-        start_game(&mut games, &mut wallet, "t-spec-tlmn-2");
+        start_game(&mut games, &mut wallet, &mut ledger, "t-spec-tlmn-2");
         let room = games.tlmn.get("t-spec-tlmn-2").unwrap().clone();
         let spec = tlmn_canvas_spec(&room, "table", "u1", false);
         assert_eq!(spec["room"]["waiting"], false);
@@ -1857,15 +2060,16 @@ mod tests {
     fn start_va_timeout_danh_dau_table_va_gui_dm_moi_nguoi() {
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
-        start_game(&mut games, &mut wallet, "t-spec-tlmn-3");
+        let mut ledger = crate::escrow::TxLedger::new();
+        start_game(&mut games, &mut wallet, &mut ledger, "t-spec-tlmn-3");
         let mut h = TlmnHandler::new();
         // Lỗi (start lại khi đang chơi) không phải cập nhật bàn.
-        let err = h.handle_command(&mut games, &mut wallet, input("t-spec-tlmn-3", "u1", &["start"]));
+        let err = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-spec-tlmn-3", "u1", &["start"]));
         assert!(!err.show_table);
         // Hết giờ lượt đầu: nhóm nhận caption bàn + DM bài mới cho MỌI
         // người trong bàn — hồi quy lỗi T6 (timer vứt toàn bộ SendPrivate).
         let turn_uid = games.tlmn.get("t-spec-tlmn-3").unwrap().turn_uid.clone();
-        let out = h.handle_turn_timeout(&mut games, &mut wallet, "t-spec-tlmn-3", &turn_uid);
+        let out = h.handle_turn_timeout(&mut games, &mut wallet, &mut ledger, "t-spec-tlmn-3", &turn_uid);
         assert!(out.show_table, "timeout phải là cập nhật bàn");
         let dms: Vec<&str> = out
             .effects
@@ -1962,13 +2166,15 @@ mod tests {
     fn command_go_start_dem_nguoc_roi_moi_chia_bai() {
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
         let mut h = TlmnHandler::new();
-        let out = h.handle_command(&mut games, &mut wallet, input("t1", "u1", &["go"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t1", "u1", &["go"]));
         assert!(out.joined_text().contains("BÀN CHƠI TIẾN LÊN"), "{}", out.joined_text());
-        let out = h.handle_command(&mut games, &mut wallet, input("t1", "u2", &["go"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t1", "u2", &["go"]));
         assert!(out.joined_text().contains("đã tham gia bàn"), "{}", out.joined_text());
         // `start` chỉ đếm ngược 10s, chưa chia bài (JS `startRoom`).
-        let out = h.handle_command(&mut games, &mut wallet, input("t1", "u1", &["start"]));
+        fund(&mut wallet, &["u1", "u2"]);
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t1", "u1", &["start"]));
         let text = out.joined_text();
         assert!(text.contains("bắt đầu sau 10 giây"), "{text}");
         assert!(text.contains("Trận đấu bắt đầu sau"), "{text}");
@@ -1983,7 +2189,7 @@ mod tests {
         assert!(room.start_countdown_at_ms.is_some());
         // Hết 10s mới chia bài (JS `completeStartCountdown`).
         let deadline = room.start_countdown_at_ms.unwrap();
-        let out = h.handle_countdown_complete(&mut games, &mut wallet, "t1", deadline);
+        let out = h.handle_countdown_complete(&mut games, &mut wallet, &mut ledger, "t1", deadline);
         let text = out.joined_text();
         assert!(text.contains("Đã chia bài cho từng người"), "{text}");
         assert!(out
@@ -2014,7 +2220,7 @@ mod tests {
             now_ms: 1_700_000_000_000,
         };
         assert!(h.is_tlmn_message(&games, "t1", &turn_uid, &first_code, true));
-        let out = h.handle_incoming(&mut games, &mut wallet, inc);
+        let out = h.handle_incoming(&mut games, &mut wallet, &mut ledger, inc);
         // Nước đầu phải là 3♠ nếu người đi trước giữ nó, ngược lại đánh
         // lá thường là hợp lệ.
         let text = out.joined_text();
@@ -2028,12 +2234,14 @@ mod tests {
     fn dem_nguoc_chan_vao_roi_va_start_lai() {
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
         let mut h = TlmnHandler::new();
-        h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["go"]));
-        h.handle_command(&mut games, &mut wallet, input("t-cd", "u2", &["go"]));
-        h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["start"]));
+        h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-cd", "u1", &["go"]));
+        h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-cd", "u2", &["go"]));
+        fund(&mut wallet, &["u1", "u2"]);
+        h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-cd", "u1", &["start"]));
         // Vào giữa chừng (go/join) bị chặn như JS `STARTING`.
-        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u3", &["go"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-cd", "u3", &["go"]));
         assert!(
             out.joined_text().contains("đang đếm ngược, không thể vào giữa chừng"),
             "{}",
@@ -2042,7 +2250,7 @@ mod tests {
         let code = games.tlmn.get("t-cd").unwrap().id.clone();
         let out = h.handle_command(
             &mut games,
-            &mut wallet,
+            &mut wallet, &mut ledger,
             input("t-cd", "u3", &["join", &code]),
         );
         assert!(
@@ -2051,14 +2259,14 @@ mod tests {
             out.joined_text()
         );
         // Bấm start lại khi đang đếm ngược.
-        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["start"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-cd", "u1", &["start"]));
         assert!(
             out.joined_text().contains("đang đếm ngược. Vui lòng đợi đồng hồ về 0"),
             "{}",
             out.joined_text()
         );
         // Rời bàn lúc đếm ngược bị chặn; chỉ chủ phòng `stop` được.
-        let out = h.handle_command(&mut games, &mut wallet, input("t-cd", "u2", &["leave"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-cd", "u2", &["leave"]));
         assert!(
             out.joined_text().contains("Không thể rời bàn lúc này"),
             "{}",
@@ -2066,14 +2274,14 @@ mod tests {
         );
         // Hành động khác (cuoc) cũng bị chặn bằng câu chung JS.
         let out =
-            h.handle_command(&mut games, &mut wallet, input("t-cd", "u1", &["cuoc", "5k"]));
+            h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-cd", "u1", &["cuoc", "5k"]));
         assert!(
             out.joined_text().contains("Chỉ chủ phòng có thể dùng !tlmn stop để hủy"),
             "{}",
             out.joined_text()
         );
         // Vé đếm ngược sai thì không chia bài (timer cũ tự vô hiệu).
-        let out = h.handle_countdown_complete(&mut games, &mut wallet, "t-cd", 1);
+        let out = h.handle_countdown_complete(&mut games, &mut wallet, &mut ledger, "t-cd", 1);
         assert!(out.joined_text().is_empty());
         assert_eq!(games.tlmn.get("t-cd").unwrap().hand_count("u1"), 0);
     }
@@ -2082,9 +2290,10 @@ mod tests {
     fn lobby_60_giay_het_han_huy_ban() {
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
         let mut h = TlmnHandler::new();
         // Mở bàn là có vé lobby 60 giây (JS `scheduleLobbyCleanup`).
-        let out = h.handle_command(&mut games, &mut wallet, input("t-lb", "u1", &["go"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-lb", "u1", &["go"]));
         let ticket = out
             .effects
             .iter()
@@ -2102,17 +2311,17 @@ mod tests {
         );
         // Chưa hết hạn thì không hủy (gọi sớm với now < deadline).
         let out =
-            h.handle_lobby_timeout(&mut games, "t-lb", ticket, ticket.deadline_ms - 1);
+            h.handle_lobby_timeout(&mut games, &mut wallet, &mut ledger, "t-lb", ticket, ticket.deadline_ms - 1);
         assert!(out.joined_text().is_empty());
         assert!(games.tlmn.get("t-lb").is_some());
         // Hết hạn → hủy bàn + báo đúng câu JS.
-        let out = h.handle_lobby_timeout(&mut games, "t-lb", ticket, ticket.deadline_ms);
+        let out = h.handle_lobby_timeout(&mut games, &mut wallet, &mut ledger, "t-lb", ticket, ticket.deadline_ms);
         let text = out.joined_text();
         assert!(text.contains("tự hủy sau thời gian chờ"), "{text}");
         assert!(text.contains("Khoản cược chờ (nếu có) đã được hoàn"), "{text}");
         assert!(games.tlmn.get("t-lb").is_none());
         // Vé cũ gọi lại cũng im (bàn đã mất).
-        let out = h.handle_lobby_timeout(&mut games, "t-lb", ticket, ticket.deadline_ms);
+        let out = h.handle_lobby_timeout(&mut games, &mut wallet, &mut ledger, "t-lb", ticket, ticket.deadline_ms);
         assert!(out.joined_text().is_empty());
     }
 
@@ -2120,8 +2329,9 @@ mod tests {
     fn lobby_khong_huy_ban_dang_dem_nguoc_va_ai_dem_nguoc() {
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
         let mut h = TlmnHandler::new();
-        let out = h.handle_command(&mut games, &mut wallet, input("t-lb2", "u1", &["go"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-lb2", "u1", &["go"]));
         let ticket = out
             .effects
             .iter()
@@ -2130,18 +2340,19 @@ mod tests {
                 _ => None,
             })
             .expect("phải có vé lobby");
-        h.handle_command(&mut games, &mut wallet, input("t-lb2", "u2", &["go"]));
-        h.handle_command(&mut games, &mut wallet, input("t-lb2", "u1", &["start"]));
+        h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-lb2", "u2", &["go"]));
+        fund(&mut wallet, &["u1", "u2"]);
+        h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-lb2", "u1", &["start"]));
         // Bắt đầu đếm ngược thì vé lobby cũ vô hiệu (ván sắp chia bài).
         let out =
-            h.handle_lobby_timeout(&mut games, "t-lb2", ticket, ticket.deadline_ms);
+            h.handle_lobby_timeout(&mut games, &mut wallet, &mut ledger, "t-lb2", ticket, ticket.deadline_ms);
         assert!(out.joined_text().is_empty());
         assert!(games.tlmn.get("t-lb2").is_some());
         // Bàn luyện tập AI cũng đếm ngược 10s như JS `createAiPractice`
         // gọi `startRoom` (không chia bài ngay).
         let out = h.handle_command(
             &mut games,
-            &mut wallet,
+            &mut wallet, &mut ledger,
             admin_input("t-ai", "a1", &["ai"]),
         );
         let text = out.joined_text();
@@ -2153,7 +2364,7 @@ mod tests {
         let room = games.tlmn.get("t-ai").unwrap();
         assert_eq!(room.hand_count("a1"), 0);
         let deadline = room.start_countdown_at_ms.unwrap();
-        let out = h.handle_countdown_complete(&mut games, &mut wallet, "t-ai", deadline);
+        let out = h.handle_countdown_complete(&mut games, &mut wallet, &mut ledger, "t-ai", deadline);
         let text = out.joined_text();
         assert!(text.contains("Đã chia bài luyện tập cho Admin"), "{text}");
         assert_eq!(games.tlmn.get("t-ai").unwrap().hand_count("a1"), 13);
@@ -2163,35 +2374,36 @@ mod tests {
     fn command_info_bxh_pay_nap() {
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
         let mut h = TlmnHandler::new();
         // info = ví, không phải trạng thái bàn.
-        let out = h.handle_command(&mut games, &mut wallet, input("t2", "u1", &["info"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t2", "u1", &["info"]));
         assert!(out.joined_text().contains("TÀI SẢN SÒNG BÀI"), "{}", out.joined_text());
         // bxh rỗng.
-        let out = h.handle_command(&mut games, &mut wallet, input("t2", "u1", &["bxh"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t2", "u1", &["bxh"]));
         assert!(out.joined_text().contains("Chưa có dữ liệu xếp hạng"));
         // pay: thiếu mention/amount.
-        let out = h.handle_command(&mut games, &mut wallet, input("t2", "u1", &["pay"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t2", "u1", &["pay"]));
         assert!(out.joined_text().contains("Dùng:!tlmn pay @user 10k"));
         // pay 10k cho u2.
         let mut i = input("t2", "u1", &["pay", "10k"]);
         i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
-        let out = h.handle_command(&mut games, &mut wallet, i);
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, i);
         assert!(out.joined_text().contains("Đã chuyển 10K$"), "{}", out.joined_text());
         assert_eq!(wallet.load("u1").coins, 90_000);
         assert_eq!(wallet.load("u2").coins, 110_000);
         // nap cần admin.
         let mut i = input("t2", "u1", &["nap", "5k"]);
         i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
-        let out = h.handle_command(&mut games, &mut wallet, i);
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, i);
         assert!(out.joined_text().contains("Chỉ Spadmin/Admin bot"));
         let mut i = admin_input("t2", "a1", &["nap", "5k"]);
         i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
-        let out = h.handle_command(&mut games, &mut wallet, i);
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, i);
         assert!(out.joined_text().contains("Đã nạp 5K$"), "{}", out.joined_text());
         assert_eq!(wallet.load("u2").coins, 115_000);
         // bxh có dữ liệu: u2 giàu nhất.
-        let out = h.handle_command(&mut games, &mut wallet, input("t2", "u1", &["bxh"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t2", "u1", &["bxh"]));
         let text = out.joined_text();
         assert!(text.contains("BXH ĐẠI GIA TIẾN LÊN"), "{text}");
         assert!(text.contains("Người u2"), "{text}");
@@ -2201,18 +2413,19 @@ mod tests {
     fn command_ai_chi_admin_va_on_off() {
         let mut games = Games::default();
         let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
         let mut h = TlmnHandler::new();
-        let out = h.handle_command(&mut games, &mut wallet, input("t3", "u1", &["ai"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t3", "u1", &["ai"]));
         assert!(out.joined_text().contains("chỉ dành cho Admin bot"), "{}", out.joined_text());
-        let out = h.handle_command(&mut games, &mut wallet, admin_input("t3", "a1", &["ai"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, admin_input("t3", "a1", &["ai"]));
         let text = out.joined_text();
         assert!(text.contains("Luyện tập với 3 AI") || text.contains("Đã chia 13 lá"), "{text}");
         // on/off cần admin — kiểm tra trên thread chưa đếm ngược (thread
         // t3 đang đếm ngược sau `ai` nên `off` bị chặn bằng câu đếm ngược
         // của JS trước khi tới nhánh kiểm tra quyền).
-        let out = h.handle_command(&mut games, &mut wallet, input("t3-off", "u1", &["off"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t3-off", "u1", &["off"]));
         assert!(out.joined_text().contains("Chỉ Spadmin/Admin bot"));
-        let out = h.handle_command(&mut games, &mut wallet, admin_input("t3-off", "a1", &["off"]));
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, admin_input("t3-off", "a1", &["off"]));
         assert!(out.joined_text().contains("Đã tắt Tiến Lên"));
         assert!(out
             .effects
@@ -2248,5 +2461,67 @@ mod tests {
         assert_eq!(format_money(5_000), "5K$");
         assert_eq!(format_money(1_500), "1.500$");
         assert_eq!(format_money(500), "500$");
+    }
+
+    // ── Đợt 3 (B7): pay/nap idempotent + hoàn cược khi hủy ──
+
+    #[test]
+    fn pay_2_lan_cung_msg_id_chi_tru_1_lan() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
+        let mut h = TlmnHandler::new();
+        let mut i = input("t-pay2", "u1", &["pay", "10k"]);
+        i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
+        i.msg_id = "msg-1".to_string();
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, i);
+        assert!(out.joined_text().contains("Đã chuyển 10K$"), "{}", out.joined_text());
+        assert_eq!(wallet.load("u1").coins, 90_000);
+        assert_eq!(wallet.load("u2").coins, 110_000);
+        // Gửi lại đúng lệnh (cùng msg_id) → báo thành công nhưng không trừ nữa.
+        let mut i = input("t-pay2", "u1", &["pay", "10k"]);
+        i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
+        i.msg_id = "msg-1".to_string();
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, i);
+        assert!(out.joined_text().contains("Đã chuyển 10K$"), "{}", out.joined_text());
+        assert_eq!(wallet.load("u1").coins, 90_000);
+        assert_eq!(wallet.load("u2").coins, 110_000);
+    }
+
+    #[test]
+    fn nap_2_lan_cung_msg_id_chi_cong_1_lan() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
+        let mut h = TlmnHandler::new();
+        let mut i = admin_input("t-nap2", "a1", &["nap", "5k"]);
+        i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
+        i.msg_id = "msg-9".to_string();
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, i);
+        assert!(out.joined_text().contains("Đã nạp 5K$"), "{}", out.joined_text());
+        assert_eq!(wallet.load("u2").coins, 105_000);
+        let mut i = admin_input("t-nap2", "a1", &["nap", "5k"]);
+        i.mentions = vec![("u2".to_string(), "Người u2".to_string())];
+        i.msg_id = "msg-9".to_string();
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, i);
+        assert!(out.joined_text().contains("Đã nạp 5K$"), "{}", out.joined_text());
+        assert_eq!(wallet.load("u2").coins, 105_000);
+    }
+
+    #[test]
+    fn stop_khi_dang_dem_nguoc_hoan_du_tien_giu() {
+        let mut games = Games::default();
+        let mut wallet = MemTlmnWallet::default();
+        let mut ledger = crate::escrow::TxLedger::new();
+        start_game(&mut games, &mut wallet, &mut ledger, "t-esc2");
+        // start đã giữ 100×5000=500k/người (ví đã nạp 10M trong start_game).
+        assert_eq!(wallet.load("u1").coins, 9_500_000);
+        assert_eq!(wallet.load("u2").coins, 9_500_000);
+        let mut h = TlmnHandler::new();
+        let out = h.handle_command(&mut games, &mut wallet, &mut ledger, input("t-esc2", "u1", &["stop"]));
+        assert!(out.joined_text().contains("Đã hủy bàn"), "{}", out.joined_text());
+        assert_eq!(wallet.load("u1").coins, 10_000_000);
+        assert_eq!(wallet.load("u2").coins, 10_000_000);
+        assert!(games.tlmn.get("t-esc2").is_none());
     }
 }

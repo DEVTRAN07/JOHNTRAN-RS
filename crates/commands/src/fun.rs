@@ -37,11 +37,17 @@ use std::time::Duration;
 use crate::{CmdCtx, CmdReply};
 use games::caro;
 use games::caro_cmd;
+use games::escrow::{
+    pay_ledger, reconcile_pending, reconcile_pending_transfers, refund_room, settle_room,
+    EscrowPlayer,
+};
 use games::game_stats;
 use games::ghepchu;
 use games::noitu_cmd;
+use games::room_persist::{sam_from_json, sam_to_json, tlmn_from_json, tlmn_to_json};
 use games::sam_cmd;
 use games::tlmn_cmd;
+use games::wallet_migrate::ensure_wallet_migrated_once;
 use games::{games, now_ms};
 
 fn is_admin(ctx: &CmdCtx<'_>) -> bool {
@@ -53,11 +59,15 @@ fn text(msg: String) -> CmdReply {
 }
 
 /// Cờ bật/tắt game theo nhóm trong `ThreadData` (JS mặc định BẬT).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum GameFlag {
     Caro,
     Noitu,
     Tlmn,
+    /// Sâm không có cờ bật/tắt trong ThreadData (JS cũng không có on/off
+    /// cho Sâm) — biến thể này chỉ để `persist_game_room` /
+    /// `restore_game_room` chọn đúng bàn.
+    Sam,
 }
 
 fn game_flag_of(data: &store::ThreadData, game: GameFlag) -> Option<bool> {
@@ -65,6 +75,7 @@ fn game_flag_of(data: &store::ThreadData, game: GameFlag) -> Option<bool> {
         GameFlag::Caro => data.caro_enabled,
         GameFlag::Noitu => data.noitu_enabled,
         GameFlag::Tlmn => data.tlmn_enabled,
+        GameFlag::Sam => None,
     }
 }
 
@@ -91,8 +102,346 @@ async fn save_game_flag(ctx: &CmdCtx<'_>, game: GameFlag, enabled: bool) -> bool
         GameFlag::Caro => data.caro_enabled = Some(enabled),
         GameFlag::Noitu => data.noitu_enabled = Some(enabled),
         GameFlag::Tlmn => data.tlmn_enabled = Some(enabled),
+        // Sâm không có cờ bật/tắt — không bao giờ gọi save_game_flag(Sam).
+        GameFlag::Sam => {}
     }
     ctx.thread_store.set_data(ctx.thread_id, &data).await.is_ok()
+}
+
+/// Lưu bàn Sâm/TLMN hiện tại vào ThreadData (port JS `persistRoom`).
+/// Không có bàn -> xóa key (bàn đã kết thúc/hủy). Lỗi lưu -> false
+/// (adapter báo thêm vào câu trả lời như `save_game_flag`).
+async fn persist_game_room(ctx: &CmdCtx<'_>, game: GameFlag) -> bool {
+    let value = match game {
+        GameFlag::Sam => lock_recover(games()).sam.get(ctx.thread_id).map(|r| sam_to_json(&r)),
+        GameFlag::Tlmn => lock_recover(games()).tlmn.get(ctx.thread_id).map(|r| tlmn_to_json(&r)),
+        _ => return true,
+    };
+    let mut data = ctx
+        .thread_store
+        .get_data(ctx.thread_id)
+        .await
+        .unwrap_or_default();
+    match game {
+        GameFlag::Sam => data.sam_room = value,
+        GameFlag::Tlmn => data.tlmn_room = value,
+        _ => {}
+    }
+    ctx.thread_store.set_data(ctx.thread_id, &data).await.is_ok()
+}
+
+/// Xóa key bàn đã lưu (bàn đã dọn xong, không còn gì để khôi phục).
+async fn clear_game_room(ctx: &CmdCtx<'_>, game: GameFlag) {
+    let mut data = ctx
+        .thread_store
+        .get_data(ctx.thread_id)
+        .await
+        .unwrap_or_default();
+    match game {
+        GameFlag::Sam => data.sam_room = None,
+        GameFlag::Tlmn => data.tlmn_room = None,
+        _ => return,
+    }
+    let _ = ctx.thread_store.set_data(ctx.thread_id, &data).await;
+}
+
+/// Khôi phục bàn đã lưu bền khi lệnh game đầu tiên sau restart chạy
+/// (port JS `onLoad` — chạy lười, không phải lúc boot, vì adapter chỉ
+/// nhận lệnh trong nhóm; bot chỉ nhận lệnh trong nhóm nên lệnh đầu tiên
+/// sau restart là lúc thích hợp). Text khôi phục xếp vào
+/// `PENDING_NOTICES` để lệnh hiện tại gửi kèm.
+async fn restore_game_room(ctx: &CmdCtx<'_>, game: GameFlag) {
+    match game {
+        GameFlag::Sam => restore_sam_room(ctx).await,
+        GameFlag::Tlmn => restore_tlmn_room(ctx).await,
+        _ => {}
+    }
+}
+
+/// Kết quả quyết định khôi phục bàn (tính trong khối khóa ví/sổ — KHÔNG
+/// await khi đang giữ khóa, để future khôi phục vẫn `Send` cho router
+/// spawn trong `JoinSet`).
+struct RestoreOutcome {
+    /// true = xóa key bàn đã lưu; false = persist lại snapshot (bàn đã
+    /// đưa về RAM).
+    clear_saved: bool,
+    /// Hẹn lại timer đếm ngược (deadline ms).
+    countdown_timer: Option<u64>,
+    /// Hẹn lại timer lượt (deadline ms, turn uid).
+    turn_timer: Option<(u64, String)>,
+    notice: Option<String>,
+}
+
+impl RestoreOutcome {
+    fn clear(notice: Option<String>) -> Self {
+        Self { clear_saved: true, countdown_timer: None, turn_timer: None, notice }
+    }
+    fn persist(notice: Option<String>) -> Self {
+        Self { clear_saved: false, countdown_timer: None, turn_timer: None, notice }
+    }
+}
+
+async fn restore_sam_room(ctx: &CmdCtx<'_>) {
+    let thread_id = ctx.thread_id.to_string();
+    if lock_recover(games()).sam.get(&thread_id).is_some() {
+        return; // RAM đã có bàn — không cần khôi phục.
+    }
+    let saved = match ctx.thread_store.get_data(&thread_id).await {
+        Ok(d) => d.sam_room.clone(),
+        Err(_) => return,
+    };
+    let Some(saved) = saved else { return };
+    let Some(mut room) = sam_from_json(&saved) else {
+        // Dữ liệu hỏng/không đúng phiên bản: GIỮ bản lưu để đối soát tay,
+        // không mở bàn mới đè lên.
+        eprintln!("[game] sam_room lưu bền không đọc được, giữ nguyên để đối soát");
+        return;
+    };
+    // Mọi thao tác ví/sổ chạy trong khối này; khóa được thả khi khối kết
+    // thúc, TRƯỚC mọi `.await` (persist/clear) bên dưới.
+    let outcome = {
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
+        reconcile_pending(&mut room.escrow, &ledger);
+        match room.status {
+            games::sam::RoomStatus::Waiting => {
+                if let Some(deadline) = room.start_countdown_at_ms {
+                    // Đếm ngược đang chạy dở: chỉ hẹn lại khi ký quỹ đủ
+                    // người + đủ mức giữ và hạn chưa qua (đúng JS `onLoad`).
+                    let reserve = games::escrow::sam_reserve_per_player(room.stake);
+                    let locked_ok = room.escrow.locked.len() == room.players.len()
+                        && room
+                            .players
+                            .iter()
+                            .all(|p| room.escrow.locked.get(&p.uid).copied().unwrap_or(0) >= reserve)
+                        && deadline > now_ms();
+                    if locked_ok {
+                        lock_recover(games()).sam.restore(room);
+                        let mut out = RestoreOutcome::persist(Some(
+                            "🔄 Bot đã khôi phục bàn Sâm đang đếm ngược.".to_string(),
+                        ));
+                        out.countdown_timer = Some(deadline);
+                        out
+                    } else if refund_room(&mut *wallet, &mut *ledger, &mut room.escrow, &room.id) {
+                        // Ký quỹ không khớp → hủy đếm ngược + hoàn xu (JS onLoad).
+                        RestoreOutcome::clear(Some(
+                            "🔄 Bot đã khôi phục bàn Sâm: đếm ngược không khớp nên đã hủy và hoàn xu ký quỹ.".to_string(),
+                        ))
+                    } else {
+                        lock_recover(games()).sam.restore(room);
+                        RestoreOutcome::persist(Some(
+                            "⚠️ Bàn Sâm khôi phục sau restart chưa hoàn được khoản cược đang chờ; bàn vẫn được giữ để đối soát.".to_string(),
+                        ))
+                    }
+                } else if refund_room(&mut *wallet, &mut *ledger, &mut room.escrow, &room.id) {
+                    // Bàn chờ không đếm ngược: hoàn cược rồi dọn (JS scheduleLobbyCleanup).
+                    RestoreOutcome::clear(Some(
+                        "🔄 Bot đã khôi phục bàn Sâm chờ, đã hoàn cược và dọn sảnh chờ.".to_string(),
+                    ))
+                } else {
+                    lock_recover(games()).sam.restore(room);
+                    RestoreOutcome::persist(Some(
+                        "⚠️ Bàn Sâm khôi phục sau restart chưa hoàn được khoản cược đang chờ; bàn vẫn được giữ để đối soát.".to_string(),
+                    ))
+                }
+            }
+            games::sam::RoomStatus::Playing => {
+                let deadline = room.turn_deadline_ms;
+                let turn_uid = room.turn_uid.clone();
+                lock_recover(games()).sam.restore(room);
+                let mut out = RestoreOutcome::persist(Some(
+                    "🔄 Bot đã khôi phục ván Sâm sau khi khởi động lại.".to_string(),
+                ));
+                out.turn_timer = deadline.map(|d| (d, turn_uid));
+                out
+            }
+            games::sam::RoomStatus::Finished => {
+                // Ván đã kết thúc mà chưa quyết toán: chốt lại (idempotent)
+                // rồi dọn bàn; đã settle rồi thì chỉ xóa key.
+                if !room.escrow.settled && room.settlement.is_some() && !room.escrow.locked.is_empty()
+                {
+                    let players: Vec<EscrowPlayer> = room
+                        .players
+                        .iter()
+                        .map(|p| EscrowPlayer { uid: p.uid.clone(), name: p.name.clone() })
+                        .collect();
+                    let token = if room.game_token.is_empty() {
+                        room.id.clone()
+                    } else {
+                        room.game_token.clone()
+                    };
+                    let net = room.settlement.as_ref().map(|s| s.net.clone()).unwrap_or_default();
+                    let mut escrow = room.escrow.clone();
+                    match settle_room(
+                        &mut *wallet,
+                        &mut *ledger,
+                        &mut escrow,
+                        &token,
+                        &players,
+                        &net,
+                        &room.winner_uid,
+                        "sam-settle",
+                        None,
+                    ) {
+                        Ok(_) => RestoreOutcome::clear(Some(
+                            "🔄 Bot đã khôi phục ván Sâm đã kết thúc và chốt xu xong.".to_string(),
+                        )),
+                        Err(_) => {
+                            room.escrow = escrow;
+                            lock_recover(games()).sam.restore(room);
+                            RestoreOutcome::persist(Some(
+                                "⚠️ Ván Sâm khôi phục sau restart chưa chốt được xu; bàn vẫn được giữ để đối soát.".to_string(),
+                            ))
+                        }
+                    }
+                } else {
+                    RestoreOutcome::clear(None)
+                }
+            }
+        }
+    };
+    if let Some(deadline) = outcome.countdown_timer {
+        spawn_sam_countdown_timer(thread_id.clone(), deadline);
+    }
+    if let Some((deadline, turn_uid)) = outcome.turn_timer {
+        spawn_sam_turn_timer(thread_id.clone(), deadline, turn_uid);
+    }
+    if outcome.clear_saved {
+        clear_game_room(ctx, GameFlag::Sam).await;
+    } else {
+        let _ = persist_game_room(ctx, GameFlag::Sam).await;
+    }
+    if let Some(notice) = outcome.notice {
+        queue_notice(&thread_id, notice);
+    }
+}
+
+async fn restore_tlmn_room(ctx: &CmdCtx<'_>) {
+    let thread_id = ctx.thread_id.to_string();
+    if lock_recover(games()).tlmn.get(&thread_id).is_some() {
+        return;
+    }
+    let saved = match ctx.thread_store.get_data(&thread_id).await {
+        Ok(d) => d.tlmn_room.clone(),
+        Err(_) => return,
+    };
+    let Some(saved) = saved else { return };
+    let Some(mut room) = tlmn_from_json(&saved) else {
+        eprintln!("[game] tlmn_room lưu bền không đọc được, giữ nguyên để đối soát");
+        return;
+    };
+    // Mọi thao tác ví/sổ chạy trong khối này; khóa được thả khi khối kết
+    // thúc, TRƯỚC mọi `.await` (persist/clear) bên dưới.
+    let outcome = {
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
+        reconcile_pending(&mut room.escrow, &ledger);
+        match room.status {
+            games::tlmn::RoomStatus::Waiting => {
+                if let Some(deadline) = room.start_countdown_at_ms {
+                    let reserve =
+                        games::escrow::tlmn_reserve_per_player(room.bet, room.practice);
+                    let locked_ok = room.practice
+                        || (room.escrow.locked.len() == room.players.len()
+                            && room.players.iter().all(|p| {
+                                room.escrow.locked.get(&p.uid).copied().unwrap_or(0) >= reserve
+                            })
+                            && deadline > now_ms());
+                    if locked_ok {
+                        lock_recover(games()).tlmn.restore(room);
+                        let mut out = RestoreOutcome::persist(Some(
+                            "🔄 Bot đã khôi phục bàn Tiến Lên đang đếm ngược.".to_string(),
+                        ));
+                        out.countdown_timer = Some(deadline);
+                        out
+                    } else if refund_room(&mut *wallet, &mut *ledger, &mut room.escrow, &room.id) {
+                        RestoreOutcome::clear(Some(
+                            "🔄 Bot đã khôi phục bàn Tiến Lên: đếm ngược không khớp nên đã hủy và hoàn xu ký quỹ.".to_string(),
+                        ))
+                    } else {
+                        lock_recover(games()).tlmn.restore(room);
+                        RestoreOutcome::persist(Some(
+                            "⚠️ Bàn Tiến Lên khôi phục sau restart chưa hoàn được khoản cược đang chờ; bàn vẫn được giữ để đối soát.".to_string(),
+                        ))
+                    }
+                } else if refund_room(&mut *wallet, &mut *ledger, &mut room.escrow, &room.id) {
+                    RestoreOutcome::clear(Some(
+                        "🔄 Bot đã khôi phục bàn Tiến Lên chờ, đã hoàn cược và dọn sảnh chờ.".to_string(),
+                    ))
+                } else {
+                    lock_recover(games()).tlmn.restore(room);
+                    RestoreOutcome::persist(Some(
+                        "⚠️ Bàn Tiến Lên khôi phục sau restart chưa hoàn được khoản cược đang chờ; bàn vẫn được giữ để đối soát.".to_string(),
+                    ))
+                }
+            }
+            games::tlmn::RoomStatus::Playing => {
+                let deadline = room.turn_deadline_ms;
+                let turn_uid = room.turn_uid.clone();
+                lock_recover(games()).tlmn.restore(room);
+                let mut out = RestoreOutcome::persist(Some(
+                    "🔄 Bot đã khôi phục ván Tiến Lên sau khi khởi động lại.".to_string(),
+                ));
+                out.turn_timer = deadline.map(|d| (d, turn_uid));
+                out
+            }
+            games::tlmn::RoomStatus::Finished => {
+                if !room.escrow.settled && room.settlement.is_some() && !room.escrow.locked.is_empty()
+                {
+                    let players: Vec<EscrowPlayer> = room
+                        .players
+                        .iter()
+                        .map(|p| EscrowPlayer { uid: p.uid.clone(), name: p.name.clone() })
+                        .collect();
+                    let token = if room.game_token.is_empty() {
+                        room.id.clone()
+                    } else {
+                        room.game_token.clone()
+                    };
+                    let net = room.settlement.as_ref().map(|s| s.net.clone()).unwrap_or_default();
+                    let mut escrow = room.escrow.clone();
+                    match settle_room(
+                        &mut *wallet,
+                        &mut *ledger,
+                        &mut escrow,
+                        &token,
+                        &players,
+                        &net,
+                        &room.winner_uid,
+                        "tlmn-settle-rules-v2",
+                        Some("tlmn-settlement-topup"),
+                    ) {
+                        Ok(_) => RestoreOutcome::clear(Some(
+                            "🔄 Bot đã khôi phục ván Tiến Lên đã kết thúc và chốt xu xong.".to_string(),
+                        )),
+                        Err(_) => {
+                            room.escrow = escrow;
+                            lock_recover(games()).tlmn.restore(room);
+                            RestoreOutcome::persist(Some(
+                                "⚠️ Ván Tiến Lên khôi phục sau restart chưa chốt được xu; bàn vẫn được giữ để đối soát.".to_string(),
+                            ))
+                        }
+                    }
+                } else {
+                    RestoreOutcome::clear(None)
+                }
+            }
+        }
+    };
+    if let Some(deadline) = outcome.countdown_timer {
+        spawn_tlmn_countdown_timer(thread_id.clone(), deadline);
+    }
+    if let Some((deadline, turn_uid)) = outcome.turn_timer {
+        spawn_tlmn_turn_timer(thread_id.clone(), deadline, turn_uid);
+    }
+    if outcome.clear_saved {
+        clear_game_room(ctx, GameFlag::Tlmn).await;
+    } else {
+        let _ = persist_game_room(ctx, GameFlag::Tlmn).await;
+    }
+    if let Some(notice) = outcome.notice {
+        queue_notice(&thread_id, notice);
+    }
 }
 
 /// Khóa std Mutex, tự phục hồi khi đã poisoned (lỗi 2): một lần panic
@@ -515,8 +864,10 @@ fn spawn_sam_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
         }
         let mut handler = lock_recover(sam_cmd::sam_handler());
         let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
         let mut g = lock_recover(games());
-        let out = handler.handle_turn_timeout(&mut g, &mut *wallet, &thread_id, &uid);
+        let out =
+            handler.handle_turn_timeout(&mut g, &mut *wallet, &mut *ledger, &thread_id, &uid);
         // Snapshot bàn TRƯỚC khi áp RemoveRoom (ván kết thúc vẫn cần
         // card bàn cuối + bài riêng cập nhật để render).
         let room = g.sam.get(&thread_id);
@@ -585,9 +936,15 @@ fn spawn_sam_countdown_timer(thread_id: String, deadline_ms: u64) {
         }
         let mut handler = lock_recover(sam_cmd::sam_handler());
         let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
         let mut g = lock_recover(games());
-        let out =
-            handler.handle_countdown_complete(&mut g, &mut *wallet, &thread_id, deadline_ms);
+        let out = handler.handle_countdown_complete(
+            &mut g,
+            &mut *wallet,
+            &mut *ledger,
+            &thread_id,
+            deadline_ms,
+        );
         if out.replies.is_empty() && out.effects.is_empty() {
             return;
         }
@@ -636,8 +993,11 @@ fn spawn_sam_lobby_timer(thread_id: String, ticket: games::sam::SamLobbyTicket) 
     std::thread::spawn(move || {
         std::thread::sleep(ms_until(ticket.deadline_ms));
         let mut handler = lock_recover(sam_cmd::sam_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
         let mut g = lock_recover(games());
-        let out = handler.handle_lobby_timeout(&mut g, &thread_id, ticket, now_ms());
+        let out =
+            handler.handle_lobby_timeout(&mut g, &mut *wallet, &mut *ledger, &thread_id, ticket, now_ms());
         if out.replies.is_empty() {
             return;
         }
@@ -663,8 +1023,10 @@ fn spawn_tlmn_turn_timer(thread_id: String, deadline_ms: u64, uid: String) {
         }
         let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
         let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
         let mut g = lock_recover(games());
-        let out = handler.handle_turn_timeout(&mut g, &mut *wallet, &thread_id, &uid);
+        let out =
+            handler.handle_turn_timeout(&mut g, &mut *wallet, &mut *ledger, &thread_id, &uid);
         // Snapshot bàn TRƯỚC khi áp RemoveRoom (như timer Sâm).
         let room = g.tlmn.get(&thread_id);
         // DM bài cập nhật KHÔNG được vứt (lỗi T6): handler phát
@@ -748,9 +1110,15 @@ fn spawn_tlmn_countdown_timer(thread_id: String, deadline_ms: u64) {
         }
         let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
         let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
         let mut g = lock_recover(games());
-        let out =
-            handler.handle_countdown_complete(&mut g, &mut *wallet, &thread_id, deadline_ms);
+        let out = handler.handle_countdown_complete(
+            &mut g,
+            &mut *wallet,
+            &mut *ledger,
+            &thread_id,
+            deadline_ms,
+        );
         if out.replies.is_empty() && out.effects.is_empty() {
             return;
         }
@@ -818,8 +1186,11 @@ fn spawn_tlmn_lobby_timer(thread_id: String, ticket: games::tlmn::TlmnLobbyTicke
     std::thread::spawn(move || {
         std::thread::sleep(ms_until(ticket.deadline_ms));
         let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
         let mut g = lock_recover(games());
-        let out = handler.handle_lobby_timeout(&mut g, &thread_id, ticket, now_ms());
+        let out =
+            handler.handle_lobby_timeout(&mut g, &mut *wallet, &mut *ledger, &thread_id, ticket, now_ms());
         if out.replies.is_empty() {
             return;
         }
@@ -842,7 +1213,7 @@ async fn send_private_hand_card(
     let Some(bot) = ctx.bot else {
         return false;
     };
-    let path = match tokio::task::spawn_blocking(move || render_spec_to_temp(&spec, "game-hand")).await {
+    let path = match tokio::task::spawn_blocking(move || render_spec_to_temp(&spec, "jt-game-hand")).await {
         Ok(Some(path)) => path,
         _ => return send_private_hand(ctx, uid, msg).await,
     };
@@ -1436,6 +1807,10 @@ async fn sam_apply_effects(
 }
 
 pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
+    // Đợt 3: migrate ví JS cũ 1 lần/process + khôi phục bàn đã lưu bền
+    // (lệnh đầu tiên sau restart) trước khi xử lý lệnh này.
+    ensure_wallet_migrated_once();
+    restore_game_room(ctx, GameFlag::Sam).await;
     let args: Vec<String> = ctx.args.clone();
     let raw = args.join(" ");
     let is_command = args.is_empty()
@@ -1448,6 +1823,7 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
         // Khóa tự phục hồi khi poisoned (lỗi 2) — xem `lock_recover`.
         let mut handler = lock_recover(sam_cmd::sam_handler());
         let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
         let mut g = lock_recover(games());
         let via_incoming =
             !is_command && handler.is_sam_message(&g, ctx.thread_id, ctx.uid_from, &raw);
@@ -1455,6 +1831,7 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
             handler.handle_incoming(
                 &mut g,
                 &mut *wallet,
+                &mut *ledger,
                 sam_cmd::SamIncoming {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
@@ -1468,6 +1845,7 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
             handler.handle_command(
                 &mut g,
                 &mut *wallet,
+                &mut *ledger,
                 sam_cmd::SamInput {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
@@ -1495,6 +1873,16 @@ pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
             "⚠️ Không gửi được bài riêng cho {}.",
             failed_dm.join(", ")
         ));
+    }
+    // Lưu bền bàn sau mỗi lệnh (port JS `persistRoom`): bàn đã kết thúc/
+    // hủy thì xóa key. Chỉ báo khi lệnh vừa đổi ví/bàn mà lưu không được.
+    if !persist_game_room(ctx, GameFlag::Sam).await
+        && (out.show_table || msg.contains("KẾT QUẢ"))
+    {
+        if !msg.is_empty() {
+            msg.push('\n');
+        }
+        msg.push_str("⚠️ Database chưa xác nhận trạng thái bàn. Bot chưa chạm vào ví; dữ liệu được giữ để thử lại.");
     }
     // Thông báo timeout đang chờ (nếu timer nổ từ lệnh trước) gửi kèm.
     msg = with_pending_notices(ctx.thread_id, msg);
@@ -1613,6 +2001,10 @@ async fn tlmn_apply_effects(
 }
 
 pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
+    // Đợt 3: migrate ví JS cũ 1 lần/process + khôi phục bàn đã lưu bền
+    // (lệnh đầu tiên sau restart) trước khi xử lý lệnh này.
+    ensure_wallet_migrated_once();
+    restore_game_room(ctx, GameFlag::Tlmn).await;
     let args: Vec<String> = ctx.args.clone();
     // Làm mới danh sách admin cho timer nền (DM bài timeout cho admin
     // phải dùng biến thể hoàng gia — xem `register_game_admins`).
@@ -1638,6 +2030,14 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
         // Khóa tự phục hồi khi poisoned (lỗi 2) — xem `lock_recover`.
         let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
         let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
+        // Đối soát các chuyển khoản `pay` còn pending (port JS
+        // `reconcilePendingTransfers`): rẻ khi pending rỗng, có pending
+        // thì hoàn tất + log.
+        let recovered = reconcile_pending_transfers(&mut *wallet, &mut *ledger);
+        if !recovered.is_empty() {
+            eprintln!("[game] tlmn reconcile_pending_transfers: {recovered:?}");
+        }
         let mut g = lock_recover(games());
         let via_incoming = !is_command
             && handler.is_tlmn_message(&g, ctx.thread_id, ctx.uid_from, &raw, true);
@@ -1645,6 +2045,7 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
             handler.handle_incoming(
                 &mut g,
                 &mut *wallet,
+                &mut *ledger,
                 tlmn_cmd::TlmnIncoming {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
@@ -1660,6 +2061,7 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
             handler.handle_command(
                 &mut g,
                 &mut *wallet,
+                &mut *ledger,
                 tlmn_cmd::TlmnInput {
                     thread_id: ctx.thread_id.to_string(),
                     uid: ctx.uid_from.to_string(),
@@ -1670,6 +2072,7 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
                     is_group: ctx.is_group,
                     game_enabled: enabled,
                     mentions,
+                    msg_id: ctx.msg_id.clone().unwrap_or_default(),
                     now_ms: now_ms(),
                 },
             )
@@ -1688,7 +2091,16 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
     // Áp dụng effect SAU khi đã thả khóa games (gửi DM là I/O, không được
     // giữ std Mutex qua await — future sẽ thành !Send).
     let failed_dm = tlmn_apply_effects(ctx, &out.effects, room.as_ref()).await;
+    // Lưu bền bàn sau mỗi lệnh (port JS `persistRoom`): bàn đã kết thúc/
+    // hủy thì xóa key. Chỉ báo khi lệnh vừa đổi ví/bàn mà lưu không được.
+    let persist_ok = persist_game_room(ctx, GameFlag::Tlmn).await;
     let mut msg = out.joined_text();
+    if !persist_ok && (out.show_table || msg.contains("KẾT QUẢ")) {
+        if !msg.is_empty() {
+            msg.push('\n');
+        }
+        msg.push_str("⚠️ Database chưa xác nhận trạng thái bàn. Bot chưa chạm vào ví; dữ liệu được giữ để thử lại.");
+    }
     if persist_failed {
         if !msg.is_empty() {
             msg.push('\n');
@@ -1762,7 +2174,25 @@ mod tests {
         args: Vec<String>,
         admin: bool,
     ) -> CmdCtx<'static> {
-        ctx_for_test_full(thread_id, uid, args, admin, "/tmp/fun-test-store.json", "")
+        // Store riêng theo process: persist/restore đợt 3 lưu bàn vào
+        // ThreadData — file dùng chung giữa các lần chạy sẽ làm bàn cũ
+        // (đang chơi dở) được restore lại ở lần chạy sau.
+        let store_path: &'static str = Box::leak(
+            format!("/tmp/fun-test-store-{}.json", std::process::id()).into_boxed_str(),
+        );
+        ctx_for_test_full(thread_id, uid, args, admin, store_path, "")
+    }
+
+    /// Nạp xu ví toàn cục cho test start (giữ 100×cược TLMN = 500k/người,
+    /// 250×cược Sâm = 75k/người; ví mặc định 100k không đủ cho TLMN).
+    fn fund_test_wallet(uids: &[&str]) {
+        use games::tlmn_cmd::TlmnWallet;
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        for uid in uids {
+            let mut d = wallet.load(uid);
+            d.coins = 10_000_000;
+            wallet.save(uid, &d);
+        }
     }
 
     /// ctx_for_test với tên người gửi + file store riêng: test on/off
@@ -1798,7 +2228,7 @@ mod tests {
             quoted: None,
             quoted_uid: None,
             msg_id: None,
-            cli_msg_id: None,
+                cli_msg_id: None,
         }
     }
 
@@ -2213,6 +2643,7 @@ mod tests {
         defuse_lobby_timer(thread);
         let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
+        fund_test_wallet(&["u1", "u2"]);
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
         // `start` chỉ đếm ngược 10s (JS `startRoom`): card bàn đang chờ,
         // chưa chia bài nên chưa có tag người đến lượt. Nếu timer thật
@@ -2252,9 +2683,15 @@ mod tests {
             if let Some(deadline) = deadline {
                 let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
                 let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+                let mut ledger = lock_recover(pay_ledger());
                 let mut g = lock_recover(games());
-                let out =
-                    handler.handle_countdown_complete(&mut g, &mut *wallet, thread, deadline);
+                let out = handler.handle_countdown_complete(
+                    &mut g,
+                    &mut *wallet,
+                    &mut *ledger,
+                    thread,
+                    deadline,
+                );
                 assert!(out.show_table, "hết đếm ngược phải chia bài: {}", out.joined_text());
             } else {
                 let room = lock_recover(games())
@@ -2332,6 +2769,7 @@ mod tests {
         defuse_lobby_timer(thread);
         let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
         let _ = reply_attachment(sam(&ctx).await);
+        fund_test_wallet(&["u1", "u2"]);
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
         let _ = reply_attachment(sam(&ctx).await);
         // `start` chỉ đếm ngược 10s — hoàn tất đếm ngược qua handler để
@@ -2348,8 +2786,15 @@ mod tests {
         if let Some(countdown) = countdown {
             let mut handler = lock_recover(sam_cmd::sam_handler());
             let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+            let mut ledger = lock_recover(pay_ledger());
             let mut g = lock_recover(games());
-            let out = handler.handle_countdown_complete(&mut g, &mut *wallet, thread, countdown);
+            let out = handler.handle_countdown_complete(
+                &mut g,
+                &mut *wallet,
+                &mut *ledger,
+                thread,
+                countdown,
+            );
             assert!(
                 out.show_table,
                 "hết đếm ngược phải chia bài: {}",
@@ -2397,6 +2842,7 @@ mod tests {
         defuse_lobby_timer(thread);
         let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
+        fund_test_wallet(&["u1", "u2"]);
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
         // `start` chỉ đếm ngược 10s — hoàn tất đếm ngược qua handler để
@@ -2412,8 +2858,15 @@ mod tests {
         if let Some(countdown) = countdown {
             let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
             let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+            let mut ledger = lock_recover(pay_ledger());
             let mut g = lock_recover(games());
-            let out = handler.handle_countdown_complete(&mut g, &mut *wallet, thread, countdown);
+            let out = handler.handle_countdown_complete(
+                &mut g,
+                &mut *wallet,
+                &mut *ledger,
+                thread,
+                countdown,
+            );
             assert!(
                 out.show_table,
                 "hết đếm ngược phải chia bài: {}",
@@ -2467,6 +2920,7 @@ mod tests {
         defuse_lobby_timer(thread);
         let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
         let _ = reply_attachment(sam(&ctx).await);
+        fund_test_wallet(&["u1", "u2"]);
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
         let _ = reply_attachment(sam(&ctx).await);
         let deadline = {
@@ -2504,6 +2958,7 @@ mod tests {
         defuse_lobby_timer(thread);
         let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
+        fund_test_wallet(&["u1", "u2"]);
         let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
         let deadline = {
@@ -2622,5 +3077,62 @@ mod tests {
             take_notices(thread).is_empty(),
             "timer đếm ngược/lobby không có bàn không được xếp thông báo"
         );
+    }
+
+    // ── Đợt 3 (B7): persist snapshot rồi restore ──
+
+    #[tokio::test]
+    async fn persist_snapshot_roi_restore_ban_playing() {
+        use games::room_persist::{sam_from_json, sam_to_json};
+        let thread = "t-persist-sam";
+        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        fund_test_wallet(&["u1", "u2"]);
+        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
+        let _ = reply_attachment(sam(&ctx).await);
+        // Hoàn tất đếm ngược qua handler để chia bài.
+        let countdown = {
+            let g = lock_recover(games());
+            g.sam.get(thread).expect("phải có bàn Sâm sau start").start_countdown_at_ms
+        };
+        if let Some(countdown) = countdown {
+            let mut handler = lock_recover(sam_cmd::sam_handler());
+            let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+            let mut ledger = lock_recover(pay_ledger());
+            let mut g = lock_recover(games());
+            let out = handler.handle_countdown_complete(
+                &mut g,
+                &mut *wallet,
+                &mut *ledger,
+                thread,
+                countdown,
+            );
+            assert!(out.show_table, "hết đếm ngược phải chia bài: {}", out.joined_text());
+        }
+        // Persist snapshot rồi restore từ JSON: đủ bài + lượt + escrow.
+        let room = lock_recover(games()).sam.get(thread).unwrap();
+        assert_eq!(room.status, games::sam::RoomStatus::Playing);
+        assert_eq!(room.hand_count("u1"), 10);
+        assert!(!room.escrow.locked.is_empty(), "start phải giữ cược");
+        let json = sam_to_json(&room);
+        let restored = sam_from_json(&json).expect("snapshot phải đọc lại được");
+        assert_eq!(restored.id, room.id);
+        assert_eq!(restored.hands, room.hands);
+        assert_eq!(restored.turn_uid, room.turn_uid);
+        assert_eq!(restored.escrow.locked, room.escrow.locked);
+        assert_eq!(restored.escrow.reserve_per_player, room.escrow.reserve_per_player);
+        // Adapter đã lưu snapshot vào ThreadData sau mỗi lệnh — nhưng
+        // lần chia bài vừa rồi gọi handler trực tiếp (không qua adapter)
+        // nên snapshot trong store vẫn là bàn lúc `start` (chưa chia).
+        // Gọi thêm 1 lệnh qua adapter để persist bàn đã chia.
+        let ctx = ctx_for_test(thread, "u1", vec!["status".to_string()], false);
+        let _ = sam(&ctx).await;
+        let data = ctx.thread_store.get_data(thread).await.unwrap();
+        assert!(data.sam_room.is_some(), "adapter phải persist bàn vào ThreadData");
+        let from_store = sam_from_json(data.sam_room.as_ref().unwrap()).unwrap();
+        assert_eq!(from_store.id, room.id);
+        assert_eq!(from_store.hand_count("u1"), 10);
     }
 }

@@ -31,6 +31,9 @@ pub mod ghepchu;
 pub mod noitu_cmd;
 pub mod sam_cmd;
 pub mod tlmn_cmd;
+pub mod escrow;
+pub mod room_persist;
+pub mod wallet_migrate;
 
 /// Thời gian hiện tại (ms epoch). Dùng cho deadline hết giờ lượt.
 /// Định dạng số theo kiểu vi-VN (dấu chấm phân cách hàng nghìn): 1.234.567.
@@ -2090,6 +2093,7 @@ const CURATED_MEANINGS: &[(&str, &str)] = &[
 /// gửi bài riêng qua Zalo (fun.rs gửi text thay thế), đồng bộ store.
 pub mod sam {
     use crate::cards::*;
+    use crate::escrow::RoomEscrow;
     use crate::now_ms;
     use rand::Rng;
     use std::collections::{HashMap, HashSet};
@@ -2591,6 +2595,8 @@ pub mod sam {
         pub lobby_deadline_ms: Option<u64>,
         /// Token vé sảnh chờ — timer cũ tự vô hiệu khi token/hạn đổi.
         pub lobby_token: u64,
+        /// Trạng thái ký quỹ ví (đợt 3): tiền giữ/trả/hoàn theo ván.
+        pub escrow: RoomEscrow,
     }
 
     impl SamRoom {
@@ -2721,6 +2727,21 @@ pub mod sam {
             }
         }
 
+        /// Ghi đè trạng thái ký quỹ của bàn (handler reserve/refund xong).
+        pub fn set_escrow(&mut self, thread_id: &str, escrow: RoomEscrow) -> bool {
+            let Some(mut room) = self.rooms_by_thread.get(thread_id).cloned() else {
+                return false;
+            };
+            room.escrow = escrow;
+            self.save(room);
+            true
+        }
+        /// Khôi phục bàn đã lưu bền (restore sau restart) — ghi đè bàn RAM
+        /// cùng thread (nếu có) rồi trả bàn đã khôi phục.
+        pub fn restore(&mut self, room: SamRoom) -> SamRoom {
+            self.save(room.clone());
+            room
+        }
         fn save(&mut self, room: SamRoom) {
             self.rooms_by_code.insert(room.id.clone(), room.thread_id.clone());
             self.rooms_by_thread.insert(room.thread_id.clone(), room);
@@ -2774,6 +2795,7 @@ pub mod sam {
                 start_countdown_by: String::new(),
                 lobby_deadline_ms: None,
                 lobby_token: 0,
+                escrow: RoomEscrow::default(),
             };
             self.save(room.clone());
             Ok(room)
@@ -3563,6 +3585,7 @@ pub mod sam {
 /// đồng bộ store, `pay`/`nap` chuyển xu (cần Users store).
 pub mod tlmn {
     use crate::cards::*;
+    use crate::escrow::RoomEscrow;
     use crate::now_ms;
     use rand::Rng;
     use std::collections::{HashMap, HashSet};
@@ -4207,6 +4230,8 @@ pub mod tlmn {
         pub lobby_deadline_ms: Option<u64>,
         /// Token vé sảnh chờ — timer cũ tự vô hiệu khi token/hạn đổi.
         pub lobby_token: u64,
+        /// Trạng thái ký quỹ ví (đợt 3): tiền giữ/trả/hoàn theo ván.
+        pub escrow: RoomEscrow,
     }
 
     impl TlmnRoom {
@@ -4335,6 +4360,21 @@ pub mod tlmn {
             }
         }
 
+        /// Ghi đè trạng thái ký quỹ của bàn (handler reserve/refund xong).
+        pub fn set_escrow(&mut self, thread_id: &str, escrow: RoomEscrow) -> bool {
+            let Some(mut room) = self.rooms_by_thread.get(thread_id).cloned() else {
+                return false;
+            };
+            room.escrow = escrow;
+            self.save(room);
+            true
+        }
+        /// Khôi phục bàn đã lưu bền (restore sau restart) — ghi đè bàn RAM
+        /// cùng thread (nếu có) rồi trả bàn đã khôi phục.
+        pub fn restore(&mut self, room: TlmnRoom) -> TlmnRoom {
+            self.save(room.clone());
+            room
+        }
         fn save(&mut self, room: TlmnRoom) {
             self.rooms_by_code.insert(room.id.clone(), room.thread_id.clone());
             self.rooms_by_thread.insert(room.thread_id.clone(), room);
@@ -4379,6 +4419,7 @@ pub mod tlmn {
                 start_countdown_by: String::new(),
                 lobby_deadline_ms: None,
                 lobby_token: 0,
+                escrow: RoomEscrow::default(),
             }
         }
 

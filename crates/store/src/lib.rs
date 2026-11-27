@@ -120,6 +120,11 @@ pub struct ThreadData {
     pub caro_enabled: Option<bool>,
     pub noitu_enabled: Option<bool>,
     pub tlmn_enabled: Option<bool>,
+    // Bàn Sâm/TLMN đang chơi, lưu bền để khôi phục sau restart
+    // (port JS `Threads.data.sam_room` / `tlmn_room`). Option<Value>:
+    // dữ liệu cũ thiếu field -> None, không lỗi deserialize.
+    pub sam_room: Option<serde_json::Value>,
+    pub tlmn_room: Option<serde_json::Value>,
     pub anti_flags: Option<HashMap<String, bool>>,
     // 4 cờ sự kiện tự động (plugins/commands/events.js) + danh sách host
     // guard được phép. Option: thiếu field trong dữ liệu cũ → None,
@@ -224,16 +229,23 @@ mod tests {
         assert_eq!(td.caro_enabled, None);
         assert_eq!(td.noitu_enabled, None);
         assert_eq!(td.tlmn_enabled, None);
+        // Bàn Sâm/TLMN lưu bền (đợt 3): dữ liệu cũ thiếu field -> None.
+        assert_eq!(td.sam_room, None);
+        assert_eq!(td.tlmn_room, None);
         // Round-trip giữ nguyên giá trị (kể cả false).
         let mut td2 = ThreadData::default();
         td2.caro_enabled = Some(false);
         td2.noitu_enabled = Some(true);
         td2.tlmn_enabled = Some(false);
+        td2.sam_room = Some(serde_json::json!({"id": "12345", "status": "waiting"}));
+        td2.tlmn_room = Some(serde_json::json!({"id": "67890", "status": "playing"}));
         let json = serde_json::to_string(&td2).unwrap();
         let back: ThreadData = serde_json::from_str(&json).unwrap();
         assert_eq!(back.caro_enabled, Some(false));
         assert_eq!(back.noitu_enabled, Some(true));
         assert_eq!(back.tlmn_enabled, Some(false));
+        assert_eq!(back.sam_room.as_ref().unwrap()["id"], "12345");
+        assert_eq!(back.tlmn_room.as_ref().unwrap()["status"], "playing");
     }
 
     #[test]
