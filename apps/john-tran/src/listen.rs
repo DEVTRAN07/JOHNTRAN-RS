@@ -3528,24 +3528,61 @@ async fn run_autokick(
 // ---------------------------------------------------------------------------
 
 /// Đường dẫn binary message-cache: env MESSAGE_CACHE_BIN → cạnh binary
-/// john-tran (Docker build copy kèm, xem Dockerfile) → tên trên PATH
-/// (cargo build --workspace cũng đặt ở ../johntran-target/<profile>/message-cache).
-/// Trả (đường dẫn, có tồn tại cạnh binary không) để log rõ khi thiếu.
+/// john-tran (Docker build copy kèm, xem Dockerfile) → thư mục target
+/// (`$CARGO_TARGET_DIR`, `../johntran-target/`, `target/` — release rồi
+/// debug) → tên trên PATH. Chỉ nhận ứng viên nào tồn tại trên đĩa.
 fn resolve_message_cache_bin() -> PathBuf {
     if let Ok(v) = std::env::var("MESSAGE_CACHE_BIN").or_else(|_| std::env::var("JT_MESSAGE_CACHE_BIN")) {
         if !v.trim().is_empty() {
             return PathBuf::from(v.trim());
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join("message-cache");
-            if cand.exists() {
-                return cand;
-            }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let cands = message_cache_candidates(exe_dir);
+    if let Some(found) = first_existing(&cands) {
+        return found;
+    }
+    eprintln!(
+        "[cache] không tìm thấy binary message-cache (đã thử: {}); dùng tên trên PATH",
+        cands
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    PathBuf::from("message-cache")
+}
+
+/// Danh sách ứng viên cho binary message-cache, theo thứ tự ưu tiên:
+/// cạnh binary john-tran đang chạy, rồi `$CARGO_TARGET_DIR`,
+/// `../johntran-target/` (theo `.cargo/config.toml`), `target/` trong repo
+/// — mỗi thư mục target thử `release` trước rồi `debug`.
+fn message_cache_candidates(exe_dir: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        cands.push(dir.join("message-cache"));
+    }
+    let mut target_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(v) = std::env::var("CARGO_TARGET_DIR") {
+        if !v.trim().is_empty() {
+            target_dirs.push(PathBuf::from(v.trim()));
         }
     }
-    PathBuf::from("message-cache")
+    target_dirs.push(PathBuf::from("../johntran-target"));
+    target_dirs.push(PathBuf::from("target"));
+    for dir in target_dirs {
+        for profile in ["release", "debug"] {
+            cands.push(dir.join(profile).join("message-cache"));
+        }
+    }
+    cands
+}
+
+/// Ứng viên đầu tiên tồn tại trên đĩa (theo đúng thứ tự đã cho).
+fn first_existing(cands: &[PathBuf]) -> Option<PathBuf> {
+    cands.iter().find(|p| p.exists()).cloned()
 }
 
 /// Giá trị upsert cho 1 tin: event đã expand (đủ msgId/cliMsgId/uidFrom/
@@ -4867,7 +4904,9 @@ mod tests {
             | Reply::AttachmentWithMentions { text: t, .. }
             | Reply::Voice { text: t, .. }
             | Reply::StyledText { text: t, .. }
-            | Reply::Attachments { text: t, .. } => t.clone(),
+            | Reply::Attachments { text: t, .. }
+            | Reply::AttachmentRecall { text: t, .. }
+            | Reply::AttachmentWithMentionsRecall { text: t, .. } => t.clone(),
             Reply::None => String::new(),
         }
     }
@@ -5049,6 +5088,56 @@ mod tests {
             caller_mention(&r),
             vec![SendMention { uid: "u1".to_string(), pos: 0, len: 3 }]
         );
+    }
+
+    #[test]
+    fn message_cache_candidates_thu_release_truoc_debug() {
+        // Gỡ CARGO_TARGET_DIR để danh sách mặc định không bị chen thêm.
+        let prev = std::env::var_os("CARGO_TARGET_DIR");
+        std::env::remove_var("CARGO_TARGET_DIR");
+        let cands = message_cache_candidates(Some(PathBuf::from("/x/bin")));
+        if let Some(v) = prev {
+            std::env::set_var("CARGO_TARGET_DIR", v);
+        }
+        assert_eq!(cands[0], PathBuf::from("/x/bin/message-cache"));
+        assert_eq!(
+            cands[1],
+            PathBuf::from("../johntran-target/release/message-cache")
+        );
+        assert_eq!(
+            cands[2],
+            PathBuf::from("../johntran-target/debug/message-cache")
+        );
+        assert_eq!(cands[3], PathBuf::from("target/release/message-cache"));
+        assert_eq!(cands[4], PathBuf::from("target/debug/message-cache"));
+        assert_eq!(cands.len(), 5);
+    }
+
+    #[test]
+    fn message_cache_first_existing_bo_qua_file_thieu() {
+        let dir = std::env::temp_dir().join(format!("jt-msgcache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("release")).unwrap();
+        std::fs::create_dir_all(dir.join("debug")).unwrap();
+        // Chỉ có bản debug → chọn debug.
+        std::fs::write(dir.join("debug/message-cache"), b"").unwrap();
+        let cands = vec![
+            dir.join("release/message-cache"),
+            dir.join("debug/message-cache"),
+        ];
+        assert_eq!(
+            first_existing(&cands),
+            Some(dir.join("debug/message-cache"))
+        );
+        // Thêm bản release → chọn release (ưu tiên hơn).
+        std::fs::write(dir.join("release/message-cache"), b"").unwrap();
+        assert_eq!(
+            first_existing(&cands),
+            Some(dir.join("release/message-cache"))
+        );
+        // Không có file nào → None.
+        assert_eq!(first_existing(&[dir.join("khong-co")]), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

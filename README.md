@@ -15,7 +15,7 @@ Cần có trước: Rust (cài bằng `rustup`), `ffmpeg`, Xcode Command Line To
 git clone https://github.com/DEVTRAN07/JOHNTRAN-RS.git
 cd JOHNTRAN-RS
 brew install ffmpeg
-cargo build --release -p john-tran
+cargo build --release -p john-tran -p cache
 ../johntran-target/release/john-tran
 ```
 
@@ -145,7 +145,7 @@ Trong nhóm, quản trị bot gõ `/update`. Bot làm 3 việc:
 2. Supervisor lấy code mới trên GitHub (`git pull`), build lại nếu code đổi.
 3. Supervisor chạy lại bot, bot gửi tin báo kết quả về đúng nhóm đã gọi.
 
-Muốn tự cập nhật tay: `git pull` rồi `cargo build --release -p john-tran`
+Muốn tự cập nhật tay: `git pull` rồi `cargo build --release -p john-tran -p cache`
 rồi chạy lại.
 
 ## Lỗi thường gặp

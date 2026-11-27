@@ -547,7 +547,7 @@ pub async fn do_update(cfg: &SupervisorConfig) -> UpdateOutcome {
     // Code đổi + binary do cargo build trong repo → build TRƯỚC khi
     // ghi result success: build hỏng thì result phải là failed.
     if updated && bot_is_cargo_built(cfg) {
-        log_line("code đã đổi — build lại bot (cargo build --release -p john-tran)...");
+        log_line("code đã đổi — build lại bot (cargo build --release -p john-tran -p cache)...");
         if let Err(e) = rebuild_bot(cfg).await {
             log_line(&format!(
                 "build thất bại: {e} — khởi động lại bằng binary cũ, bot sẽ báo lỗi về nhóm"
@@ -596,7 +596,7 @@ pub fn bot_is_cargo_built(cfg: &SupervisorConfig) -> bool {
 pub async fn rebuild_bot(cfg: &SupervisorConfig) -> Result<String, String> {
     let out = run_command(
         &cfg.cargo_bin,
-        &["build", "--release", "-p", "john-tran"],
+        &["build", "--release", "-p", "john-tran", "-p", "cache"],
         &cfg.repo_dir,
         cfg.build_timeout,
     )
@@ -1367,7 +1367,7 @@ exit 1
         assert_eq!(run_iteration(&cfg, &shutdown, &mut RestartBackoff::new()).await, Iteration::Continue);
         let calls = std::fs::read_to_string(dir.join("cargo_calls")).unwrap();
         assert!(
-            calls.contains("build --release -p john-tran"),
+            calls.contains("build --release -p john-tran -p cache"),
             "cargo không được gọi đúng: {calls}"
         );
         let res: UpdateResult =
