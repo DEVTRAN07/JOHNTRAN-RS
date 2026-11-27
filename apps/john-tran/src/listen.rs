@@ -1982,15 +1982,22 @@ async fn enforce_anti(
             }
             AntiContinuation::Ai(pending) => {
                 let (explicit, score) = match anti::AiCheckConfig::from_env() {
-                    Ok(ai_cfg) => match anti::moderate_image_url(&pending.image_url, &ai_cfg)
-                        .await
-                    {
-                        Ok(v) => (v.explicit, v.score),
-                        Err(e) => {
-                            println!(
-                                "[anti] kiểm duyệt ảnh lỗi: {e} — coi như không vi phạm để pipeline tiếp tục"
-                            );
-                            (false, 0.0)
+                    Ok(ai_cfg) => {
+                        // Ghi nhận 1 lần gọi AI cho /stats (hàng AI) — mỗi
+                        // lần gọi OpenAI Moderations để kiểm duyệt ảnh
+                        // anti-nude. JS không tăng bộ đếm này ở đâu nên bản
+                        // JS luôn 0; Rust đếm đúng số lần gọi thật.
+                        shared_metrics().record_ai_request();
+                        match anti::moderate_image_url(&pending.image_url, &ai_cfg)
+                            .await
+                        {
+                            Ok(v) => (v.explicit, v.score),
+                            Err(e) => {
+                                println!(
+                                    "[anti] kiểm duyệt ảnh lỗi: {e} — coi như không vi phạm để pipeline tiếp tục"
+                                );
+                                (false, 0.0)
+                            }
                         }
                     },
                     // Không có key AI: như JS khi AI lỗi — đi tiếp.

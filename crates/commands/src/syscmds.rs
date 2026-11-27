@@ -26,11 +26,12 @@
 //! Dữ liệu chưa có nguồn trong Rust (router/các phase sau cung cấp):
 //! - `menu`: danh sách nhóm lệnh + tên/avatar người gọi (router có registry).
 //! - `stats`: số liệu thật từ `commands::metrics::Metrics` (instance dùng
-//!   chung `shared_metrics()`, listen.rs đã ghi) — NHƯNG arm `"stats"` của
-//!   router hiện vẫn truyền `StatsSnapshot { uptime_minutes,
-//!   ..Default::default() }`; Wave 2 đổi arm sang
-//!   `build_stats_snapshot(shared_metrics())` (xem TÍCH HỢP trong
-//!   `metrics.rs`).
+//!   chung `shared_metrics()`, listen.rs đã ghi lệnh/lỗi/latency +
+//!   first-response; router ghi thêm nhạc/TTS/AI — xem TÍCH HỢP trong
+//!   `metrics.rs`); arm `"stats"` của router truyền
+//!   `build_stats_snapshot(shared_metrics())`. `ai_requests` đếm mỗi lần
+//!   gọi OpenAI Moderations để kiểm duyệt ảnh anti-nude (JS không tăng
+//!   bộ đếm này nên bản JS luôn 0).
 //! - `jobs`: RAM thật qua `build_jobs_snapshot` (đọc `/proc/self/status`);
 //!   lane/worker/cache chưa có nguồn tương đương JS trong Rust — xem ghi
 //!   chú ở `build_jobs_snapshot_with`.

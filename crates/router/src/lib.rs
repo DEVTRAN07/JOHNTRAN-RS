@@ -1187,6 +1187,10 @@ impl Router {
                 {
                     commands::music::NoiOutcome::Text(text) => Reply::Text(text),
                     commands::music::NoiOutcome::Voice { audio_path, text } => {
+                        // Ghi nhận 1 lần TTS cho /stats (hàng TTS) — như
+                        // JS noi.js `metrics.track("ttsRequest")`: chỉ đếm
+                        // khi tổng hợp giọng thành công (ra voice).
+                        commands::metrics::shared_metrics().record_tts_request();
                         // Như khối finally của JS: dọn file mp3 tạm sau khi
                         // gửi (hẹn 60s như JS dọn ảnh Canvas).
                         schedule_cleanup(audio_path.clone());
@@ -1873,7 +1877,11 @@ impl Router {
             Err(e) => Err(e),
         };
         let mp3_path = match downloaded {
-            Ok(p) => p,
+            Ok(p) => {
+                // Ghi nhận 1 lần tải nhạc cho /stats (hàng NHẠC TẢI).
+                commands::metrics::shared_metrics().record_music_download();
+                p
+            }
             Err(e) => {
                 commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
@@ -2333,6 +2341,9 @@ impl Router {
         self.checkin_music(engine).await;
         match searched {
             Ok(tracks) => {
+                // Ghi nhận 1 lần tìm nhạc cho /stats (hàng NHẠC TÌM):
+                // search đã chạy xong (kể cả 0 kết quả — vẫn là 1 lần tìm).
+                commands::metrics::shared_metrics().record_music_search();
                 if tracks.is_empty() {
                     return Reply::Text(format!("😔 Không tìm thấy bài nào cho \"{query}\"."));
                 }
