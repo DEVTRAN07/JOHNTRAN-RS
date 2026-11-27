@@ -1670,19 +1670,18 @@ impl Router {
                 self.apply_admin_step(thread_id, is_group, step, &cfg)
                     .await
             }
-            // Hub anti: action link|undo|spam + on|off, không có args thì hiện thẻ thư mục Anti.
+            // Hub anti: action link|undo|spam + on|off; không có args thì
+            // vẽ ảnh bảng Bảo vệ nhóm (Canvas anti-panel) theo ảnh mẫu.
+            // Args sai (vd `/anti on`) thì handle_anti_hub trả text hướng
+            // dẫn ngắn — không hiện ảnh, không hiện menu cũ.
             "anti" => {
                 if args.is_empty() {
-                    let (name_opt, avatar_url, avatar_path) =
+                    let (name_opt, _avatar_url, avatar_path) =
                         self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                    if let Some(reply) = render_folder_menu(
-                        "anti", uid_from, &name, &avatar_url, &avatar_path, &cfg,
-                    )
-                    .await
-                    {
-                        return reply;
-                    }
+                    return self
+                        .render_anti_panel(thread_id, uid_from, &name, &avatar_path, &cfg)
+                        .await;
                 }
                 self.handle_anti_hub(thread_id, is_group, uid_from, &args, &cfg)
                     .await
@@ -4000,7 +3999,9 @@ impl Router {
         }
     }
 
-    /// Hub `anti`: action link|undo|spam + on|off, không có thì menu.
+    /// Hub `anti`: action link|undo|spam + on|off; action/mode sai thì text
+    /// hướng dẫn ngắn (plan_hub lo); không có action thì menu text fallback
+    /// (đường `/anti` trần đã vẽ ảnh trước khi tới đây).
     async fn handle_anti_hub(
         &self,
         thread_id: &str,
@@ -4795,6 +4796,112 @@ async fn render_folder_menu(
             })
         }
         Err(_) => Some(Reply::Text(text)),
+    }
+}
+
+/// Spec JSON cho thẻ Bảo vệ nhóm (`anti-panel`): 21 mục theo đúng thứ tự
+/// `anti::MENU_ITEMS`, trạng thái là cờ thật của nhóm, tag dưới tên dùng
+/// `anti::display_tag` (detail ngắn, dài quá thì lệnh toggle).
+fn anti_panel_spec(
+    data: &ThreadData,
+    requester_name: &str,
+    requester_avatar: &str,
+    bot_version: &str,
+) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = anti::MENU_ITEMS
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "label": item.short,
+                "tag": anti::display_tag(item),
+                "icon": item.icon,
+                "tone": item.tone,
+                "enabled": anti_flag(data, item.key),
+            })
+        })
+        .collect();
+    let enabled_count = items
+        .iter()
+        .filter(|it| it.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    let avatar_path = if !requester_avatar.is_empty()
+        && !requester_avatar.starts_with("http://")
+        && !requester_avatar.starts_with("https://")
+    {
+        requester_avatar
+    } else {
+        ""
+    };
+    serde_json::json!({
+        "type": "anti-panel",
+        "requesterName": requester_name,
+        "requesterAvatarPath": avatar_path,
+        "botVersion": bot_version,
+        "enabledCount": enabled_count,
+        "items": items,
+    })
+}
+
+impl Router {
+    /// Vẽ ảnh bảng Bảo vệ nhóm cho `/anti` trần (trạng thái thật của
+    /// nhóm); render lỗi thì rơi về text menu cũ `build_menu_text`.
+    async fn render_anti_panel(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+        requester_name: &str,
+        requester_avatar: &str,
+        cfg: &Config,
+    ) -> Reply {
+        let data = self
+            .thread_store
+            .get_data(thread_id)
+            .await
+            .unwrap_or_default();
+        let spec = anti_panel_spec(&data, requester_name, requester_avatar, "1.0.2");
+        let enabled_count = spec
+            .get("enabledCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let display_name = if requester_name.trim().is_empty() {
+            uid_from
+        } else {
+            requester_name.trim()
+        };
+        let tag = format!("@{display_name}");
+        let text = format!(
+            "{tag}\n🛡️ Bảo vệ nhóm (Anti-Protection) — {enabled_count}/21 đang BẬT\nBật/tắt nhanh: /anti link|undo|spam on|off"
+        );
+        let mentions = vec![SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        }];
+        match Self::render_png_to_temp(
+            format!(
+                "jt-anti-{}.png",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ),
+            spec,
+        )
+        .await
+        {
+            Ok(path) => {
+                schedule_cleanup(path.clone());
+                Reply::AttachmentWithMentions {
+                    text,
+                    file: path,
+                    mentions,
+                }
+            }
+            Err(_) => Reply::Text(anti::build_menu_text(
+                &|k| anti_flag(&data, k),
+                &cfg.prefix,
+            )),
+        }
     }
 }
 
@@ -6384,6 +6491,71 @@ mod tests {
                 _ => panic!("folder {slug} expected AttachmentWithMentions"),
             }
         }
+    }
+
+    #[test]
+    fn anti_panel_spec_map_dung_co_that_va_tag() {
+        let mut d = ThreadData::default();
+        set_anti_flag(&mut d, "anti_link", true);
+        set_anti_flag(&mut d, "anti_undo", true);
+        set_anti_flag(&mut d, "anti_qr", true);
+        let spec = anti_panel_spec(&d, "Tester", "", "1.0.2");
+        assert_eq!(spec["type"], "anti-panel");
+        assert_eq!(spec["botVersion"], "1.0.2"); // chân thẻ như ảnh mẫu + panel.
+        let items = spec["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 21);
+        // Đúng thứ tự MENU_ITEMS, nhãn ngắn như ảnh mẫu.
+        assert_eq!(items[0]["label"], "Chặn card");
+        assert_eq!(items[0]["tag"], "Chặn chia sẻ hồ sơ");
+        assert_eq!(items[0]["enabled"], false);
+        assert_eq!(items[6]["label"], "Chặn link");
+        assert_eq!(items[6]["enabled"], true);
+        assert_eq!(items[10]["label"], "Chặn mã QR");
+        assert_eq!(items[10]["enabled"], true);
+        assert_eq!(items[20]["label"], "Chặn ghost");
+        assert_eq!(items[20]["enabled"], true);
+        // Tag dài quá thì dùng lệnh toggle cho gọn.
+        assert_eq!(items[5]["tag"], "/antijoin");
+        assert_eq!(spec["enabledCount"], 3);
+    }
+
+    #[tokio::test]
+    async fn anti_panel_renders_image_with_real_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "jt-router-anti-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Arc::new(Router::new(Config::default(), store));
+        let mut d = ThreadData::default();
+        set_anti_flag(&mut d, "anti_link", true);
+        router
+            .thread_store
+            .set_data("g1", &d)
+            .await
+            .expect("seed thread data");
+        let reply = router
+            .render_anti_panel("g1", "u1", "Tester", "", &Config::default())
+            .await;
+        match reply {
+            Reply::AttachmentWithMentions {
+                text,
+                file,
+                mentions,
+            } => {
+                assert!(text.starts_with("@Tester\n"));
+                assert!(text.contains("Bảo vệ nhóm (Anti-Protection)"));
+                assert!(text.contains("1/21 đang BẬT"));
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].uid, "u1");
+                assert!(file.exists(), "anti panel png missing");
+                let _ = std::fs::remove_file(file);
+            }
+            _ => panic!("expected Reply::AttachmentWithMentions"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Checkout nhạc không chặn task khác: task 1 checkout rồi giữ

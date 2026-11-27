@@ -2,10 +2,11 @@
 //! `buildAntiMenuText` và `ANTI_MENU_ITEMS` trong `plugins/commands/anti.js`.
 //!
 //! Hub chỉ nhận 3 action ngắn: `link` → `anti_link`, `undo` → `anti_undo`,
-//! `spam` → `anti_spam`. Không có action/mode hợp lệ thì hiện menu bảo vệ
-//! nhóm (Canvas "anti-protection-v2", lỗi thì gửi text `build_menu_text`).
-//! Phần thực thi kiểm tra/xóa/kick tin vi phạm (`handleAntiEvent`) là
-//! phase sau, không thuộc đợt toggle này.
+//! `spam` → `anti_spam`. Không có args (`/anti` trần) thì router vẽ ảnh
+//! bảng Bảo vệ nhóm (Canvas "anti-panel"). Action/mode sai (vd `/anti on`,
+//! `/anti xyz`) thì chỉ trả text hướng dẫn ngắn `HUB_USAGE` — không hiện
+//! ảnh, không hiện menu cũ. Phần thực thi kiểm tra/xóa/kick tin vi phạm
+//! (`handleAntiEvent`) là phase sau, không thuộc đợt toggle này.
 
 use crate::toggle::{BotRole, ToggleNotice, ToggleOutcome};
 
@@ -16,6 +17,8 @@ pub struct MenuItem {
     pub key: &'static str,
     /// Nhãn ngắn trên menu, vd "Chặn tất cả liên kết".
     pub label: &'static str,
+    /// Nhãn ngắn gọn vẽ trên thẻ Canvas, vd "Chặn link" (như ảnh mẫu).
+    pub short: &'static str,
     /// Mô tả ngắn.
     pub detail: &'static str,
     /// Lệnh toggle tương ứng, vd "/antilink".
@@ -28,12 +31,28 @@ pub struct MenuItem {
     pub tone: &'static str,
 }
 
+/// Text hướng dẫn ngắn khi gõ `/anti` sai cú pháp (vd `/anti on`,
+/// `/anti xyz`): không hiện ảnh cũng không hiện menu cũ, chỉ 1 dòng này.
+/// 3 shortcut hợp lệ giữ nguyên: link|undo|spam + on|off.
+pub const HUB_USAGE: &str = "Dùng /anti để xem bảng bảo vệ nhóm. Bật/tắt nhanh: /anti link on|off, /anti undo on|off, /anti spam on|off.";
+
+/// Tag nhỏ dưới tên chức năng trên thẻ Canvas: ưu tiên `detail`,
+/// dài quá 40 ký tự thì dùng lệnh toggle cho gọn (vd "/antijoin").
+pub fn display_tag(item: &MenuItem) -> &'static str {
+    if item.detail.chars().count() <= 40 {
+        item.detail
+    } else {
+        item.command
+    }
+}
+
 /// Đủ 21 mục menu (21 key cờ phân biệt; `anti_nude` dùng lệnh `/antisex`
 /// với alias `/antinude`).
 pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_card",
         label: "Chặn gửi danh thiếp",
+        short: "Chặn card",
         detail: "Chặn chia sẻ hồ sơ",
         command: "/anticard",
         alias: "",
@@ -43,6 +62,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_doodle",
         label: "Chặn doodle",
+        short: "Chặn doodle",
         detail: "Chặn nét vẽ / bản vẽ",
         command: "/antidoodle",
         alias: "",
@@ -52,6 +72,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_file",
         label: "Chặn tập tin",
+        short: "Chặn file",
         detail: "Chặn tệp đính kèm",
         command: "/antifile",
         alias: "",
@@ -61,6 +82,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_gif",
         label: "Chặn GIF",
+        short: "Chặn GIF",
         detail: "Chặn ảnh động",
         command: "/antigif",
         alias: "",
@@ -70,6 +92,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_danger_link",
         label: "Chặn link mời nhóm",
+        short: "Chặn mời bot",
         detail: "Chặn link mời nhóm Zalo khác",
         command: "/antiinvite",
         alias: "",
@@ -79,6 +102,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_join",
         label: "Chặn spam vào nhóm",
+        short: "Chặn vào lại",
         detail: "3 lần tái tham gia bị cảnh cáo; lần tiếp theo sẽ kick",
         command: "/antijoin",
         alias: "",
@@ -88,6 +112,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_link",
         label: "Chặn tất cả liên kết",
+        short: "Chặn link",
         detail: "Chặn mọi URL",
         command: "/antilink",
         alias: "",
@@ -97,6 +122,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_location",
         label: "Chặn vị trí",
+        short: "Chặn vị trí",
         detail: "Chặn chia sẻ bản đồ / tọa độ",
         command: "/antilocation",
         alias: "",
@@ -106,6 +132,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_other",
         label: "Chặn payload lỗi",
+        short: "Chặn bug lặt vặt",
         detail: "Chặn payload unknown / error",
         command: "/antiother",
         alias: "",
@@ -115,6 +142,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_photo",
         label: "Chặn hình ảnh",
+        short: "Chặn ảnh",
         detail: "Chặn ảnh được gửi vào nhóm",
         command: "/antiphoto",
         alias: "",
@@ -124,6 +152,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_qr",
         label: "Chặn mã QR",
+        short: "Chặn mã QR",
         detail: "Giải mã QR trong ảnh thường và chặn payload QR",
         command: "/antiqr",
         alias: "",
@@ -133,6 +162,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_reaction",
         label: "Chống spam cảm xúc",
+        short: "Chặn spam thả cảm xúc",
         detail: "3 cảnh cáo, lần 4 kick",
         command: "/antireaction",
         alias: "",
@@ -142,6 +172,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_nude",
         label: "Chặn nội dung 18+",
+        short: "Chặn nội dung nhạy cảm",
         detail: "3 cảnh cáo, lần 4 kick",
         command: "/antisex",
         alias: "/antinude",
@@ -151,6 +182,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_spam",
         label: "Chặn spam tin nhắn",
+        short: "Chặn spam",
         detail: "Hơn 5 tin chữ / 5 giây",
         command: "/antispam",
         alias: "",
@@ -160,6 +192,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_sticker",
         label: "Chặn mọi sticker",
+        short: "Chặn sticker",
         detail: "Không cho gửi sticker",
         command: "/antistk",
         alias: "",
@@ -169,6 +202,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_sticker_spam",
         label: "Chặn spam sticker",
+        short: "Chặn sticker lag",
         detail: "Hơn 5 sticker / 4 giây",
         command: "/antistklag",
         alias: "",
@@ -178,6 +212,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_taghide",
         label: "Chặn nhắc tên ẩn",
+        short: "Chặn tag ẩn",
         detail: "Chặn mention ẩn / sai vị trí",
         command: "/antitaghide",
         alias: "",
@@ -187,6 +222,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_video",
         label: "Chặn video",
+        short: "Chặn video",
         detail: "Chặn video clip",
         command: "/antivideo",
         alias: "",
@@ -196,6 +232,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_voice",
         label: "Chặn tin nhắn thoại",
+        short: "Chặn voice",
         detail: "Chặn voice",
         command: "/antivoice",
         alias: "",
@@ -205,6 +242,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_word",
         label: "Chặn từ ngữ thô tục",
+        short: "Chặn từ cấm",
         detail: "Danh sách từ cấm tiếng Việt",
         command: "/antiword",
         alias: "",
@@ -214,6 +252,7 @@ pub static MENU_ITEMS: [MenuItem; 21] = [
     MenuItem {
         key: "anti_undo",
         label: "Chống thu hồi tin nhắn",
+        short: "Chặn ghost",
         detail: "Khôi phục nội dung đã thu hồi",
         command: "/antirecall",
         alias: "",
@@ -244,7 +283,7 @@ fn hub_notice(key: &str, enabled: bool) -> ToggleNotice {
 }
 
 /// Map action ngắn của hub sang key cờ: link → anti_link, undo → anti_undo,
-/// spam → anti_spam. Action khác → `None` (hiện menu).
+/// spam → anti_spam. Action khác → `None` (router hiện hướng dẫn ngắn).
 pub fn hub_key(action: &str) -> Option<&'static str> {
     match action.trim().to_lowercase().as_str() {
         "link" => Some("anti_link"),
@@ -307,21 +346,25 @@ impl From<ToggleOutcome> for HubOutcome {
 }
 
 /// Lập kế hoạch cho lệnh hub, giữ nguyên logic `module.exports.run` của JS:
-/// không phải nhóm → câu riêng; action/mode không hợp lệ → menu; không phải
-/// QTV box → từ chối; không mode thì đảo trạng thái; bật mà bot không có QTV
-/// thì từ chối; lưu cờ rồi gửi thẻ thông báo.
+/// không phải nhóm → câu riêng; action rỗng → menu (router vẽ ảnh bảng);
+/// action/mode không hợp lệ → text hướng dẫn ngắn, KHÔNG hiện menu;
+/// không phải QTV box → từ chối; không mode thì đảo trạng thái; bật mà bot
+/// không có QTV thì từ chối; lưu cờ rồi gửi thẻ thông báo.
 pub fn plan_hub(input: &HubInput<'_>) -> HubOutcome {
     if !input.is_group {
         return HubOutcome::Send(
             "Lệnh này chỉ có thể được sử dụng trong nhóm chat.".to_string(),
         );
     }
-    let Some(key) = hub_key(input.action) else {
+    if input.action.trim().is_empty() {
         return HubOutcome::ShowMenu;
+    }
+    let Some(key) = hub_key(input.action) else {
+        return HubOutcome::Send(HUB_USAGE.to_string());
     };
     let mode = input.mode.trim().to_lowercase();
     if !mode.is_empty() && mode != "on" && mode != "off" {
-        return HubOutcome::ShowMenu;
+        return HubOutcome::Send(HUB_USAGE.to_string());
     }
     if !input.is_group_admin {
         return HubOutcome::Send(
@@ -442,19 +485,34 @@ mod tests {
     }
 
     #[test]
-    fn action_la_hien_menu() {
+    fn action_rong_hien_menu_action_la_hien_huong_dan() {
         let mut inp = input();
         inp.action = "";
         assert_eq!(plan_hub(&inp), HubOutcome::ShowMenu);
+        // "/anti on": "on" không phải action hợp lệ → chỉ hướng dẫn ngắn,
+        // không hiện ảnh cũng không hiện menu cũ.
+        inp.action = "on";
+        assert_eq!(plan_hub(&inp), HubOutcome::Send(HUB_USAGE.to_string()));
         inp.action = "nude";
-        assert_eq!(plan_hub(&inp), HubOutcome::ShowMenu);
+        assert_eq!(plan_hub(&inp), HubOutcome::Send(HUB_USAGE.to_string()));
     }
 
     #[test]
-    fn mode_la_hien_menu() {
+    fn mode_la_hien_huong_dan() {
         let mut inp = input();
         inp.mode = "maybe";
-        assert_eq!(plan_hub(&inp), HubOutcome::ShowMenu);
+        assert_eq!(plan_hub(&inp), HubOutcome::Send(HUB_USAGE.to_string()));
+    }
+
+    #[test]
+    fn tag_duoi_dung_detail_ngan_lenh_khi_dai() {
+        assert_eq!(display_tag(&MENU_ITEMS[0]), "Chặn chia sẻ hồ sơ");
+        // detail của anti_join (54 ký tự) và anti_qr (46 ký tự) quá dài
+        // nên tag dùng lệnh toggle cho gọn.
+        let join = MENU_ITEMS.iter().find(|i| i.key == "anti_join").unwrap();
+        assert_eq!(display_tag(join), "/antijoin");
+        let qr = MENU_ITEMS.iter().find(|i| i.key == "anti_qr").unwrap();
+        assert_eq!(display_tag(qr), "/antiqr");
     }
 
     #[test]

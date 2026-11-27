@@ -247,6 +247,8 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         "menu" | "menu_grid" => render_menu_grid(spec),
         // Thẻ folder: 1 danh mục (menu.js renderFolderCard).
         "menu-folder" | "menu_folder" => render_folder_card(spec),
+        // Thẻ Bảo vệ nhóm cho /anti trần (ảnh mẫu: lưới toggle 2 cột).
+        "anti-panel" | "anti_panel" => render_anti_panel(spec),
         // Thẻ VIP (vip.js renderVipCard).
         "vip" | "vip-card" | "vip_card" => render_vip_card(spec),
         // Thẻ card generic (index.js renderCardToFile).
@@ -1072,6 +1074,312 @@ fn render_folder_card(spec: &Value) -> Pixmap {
         card_x + card_w - s(22.0) - rw,
         card_y + card_h - s(20.0),
         s(10.0),
+        false,
+        &muted,
+    );
+    pm
+}
+
+// ---------------------------------------------------------------------------
+// ANTI-PANEL — thẻ "Bảo vệ nhóm (Anti-Protection)" cho lệnh /anti trần.
+// Thiết kế theo ảnh mẫu user gửi: header bo tròn (icon Anti + tiêu đề +
+// phụ đề + avatar người gọi + chấm online xanh), lưới 2 cột các dòng
+// toggle (icon vuông màu + tên + tag nhỏ bên dưới + công tắc gạt phải),
+// chân thẻ "N/21 ĐANG BẬT" + 1.0.2 (như ảnh mẫu + panel). Nền gradient mờ Aurora như các thẻ
+// khác (không lấy nền trắng của ảnh mẫu — ảnh mẫu là app khác).
+// Spec: { type: "anti-panel", requesterName?, requesterAvatarPath?,
+//         botVersion?, enabledCount?, items: [{ label, tag, icon, tone,
+//         enabled }] } — items theo đúng thứ tự anti::MENU_ITEMS, trạng
+// thái enabled là cờ thật của nhóm (router đọc ThreadData).
+// ---------------------------------------------------------------------------
+
+/// Màu công tắc BẬT (xanh dương như ảnh mẫu) / TẮT (xám).
+const ANTI_TOGGLE_ON: &str = "#1f9cf0";
+const ANTI_TOGGLE_OFF: &str = "#c3cad4";
+
+/// Vẽ 1 công tắc gạt: rãnh bo tròn + núm trắng (trái = TẮT, phải = BẬT).
+fn draw_toggle(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, enabled: bool) {
+    let track = if enabled {
+        Rgba::from_hex(ANTI_TOGGLE_ON, 1.0)
+    } else {
+        Rgba::from_hex(ANTI_TOGGLE_OFF, 0.9)
+    };
+    fill_rounded_rect(pm, x, y, w, h, h / 2.0, &track);
+    let knob_r = h / 2.0 - 3.0;
+    let knob_cx = if enabled { x + w - h / 2.0 } else { x + h / 2.0 };
+    fill_circle(
+        pm,
+        knob_cx,
+        y + h / 2.0,
+        knob_r,
+        &Rgba::from_hex("#ffffff", 1.0),
+    );
+}
+
+fn render_anti_panel(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let pal = aurora_palette();
+    let w = WIDTH;
+    let text = pal.ink;
+    let muted = pal.mute;
+    let accent = pal.accent;
+
+    let items = get_arr(spec, "items");
+    let rows = (items.len() + 1) / 2;
+
+    let pad = s(24.0);
+    let header_h = s(116.0);
+    let row_h = s(62.0);
+    let row_gap = s(10.0);
+    let gap = s(16.0);
+    let footer_h = s(34.0);
+    let h = (pad
+        + header_h
+        + gap
+        + rows as f32 * row_h
+        + rows.saturating_sub(1) as f32 * row_gap
+        + gap
+        + footer_h
+        + s(18.0)) as u32;
+
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background_opts(
+        &mut pm,
+        w,
+        h,
+        &BgOptions {
+            veil_alpha: [0.025, 0.04, 0.055],
+            vignette_alpha: 0.055,
+            aurora_strength: 0.22,
+            ..Default::default()
+        },
+    );
+
+    // Header: thẻ kính mờ bo tròn.
+    let card_x = pad;
+    let card_y = pad;
+    let card_w = w as f32 - 2.0 * pad;
+    fill_rounded_rect(
+        &mut pm,
+        card_x,
+        card_y,
+        card_w,
+        header_h,
+        s(18.0),
+        &Rgba::from_hex("#0a1b30", 0.58),
+    );
+    stroke_rounded_rect(
+        &mut pm,
+        card_x,
+        card_y,
+        card_w,
+        header_h,
+        s(18.0),
+        &accent.a(0.32),
+        s(1.2),
+    );
+
+    // Icon danh mục Anti (khiên) trong chip vuông.
+    let chip = s(76.0);
+    let chip_x = card_x + s(20.0);
+    let chip_y = card_y + (header_h - chip) / 2.0;
+    fill_rounded_rect(
+        &mut pm,
+        chip_x,
+        chip_y,
+        chip,
+        chip,
+        s(16.0),
+        &accent.a(0.14),
+    );
+    draw_category_icon(
+        &mut pm,
+        "anti",
+        chip_x + chip / 2.0,
+        chip_y + chip / 2.0,
+        s(44.0),
+    );
+
+    // Tiêu đề + phụ đề.
+    let tx = chip_x + chip + s(16.0);
+    crate::theme::draw_text_fit(
+        &mut pm,
+        &fonts,
+        "sans-bold",
+        "Bảo vệ nhóm (Anti-Protection)",
+        tx,
+        card_y + s(52.0),
+        24.0,
+        text,
+        "left",
+        card_w - chip - s(140.0),
+    );
+    crate::theme::draw_text_fit(
+        &mut pm,
+        &fonts,
+        "sans",
+        "Bảo vệ nhóm",
+        tx,
+        card_y + s(84.0),
+        15.0,
+        muted,
+        "left",
+        card_w - chip - s(140.0),
+    );
+
+    // Avatar người gọi + chấm online xanh (như thẻ folder).
+    let req_name = get_str(spec, "requesterName").unwrap_or("Người dùng");
+    let avatar_path = get_str(spec, "requesterAvatarPath");
+    let av_size = s(72.0);
+    let av_cx = card_x + card_w - s(58.0);
+    let av_cy = card_y + header_h / 2.0;
+    draw_avatar(&mut pm, &fonts, av_cx, av_cy, av_size, req_name, avatar_path);
+    fill_circle(
+        &mut pm,
+        av_cx + av_size * 0.34,
+        av_cy + av_size * 0.34,
+        s(6.5),
+        &Rgba::from_hex("#0a1b30", 1.0),
+    );
+    fill_circle(
+        &mut pm,
+        av_cx + av_size * 0.34,
+        av_cy + av_size * 0.34,
+        s(4.8),
+        &Rgba::from_hex("#3ddc97", 1.0),
+    );
+
+    // Lưới 2 cột các dòng toggle.
+    let cols = 2usize;
+    let col_gap = s(12.0);
+    let row_w = (w as f32 - 2.0 * pad - col_gap) / cols as f32;
+    let grid_y = card_y + header_h + gap;
+    for (i, item) in items.iter().enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let x = pad + col as f32 * (row_w + col_gap);
+        let ry = grid_y + row as f32 * (row_h + row_gap);
+        let label = get_str(item, "label").unwrap_or("");
+        let tag = get_str(item, "tag").unwrap_or("");
+        let icon = get_str(item, "icon").unwrap_or("?");
+        let tone = Rgba::from_hex(get_str(item, "tone").unwrap_or("#62dcff"), 1.0);
+        let enabled = item
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // Thẻ dòng: kính mờ như tile menu.
+        let tile = Rgba::from_hex("#0c2038", 0.72);
+        fill_rounded_rect(&mut pm, x, ry, row_w, row_h, s(12.0), &tile);
+        stroke_rounded_rect(
+            &mut pm,
+            x,
+            ry,
+            row_w,
+            row_h,
+            s(12.0),
+            &Rgba::from_hex("#62dcff", 0.20),
+            s(1.0),
+        );
+
+        // Icon vuông màu + glyph trắng.
+        let icon_size = s(44.0);
+        let ix = x + s(12.0);
+        let iy = ry + (row_h - icon_size) / 2.0;
+        fill_rounded_rect(&mut pm, ix, iy, icon_size, icon_size, s(10.0), &tone);
+        let glyph_len = icon.chars().count();
+        let glyph_size = if glyph_len <= 2 {
+            16.0
+        } else if glyph_len == 3 {
+            13.0
+        } else {
+            11.0
+        };
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            icon,
+            ix + icon_size / 2.0,
+            iy + icon_size / 2.0 + glyph_size * 0.35,
+            glyph_size,
+            true,
+            &Rgba::from_hex("#ffffff", 1.0),
+        );
+
+        // Tên + tag nhỏ bên dưới.
+        let tx2 = ix + icon_size + s(10.0);
+        let text_max = row_w - (tx2 - x) - s(76.0);
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            label,
+            tx2,
+            ry + s(27.0),
+            text_max,
+            16.0,
+            true,
+            &text,
+        );
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            tag,
+            tx2,
+            ry + s(47.0),
+            text_max,
+            12.0,
+            false,
+            &muted,
+        );
+
+        // Công tắc gạt bên phải.
+        let tog_w = s(52.0);
+        let tog_h = s(28.0);
+        draw_toggle(
+            &mut pm,
+            x + row_w - s(12.0) - tog_w,
+            ry + (row_h - tog_h) / 2.0,
+            tog_w,
+            tog_h,
+            enabled,
+        );
+    }
+
+    // Chân thẻ: số đang BẬT bên trái, version bên phải.
+    let fy = grid_y
+        + rows as f32 * row_h
+        + rows.saturating_sub(1) as f32 * row_gap
+        + gap;
+    let enabled_count = get_i64(spec, "enabledCount", -1);
+    let on_count = if enabled_count >= 0 {
+        enabled_count
+    } else {
+        items
+            .iter()
+            .filter(|it| it.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count() as i64
+    };
+    let left_footer = format!("{on_count}/{} ĐANG BẬT", items.len());
+    draw_text(
+        &mut pm,
+        &fonts,
+        &left_footer,
+        pad,
+        fy + s(22.0),
+        s(13.0),
+        true,
+        &accent,
+    );
+    let version = get_str(spec, "botVersion").unwrap_or("1.0.2");
+    let right_footer = format!("{version}");
+    let rw = measure_text(&fonts, &right_footer, s(13.0), false);
+    draw_text(
+        &mut pm,
+        &fonts,
+        &right_footer,
+        w as f32 - pad - rw,
+        fy + s(22.0),
+        s(13.0),
         false,
         &muted,
     );
@@ -5358,6 +5666,152 @@ mod tests {
         });
         let png = dispatch(&spec).expect("menu");
         assert_eq!(png_size(&png), (750, 527));
+    }
+
+    #[test]
+    fn anti_panel_renders_21_toggles_mixed_states() {
+        // 21 mục theo đúng thứ tự anti::MENU_ITEMS; 3 mục BẬT như ảnh mẫu
+        // (ghost, mã QR, nội dung nhạy cảm) — công tắc phải xanh, còn lại xám.
+        let tones = [
+            "#138fe5", "#a94ce5", "#f18b1c", "#08aeba", "#138fe5", "#e83f9e", "#08aeba",
+            "#4d9c77", "#e4b91e", "#e83f9e", "#a94ce5", "#e83f9e", "#e83f9e", "#e4b91e",
+            "#f18b1c", "#f18b1c", "#138fe5", "#08aeba", "#a94ce5", "#e83f9e", "#a94ce5",
+        ];
+        let icons = [
+            "ID", "✎", "FILE", "GIF", "INV", "JOIN", "URL", "MAP", "BUG", "IMG", "QR", "❤",
+            "18+", "SP", "ST", "LAG", "TAG", "VID", "VOX", "TXT", "↶",
+        ];
+        let labels = [
+            "Chặn card",
+            "Chặn doodle",
+            "Chặn file",
+            "Chặn GIF",
+            "Chặn mời bot",
+            "Chặn vào lại",
+            "Chặn link",
+            "Chặn vị trí",
+            "Chặn bug lặt vặt",
+            "Chặn ảnh",
+            "Chặn mã QR",
+            "Chặn spam thả cảm xúc",
+            "Chặn nội dung nhạy cảm",
+            "Chặn spam",
+            "Chặn sticker",
+            "Chặn sticker lag",
+            "Chặn tag ẩn",
+            "Chặn video",
+            "Chặn voice",
+            "Chặn từ cấm",
+            "Chặn ghost",
+        ];
+        let items: Vec<Value> = (0..21)
+            .map(|i| {
+                let enabled = i == 10 || i == 12 || i == 20;
+                json!({
+                    "label": labels[i],
+                    "tag": if i == 5 { "/antijoin" } else { "Chặn thử" },
+                    "icon": icons[i],
+                    "tone": tones[i],
+                    "enabled": enabled,
+                })
+            })
+            .collect();
+        let spec = json!({
+            "type": "anti-panel",
+            "requesterName": "Quang Tran",
+            "botVersion": "4.0.0",
+            "enabledCount": 3,
+            "items": items,
+        });
+        let png = dispatch(&spec).expect("anti-panel");
+        assert!(!png.is_empty());
+        // 11 hàng: 24 + 116 + 16 + 11*62 + 10*10 + 16 + 34 + 18 = 1006.
+        assert_eq!(png_size(&png), (750, 1006));
+
+        // Công tắc BẬT (#1f9cf0) phải xanh ở đúng dòng BẬT, dòng TẮT
+        // không có pixel xanh — đếm CHỈ trong vùng công tắc từng dòng.
+        let img = image::load_from_memory(&png).expect("decode png").to_rgba8();
+        let toggles = count_toggle_blue(&img, 21);
+        for i in [10usize, 12, 20] {
+            assert!(
+                toggles[i] > 100,
+                "dong BAT {i} phai co pixel xanh trong cong tac, got {}",
+                toggles[i]
+            );
+        }
+        for (i, n) in toggles.iter().enumerate() {
+            if ![10usize, 12, 20].contains(&i) {
+                assert_eq!(*n, 0, "dong TAT {i} khong duoc co pixel xanh");
+            }
+        }
+
+        // Glyph trắng trên chip icon đầu tiên (vùng 36..80 x 165..209):
+        // chip nền #138fe5 không có pixel gần trắng nên đếm này chỉ
+        // trúng glyph "ID" — kiểm tra icon vẽ được chứ không trống.
+        let mut white = 0usize;
+        for y in 165..209 {
+            for x in 36..80 {
+                let p = img.get_pixel(x, y);
+                if p[0] > 230 && p[1] > 230 && p[2] > 230 {
+                    white += 1;
+                }
+            }
+        }
+        assert!(white > 20, "icon chip phai co glyph trang, got {white}");
+    }
+
+    #[test]
+    fn anti_panel_all_off_has_no_blue_toggle() {
+        let items: Vec<Value> = (0..3)
+            .map(|i| {
+                json!({
+                    "label": format!("Mục {i}"),
+                    "tag": "tag",
+                    "icon": "ID",
+                    "tone": "#138fe5",
+                    "enabled": false,
+                })
+            })
+            .collect();
+        let spec = json!({ "type": "anti-panel", "items": items });
+        let png = dispatch(&spec).expect("anti-panel");
+        assert!(!png.is_empty());
+        // 2 hàng: 24 + 116 + 16 + 2*62 + 10 + 16 + 34 + 18 = 358.
+        assert_eq!(png_size(&png), (750, 358));
+        // Đếm CHỈ trong vùng công tắc: icon tone xanh (#138fe5) và
+        // footer accent (#62dcff) cũng khớp bộ lọc xanh nên đếm toàn
+        // ảnh sẽ sai.
+        let img = image::load_from_memory(&png).expect("decode png").to_rgba8();
+        let toggles = count_toggle_blue(&img, 3);
+        assert_eq!(toggles, vec![0, 0, 0], "tat ca TAT thi cong tac khong xanh");
+    }
+
+    /// Đếm pixel xanh công-tắc-BẬT (#1f9cf0) chỉ trong vùng công tắc
+    /// của từng dòng anti-panel (hình học renderer ở WIDTH=750:
+    /// pad 24, cột rộng 345, khe 12; công tắc 52x28, x = cột_x + 281,
+    /// y = 156 + hàng*72 + 17).
+    fn count_toggle_blue(img: &image::RgbaImage, n_items: usize) -> Vec<usize> {
+        let is_blue = |p: &image::Rgba<u8>| {
+            let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            b > 200 && r < 80 && (120..=190).contains(&g)
+        };
+        (0..n_items)
+            .map(|i| {
+                let col = (i % 2) as u32;
+                let row = (i / 2) as u32;
+                let x0 = 24 + col * 357 + 281;
+                let y0 = 156 + row * 72 + 17;
+                let mut n = 0usize;
+                for y in y0..y0 + 28 {
+                    for x in x0..x0 + 52 {
+                        if is_blue(img.get_pixel(x, y)) {
+                            n += 1;
+                        }
+                    }
+                }
+                n
+            })
+            .collect()
     }
 
     #[test]

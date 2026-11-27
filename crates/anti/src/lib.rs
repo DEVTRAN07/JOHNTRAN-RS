@@ -25,7 +25,8 @@
 //! 3. Router gọi [`toggle::plan_toggle`] (hoặc [`hub::plan_hub` cho lệnh `anti`).
 //! 4. Nếu kết quả là `Save` thì ghi cờ vào ThreadData rồi gọi
 //!    `ThreadStore::set_data`, sau đó gửi thẻ thông báo (`notice`).
-//! 5. Nếu kết quả là `Send`/`ShowMenu` thì gửi text/menu, không lưu gì.
+//! 5. Nếu kết quả là `Send` (text trả lời / hướng dẫn ngắn khi gõ sai)
+//!    hoặc `ShowMenu` (menu text fallback) thì gửi text, không lưu gì.
 //!
 //! ## ThreadData cần bổ sung
 //! `ThreadData` hiện chỉ có field `anti_spam`. Để đủ 21 cờ phân biệt cần
@@ -37,7 +38,8 @@
 //! `anti_word`.
 //!
 //! ## Các lệnh đã port (role 0, cooldown: toggle 1s, hub 2s)
-//! - Hub: `anti` (action `link`|`undo`|`spam` + `on`|`off`, không có thì menu).
+//! - Hub: `anti` (action `link`|`undo`|`spam` + `on`|`off`; không có args
+//!   thì vẽ ảnh bảng Bảo vệ nhóm, action/mode sai thì chỉ text hướng dẫn).
 //! - Toggle: `anticard`, `antidoodle`, `antifile`, `antigif`, `antiinvite`,
 //!   `antijoin`, `antilink`, `antilocation`, `antinude`, `antiother`,
 //!   `antiphoto`, `antiqr`, `antireaction`, `antirecall`, `antisex`,
@@ -73,7 +75,10 @@ pub use handle::{
     INTENTIONAL_RECALL_TTL_MS, URL_SCAN_CACHE_MAX, URL_SCAN_SAFE_TTL_MS,
     URL_SCAN_UNSAFE_TTL_MS, WARNING_MAP_MAX,
 };
-pub use hub::{build_menu_text, bot_role_notice, hub_key, HubInput, HubOutcome, MenuItem, MENU_ITEMS};
+pub use hub::{
+    build_menu_text, bot_role_notice, display_tag, hub_key, HubInput, HubOutcome, MenuItem,
+    MENU_ITEMS, HUB_USAGE,
+};
 pub use qr_scan::{
     decode_qr_from_bytes, decode_qr_from_image_url, download_image_bytes, image_contains_qr,
     DownloadedImage, QrScanConfig, QrScanError, QR_DOWNLOAD_TIMEOUT_MS,
