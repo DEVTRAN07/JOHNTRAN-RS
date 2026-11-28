@@ -2190,16 +2190,22 @@ mod tests {
         // Hết 10s mới chia bài (JS `completeStartCountdown`).
         let deadline = room.start_countdown_at_ms.unwrap();
         let out = h.handle_countdown_complete(&mut games, &mut wallet, &mut ledger, "t1", deadline);
-        let text = out.joined_text();
-        assert!(text.contains("Đã chia bài cho từng người"), "{text}");
-        assert!(out
-            .effects
-            .iter()
-            .any(|e| matches!(e, TlmnEffect::SendPrivate { .. })));
         let room = games.tlmn.get("t1").unwrap();
+        // Engine có thể kết thúc ngay ở nhịp chia nếu một người được
+        // "tới trắng" (ví dụ 6 đôi/tứ quý 2). Không phụ thuộc caption
+        // ngẫu nhiên: invariant là đã chia đủ bài và timer đã được xóa.
         assert_eq!(room.hand_count("u1"), 13);
         assert_eq!(room.hand_count("u2"), 13);
         assert!(room.start_countdown_at_ms.is_none());
+        if room.status == crate::tlmn::RoomStatus::Active {
+            assert!(out
+                .effects
+                .iter()
+                .any(|e| matches!(e, TlmnEffect::SendPrivate { .. })));
+        } else {
+            assert_eq!(room.status, crate::tlmn::RoomStatus::Finished);
+            assert!(out.joined_text().contains("TỚI TRẮNG"), "{}", out.joined_text());
+        }
         // Lượt đầu: người giữ 3♠ đi trước (hoặc người ngẫu nhiên nếu 3♠
         // không được chia — engine tự chọn). Đánh lá đầu tay: hợp lệ thì
         // qua, không thì engine bắt lỗi 3♠.
