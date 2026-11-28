@@ -58,7 +58,10 @@ use router::{Reply, Router};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{mpsc, Semaphore};
@@ -230,6 +233,10 @@ struct Job {
     /// Lúc worker nhóm lấy job ra khỏi hàng đợi — để tách ms chờ hàng
     /// đợi (queue_ms) khỏi ms chạy lệnh + gửi trong log latency.
     dequeued_at: Instant,
+    /// Listener đã thử ACK khi Job phải chờ consumer FIFO game.
+    early_ack_attempted: bool,
+    /// ACK trung gian từ queue đã được Zalo xác nhận gửi thành công.
+    early_ack_sent: bool,
 }
 
 /// Báo lỗi gửi file về nhóm (best-effort, 30s) thay vì chỉ ghi log:
@@ -1597,8 +1604,8 @@ async fn process_plain_job(
     });
     // Tin thường/game vẫn được consumer xử lý FIFO, nhưng người gửi nhận
     // ACK sớm nếu engine/render/nav chưa trả kết quả sau 250ms.
-    let mut ack_attempted = false;
-    let mut first_response_recorded = false;
+    let mut ack_attempted = job.early_ack_attempted;
+    let mut first_response_recorded = job.early_ack_sent;
     let reply = tokio::select! {
         result = &mut handler_task => {
             match result {
@@ -1713,12 +1720,15 @@ fn spawn_thread_worker(
         // Queue riêng vẫn là FIFO để nước đi Caro/Nối Từ/Sâm/Tiến Lên không đảo.
         let (plain_tx, mut plain_rx) =
             mpsc::channel::<(Job, String)>(THREAD_PLAIN_QUEUE_CAPACITY);
+        let plain_busy = Arc::new(AtomicBool::new(false));
+        let plain_busy_worker = plain_busy.clone();
         let plain_router = router.clone();
         let plain_bot = bot.clone();
         let plain_panel = panel.clone();
         let plain_settings = settings.clone();
         tokio::spawn(async move {
             while let Some((job, job_prefix)) = plain_rx.recv().await {
+                plain_busy_worker.store(true, Ordering::Release);
                 process_plain_job(
                     &plain_router,
                     &plain_bot,
@@ -1728,6 +1738,7 @@ fn spawn_thread_worker(
                     job,
                 )
                 .await;
+                plain_busy_worker.store(false, Ordering::Release);
             }
         });
 
@@ -2247,6 +2258,38 @@ fn spawn_thread_worker(
                     }
                 });
             } else {
+                // Nếu consumer FIFO đang bận và tin này thực sự là nước đi
+                // của một ván active, ACK ngay tại queue. Chat thường không
+                // bị ACK nhầm; việc xử lý game vẫn giữ một consumer tuần tự.
+                if job.is_group
+                    && plain_busy.load(Ordering::Acquire)
+                    && plain_tx.capacity() > 0
+                    && settings.get(&router, &job.thread_id).await.bot_enabled
+                    && router.is_active_game_message(
+                        &job.thread_id,
+                        &job.uid_from,
+                        &job.text_trim,
+                    )
+                {
+                    job.early_ack_attempted = true;
+                    let ack_started_ms =
+                        job.received.elapsed().as_secs_f64() * 1000.0;
+                    job.early_ack_sent =
+                        send_processing_ack(&bot, &job, "").await;
+                    if job.early_ack_sent {
+                        let name = job
+                            .text_trim
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("game");
+                        shared_metrics()
+                            .record_first_response_start(name, ack_started_ms);
+                        shared_metrics().record_first_response(
+                            name,
+                            job.received.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
+                }
                 // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận
                 // lệnh có prefix, không phải chờ game hoặc nav xử lý xong.
                 match plain_tx.try_send((job, prefix.clone())) {
@@ -5876,6 +5919,8 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                             .unwrap_or_else(now_ms),
                                         received,
                                         dequeued_at: received,
+                                        early_ack_attempted: false,
+                                        early_ack_sent: false,
                                     },
                                     &router,
                                     &bot,
