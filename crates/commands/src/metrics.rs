@@ -299,7 +299,8 @@ impl MetricsInner {
 pub struct Metrics {
     inner: Mutex<MetricsInner>,
     runtime_active_slots: AtomicU64,
-    runtime_pending_jobs: AtomicU64,
+    runtime_command_pending_jobs: AtomicU64,
+    runtime_plain_pending_jobs: AtomicU64,
     runtime_group_workers: AtomicU64,
 }
 
@@ -314,7 +315,8 @@ impl Metrics {
         Self {
             inner: Mutex::new(MetricsInner::new()),
             runtime_active_slots: AtomicU64::new(0),
-            runtime_pending_jobs: AtomicU64::new(0),
+            runtime_command_pending_jobs: AtomicU64::new(0),
+            runtime_plain_pending_jobs: AtomicU64::new(0),
             runtime_group_workers: AtomicU64::new(0),
         }
     }
@@ -337,13 +339,25 @@ impl Metrics {
     }
 
     /// Queue/slot runtime của listener — các bộ đếm atomic, không khóa
-    /// Mutex số liệu chung nên ingest/dispatch không phải chờ /stats.
-    pub fn runtime_job_enqueued(&self) {
-        self.runtime_pending_jobs.fetch_add(1, Ordering::Relaxed);
+    /// Mutex số liệu chung nên ingest/dispatch không phải chờ /jobs.
+    pub fn runtime_command_job_enqueued(&self) {
+        self.runtime_command_pending_jobs.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn runtime_job_dequeued(&self) {
-        let _ = self.runtime_pending_jobs.fetch_update(
+    pub fn runtime_command_job_dequeued(&self) {
+        let _ = self.runtime_command_pending_jobs.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| Some(value.saturating_sub(1)),
+        );
+    }
+
+    pub fn runtime_plain_job_enqueued(&self) {
+        self.runtime_plain_pending_jobs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn runtime_plain_job_dequeued(&self) {
+        let _ = self.runtime_plain_pending_jobs.fetch_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |value| Some(value.saturating_sub(1)),
@@ -374,12 +388,14 @@ impl Metrics {
         );
     }
 
-    /// Read `(active_slots, pending_jobs, group_workers)` at this instant.
-    /// Covers accepted prefix + FIFO plain/game queues only.
-    pub fn runtime_queue_stats(&self) -> (u64, u64, u64) {
+    /// Read `(active_slots, command_pending, plain_pending, group_workers)`.
+    /// Command and FIFO plain/game queues are reported separately so /jobs
+    /// can identify which ingress path is building backlog.
+    pub fn runtime_queue_stats(&self) -> (u64, u64, u64, u64) {
         (
             self.runtime_active_slots.load(Ordering::Relaxed),
-            self.runtime_pending_jobs.load(Ordering::Relaxed),
+            self.runtime_command_pending_jobs.load(Ordering::Relaxed),
+            self.runtime_plain_pending_jobs.load(Ordering::Relaxed),
             self.runtime_group_workers.load(Ordering::Relaxed),
         )
     }
@@ -1491,26 +1507,28 @@ mod metrics_tests {
     }
 
     #[test]
-    fn runtime_queue_counters_track_live_slots_and_saturate_at_zero() {
+    fn runtime_queue_counters_separate_command_plain_and_saturate_at_zero() {
         let m = Metrics::new();
-        assert_eq!(m.runtime_queue_stats(), (0, 0, 0));
+        assert_eq!(m.runtime_queue_stats(), (0, 0, 0, 0));
 
-        // Drop/dequeue thừa không làm bộ đếm âm khi startup hoặc worker đóng.
-        m.runtime_job_dequeued();
+        // Dequeue/Drop thừa không làm counter âm khi startup hoặc worker đóng.
+        m.runtime_command_job_dequeued();
+        m.runtime_plain_job_dequeued();
         m.runtime_slot_released();
         m.runtime_group_worker_stopped();
-        assert_eq!(m.runtime_queue_stats(), (0, 0, 0));
+        assert_eq!(m.runtime_queue_stats(), (0, 0, 0, 0));
 
-        m.runtime_job_enqueued();
-        m.runtime_job_enqueued();
+        m.runtime_command_job_enqueued();
+        m.runtime_command_job_enqueued();
+        m.runtime_plain_job_enqueued();
         m.runtime_slot_acquired();
         m.runtime_group_worker_started();
-        assert_eq!(m.runtime_queue_stats(), (1, 2, 1));
+        assert_eq!(m.runtime_queue_stats(), (1, 2, 1, 1));
 
-        m.runtime_job_dequeued();
+        m.runtime_command_job_dequeued();
         m.runtime_slot_released();
         m.runtime_group_worker_stopped();
-        assert_eq!(m.runtime_queue_stats(), (0, 1, 0));
+        assert_eq!(m.runtime_queue_stats(), (0, 1, 1, 0));
     }
 
     #[test]
