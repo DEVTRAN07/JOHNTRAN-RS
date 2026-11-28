@@ -956,9 +956,14 @@ impl ZaloBot {
         Ok((resp.msg_id, resp.cli_msg_id))
     }
 
-    /// Màu Zalo ngẫu nhiên cho chữ riêng (styled text): 1 Đỏ, 2 Cam, 3 Vàng,
-    /// 4 Xanh lá — toàn bộ màu Zalo cho phép (không có RGB tùy ý).
-    fn random_zalo_style() -> u8 {
+    /// Màu chữ ngẫu nhiên cho chữ riêng (styled text): 1 trong 7 màu hex
+    /// đậm (cùng bảng RANDOM_TEXT_COLORS_DARK của canvas — đọc được trên
+    /// nền chat trắng). Dạng chuỗi `c_RRGGBB` như `send_styled_text` dùng
+    /// cho SUCCESS của /stk (đã chứng minh live: gửi thành công).
+    fn random_chat_color() -> &'static str {
+        const COLORS: [&str; 7] = [
+            "1a56db", "b91c1c", "047857", "6d28d9", "b45309", "0e7490", "be185d",
+        ];
         let n = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -967,27 +972,31 @@ impl ZaloBot {
         x ^= x >> 12;
         x ^= x << 25;
         x ^= x >> 27;
-        ((x.wrapping_mul(0x2545f4914f6cdd1d) % 4) + 1) as u8
+        COLORS[(x.wrapping_mul(0x2545f4914f6cdd1d) % 7) as usize]
     }
 
-    /// Dựng `textProperties` cho tin styled text: `{"msg": ..., "styles":
-    /// [{"start":0,"len":N,"st":1..4}]}` — `len` tính bằng UTF-16 code units
-    /// như bản JS.
-    fn styled_text_properties(msg: &str, style: u8) -> Value {
+    /// Dựng `textProperties` cho tin styled text — ĐÚNG dạng đã chứng minh
+    /// live qua `send_styled_text` (/stk SUCCESS: gửi thành công, không
+    /// fallback): CHUỖI JSON `{"styles":[{"start":0,"len":N,"st":"c_hex"}],
+    /// "ver":0}`, `len` tính bằng UTF-16 code units như bản JS.
+    /// Dạng cũ (object `{"msg":...,"styles":[{"st":1..4}]}`) bị Zalo từ
+    /// chối live (log "[send] styled text bị từ chối", user chưa bao giờ
+    /// thấy màu random) nên mỗi câu StyledText tốn 2 POST (thử styled →
+    /// lỗi → fallback text thường). Dạng chuỗi này giữ được màu ngẫu nhiên
+    /// mà chỉ tốn 1 POST khi thành công; caller vẫn fallback như cũ nếu lỗi.
+    fn styled_text_properties(msg: &str) -> Value {
         let len = msg.encode_utf16().count();
-        serde_json::json!({
-            "msg": msg,
-            "styles": [{ "start": 0, "len": len, "st": style }],
-        })
+        let color = Self::random_chat_color();
+        Value::String(format!(
+            "{{\"styles\":[{{\"start\":0,\"len\":{len},\"st\":\"c_{color}\"}}],\"ver\":0}}"
+        ))
     }
 
-    /// Gửi tin text với 1 màu Zalo ngẫu nhiên qua `textProperties`
-    /// (`{"msg": ..., "styles": [{"start":0,"len":N,"st":1..4}]}` — offsets
-    /// tính bằng UTF-16 code units như bản JS). Upstream `send_message_options`
-    /// đã hỗ trợ field này (pin d3b2cda), bot trước đây luôn để `None`.
+    /// Gửi tin text với 1 màu ngẫu nhiên qua `textProperties` (dạng chuỗi
+    /// như `send_styled_text`, đã chứng minh live). Upstream
+    /// `send_message_options` đã hỗ trợ field này (pin d3b2cda).
     /// Dùng cho chữ riêng chưa hoà vào card (fallback text khi render card lỗi).
-    /// LƯU Ý: hình dạng `textProperties` chưa được verify live với tài khoản
-    /// thật — caller (listen.rs) fallback sang gửi text thường khi Zalo từ chối,
+    /// Caller (listen.rs) fallback sang gửi text thường khi Zalo từ chối,
     /// nên tin vẫn tới nơi, chỉ không có màu.
     pub async fn send_styled_message_track(
         &self,
@@ -995,8 +1004,7 @@ impl ZaloBot {
         msg: &str,
         is_group: bool,
     ) -> Result<(i64, i64), String> {
-        let style = Self::random_zalo_style();
-        let text_properties = Self::styled_text_properties(msg, style);
+        let text_properties = Self::styled_text_properties(msg);
         let opts = SendMessageOptions {
             message: msg.to_string(),
             thread_id: thread_id.to_string(),
@@ -1025,10 +1033,11 @@ impl ZaloBot {
     }
 
     /// Như `send_styled_message_track` nhưng kèm mentions (tag người gọi):
-    /// `mention_info` + `text_properties` (màu ngẫu nhiên) gửi cùng trong
-    /// 1 tin. Dùng cho chữ riêng fallback khi render card lỗi — vừa giữ
-    /// màu ngẫu nhiên (quyết định 06:37), vừa tag thật người gọi (quy tắc
-    /// tag 2026-11-27). `mentions` rỗng thì gửi như styled thường.
+    /// `mention_info` + `text_properties` (màu ngẫu nhiên, dạng chuỗi đã
+    /// chứng minh live) gửi cùng trong 1 tin. Dùng cho chữ riêng fallback
+    /// khi render card lỗi — vừa giữ màu ngẫu nhiên (quyết định 06:37),
+    /// vừa tag thật người gọi (quy tắc tag 2026-11-27). `mentions` rỗng
+    /// thì gửi như styled thường.
     pub async fn send_styled_message_with_mentions_track(
         &self,
         thread_id: &str,
@@ -1036,8 +1045,7 @@ impl ZaloBot {
         mentions: &[SendMention],
         is_group: bool,
     ) -> Result<(i64, i64), String> {
-        let style = Self::random_zalo_style();
-        let text_properties = Self::styled_text_properties(msg, style);
+        let text_properties = Self::styled_text_properties(msg);
         let opts = SendMessageOptions {
             message: msg.to_string(),
             thread_id: thread_id.to_string(),
@@ -3225,29 +3233,41 @@ mod tests {
         assert!(is_group);
     }
 
-    // Chữ riêng styled text: textProperties đúng shape Zalo, len tính bằng
-    // UTF-16 code units (ký tự tiếng Việt có dấu + emoji đếm khác byte len).
+    // Chữ riêng styled text: textProperties ĐÚNG dạng chuỗi đã chứng
+    // minh live qua send_styled_text (/stk SUCCESS) — Value::String
+    // '{"styles":[{"start":0,"len":N,"st":"c_hex"}],"ver":0}', len tính
+    // bằng UTF-16 code units (ký tự tiếng Việt có dấu + emoji đếm khác
+    // byte len). Dạng object cũ {"msg":...,"st":1..4} bị Zalo từ chối live.
     #[test]
     fn styled_text_properties_shape_va_utf16_len() {
         let msg = "🎵 Nhạc hay quá";
-        let v = ZaloBot::styled_text_properties(msg, 3);
-        assert_eq!(v["msg"].as_str(), Some(msg));
-        let styles = v["styles"].as_array().expect("styles là mảng");
+        let v = ZaloBot::styled_text_properties(msg);
+        let s = v.as_str().expect("textProperties là chuỗi JSON");
+        let parsed: Value = serde_json::from_str(s).expect("chuỗi JSON hợp lệ");
+        assert_eq!(parsed["ver"].as_u64(), Some(0));
+        assert!(parsed.get("msg").is_none(), "dạng chuỗi không có field msg");
+        let styles = parsed["styles"].as_array().expect("styles là mảng");
         assert_eq!(styles.len(), 1);
         assert_eq!(styles[0]["start"].as_u64(), Some(0));
         assert_eq!(
             styles[0]["len"].as_u64(),
             Some(msg.encode_utf16().count() as u64)
         );
-        assert_eq!(styles[0]["st"].as_u64(), Some(3));
+        let st = styles[0]["st"].as_str().expect("st là chuỗi c_hex");
+        assert!(st.starts_with("c_"), "st phải dạng c_hex, được {st}");
+        assert_eq!(st.len(), 8, "c_ + 6 ký tự hex, được {st}");
     }
 
-    // Màu styled text ngẫu nhiên luôn trong 1..=4 (4 màu Zalo cho phép).
+    // Màu styled text ngẫu nhiên luôn là 1 trong 7 màu hex đậm (đọc được
+    // trên nền chat trắng).
     #[test]
-    fn random_zalo_style_luon_trong_1_den_4() {
+    fn random_chat_color_luon_trong_bang_mau() {
+        const EXPECTED: [&str; 7] = [
+            "1a56db", "b91c1c", "047857", "6d28d9", "b45309", "0e7490", "be185d",
+        ];
         for _ in 0..200 {
-            let s = ZaloBot::random_zalo_style();
-            assert!((1..=4).contains(&s), "style {s} ngoài 1..=4");
+            let c = ZaloBot::random_chat_color();
+            assert!(EXPECTED.contains(&c), "màu {c} ngoài bảng");
         }
     }
 }

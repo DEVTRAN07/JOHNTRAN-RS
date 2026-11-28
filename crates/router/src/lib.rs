@@ -212,9 +212,14 @@ pub struct Router {
 #[derive(Clone)]
 struct CachedProfile {
     name: Option<String>,
+    /// URL avatar gốc (để `requester_profile` trả đủ bộ 3 khi đọc cache).
+    avatar_url: String,
     avatar_local_or_url: String,
     fetched_at: Instant,
 }
+
+/// TTL cache hồ sơ người dùng: 15 phút (như ghi ở `user_cache`).
+const USER_CACHE_TTL: Duration = Duration::from_secs(900);
 
 /// Cache kết quả `get_all_groups` + `get_group_info` cho /bot status:
 /// danh sách group id + info từng nhóm (`gridInfoMap[gid]`). TTL 5 phút
@@ -3522,6 +3527,9 @@ impl Router {
                         uid.to_string(),
                         CachedProfile {
                             name: Some(u.name.clone()),
+                            // Chỉ có tên (chưa tra avatar): để trống để
+                            // `requester_profile` không nhầm là đã đủ dữ liệu.
+                            avatar_url: String::new(),
                             avatar_local_or_url: String::new(),
                             fetched_at: Instant::now(),
                         },
@@ -3546,6 +3554,7 @@ impl Router {
                 uid.to_string(),
                 CachedProfile {
                     name: Some(name.to_string()),
+                    avatar_url: String::new(),
                     avatar_local_or_url: String::new(),
                     fetched_at: Instant::now(),
                 },
@@ -3705,6 +3714,26 @@ impl Router {
     /// (lệch 1.4); "" khi không có bot / tra cứu lỗi / tải lỗi → caller
     /// tự fallback (menu dùng UID, /id dùng "Người dùng" như JS).
     async fn requester_profile(&self, uid: &str) -> (Option<String>, String, String) {
+        // ĐỌC CACHE TRƯỚC: trước đây hàm này chỉ GHI cache mà không đọc,
+        // nên mỗi /menu, /bot status, /welcome test đều gọi `get_user_info`
+        // tươi (+343–1306ms mỗi lần). Hit khi còn TTL 15 phút và entry đã
+        // đủ dữ liệu avatar (entry chỉ-có-tên do `requester_name` ghi thì
+        // bỏ qua — avatar trống ở đó không có nghĩa user không có avatar).
+        {
+            let guard = self.user_cache.lock().await;
+            if let Some(cached) = guard.get(uid) {
+                if cached.fetched_at.elapsed() < USER_CACHE_TTL
+                    && (!cached.avatar_url.is_empty()
+                        || !cached.avatar_local_or_url.is_empty())
+                {
+                    return (
+                        cached.name.clone(),
+                        cached.avatar_url.clone(),
+                        cached.avatar_local_or_url.clone(),
+                    );
+                }
+            }
+        }
         let Some(bot) = self.bot.lock().await.clone() else {
             return (None, String::new(), String::new());
         };
@@ -3734,6 +3763,7 @@ impl Router {
             uid.to_string(),
             CachedProfile {
                 name: name.clone(),
+                avatar_url: avatar_url.clone(),
                 avatar_local_or_url: avatar_local_or_url.clone(),
                 fetched_at: Instant::now(),
             },
@@ -4149,6 +4179,28 @@ impl Router {
         let step = commands::autocmds::stk_plan(args, &cfg.prefix);
         match step {
             commands::autocmds::AutoStep::ProcessStk { decoration_id } => {
+                // Phản hồi <1s (user chốt 19:08): ack ngay như /scl pick
+                // rồi mới ghép+upload — server transcode WebP động mất
+                // 3-12s (log live 19:02-19:06), code phía bot không rút
+                // được; ack là phản hồi đầu tiên user thấy. Chỉ ack khi
+                // khung tồn tại (tránh ack rồi báo lỗi khung không có).
+                // Ack là 1 POST thường (~0.3-1s), không kèm tag như ack
+                // của /scl pick; sticker + SUCCESS tới sau như cũ.
+                if commands::autocmds::stk_decoration(decoration_id).is_some()
+                    && commands::autocmds::stk_frame_url(decoration_id).is_some()
+                {
+                    if let Some(bot) = self.bot.lock().await.clone() {
+                        let _ = bot
+                            .send_message(
+                                thread_id,
+                                &format!(
+                                    "⏳ Đang ghép khung #{decoration_id}, chờ chút..."
+                                ),
+                                is_group,
+                            )
+                            .await;
+                    }
+                }
                 self.process_stk(
                     thread_id,
                     is_group,
@@ -4640,17 +4692,42 @@ impl Router {
         let path_str = path.to_string_lossy().to_string();
         // Upload/gửi qua API Zalo trước đây không timeout — treo vô hạn
         // thì /stk treo theo. Chặn 30s mỗi bước.
-        let uploaded = match tokio::time::timeout(
-            Duration::from_secs(30),
-            bot.upload_sticker_image(&path_str, thread_id, is_group),
-        )
-        .await
-        {
+        // Upload động + tĩnh SONG SONG (join!): trước đây nối tiếp,
+        // upload tĩnh 0.1-4.4s cộng dồn vào tổng — log live 19:02-19:06:
+        // dis 200 upload 8.8s + upload-static 4.4s = 13.2s, vượt
+        // COMMAND_TIMEOUT 25s. Hai upload độc lập (file khác nhau) nên
+        // chạy cùng lúc, tổng = max(2 bên) thay vì tổng. Lỗi upload động
+        // vẫn trả lỗi như cũ; upload tĩnh lỗi thì fallback URL động.
+        // Lưu ý: join! chờ cả 2 xong nên lỗi upload động (hiếm, fail
+        // nhanh) có thể bị giữ lại tối đa bằng thời gian upload tĩnh.
+        // 2 stage cùng mốc thời gian sau join (cùng hoàn thành 1 lúc).
+        let (uploaded_res, static_url_opt) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                bot.upload_sticker_image(&path_str, thread_id, is_group),
+            ),
+            async {
+                if composited.animated {
+                    upload_static_sticker_url(
+                        &bot,
+                        &composited,
+                        decoration_id,
+                        thread_id,
+                        is_group,
+                    )
+                    .await
+                } else {
+                    None
+                }
+            }
+        );
+        timer.stage("upload");
+        timer.stage("upload-static");
+        let uploaded = match uploaded_res {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return Reply::Text(format!("❌ Upload sticker lỗi: {e}")),
             Err(_) => return Reply::Text("❌ Upload sticker quá 30 giây.".to_string()),
         };
-        timer.stage("upload");
         // Server không trả fileUrl/oriUrl cho upload sticker (log live
         // [stk-upload-diag] 2026-11-28) nên `pick_*` lấy biến thể tốt
         // nhất còn lại: hdUrl trước normalUrl (đúng `original_url()`
@@ -4672,23 +4749,7 @@ impl Router {
         // PC dùng `webp.url`). Khung tĩnh thì output vốn đã tĩnh,
         // dùng chung URL động. Upload tĩnh lỗi → fallback URL động
         // (hành vi cũ), không làm hỏng lệnh.
-        let static_url = if composited.animated {
-            match upload_static_sticker_url(
-                &bot,
-                &composited,
-                decoration_id,
-                thread_id,
-                is_group,
-            )
-            .await
-            {
-                Some(u) => u,
-                None => animated_url.clone(),
-            }
-        } else {
-            animated_url.clone()
-        };
-        timer.stage("upload-static");
+        let static_url = static_url_opt.unwrap_or_else(|| animated_url.clone());
         match tokio::time::timeout(
             Duration::from_secs(30),
             bot.send_custom_sticker_url(
