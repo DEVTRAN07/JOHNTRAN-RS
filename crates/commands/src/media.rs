@@ -946,16 +946,28 @@ async fn try_vdgirl_source(http: &reqwest::Client, url: &str) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-/// Chạy trọn lệnh vdgirl: chọn ngẫu nhiên, thử tối đa 3 nguồn (như JS).
-/// 3 nguồn chạy SONG SONG, lấy cái thành công đầu tiên (trước đây thử
-/// tuần tự 15s/nguồn → worst 45s; nay worst ~15s). Cap 100MB lỗi sớm
-/// ngay khi đang tải thay vì kiểm tra sau khi tải xong.
+/// Số nguồn thử song song mỗi lần gọi /vdgirl — tăng từ 3 lên 5
+/// (xem chú thích ở `vdgirl_run`).
+pub const VDGIRL_ATTEMPTS: usize = 5;
+
+/// Chạy trọn lệnh vdgirl: chọn ngẫu nhiên, thử tối đa 5 nguồn.
+/// 5 nguồn chạy SONG SONG, lấy cái thành công đầu tiên (trước đây thử
+/// tuần tự 15s/nguồn → worst 45s; nay worst ~15s). Tăng từ 3 lên 5
+/// vì danh sách catbox cũ chập chờn: kiểm tra 2026-11-28, 2 lần chạy
+/// cách nhau vài phút đều chỉ còn 19/45 link sống (1 link 404 thật,
+/// 25 link proxy trả empty-reply) mà TẬP link sống còn đổi giữa 2 lần
+/// chạy — cùng 1 URL lúc trả 206 lúc ProxyError, nên không giữ được
+/// link catbox nào chắc chắn. Danh sách đã thay TOÀN BỘ 45 link bằng
+/// preview 360p của Mixkit (assets.mixkit.co, mục woman/girl/dancing),
+/// kiểm chứng 53/53 link trả 206 + video/mp4 + magic ftyp, tải thử
+/// file đầy đủ 1.6MB/2s (h264 640x360, 26s) — tỉ lệ trượt ~0.
+/// Cap 100MB lỗi sớm ngay khi đang tải thay vì kiểm tra sau khi tải xong.
 pub async fn vdgirl_run(http: &reqwest::Client, assets: &MediaAssets) -> MediaOutcome {
     if assets.vdgirl_urls.is_empty() {
         return MediaOutcome::text("❌ Chưa có nguồn video.");
     }
     let start = rand::Rng::gen_range(&mut rand::thread_rng(), 0..assets.vdgirl_urls.len());
-    let attempts = 3usize.min(assets.vdgirl_urls.len());
+    let attempts = VDGIRL_ATTEMPTS.min(assets.vdgirl_urls.len());
     let mut set = tokio::task::JoinSet::new();
     for i in 0..attempts {
         let url = assets.vdgirl_urls[(start + i) % assets.vdgirl_urls.len()].clone();
@@ -1608,6 +1620,32 @@ mod tests {
             .and_then(|n| n.to_str())
             .map(|n| n.starts_with("vdgirl_"))
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn vdgirl_danh_sach_url_hop_le() {
+        // Hồi quy /vdgirl "không lấy được video": danh sách nguồn
+        // nhúng phải đủ 45 URL duy nhất, đều là https .mp4 trên host
+        // đã kiểm chứng còn sống (Mixkit) — link chết/chập chờn
+        // (catbox cũ) làm 3 nguồn thử ngẫu nhiên trượt hết.
+        let assets = MediaAssets::embedded();
+        assert_eq!(assets.vdgirl_urls.len(), 45);
+        let mut seen = std::collections::HashSet::new();
+        for u in &assets.vdgirl_urls {
+            assert!(u.starts_with("https://"), "url phải https: {u}");
+            assert!(u.ends_with(".mp4"), "url phải đuôi mp4: {u}");
+            assert!(
+                u.starts_with("https://assets.mixkit.co/videos/"),
+                "url phải ở host Mixkit đã kiểm chứng: {u}"
+            );
+            assert!(seen.insert(u.clone()), "url trùng: {u}");
+        }
+    }
+
+    #[test]
+    fn vdgirl_thu_5_nguon_song_song() {
+        // Hồi quy: mỗi lần gọi phải thử 5 nguồn song song, không phải 3.
+        assert_eq!(VDGIRL_ATTEMPTS, 5);
     }
 
     #[test]
