@@ -1607,9 +1607,10 @@ fn spawn_thread_worker(
                     let command_uid = job.uid_from.clone();
                     let command_text = job.text_trim.clone();
                     let command_fields = job.event_fields.clone();
+                    // Giữ slot tới khi cả handler + gửi reply/upload kết thúc,
+                    // không nhả ngay khi handler vừa tạo xong Attachment.
+                    let _command_permit = command_permit;
                     let mut command_task = tokio::spawn(async move {
-                        // Permit chỉ được nhả khi handler thật sự kết thúc.
-                        let _command_permit = command_permit;
                         command_router
                             .handle_command(
                                 &command_thread_id,
