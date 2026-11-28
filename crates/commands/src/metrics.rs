@@ -127,6 +127,7 @@ use crate::syscmds::{
 };
 use store::{ThreadData, ThreadStore};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
@@ -287,6 +288,9 @@ impl MetricsInner {
 #[derive(Debug)]
 pub struct Metrics {
     inner: Mutex<MetricsInner>,
+    runtime_active_slots: AtomicU64,
+    runtime_pending_jobs: AtomicU64,
+    runtime_group_workers: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -299,6 +303,9 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(MetricsInner::new()),
+            runtime_active_slots: AtomicU64::new(0),
+            runtime_pending_jobs: AtomicU64::new(0),
+            runtime_group_workers: AtomicU64::new(0),
         }
     }
 
@@ -317,6 +324,54 @@ impl Metrics {
     pub fn record_command_error(&self, name: &str, latency_ms: f64) {
         self.record_command(name, latency_ms);
         self.record_error();
+    }
+
+    /// Queue/slot runtime của listener — các bộ đếm atomic, không khóa
+    /// Mutex số liệu chung nên ingest/dispatch không phải chờ /stats.
+    pub fn runtime_job_enqueued(&self) {
+        self.runtime_pending_jobs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn runtime_job_dequeued(&self) {
+        let _ = self.runtime_pending_jobs.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| Some(value.saturating_sub(1)),
+        );
+    }
+
+    pub fn runtime_slot_acquired(&self) {
+        self.runtime_active_slots.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn runtime_slot_released(&self) {
+        let _ = self.runtime_active_slots.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| Some(value.saturating_sub(1)),
+        );
+    }
+
+    pub fn runtime_group_worker_started(&self) {
+        self.runtime_group_workers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn runtime_group_worker_stopped(&self) {
+        let _ = self.runtime_group_workers.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| Some(value.saturating_sub(1)),
+        );
+    }
+
+    /// Read `(active_slots, pending_jobs, group_workers)` at this instant.
+    /// Covers accepted prefix + FIFO plain/game queues only.
+    pub fn runtime_queue_stats(&self) -> (u64, u64, u64) {
+        (
+            self.runtime_active_slots.load(Ordering::Relaxed),
+            self.runtime_pending_jobs.load(Ordering::Relaxed),
+            self.runtime_group_workers.load(Ordering::Relaxed),
+        )
     }
 
     /// Ghi nhận một lỗi (không gắn với lệnh cụ thể).
