@@ -91,7 +91,7 @@ fn hex(hex: &str, a: f32) -> Rgba {
 
 /// 10 nhóm thật của /menu (y hệt spec render mẫu menu-style-*.png và
 /// `menu_groups()` trong router): INFO 2, UTILITY 7, MUSIC 2, GAME 4,
-/// TOOLS 4, ANTI 24, GROUP 3, ADMIN 8, BOT 8, SPECIAL 8 = 70 lệnh.
+/// TOOLS 5, ANTI 24, GROUP 3, ADMIN 8, BOT 8, SPECIAL 8 = 71 lệnh.
 /// (LƯU Ý: tổng này chưa gồm /mybank — follow-up riêng sẽ thêm mybank
 /// vào Utility, lúc đó tổng thành 71; xem `menu_cmds_for`.)
 /// Canvas không phụ thuộc crate commands (tránh vòng tròn) nên bảng này
@@ -102,7 +102,7 @@ fn menu_groups_json() -> Value {
         {"name":"Utility","usage":"7 lệnh","category":"Tiện ích dùng chung cho mọi người","slug":"public"},
         {"name":"Music","usage":"2 lệnh","category":"Tìm kiếm và nghe nhạc","slug":"music"},
         {"name":"Game","usage":"4 lệnh","category":"Game và hoạt động giải trí","slug":"game"},
-        {"name":"Tools","usage":"4 lệnh","category":"Công cụ tự động và xử lý tác vụ","slug":"tools"},
+        {"name":"Tools","usage":"5 lệnh","category":"Công cụ tự động và xử lý tác vụ","slug":"tools"},
         {"name":"Anti","usage":"24 lệnh","category":"Bảo vệ nhóm và chống spam","slug":"anti"},
         {"name":"Group","usage":"3 lệnh","category":"Quản lý thành viên và tin nhắn","slug":"manager"},
         {"name":"Admin","usage":"8 lệnh","category":"Lệnh dành cho quản trị viên","slug":"admin"},
@@ -122,7 +122,7 @@ fn menu_thumb_spec(style_id: u8) -> Value {
         "prefix": "/",
         "page": 1,
         "commands": menu_groups_json(),
-        "totalCommands": 70,
+        "totalCommands": 71,
         "menuStyle": style_id,
     })
 }

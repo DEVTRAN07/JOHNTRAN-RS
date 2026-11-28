@@ -53,11 +53,14 @@
 //!      `count`, gửi text hoàn thành/lỗi khi job kết thúc) + kho sticker
 //!      có TTL 30 phút cho spamsticker.
 
+use crate::getdis;
 use crate::Mention;
 use rand::seq::SliceRandom;
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{OnceLock, RwLock};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1006,24 +1009,40 @@ pub struct StkDecoration {
     pub icon: &'static str,
 }
 
-/// Tra khung theo số thứ tự 1–200 (port `getDecoration` trong
-/// core/stkDiscordService.js). Ngoài khoảng → None.
+/// Tra khung theo số thứ tự (port `getDecoration` trong
+/// core/stkDiscordService.js). 1–200 → catalog tĩnh; 201+ → khung mới
+/// /get dis đã thêm vào overlay (xem `stk_overlay_add_new`).
+/// Ngoài khoảng hoặc chưa có → None.
 pub fn stk_decoration(id: u32) -> Option<&'static StkDecoration> {
-    if !(1..=200).contains(&id) {
-        return None;
+    if (1..=200).contains(&id) {
+        return STK_CATALOG.get((id - 1) as usize);
     }
-    STK_CATALOG.get((id - 1) as usize)
+    stk_overlay_leaked_decoration(id)
 }
 
-/// URL ảnh khung trên GitHub raw (port `buildRawAssetUrl`).
+/// URL ảnh khung: 1–200 → GitHub raw; 201+ → URL đã lưu trong overlay
+/// (CDN Discord, fallback elwey khi tải).
 pub fn stk_frame_url(id: u32) -> Option<String> {
-    stk_decoration(id).map(|d| format!("{}/{}", STK_RAW_BASE_URL, d.file))
+    if (1..=200).contains(&id) {
+        return stk_decoration(id).map(|d| format!("{}/{}", STK_RAW_BASE_URL, d.file));
+    }
+    stk_overlay_url(id)
 }
 
-/// Tổng số khung thật đang có (đếm từ `STK_CATALOG`, khớp file
-/// trong repo DEVTRAN07/Discord-decor — KHÔNG hardcode 708 như ảnh
-/// mẫu của user, ảnh đó chỉ là mẫu layout).
+/// Số khung TĨNH trong catalog gốc (200) — KHÔNG phải tổng số khung
+/// đang có. Tổng động (tĩnh + overlay /get dis) xem `stk_total_frames()`.
 pub const STK_TOTAL_FRAMES: usize = 200;
+
+/// Tổng số khung thật đang có (catalog tĩnh 200 + khung overlay /get
+/// dis đã thêm). Thêm khung thì số tự tăng, bớt khung khỏi overlay
+/// thì số tự giảm — không hardcode 200 ở bất kỳ chỗ hiển thị nào.
+pub fn stk_total_frames() -> usize {
+    STK_CATALOG.len()
+        + stk_overlay_state()
+            .read()
+            .map(|s| s.raw.frames.len())
+            .unwrap_or(0)
+}
 
 /// 1 mục (danh mục) khung theo chủ đề — tên mục lấy từ ảnh mẫu
 /// user gửi 2026-11-27 ~09:21 (36 mục tham chiếu), chỉ giữ các mục
@@ -1057,21 +1076,12 @@ pub fn stk_category(id: u32) -> Option<&'static StkCategory> {
     STK_CATEGORIES.iter().find(|c| c.id == id)
 }
 
-/// Tra mục chứa khung `frame_id` (1–200). Ngoài khoảng → None.
+/// Tra mục TĨNH chứa khung `frame_id` (1–200). Khung overlay (201+)
+/// tra bằng `stk_category_view` (mục gộp). Ngoài khoảng → None.
 pub fn stk_category_of(frame_id: u32) -> Option<&'static StkCategory> {
     STK_CATEGORIES
         .iter()
         .find(|c| frame_id >= c.first_frame && frame_id <= c.last_frame)
-}
-
-/// Toàn bộ khung trong 1 mục (theo thứ tự số tăng dần).
-pub fn stk_frames_in_category(category_id: u32) -> Vec<&'static StkDecoration> {
-    let Some(c) = stk_category(category_id) else {
-        return Vec::new();
-    };
-    (c.first_frame..=c.last_frame)
-        .filter_map(stk_decoration)
-        .collect()
 }
 
 /// Chuỗi ví dụ tên khung của 1 mục ("Tai mèo, Tức giận, …") — lấy
@@ -1085,16 +1095,412 @@ pub fn stk_category_examples(category_id: u32) -> String {
     format!("{}, …", names.join(", "))
 }
 
+// ===========================================================================
+// Overlay khung /get dis — data/stk_catalog_extra.json
+// ===========================================================================
+//
+// Catalog tĩnh (STK_CATALOG 200 khung + STK_CATEGORIES 10 mục) là hằng
+// compile-time nên không thêm khung lúc chạy được. /get dis ghi khung
+// mới vào file overlay JSON này (dưới `data/*` → gitignored, không vào
+// commit), bot load lúc chạy + giữ trong bộ nhớ; mọi chỗ đọc catalog
+// đều đi qua lớp gộp (tĩnh + overlay) nên /stk dùng được khung mới
+// ngay mà không cần restart.
+//
+// Khung overlay trả về dạng `&'static StkDecoration` như catalog tĩnh
+// (để pipeline /stk không phải đổi kiểu): chuỗi của overlay được
+// `Box::leak` 1 lần khi load/thêm. Overlay chỉ load lại khi /get dis
+// thêm khung mới (vài lần/ngày), mỗi lần rò tối đa ~100KB chuỗi cũ —
+// chấp nhận được, có tiền lệ `Box::leak` trong codebase (eventcmds,
+// fun). URL tải của khung overlay giữ riêng trong map id → URL.
+
+/// 1 khung mới /get dis đã thêm (lưu trong overlay JSON).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StkOverlayFrame {
+    pub id: u32,
+    pub name: String,
+    pub vi: String,
+    pub file: String,
+    pub icon: String,
+    pub url: String,
+    pub category_id: u32,
+}
+
+/// 1 mục MỚI do /get dis tạo (khung không trùng 10 mục cũ).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StkOverlayCategory {
+    pub id: u32,
+    pub name: String,
+    pub icon: String,
+}
+
+/// Toàn bộ overlay (file `data/stk_catalog_extra.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StkOverlay {
+    #[serde(default)]
+    pub frames: Vec<StkOverlayFrame>,
+    #[serde(default)]
+    pub categories: Vec<StkOverlayCategory>,
+}
+
+/// Khung mới chờ gộp vào overlay (router dựng từ khung elwey đã tải
+/// xong): `category_id` 1–10 = vào mục cũ; 0 = tạo mục mới tên
+/// `new_category_name` (icon `new_category_icon`).
+#[derive(Debug, Clone)]
+pub struct NewStkFrame {
+    pub hash: String,
+    pub name: String,
+    pub vi: String,
+    pub file: String,
+    pub icon: String,
+    pub url: String,
+    pub category_id: u32,
+    pub new_category_name: String,
+    pub new_category_icon: String,
+}
+
+/// Kết quả gộp khung mới vào overlay.
+#[derive(Debug, Clone, Default)]
+pub struct StkOverlayAddResult {
+    pub added: Vec<StkOverlayFrame>,
+    pub new_categories: Vec<StkOverlayCategory>,
+    pub skipped: usize,
+}
+
+/// Trạng thái overlay trong bộ nhớ: dữ liệu thô (để lưu/gộp) +
+/// bản leak `&'static` cho pipeline /stk + map URL tải.
+struct StkOverlayState {
+    raw: StkOverlay,
+    leaked: &'static [StkDecoration],
+    urls: HashMap<u32, &'static str>,
+}
+
+static STK_OVERLAY_STATE: OnceLock<RwLock<StkOverlayState>> = OnceLock::new();
+
+fn stk_overlay_state() -> &'static RwLock<StkOverlayState> {
+    STK_OVERLAY_STATE.get_or_init(|| RwLock::new(load_stk_overlay_state()))
+}
+
+/// Đường dẫn file overlay (mặc định `data/stk_catalog_extra.json`,
+/// override bằng env `STK_OVERLAY_PATH` khi test).
+pub fn stk_overlay_path() -> std::path::PathBuf {
+    std::env::var("STK_OVERLAY_PATH")
+        .or_else(|_| std::env::var("JT_STK_OVERLAY_PATH"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("data/stk_catalog_extra.json"))
+}
+
+fn stk_leak_str(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+fn build_stk_overlay_leaked(
+    frames: &[StkOverlayFrame],
+) -> (&'static [StkDecoration], HashMap<u32, &'static str>) {
+    let mut decors: Vec<StkDecoration> = Vec::with_capacity(frames.len());
+    let mut urls: HashMap<u32, &'static str> = HashMap::new();
+    for f in frames {
+        decors.push(StkDecoration {
+            id: f.id,
+            name: stk_leak_str(&f.name),
+            vi: stk_leak_str(&f.vi),
+            file: stk_leak_str(&f.file),
+            icon: stk_leak_str(&f.icon),
+        });
+        urls.insert(f.id, stk_leak_str(&f.url));
+    }
+    (Box::leak(decors.into_boxed_slice()), urls)
+}
+
+/// Đọc overlay từ đĩa (thiếu/hỏng → rỗng, không làm sập bot).
+/// Chỉ giữ khung hợp lệ (id > 200, đủ file/url/tên).
+fn load_stk_overlay_state() -> StkOverlayState {
+    let mut raw: StkOverlay = std::fs::read_to_string(stk_overlay_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    raw.frames
+        .retain(|f| f.id > 200 && !f.file.is_empty() && !f.url.is_empty() && !f.name.is_empty());
+    raw.frames.sort_by_key(|f| f.id);
+    raw.frames.dedup_by_key(|f| f.id);
+    let (leaked, urls) = build_stk_overlay_leaked(&raw.frames);
+    StkOverlayState { raw, leaked, urls }
+}
+
+/// Ghi overlay xuống đĩa (ghi file tạm rồi rename để không ai đọc
+/// phải file ghi dở).
+fn save_stk_overlay_state(raw: &StkOverlay) -> Result<(), String> {
+    let path = stk_overlay_path();
+    let text =
+        serde_json::to_string_pretty(raw).map_err(|e| format!("Ghi overlay khung lỗi: {e}"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Tạo thư mục overlay khung lỗi: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| format!("Ghi overlay khung lỗi: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Ghi overlay khung lỗi: {e}"))?;
+    Ok(())
+}
+
+/// Bản sao overlay hiện tại (để router lọc trùng trước khi tải).
+pub fn stk_overlay_snapshot() -> StkOverlay {
+    stk_overlay_state()
+        .read()
+        .map(|s| s.raw.clone())
+        .unwrap_or_default()
+}
+
+fn stk_overlay_leaked_decoration(id: u32) -> Option<&'static StkDecoration> {
+    stk_overlay_state()
+        .read()
+        .ok()?
+        .leaked
+        .iter()
+        .find(|d| d.id == id)
+}
+
+fn stk_overlay_url(id: u32) -> Option<String> {
+    stk_overlay_state()
+        .read()
+        .ok()?
+        .urls
+        .get(&id)
+        .map(|u| u.to_string())
+}
+
+/// Hash + tên chuẩn hoá của MỌI khung đã có trong catalog tĩnh + 1
+/// overlay cho trước (thuần, không đọc global — dùng được cả khi đang
+/// giữ khóa ghi overlay; đọc global trong lúc giữ khóa ghi sẽ DEADLOCK
+/// vì `RwLock` không tái nhập).
+pub fn stk_known_frame_keys_for(
+    base: &StkOverlay,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut hashes: HashSet<String> = HashSet::new();
+    let mut names: HashSet<String> = HashSet::new();
+    for d in STK_CATALOG.iter() {
+        if let Some(h) = getdis::frame_hash_of_file(d.file) {
+            hashes.insert(h);
+        }
+        names.insert(getdis::normalize_frame_key(d.name));
+        names.insert(getdis::normalize_frame_key(d.vi));
+    }
+    for f in &base.frames {
+        if let Some(h) = getdis::frame_hash_of_file(&f.file) {
+            hashes.insert(h);
+        }
+        names.insert(getdis::normalize_frame_key(&f.name));
+        names.insert(getdis::normalize_frame_key(&f.vi));
+    }
+    (hashes, names)
+}
+
+/// Hash + tên chuẩn hoá của MỌI khung đã có (tĩnh + overlay hiện tại)
+/// — router dùng để lọc khung elwey trùng trước khi tải.
+pub fn stk_known_frame_keys() -> (HashSet<String>, HashSet<String>) {
+    stk_known_frame_keys_for(&stk_overlay_snapshot())
+}
+
+/// Gộp khung mới vào overlay (thuần, không IO — test được): lọc trùng
+/// catalog tĩnh + overlay cũ (theo hash và tên chuẩn hoá), gán id mới
+/// liên tiếp từ 201 trở đi, tạo mục mới khi `category_id == 0`
+/// (gom chung 1 mục mới cho các khung cùng tên collection; mục mới
+/// cùng tên đã có từ lần trước thì dùng lại, không tạo trùng).
+pub fn merge_stk_overlay_frames(
+    base: &StkOverlay,
+    frames: Vec<NewStkFrame>,
+) -> (StkOverlay, StkOverlayAddResult) {
+    // Tính khóa trùng từ `base` truyền vào (thuần, không đọc global —
+    // hàm này chạy cả khi đang giữ khóa ghi overlay).
+    let (mut known_hashes, mut known_names) = stk_known_frame_keys_for(base);
+    let mut out = base.clone();
+    let mut next_id = out.frames.iter().map(|f| f.id).max().unwrap_or(200).max(200) + 1;
+    let mut next_cat = out
+        .categories
+        .iter()
+        .map(|c| c.id)
+        .max()
+        .unwrap_or(10)
+        .max(10)
+        + 1;
+    let mut result = StkOverlayAddResult::default();
+    for nf in frames {
+        if known_hashes.contains(&nf.hash)
+            || known_names.contains(&getdis::normalize_frame_key(&nf.name))
+        {
+            result.skipped += 1;
+            continue;
+        }
+        let category_id = if (1..=10).contains(&nf.category_id) {
+            nf.category_id
+        } else {
+            let name = if nf.new_category_name.trim().is_empty() {
+                "Khung Mới".to_string()
+            } else {
+                nf.new_category_name.clone()
+            };
+            let name_key = getdis::normalize_frame_key(&name);
+            if let Some(existing) = out
+                .categories
+                .iter()
+                .find(|c| getdis::normalize_frame_key(&c.name) == name_key)
+            {
+                existing.id
+            } else {
+                let id = next_cat;
+                next_cat += 1;
+                let cat = StkOverlayCategory {
+                    id,
+                    name: name.clone(),
+                    icon: nf.new_category_icon.clone(),
+                };
+                out.categories.push(cat.clone());
+                result.new_categories.push(cat);
+                id
+            }
+        };
+        let id = next_id;
+        next_id += 1;
+        let frame = StkOverlayFrame {
+            id,
+            name: nf.name.clone(),
+            vi: nf.vi.clone(),
+            file: nf.file.clone(),
+            icon: nf.icon.clone(),
+            url: nf.url.clone(),
+            category_id,
+        };
+        known_hashes.insert(nf.hash);
+        known_names.insert(getdis::normalize_frame_key(&nf.name));
+        out.frames.push(frame.clone());
+        result.added.push(frame);
+    }
+    (out, result)
+}
+
+/// Thêm khung mới vào overlay: gộp (lọc trùng) → ghi đĩa → đổi bộ
+/// nhớ. Ghi đĩa lỗi thì giữ nguyên trạng thái cũ và báo lỗi.
+pub fn stk_overlay_add_new(
+    frames: Vec<NewStkFrame>,
+) -> Result<StkOverlayAddResult, String> {
+    let lock = stk_overlay_state();
+    let mut state = lock.write().map_err(|_| "Khóa overlay khung bị lỗi.".to_string())?;
+    let (merged, result) = merge_stk_overlay_frames(&state.raw, frames);
+    if result.added.is_empty() {
+        return Ok(result);
+    }
+    save_stk_overlay_state(&merged)?;
+    let (leaked, urls) = build_stk_overlay_leaked(&merged.frames);
+    state.raw = merged;
+    state.leaked = leaked;
+    state.urls = urls;
+    Ok(result)
+}
+
+/// 1 mục khung ĐÃ GỘP (tĩnh + overlay): tên/icon + danh sách id khung
+/// trong mục (tăng dần). Mục cũ có thêm khung overlay thì `last_frame`
+/// dãn theo id lớn nhất; mục mới chỉ gồm khung overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StkCategoryView {
+    pub id: u32,
+    pub name: String,
+    pub icon: String,
+    pub first_frame: u32,
+    pub last_frame: u32,
+    pub frame_ids: Vec<u32>,
+}
+
+/// Toàn bộ mục đã gộp (10 mục tĩnh + mục mới từ overlay), theo id.
+pub fn stk_categories_merged() -> Vec<StkCategoryView> {
+    let overlay = stk_overlay_snapshot();
+    let mut views: Vec<StkCategoryView> = STK_CATEGORIES
+        .iter()
+        .map(|c| StkCategoryView {
+            id: c.id,
+            name: c.name.to_string(),
+            icon: c.icon.to_string(),
+            first_frame: c.first_frame,
+            last_frame: c.last_frame,
+            frame_ids: (c.first_frame..=c.last_frame).collect(),
+        })
+        .collect();
+    for f in &overlay.frames {
+        if let Some(v) = views.iter_mut().find(|v| v.id == f.category_id) {
+            if !v.frame_ids.contains(&f.id) {
+                v.frame_ids.push(f.id);
+            }
+        } else if let Some(cat) = overlay
+            .categories
+            .iter()
+            .find(|c| c.id == f.category_id)
+        {
+            if let Some(v) = views.iter_mut().find(|v| v.id == cat.id) {
+                if !v.frame_ids.contains(&f.id) {
+                    v.frame_ids.push(f.id);
+                }
+            } else {
+                views.push(StkCategoryView {
+                    id: cat.id,
+                    name: cat.name.clone(),
+                    icon: cat.icon.clone(),
+                    first_frame: f.id,
+                    last_frame: f.id,
+                    frame_ids: vec![f.id],
+                });
+            }
+        }
+        // Khung trỏ mục không tồn tại (overlay hỏng) → bỏ qua, không crash.
+    }
+    for v in views.iter_mut() {
+        v.frame_ids.sort_unstable();
+        if let (Some(&first), Some(&last)) = (v.frame_ids.first(), v.frame_ids.last()) {
+            v.first_frame = first;
+            v.last_frame = last;
+        }
+    }
+    views.sort_by_key(|v| v.id);
+    views
+}
+
+/// Tra mục đã gộp theo số (1–10 tĩnh, 11+ mục mới). Ngoài khoảng → None.
+pub fn stk_category_view(id: u32) -> Option<StkCategoryView> {
+    stk_categories_merged().into_iter().find(|c| c.id == id)
+}
+
+/// Toàn bộ khung trong 1 mục ĐÃ GỘP (tĩnh + overlay, theo id tăng dần).
+pub fn stk_frames_in_category(category_id: u32) -> Vec<&'static StkDecoration> {
+    let Some(view) = stk_category_view(category_id) else {
+        return Vec::new();
+    };
+    view.frame_ids
+        .iter()
+        .filter_map(|id| stk_decoration(*id))
+        .collect()
+}
+
+/// Toàn bộ khung TĨNH trong 1 mục (chỉ catalog gốc, không overlay) —
+/// dùng để suy bảng từ khóa gán mục cho /get dis.
+pub fn stk_frames_in_category_static(category_id: u32) -> Vec<&'static StkDecoration> {
+    let Some(c) = stk_category(category_id) else {
+        return Vec::new();
+    };
+    (c.first_frame..=c.last_frame)
+        .filter_map(|id| STK_CATALOG.get((id - 1) as usize))
+        .collect()
+}
+
 /// Text kèm thẻ Canvas bảng mục — đúng mẫu user chốt 2026-11-27
-/// ~09:18, chỉ đổi các con số theo SỐ THẬT (200 khung, mục 1-10).
+/// ~09:18, chỉ đổi các con số theo SỐ THẬT (tổng khung động +
+/// số mục động từ catalog đã gộp, không hardcode 200/10).
 /// Dòng cuối mẫu bị cắt cụt ("stk dis 1") được hoàn thiện theo dạng
 /// đầy đủ ở chân bảng ảnh mẫu 1 ("(Ví dụ: stk dis 1)").
 /// `tag` là "@tên" của người gọi (router điền + gắn mention).
 pub fn stk_category_table_text(tag: &str) -> String {
+    let total = stk_total_frames();
+    let ncats = stk_categories_merged().len();
     format!(
-        "{tag} ✨ BẢNG MỤC KHUNG AVATAR DISCORD (200 KHUNG) ✨\n\
+        "{tag} ✨ BẢNG MỤC KHUNG AVATAR DISCORD ({total} KHUNG) ✨\n\
          ━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\
-         📖 Xem chi tiết danh sách khung: stk dis muc <1-10>\n\
+         📖 Xem chi tiết danh sách khung: stk dis muc <1-{ncats}>\n\
          👉 Ví dụ: stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)\n\
          🖼️ Ghép khung vào Avatar: stk dis <số_khung> (Ví dụ: stk dis 1)"
     )
@@ -1107,9 +1513,9 @@ pub fn stk_category_table_text(tag: &str) -> String {
 pub struct StkArgs {
     /// Không tham số / menu / help / list / `dis` trần → hiện bảng mục.
     pub menu: bool,
-    /// Số khung 1–200 (nếu hợp lệ).
+    /// Số khung (1–tổng động) nếu hợp lệ.
     pub decoration_id: Option<u32>,
-    /// Số mục 1–10 khi xem chi tiết mục (`stk dis muc <m> [trang]`).
+    /// Số mục (1–số mục động) khi xem chi tiết mục (`stk dis muc <m> [trang]`).
     pub category_id: Option<u32>,
     /// Trang chi tiết mục (mặc định 1; mỗi trang 20 khung).
     pub category_page: u32,
@@ -1126,12 +1532,15 @@ impl StkArgs {
     }
 }
 
-/// Tách tham số /stk:
+/// Tách tham số /stk (giới hạn số khung/mục ĐỘNG theo catalog đã gộp —
+/// /get dis thêm khung thì giới hạn tự tăng, không hardcode 200/10):
 /// - không tham số / menu / help / list / `dis` → bảng mục.
-/// - `dis muc <1-10> [trang]` → chi tiết mục.
-/// - `dis <1-200>` hoặc `<1-200>` → ghép khung số đó.
+/// - `dis muc <1-N> [trang]` → chi tiết mục.
+/// - `dis <1-T>` hoặc `<1-T>` → ghép khung số đó.
 /// - còn lại → lỗi cú pháp.
 pub fn parse_stk_args(args: &[String]) -> StkArgs {
+    let total = stk_total_frames() as u32;
+    let ncats = stk_categories_merged().len() as u32;
     let tokens: Vec<String> = args
         .iter()
         .map(|v| v.trim().to_string())
@@ -1159,19 +1568,18 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
         // `stk dis muc <m> [trang]`.
         if tokens[1].to_lowercase() == "muc" {
             if tokens.len() < 3 || tokens.len() > 4 {
-                return StkArgs::err(
-                    "Cú pháp: /stk dis muc <1-10> (ví dụ: /stk dis muc 1).",
-                );
+                return StkArgs::err(format!(
+                    "Cú pháp: /stk dis muc <1-{ncats}> (ví dụ: /stk dis muc 1)."
+                ));
             }
             let Some(m) = tokens[2].parse::<u32>().ok() else {
-                return StkArgs::err(
-                    "Cú pháp: /stk dis muc <1-10> (ví dụ: /stk dis muc 1).",
-                );
-            };
-            if stk_category(m).is_none() {
                 return StkArgs::err(format!(
-                    "Mục #{m} không tồn tại. Vui lòng chọn từ 1 đến {}.",
-                    STK_CATEGORIES.len()
+                    "Cú pháp: /stk dis muc <1-{ncats}> (ví dụ: /stk dis muc 1)."
+                ));
+            };
+            if stk_category_view(m).is_none() {
+                return StkArgs::err(format!(
+                    "Mục #{m} không tồn tại. Vui lòng chọn từ 1 đến {ncats}."
                 ));
             }
             let mut page = 1u32;
@@ -1179,9 +1587,9 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
                 match tokens[3].parse::<u32>() {
                     Ok(p) if p >= 1 => page = p,
                     _ => {
-                        return StkArgs::err(
-                            "Cú pháp: /stk dis muc <1-10> [trang] (ví dụ: /stk dis muc 1 2).",
-                        );
+                        return StkArgs::err(format!(
+                            "Cú pháp: /stk dis muc <1-{ncats}> [trang] (ví dụ: /stk dis muc 1 2)."
+                        ));
                     }
                 }
             }
@@ -1193,16 +1601,16 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
         }
         // `stk dis <số>`.
         if tokens.len() != 2 || !is_stk_number(&tokens[1]) {
-            return StkArgs::err(
-                "Cú pháp: /stk dis <1-200> để ghép khung, /stk dis muc <1-10> để xem chi tiết mục.",
-            );
+            return StkArgs::err(format!(
+                "Cú pháp: /stk dis <1-{total}> để ghép khung, /stk dis muc <1-{ncats}> để xem chi tiết mục."
+            ));
         }
         let decoration_id = tokens[1].parse::<u32>().unwrap_or(0);
-        if !(1..=200).contains(&decoration_id) {
+        if !(1..=total).contains(&decoration_id) {
             return StkArgs {
                 decoration_id: Some(decoration_id),
                 error: Some(format!(
-                    "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến 200."
+                    "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến {total}."
                 )),
                 ..Default::default()
             };
@@ -1214,16 +1622,16 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
     }
 
     if tokens.len() != 1 || !is_stk_number(&tokens[0]) {
-        return StkArgs::err(
-            "Cú pháp: /stk để xem bảng mục, /stk dis muc <1-10> để xem chi tiết mục, /stk dis <1-200> để ghép khung.",
-        );
+        return StkArgs::err(format!(
+            "Cú pháp: /stk để xem bảng mục, /stk dis muc <1-{ncats}> để xem chi tiết mục, /stk dis <1-{total}> để ghép khung."
+        ));
     }
 
     // Số trần `/stk 1` là SAI CÚ PHÁP (user chốt 2026-11-28): cú pháp
     // đúng là `/stk dis <số>`, cho đúng với `/stk dis muc <số>`.
-    StkArgs::err(
-        "Cú pháp: /stk dis <1-200> để ghép khung, /stk dis muc <1-10> để xem chi tiết mục.",
-    )
+    StkArgs::err(format!(
+        "Cú pháp: /stk dis <1-{total}> để ghép khung, /stk dis muc <1-{ncats}> để xem chi tiết mục."
+    ))
 }
 
 /// Số 1–3 chữ số (regex JS /^\d{1,3}$/).
@@ -1231,15 +1639,18 @@ fn is_stk_number(s: &str) -> bool {
     !s.is_empty() && s.len() <= 3 && s.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Text hướng dẫn /stk (port `helpText`, cập nhật theo luồng mục mới).
+/// Text hướng dẫn /stk (port `helpText`, cập nhật theo luồng mục mới;
+/// số khung/mục ĐỘNG theo catalog đã gộp).
 pub fn stk_help_text(prefix: &str) -> String {
+    let total = stk_total_frames();
+    let ncats = stk_categories_merged().len();
     format!(
-        "✨ DISCORD AVATAR DECORATION — 200 KHUNG ✨\n\
+        "✨ DISCORD AVATAR DECORATION — {total} KHUNG ✨\n\
          \n\
          Xem bảng mục: {prefix}stk\n\
-         Xem chi tiết mục: {prefix}stk dis muc <1-10>\n\
+         Xem chi tiết mục: {prefix}stk dis muc <1-{ncats}>\n\
          1. Reply vào ảnh, sticker, GIF hoặc video.\n\
-         2. Gõ: {prefix}stk dis <1-200>\n\
+         2. Gõ: {prefix}stk dis <1-{total}>\n\
          \n\
          Ví dụ: {prefix}stk dis 12\n\
          Không reply media? Bot sẽ thử dùng avatar Zalo của người gửi lệnh."
@@ -2068,6 +2479,135 @@ mod tests {
         assert!(stk_decoration(201).is_none());
         assert!(stk_decoration(0).is_none());
         assert_eq!(STK_CATALOG.len(), 200);
+    }
+
+    fn new_stk_frame(hash: &str, name: &str, category_id: u32, new_cat: &str) -> NewStkFrame {
+        NewStkFrame {
+            hash: hash.to_string(),
+            name: name.to_string(),
+            vi: name.to_string(),
+            file: format!("a_{hash}.png"),
+            icon: "✨".to_string(),
+            url: format!("https://cdn.discordapp.com/avatar-decoration-presets/a_{hash}.png"),
+            category_id,
+            new_category_name: new_cat.to_string(),
+            new_category_icon: "✨".to_string(),
+        }
+    }
+
+    #[test]
+    fn stk_overlay_gop_khung_moi_vao_muc_cu_va_tao_muc_moi() {
+        let base = StkOverlay::default();
+        // Khung trùng hash với khung 1 (Angry) → bỏ; trùng tên "Sakura"
+        // (khung 11, không có hash) → bỏ; còn lại 2 khung mới.
+        let (merged, result) = merge_stk_overlay_frames(
+            &base,
+            vec![
+                new_stk_frame("3c97a2d37f433a7913a1c7b7a735d000", "Angry Copy", 1, ""),
+                new_stk_frame("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Sakura", 1, ""),
+                new_stk_frame(
+                    "e81e1e612b7f8e117aab78bd93a7b13f",
+                    "Jack Skellington (Base)",
+                    1,
+                    "",
+                ),
+                new_stk_frame(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "Arcane Rune",
+                    0,
+                    "Arcane",
+                ),
+            ],
+        );
+        assert_eq!(result.skipped, 2);
+        assert_eq!(result.added.len(), 2);
+        // Id gán liên tiếp từ 201; khung vào mục cũ 1, khung kia tạo mục 11.
+        assert_eq!(result.added[0].id, 201);
+        assert_eq!(result.added[0].category_id, 1);
+        assert_eq!(result.added[1].id, 202);
+        assert_eq!(result.added[1].category_id, 11);
+        assert_eq!(result.new_categories.len(), 1);
+        assert_eq!(result.new_categories[0].id, 11);
+        assert_eq!(result.new_categories[0].name, "Arcane");
+        assert_eq!(merged.frames.len(), 2);
+        assert_eq!(merged.categories.len(), 1);
+        // Gộp tiếp: khung đã có trong overlay → bỏ; khung cùng collection
+        // "Arcane" dùng lại mục 11, không tạo mục mới.
+        let (merged2, result2) = merge_stk_overlay_frames(
+            &merged,
+            vec![
+                new_stk_frame(
+                    "e81e1e612b7f8e117aab78bd93a7b13f",
+                    "Jack Skellington (Base)",
+                    1,
+                    "",
+                ),
+                new_stk_frame(
+                    "cccccccccccccccccccccccccccccccc",
+                    "Arcane Sigil",
+                    0,
+                    "Arcane",
+                ),
+            ],
+        );
+        assert_eq!(result2.skipped, 1);
+        assert_eq!(result2.added.len(), 1);
+        assert_eq!(result2.added[0].id, 203);
+        assert_eq!(result2.added[0].category_id, 11);
+        assert!(result2.new_categories.is_empty());
+        assert_eq!(merged2.frames.len(), 3);
+        // Serialize/deserialize round-trip (định dạng file overlay).
+        let text = serde_json::to_string(&merged2).expect("serialize overlay");
+        let back: StkOverlay = serde_json::from_str(&text).expect("parse overlay");
+        assert_eq!(back.frames.len(), 3);
+        assert_eq!(back.categories.len(), 1);
+    }
+
+    #[test]
+    fn stk_total_frames_dong_theo_overlay_trong() {
+        // Môi trường test không có file overlay (CWD = crate dir) →
+        // tổng động = 200. Mẹo: merge thuần không chạm global nên test
+        // này chỉ khẳng định tổng = tĩnh + số khung overlay đã gộp.
+        assert_eq!(stk_total_frames(), 200);
+        let (merged, _) = merge_stk_overlay_frames(
+            &StkOverlay::default(),
+            vec![
+                new_stk_frame("dddddddddddddddddddddddddddddddd", "New One", 2, ""),
+                new_stk_frame("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "New Two", 0, "Fresh"),
+            ],
+        );
+        assert_eq!(STK_CATALOG.len() + merged.frames.len(), 202);
+    }
+
+    /// Hồi quy deadlock: `stk_overlay_add_new` giữ khóa GHI rồi merge —
+    /// merge cũ đọc lại overlay global (khóa ĐỌC) → `RwLock` không tái
+    /// nhập nên treo vĩnh viễn, /get dis không bao giờ xong.
+    /// Test này THAY ĐỔI global overlay (tổng 200→201) nên KHÔNG chạy
+    /// trong suite chung — chỉ chạy riêng:
+    /// `cargo test -p commands --lib -- --ignored stk_overlay_add_new_ghi_file`
+    /// (chạy dưới `timeout 60`: nếu deadlock quay lại thì test treo).
+    #[test]
+    #[ignore]
+    fn stk_overlay_add_new_ghi_file_va_doc_lai_duoc() {
+        let dir = std::env::temp_dir()
+            .join(format!("jt-getdis-overlay-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("stk_catalog_extra.json");
+        std::env::set_var("STK_OVERLAY_PATH", &path);
+        let added = stk_overlay_add_new(vec![new_stk_frame(
+            "a065206df7b011a5510e4e5bca7d49be",
+            "Fire",
+            0,
+            "Elements",
+        )])
+        .expect("ghi overlay");
+        assert_eq!(added.added.len(), 1);
+        assert_eq!(added.added[0].id, 201);
+        assert_eq!(stk_total_frames(), 201);
+        assert_eq!(stk_decoration(201).map(|d| d.name), Some("Fire"));
+        let raw = std::fs::read_to_string(&path).expect("file overlay");
+        assert!(raw.contains("\"Fire\""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

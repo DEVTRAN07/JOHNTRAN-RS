@@ -305,6 +305,7 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         }
         // Thẻ xác nhận /add word — từ cấm vừa thêm + tổng số từ cấm.
         "add-word-result" | "add_word_result" => render_add_word_card(spec),
+        "stk-get-result" | "stk_get_result" => render_stk_get_result(spec),
         // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
         // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
         "stk-categories" | "stk_categories" => render_stk_categories(spec),
@@ -1613,6 +1614,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
         "tools" => &[
             MenuCmd { name: "autodown", desc: "Tự động tải media từ link", role: 0 },
             MenuCmd { name: "autosend", desc: "Tự động gửi tin 1 tiếng/lần", role: 1 },
+            MenuCmd { name: "get", desc: "Lấy khung Discord mới từ web Dis / tạo mã QR", role: 0 },
             MenuCmd { name: "stk", desc: "Tạo sticker từ 200 khung Discord", role: 0 },
             MenuCmd { name: "topchat", desc: "Top thành viên nhắn nhiều nhất", role: 0 },
         ],
@@ -4758,6 +4760,101 @@ fn render_now_playing(spec: &Value) -> Pixmap {
 }
 
 // ---------------------------------------------------------------------------
+/// Kết quả /get dis: danh sách khung mới đã thêm (id + tên + mục),
+/// tổng khung động + số khung mới còn lại trên web.
+/// Spec: { "type": "stk-get-result", "added", "total", "remaining",
+///         "frames": [{ "id", "name", "category" }],
+///         "newCategories": [{ "id", "name" }] }.
+fn render_stk_get_result(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
+    let w = WIDTH;
+    let added = get_i64(spec, "added", 0);
+    let total = get_i64(spec, "total", 200);
+    let remaining = get_i64(spec, "remaining", 0);
+    let frames = get_arr(spec, "frames");
+    let new_cats = get_arr(spec, "newCategories");
+    let row_h = s(26.0);
+    let header_h = s(96.0);
+    let footer_h = s(54.0);
+    let rows = frames.len();
+    let h = (header_h + rows as f32 * row_h + footer_h) as u32;
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+    let text = pal.ink;
+    let muted = pal.mute;
+    let accent = pal.accent;
+    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+    let title = format!("ĐÃ THÊM {added} KHUNG DISCORD MỚI");
+    draw_text_centered_shadowed(
+        &mut pm,
+        &fonts,
+        &title,
+        w as f32 / 2.0,
+        s(38.0),
+        s(19.0),
+        true,
+        &title_color,
+    );
+    let subtitle = format!(
+        "Tổng {total} khung · Còn {remaining} khung mới trên web Dis — gõ /get dis để lấy tiếp"
+    );
+    draw_text_centered(
+        &mut pm,
+        &fonts,
+        &subtitle,
+        w as f32 / 2.0,
+        s(62.0),
+        s(11.0),
+        false,
+        &muted,
+    );
+    let pad = s(24.0);
+    for (i, f) in frames.iter().enumerate() {
+        let y = header_h + i as f32 * row_h;
+        let id = get_i64(f, "id", 0);
+        let name = get_str(f, "name").unwrap_or("");
+        let cat = get_str(f, "category").unwrap_or("");
+        let line = if cat.is_empty() {
+            format!("#{id} — {name}")
+        } else {
+            format!("#{id} — {name}  ({cat})")
+        };
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            &line,
+            pad,
+            y + s(18.0),
+            w as f32 - 2.0 * pad,
+            s(12.0),
+            false,
+            &text,
+        );
+    }
+    let footer = if new_cats.is_empty() {
+        format!("Xem bảng mục: /stk · Ghép khung: /stk dis <1-{total}>")
+    } else {
+        let names: Vec<&str> = new_cats
+            .iter()
+            .filter_map(|c| get_str(c, "name"))
+            .collect();
+        format!("Mục mới: {} · Xem bảng mục: /stk", names.join(", "))
+    };
+    draw_text_centered(
+        &mut pm,
+        &fonts,
+        &footer,
+        w as f32 / 2.0,
+        header_h + rows as f32 * row_h + s(30.0),
+        s(11.0),
+        false,
+        &accent,
+    );
+    pm
+}
+
 // WELCOME — core/canvas/welcome.js (renderWelcomeCard)
 // ---------------------------------------------------------------------------
 
@@ -8371,6 +8468,26 @@ mod tests {
         // header 100 + 4 hàng × (168+10) + footer 66 = 878. Thiếu
         // previewPath vẫn render (số khung thay ảnh) — không crash.
         assert_eq!(png_size(&png), (750, 878));
+    }
+
+    #[test]
+    #[test]
+    fn stk_get_result_renders_3_khung_750x228() {
+        let spec = json!({
+            "type": "stk-get-result",
+            "added": 3,
+            "total": 203,
+            "remaining": 584,
+            "frames": [
+                {"id": 201, "name": "Jack Skellington (Base)", "category": "Mục mới: L'Étrange Noël de monsieur Jack"},
+                {"id": 202, "name": "Arcane Rune", "category": "Arcane"},
+                {"id": 203, "name": "Neko Dance", "category": "Anime & Biểu Cảm"}
+            ],
+            "newCategories": [{"id": 11, "name": "Arcane"}]
+        });
+        let png = dispatch(&spec).expect("stk-get-result");
+        // header 96 + 3 hàng × 26 + footer 54 = 228.
+        assert_eq!(png_size(&png), (750, 228));
     }
 
     #[test]

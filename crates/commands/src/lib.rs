@@ -15,6 +15,7 @@ pub mod daily_log;
 pub mod dict;
 pub mod eventcmds;
 pub mod fun;
+pub mod getdis;
 pub mod media;
 pub mod metrics;
 pub mod music;

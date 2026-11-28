@@ -514,6 +514,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "vd" | "getvideo" => "getvd",
         "gvo" | "voice" => "getvoice",
         "gai" => "girl",
+        "getdis" => "get",
         "kiss" | "hôn" => "hon",
         "uid" => "id",
         "fbinfo" | "fb" => "infofb",
@@ -578,7 +579,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
-        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" => 2,
+        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -2168,6 +2169,13 @@ impl Router {
                         ctx.cli_msg_id.as_deref(),
                         &cfg,
                     )
+                    .await;
+            }
+            // /get — lệnh nhóm: `dis` lấy khung Discord mới từ web Dis,
+            // `qr` tạo mã QR (arm `qr` do worker /get qr thêm khi merge).
+            "get" => {
+                return self
+                    .run_get(thread_id, is_group, uid_from, &args, &cfg)
                     .await;
             }
             // /delmsg — role 0 (plugins/commands/delmsg.js).
@@ -4094,6 +4102,274 @@ impl Router {
         }
     }
 
+    /// /get — lệnh nhóm: `dis` lấy khung Discord mới, `qr` tạo mã QR.
+    /// `dis` chỉ admin bot (role 2 kiểm tra TRONG handler — registry
+    /// `get` để role 0 vì chung lệnh với subcommand `qr` role 0);
+    /// `qr` mọi người dùng được.
+    async fn run_get(
+        &self,
+        thread_id: &str,
+        _is_group: bool,
+        uid_from: &str,
+        args: &[String],
+        cfg: &Config,
+    ) -> Reply {
+        let sub = args.first().map(|s| s.to_lowercase());
+        match sub.as_deref() {
+            Some("dis") => {
+                if !Self::is_admin(cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                self.run_get_dis(thread_id, uid_from, &args[1..]).await
+            }
+            // Arm "qr" do worker /get qr thêm khi merge (coordinator gộp
+            // 2 worker: arm này đặt trước nhánh mặc định).
+            _ => Reply::Text(commands::getdis::get_usage("/")),
+        }
+    }
+
+    /// /get dis [số_lượng] — lấy khung Discord MỚI từ web elwey.fr
+    /// (user chốt 2026-11-28 ~13:43: repo GitHub không có khung dis
+    /// mới; link nguồn user gửi 13:47: elwey.fr/decorations/).
+    /// Luồng: tải trang elwey → lọc trùng 200 khung cũ (+ overlay) →
+    /// tải tối đa 20 khung mới (song song ≤10, CDN Discord trước,
+    /// elwey sau, lưu local data/discord_decor) → gán mục (trùng 10
+    /// mục cũ thì vào mục đó, không thì tạo mục mới) → lưu overlay
+    /// `data/stk_catalog_extra.json` → thẻ Canvas kết quả. Khung tải
+    /// lỗi thì bỏ qua, không ghi overlay. Số khung hiển thị ở mọi nơi
+    /// tự tăng theo overlay (không hardcode 200).
+    async fn run_get_dis(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+        args: &[String],
+    ) -> Reply {
+        let mut limit = commands::getdis::GETDIS_DEFAULT_LIMIT;
+        if let Some(first) = args.first() {
+            match first.parse::<usize>() {
+                Ok(n) if (1..=commands::getdis::GETDIS_MAX_PER_CALL).contains(&n) => {
+                    limit = n
+                }
+                _ => return Reply::Text(commands::getdis::getdis_usage("/")),
+            }
+        }
+        if args.len() > 1 {
+            return Reply::Text(commands::getdis::getdis_usage("/"));
+        }
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            "get-dis",
+            thread_id,
+            slow_sender,
+            slow_group,
+            String::new(),
+        );
+        // Kết quả là thẻ Canvas — ngưỡng card (2s).
+        timer.mark_card();
+        // 1) Tải trang danh sách elwey.
+        let html = match self
+            .http
+            .get(commands::getdis::ELWEY_DECORATIONS_URL)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    return Reply::Text(format!(
+                        "❌ Tải danh sách khung từ web Dis lỗi: {e}"
+                    ))
+                }
+            },
+            Ok(resp) => {
+                return Reply::Text(format!(
+                    "❌ Tải danh sách khung từ web Dis lỗi HTTP {}.",
+                    resp.status()
+                ))
+            }
+            Err(e) => {
+                return Reply::Text(format!("❌ Tải danh sách khung từ web Dis lỗi: {e}"))
+            }
+        };
+        let listed = commands::getdis::parse_elwey_decorations(&html);
+        if listed.is_empty() {
+            return Reply::Text(
+                "❌ Không đọc được danh sách khung từ web Dis (trang đổi cấu trúc?). Thử lại sau ít phút."
+                    .to_string(),
+            );
+        }
+        timer.stage("fetch-list");
+        // 2) LỌC TRỪ khung đã có (hash + tên chuẩn hoá) — chỉ lấy mới.
+        let (known_hashes, known_names) = commands::autocmds::stk_known_frame_keys();
+        let mut fresh: Vec<&commands::getdis::ElweyFrame> = listed
+            .iter()
+            .filter(|f| {
+                !known_hashes.contains(&f.hash)
+                    && !known_names.contains(&commands::getdis::normalize_frame_key(&f.name))
+            })
+            .collect();
+        let total_new = fresh.len();
+        if fresh.is_empty() {
+            return Reply::Text(format!(
+                "✅ Đã có đủ khung mới nhất — tổng {} khung, không còn khung mới trên web Dis.",
+                commands::autocmds::stk_total_frames()
+            ));
+        }
+        fresh.truncate(limit);
+        // 3) Tải song song các khung mới (CDN Discord trước, elwey sau).
+        // Tên file local theo hash (không theo id) để id gán sau không
+        // lệch với file đã tải khi 2 lần /get dis chạy đua nhau.
+        let decor_dir = decor_cache_dir();
+        let mut set = tokio::task::JoinSet::new();
+        for f in &fresh {
+            let http = self.http.clone();
+            let dir = decor_dir.clone();
+            let file = format!("a_{}.png", f.hash);
+            let cdn_url = commands::getdis::elwey_frame_url_cdn(&f.hash);
+            let elwey_url = commands::getdis::elwey_frame_url_elwey(&f.hash);
+            let hash = f.hash.clone();
+            set.spawn(async move {
+                let r = fetch_decor_frame_bytes(&http, &dir, &file, &cdn_url, 0).await;
+                let r = match r {
+                    Ok(b) => Ok(b),
+                    Err(_) => {
+                        fetch_decor_frame_bytes(&http, &dir, &file, &elwey_url, 0).await
+                    }
+                };
+                (hash, r)
+            });
+        }
+        let mut downloaded: Vec<String> = Vec::new();
+        while let Some(r) = set.join_next().await {
+            if let Ok((hash, Ok(_))) = r {
+                downloaded.push(hash);
+            }
+        }
+        timer.stage("fetch-frames");
+        if downloaded.is_empty() {
+            return Reply::Text(
+                "❌ Không tải được khung mới nào từ web Dis (mạng lỗi hoặc ảnh hỏng). Thử lại sau ít phút."
+                    .to_string(),
+            );
+        }
+        // 4) Gán mục + gộp vào overlay.
+        let by_hash: std::collections::HashMap<String, &commands::getdis::ElweyFrame> =
+            listed.iter().map(|f| (f.hash.clone(), f)).collect();
+        let mut new_frames: Vec<commands::autocmds::NewStkFrame> = Vec::new();
+        for hash in &downloaded {
+            let Some(ef) = by_hash.get(hash) else {
+                continue;
+            };
+            let category_id =
+                commands::getdis::match_stk_category(&ef.name, &ef.collection).unwrap_or(0);
+            let (new_category_name, new_category_icon) = if category_id == 0 {
+                (
+                    ef.collection.clone(),
+                    commands::getdis::new_category_icon(&ef.collection).to_string(),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+            let cat_icon = commands::autocmds::stk_category_view(category_id)
+                .map(|c| c.icon)
+                .unwrap_or_else(|| "✨".to_string());
+            new_frames.push(commands::autocmds::NewStkFrame {
+                hash: hash.clone(),
+                name: ef.name.clone(),
+                vi: ef.name.clone(),
+                file: format!("a_{hash}.png"),
+                icon: cat_icon,
+                url: commands::getdis::elwey_frame_url_cdn(hash),
+                category_id,
+                new_category_name,
+                new_category_icon,
+            });
+        }
+        let added = match commands::autocmds::stk_overlay_add_new(new_frames) {
+            Ok(r) => r,
+            Err(e) => return Reply::Text(format!("❌ Lưu khung mới lỗi: {e}")),
+        };
+        if added.added.is_empty() {
+            return Reply::Text(
+                "⚠️ Không thêm được khung nào (toàn bộ đã có sẵn). Thử lại sau ít phút."
+                    .to_string(),
+            );
+        }
+        timer.stage("save");
+        // 5) Thẻ Canvas kết quả.
+        let total = commands::autocmds::stk_total_frames();
+        let remaining = total_new.saturating_sub(added.added.len());
+        let frames_json: Vec<serde_json::Value> = added
+            .added
+            .iter()
+            .map(|f| {
+                let cat_name = commands::autocmds::stk_category_view(f.category_id)
+                    .map(|c| c.name)
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "id": f.id,
+                    "name": f.name,
+                    "category": cat_name,
+                })
+            })
+            .collect();
+        let new_cats_json: Vec<serde_json::Value> = added
+            .new_categories
+            .iter()
+            .map(|c| serde_json::json!({ "id": c.id, "name": c.name }))
+            .collect();
+        let spec = serde_json::json!({
+            "type": "stk-get-result",
+            "added": added.added.len(),
+            "total": total,
+            "remaining": remaining,
+            "frames": frames_json,
+            "newCategories": new_cats_json,
+        });
+        let path = match Self::render_png_to_temp(
+            format!("stk-get-{}.png", _now_ms()),
+            spec,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => return Reply::Text(format!("❌ Vẽ thẻ kết quả lỗi: {e}")),
+        };
+        schedule_cleanup(path.clone());
+        timer.stage("render");
+        let (name_opt, _, _) = self.requester_profile(uid_from).await;
+        let name = name_opt.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+            if uid_from.trim().is_empty() {
+                "Bạn".to_string()
+            } else {
+                uid_from.to_string()
+            }
+        });
+        let tag = format!("@{name}");
+        let text = format!(
+            "{tag}\n✅ Đã thêm {} khung Discord mới — tổng {total} khung.",
+            added.added.len()
+        );
+        if uid_from.trim().is_empty() {
+            return Reply::Attachment { text, file: path };
+        }
+        let mention = zalo::SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        };
+        Reply::AttachmentWithMentions {
+            text,
+            file: path,
+            mentions: vec![mention],
+        }
+    }
+
     /// Ghép khung Discord vào ảnh/sticker được reply (hoặc avatar người
     /// gửi) rồi upload & gửi custom sticker WebP lên Zalo (/stk dis <1-200>).
     ///
@@ -4731,10 +5007,14 @@ impl Router {
         Ok(picked)
     }
 
-    /// Spec thẻ Canvas bảng mục /stk (10 mục thật) — router dựng từ
-    /// `STK_CATEGORIES` + tên khung ví dụ thật trong catalog.
+    /// Spec thẻ Canvas bảng mục /stk (mục + tổng khung ĐỘNG từ catalog
+    /// đã gộp — /get dis thêm khung thì bảng tự tăng, không hardcode
+    /// 10 mục/200 khung).
     fn stk_categories_spec() -> serde_json::Value {
-        let cats: Vec<serde_json::Value> = commands::autocmds::STK_CATEGORIES
+        let cats = commands::autocmds::stk_categories_merged();
+        let total = commands::autocmds::stk_total_frames();
+        let ncats = cats.len();
+        let cats_json: Vec<serde_json::Value> = cats
             .iter()
             .map(|c| {
                 serde_json::json!({
@@ -4748,10 +5028,10 @@ impl Router {
             .collect();
         serde_json::json!({
             "type": "stk-categories",
-            "totalFrames": commands::autocmds::STK_TOTAL_FRAMES,
-            "categories": cats,
-            "footerLeft": "Xem chi tiết mục: stk dis muc <1-10> (Ví dụ: stk dis muc 1)",
-            "footerRight": "Ghép khung: stk dis <1-200> (Ví dụ: stk dis 1)",
+            "totalFrames": total,
+            "categories": cats_json,
+            "footerLeft": format!("Xem chi tiết mục: stk dis muc <1-{ncats}> (Ví dụ: stk dis muc 1)"),
+            "footerRight": format!("Ghép khung: stk dis <1-{total}> (Ví dụ: stk dis 1)"),
         })
     }
 
@@ -4828,7 +5108,7 @@ impl Router {
         category_id: u32,
         page: u32,
     ) -> Reply {
-        let Some(cat) = commands::autocmds::stk_category(category_id) else {
+        let Some(cat) = commands::autocmds::stk_category_view(category_id) else {
             return Reply::Text(format!("❌ Không tìm thấy mục #{category_id}."));
         };
         let frames = commands::autocmds::stk_frames_in_category(category_id);
@@ -7370,7 +7650,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_70_lenh_dung_thu_tu() {
+    fn menu_groups_du_72_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -7383,7 +7663,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 71);
+        assert_eq!(total, 72);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -7398,7 +7678,7 @@ mod tests {
                 .unwrap_or(0)
         };
         // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 8,
-        // UTILITY 8 (có /mybank).
+        // UTILITY 8 (có /mybank), TOOLS 5 (có /get).
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
         assert_eq!(by_slug("hidden"), 8);
