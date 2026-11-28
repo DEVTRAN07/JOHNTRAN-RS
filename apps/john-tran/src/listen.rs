@@ -27,8 +27,8 @@
 //      message-cache (file data/message_cache.json, cùng file /delmsg
 //      tra cứu) + map trong bộ nhớ cho anti-recall.
 //  11. Lệnh phân loại bằng prefix riêng của nhóm (cache 60s), không
-//      dùng prefix toàn cục lúc khởi động; lệnh chạy trong task con để
-//      1 lệnh binary chậm không chặn các lệnh khác cùng nhóm.
+//      dùng prefix toàn cục lúc khởi động; mỗi handler chạy ở task riêng
+//      nên lệnh API/media chậm không chặn vòng nhận event và nhóm khác.
 
 use anti::handle::{
     render_join_notice, render_nude_notice, render_reaction_notice, render_violation_notice,
@@ -1756,10 +1756,9 @@ fn spawn_thread_worker(
                 prefix_loaded_at = Instant::now();
             }
             if job.text_trim.starts_with(&prefix) {
-                // Lệnh chạy trong task con: 1 lệnh binary chậm (30s) không
-                // chặn các lệnh/tin khác cùng nhóm. Thứ tự trả lời giữa
-                // các lệnh có thể đảo khi 1 lệnh chậm — chấp nhận được
-                // (game/nav vẫn giữ thứ tự vì chạy nối tiếp dưới đây).
+                // Handler chạy ở task riêng: lệnh API/media chậm không
+                // chặn vòng nhận event. Thứ tự trả lời giữa các lệnh độc lập
+                // có thể đảo — game/nav vẫn giữ thứ tự vì chạy nối tiếp.
                 let router2 = router.clone();
                 let bot2 = bot.clone();
                 let panel2 = panel.clone();
