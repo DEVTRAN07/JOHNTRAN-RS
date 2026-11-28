@@ -1,8 +1,8 @@
 //! Lệnh mới: gif, pin, meme, afk.
 //!
-//! | Lệnh | Alias       | Role | Cooldown | Nguồn (không cần API key riêng) |
+//! | Lệnh | Alias       | Role | Cooldown | Nguồn |
 //! |------|-------------|------|----------|--------------------------------|
-//! | gif  | —           | 0    | 2s       | Tenor v1 (key demo công khai của chính Tenor) → fallback DuckDuckGo Images |
+//! | gif  | —           | 0    | 2s       | KLIPY (key trong .env `KLIPY_API_KEY`) → fallback DuckDuckGo Images |
 //! | pin  | pinterest   | 0    | 2s       | Trang tìm kiếm Pinterest (ảnh i.pinimg.com) → fallback DuckDuckGo `site:pinterest.com` |
 //! | meme | —           | 0    | 2s       | Imgflip `get_memes` → fallback meme-api.com |
 //! | afk  | —           | 2    | 2s       | Trạng thái lưu trong `ThreadData.afk` của nhóm |
@@ -11,7 +11,7 @@
 //! (`media-card`, theme Aurora) — kết quả tìm ảnh KHÔNG trả text trơn +
 //! ảnh rời; chỉ câu lỗi/hướng dẫn dùng (vd thiếu từ khóa, không tìm thấy)
 //! mới là text ngắn. Ảnh gửi dạng ORIGINAL: luôn ưu tiên URL gốc đầy đủ
-//! (Tenor `gif` thay vì `tinygif`, Pinterest `/originals/` thay vì
+//! (KLIPY `gif` thay vì `tinygif`, Pinterest `/originals/` thay vì
 //! `/236x/`…), không dùng bản HD/thumb.
 //!
 //! /gif giữ được ẢNH ĐỘNG: thẻ là file GIF động (khung Aurora vẽ lên
@@ -55,12 +55,7 @@ pub const AFK_USAGE: &str = "Dùng: /afk [lý do] — vd: /afk đang bận họp
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// Key demo công khai Tenor nhúng trong chính web client của Tenor
-/// (không phải secret của user); chỉ dùng để tìm GIF, hết hiệu lực thì
-/// /gif tự rơi sang DuckDuckGo.
-const TENOR_KEY: &str = "LIVDSRZULELA";
-
-/// Tối đa frame GIF giữ lại khi vẽ thẻ động (GIF Tenor thường 10–30
+/// Tối đa frame GIF giữ lại khi vẽ thẻ động (GIF KLIPY thường 10–30
 /// frame; cap để thẻ không quá nặng / render không quá lâu).
 pub const MAX_GIF_FRAMES: usize = 40;
 
@@ -135,26 +130,33 @@ fn pick_random<T: Clone>(items: &[T]) -> Option<T> {
 // Parser thuần (test được không cần mạng)
 // ---------------------------------------------------------------------------
 
-/// Parse Tenor v1 search: `results[].media_formats.gif.url` là bản GIF
-/// gốc (không lấy `tinygif`/`nanogif` — bản nhỏ). Trả tối đa các kết quả
-/// có URL GIF hợp lệ.
-pub fn parse_tenor_results(v: &Value) -> Vec<FoundImage> {
+/// Parse KLIPY search: response mirror Tenor —
+/// `results[].media.gif.url` là bản GIF gốc (không lấy `tinygif` trừ
+/// khi không còn lựa chọn khác). Parser khoan dung: `media.gif` →
+/// `media.mediumgif` → `media.tinygif` → `files.gif.url` → `url`
+/// top-level. Trả tối đa các kết quả có URL GIF hợp lệ (https).
+pub fn parse_klipy_results(v: &Value) -> Vec<FoundImage> {
     let mut out = Vec::new();
     let Some(results) = v.get("results").and_then(|r| r.as_array()) else {
         return out;
     };
     for r in results {
-        let url = r
-            .get("media_formats")
-            .and_then(|m| m.get("gif"))
-            .and_then(|g| g.get("url"))
-            .and_then(|u| u.as_str())
+        let media_url = |key: &str| {
+            r.get("media")
+                .and_then(|m| m.get(key))
+                .and_then(|g| g.get("url"))
+                .and_then(|u| u.as_str())
+        };
+        let url = media_url("gif")
+            .or_else(|| media_url("mediumgif"))
+            .or_else(|| media_url("tinygif"))
             .or_else(|| {
-                r.get("media_formats")
-                    .and_then(|m| m.get("mediumgif"))
+                r.get("files")
+                    .and_then(|f| f.get("gif"))
                     .and_then(|g| g.get("url"))
                     .and_then(|u| u.as_str())
             })
+            .or_else(|| r.get("url").and_then(|u| u.as_str()))
             .unwrap_or("");
         if url.is_empty() || !url.starts_with("https://") {
             continue;
@@ -168,7 +170,7 @@ pub fn parse_tenor_results(v: &Value) -> Vec<FoundImage> {
         out.push(FoundImage {
             url: url.to_string(),
             title,
-            source: "Tenor".to_string(),
+            source: "KLIPY".to_string(),
         });
     }
     out
@@ -413,14 +415,22 @@ pub fn media_card_spec(
 // Tìm kiếm mạng (mỗi hàm thử 1 nguồn; run_* xếp fallback)
 // ---------------------------------------------------------------------------
 
-async fn tenor_search(http: &reqwest::Client, query: &str) -> Result<Vec<FoundImage>, String> {
+/// Tìm GIF trên KLIPY (thay Tenor — Tenor API đã ngừng hẳn 2026).
+/// Key nằm trong path theo đúng API KLIPY
+/// (`GET /api/v1/{API_KEY}/gifs/search`); `content_filter=high`
+/// là mức strict nhất (family-safe, hợp bot nhiều người dùng).
+async fn klipy_search(
+    http: &reqwest::Client,
+    query: &str,
+    api_key: &str,
+) -> Result<Vec<FoundImage>, String> {
     let url = format!(
-        "https://g.tenor.com/v1/search?q={}&key={}&limit=12&media_filter=gif&contentfilter=low",
-        url_encode(query),
-        TENOR_KEY
+        "https://api.klipy.com/api/v1/{}/gifs/search?q={}&per_page=12&content_filter=high",
+        api_key,
+        url_encode(query)
     );
     let v = http_get_json(http, &url, 10, &[("User-Agent", UA)]).await?;
-    Ok(parse_tenor_results(&v))
+    Ok(parse_klipy_results(&v))
 }
 
 async fn ddg_image_search(
@@ -505,23 +515,24 @@ async fn meme_api_random(http: &reqwest::Client) -> Result<FoundImage, String> {
 }
 
 /// Tải ảnh/GIF về file tạm. Trả đường dẫn file; lỗi → text lỗi ngắn.
+/// `referer`: gửi kèm header Referer khi tải (vd Pinterest chặn
+/// hotlink nếu thiếu `Referer: https://www.pinterest.com/`); `None`
+/// thì không gửi.
 async fn download_to_temp(
     http: &reqwest::Client,
     url: &str,
     prefix: &str,
     max_bytes: u64,
+    referer: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let (bytes, _, status) = http_get(
-        http,
-        url,
-        15,
-        &[
-            ("User-Agent", UA),
-            ("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
-        ],
-        max_bytes,
-    )
-    .await?;
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("User-Agent", UA),
+        ("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+    ];
+    if let Some(r) = referer {
+        headers.push(("Referer", r));
+    }
+    let (bytes, _, status) = http_get(http, url, 15, &headers, max_bytes).await?;
     if !(200..300).contains(&status) {
         return Err(format!("Nguồn ảnh trả HTTP {status}"));
     }
@@ -540,41 +551,99 @@ async fn download_to_temp(
     Ok(path)
 }
 
+/// Thử tải lần lượt tối đa 3 URL ứng viên (đã xáo trộn): URL đầu lỗi
+/// (vd 403 chống hotlink) thì thử URL tiếp theo thay vì fail ngay.
+/// Trả (đường dẫn file, URL đã tải thành công); lỗi → lỗi cuối cùng.
+async fn download_first_ok(
+    http: &reqwest::Client,
+    urls: &[String],
+    prefix: &str,
+    max_bytes: u64,
+    referer: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    let mut shuffled: Vec<String> = urls.to_vec();
+    {
+        use rand::seq::SliceRandom;
+        shuffled.shuffle(&mut rand::thread_rng());
+    }
+    let mut last_err = "không có URL ứng viên".to_string();
+    for url in shuffled.iter().take(3) {
+        match download_to_temp(http, url, prefix, max_bytes, referer).await {
+            Ok(path) => return Ok((path, url.clone())),
+            Err(e) => {
+                tracing::warn!("tai anh that bai ({prefix}): {url}: {e}");
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
 // ---------------------------------------------------------------------------
 // /gif — tìm GIF theo từ khóa, trả thẻ GIF động
 // ---------------------------------------------------------------------------
 
-pub async fn gif_run(http: &reqwest::Client, args: &[String]) -> MediaOutcome {
+pub async fn gif_run(
+    http: &reqwest::Client,
+    args: &[String],
+    klipy_api_key: &str,
+) -> MediaOutcome {
     let query = args.join(" ").trim().to_string();
     if query.is_empty() {
         return MediaOutcome::text(GIF_USAGE);
     }
-    // Tenor trước, DuckDuckGo sau (cả 2 đều không cần key riêng).
-    let mut found: Vec<FoundImage> = tenor_search(http, &query)
-        .await
-        .unwrap_or_default();
-    if found.is_empty() {
-        found = ddg_image_search(http, &format!("{query} gif"), true)
-            .await
-            .unwrap_or_default();
+    // KLIPY trước, DuckDuckGo sau. Key rỗng → bỏ qua KLIPY (log cảnh
+    // báo), vẫn thử DDG; DDG cũng không có gì thì báo thiếu key rõ ràng
+    // thay vì câu "không tìm thấy" chung chung. Lỗi từng nguồn đều log
+    // ra server thay vì nuốt im như Tenor cũ.
+    let mut found: Vec<FoundImage> = Vec::new();
+    if klipy_api_key.trim().is_empty() {
+        tracing::warn!("gif: thieu KLIPY_API_KEY trong .env — bo qua KLIPY, chi thu DuckDuckGo");
+    } else {
+        match klipy_search(http, &query, klipy_api_key.trim()).await {
+            Ok(list) => found = list,
+            Err(e) => tracing::warn!("gif: KLIPY search loi: {e}"),
+        }
     }
-    let Some(img) = pick_random(&found) else {
+    if found.is_empty() {
+        match ddg_image_search(http, &format!("{query} gif"), true).await {
+            Ok(list) => found = list,
+            Err(e) => tracing::warn!("gif: DuckDuckGo search loi: {e}"),
+        }
+    }
+    if found.is_empty() {
+        if klipy_api_key.trim().is_empty() {
+            return MediaOutcome::text(
+                "❌ /gif chưa có key KLIPY. Thêm KLIPY_API_KEY vào file .env (lấy key miễn phí ở partner.klipy.com) rồi restart bot.",
+            );
+        }
         return MediaOutcome::text(format!(
             "❌ Không tìm thấy GIF nào cho \"{query}\". Thử từ khóa khác nhé."
         ));
+    }
+    // Referer chỉ gửi khi toàn bộ ứng viên đều từ KLIPY (URL DDG trỏ
+    // sang host khác, gửi Referer klipy.com là sai + có thể bị chặn).
+    let referer = if found.iter().all(|f| f.source == "KLIPY") {
+        Some("https://klipy.com/")
+    } else {
+        None
     };
-    match download_to_temp(http, &img.url, "gif", 15 * 1024 * 1024).await {
-        Ok(path) => {
-            let title = if img.title.is_empty() {
-                query.clone()
-            } else {
-                img.title.clone()
-            };
+    let urls: Vec<String> = found.iter().map(|f| f.url.clone()).collect();
+    match download_first_ok(http, &urls, "gif", 15 * 1024 * 1024, referer).await {
+        Ok((path, url)) => {
+            let img = found.iter().find(|f| f.url == url);
+            let title = img
+                .map(|f| f.title.clone())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| query.clone());
+            let source = img
+                .map(|f| f.source.clone())
+                .unwrap_or_else(|| "KLIPY".to_string());
             let spec = media_card_spec(
                 &format!("GIF · {title}"),
                 &format!("Từ khóa: {query}"),
                 Some(&path.to_string_lossy()),
-                &img.source,
+                &source,
                 "Gõ /gif <từ khóa> để tìm GIF khác",
             );
             MediaOutcome::AnimatedCard {
@@ -596,27 +665,43 @@ pub async fn pin_run(http: &reqwest::Client, args: &[String]) -> MediaOutcome {
         return MediaOutcome::text(PIN_USAGE);
     }
     // Pinterest trước (ảnh i.pinimg.com thật), DuckDuckGo site: sau.
-    let mut urls: Vec<String> = pinterest_search(http, &query).await.unwrap_or_default();
+    // Lỗi từng nguồn log ra server thay vì nuốt im.
+    let mut urls: Vec<String> = match pinterest_search(http, &query).await {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!("pin: Pinterest search loi: {e}");
+            Vec::new()
+        }
+    };
     if urls.is_empty() {
-        if let Ok(found) =
-            ddg_image_search(http, &format!("site:pinterest.com {query}"), false).await
-        {
-            urls = found
-                .into_iter()
-                .filter(|f| f.url.contains("pinimg.com"))
-                .map(|f| f.url)
-                .collect();
+        match ddg_image_search(http, &format!("site:pinterest.com {query}"), false).await {
+            Ok(found) => {
+                urls = found
+                    .into_iter()
+                    .filter(|f| f.url.contains("pinimg.com"))
+                    .map(|f| f.url)
+                    .collect();
+            }
+            Err(e) => tracing::warn!("pin: DuckDuckGo search loi: {e}"),
         }
     }
     // Ưu tiên bản gốc (ORIGINAL) trước khi tải.
     let urls: Vec<String> = urls.iter().map(|u| prefer_pin_original(u)).collect();
-    let Some(url) = pick_random(&urls) else {
+    if urls.is_empty() {
         return MediaOutcome::text(format!(
             "❌ Không tìm thấy ảnh Pinterest nào cho \"{query}\". Thử từ khóa khác nhé."
         ));
-    };
-    match download_to_temp(http, &url, "pin", 10 * 1024 * 1024).await {
-        Ok(path) => {
+    }
+    match download_first_ok(
+        http,
+        &urls,
+        "pin",
+        10 * 1024 * 1024,
+        Some("https://www.pinterest.com/"),
+    )
+    .await
+    {
+        Ok((path, _url)) => {
             let spec = media_card_spec(
                 &format!("Pinterest · {query}"),
                 "Ảnh từ Pinterest",
@@ -646,7 +731,7 @@ pub async fn meme_run(http: &reqwest::Client) -> MediaOutcome {
         return MediaOutcome::text("❌ Không tải được meme lúc này. Thử lại sau nhé.");
     };
     // Imgflip trả URL gốc (i.imgflip.com) — đã là bản ORIGINAL.
-    match download_to_temp(http, &img.url, "meme", 10 * 1024 * 1024).await {
+    match download_to_temp(http, &img.url, "meme", 10 * 1024 * 1024, None).await {
         Ok(path) => {
             let title = if img.title.is_empty() {
                 "Meme ngẫu nhiên".to_string()
@@ -792,17 +877,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn tenor_parse_lay_gif_goc_bo_tinygif() {
+    fn klipy_parse_uu_tien_gif_goc() {
         let v = json!({"results": [
-            {"title": "mèo cute", "media_formats": {"gif": {"url": "https://media.tenor.com/abc.gif"}, "tinygif": {"url": "https://media.tenor.com/tiny.gif"}}},
-            {"title": "không gif", "media_formats": {"tinygif": {"url": "https://media.tenor.com/t.gif"}}},
-            {"title": "rác", "media_formats": {"gif": {"url": "http://x/y.gif"}}}
+            {"title": "mèo cute", "media": {"gif": {"url": "https://media.klipy.com/abc.gif"}, "tinygif": {"url": "https://media.klipy.com/tiny.gif"}}},
+            {"title": "chỉ medium", "media": {"mediumgif": {"url": "https://media.klipy.com/m.gif"}}},
+            {"title": "chỉ files", "files": {"gif": {"url": "https://media.klipy.com/f.gif"}}},
+            {"title": "chỉ url gốc", "url": "https://media.klipy.com/u.gif"},
+            {"title": "không gif", "media": {"tinygif": {"url": "https://media.klipy.com/t.gif"}}},
+            {"title": "rác", "media": {"gif": {"url": "http://x/y.gif"}}}
         ]});
-        let out = parse_tenor_results(&v);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].url, "https://media.tenor.com/abc.gif");
+        let out = parse_klipy_results(&v);
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[0].url, "https://media.klipy.com/abc.gif");
         assert_eq!(out[0].title, "mèo cute");
-        assert_eq!(out[0].source, "Tenor");
+        assert_eq!(out[0].source, "KLIPY");
+        assert_eq!(out[1].url, "https://media.klipy.com/m.gif");
+        assert_eq!(out[2].url, "https://media.klipy.com/f.gif");
+        assert_eq!(out[3].url, "https://media.klipy.com/u.gif");
+        assert_eq!(out[4].url, "https://media.klipy.com/t.gif");
     }
 
     #[test]

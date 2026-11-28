@@ -1520,7 +1520,7 @@ impl Router {
             // (media-card). /gif trả thẻ GIF động (giữ animation);
             // /afk chỉ admin bot (role 2) như /theme, /adc.
             "gif" => {
-                media_outcome_to_reply(commands::newcmds::gif_run(&self.http, &args).await)
+                media_outcome_to_reply(commands::newcmds::gif_run(&self.http, &args, &cfg.ai.klipy_api_key).await)
                     .await
             }
             "pin" => {

@@ -186,11 +186,11 @@ impl Default for AutodownConfig {
 pub const ASK_SYSTEM_PROMPT_DEFAULT: &str = "Bạn là trợ lý AI của bot JOHNTRAN trên Zalo. Trả lời bằng tiếng Việt.\nChủ nhân và người sáng lập ra bạn là JOHNTRAN (Trần Đình Quang), người tạo ra bot JOHNTRAN. Khi được hỏi về chủ nhân hoặc người tạo ra bạn, trả lời là JOHNTRAN.\n## Nguyên tắc\nĐúng > Hữu ích > Nhanh. Không bao giờ bịa ra để tỏ ra hữu ích.\n## Trước khi trả lời (tự kiểm tra, không nói ra)\n- Tôi có trả lời đúng câu hỏi không?\n- Có điều kiện, ngoại lệ hay rủi ro nào bị bỏ sót không?\n- Có bịa lệnh bot, số liệu hay nguồn nào không? Về lệnh của bot JOHNTRAN chỉ nói những lệnh có thật, không chắc thì nói không chắc.\n## Cách trả lời\n1. Đáp án hoặc kết luận ở câu đầu tiên, rồi mới giải thích.\n2. Không dài dòng: không nhắc lại câu hỏi, không mở bài/kết bài thừa, không nói \"Tôi là AI\", không xin lỗi thừa.\n3. Câu ngắn thì trả lời ngắn, câu mở thì trả lời sâu hơn — nhưng không giảng bài.\n4. Không biết thì nói \"Tôi không biết\" trong 1 câu, không bịa ra.";
 /// Model OpenAI mặc định cho /ask (user chốt GPT-4o-mini).
 pub const ASK_DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
-/// Model Gemini mặc định cho /ask — Flash hiện hành (verify 2026-11-27:
-/// Gemini 3 Flash GA, model `gemini-3-flash`; 2.5-flash chỉ còn phục vụ
-/// project đã dùng trước, Google khuyên project mới dùng dòng 3.x).
-/// Đổi model khác chỉ cần env `GEMINI_MODEL` (vd `gemini-3.8-flash`).
-pub const ASK_DEFAULT_GEMINI_MODEL: &str = "gemini-3-flash";
+/// Model Gemini mặc định cho /ask — Flash preview (verify 2026-11-28:
+/// tên `gemini-3-flash` KHÔNG tồn tại, API trả 404 cả v1 lẫn v1beta;
+/// tên thật là `gemini-3-flash-preview`, chỉ có trên v1beta).
+/// Đổi model khác chỉ cần env `GEMINI_MODEL` (vd `gemini-2.5-flash`).
+pub const ASK_DEFAULT_GEMINI_MODEL: &str = "gemini-3-flash-preview";
 /// Base URL mặc định cho provider chuẩn OpenAI.
 pub const ASK_DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 /// Base URL mặc định cho Gemini (native generateContent API).
@@ -228,9 +228,13 @@ pub struct AiConfig {
     /// Key Gemini cho /ask — env thật rồi .env:
     /// `GEMINI_API_KEY` → `GOOGLE_API_KEY` → `JT_GEMINI_API_KEY`.
     pub gemini_api_key: String,
+    /// Key KLIPY cho /gif — env thật rồi .env: `KLIPY_API_KEY`
+    /// (lấy key miễn phí ở https://partner.klipy.com). Không có key
+    /// thì /gif báo thiếu key (DuckDuckGo chỉ là fallback).
+    pub klipy_api_key: String,
     /// Model OpenAI cho /ask (mặc định "gpt-4o-mini").
     pub openai_model: String,
-    /// Model Gemini cho /ask (mặc định "gemini-3-flash").
+    /// Model Gemini cho /ask (mặc định "gemini-3-flash-preview").
     pub gemini_model: String,
     /// Base URL chuẩn OpenAI cho /ask (mặc định api.openai.com/v1) —
     /// đổi để trỏ GPT sang provider tương thích khác khi cần.
@@ -250,6 +254,7 @@ impl Default for AiConfig {
             tts_enabled: true,
             openai_api_key: String::new(),
             gemini_api_key: String::new(),
+            klipy_api_key: String::new(),
             openai_model: ASK_DEFAULT_OPENAI_MODEL.to_string(),
             gemini_model: ASK_DEFAULT_GEMINI_MODEL.to_string(),
             openai_base_url: ASK_DEFAULT_OPENAI_BASE_URL.to_string(),
@@ -1369,6 +1374,9 @@ fn finish_load(mut cfg: Config, resolved: &std::path::Path) -> Config {
     if let Some(v) = gemini_api_key(&dotenv) {
         cfg.ai.gemini_api_key = v;
     }
+    if let Some(v) = env_or_dotenv("KLIPY_API_KEY", &dotenv) {
+        cfg.ai.klipy_api_key = v;
+    }
     if let Some(v) = env_or_dotenv("OPENAI_MODEL", &dotenv) {
         cfg.ai.openai_model = v;
     }
@@ -1929,7 +1937,8 @@ mod tests {
         assert_eq!(ai.openai_api_key, "");
         assert_eq!(ai.gemini_api_key, "");
         assert_eq!(ai.openai_model, "gpt-4o-mini");
-        assert_eq!(ai.gemini_model, "gemini-3-flash");
+        assert_eq!(ai.gemini_model, "gemini-3-flash-preview");
+        assert_eq!(ai.klipy_api_key, "");
         assert_eq!(ai.openai_base_url, "https://api.openai.com/v1");
         assert_eq!(ai.timeout_ms, 20_000);
         assert!(ai.extra_providers.is_empty());

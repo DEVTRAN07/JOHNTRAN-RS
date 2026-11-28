@@ -246,6 +246,16 @@ fn api_error_message(body: &Value) -> Option<String> {
         .map(|m| truncate(m, 160))
 }
 
+/// Toàn bộ message lỗi (không cắt) — CHỈ log phía server để đọc được
+/// lỗi thật khi debug; không bao giờ đưa nguyên văn lên chat (key
+/// không nằm trong body lỗi, nhưng message có thể rất dài).
+fn api_error_message_full(body: &Value) -> Option<String> {
+    body.get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .map(|m| m.to_string())
+}
+
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
@@ -286,6 +296,11 @@ pub async fn chat_one(
             if !status.is_success() {
                 let detail = api_error_message(&body)
                     .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                // Log FULL lỗi phía server để lần sau đọc được lỗi thật
+                // (bản cắt 160 ký tự từng làm mất nửa lỗi GPT).
+                let full = api_error_message_full(&body)
+                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                tracing::warn!("{} tra loi HTTP {}: {}", provider.name, status.as_u16(), full);
                 return Err(format!("{} trả lỗi: {}", provider.name, detail));
             }
             parse_openai_answer(&body).map_err(|e| format!("{}: {e}", provider.name))
@@ -311,6 +326,11 @@ pub async fn chat_one(
             if !status.is_success() {
                 let detail = api_error_message(&body)
                     .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                // Log FULL lỗi phía server để lần sau đọc được lỗi thật
+                // (bản cắt 160 ký tự từng làm mất nửa lỗi GPT).
+                let full = api_error_message_full(&body)
+                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                tracing::warn!("{} tra loi HTTP {}: {}", provider.name, status.as_u16(), full);
                 return Err(format!("{} trả lỗi: {}", provider.name, detail));
             }
             parse_gemini_answer(&body).map_err(|e| format!("{}: {e}", provider.name))
@@ -406,7 +426,7 @@ pub async fn ask_run(
         }
         Err(e) => AskOutcome::Text(format!(
             "❌ Không hỏi được AI lúc này: {}",
-            truncate(&e, 200)
+            truncate(&e, 600)
         )),
     }
 }
@@ -435,7 +455,7 @@ mod tests {
         assert_eq!(cfg.providers.len(), 1);
         assert_eq!(cfg.providers[0].name, "Gemini");
         assert_eq!(cfg.providers[0].kind, AskProviderKind::Gemini);
-        assert_eq!(cfg.providers[0].model, "gemini-3-flash");
+        assert_eq!(cfg.providers[0].model, "gemini-3-flash-preview");
         assert!(cfg.providers[0]
             .base_url
             .contains("generativelanguage.googleapis.com"));
@@ -648,7 +668,7 @@ mod tests {
             name: "Gemini".to_string(),
             kind: AskProviderKind::Gemini,
             api_key: "gem-key".to_string(),
-            model: "gemini-3-flash".to_string(),
+            model: "gemini-3-flash-preview".to_string(),
             base_url: base,
             timeout: Duration::from_secs(5),
         };
@@ -658,7 +678,7 @@ mod tests {
         assert_eq!(text, "Paris là thủ đô của Pháp.");
         let request = String::from_utf8(handle.await.unwrap()).unwrap();
         assert!(request.to_lowercase().contains("x-goog-api-key: gem-key"));
-        assert!(request.contains("gemini-3-flash:generateContent"));
+        assert!(request.contains("gemini-3-flash-preview:generateContent"));
         assert!(request.contains("thủ đô Pháp?"));
     }
 
@@ -702,7 +722,7 @@ mod tests {
                     name: "Gemini".to_string(),
                     kind: AskProviderKind::Gemini,
                     api_key: "k".to_string(),
-                    model: "gemini-3-flash".to_string(),
+                    model: "gemini-3-flash-preview".to_string(),
                     base_url: gem_base,
                     timeout: Duration::from_secs(5),
                 },
@@ -712,7 +732,7 @@ mod tests {
         };
         let answer = ask_race(&http, &cfg, "thủ đô Pháp?").await.unwrap();
         assert_eq!(answer.provider, "Gemini");
-        assert_eq!(answer.model, "gemini-3-flash");
+        assert_eq!(answer.model, "gemini-3-flash-preview");
         assert_eq!(answer.text, "Paris là thủ đô của Pháp.");
     }
 
@@ -737,7 +757,7 @@ mod tests {
                     name: "Gemini".to_string(),
                     kind: AskProviderKind::Gemini,
                     api_key: "k".to_string(),
-                    model: "gemini-3-flash".to_string(),
+                    model: "gemini-3-flash-preview".to_string(),
                     base_url: gem_base,
                     timeout: Duration::from_secs(5),
                 },
@@ -770,7 +790,7 @@ mod tests {
                     name: "Gemini".to_string(),
                     kind: AskProviderKind::Gemini,
                     api_key: "k".to_string(),
-                    model: "gemini-3-flash".to_string(),
+                    model: "gemini-3-flash-preview".to_string(),
                     base_url: gem_base,
                     timeout: Duration::from_secs(5),
                 },
