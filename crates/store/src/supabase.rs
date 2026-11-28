@@ -65,6 +65,17 @@ pub fn decode_value(data: &Value) -> String {
     data.to_string()
 }
 
+/// Tổng số record trong PostgREST Content-Range, ví dụ "0-999/1234".
+/// Không có tổng số (dấu "*") thì không được xem snapshot là đầy đủ.
+fn parse_content_range_total(value: &str) -> Option<usize> {
+    let (_, total) = value.rsplit_once('/')?;
+    if total.trim() == "*" {
+        None
+    } else {
+        total.trim().parse().ok()
+    }
+}
+
 fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -168,15 +179,19 @@ impl SupabaseClient {
         let mut first_error: Option<String> = None;
         for table in TABLES {
             match self.fetch_table(table).await {
-                Ok(rows) => {
+                Ok((rows, complete)) => {
                     any_success = true;
                     for (id, data) in rows {
                         self.mirror.insert(id, decode_value(&data));
                     }
-                    self.loaded_tables
-                        .lock()
-                        .unwrap()
-                        .insert(table.to_string());
+                    // Negative lookup chỉ hợp lệ khi PostgREST xác nhận
+                    // đã tải đủ toàn bộ bảng, không phải trang đầu bị giới hạn.
+                    if complete {
+                        self.loaded_tables
+                            .lock()
+                            .unwrap()
+                            .insert(table.to_string());
+                    }
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -212,7 +227,7 @@ impl SupabaseClient {
     async fn fetch_table(
         &self,
         table: &str,
-    ) -> Result<Vec<(String, Value)>, StoreError> {
+    ) -> Result<(Vec<(String, Value)>, bool), StoreError> {
         let url = format!("{}?select=id,data", self.rest_url(table));
         let resp = self
             .auth_headers(self.client.get(&url))
@@ -221,6 +236,11 @@ impl SupabaseClient {
             .await
             .map_err(|e| StoreError::Other(format!("supabase {table}: {e}")))?;
         let status = resp.status().as_u16();
+        let reported_total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range_total);
         let body = resp.text().await.map_err(|e| {
             StoreError::Other(format!("supabase {table}: read body failed: {e}"))
         })?;
@@ -250,7 +270,8 @@ impl SupabaseClient {
             let data = row.get("data").cloned().unwrap_or(Value::Null);
             out.push((id, data));
         }
-        Ok(out)
+        let complete = reported_total.is_some_and(|total| out.len() >= total);
+        Ok((out, complete))
     }
 
     pub async fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -383,6 +404,17 @@ pub struct SupabaseStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_range_total_is_required_for_complete_snapshot() {
+        assert_eq!(parse_content_range_total("0-999/1000"), Some(1000));
+        assert_eq!(parse_content_range_total("0-999/1234"), Some(1234));
+        assert_eq!(parse_content_range_total("0-99/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
+        // Đủ 1000/1000 mới có thể cache negative lookup; 1000/1234 thì không.
+        assert!(1000 >= parse_content_range_total("0-999/1000").unwrap());
+        assert!(!(1000 >= parse_content_range_total("0-999/1234").unwrap()));
+    }
 
     #[test]
     fn table_for_key_routing() {
