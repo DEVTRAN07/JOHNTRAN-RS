@@ -979,9 +979,9 @@ impl Router {
     /// có mentions/quoted/quoted_uid thật (không parse lại từ text).
     /// Wrapper timeout chống treo cho toàn bộ dispatch (xem
     /// COMMAND_TIMEOUT): quá 25s thì trả câu báo quá giờ thay vì treo
-    /// mãi — task lệnh không bao giờ đọng lại vô hạn. Không gửi tin
-    /// ACK "đang xử lý" giữa chừng (đã xoá: mọi lệnh đều chạy quá 2s
-    /// nên ACK bắn ra ở gần như mọi lệnh, thành spam trong chat).
+    /// mãi — task lệnh không bao giờ đọng lại vô hạn. Router không tự
+    /// gửi ACK; listener có thể gửi ACK có điều kiện sau 450ms trong khi
+    /// handler tiếp tục chạy ở task riêng, tránh ACK với lệnh hoàn tất nhanh.
     pub async fn handle_command(
         &self,
         thread_id: &str,
