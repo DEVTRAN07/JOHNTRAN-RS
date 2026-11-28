@@ -94,9 +94,9 @@ const CACHE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const ATTACH_SEND_TIMEOUT: Duration = Duration::from_secs(150);
 /// Sau 450ms chưa có kết quả, bắt đầu gửi ACK để người dùng biết bot đã nhận lệnh.
 /// Đây là thời gian ACK bắt đầu, không phải cam kết API Zalo giao tin trong 450ms.
-const FAST_ACK_DELAY: Duration = Duration::from_millis(450);
+const FAST_ACK_DELAY: Duration = Duration::from_millis(250);
 /// Không để việc gửi ACK giữ worker quá lâu nếu API Zalo đang chậm.
-const FAST_ACK_TIMEOUT: Duration = Duration::from_millis(450);
+const FAST_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Giới hạn số handler lệnh chạy đồng thời trên toàn bot để bảo vệ CPU/RAM
 /// và pool kết nối; khi đầy bot trả thông báo bận ngay, không xếp hàng vô hạn.
 const MAX_CONCURRENT_COMMANDS: usize = 64;
@@ -1273,6 +1273,55 @@ fn build_processing_ack(
     }
 }
 
+/// Gửi ACK có tag thật trong nhóm; timeout ngắn để ACK không khóa task lâu.
+async fn send_processing_ack(bot: &ZaloBot, job: &Job, command: &str) -> bool {
+    let (message, mentions) = build_processing_ack(
+        job.is_group,
+        &job.uid_from,
+        job.sender_name.as_deref(),
+        command,
+    );
+    let result = if job.is_group {
+        tokio::time::timeout(
+            FAST_ACK_TIMEOUT,
+            bot.send_message_with_mentions_track(
+                &job.thread_id,
+                &message,
+                &mentions,
+                true,
+            ),
+        )
+        .await
+    } else {
+        tokio::time::timeout(
+            FAST_ACK_TIMEOUT,
+            bot.send_message_track(&job.thread_id, &message, false),
+        )
+        .await
+    };
+    match result {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) => {
+            tracing::debug!(
+                target: "latency",
+                thread = %job.thread_id,
+                cmd = %command,
+                "fast ACK gửi thất bại: {error}"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::debug!(
+                target: "latency",
+                thread = %job.thread_id,
+                cmd = %command,
+                "fast ACK timeout"
+            );
+            false
+        }
+    }
+}
+
 /// Reaction cuối sau khi gửi reply: chỉ thả khi bot THỰC SỰ gửi reply.
 /// `send_reply` với `Reply::None` trả `(true, None)` nên không được
 /// dựa vào `send_ok` — trước đây bot OFF (không gửi gì) vẫn thả ✅.
@@ -1571,6 +1620,10 @@ fn spawn_thread_worker(
                             )
                             .await
                     });
+                    // Một ACK duy nhất cho mỗi lệnh: nếu handler chậm thì ACK
+                    // trong lúc xử lý; nếu handler nhanh nhưng gửi card/file chậm
+                    // thì ACK ở giai đoạn gửi bên dưới.
+                    let mut ack_attempted = false;
                     let reply = tokio::select! {
                         result = &mut command_task => {
                             match result {
@@ -1585,49 +1638,8 @@ fn spawn_thread_worker(
                                     Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
                                 }
                             } else {
-                                let (ack_text, ack_mentions) = build_processing_ack(
-                                    job.is_group,
-                                    &job.uid_from,
-                                    job.sender_name.as_deref(),
-                                    &name,
-                                );
-                                let ack_result = if job.is_group {
-                                    tokio::time::timeout(
-                                        FAST_ACK_TIMEOUT,
-                                        bot2.send_message_with_mentions_track(
-                                            &job.thread_id,
-                                            &ack_text,
-                                            &ack_mentions,
-                                            job.is_group,
-                                        ),
-                                    )
-                                    .await
-                                } else {
-                                    tokio::time::timeout(
-                                        FAST_ACK_TIMEOUT,
-                                        bot2.send_message_track(
-                                            &job.thread_id,
-                                            &ack_text,
-                                            job.is_group,
-                                        ),
-                                    )
-                                    .await
-                                };
-                                match ack_result {
-                                    Ok(Ok(_)) => {}
-                                    Ok(Err(error)) => tracing::debug!(
-                                        target: "latency",
-                                        thread = %job.thread_id,
-                                        cmd = %name,
-                                        "fast ACK gửi thất bại: {error}"
-                                    ),
-                                    Err(_) => tracing::debug!(
-                                        target: "latency",
-                                        thread = %job.thread_id,
-                                        cmd = %name,
-                                        "fast ACK timeout"
-                                    ),
-                                }
+                                ack_attempted = true;
+                                let _ = send_processing_ack(&bot2, &job, &name).await;
                                 match command_task.await {
                                     Ok(reply) => reply,
                                     Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
@@ -1688,8 +1700,20 @@ fn spawn_thread_worker(
                     // Reaction cuối chỉ khi bot THỰC SỰ gửi reply (xem
                     // `final_reaction`): Reply::None → không thả gì.
                     let had_reply = !matches!(reply, Reply::None);
-                    let (send_ok, sent_ids) =
-                        send_reply(&bot2, &panel2, &router2, &job, reply).await;
+                    let mut send_future =
+                        Box::pin(send_reply(&bot2, &panel2, &router2, &job, reply));
+                    let (send_ok, sent_ids) = if !had_reply || ack_attempted {
+                        send_future.await
+                    } else {
+                        tokio::select! {
+                            result = &mut send_future => result,
+                            _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                                ack_attempted = true;
+                                let _ = send_processing_ack(&bot2, &job, &name).await;
+                                send_future.await
+                            }
+                        }
+                    };
                     let armed_recall = if let Some((mid, cid)) = sent_ids {
                         if let Some(secs) = recall_override {
                             if secs > 0 && mid > 0 && cid > 0 {
