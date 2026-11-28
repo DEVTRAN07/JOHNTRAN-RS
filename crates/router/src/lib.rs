@@ -5392,14 +5392,17 @@ impl Router {
                         continue;
                     };
                     let path = preview_dir.join(format!("{id}.png"));
-                    let tmp = preview_dir.join(format!(
-                        ".{id}-{ts}-{}.tmp",
-                        std::thread::current().name().unwrap_or("preview")
-                    ));
+                    let thread_tag = format!("{:?}", std::thread::current().id());
+                    let tmp = preview_dir.join(format!(".{id}-{ts}-{thread_tag}.tmp"));
                     if std::fs::write(&tmp, &png).is_ok() {
-                        if std::fs::rename(&tmp, &path).is_ok()
-                            || path.exists()
-                        {
+                        let installed = std::fs::rename(&tmp, &path).is_ok()
+                            || std::fs::read(&path)
+                                .map(|bytes| {
+                                    bytes.len() > 8
+                                        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                                })
+                                .unwrap_or(false);
+                        if installed {
                             out.push((id, path.to_string_lossy().to_string()));
                         }
                         let _ = std::fs::remove_file(&tmp);
