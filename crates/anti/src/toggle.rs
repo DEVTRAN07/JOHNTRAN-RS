@@ -40,6 +40,73 @@ impl BotRole {
     }
 }
 
+/// Một id Zalo trong JSON có khớp uid mục tiêu không — so sánh cả chuỗi
+/// lẫn số (`as_u64`/`as_i64`), vì `getmg-v2` trả `creatorId`/`adminIds`
+/// lúc chuỗi lúc số. Port `String(id) === uid` của JS
+/// (`core/runtime/botGroupKey.js`): chỉ so `.as_str()` sẽ bỏ qua id số
+/// và kết luận sai bot chưa có QTV.
+pub fn json_id_matches(v: &serde_json::Value, target: &str) -> bool {
+    if v.as_str() == Some(target) {
+        return true;
+    }
+    if let Some(n) = v.as_u64() {
+        return n.to_string() == target;
+    }
+    if let Some(n) = v.as_i64() {
+        return n.to_string() == target;
+    }
+    false
+}
+
+/// Một field id trong JSON có giá trị rỗng hay không: chuỗi rỗng → rỗng,
+/// số (kể cả 0) → có giá trị, còn lại → rỗng.
+pub fn json_id_nonempty(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Number(_)) => true,
+        _ => false,
+    }
+}
+
+/// Vai trò của tài khoản bot trong nhóm — port `classifyBotGroupRole`
+/// trong `core/runtime/botGroupKey.js` (cây `c3e94d38^`): creator khớp
+/// uid → Owner; trong `adminIds` (chuỗi/số) hoặc `admins` (chuỗi/số
+/// hoặc object có `id`/`uid`) → Deputy; creator + danh sách admin đều
+/// có mà không khớp → Member; thiếu dữ liệu → Unknown. Hàm dùng chung
+/// cho cả router (lệnh toggle, `/anti`, `/bot status`) và listen
+/// (pipeline thực thi `enforce_anti`) để hai đường không lệch nhau nữa.
+pub fn bot_role_of(info: Option<&serde_json::Value>, bot_uid: &str) -> BotRole {
+    let Some(info) = info else {
+        return BotRole::Unknown;
+    };
+    let creator = info.get("creatorId");
+    let admins = info.get("adminIds").and_then(|v| v.as_array());
+    let admins_obj = info.get("admins").and_then(|v| v.as_array());
+    if let Some(c) = creator {
+        if json_id_nonempty(Some(c)) && json_id_matches(c, bot_uid) {
+            return BotRole::Owner;
+        }
+    }
+    if let Some(list) = admins {
+        if list.iter().any(|x| json_id_matches(x, bot_uid)) {
+            return BotRole::Deputy;
+        }
+    }
+    if let Some(list) = admins_obj {
+        if list.iter().any(|x| {
+            json_id_matches(x, bot_uid)
+                || x.get("id").is_some_and(|id| json_id_matches(id, bot_uid))
+                || x.get("uid").is_some_and(|id| json_id_matches(id, bot_uid))
+        }) {
+            return BotRole::Deputy;
+        }
+    }
+    if json_id_nonempty(creator) && (admins.is_some() || admins_obj.is_some()) {
+        return BotRole::Member;
+    }
+    BotRole::Unknown
+}
+
 /// Đầu vào cho một lần chạy lệnh toggle. `mode` là args[0] thô của người
 /// dùng (có thể rỗng); hàm tự trim + lowercase y hệt JS.
 #[derive(Debug, Clone)]
@@ -416,5 +483,29 @@ mod tests {
             }
             other => panic!("mong đợi Save, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bot_role_of_nhan_ca_id_so_nhu_js() {
+        // getmg-v2 trả creatorId/adminIds lúc chuỗi lúc số — JS ép
+        // String(...) nên nhận cả hai; bản listen cũ chỉ so .as_str()
+        // nên id số luôn ra Unknown và anti bị bỏ qua (bot-chua-co-qtv).
+        let info_num = serde_json::json!({"creatorId": 111, "adminIds": [222, 333]});
+        assert_eq!(bot_role_of(Some(&info_num), "111"), BotRole::Owner);
+        assert_eq!(bot_role_of(Some(&info_num), "222"), BotRole::Deputy);
+        assert_eq!(bot_role_of(Some(&info_num), "999"), BotRole::Member);
+        // Mảng object `admins` với id/uid số hoặc chuỗi.
+        let info_obj =
+            serde_json::json!({"creatorId": "111", "admins": [{"id": 222}, {"uid": "333"}]});
+        assert_eq!(bot_role_of(Some(&info_obj), "222"), BotRole::Deputy);
+        assert_eq!(bot_role_of(Some(&info_obj), "333"), BotRole::Deputy);
+        // Chuỗi như cũ vẫn đúng.
+        let info_str = serde_json::json!({"creatorId": "111", "adminIds": ["222"]});
+        assert_eq!(bot_role_of(Some(&info_str), "111"), BotRole::Owner);
+        assert_eq!(bot_role_of(Some(&info_str), "222"), BotRole::Deputy);
+        assert_eq!(bot_role_of(None, "111"), BotRole::Unknown);
+        // creatorId số 0 vẫn là id có giá trị (không rơi về Unknown).
+        let info_zero = serde_json::json!({"creatorId": 0, "adminIds": []});
+        assert_eq!(bot_role_of(Some(&info_zero), "0"), BotRole::Owner);
     }
 }

@@ -4771,7 +4771,7 @@ async fn send_autosend_gif(
         // là admin trong config → vẫn cho phép toggle (tránh false negative).
         let is_group_admin = group_admin_state(info.as_ref(), uid_from)
             .unwrap_or_else(|| Self::is_admin(cfg, uid_from) || Self::is_support(cfg, uid_from));
-        let bot_role = bot_role_of(info.as_ref(), &bot.uid);
+        let bot_role = anti::bot_role_of(info.as_ref(), &bot.uid);
         let data = self
             .thread_store
             .get_data(thread_id)
@@ -4847,7 +4847,7 @@ async fn send_autosend_gif(
         // Nếu get_group_info trả None → fallback admin config
         let is_group_admin = group_admin_state(info.as_ref(), uid_from)
             .unwrap_or_else(|| Self::is_admin(cfg, uid_from) || Self::is_support(cfg, uid_from));
-        let bot_role = bot_role_of(info.as_ref(), &bot.uid);
+        let bot_role = anti::bot_role_of(info.as_ref(), &bot.uid);
         let data = self
             .thread_store
             .get_data(thread_id)
@@ -5282,7 +5282,7 @@ async fn send_autosend_gif(
         let mut groups: Vec<commands::admin::EnabledGroup> = Vec::new();
         for gid in &all_ids {
             let info = info_by_id.get(gid);
-            let role = bot_role_of(info, &bot.uid);
+            let role = anti::bot_role_of(info, &bot.uid);
             let raw_name = info
                 .and_then(|x| x.get("name"))
                 .and_then(|x| x.as_str())
@@ -5615,12 +5615,15 @@ async fn render_folder_menu(
 
 /// Spec JSON cho thẻ Bảo vệ nhóm (`anti-panel`): 21 mục theo đúng thứ tự
 /// `anti::MENU_ITEMS`, trạng thái là cờ thật của nhóm, tag dưới tên dùng
-/// `anti::display_tag` (detail ngắn, dài quá thì lệnh toggle).
+/// `anti::display_tag` (detail ngắn, dài quá thì lệnh toggle). `bot_role_notice`
+/// là dòng ghi chú QTV của bot (`anti::bot_role_notice`) để thẻ hiện rõ lý
+/// do khi bot chưa có QTV (như menu text của JS) thay vì chỉ toàn TẮT.
 fn anti_panel_spec(
     data: &ThreadData,
     requester_name: &str,
     requester_avatar: &str,
     bot_version: &str,
+    bot_role_notice: &str,
 ) -> serde_json::Value {
     let items: Vec<serde_json::Value> = anti::MENU_ITEMS
         .iter()
@@ -5652,6 +5655,7 @@ fn anti_panel_spec(
         "requesterAvatarPath": avatar_path,
         "botVersion": bot_version,
         "enabledCount": enabled_count,
+        "botRoleNotice": bot_role_notice,
         "items": items,
     })
 }
@@ -5672,7 +5676,20 @@ impl Router {
             .get_data(thread_id)
             .await
             .unwrap_or_default();
-        let spec = anti_panel_spec(&data, requester_name, requester_avatar, "1.0.2");
+        // Role QTV của bot (cache group info 60s, như đường toggle):
+        // không có bot/info thì Unknown — thẻ vẫn hiện dòng "chưa xác
+        // minh được" thay vì im lặng như trước.
+        let bot_role = match self.bot_and_group_info(thread_id).await {
+            Some((bot, info)) => anti::bot_role_of(info.as_ref(), &bot.uid),
+            None => anti::BotRole::Unknown,
+        };
+        let spec = anti_panel_spec(
+            &data,
+            requester_name,
+            requester_avatar,
+            "1.0.2",
+            anti::bot_role_notice(bot_role),
+        );
         let enabled_count = spec
             .get("enabledCount")
             .and_then(|v| v.as_u64())
@@ -6266,93 +6283,40 @@ fn group_info_of(value: &serde_json::Value, gid: &str) -> Option<serde_json::Val
     value.get("gridInfoMap")?.get(gid).cloned()
 }
 
-fn json_id_matches(v: &serde_json::Value, target: &str) -> bool {
-    if v.as_str() == Some(target) {
-        return true;
-    }
-    if let Some(n) = v.as_u64() {
-        return n.to_string() == target;
-    }
-    if let Some(n) = v.as_i64() {
-        return n.to_string() == target;
-    }
-    false
-}
-
-fn json_id_nonempty(v: Option<&serde_json::Value>) -> bool {
-    match v {
-        Some(serde_json::Value::String(s)) => !s.is_empty(),
-        Some(serde_json::Value::Number(_)) => true,
-        _ => false,
-    }
-}
-
 /// Trạng thái QTV box của một uid — port từ core/runtime/groupAdmin.js
 /// getGroupAdminState (đường fallback): creator hoặc trong adminIds/admins →
 /// true; cả hai đều có mà không khớp → false (thành viên thường);
 /// thiếu dữ liệu → None (không xác minh được; JS coi như không phải admin).
+/// So sánh id dùng `anti::json_id_matches` (chuỗi + số) để khớp với
+/// `anti::bot_role_of` — hai đường không được lệch nhau.
 fn group_admin_state(info: Option<&serde_json::Value>, uid: &str) -> Option<bool> {
     let info = info?;
     let creator = info.get("creatorId");
     let admins = info.get("adminIds").and_then(|v| v.as_array());
     let admins_obj = info.get("admins").and_then(|v| v.as_array());
     if let Some(c) = creator {
-        if json_id_nonempty(Some(c)) && json_id_matches(c, uid) {
+        if anti::json_id_nonempty(Some(c)) && anti::json_id_matches(c, uid) {
             return Some(true);
         }
     }
     if let Some(list) = admins {
-        if list.iter().any(|x| json_id_matches(x, uid)) {
+        if list.iter().any(|x| anti::json_id_matches(x, uid)) {
             return Some(true);
         }
     }
     if let Some(list) = admins_obj {
         if list.iter().any(|x| {
-            json_id_matches(x, uid)
-                || x.get("id").is_some_and(|id| json_id_matches(id, uid))
-                || x.get("uid").is_some_and(|id| json_id_matches(id, uid))
+            anti::json_id_matches(x, uid)
+                || x.get("id").is_some_and(|id| anti::json_id_matches(id, uid))
+                || x.get("uid").is_some_and(|id| anti::json_id_matches(id, uid))
         }) {
             return Some(true);
         }
     }
-    if json_id_nonempty(creator) && (admins.is_some() || admins_obj.is_some()) {
+    if anti::json_id_nonempty(creator) && (admins.is_some() || admins_obj.is_some()) {
         return Some(false);
     }
     None
-}
-
-/// Vai trò của tài khoản bot trong nhóm — port từ
-/// core/runtime/botGroupKey.js classifyBotGroupRole (đường fallback).
-fn bot_role_of(info: Option<&serde_json::Value>, bot_uid: &str) -> anti::BotRole {
-    let Some(info) = info else {
-        return anti::BotRole::Unknown;
-    };
-    let creator = info.get("creatorId");
-    let admins = info.get("adminIds").and_then(|v| v.as_array());
-    let admins_obj = info.get("admins").and_then(|v| v.as_array());
-    if let Some(c) = creator {
-        if json_id_nonempty(Some(c)) && json_id_matches(c, bot_uid) {
-            return anti::BotRole::Owner;
-        }
-    }
-    if let Some(list) = admins {
-        if list.iter().any(|x| json_id_matches(x, bot_uid)) {
-            return anti::BotRole::Deputy;
-        }
-    }
-    if let Some(list) = admins_obj {
-        if list.iter().any(|x| {
-            json_id_matches(x, bot_uid)
-                || x.get("id").is_some_and(|id| json_id_matches(id, bot_uid))
-                || x.get("uid").is_some_and(|id| json_id_matches(id, bot_uid))
-        }) {
-            return anti::BotRole::Deputy;
-        }
-    }
-    if json_id_nonempty(creator) && (admins.is_some() || admins_obj.is_some()) {
-        return anti::BotRole::Member;
-    }
-    anti::BotRole::Unknown
 }
 
 /// Đọc cờ anti trong ThreadData theo key (21 key trong anti::ALL_KEYS).
@@ -6501,10 +6465,20 @@ mod tests {
     #[test]
     fn bot_role_giong_js() {
         let info = serde_json::json!({"creatorId": "111", "adminIds": ["222"]});
-        assert_eq!(bot_role_of(Some(&info), "111"), anti::BotRole::Owner);
-        assert_eq!(bot_role_of(Some(&info), "222"), anti::BotRole::Deputy);
-        assert_eq!(bot_role_of(Some(&info), "999"), anti::BotRole::Member);
-        assert_eq!(bot_role_of(None, "111"), anti::BotRole::Unknown);
+        assert_eq!(anti::bot_role_of(Some(&info), "111"), anti::BotRole::Owner);
+        assert_eq!(anti::bot_role_of(Some(&info), "222"), anti::BotRole::Deputy);
+        assert_eq!(anti::bot_role_of(Some(&info), "999"), anti::BotRole::Member);
+        assert_eq!(anti::bot_role_of(None, "111"), anti::BotRole::Unknown);
+        // getmg-v2 trả id dạng số: phải nhận như JS (String(...)).
+        // Đường listen cũ chỉ so .as_str() nên id số luôn ra Unknown.
+        let info_num = serde_json::json!({"creatorId": 111, "adminIds": [222]});
+        assert_eq!(anti::bot_role_of(Some(&info_num), "111"), anti::BotRole::Owner);
+        assert_eq!(anti::bot_role_of(Some(&info_num), "222"), anti::BotRole::Deputy);
+        assert_eq!(anti::bot_role_of(Some(&info_num), "999"), anti::BotRole::Member);
+        let info_obj =
+            serde_json::json!({"creatorId": "111", "admins": [{"id": 222}, {"uid": "333"}]});
+        assert_eq!(anti::bot_role_of(Some(&info_obj), "222"), anti::BotRole::Deputy);
+        assert_eq!(anti::bot_role_of(Some(&info_obj), "333"), anti::BotRole::Deputy);
     }
 
     #[test]
@@ -8392,9 +8366,12 @@ mod tests {
         set_anti_flag(&mut d, "anti_link", true);
         set_anti_flag(&mut d, "anti_undo", true);
         set_anti_flag(&mut d, "anti_qr", true);
-        let spec = anti_panel_spec(&d, "Tester", "", "1.0.2");
+        let notice = anti::bot_role_notice(anti::BotRole::Member);
+        let spec = anti_panel_spec(&d, "Tester", "", "1.0.2", notice);
         assert_eq!(spec["type"], "anti-panel");
         assert_eq!(spec["botVersion"], "1.0.2"); // chân thẻ như ảnh mẫu + panel.
+        assert_eq!(spec["botRoleNotice"], notice);
+        assert!(spec["botRoleNotice"].as_str().unwrap().starts_with("⛔"));
         let items = spec["items"].as_array().expect("items array");
         assert_eq!(items.len(), 21);
         // Đúng thứ tự MENU_ITEMS, nhãn ngắn như ảnh mẫu.

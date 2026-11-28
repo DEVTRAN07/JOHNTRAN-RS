@@ -3088,9 +3088,12 @@ fn render_folder_card(spec: &Value) -> Pixmap {
 // chân thẻ "N/21 ĐANG BẬT" + 1.0.2 (như ảnh mẫu + panel). Nền gradient mờ Aurora như các thẻ
 // khác (không lấy nền trắng của ảnh mẫu — ảnh mẫu là app khác).
 // Spec: { type: "anti-panel", requesterName?, requesterAvatarPath?,
-//         botVersion?, enabledCount?, items: [{ label, tag, icon, tone,
-//         enabled }] } — items theo đúng thứ tự anti::MENU_ITEMS, trạng
-// thái enabled là cờ thật của nhóm (router đọc ThreadData).
+//         botVersion?, enabledCount?, botRoleNotice?, items: [{ label, tag,
+//         icon, tone, enabled }] } — items theo đúng thứ tự
+//         anti::MENU_ITEMS, trạng thái enabled là cờ thật của nhóm (router
+//         đọc ThreadData). botRoleNotice là dòng ghi chú QTV của bot
+//         (anti::bot_role_notice): có thì vẽ thêm 1 dải ghi chú giữa header
+//         và lưới toggle, không có (spec cũ) thì thẻ giữ nguyên kích thước.
 // ---------------------------------------------------------------------------
 
 /// Màu công tắc BẬT (xanh dương như ảnh mẫu) / TẮT (xám).
@@ -3133,9 +3136,17 @@ fn render_anti_panel(spec: &Value) -> Pixmap {
     let row_gap = s(10.0);
     let gap = s(16.0);
     let footer_h = s(34.0);
+    // Dải ghi chú QTV của bot (anti::bot_role_notice): chỉ khi spec có
+    // botRoleNotice khác rỗng; spec cũ không có field thì thẻ giữ nguyên
+    // kích thước cũ (test cũ 1006/358 không đổi).
+    let notice = get_str(spec, "botRoleNotice").unwrap_or("");
+    let notice_h = if notice.is_empty() { 0.0 } else { s(44.0) };
+    let notice_gap = if notice.is_empty() { 0.0 } else { gap };
     let h = (pad
         + header_h
         + gap
+        + notice_h
+        + notice_gap
         + rows as f32 * row_h
         + rows.saturating_sub(1) as f32 * row_gap
         + gap
@@ -3249,11 +3260,68 @@ fn render_anti_panel(spec: &Value) -> Pixmap {
         &Rgba::from_hex("#3ddc97", 1.0),
     );
 
+    // Dải ghi chú QTV của bot (giữa header và lưới toggle).
+    if !notice.is_empty() {
+        // Emoji đầu dòng (⛔/⚠️/✅) không có trong font hệ thống nên vẽ
+        // chấm màu thay cho emoji, còn lại vẽ chữ.
+        let (dot, notice_text) = if let Some(t) = notice.strip_prefix("⛔ ") {
+            ("#ff6a6a", t)
+        } else if let Some(t) = notice
+            .strip_prefix("⚠️ ")
+            .or_else(|| notice.strip_prefix("⚠ "))
+        {
+            ("#f5b83d", t)
+        } else if let Some(t) = notice.strip_prefix("✅ ") {
+            ("#3ddc97", t)
+        } else {
+            ("#62dcff", notice)
+        };
+        let strip_y = card_y + header_h + gap;
+        fill_rounded_rect(
+            &mut pm,
+            card_x,
+            strip_y,
+            card_w,
+            notice_h,
+            s(12.0),
+            &Rgba::from_hex("#102744", 0.78),
+        );
+        stroke_rounded_rect(
+            &mut pm,
+            card_x,
+            strip_y,
+            card_w,
+            notice_h,
+            s(12.0),
+            &accent.a(0.24),
+            s(1.0),
+        );
+        fill_circle(
+            &mut pm,
+            card_x + s(22.0),
+            strip_y + notice_h / 2.0,
+            s(6.0),
+            &Rgba::from_hex(dot, 1.0),
+        );
+        crate::theme::draw_text_fit(
+            &mut pm,
+            &fonts,
+            "sans-bold",
+            notice_text,
+            card_x + s(38.0),
+            strip_y + notice_h / 2.0 + s(4.5),
+            13.0,
+            text,
+            "left",
+            card_w - s(56.0),
+        );
+    }
+
     // Lưới 2 cột các dòng toggle.
     let cols = 2usize;
     let col_gap = s(12.0);
     let row_w = (w as f32 - 2.0 * pad - col_gap) / cols as f32;
-    let grid_y = card_y + header_h + gap;
+    let grid_y = card_y + header_h + gap + notice_h + notice_gap;
     for (i, item) in items.iter().enumerate() {
         let col = i % cols;
         let row = i / cols;
@@ -8238,6 +8306,43 @@ mod tests {
         let img = image::load_from_memory(&png).expect("decode png").to_rgba8();
         let toggles = count_toggle_blue(&img, 3);
         assert_eq!(toggles, vec![0, 0, 0], "tat ca TAT thi cong tac khong xanh");
+    }
+
+    #[test]
+    fn anti_panel_hien_ghi_chu_qtv_khi_co_bot_role_notice() {
+        let items: Vec<Value> = (0..3)
+            .map(|i| {
+                json!({
+                    "label": format!("Mục {i}"),
+                    "tag": "tag",
+                    "icon": "ID",
+                    "tone": "#138fe5",
+                    "enabled": false,
+                })
+            })
+            .collect();
+        let spec = json!({
+            "type": "anti-panel",
+            "botRoleNotice": "⛔ BOT CHƯA CÓ QTV — Anti đang tạm ngừng xử lý. Hãy thêm bot làm phó nhóm.",
+            "items": items,
+        });
+        let png = dispatch(&spec).expect("anti-panel");
+        assert!(!png.is_empty());
+        // 2 hàng + dải ghi chú 44 + khe 16: 358 + 44 + 16 = 418.
+        assert_eq!(png_size(&png), (750, 418));
+        // Chấm đỏ (#ff6a6a) của dải ghi chú phải có pixel trong dải
+        // y = 24 + 116 + 16 .. 24 + 116 + 16 + 44 (tâm chấm x ≈ 46, y ≈ 178).
+        let img = image::load_from_memory(&png).expect("decode png").to_rgba8();
+        let mut red = 0usize;
+        for y in 156..200 {
+            for x in 36..56 {
+                let p = img.get_pixel(x, y);
+                if p[0] > 200 && (80..=130).contains(&p[1]) && (80..=130).contains(&p[2]) {
+                    red += 1;
+                }
+            }
+        }
+        assert!(red > 20, "dai ghi chu phai co cham do, got {red}");
     }
 
     /// Đếm pixel xanh công-tắc-BẬT (#1f9cf0) chỉ trong vùng công tắc

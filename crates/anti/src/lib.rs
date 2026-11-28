@@ -88,7 +88,10 @@ pub use state::{
     record_warning, to_json, to_json_string, AntiStateStore, JoinOutcome,
     ANTI_JOIN_HISTORY_MAX, ANTI_STATE_KEY_PREFIX,
 };
-pub use toggle::{plan_toggle, BotRole, ToggleInput, ToggleNotice, ToggleOutcome};
+pub use toggle::{
+    bot_role_of, json_id_matches, json_id_nonempty, plan_toggle, BotRole, ToggleInput,
+    ToggleNotice, ToggleOutcome,
+};
 pub use url_scan::{
     scan_one_url, scan_result_is_unsafe, scan_urls_first_unsafe, UrlScanError, UrlScanFailure,
     UrlScanOutcome, UrlScanner,

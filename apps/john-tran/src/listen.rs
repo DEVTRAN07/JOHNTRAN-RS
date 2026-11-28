@@ -2299,31 +2299,6 @@ fn group_info_of(value: &Value, gid: &str) -> Option<Value> {
     value.get("gridInfoMap")?.get(gid).cloned()
 }
 
-/// Vai trò của tài khoản bot trong nhóm — bản sao của `bot_role_of` trong
-/// router (port core/runtime/botGroupKey.js classifyBotGroupRole).
-fn bot_role_of(info: Option<&Value>, bot_uid: &str) -> anti::BotRole {
-    let Some(info) = info else {
-        return anti::BotRole::Unknown;
-    };
-    let creator = info
-        .get("creatorId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let admins = info.get("adminIds").and_then(|v| v.as_array());
-    if !creator.is_empty() && creator == bot_uid {
-        return anti::BotRole::Owner;
-    }
-    if let Some(list) = admins {
-        if list.iter().any(|x| x.as_str() == Some(bot_uid)) {
-            return anti::BotRole::Deputy;
-        }
-    }
-    if !creator.is_empty() && admins.is_some() {
-        return anti::BotRole::Member;
-    }
-    anti::BotRole::Unknown
-}
-
 /// Admin/support bot theo config — bản sao `Router::is_admin` /
 /// `is_support` trong router (hai hàm đó private). Uid rỗng không bao
 /// giờ là admin (config ship sẵn "" trong admin_bot).
@@ -2459,7 +2434,7 @@ async fn resolve_bot_role(rt: &AntiRuntime, bot: &ZaloBot, thread_id: &str) -> a
     let Some(info) = cached_group_info(rt, bot, thread_id).await else {
         return anti::BotRole::Unknown;
     };
-    let role = bot_role_of(Some(&info), &bot.uid);
+    let role = anti::bot_role_of(Some(&info), &bot.uid);
     rt.inner
         .lock()
         .await
