@@ -1423,8 +1423,11 @@ async fn process_plain_job(
     let command_uid = job.uid_from.clone();
     let command_text = job.text_trim.clone();
     let command_fields = job.event_fields.clone();
+    let command_prefix = prefix.to_string();
+    let handler_settings = settings.clone();
+    let handler_panel = panel.clone();
     let mut handler_task = tokio::spawn(async move {
-        command_router
+        let reply = command_router
             .handle_plain_message(
                 &command_thread_id,
                 command_is_group,
@@ -1432,7 +1435,37 @@ async fn process_plain_job(
                 &command_text,
                 &command_fields,
             )
-            .await
+            .await;
+        // Prefix vừa đổi nhưng worker chưa refresh cache: fallback cũng
+        // nằm trong task được ACK sớm, không chờ handler tới 25 giây.
+        if matches!(reply, Reply::None) && looks_like_prefixed(&command_text) {
+            let started = Instant::now();
+            let command_reply = command_router
+                .handle_command(
+                    &command_thread_id,
+                    command_is_group,
+                    &command_uid,
+                    &command_text,
+                    &command_fields,
+                )
+                .await;
+            if settings_changing_command(&command_text, &command_prefix) {
+                handler_settings.invalidate(&command_thread_id);
+            }
+            let command_name = command_text
+                .strip_prefix(&command_prefix)
+                .unwrap_or("")
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            shared_metrics().record_command(&command_name, elapsed_ms);
+            handler_panel.note_command(&command_name, elapsed_ms);
+            command_reply
+        } else {
+            reply
+        }
     });
     // Tin thường/game vẫn được consumer xử lý FIFO, nhưng người gửi nhận
     // ACK sớm nếu engine/render/nav chưa trả kết quả sau 250ms.
@@ -1469,36 +1502,7 @@ async fn process_plain_job(
             }
         }
     };
-    // Lưới an toàn: prefix riêng/toàn cục vừa đổi → thử lại đường lệnh.
-    let reply = if matches!(reply, Reply::None) && looks_like_prefixed(&job.text_trim) {
-        let started = Instant::now();
-        let reply = router
-            .handle_command(
-                &job.thread_id,
-                job.is_group,
-                &job.uid_from,
-                &job.text_trim,
-                &job.event_fields,
-            )
-            .await;
-        if settings_changing_command(&job.text_trim, prefix) {
-            settings.invalidate(&job.thread_id);
-        }
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let name = job
-            .text_trim
-            .strip_prefix(prefix)
-            .unwrap_or("")
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_string();
-        shared_metrics().record_command(&name, elapsed_ms);
-        panel.note_command(&name, elapsed_ms);
-        reply
-    } else {
-        reply
-    };
+    let reply = reply;
     let reply = if job.is_group && !matches!(reply, Reply::None) {
         let display_name = if let Some(ref name) = job.sender_name {
             name.clone()
