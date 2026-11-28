@@ -1368,6 +1368,45 @@ async fn process_plain_job(
     prefix: &str,
     job: Job,
 ) {
+    // Dùng chung 64 slot với lệnh có prefix: giới hạn cả game/render
+    // plain trên toàn bot, không để nhiều nhóm cùng dồn CPU/RAM.
+    let _plain_permit = match command_slots().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let name = job
+                .text_trim
+                .split_whitespace()
+                .next()
+                .unwrap_or("game")
+                .to_string();
+            let message = format!(
+                "⚠️ Bot đang xử lý tối đa {MAX_CONCURRENT_COMMANDS} yêu cầu cùng lúc. Yêu cầu của bạn chưa chạy; vui lòng gửi lại sau vài giây."
+            );
+            let reply = if job.is_group {
+                let display_name = job
+                    .sender_name
+                    .as_deref()
+                    .unwrap_or(&job.uid_from);
+                tag_caller_reply(
+                    Reply::Text(message),
+                    &job.uid_from,
+                    display_name,
+                )
+            } else {
+                Reply::Text(format!("JOHNTRAN\n{message}"))
+            };
+            let started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+            shared_metrics().record_first_response_start(&name, started_ms);
+            let (send_ok, _) = send_reply(bot, panel, router, &job, reply).await;
+            if send_ok {
+                shared_metrics().record_first_response(
+                    &name,
+                    job.received.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            return;
+        }
+    };
     shared_metrics().record_listener_stage(
         "dispatch",
         job.received.elapsed().as_secs_f64() * 1000.0,
