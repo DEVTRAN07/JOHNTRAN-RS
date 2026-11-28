@@ -106,6 +106,8 @@ const MAX_CONCURRENT_COMMANDS: usize = 64;
 const THREAD_QUEUE_CAPACITY: usize = 128;
 /// Queue riêng cho tin thường/nước game; consumer đơn giữ nguyên thứ tự.
 const THREAD_PLAIN_QUEUE_CAPACITY: usize = 64;
+/// Nhật ký chat ghi trên worker blocking riêng, không chặn vòng nhận WebSocket.
+const CHAT_LOG_QUEUE_CAPACITY: usize = 2048;
 /// Tối đa một thông báo quá tải cho mỗi nhóm trong khoảng thời gian này.
 const QUEUE_OVERLOAD_NOTICE_INTERVAL: Duration = Duration::from_secs(1);
 static COMMAND_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -4946,6 +4948,16 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     // `TopchatHistorySync`): sống qua reconnect, reset khi sang ngày
     // mới — dùng chung cho mọi task ingestion `old_messages`.
     let topchat_history_sync = Arc::new(Mutex::new(TopchatHistorySync::default()));
+    // Ghi terminal + file log trên một worker blocking để giữ thứ tự
+    // nhưng không đưa disk/stdout I/O vào đường nhận event.
+    let (chat_log_tx, mut chat_log_rx) =
+        mpsc::channel::<(String, String)>(CHAT_LOG_QUEUE_CAPACITY);
+    tokio::task::spawn_blocking(move || {
+        while let Some((colored, plain)) = chat_log_rx.blocking_recv() {
+            println!("{colored}");
+            commands::daily_log::append_daily_log(&plain);
+        }
+    });
     let mut workers: HashMap<String, mpsc::Sender<Job>> = HashMap::new();
     let mut last_seen: HashMap<String, Instant> = HashMap::new();
     let settings = Arc::new(SettingsCache::new(cfg.prefix.clone()));
@@ -5582,8 +5594,15 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         &frame,
                                         frame_border_color(canvas::theme::render_seed()),
                                     );
-                                    println!("{colored}");
-                                    commands::daily_log::append_daily_log(&frame);
+                                    // Không chờ terminal/file log; queue đầy chỉ
+                                    // bỏ bản ghi log, tuyệt đối không chặn/mất lệnh.
+                                    if chat_log_tx.try_send((colored, frame)).is_err() {
+                                        tracing::warn!(
+                                            target: "latency",
+                                            capacity = CHAT_LOG_QUEUE_CAPACITY,
+                                            "chat log queue full/closed; drop log frame"
+                                        );
+                                    }
                                 }
                                 // Bỏ qua chat riêng nếu tắt.
                                 if !is_group && !cfg.allow_private_command {
