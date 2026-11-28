@@ -1004,10 +1004,10 @@ fn settings_changing_command(text: &str, prefix: &str) -> bool {
 }
 
 /// Số giây tự thu hồi tin bot trả lời (auto-recall chung).
-/// Mặc định 0 = KHÔNG tự thu hồi (user chốt 2026-11-28: mặc định 60 cũ
-/// thu hồi mọi reply sau 60s nên user chỉ còn thấy reaction ⏳, tưởng
-/// bot không phản hồi). Muốn bật lại thì set env `AUTO_RECALL_SECS`
-/// hoặc `JT_AUTO_RECALL_SECS=<số giây>`.
+/// Mặc định 60 = tự thu hồi sau 60s như bản JS cũ (user chốt
+/// 2026-11-28 ~14:33: sau 60s không thu hồi tin nào là lỗi).
+/// Set env `AUTO_RECALL_SECS` hoặc `JT_AUTO_RECALL_SECS=<số giây>`
+/// để đổi; set 0 để tắt hẳn.
 fn auto_recall_secs() -> u64 {
     parse_auto_recall_secs(
         std::env::var("AUTO_RECALL_SECS")
@@ -1016,10 +1016,13 @@ fn auto_recall_secs() -> u64 {
     )
 }
 
-/// Parse giá trị env auto-recall: không set / rỗng / không parse được → 0.
+/// Parse giá trị env auto-recall: không set → mặc định 60; đã set thì
+/// dùng đúng số giây đó (rỗng / không parse được / 0 → 0 = tắt).
 fn parse_auto_recall_secs(var: Option<String>) -> u64 {
-    var.and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+    match var {
+        None => 60,
+        Some(v) => v.trim().parse::<u64>().unwrap_or(0),
+    }
 }
 
 fn schedule_auto_recall(
@@ -1046,8 +1049,8 @@ fn schedule_auto_recall(
 /// Hẹn thu hồi 1 tin bot đã gửi sau `secs` giây (dùng id tin đã gửi).
 /// tb 1 của /style gọi với secs = 8 (thẻ RTF tự hủy 8s — user chốt
 /// 2026-11-27 ~21:47); auto-recall chung gọi qua `schedule_auto_recall`
-/// với số giây từ env `JT_AUTO_RECALL_SECS` (mặc định 0 — không tự thu
-/// hồi; set env để bật lại).
+/// với số giây từ env `JT_AUTO_RECALL_SECS` (mặc định 60 — tự thu hồi
+/// sau 60s như bản JS cũ; set env =0 để tắt).
 fn schedule_recall_after(
     bot: &Arc<ZaloBot>,
     thread_id: &str,
@@ -3056,7 +3059,10 @@ async fn execute_anti_actions(
                 }
             }
             CollectedNotice::Join(data) => {
-                let (text, mentions) = render_join_notice(&data, &kick);
+                // render_join_notice trả String thuần, không kèm mentions
+                // (JoinNoticeData không có member_uid để @mention) — khác
+                // các notice còn lại nên đừng destructure tuple ở đây.
+                let text = render_join_notice(&data, &kick);
                 if text.is_empty() {
                     continue;
                 }
@@ -3064,7 +3070,7 @@ async fn execute_anti_actions(
                     .send_message_with_mentions(
                         thread_id,
                         &text,
-                        &to_send_mentions(&mentions),
+                        &[],
                         true,
                     )
                     .await
@@ -5795,12 +5801,15 @@ mod tests {
     }
 
     #[test]
-    fn auto_recall_mac_dinh_khong_tu_thu_hoi() {
-        // Không set env / rỗng / không parse được → 0 (không thu hồi),
-        // nên đường lệnh không hẹn thu hồi và reaction là ✅ thay vì ⏳.
-        assert_eq!(parse_auto_recall_secs(None), 0);
+    fn auto_recall_mac_dinh_60s() {
+        // Không set env → mặc định 60 (tự thu hồi sau 60s như bản JS
+        // cũ); đã set thì dùng đúng số đó — rỗng / không parse được /
+        // 0 → 0 (tắt), nên đường lệnh không hẹn thu hồi và reaction
+        // là ✅ thay vì ⏳.
+        assert_eq!(parse_auto_recall_secs(None), 60);
         assert_eq!(parse_auto_recall_secs(Some("".into())), 0);
         assert_eq!(parse_auto_recall_secs(Some("abc".into())), 0);
+        assert_eq!(parse_auto_recall_secs(Some("0".into())), 0);
     }
 
     #[test]
