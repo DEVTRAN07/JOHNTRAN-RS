@@ -923,8 +923,7 @@ impl ZaloBot {
     }
 
     /// Gửi tin nhắn văn bản và trả về `(msg_id, cli_msg_id)` để có thể thu hồi sau.
-    /// Lưu ý: cli_msg_id hiện luôn là 0 vì upstream chưa trả clientId
-    /// (xem TODO ở thân hàm) — auto-recall tạm thời không hẹn được.
+    /// cli_msg_id do upstream trả (pin mới) — dùng để hẹn thu hồi.
     pub async fn send_message_track(
         &self,
         thread_id: &str,
@@ -936,13 +935,7 @@ impl ZaloBot {
             .send_message(msg, thread_id, thread_type_u8(is_group))
             .await
             .map_err(|e| e.to_string())?;
-        // TODO(upstream): SendMessageResponse của zalo-rs (pin d3b2cda)
-        // chỉ có msg_id, KHÔNG trả cli_msg_id (clientId do upstream tự
-        // sinh trong send_message/send_message_options và không trả ra).
-        // Tạm trả 0 để biên dịch; auto-recall không hẹn được khi
-        // cli_msg_id <= 0 (schedule_auto_recall bỏ qua) cho tới khi
-        // upstream trả cli_msg_id và bot bump pin.
-        Ok((resp.msg_id, 0))
+        Ok((resp.msg_id, resp.cli_msg_id))
     }
 
     /// Màu Zalo ngẫu nhiên cho chữ riêng (styled text): 1 Đỏ, 2 Cam, 3 Vàng,
@@ -1010,7 +1003,7 @@ impl ZaloBot {
             .send_message_options(opts)
             .await
             .map_err(|e| e.to_string())?;
-        Ok((resp.msg_id, 0))
+        Ok((resp.msg_id, resp.cli_msg_id))
     }
 
     /// Như `send_styled_message_track` nhưng kèm mentions (tag người gọi):
@@ -1055,7 +1048,7 @@ impl ZaloBot {
             .send_message_options(opts)
             .await
             .map_err(|e| e.to_string())?;
-        Ok((resp.msg_id, 0))
+        Ok((resp.msg_id, resp.cli_msg_id))
     }
 
     pub async fn send_attachment(
@@ -1123,8 +1116,7 @@ impl ZaloBot {
 
     /// Giống `send_attachment_with_caption` nhưng trả `(msg_id, cli_msg_id)` để
     /// hỗ trợ tự thu hồi sau TTL.
-    /// Lưu ý: cli_msg_id hiện luôn là 0 vì upstream chưa trả clientId
-    /// (xem TODO ở thân hàm) — auto-recall tạm thời không hẹn được.
+    /// cli_msg_id do upstream trả (pin mới) — dùng để hẹn thu hồi.
     pub async fn send_attachment_with_caption_track(
         &self,
         thread_id: &str,
@@ -1193,13 +1185,7 @@ impl ZaloBot {
                 send_started.elapsed().as_millis()
             ),
         }
-        // TODO(upstream): SendMessageResponse của zalo-rs (pin d3b2cda)
-        // chỉ có msg_id, KHÔNG trả cli_msg_id (clientId do upstream tự
-        // sinh trong send_message/send_message_options và không trả ra).
-        // Tạm trả 0 để biên dịch; auto-recall không hẹn được khi
-        // cli_msg_id <= 0 (schedule_auto_recall bỏ qua) cho tới khi
-        // upstream trả cli_msg_id và bot bump pin.
-        Ok((resp.msg_id, 0))
+        Ok((resp.msg_id, resp.cli_msg_id))
     }
 
     pub async fn get_group_info(
@@ -1424,13 +1410,7 @@ impl ZaloBot {
             .send_message_options(opts)
             .await
             .map_err(|e| e.to_string())?;
-        // TODO(upstream): SendMessageResponse của zalo-rs (pin d3b2cda)
-        // chỉ có msg_id, KHÔNG trả cli_msg_id (clientId do upstream tự
-        // sinh trong send_message/send_message_options và không trả ra).
-        // Tạm trả 0 để biên dịch; auto-recall không hẹn được khi
-        // cli_msg_id <= 0 (schedule_auto_recall bỏ qua) cho tới khi
-        // upstream trả cli_msg_id và bot bump pin.
-        Ok((resp.msg_id, 0))
+        Ok((resp.msg_id, resp.cli_msg_id))
     }
 
     /// Gửi tin nhắn văn bản kèm mention + textProperties (chữ styled
