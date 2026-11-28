@@ -504,6 +504,7 @@ fn reply_from_json(cmd: &str, v: &serde_json::Value) -> Reply {
 fn resolve_alias(cmd: &str) -> &str {
     match cmd {
         "getcode" | "upcode" => "adc",
+        "addtheme" => "add",
         "autodl" => "autodown",
         "kick" | "tucam" => "autokick",
         "cardinfo" | "userinfo" | "info" => "card",
@@ -1777,9 +1778,9 @@ impl Router {
                 cmd_reply_to_reply(commands::themecmd::run_theme(&ctx).await)
             }
             // /add — thêm nội dung vào kho của bot: `word` thêm từ cấm
-            // cho anti, `gif` thêm GIF vào kho autosend. Role 2 (chỉ
-            // admin bot, như /theme). Subcommand `theme` do worker khác
-            // xây — thêm arm sau ở lần đẩy của nó.
+            // cho anti, `gif` thêm GIF vào kho autosend, `theme` thêm
+            // ảnh nền mới vào thư viện theme (themecmd::run_add_theme).
+            // Role 2 (chỉ admin bot, như /theme).
             "add" => {
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
@@ -1833,7 +1834,13 @@ impl Router {
                             }
                         }
                     }
-                    _ => Reply::Text("Dùng: /add word <từ> | /add gif <url>".to_string()),
+                    "theme" => {
+                        cmd_reply_to_reply(commands::themecmd::run_add_theme(&ctx).await)
+                    }
+                    _ => Reply::Text(
+                        "Dùng: /add theme <tên> | /add word <từ> | /add gif <url>"
+                            .to_string(),
+                    ),
                 }
             }
             // /style — chọn mẫu menu + mẫu tb theo nhóm

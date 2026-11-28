@@ -1203,12 +1203,12 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "add",
-        aliases: &[],
+        aliases: &["addtheme"],
         version: "1.0.0",
         role: 2,
         category: "Hệ thống",
         description: "Thêm dữ liệu cho bot (từ cấm, theme, GIF...)",
-        usage: "add word <từ> | add gif <url>",
+        usage: "add theme <tên> | add word <từ> | add gif <url>",
     },
     CommandMeta {
         name: "noi",
@@ -2647,7 +2647,7 @@ mod cmd_events_admin_tests {
         assert_eq!(find_command("mybank").unwrap().usage, "mybank");
         assert_eq!(find_command("add").unwrap().role, 2);
         assert_eq!(find_command("add").unwrap().category, "Hệ thống");
-        assert_eq!(find_command("add").unwrap().usage, "add word <từ> | add gif <url>");
+        assert_eq!(find_command("add").unwrap().usage, "add theme <tên> | add word <từ> | add gif <url>");
         // /get: tìm được, role 0 (subcommand qr cho mọi người; subcommand
         // dis role 2 kiểm tra quyền trong handler), category "Tiện ích".
         assert_eq!(find_command("get").unwrap().role, 0);

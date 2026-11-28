@@ -517,7 +517,7 @@ async fn meme_api_random(http: &reqwest::Client) -> Result<FoundImage, String> {
 /// Tải ảnh/GIF về file tạm. Trả đường dẫn file; lỗi → text lỗi ngắn.
 /// `referer`: gửi kèm header Referer khi tải (vd Pinterest chặn
 /// hotlink nếu thiếu `Referer: https://www.pinterest.com/`); `None`
-/// thì không gửi.
+/// thì không gửi. `pub(crate)` để /add theme tái dùng (themecmd.rs).
 pub(crate) async fn download_to_temp(
     http: &reqwest::Client,
     url: &str,

@@ -18,7 +18,7 @@
 
 use fontdue::{Font, FontSettings};
 use image::RgbaImage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -622,10 +622,139 @@ pub const BACKGROUNDS: &[ThemeBackground] = &[
     },
 ];
 
+/// Tên file lưu danh sách theme tự thêm trong thư mục theme/ (cạnh
+/// `selection.json`). KHÔNG dùng `theme/sources.json` — không có code
+/// nào đọc file đó.
+pub const CUSTOM_FILE_NAME: &str = "custom.json";
+
+/// 1 nền theme tự thêm lúc chạy — mọi trường owned (đọc từ JSON lúc
+/// chạy, không phải hằng compile-time như `ThemeBackground`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeBackgroundOwned {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub file: String,
+    pub url: String,
+}
+
+impl From<&ThemeBackground> for ThemeBackgroundOwned {
+    fn from(b: &ThemeBackground) -> Self {
+        ThemeBackgroundOwned {
+            id: b.id.to_string(),
+            key: b.key.to_string(),
+            name: b.name.to_string(),
+            file: b.file.to_string(),
+            url: b.url.to_string(),
+        }
+    }
+}
+
+/// Đọc danh sách theme tự thêm từ `theme/custom.json` — file thiếu/hỏng
+/// → rỗng (không crash, chỉ mất theme custom).
+pub fn read_custom_backgrounds(dir: &Path) -> Vec<ThemeBackgroundOwned> {
+    match fs::read_to_string(dir.join(CUSTOM_FILE_NAME)) {
+        Ok(text) => {
+            serde_json::from_str::<Vec<ThemeBackgroundOwned>>(&text).unwrap_or_default()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Ghi danh sách theme tự thêm (atom tmp+rename, như write_selection).
+pub fn write_custom_backgrounds(
+    dir: &Path,
+    list: &[ThemeBackgroundOwned],
+) -> Result<(), String> {
+    if let Err(e) = fs::create_dir_all(dir) {
+        return Err(format!("Không thể lưu theme: {e}"));
+    }
+    let path = dir.join(CUSTOM_FILE_NAME);
+    let tmp_path = dir.join(format!("{CUSTOM_FILE_NAME}.{}.tmp", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        fs::write(
+            &tmp_path,
+            serde_json::to_string_pretty(list).unwrap_or_else(|_| "[]".to_string()),
+        )?;
+        fs::rename(&tmp_path, &path)?;
+        Ok(())
+    })();
+    match write_result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!("Không thể lưu theme: {e}"))
+        }
+    }
+}
+
+/// Toàn bộ thư viện nền: 3 ảnh Aurora tĩnh + theme tự thêm (overlay).
+/// Mọi chỗ tra cứu nền phải dùng hàm này thay vì `BACKGROUNDS` trực tiếp
+/// (không thì theme mới thêm sẽ không được /theme, gallery, random
+/// nhìn thấy). Overlay đọc từ `theme/custom.json` trong `theme_dir()`
+/// (cùng thư mục với `selection.json`) mỗi lần gọi — file nhỏ nên
+/// không cache (tránh cache cũ sau khi thêm theme mới).
+pub fn all_backgrounds() -> Vec<ThemeBackgroundOwned> {
+    all_backgrounds_in(&theme_dir())
+}
+
+/// Như `all_backgrounds()` nhưng đọc overlay từ thư mục được truyền vào
+/// (không dùng `theme_dir()` toàn cục) — để `read_selection(dir)` và
+/// `download_background(id, dir)` kiểm tra đúng thư mục của chúng, không
+/// bị test khác đổi `THEME_DIR` song song làm sai kết quả.
+pub fn all_backgrounds_in(dir: &Path) -> Vec<ThemeBackgroundOwned> {
+    let mut out: Vec<ThemeBackgroundOwned> =
+        BACKGROUNDS.iter().map(ThemeBackgroundOwned::from).collect();
+    out.extend(read_custom_backgrounds(dir));
+    out
+}
+
+/// Id mới cho theme tự thêm = max id số hiện có + 1 ("4", "5", …).
+/// Tính trên thư mục theme được truyền vào (không dùng `theme_dir()`
+/// toàn cục — để test cô lập đúng thư mục).
+pub fn next_custom_id(dir: &Path) -> String {
+    let mut max = BACKGROUNDS
+        .iter()
+        .filter_map(|b| b.id.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    for b in read_custom_backgrounds(dir) {
+        if let Ok(n) = b.id.parse::<u32>() {
+            max = max.max(n);
+        }
+    }
+    (max + 1).to_string()
+}
+
+/// Chuẩn hóa ảnh thành JPEG nền theme: decode mọi định dạng `image` đọc
+/// được (JPEG/PNG/WebP/GIF), downscale cạnh dài về tối đa 1920px, encode
+/// lại JPEG q85 — pipeline theme giữ nguyên "chỉ JPEG" nên không cần
+/// sửa `load_theme_photo`.
+pub fn normalize_theme_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|_| "Ảnh không đọc được (cần JPEG, PNG, WebP hoặc GIF).".to_string())?;
+    let img = if img.width().max(img.height()) > 1920 {
+        img.resize(1920, 1920, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = img.to_rgb8();
+    let mut buf = Vec::new();
+    {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
+        enc.encode_image(&rgb)
+            .map_err(|e| format!("Không mã hóa được JPEG: {e}"))?;
+    }
+    Ok(buf)
+}
+
 /// Port JS `resolveStoredSelection`: chỉ `mode: "manual"` + id hợp lệ mới
 /// khóa ảnh; mọi trường hợp còn lại (kể cả lựa chọn cũ lưu trước khi có
-/// trường `mode`) đều về `"random"`.
-pub fn resolve_stored_selection(value: &serde_json::Value) -> String {
+/// trường `mode`) đều về `"random"`. Id hợp lệ = trong `BACKGROUNDS`
+/// hoặc trong overlay `custom.json` của chính thư mục `dir` được truyền
+/// vào (không dùng `theme_dir()` toàn cục — để test song song không làm
+/// sai kết quả khi test khác đổi `THEME_DIR`).
+pub fn resolve_stored_selection(value: &serde_json::Value, dir: &Path) -> String {
     let selected = value
         .get("selected")
         .and_then(|x| x.as_str())
@@ -635,7 +764,7 @@ pub fn resolve_stored_selection(value: &serde_json::Value) -> String {
     if mode != "manual" {
         return "random".to_string();
     }
-    if BACKGROUNDS.iter().any(|b| b.id == selected) {
+    if all_backgrounds_in(dir).iter().any(|b| b.id == selected) {
         selected
     } else {
         "random".to_string()
@@ -643,9 +772,9 @@ pub fn resolve_stored_selection(value: &serde_json::Value) -> String {
 }
 
 /// Parse nội dung selection.json — file hỏng → `"random"`.
-pub fn resolve_selection_text(text: &str) -> String {
+pub fn resolve_selection_text(text: &str, dir: &Path) -> String {
     match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(v) => resolve_stored_selection(&v),
+        Ok(v) => resolve_stored_selection(&v, dir),
         Err(_) => "random".to_string(),
     }
 }
@@ -654,7 +783,7 @@ pub fn resolve_selection_text(text: &str) -> String {
 /// file thiếu/hỏng → `"random"`.
 pub fn read_selection(dir: &Path) -> String {
     match fs::read_to_string(dir.join(SELECTION_FILE_NAME)) {
-        Ok(text) => resolve_selection_text(&text),
+        Ok(text) => resolve_selection_text(&text, dir),
         Err(_) => "random".to_string(),
     }
 }
@@ -791,7 +920,7 @@ pub fn read_theme_selection() -> String {
     for dir in theme_dir_candidates() {
         let p = dir.join(SELECTION_FILE_NAME);
         if let Ok(text) = fs::read_to_string(&p) {
-            return resolve_selection_text(&text);
+            return resolve_selection_text(&text, &dir);
         }
     }
     "random".to_string()
@@ -807,11 +936,11 @@ fn photo_cache() -> &'static Mutex<HashMap<String, Option<Arc<RgbaImage>>>> {
 /// Trước đây cache giữ cả `None` vĩnh viễn nên bot đang chạy không bao
 /// giờ thấy ảnh mới cho tới khi restart.
 pub fn invalidate_theme_photo_cache(id: &str) {
-    let Some(bg) = BACKGROUNDS.iter().find(|b| b.id == id) else {
+    let Some(bg) = all_backgrounds().into_iter().find(|b| b.id == id) else {
         return;
     };
     if let Ok(mut cache) = photo_cache().lock() {
-        cache.remove(bg.file);
+        cache.remove(bg.file.as_str());
     }
 }
 
@@ -821,19 +950,19 @@ pub fn invalidate_theme_photo_cache(id: &str) {
 /// — lần /theme đầu ảnh chưa có thì miss, download xong file đã nằm trên
 /// đĩa nhưng mọi render sau vẫn trả None từ cache cho tới khi restart bot.
 pub fn load_theme_photo(id: &str) -> Option<Arc<RgbaImage>> {
-    let bg = BACKGROUNDS.iter().find(|b| b.id == id)?;
+    let bg = all_backgrounds().into_iter().find(|b| b.id == id)?;
     {
         let cache = photo_cache().lock().ok()?;
-        if let Some(hit) = cache.get(bg.file) {
+        if let Some(hit) = cache.get(bg.file.as_str()) {
             return hit.clone();
         }
     }
-    let loaded = find_theme_file(bg.file)
+    let loaded = find_theme_file(&bg.file)
         .and_then(|p| image::open(&p).ok())
         .map(|img| Arc::new(img.to_rgba8()));
     if let Some(img) = &loaded {
         if let Ok(mut cache) = photo_cache().lock() {
-            cache.insert(bg.file.to_string(), Some(img.clone()));
+            cache.insert(bg.file.clone(), Some(img.clone()));
         }
     }
     loaded
@@ -848,14 +977,15 @@ pub fn active_theme_photo() -> Option<Arc<RgbaImage>> {
         return load_theme_photo(&selected);
     }
     // Xoay ngẫu nhiên theo thời gian (JS random mỗi lần prepare).
+    let all = all_backgrounds();
     let start = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as usize)
         .unwrap_or(0)
-        % BACKGROUNDS.len().max(1)) as usize;
-    for i in 0..BACKGROUNDS.len() {
-        let bg = &BACKGROUNDS[(start + i) % BACKGROUNDS.len()];
-        if let Some(img) = load_theme_photo(bg.id) {
+        % all.len().max(1)) as usize;
+    for i in 0..all.len() {
+        let bg = &all[(start + i) % all.len()];
+        if let Some(img) = load_theme_photo(&bg.id) {
             return Some(img);
         }
     }
@@ -1638,10 +1768,17 @@ mod tests {
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    /// Khóa serialize các test chạm trạng thái theme toàn cục
+    /// (`THEME_DIR` env + cache ảnh theme): test trong cùng binary chạy
+    /// song song, không khóa thì test này đổi env trong lúc test kia
+    /// load ảnh sẽ ra kết quả sai ngẫu nhiên.
+    static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// Màu chữ random: 3 màu khác nhau, đều nằm trong bảng cho phép,
     /// cùng seed cho cùng bộ màu, khác seed cho bộ màu khác nhau.
     #[test]
     fn random_text_colors_ba_mau_khac_nhau_trong_bang() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
         let tc = random_text_colors(12345);
         let colors = [hex(tc.primary), hex(tc.secondary), hex(tc.accent)];
@@ -1673,6 +1810,7 @@ mod tests {
     /// Mọi màu trong bảng tối đều đủ đậm để đọc trên nền sáng.
     #[test]
     fn random_text_colors_dark_ba_mau_khac_nhau_trong_bang() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
         let tc = random_text_colors_dark(12345);
         let colors = [hex(tc.primary), hex(tc.secondary), hex(tc.accent)];
@@ -1709,6 +1847,7 @@ mod tests {
     /// + màu ngữ nghĩa + nền.
     #[test]
     fn randomize_text_chi_doi_mau_chu() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let mut pal = aurora_palette();
         let before = pal.clone();
         let tc = pal.randomize_text(999);
@@ -1729,6 +1868,7 @@ mod tests {
     /// git pull 3 JPG) thì load lại phải thấy ảnh mà không cần restart bot.
     #[test]
     fn load_theme_photo_miss_roi_hit_khong_can_restart() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
             "theme-cache-test-{}-{}",
@@ -1767,7 +1907,141 @@ mod tests {
     }
 
     #[test]
+    fn custom_overlay_round_trip_va_next_id() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "theme-custom-test-{}-{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục test");
+        // Chưa có custom.json → rỗng; id mới bắt đầu từ 4 (sau 3 ảnh gốc).
+        assert!(read_custom_backgrounds(&dir).is_empty());
+        assert_eq!(next_custom_id(&dir), "4");
+        // Ghi 1 entry rồi đọc lại đúng y hệt.
+        let entry = ThemeBackgroundOwned {
+            id: "4".to_string(),
+            key: "4".to_string(),
+            name: "Biển đêm".to_string(),
+            file: "custom-4.jpg".to_string(),
+            url: String::new(),
+        };
+        write_custom_backgrounds(&dir, &[entry.clone()]).expect("ghi custom.json");
+        assert_eq!(read_custom_backgrounds(&dir), vec![entry]);
+        assert_eq!(next_custom_id(&dir), "5");
+        // File hỏng → rỗng (không crash).
+        std::fs::write(dir.join(CUSTOM_FILE_NAME), "{khong-phai-json").unwrap();
+        assert!(read_custom_backgrounds(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_theme_image_png_sang_jpeg_va_downscale() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        use image::{GenericImageView, ImageFormat};
+        // PNG nhỏ → JPEG q85, giữ nguyên kích thước.
+        let small = image::RgbImage::from_pixel(100, 60, image::Rgb([200, 30, 90]));
+        let mut png = Vec::new();
+        small
+            .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+            .expect("encode png test");
+        let jpeg = normalize_theme_image(&png).expect("chuẩn hóa png nhỏ");
+        assert_eq!(&jpeg[0..3], &[0xFF, 0xD8, 0xFF], "đầu ra phải là JPEG");
+        let decoded = image::load_from_memory(&jpeg).expect("decode jpeg");
+        assert_eq!(decoded.dimensions(), (100, 60));
+        // Ảnh dài 3000px → downscale cạnh dài về 1920px, giữ tỉ lệ.
+        let wide = image::RgbImage::from_pixel(3000, 100, image::Rgb([10, 200, 40]));
+        let mut png2 = Vec::new();
+        wide.write_to(&mut std::io::Cursor::new(&mut png2), ImageFormat::Png)
+            .expect("encode png test");
+        let jpeg2 = normalize_theme_image(&png2).expect("chuẩn hóa png dài");
+        let decoded2 = image::load_from_memory(&jpeg2).expect("decode jpeg2");
+        assert_eq!(decoded2.dimensions(), (1920, 64));
+        // Bytes rác → lỗi.
+        assert!(normalize_theme_image(b"khong-phai-anh").is_err());
+    }
+
+    #[test]
+    fn resolve_stored_selection_chap_nhan_id_custom() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "theme-custom-sel-{}-{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục test");
+        let prev = std::env::var("THEME_DIR").ok();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
+        // Id "4" chưa có trong overlay → về random.
+        let v = serde_json::json!({"selected": "4", "mode": "manual"});
+        assert_eq!(resolve_stored_selection(&v, &dir), "random");
+        // Thêm overlay id "4" → manual "4" được khóa.
+        write_custom_backgrounds(
+            &dir,
+            &[ThemeBackgroundOwned {
+                id: "4".to_string(),
+                key: "4".to_string(),
+                name: "Biển đêm".to_string(),
+                file: "custom-4.jpg".to_string(),
+                url: String::new(),
+            }],
+        )
+        .expect("ghi custom.json");
+        assert_eq!(resolve_stored_selection(&v, &dir), "4");
+        match prev {
+            Some(v) => std::env::set_var("THEME_DIR", v),
+            None => std::env::remove_var("THEME_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_theme_photo_doc_id_custom() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "theme-custom-load-{}-{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục test");
+        let prev = std::env::var("THEME_DIR").ok();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
+        invalidate_theme_photo_cache("4");
+        write_custom_backgrounds(
+            &dir,
+            &[ThemeBackgroundOwned {
+                id: "4".to_string(),
+                key: "4".to_string(),
+                name: "Biển đêm".to_string(),
+                file: "custom-4.jpg".to_string(),
+                url: String::new(),
+            }],
+        )
+        .expect("ghi custom.json");
+        assert!(load_theme_photo("4").is_none(), "chưa có file thì miss");
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]));
+        img.save(dir.join("custom-4.jpg")).expect("ghi jpg test");
+        assert!(
+            load_theme_photo("4").is_some(),
+            "file custom đã có thì load được như ảnh gốc"
+        );
+        match prev {
+            Some(v) => std::env::set_var("THEME_DIR", v),
+            None => std::env::remove_var("THEME_DIR"),
+        }
+        invalidate_theme_photo_cache("4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn clip_round_rect_blend_duoc_anh_vao_trong() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         // Hồi quy: bản cũ bind field RoundRect thành x/y (che tên điểm)
         // nên contains() trả false với mọi pixel — blend_image_clipped
         // với RoundRect không vẽ gì cả (media-card / thumbnail picker
@@ -1800,6 +2074,7 @@ mod tests {
 
     #[test]
     fn resized_theme_bg_cache_tra_lai_cung_arc() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         // Hồi quy tốc độ: resize lại ảnh nền full-size mỗi lần render
         // tốn CPU — cùng ảnh gốc + cùng kích thước phải trả đúng Arc
         // đã cache, kích thước khác thì entry khác.
@@ -1819,6 +2094,7 @@ mod tests {
 
     #[test]
     fn fonts_load_2_lan_deu_dung_duoc() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         // Cache OnceLock: load lần 2 không parse lại vẫn ra font dùng
         // được (không panic, có glyph chữ thường).
         let f1 = Fonts::load();
@@ -1829,6 +2105,7 @@ mod tests {
 
     #[test]
     fn encode_png_giu_nguyen_pixel_va_dung_fast() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         // encode_png PHẢI là tiny-skia Fast (xem doc trên encode_png):
         // đã đo Best nhỏ hơn 35% nhưng encode chậm gấp 16 lần (36s cho
         // ảnh 1280x896) nên loại. Test này khóa hành vi: encode ra PNG

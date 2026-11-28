@@ -40,7 +40,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use canvas::theme::{BACKGROUNDS, ThemeBackground, read_selection, theme_dir, write_selection};
+use canvas::theme::{
+    ThemeBackgroundOwned, all_backgrounds, all_backgrounds_in, next_custom_id,
+    read_custom_backgrounds, read_selection, theme_dir, write_custom_backgrounds,
+    write_selection,
+};
 
 use crate::{CmdCtx, CmdReply};
 
@@ -56,13 +60,15 @@ pub const FAILURE_RETRY_MS: u64 = 60_000;
 pub const DOWNLOAD_USER_AGENT: &str = "Mozilla/5.0 JOHNTRAN-RS Canvas";
 
 /// 1 mục nền kèm cờ đang chọn (JS `getCurrent().backgrounds`).
+/// Các trường owned (String) vì thư viện gồm cả theme tự thêm lúc chạy
+/// (overlay `theme/custom.json`), không chỉ 3 ảnh tĩnh `&'static str`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ThemeBackgroundEntry {
-    pub id: &'static str,
-    pub key: &'static str,
-    pub name: &'static str,
-    pub file: &'static str,
-    pub url: &'static str,
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub file: String,
+    pub url: String,
     pub selected: bool,
 }
 
@@ -79,21 +85,22 @@ pub struct ThemeCurrent {
 
 impl ThemeCurrent {
     fn from_selected(selected: &str) -> Self {
-        let bg = BACKGROUNDS.iter().find(|b| b.id == selected);
+        let all = all_backgrounds();
+        let bg = all.iter().find(|b| b.id == selected);
         ThemeCurrent {
             selected: selected.to_string(),
             random: selected == "random",
             name: bg
-                .map(|b| b.name.to_string())
+                .map(|b| b.name.clone())
                 .unwrap_or_else(|| "Ngẫu nhiên · Aurora Mix".to_string()),
-            backgrounds: BACKGROUNDS
+            backgrounds: all
                 .iter()
                 .map(|b| ThemeBackgroundEntry {
-                    id: b.id,
-                    key: b.key,
-                    name: b.name,
-                    file: b.file,
-                    url: b.url,
+                    id: b.id.clone(),
+                    key: b.key.clone(),
+                    name: b.name.clone(),
+                    file: b.file.clone(),
+                    url: b.url.clone(),
                     selected: b.id == selected,
                 })
                 .collect(),
@@ -105,10 +112,11 @@ impl ThemeCurrent {
 //    (`theme_dir`, `read_selection`, `resolve_stored_selection`,
 //    `write_selection`) — file này chỉ gọi sang, không định nghĩa riêng.
 
-/// Port JS `normalizeSelection`: đổi input thành id `"1"|"2"|"3"` hoặc
-/// `"random"`; `None` = không hợp lệ. `current` là lựa chọn đang lưu
-/// (dùng cho `next`: ảnh kế tiếp, quay vòng 3 → 1; `next` khi đang
-/// random thì ra ảnh `"1"` — y hệt JS: `findIndex("random")` = -1).
+/// Port JS `normalizeSelection`: đổi input thành id `"1"|"2"|"3"` (hoặc id
+/// theme tự thêm) hoặc `"random"`; `None` = không hợp lệ. `current` là
+/// lựa chọn đang lưu (dùng cho `next`: ảnh kế tiếp, quay vòng về đầu;
+/// `next` khi đang random thì ra ảnh đầu tiên — y hệt JS:
+/// `findIndex("random")` = -1).
 pub fn normalize_selection(input: &str, current: &str) -> Option<String> {
     let value = input.trim().to_lowercase();
     if ["random", "rand", "ngau-nhien", "ngẫu nhiên", "reset", "default"]
@@ -116,19 +124,34 @@ pub fn normalize_selection(input: &str, current: &str) -> Option<String> {
     {
         return Some("random".to_string());
     }
+    let all = all_backgrounds();
     if ["next", "tiep", "tiếp", "ke-tiep", "kế-tiếp"].contains(&value.as_str()) {
-        let index = BACKGROUNDS
+        let index = all
             .iter()
             .position(|b| b.id == current)
             .map(|i| i as i64)
             .unwrap_or(-1);
-        let next = ((index + 1 + BACKGROUNDS.len() as i64) % BACKGROUNDS.len() as i64) as usize;
-        return Some(BACKGROUNDS[next].id.to_string());
+        let next = ((index + 1 + all.len() as i64) % all.len() as i64) as usize;
+        return Some(all[next].id.clone());
     }
-    let found = BACKGROUNDS
+    let found = all
         .iter()
         .find(|b| b.id == value || b.key == value || b.file == value);
-    found.map(|b| b.id.to_string())
+    found.map(|b| b.id.clone())
+}
+
+/// Câu lỗi khi lựa chọn sai — liệt kê id hiện có (gồm theme tự thêm).
+/// Với 3 ảnh gốc câu này đúng y hệt JS (test `set_selection_sai_bao_dung_cau_js`
+/// khóa).
+pub fn invalid_selection_message() -> String {
+    let ids: Vec<String> = all_backgrounds()
+        .iter()
+        .map(|b| format!("/theme {}", b.id))
+        .collect();
+    format!(
+        "Theme không hợp lệ. Dùng /theme, {}, /theme random hoặc /theme next.",
+        ids.join(", ")
+    )
 }
 
 /// Lựa chọn hiện tại — đúng shape JS `getCurrent()`.
@@ -138,21 +161,20 @@ pub fn get_current(dir: &Path) -> ThemeCurrent {
 
 /// Port JS `setSelection`: chuẩn hóa input rồi ghi `selection.json`
 /// (ghi atom + `mode` + `updatedAt` do `canvas::theme::write_selection`
-/// làm). Lỗi: đúng câu JS.
+/// làm). Lỗi: đúng câu JS (kèm danh sách id hiện có).
 pub fn set_selection(dir: &Path, input: &str) -> Result<ThemeCurrent, String> {
     let current = read_selection(dir);
-    let selected = normalize_selection(input, &current).ok_or_else(|| {
-        "Theme không hợp lệ. Dùng /theme, /theme 1, /theme 2, /theme 3, /theme random hoặc /theme next."
-            .to_string()
-    })?;
+    let selected =
+        normalize_selection(input, &current).ok_or_else(invalid_selection_message)?;
 
     write_selection(dir, &selected)?;
     Ok(ThemeCurrent::from_selected(&selected))
 }
 
-/// Danh sách nền — đúng shape JS `getBackgrounds()` (kèm URL).
-pub fn get_backgrounds() -> Vec<ThemeBackground> {
-    BACKGROUNDS.to_vec()
+/// Danh sách nền — đúng shape JS `getBackgrounds()` (kèm URL): 3 ảnh gốc
+/// + theme tự thêm (overlay).
+pub fn get_backgrounds() -> Vec<ThemeBackgroundOwned> {
+    all_backgrounds()
 }
 
 // ── Text + spec gallery ───────────────────────────────────────────────────
@@ -219,14 +241,14 @@ pub fn is_jpeg(bytes: &[u8]) -> bool {
 
 fn download_one<'a>(
     client: &'a reqwest::Client,
-    bg: &'a ThemeBackground,
+    url: &'a str,
 ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + 'a {
     async move {
         let mut last_err = "không rõ nguyên nhân".to_string();
         // JS getBuffer retries: 1 → tối đa 2 lượt tải.
         for _attempt in 0..2 {
             match client
-                .get(bg.url)
+                .get(url)
                 .timeout(Duration::from_millis(DOWNLOAD_TIMEOUT_MS))
                 .header(reqwest::header::USER_AGENT, DOWNLOAD_USER_AGENT)
                 .header(
@@ -264,15 +286,16 @@ fn download_one<'a>(
 /// Tải 1 ảnh nền vào `theme/<file>` khi cần — port JS `loadBackground`:
 /// file local hợp lệ (JPEG, ≤ 8MB) thì dùng luôn, không tải; file hỏng
 /// thì xóa rồi tải lại; tải lỗi thì không thử lại trong 60s. Trả đường
-/// dẫn file ảnh trên đĩa.
+/// dẫn file ảnh trên đĩa. Theme tự thêm không có URL CDN nên chỉ dùng
+/// được file local — thiếu file thì lỗi ngay, không tải.
 pub async fn download_background(id: &str, dir: &Path) -> Result<PathBuf, String> {
-    let bg = BACKGROUNDS
-        .iter()
+    let bg = all_backgrounds_in(dir)
+        .into_iter()
         .find(|b| b.id == id)
         .ok_or_else(|| format!("Không có ảnh nền id {id}"))?;
 
     if let Ok(until) = failed_until_map().lock() {
-        if let Some(t) = until.get(bg.id) {
+        if let Some(t) = until.get(bg.id.as_str()) {
             if *t > Instant::now() {
                 return Err(
                     "Ảnh nền tạm thời không tải được (đang chờ thử lại).".to_string(),
@@ -281,7 +304,7 @@ pub async fn download_background(id: &str, dir: &Path) -> Result<PathBuf, String
         }
     }
 
-    let file_path = dir.join(bg.file);
+    let file_path = dir.join(&bg.file);
     if let Ok(local) = std::fs::read(&file_path) {
         if is_jpeg(&local) && local.len() <= MAX_IMAGE_BYTES {
             return Ok(file_path);
@@ -290,8 +313,15 @@ pub async fn download_background(id: &str, dir: &Path) -> Result<PathBuf, String
         let _ = std::fs::remove_file(&file_path);
     }
 
+    if bg.url.trim().is_empty() {
+        return Err(format!(
+            "Ảnh nền {} chưa có trên đĩa (theme tự thêm, không tải lại được từ mạng).",
+            bg.file
+        ));
+    }
+
     let client = reqwest::Client::new();
-    let result = download_one(&client, bg).await;
+    let result = download_one(&client, &bg.url).await;
     match result {
         Ok(bytes) => {
             if let Err(e) = std::fs::create_dir_all(dir) {
@@ -316,7 +346,7 @@ pub async fn download_background(id: &str, dir: &Path) -> Result<PathBuf, String
                     // Ảnh vừa lên đĩa: xóa cache theme (nếu lần render
                     // trước đã miss) để lần render sau thấy ảnh ngay,
                     // không cần restart bot.
-                    canvas::theme::invalidate_theme_photo_cache(bg.id);
+                    canvas::theme::invalidate_theme_photo_cache(&bg.id);
                     Ok(file_path)
                 }
                 Err(e) => {
@@ -333,7 +363,7 @@ pub async fn download_background(id: &str, dir: &Path) -> Result<PathBuf, String
         Err(e) => {
             if let Ok(mut map) = failed_until_map().lock() {
                 map.insert(
-                    bg.id.to_string(),
+                    bg.id.clone(),
                     Instant::now() + Duration::from_millis(FAILURE_RETRY_MS),
                 );
             }
@@ -344,8 +374,8 @@ pub async fn download_background(id: &str, dir: &Path) -> Result<PathBuf, String
 
 /// Tải nền cho 1 definition bất kỳ — chỉ dùng trong test (URL giả).
 #[cfg(test)]
-async fn download_background_for(bg: &ThemeBackground, dir: &Path) -> Result<PathBuf, String> {
-    let file_path = dir.join(bg.file);
+async fn download_background_for(bg: &ThemeBackgroundOwned, dir: &Path) -> Result<PathBuf, String> {
+    let file_path = dir.join(&bg.file);
     if let Ok(local) = std::fs::read(&file_path) {
         if is_jpeg(&local) && local.len() <= MAX_IMAGE_BYTES {
             return Ok(file_path);
@@ -353,7 +383,7 @@ async fn download_background_for(bg: &ThemeBackground, dir: &Path) -> Result<Pat
         let _ = std::fs::remove_file(&file_path);
     }
     let client = reqwest::Client::new();
-    let bytes = download_one(&client, bg).await?;
+    let bytes = download_one(&client, &bg.url).await?;
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Err(format!("Không thể lưu ảnh nền: {e}"));
     }
@@ -364,7 +394,7 @@ async fn download_background_for(bg: &ThemeBackground, dir: &Path) -> Result<Pat
         let _ = std::fs::remove_file(&tmp_path);
         return Err("Không thể lưu ảnh nền".to_string());
     }
-    canvas::theme::invalidate_theme_photo_cache(bg.id);
+    canvas::theme::invalidate_theme_photo_cache(&bg.id);
     Ok(file_path)
 }
 
@@ -421,10 +451,10 @@ pub async fn run_theme(ctx: &CmdCtx<'_>) -> CmdReply {
     // quá 2s vì ảnh.
     let mut handles = Vec::new();
     for bg in &current.backgrounds {
-        let path = dir.join(bg.file);
+        let path = dir.join(&bg.file);
         if !path.is_file() {
             let dir_clone = dir.clone();
-            let id = bg.id.to_string();
+            let id = bg.id.clone();
             handles.push(tokio::spawn(async move {
                 let _ = download_background(&id, &dir_clone).await;
             }));
@@ -439,14 +469,26 @@ pub async fn run_theme(ctx: &CmdCtx<'_>) -> CmdReply {
         let _ = tokio::time::timeout(Duration::from_millis(2000), wait).await;
     }
 
-    let spec = theme_spec(&current, &notice);
+    render_theme_gallery(ctx, &current, &notice).await
+}
+
+/// Vẽ thẻ gallery theme (dùng chung cho /theme và /add theme).
+async fn render_theme_gallery(
+    ctx: &CmdCtx<'_>,
+    current: &ThemeCurrent,
+    notice: &str,
+) -> CmdReply {
+    let spec = theme_spec(current, notice);
     // Render trên blocking pool (không chặn executor async).
     match super::syscmds::render_png_temp("theme", ctx.thread_id, spec).await {
         Ok(path) => {
             cleanup_later(path.clone());
-            CmdReply::Attachment { text: notice, file: path }
+            CmdReply::Attachment {
+                text: notice.to_string(),
+                file: path,
+            }
         }
-        Err(e) => CmdReply::Text(fallback_text(&notice, &current, &e)),
+        Err(e) => CmdReply::Text(fallback_text(notice, current, &e)),
     }
 }
 
@@ -461,13 +503,184 @@ fn fallback_text(notice: &str, current: &ThemeCurrent, _err: &str) -> String {
     }
 }
 
+// ── Lệnh /add theme ───────────────────────────────────────────────────────
+
+/// Hướng dẫn dùng /add theme.
+pub const ADD_THEME_USAGE: &str =
+    "Dùng: /add theme <tên> (reply vào ảnh) hoặc /add theme <tên> <link ảnh>.";
+
+const MAX_THEME_NAME_CHARS: usize = 32;
+
+/// Tách args sau subcommand "theme" thành (tên, url?). Token cuối là URL
+/// http(s) thì tách ra làm link ảnh, còn lại là tên (giữ nguyên khoảng
+/// trắng giữa các từ). Trả None khi không có tên.
+fn parse_add_theme_args(rest: &[String]) -> Option<(String, Option<String>)> {
+    if rest.is_empty() {
+        return None;
+    }
+    let mut tokens: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
+    let mut url = None;
+    if let Some(last) = tokens.last() {
+        let l = last.to_ascii_lowercase();
+        if l.starts_with("http://") || l.starts_with("https://") {
+            url = Some(tokens.pop().unwrap().to_string());
+        }
+    }
+    let name = tokens.join(" ").trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, url))
+}
+
+/// Lưu 1 theme tự thêm từ bytes ảnh gốc: chuẩn hóa JPEG (xem
+/// `canvas::theme::normalize_theme_image`) → ghi `theme/custom-<id>.jpg`
+/// (atom tmp+rename) → thêm vào overlay `custom.json` → chọn luôn làm nền
+/// chung → xóa cache ảnh. Trả (id, tên). Trùng tên cho phép (id duy nhất).
+pub fn add_theme_from_bytes(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(String, String), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(
+            "Hãy đặt tên cho theme, vd /add theme Biển đêm (reply vào ảnh).".to_string(),
+        );
+    }
+    if name.chars().count() > MAX_THEME_NAME_CHARS {
+        return Err(format!(
+            "Tên theme dài quá {MAX_THEME_NAME_CHARS} ký tự — đặt tên ngắn lại."
+        ));
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("Ảnh vượt quá 8MB.".to_string());
+    }
+    let jpeg = canvas::theme::normalize_theme_image(bytes)?;
+    let id = next_custom_id(dir);
+    let file = format!("custom-{id}.jpg");
+    let file_path = dir.join(&file);
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return Err(format!("Không thể lưu ảnh nền: {e}"));
+    }
+    let tmp_path = dir.join(format!(
+        "{}.{}.{}.tmp",
+        file,
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let save = (|| -> std::io::Result<()> {
+        std::fs::write(&tmp_path, &jpeg)?;
+        std::fs::rename(&tmp_path, &file_path)?;
+        Ok(())
+    })();
+    if let Err(e) = save {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Không thể lưu ảnh nền: {e}"));
+    }
+    let mut list = read_custom_backgrounds(dir);
+    list.push(ThemeBackgroundOwned {
+        id: id.clone(),
+        key: id.clone(),
+        name: name.to_string(),
+        file: file.clone(),
+        url: String::new(),
+    });
+    if let Err(e) = write_custom_backgrounds(dir, &list) {
+        // Overlay chưa ghi được: file ảnh đã lưu thành file mồ côi
+        // (không có entry nên không ai dùng) — báo lỗi để gọi lại.
+        return Err(e);
+    }
+    // Chọn luôn theme mới làm nền chung + xóa cache để render sau thấy ngay.
+    write_selection(dir, &id)?;
+    canvas::theme::invalidate_theme_photo_cache(&id);
+    Ok((id, name.to_string()))
+}
+
+/// Điểm vào của /add theme (role 2 do router kiểm tra trước).
+/// - `/add theme <tên>` + reply vào tin có ảnh → tải ảnh từ quote (oriUrl trước).
+/// - `/add theme <tên> <link ảnh>` → tải từ link.
+/// - Xong: lưu theme mới + tự chọn làm nền chung + trả thẻ gallery /theme.
+/// - Lỗi → 1 dòng text ngắn.
+pub async fn run_add_theme(ctx: &CmdCtx<'_>) -> CmdReply {
+    let dir = theme_dir();
+    let args = &ctx.args;
+    // args[0] phải là "theme" (subcommand) — router đã resolve alias
+    // "addtheme" → "add" nên args luôn bắt đầu bằng "theme".
+    if args.first().map(|a| a.to_lowercase()).as_deref() != Some("theme") {
+        return CmdReply::Text(format!("❌ {ADD_THEME_USAGE}"));
+    }
+    let Some((name, url_arg)) = parse_add_theme_args(&args[1..]) else {
+        return CmdReply::Text(format!("❌ {ADD_THEME_USAGE}"));
+    };
+
+    // Nguồn ảnh: link trong args trước, không thì ảnh của tin được reply.
+    let url: String = if let Some(u) = url_arg {
+        u
+    } else if let Some(u) = ctx.quoted.as_ref().and_then(|q| q.image.as_deref()) {
+        u.to_string()
+    } else {
+        return CmdReply::Text(
+            "❌ Hãy reply vào ảnh rồi gõ `/add theme <tên>`, hoặc gõ `/add theme <tên> <link ảnh>`."
+                .to_string(),
+        );
+    };
+
+    // Tải ảnh (URL quote Zalo có hạn nên tải ngay lúc gọi lệnh).
+    let client = reqwest::Client::new();
+    let tmp = match crate::newcmds::download_to_temp(
+        &client,
+        &url,
+        "addtheme",
+        MAX_IMAGE_BYTES as u64,
+        None,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            if e.contains("404") {
+                return CmdReply::Text(
+                    "❌ Ảnh đã hết hạn, gửi lại ảnh rồi reply.".to_string(),
+                );
+            }
+            return CmdReply::Text(format!("❌ Không tải được ảnh: {e}"));
+        }
+    };
+    let bytes = match std::fs::read(&tmp) {
+        Ok(b) => b,
+        Err(e) => return CmdReply::Text(format!("❌ Không đọc được ảnh đã tải: {e}")),
+    };
+    let _ = std::fs::remove_file(&tmp);
+
+    match add_theme_from_bytes(&dir, &name, &bytes) {
+        Ok((id, name)) => {
+            let current = ThemeCurrent::from_selected(&id);
+            let notice = format!("✅ Đã thêm {name} làm nền #{id}.");
+            render_theme_gallery(ctx, &current, &notice).await
+        }
+        Err(e) => CmdReply::Text(format!("❌ {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     // Chỉ dùng trong test (import ở top-level sẽ bị warning unused khi
     // build không kèm test).
-    use canvas::theme::{SELECTION_FILE_NAME, iso_from_unix, resolve_stored_selection};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use canvas::theme::{
+        BACKGROUNDS, SELECTION_FILE_NAME, iso_from_unix, resolve_stored_selection,
+    };
+    use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
+
+    /// Khóa serialize các test chạm trạng thái theme toàn cục
+    /// (`THEME_DIR` env + `all_backgrounds()`): test trong cùng binary
+    /// chạy song song, không khóa thì test này đổi env trong lúc test
+    /// kia đọc overlay sẽ ra kết quả sai ngẫu nhiên (đã fail 4 test).
+    static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -484,6 +697,13 @@ mod tests {
     }
 
     fn ctx_for_test(args: Vec<String>) -> CmdCtx<'static> {
+        ctx_for_test_with_fields(args, crate::EventFields::default())
+    }
+
+    fn ctx_for_test_with_fields(
+        args: Vec<String>,
+        fields: crate::EventFields,
+    ) -> CmdCtx<'static> {
         let config = Box::leak(Box::new(config::Config::default()));
         let thread_store = Box::leak(Box::new(store::ThreadStore {
             store: store::Store::new_json("/tmp/theme-test-store.json"),
@@ -497,7 +717,7 @@ mod tests {
             thread_store,
             None,
             std::time::Instant::now(),
-            crate::EventFields::default(),
+            fields,
         )
     }
 
@@ -505,6 +725,7 @@ mod tests {
 
     #[test]
     fn chon_anh_theo_id_key_file() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         assert_eq!(normalize_selection("1", "random").as_deref(), Some("1"));
         assert_eq!(normalize_selection("2", "random").as_deref(), Some("2"));
         assert_eq!(normalize_selection("3", "random").as_deref(), Some("3"));
@@ -523,6 +744,7 @@ mod tests {
 
     #[test]
     fn random_va_tu_dong_nghia() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         for w in ["random", "rand", "ngau-nhien", "ngẫu nhiên", "reset", "default", "RANDOM", "Reset"] {
             assert_eq!(
                 normalize_selection(w, "2").as_deref(),
@@ -534,6 +756,7 @@ mod tests {
 
     #[test]
     fn next_quay_vong_va_tu_dong_nghia() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         assert_eq!(normalize_selection("next", "1").as_deref(), Some("2"));
         assert_eq!(normalize_selection("next", "2").as_deref(), Some("3"));
         assert_eq!(normalize_selection("next", "3").as_deref(), Some("1"));
@@ -550,6 +773,7 @@ mod tests {
 
     #[test]
     fn lua_chon_sai_tra_none() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         for w in ["", "9", "0", "xyz", "mau-do", "blue", "4"] {
             assert_eq!(normalize_selection(w, "random"), None, "từ {w:?} phải sai");
         }
@@ -559,31 +783,33 @@ mod tests {
 
     #[test]
     fn resolve_chi_manual_moi_khoa() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         assert_eq!(
-            resolve_stored_selection(&json!({"selected": "2", "mode": "manual"})),
+            resolve_stored_selection(&json!({"selected": "2", "mode": "manual"}), &theme_dir()),
             "2"
         );
         // mode random → random dù selected là số.
         assert_eq!(
-            resolve_stored_selection(&json!({"selected": "2", "mode": "random"})),
+            resolve_stored_selection(&json!({"selected": "2", "mode": "random"}), &theme_dir()),
             "random"
         );
         // Không có mode (lựa chọn cũ) → nâng cấp về random.
         assert_eq!(
-            resolve_stored_selection(&json!({"selected": "2"})),
+            resolve_stored_selection(&json!({"selected": "2"}), &theme_dir()),
             "random"
         );
         // manual nhưng id không tồn tại → random.
         assert_eq!(
-            resolve_stored_selection(&json!({"selected": "9", "mode": "manual"})),
+            resolve_stored_selection(&json!({"selected": "9", "mode": "manual"}), &theme_dir()),
             "random"
         );
         // Không có selected → random.
-        assert_eq!(resolve_stored_selection(&json!({})), "random");
+        assert_eq!(resolve_stored_selection(&json!({}), &theme_dir()), "random");
     }
 
     #[test]
     fn doc_ghi_selection_vong_tron() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let dir = fresh_theme_dir();
         // Chưa có file → random.
         assert_eq!(read_selection(&dir), "random");
@@ -614,6 +840,7 @@ mod tests {
 
     #[test]
     fn set_selection_sai_bao_dung_cau_js() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let dir = fresh_theme_dir();
         let err = set_selection(&dir, "mau-xanh").unwrap_err();
         assert_eq!(
@@ -629,6 +856,7 @@ mod tests {
 
     #[test]
     fn build_text_dung_tung_dong_js() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let dir = fresh_theme_dir();
         set_selection(&dir, "2").unwrap();
         let cur = get_current(&dir);
@@ -654,6 +882,7 @@ mod tests {
 
     #[test]
     fn build_text_khi_random() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let cur = ThemeCurrent::from_selected("random");
         let text = build_theme_text(&cur);
         assert!(text.contains("Nền hiện tại: Ngẫu nhiên · Aurora Mix"));
@@ -663,6 +892,7 @@ mod tests {
 
     #[test]
     fn theme_spec_dung_shape_js() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let cur = ThemeCurrent::from_selected("3");
         let spec = theme_spec(&cur, "✅ Đã chọn Aurora Muse 03 làm nền chung cho tất cả Canvas.");
         assert_eq!(spec["type"], "theme");
@@ -683,6 +913,7 @@ mod tests {
 
     #[test]
     fn is_jpeg_chi_nhan_ff_d8_ff() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         assert!(is_jpeg(&[0xff, 0xd8, 0xff, 0xe0, 0x00]));
         assert!(!is_jpeg(&[0x89, 0x50, 0x4e, 0x47])); // PNG
         assert!(!is_jpeg(&[0xff, 0xd8])); // quá ngắn
@@ -691,6 +922,7 @@ mod tests {
 
     #[test]
     fn iso_utc_dung_moc_biet() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         assert_eq!(iso_from_unix(0), "1970-01-01T00:00:00.000Z");
         // 1764003600 = 2025-11-25 00:00 +07 = 2025-11-24 17:00 UTC.
         assert_eq!(iso_from_unix(1_764_003_600), "2025-11-24T17:00:00.000Z");
@@ -701,6 +933,7 @@ mod tests {
 
     #[tokio::test]
     async fn download_dung_file_local_hop_le() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let dir = fresh_theme_dir();
         // File JPEG hợp lệ có sẵn → trả đường dẫn, không tải.
         let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0];
@@ -716,13 +949,14 @@ mod tests {
 
     #[tokio::test]
     async fn download_loi_nhanh_voi_url_khong_toi_duoc() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let dir = fresh_theme_dir();
-        let fake = ThemeBackground {
-            id: "x",
-            key: "x",
-            name: "Fake",
-            file: "fake.jpg",
-            url: "http://127.0.0.1:9/khong-co.jpg",
+        let fake = ThemeBackgroundOwned {
+            id: "x".to_string(),
+            key: "x".to_string(),
+            name: "Fake".to_string(),
+            file: "fake.jpg".to_string(),
+            url: "http://127.0.0.1:9/khong-co.jpg".to_string(),
         };
         let err = download_background_for(&fake, &dir)
             .await
@@ -735,15 +969,16 @@ mod tests {
 
     #[tokio::test]
     async fn download_file_local_hong_bi_xoa_roi_tai_lai() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let dir = fresh_theme_dir();
         // File local không phải JPEG → bị xóa, rồi tải lại (URL giả → lỗi).
         std::fs::write(dir.join("fake.jpg"), b"khong phai jpeg").unwrap();
-        let fake = ThemeBackground {
-            id: "x",
-            key: "x",
-            name: "Fake",
-            file: "fake.jpg",
-            url: "http://127.0.0.1:9/khong-co.jpg",
+        let fake = ThemeBackgroundOwned {
+            id: "x".to_string(),
+            key: "x".to_string(),
+            name: "Fake".to_string(),
+            file: "fake.jpg".to_string(),
+            url: "http://127.0.0.1:9/khong-co.jpg".to_string(),
         };
         assert!(download_background_for(&fake, &dir).await.is_err());
         assert!(!dir.join("fake.jpg").exists(), "file hỏng phải bị xóa");
@@ -754,6 +989,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_theme_gallery_va_chon_anh() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let dir = fresh_theme_dir();
         std::env::set_var("THEME_DIR", dir.to_str().unwrap());
         // Đặt sẵn 3 ảnh JPEG giả hợp lệ để renderer có ảnh thật.
@@ -819,6 +1055,214 @@ mod tests {
             _ => panic!("theme sai phải trả Text"),
         }
 
+        std::env::remove_var("THEME_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── /add theme ──
+
+    #[test]
+    fn parse_add_theme_args_tach_ten_va_url() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Tên thường.
+        assert_eq!(
+            parse_add_theme_args(&s(&["Biển", "đêm"])),
+            Some(("Biển đêm".to_string(), None))
+        );
+        // URL cuối tách ra, tên giữ khoảng trắng.
+        assert_eq!(
+            parse_add_theme_args(&s(&["Biển", "đêm", "https://x.test/a.png"])),
+            Some(("Biển đêm".to_string(), Some("https://x.test/a.png".to_string())))
+        );
+        // Chỉ có URL, không có tên → lỗi.
+        assert_eq!(
+            parse_add_theme_args(&s(&["https://x.test/a.png"])),
+            None
+        );
+        // Rỗng → lỗi.
+        assert_eq!(parse_add_theme_args(&s(&[])), None);
+    }
+
+    /// Render 1 PNG gallery làm ảnh nguồn cho test (ảnh thật từ renderer).
+    async fn gallery_png_bytes() -> Vec<u8> {
+        let ctx = ctx_for_test(vec![]);
+        let reply = run_theme(&ctx).await;
+        match reply {
+            CmdReply::Attachment { file, .. } => {
+                let bytes = std::fs::read(&file).expect("đọc png gallery");
+                let _ = std::fs::remove_file(&file);
+                bytes
+            }
+            _ => panic!("gallery phải trả Attachment"),
+        }
+    }
+
+    /// Phục vụ 1 lần GET rồi trả bytes — dùng trong test /add theme qua link.
+    fn serve_once(bytes: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+        });
+        format!("http://127.0.0.1:{port}/anh.png")
+    }
+
+    #[tokio::test]
+    async fn add_theme_from_bytes_luu_va_tu_chon() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let dir = fresh_theme_dir();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
+        let png = gallery_png_bytes().await;
+
+        // Thêm lần 1 → id "4", file JPEG thật, tự chọn làm nền chung.
+        let (id, name) = add_theme_from_bytes(&dir, "Biển đêm", &png)
+            .expect("thêm theme lần 1");
+        assert_eq!(id, "4");
+        assert_eq!(name, "Biển đêm");
+        let jpg = std::fs::read(dir.join("custom-4.jpg")).expect("file custom-4.jpg");
+        assert_eq!(&jpg[0..3], &[0xff, 0xd8, 0xff], "file lưu phải là JPEG");
+        assert_eq!(read_selection(&dir), "4", "phải tự chọn theme mới");
+        let list = read_custom_backgrounds(&dir);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Biển đêm");
+        assert_eq!(list[0].file, "custom-4.jpg");
+        // Thư viện + normalize đều thấy id custom.
+        assert_eq!(normalize_selection("4", "random").as_deref(), Some("4"));
+        assert_eq!(get_backgrounds().len(), 4);
+
+        // Thêm lần 2 → id "5" (không đè lên "4").
+        let (id2, _) = add_theme_from_bytes(&dir, "Biển đêm", &png)
+            .expect("thêm theme lần 2 (trùng tên cho phép)");
+        assert_eq!(id2, "5");
+        assert_eq!(read_selection(&dir), "5");
+
+        // Lỗi: tên rỗng, tên quá dài, bytes rác, ảnh quá 8MB.
+        assert!(add_theme_from_bytes(&dir, "   ", &png).is_err());
+        assert!(add_theme_from_bytes(&dir, &"x".repeat(33), &png).is_err());
+        assert!(add_theme_from_bytes(&dir, "Rác", b"khong-phai-anh").is_err());
+        let big = vec![0u8; MAX_IMAGE_BYTES + 1];
+        assert!(add_theme_from_bytes(&dir, "To", &big).is_err());
+
+        std::env::remove_var("THEME_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_add_theme_loi_khong_co_anh_va_thieu_ten() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let dir = fresh_theme_dir();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
+        // Có tên nhưng không reply ảnh, không có link → lỗi 1 dòng.
+        let ctx = ctx_for_test(vec!["theme".into(), "Biển".into(), "đêm".into()]);
+        match run_add_theme(&ctx).await {
+            CmdReply::Text(t) => assert!(t.contains("Hãy reply vào ảnh"), "got: {t}"),
+            _ => panic!("phải trả Text lỗi"),
+        }
+        // Không có tên → hướng dẫn dùng.
+        let ctx = ctx_for_test(vec!["theme".into()]);
+        match run_add_theme(&ctx).await {
+            CmdReply::Text(t) => assert!(t.contains("Dùng: /add theme"), "got: {t}"),
+            _ => panic!("phải trả Text hướng dẫn"),
+        }
+        // Subcommand sai → hướng dẫn dùng.
+        let ctx = ctx_for_test(vec!["khac".into(), "Biển".into()]);
+        match run_add_theme(&ctx).await {
+            CmdReply::Text(t) => assert!(t.contains("Dùng: /add theme"), "got: {t}"),
+            _ => panic!("phải trả Text hướng dẫn"),
+        }
+        std::env::remove_var("THEME_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_add_theme_loi_url_khong_toi_duoc() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let dir = fresh_theme_dir();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
+        let ctx = ctx_for_test(vec![
+            "theme".into(),
+            "Biển".into(),
+            "http://127.0.0.1:9/khong-co.png".into(),
+        ]);
+        match run_add_theme(&ctx).await {
+            CmdReply::Text(t) => assert!(t.contains("Không tải được ảnh"), "got: {t}"),
+            _ => panic!("phải trả Text lỗi tải"),
+        }
+        assert!(!dir.join("custom-4.jpg").exists(), "lỗi tải thì không lưu gì");
+        std::env::remove_var("THEME_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_add_theme_qua_link_va_reply_anh() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let dir = fresh_theme_dir();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
+        let png = gallery_png_bytes().await;
+
+        // Đường link trong args.
+        let url = serve_once(png.clone());
+        let ctx = ctx_for_test(vec![
+            "theme".into(),
+            "Biển".into(),
+            "đêm".into(),
+            url,
+        ]);
+        match run_add_theme(&ctx).await {
+            CmdReply::Attachment { text, file } => {
+                assert_eq!(text, "✅ Đã thêm Biển đêm làm nền #4.");
+                assert!(file.exists());
+                let _ = std::fs::remove_file(&file);
+            }
+            other => panic!("qua link phải trả Attachment gallery"),
+        }
+        assert_eq!(read_selection(&dir), "4");
+        assert!(dir.join("custom-4.jpg").is_file());
+
+        // Đường reply vào ảnh (quote.image).
+        let url2 = serve_once(png);
+        let mut fields = crate::EventFields::default();
+        fields.quoted = Some(crate::QuotedMedia {
+            image: Some(url2),
+            ..Default::default()
+        });
+        let ctx = ctx_for_test_with_fields(vec!["theme".into(), "Núi".into()], fields);
+        match run_add_theme(&ctx).await {
+            CmdReply::Attachment { text, file } => {
+                assert_eq!(text, "✅ Đã thêm Núi làm nền #5.");
+                let _ = std::fs::remove_file(&file);
+            }
+            other => panic!("qua reply phải trả Attachment gallery"),
+        }
+        assert_eq!(read_selection(&dir), "5");
+        assert!(dir.join("custom-5.jpg").is_file());
+
+        std::env::remove_var("THEME_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_background_custom_thieu_file_bao_loi_nhanh() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let dir = fresh_theme_dir();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
+        let png = gallery_png_bytes().await;
+        add_theme_from_bytes(&dir, "Biển đêm", &png).expect("thêm theme");
+        // Xóa file ảnh: theme tự thêm không có URL nên không tải lại được.
+        std::fs::remove_file(dir.join("custom-4.jpg")).unwrap();
+        let err = download_background("4", &dir).await.unwrap_err();
+        assert!(err.contains("không tải lại được"), "got: {err}");
         std::env::remove_var("THEME_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }

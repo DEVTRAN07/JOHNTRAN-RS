@@ -5176,6 +5176,21 @@ fn render_welcome_card(spec: &Value) -> Pixmap {
 // ---------------------------------------------------------------------------
 
 /// Gallery /theme — JS renderThemeSettings (H = S(594)).
+/// Chiều cao thẻ gallery theme theo số nền (lưới 3 cột): 3 nền → 594px
+/// (test `theme_gallery_renders_750x594` khóa); mỗi hàng thêm +373px.
+fn theme_gallery_height(bg_count: usize) -> u32 {
+    let rows = bg_count.div_ceil(3).max(1);
+    let card_h = s(360.0);
+    let gap = s(13.0);
+    let card_y0 = s(22.0) + s(86.0) + s(14.0);
+    (card_y0
+        + rows as f32 * card_h
+        + (rows as f32 - 1.0) * gap
+        + s(14.0)
+        + s(76.0)
+        + s(22.0)) as u32
+}
+
 /// Spec: { type:"theme", current: 1|2|3 (tùy chọn; vắng thì đọc
 ///   theme/selection.json), notice? }. current = null → "random".
 fn render_theme_settings(spec: &Value) -> Pixmap {
@@ -5183,7 +5198,14 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
     let mut pal = aurora_palette();
     let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
-    let h = s(594.0) as u32;
+    // Lưới 3 cột, xuống hàng khi quá 3 nền (theme tự thêm làm thư viện
+    // dài ra) — chiều cao tính theo số hàng (xem `theme_gallery_height`).
+    let bgs = all_backgrounds();
+    let rows = bgs.len().div_ceil(3).max(1);
+    let card_h = s(360.0);
+    let gap = s(13.0);
+    let card_y0 = s(22.0) + s(86.0) + s(14.0);
+    let h = theme_gallery_height(bgs.len());
     let mut pm = new_pixmap(w, h);
     paint_aurora_background(&mut pm, w, h);
     let text = pal.ink;
@@ -5250,19 +5272,19 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
         &tc.accent,
     );
 
-    // 3 thẻ ảnh.
-    let gap = s(13.0);
+    // Thẻ ảnh: lưới 3 cột (số hàng `rows` tính ở đầu hàm).
     let card_w = (w as f32 - 2.0 * margin - 2.0 * gap) / 3.0;
-    let card_h = s(360.0);
-    let card_y = header_y + header_h + s(14.0);
     let seed = render_seed();
-    for (i, bg) in BACKGROUNDS.iter().enumerate() {
-        let x = margin + i as f32 * (card_w + gap);
-        let is_sel = selected.as_deref() == Some(bg.id);
+    for (i, bg) in bgs.iter().enumerate() {
+        let col = (i % 3) as f32;
+        let row = (i / 3) as f32;
+        let x = margin + col * (card_w + gap);
+        let card_y = card_y0 + row * (card_h + gap);
+        let is_sel = selected.as_deref() == Some(bg.id.as_str());
         panel_aurora(&mut pm, x, card_y, card_w, card_h, s(12.0), None);
         // Thumbnail: ảnh thật nếu có trên đĩa, không thì gradient + chữ chờ.
         let thumb_h = card_h - s(86.0);
-        let photo = load_theme_photo(bg.id);
+        let photo = load_theme_photo(&bg.id);
         match photo {
             Some(img) => {
                 let resized = image::imageops::resize(
@@ -5338,7 +5360,7 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
         draw_text_centered(
             &mut pm,
             &fonts,
-            bg.id,
+            &bg.id,
             x + s(10.0) + s(17.0),
             card_y + s(10.0) + s(19.0),
             s(13.0),
@@ -5385,13 +5407,20 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
     }
 
     // Footer: hướng dẫn chọn nền.
-    let footer_y = card_y + card_h + s(14.0);
+    let footer_y = card_y0 + rows as f32 * card_h + (rows as f32 - 1.0) * gap + s(14.0);
     let footer_h = h as f32 - footer_y - s(22.0);
     panel_aurora(&mut pm, margin, footer_y, w as f32 - 2.0 * margin, footer_h, s(12.0), None);
+    let chon_nen = format!(
+        "CHỌN NỀN: {}",
+        bgs.iter()
+            .map(|b| format!("/theme {}", b.id))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    );
     draw_text(
         &mut pm,
         &fonts,
-        "CHỌN NỀN: /theme 1 · /theme 2 · /theme 3",
+        &chon_nen,
         margin + s(16.0),
         footer_y + s(24.0),
         s(10.0),
@@ -9020,6 +9049,18 @@ mod tests {
         });
         let png = dispatch(&spec).expect("add-word-result");
         assert_eq!(png_size(&png), (750, 230));
+    }
+
+    #[test]
+    fn theme_gallery_height_theo_so_nen() {
+        // 0–3 nền: 1 hàng → 594px (khóa với test render trên).
+        assert_eq!(theme_gallery_height(0), 594);
+        assert_eq!(theme_gallery_height(1), 594);
+        assert_eq!(theme_gallery_height(3), 594);
+        // 4–6 nền: 2 hàng → 967px; 7–9 nền: 3 hàng → 1340px.
+        assert_eq!(theme_gallery_height(4), 967);
+        assert_eq!(theme_gallery_height(6), 967);
+        assert_eq!(theme_gallery_height(7), 1340);
     }
 
     #[test]
