@@ -2928,6 +2928,9 @@ async fn load_group_settings(
 
 struct SettingsCache {
     map: Mutex<HashMap<String, (GroupSettings, Instant)>>,
+    /// Một loader cho mỗi nhóm: burst đầu tiên không phát nhiều GET trùng
+    /// lên JSON/Supabase khi tất cả event cùng gặp cache miss.
+    load_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     global_prefix: String,
 }
 
@@ -2935,6 +2938,7 @@ impl SettingsCache {
     fn new(global_prefix: String) -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
+            load_locks: Mutex::new(HashMap::new()),
             global_prefix,
         }
     }
@@ -2948,6 +2952,31 @@ impl SettingsCache {
                 }
             }
         }
+
+        // Coalesce các lần cache miss cùng nhóm; nhóm khác vẫn nạp song song.
+        let load_lock = {
+            let mut locks = self.load_locks.lock().unwrap();
+            if locks.len() > 4096 {
+                // Bỏ lock không còn waiter/holder để map không tăng vô hạn.
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
+            locks
+                .entry(thread_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _load_guard = load_lock.lock().await;
+
+        // Double-check sau khi lấy lock: event trước có thể vừa nạp xong.
+        {
+            let map = self.map.lock().unwrap();
+            if let Some((s, at)) = map.get(thread_id) {
+                if at.elapsed() < SETTINGS_TTL {
+                    return s.clone();
+                }
+            }
+        }
+
         let fresh = load_group_settings(router, thread_id, &self.global_prefix).await;
         self.map
             .lock()
