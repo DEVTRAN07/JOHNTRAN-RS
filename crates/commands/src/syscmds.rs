@@ -2575,6 +2575,11 @@ mod tests {
                 last_ms: Some(25.0),
                 count: Some(12),
             }),
+            final_response_by_command: vec![CmdLatency {
+                command: "scl".to_string(),
+                p95_ms: 1_800.0,
+                avg_ms: 1_200.0,
+            }],
             uptime_minutes: 42,
             ..Default::default()
         };
@@ -2587,10 +2592,16 @@ mod tests {
         assert_eq!(spec["topCommands"][0][0].as_str(), Some("menu"));
         assert_eq!(spec["topCommands"][0][1].as_u64(), Some(5));
         assert_eq!(spec["latency"]["p95Ms"].as_f64(), Some(90.0));
+        assert_eq!(
+            spec["finalResponseByCommand"][0]["p95Ms"].as_f64(),
+            Some(1_800.0)
+        );
         assert_eq!(spec["uptime"].as_str(), Some("42 phút"));
         let text = build_stats_text(&snap);
         assert!(text.contains("1. menu: 5 lần"));
         assert!(text.contains("Nhạc: 3 tìm kiếm / 2 tải"));
+        assert!(text.contains("KẾT QUẢ CUỐI ĐÃ GỬI XONG"));
+        assert!(text.contains("scl: P95 1.800 ms"));
         assert!(!text.contains("Chưa có dữ liệu"));
     }
 
