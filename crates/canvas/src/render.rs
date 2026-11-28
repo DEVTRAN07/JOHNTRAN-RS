@@ -2003,7 +2003,14 @@ fn menu_header_big(
 }
 
 /// Tiêu đề mục kiểu demo 2: vạch dọc cyan + "DANH MỤC <TÊN>".
-fn menu_section_title(pm: &mut Pixmap, fonts: &Fonts, title: &str, pad: f32, y: f32) -> f32 {
+fn menu_section_title(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    title: &str,
+    pad: f32,
+    y: f32,
+    color: &Rgba,
+) -> f32 {
     fill_rounded_rect(
         pm,
         pad,
@@ -2021,7 +2028,7 @@ fn menu_section_title(pm: &mut Pixmap, fonts: &Fonts, title: &str, pad: f32, y: 
         y + s(13.0),
         s(12.0),
         true,
-        &Rgba::from_hex("#f4f9ff", 1.0),
+        color,
     );
     y + s(26.0)
 }
@@ -2057,7 +2064,7 @@ fn menu_header_welcome(
         y + s(62.0),
         s(11.0),
         true,
-        &Rgba::from_hex("#2f5b66", 0.9),
+        &st.mute,
     );
     y + s(74.0)
 }
@@ -2091,7 +2098,7 @@ fn menu_header_pastel(
         y + s(56.0),
         s(11.0),
         true,
-        &Rgba::from_hex("#7a7f8a", 1.0),
+        &st.mute,
     );
     y + s(68.0)
 }
@@ -2683,7 +2690,17 @@ fn menu_layout_starry(
 /// Điểm vào chung cho menu style 2–6 (style 1 đã xử lý ở render_menu_grid).
 fn render_menu_styled(spec: &Value, sid: u8) -> Pixmap {
     let fonts = Fonts::load();
-    let st = crate::menu_style::menu_style(sid);
+    let mut st = crate::menu_style::menu_style(sid);
+    // Màu chữ ngẫu nhiên mỗi lần render (user chốt 08:41: random ở ALL
+    // style): nền tối → bảng màu sáng; nền sáng (style 4/5, dark=false)
+    // → bảng màu tối riêng để đọc được trên nền sáng.
+    let tc = if st.dark {
+        random_text_colors(render_seed())
+    } else {
+        random_text_colors_dark(render_seed())
+    };
+    st.ink = tc.primary;
+    st.mute = tc.secondary;
     let w = WIDTH;
     let h = (w as f32 * 900.0 / 1280.0).round() as u32;
     let mut pm = new_pixmap(w, h);
@@ -2703,7 +2720,7 @@ fn render_menu_styled(spec: &Value, sid: u8) -> Pixmap {
             // lệnh riêng lẻ); demo không có thanh footer dưới cùng.
             let mut y = s(18.0);
             y = menu_header_big(&mut pm, &fonts, spec, &st, pad, y);
-            y = menu_section_title(&mut pm, &fonts, "10 DANH MỤC CHỨC NĂNG", pad, y);
+            y = menu_section_title(&mut pm, &fonts, "10 DANH MỤC CHỨC NĂNG", pad, y, &st.ink);
             menu_layout_hud_folders(&mut pm, &fonts, &tiles, &st, pad, y);
             draw_text(
                 &mut pm,
@@ -2763,7 +2780,8 @@ fn render_tb(spec: &Value) -> Pixmap {
 /// chế độ Anti-Link cho nhóm!".
 fn render_tb_rtf(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let h = 320u32;
     let mut pm = new_pixmap(w, h);
@@ -2871,7 +2889,8 @@ fn render_tb_rtf(spec: &Value) -> Pixmap {
 /// Giữ tag @Tên + JOHNTRAN-RS như bản 21:43 (quy tắc chung của bot).
 fn render_tb_capsule(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let h = 120u32;
     let mut pm = new_pixmap(w, h);
@@ -3178,7 +3197,8 @@ fn draw_toggle(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, enabled: bool) {
 
 fn render_anti_panel(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let text = pal.ink;
     let muted = pal.mute;
@@ -4092,7 +4112,8 @@ fn render_search_grid(spec: &Value) -> Pixmap {
 /// đầu file); text caption kèm theo vẫn giữ đủ emoji.
 fn render_stk_categories(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let cats = get_arr(spec, "categories");
     let cols = 3usize;
@@ -4299,7 +4320,8 @@ fn render_stk_categories(spec: &Value) -> Pixmap {
 /// (không bịa ảnh minh họa).
 fn render_stk_category(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let frames = get_arr(spec, "frames");
     let per_page = 20usize;

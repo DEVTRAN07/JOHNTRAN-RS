@@ -407,6 +407,19 @@ async fn send_reply(
     reply: Reply,
 ) -> (bool, Option<(i64, i64)>) {
     let send_started = Instant::now();
+    // Chữ riêng random màu (user chốt 08:41: random ở ALL text riêng —
+    // port tập trung kiểu wrapApi của JS): mọi text đứng riêng đều thử
+    // gửi styled (màu Zalo ngẫu nhiên 1-4) trước; arm StyledText dưới
+    // đây fallback text thường khi Zalo từ chối nên tin vẫn tới nơi.
+    // Caption kèm ảnh KHÔNG đụng (arm Attachment giữ text thuần).
+    let reply = match reply {
+        Reply::Text(msg) => Reply::StyledText {
+            text: msg,
+            mentions: vec![],
+        },
+        Reply::TextWithMentions { text, mentions } => Reply::StyledText { text, mentions },
+        other => other,
+    };
     // Context chi tiết cho log latency + [send-attach]: tên người gửi đã
     // có trong job, tên nhóm resolve cache-only (anti đã seed từ tin nhắn
     // — xem `seed_group_info` trong `enforce_anti`). Miss → fallback ID số.
@@ -425,32 +438,12 @@ async fn send_reply(
     let log_content = commands::syscmds::log_snippet(&job.text_trim);
     let (send_ok, sent_ids) = match reply {
         Reply::None => (true, None),
-        Reply::Text(msg) => {
-            let r = tokio::time::timeout(
-                Duration::from_secs(30),
-                api_timed(
-                    "sendMessage",
-                    bot.send_message_track(&job.thread_id, &msg, job.is_group),
-                ),
-            )
-            .await;
-            match r {
-                Ok(Ok(ids)) => (true, Some(ids)),
-                Ok(Err(e)) => {
-                    println!("[send] lỗi: {e}");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    (false, None)
-                }
-                Err(_) => {
-                    println!("[send] lỗi: gửi text quá 30 giây");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    (false, None)
-                }
-            }
+        // Không tới được: Text/TextWithMentions đã map sang StyledText ở
+        // trên (giữ arm để match exhaustive — compiler không suy ra được).
+        Reply::Text(_) | Reply::TextWithMentions { .. } => {
+            unreachable!("text rieng da map sang StyledText")
         }
-        // Chữ riêng chưa hoà vào card (fallback text khi render card lỗi):
+        // Chữ riêng (mọi text đứng riêng, không chỉ fallback render lỗi):
         // gửi qua textProperties với 1 màu Zalo ngẫu nhiên (1-4). Hình dạng
         // textProperties chưa verify live — Zalo từ chối thì fallback sang
         // gửi text thường ngay trong arm này, tin vẫn tới nơi (chỉ không
@@ -502,36 +495,7 @@ async fn send_reply(
                 }
             }
         }
-        Reply::TextWithMentions { text, mentions } => {
-            let r = tokio::time::timeout(
-                Duration::from_secs(30),
-                api_timed(
-                    "sendMessageWithMentions",
-                    bot.send_message_with_mentions_track(
-                        &job.thread_id,
-                        &text,
-                        &mentions,
-                        job.is_group,
-                    ),
-                ),
-            )
-            .await;
-            match r {
-                Ok(Ok(ids)) => (true, Some(ids)),
-                Ok(Err(e)) => {
-                    println!("[send] lỗi: {e}");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    (false, None)
-                }
-                Err(_) => {
-                    println!("[send] lỗi: gửi text quá 30 giây");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    (false, None)
-                }
-            }
-        }
+
         Reply::Attachment { text, file } => {
             // File + caption đi cùng trong 1 tin nhắn (như Zalo JS),
             // không tách text riêng rồi mới gửi file.

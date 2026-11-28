@@ -205,6 +205,14 @@ pub const RANDOM_TEXT_COLORS: [&str; 7] = [
     "#65e8ff", "#a1d9ff", "#8dffe8", "#c3a5ff", "#ffaddd", "#82b7ff", "#e6f7ff",
 ];
 
+/// Bảng màu chữ TỐI cho màu chữ ngẫu nhiên trên nền sáng (menu style 4
+/// Frosted Glass Welcome + style 5 Pastel Neumorphic): tất cả đều đủ đậm
+/// để đọc được trên nền pastel/kính mờ sáng (user chốt 08:41: random ở
+/// ALL style, style nền sáng dùng bảng màu tối riêng).
+pub const RANDOM_TEXT_COLORS_DARK: [&str; 7] = [
+    "#1a56db", "#b91c1c", "#047857", "#6d28d9", "#b45309", "#0e7490", "#be185d",
+];
+
 /// 3 màu chữ ngẫu nhiên khác nhau cho 1 lần render: primary (chữ chính),
 /// secondary (chữ phụ/mờ), accent (tiêu đề/label accent).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -216,6 +224,17 @@ pub struct RandomTextColors {
 
 /// Chọn 3 màu khác nhau từ bảng `RANDOM_TEXT_COLORS` theo seed (xorshift64*).
 pub fn random_text_colors(seed: u64) -> RandomTextColors {
+    random_text_colors_from(&RANDOM_TEXT_COLORS, seed)
+}
+
+/// Chọn 3 màu khác nhau từ bảng `RANDOM_TEXT_COLORS_DARK` (nền sáng:
+/// menu style 4/5) theo seed (xorshift64*).
+pub fn random_text_colors_dark(seed: u64) -> RandomTextColors {
+    random_text_colors_from(&RANDOM_TEXT_COLORS_DARK, seed)
+}
+
+/// Chọn 3 màu khác nhau từ 1 bảng màu cho trước theo seed (xorshift64*).
+pub fn random_text_colors_from(palette: &[&str], seed: u64) -> RandomTextColors {
     let mut x = seed ^ 0x2545f4914f6cdd1d;
     let mut next = move || {
         x ^= x >> 12;
@@ -228,7 +247,7 @@ pub fn random_text_colors(seed: u64) -> RandomTextColors {
     let mut idx = [0usize; 3];
     for i in 0..3 {
         loop {
-            let c = (next() % RANDOM_TEXT_COLORS.len() as u64) as usize;
+            let c = (next() % palette.len() as u64) as usize;
             if !idx[..i].contains(&c) {
                 idx[i] = c;
                 break;
@@ -236,9 +255,9 @@ pub fn random_text_colors(seed: u64) -> RandomTextColors {
         }
     }
     RandomTextColors {
-        primary: Rgba::from_hex(RANDOM_TEXT_COLORS[idx[0]], 1.0),
-        secondary: Rgba::from_hex(RANDOM_TEXT_COLORS[idx[1]], 1.0),
-        accent: Rgba::from_hex(RANDOM_TEXT_COLORS[idx[2]], 1.0),
+        primary: Rgba::from_hex(palette[idx[0]], 1.0),
+        secondary: Rgba::from_hex(palette[idx[1]], 1.0),
+        accent: Rgba::from_hex(palette[idx[2]], 1.0),
     }
 }
 
@@ -1633,6 +1652,43 @@ mod tests {
         let mut distinct = std::collections::HashSet::new();
         for s in 0..50u64 {
             let t = random_text_colors(s);
+            distinct.insert((hex(t.primary), hex(t.secondary), hex(t.accent)));
+        }
+        assert!(
+            distinct.len() > 1,
+            "seed khác nhau phải cho bộ màu khác nhau"
+        );
+    }
+
+    /// Màu chữ random nền sáng: 3 màu khác nhau, đều nằm trong bảng tối
+    /// cho phép, cùng seed cho cùng bộ màu, khác seed cho bộ màu khác nhau.
+    /// Mọi màu trong bảng tối đều đủ đậm để đọc trên nền sáng.
+    #[test]
+    fn random_text_colors_dark_ba_mau_khac_nhau_trong_bang() {
+        let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+        let tc = random_text_colors_dark(12345);
+        let colors = [hex(tc.primary), hex(tc.secondary), hex(tc.accent)];
+        for c in &colors {
+            assert!(
+                RANDOM_TEXT_COLORS_DARK.contains(&c.as_str()),
+                "màu {c} phải nằm trong bảng tối cho phép"
+            );
+            // Độ sáng tương đối thấp: đọc được trên nền pastel/kính mờ sáng.
+            let (r, g, b) = (
+                u32::from_str_radix(&c[1..3], 16).unwrap(),
+                u32::from_str_radix(&c[3..5], 16).unwrap(),
+                u32::from_str_radix(&c[5..7], 16).unwrap(),
+            );
+            let lum = (r * 299 + g * 587 + b * 114) / 1000;
+            assert!(lum < 128, "màu {c} quá sáng cho nền sáng (lum {lum})");
+        }
+        assert_ne!(colors[0], colors[1], "primary khác secondary");
+        assert_ne!(colors[0], colors[2], "primary khác accent");
+        assert_ne!(colors[1], colors[2], "secondary khác accent");
+        assert_eq!(tc, random_text_colors_dark(12345));
+        let mut distinct = std::collections::HashSet::new();
+        for s in 0..50u64 {
+            let t = random_text_colors_dark(s);
             distinct.insert((hex(t.primary), hex(t.secondary), hex(t.accent)));
         }
         assert!(

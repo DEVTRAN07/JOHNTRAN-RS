@@ -24,7 +24,8 @@ use tiny_skia::Pixmap;
 use crate::render::{menu_pixmap, pixmap_to_rgba_image, tb_pixmap};
 use crate::theme::{
     Clip, Fonts, Rgba, aurora_palette, blend_image_clipped, draw_text, draw_text_max,
-    encode_png, fill_round_rect, new_pixmap, paint_aurora_background, stroke_round_rect,
+    encode_png, fill_round_rect, new_pixmap, paint_aurora_background, render_seed,
+    stroke_round_rect,
 };
 
 /// Kích thước thẻ picker (1280 rộng; cao 1216 để đủ chỗ cho thumbnail
@@ -207,7 +208,8 @@ fn draw_menu_tile(
     y: f32,
     selected: bool,
 ) {
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
     let w = 384.0;
     let h = 330.0;
     fill_round_rect(pm, x, y, w, h, 16.0, hex("#0d2036", 0.92));
@@ -251,7 +253,8 @@ fn draw_menu_tile(
 
 /// Vẽ 1 ô mẫu tb trong picker: thumbnail thật + số + tên + mô tả + badge.
 fn draw_tb_tile(pm: &mut Pixmap, fonts: &Fonts, id: u8, x: f32, y: f32, selected: bool) {
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
     let w = 592.0;
     let h = 270.0;
     fill_round_rect(pm, x, y, w, h, 16.0, hex("#0d2036", 0.92));
@@ -296,7 +299,8 @@ fn draw_tb_tile(pm: &mut Pixmap, fonts: &Fonts, id: u8, x: f32, y: f32, selected
 ///    "notice": "..." }` — số ngoài khoảng → về mặc định (1 / 2).
 pub fn render_style_picker(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
-    let pal = aurora_palette();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
     let w = PICKER_WIDTH;
     let h = PICKER_HEIGHT;
     let mut pm = new_pixmap(w, h);
