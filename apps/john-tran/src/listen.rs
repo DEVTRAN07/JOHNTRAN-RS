@@ -104,11 +104,10 @@ const FAST_ACK_DELAY: Duration = Duration::from_millis(250);
 const FAST_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Giới hạn số handler lệnh chạy đồng thời trên toàn bot để bảo vệ CPU/RAM
 /// và pool kết nối; khi đầy bot trả thông báo bận ngay, không xếp hàng vô hạn.
-const MAX_CONCURRENT_COMMANDS: usize = 64;
-/// Số Job tối đa đang chờ trong queue của mỗi nhóm.
-const THREAD_QUEUE_CAPACITY: usize = 128;
-/// Queue riêng cho tin thường/nước game; consumer đơn giữ nguyên thứ tự.
-const THREAD_PLAIN_QUEUE_CAPACITY: usize = 64;
+const MAX_CONCURRENT_COMMANDS: usize = commands::metrics::RUNTIME_COMMAND_SLOTS;
+/// Giới hạn queue theo nhóm; constants dùng chung với telemetry /jobs.
+const THREAD_QUEUE_CAPACITY: usize = commands::metrics::RUNTIME_THREAD_QUEUE_CAPACITY;
+const THREAD_PLAIN_QUEUE_CAPACITY: usize = commands::metrics::RUNTIME_PLAIN_QUEUE_CAPACITY;
 /// Nhật ký chat ghi trên worker blocking riêng, không chặn vòng nhận WebSocket.
 const CHAT_LOG_QUEUE_CAPACITY: usize = 2048;
 /// Tối đa một thông báo quá tải cho mỗi nhóm trong khoảng thời gian này.
@@ -120,6 +119,39 @@ fn command_slots() -> Arc<Semaphore> {
     COMMAND_SLOTS
         .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)))
         .clone()
+}
+
+/// Giữ đúng số slot đang chạy cho /jobs; permit tự nhả khi task kết thúc
+/// hoặc bị cancel, nên bộ đếm không bị kẹt khi handler gặp lỗi.
+struct TrackedCommandPermit(tokio::sync::OwnedSemaphorePermit);
+
+impl TrackedCommandPermit {
+    fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        shared_metrics().runtime_slot_acquired();
+        Self(permit)
+    }
+}
+
+impl Drop for TrackedCommandPermit {
+    fn drop(&mut self) {
+        shared_metrics().runtime_slot_released();
+    }
+}
+
+/// Đếm số worker nhóm đang tồn tại; Drop chạy cả khi receiver task đóng.
+struct GroupWorkerMetricsGuard;
+
+impl GroupWorkerMetricsGuard {
+    fn new() -> Self {
+        shared_metrics().runtime_group_worker_started();
+        Self
+    }
+}
+
+impl Drop for GroupWorkerMetricsGuard {
+    fn drop(&mut self) {
+        shared_metrics().runtime_group_worker_stopped();
+    }
 }
 
 /// Chặn thông báo quá tải lặp liên tục khi một nhóm flood hàng đợi.
@@ -1510,7 +1542,7 @@ async fn process_plain_job(
     // Dùng chung 64 slot với lệnh có prefix: giới hạn cả game/render
     // plain trên toàn bot, không để nhiều nhóm cùng dồn CPU/RAM.
     let _plain_permit = match command_slots().try_acquire_owned() {
-        Ok(permit) => permit,
+        Ok(permit) => TrackedCommandPermit::new(permit),
         Err(_) => {
             let name = job
                 .text_trim
@@ -1731,6 +1763,7 @@ fn spawn_thread_worker(
         let plain_settings = settings.clone();
         tokio::spawn(async move {
             while let Some((job, job_prefix)) = plain_rx.recv().await {
+                shared_metrics().runtime_job_dequeued();
                 plain_busy_worker.store(true, Ordering::Release);
                 process_plain_job(
                     &plain_router,
@@ -1745,7 +1778,9 @@ fn spawn_thread_worker(
             }
         });
 
+        let _worker_metrics_guard = GroupWorkerMetricsGuard::new();
         while let Some(mut job) = rx.recv().await {
+            shared_metrics().runtime_job_dequeued();
             // Ghi dấu lúc lấy ra khỏi hàng đợi (log latency tách queue_ms).
             job.dequeued_at = Instant::now();
             if prefix_loaded_at.elapsed() > SETTINGS_TTL {
@@ -1802,7 +1837,7 @@ fn spawn_thread_worker(
                     // ngay, không bỏ tin trong im lặng và không giữ queue tăng mãi.
                     let command_permit = if may_reply {
                         match command_slots().try_acquire_owned() {
-                            Ok(permit) => Some(permit),
+                            Ok(permit) => Some(TrackedCommandPermit::new(permit)),
                             Err(_) => {
                                 let started = Instant::now();
                                 let message = format!(
@@ -2094,7 +2129,7 @@ fn spawn_thread_worker(
                 // Chọn nhạc bằng số/next sau /scl chạy riêng để không chặn
                 // game; vẫn dùng semaphore chung và ACK sớm nếu tải/convert lâu.
                 let permit = match command_slots().try_acquire_owned() {
-                    Ok(permit) => permit,
+                    Ok(permit) => TrackedCommandPermit::new(permit),
                     Err(_) => {
                         let router2 = router.clone();
                         let bot2 = bot.clone();
@@ -2294,10 +2329,12 @@ fn spawn_thread_worker(
                 }
                 // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận
                 // lệnh có prefix, không phải chờ game hoặc nav xử lý xong.
+                shared_metrics().runtime_job_enqueued();
                 match plain_tx.try_send((job, prefix.clone())) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full((rejected, _)))
                     | Err(mpsc::error::TrySendError::Closed((rejected, _))) => {
+                        shared_metrics().runtime_job_dequeued();
                         tracing::warn!(
                             target: "latency",
                             thread = %rejected.thread_id,
@@ -2356,6 +2393,9 @@ fn enqueue_job(
     last_seen.insert(thread_id.clone(), Instant::now());
     let settings = settings.clone();
     let fallback_prefix = fallback_prefix.to_string();
+    // Tăng trước try_send để receiver có thể dequeue ngay mà bộ đếm
+    // không bị âm; nhánh Full/Closed bên dưới hoàn lại đúng một đơn vị.
+    shared_metrics().runtime_job_enqueued();
     if let Err(rejected) = enqueue_on_thread(workers, thread_id.clone(), job, || {
         spawn_thread_worker(
             router.clone(),
@@ -2366,6 +2406,7 @@ fn enqueue_job(
             fallback_prefix.clone(),
         )
     }) {
+        shared_metrics().runtime_job_dequeued();
         tracing::warn!(
             target: "latency",
             thread = %thread_id,
