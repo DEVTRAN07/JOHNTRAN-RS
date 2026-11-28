@@ -1917,21 +1917,6 @@ fn spawn_thread_worker(
                         .next()
                         .unwrap_or("")
                         .to_string();
-                    let ack_handle = if may_reply && cmd_word != "stk" {
-                        let ack_bot = bot2.clone();
-                        let ack_tid = job.thread_id.clone();
-                        let ack_is_group = job.is_group;
-                        Some(tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(550)).await;
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(5),
-                                ack_bot.send_message_track(&ack_tid, "⏳ Đang xử lý...", ack_is_group),
-                            )
-                            .await;
-                        }))
-                    } else {
-                        None
-                    };
                     let started = Instant::now();
                     // Chạy handler trong task riêng để việc gửi ACK không làm
                     // dừng xử lý lệnh. Lệnh hoàn tất trước 450ms không nhận ACK;
