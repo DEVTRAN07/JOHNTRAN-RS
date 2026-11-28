@@ -1897,45 +1897,55 @@ impl Router {
                 }
                 cmd_reply_to_reply(commands::syscmds::run_topchat(&ctx, &state).await)
             }
-            // /jobs — trạng thái hàng đợi tác vụ (role 1 = support trở
-            // lên, như JS `jobs.js` role 1). RAM thật qua
-            // `read_process_memory_mb`; cache thật qua
-            // `shared_metrics().cache_stats()` (listen.rs đẩy
-            // `MessageCacheClient::stats()` vào mỗi tick 30s — thẻ
-            // hiện "Tin nhắn: N/50000 entries" thay vì "Cache chưa có
-            // dữ liệu."). Lane/worker vẫn để trống: Rust chưa có
-            // job-queue/worker-pool tương đương JS nên thẻ/text in
-            // đúng các dòng "Chưa có tác vụ..." như JS khi queue trống.
+            // /jobs — role 1 (support trở lên). Snapshot dùng atomic
+            // counters của listener, tách hàng chờ lệnh có prefix khỏi
+            // FIFO tin thường/game; handler slots là pool concurrency chung.
             "jobs" => {
                 if !Self::is_support(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
                 let metrics = commands::metrics::shared_metrics();
-                let (active, pending, group_workers) = metrics.runtime_queue_stats();
-                let queue_capacity_per_group =
-                    (commands::metrics::RUNTIME_THREAD_QUEUE_CAPACITY
-                        + commands::metrics::RUNTIME_PLAIN_QUEUE_CAPACITY) as u64;
-                // Mỗi worker nhóm sở hữu 1 queue command + 1 FIFO plain/game.
-                // max_pending là tổng capacity của các queue hiện còn sống.
-                let max_pending = group_workers.saturating_mul(queue_capacity_per_group);
-                let listener_lane = commands::syscmds::LaneStat {
+                let (active, command_pending, plain_pending, group_workers) =
+                    metrics.runtime_queue_stats();
+                let command_capacity = group_workers
+                    .saturating_mul(commands::metrics::RUNTIME_THREAD_QUEUE_CAPACITY as u64);
+                let plain_capacity = group_workers
+                    .saturating_mul(commands::metrics::RUNTIME_PLAIN_QUEUE_CAPACITY as u64);
+                let total_pending = command_pending.saturating_add(plain_pending);
+                let total_capacity = command_capacity.saturating_add(plain_capacity);
+
+                // Queue capacity được tính theo số group worker hiện sống:
+                // mỗi nhóm sở hữu đúng một command queue và một plain/game FIFO.
+                let command_lane = commands::syscmds::LaneStat {
+                    pending: command_pending,
+                    max_pending: command_capacity,
+                    ..Default::default()
+                };
+                let plain_lane = commands::syscmds::LaneStat {
+                    pending: plain_pending,
+                    max_pending: plain_capacity,
+                    ..Default::default()
+                };
+                let handler_lane = commands::syscmds::LaneStat {
                     active,
-                    pending,
                     concurrency: commands::metrics::RUNTIME_COMMAND_SLOTS as u64,
-                    max_pending,
                     ..Default::default()
                 };
                 let handler_pool = commands::syscmds::WorkerPoolStat {
                     name: "handler-slots".to_string(),
                     busy: active,
                     workers: commands::metrics::RUNTIME_COMMAND_SLOTS as u64,
-                    pending,
-                    max_pending,
+                    pending: total_pending,
+                    max_pending: total_capacity,
                     failed: 0,
                 };
                 let snapshot = commands::syscmds::build_jobs_snapshot_with(
                     self.started_at.elapsed().as_secs() / 60,
-                    vec![("listener".to_string(), listener_lane)],
+                    vec![
+                        ("command".to_string(), command_lane),
+                        ("plain/game".to_string(), plain_lane),
+                        ("handler-slots".to_string(), handler_lane),
+                    ],
                     vec![handler_pool],
                     metrics.cache_stats(),
                     commands::syscmds::MediaCacheStat::default(),
