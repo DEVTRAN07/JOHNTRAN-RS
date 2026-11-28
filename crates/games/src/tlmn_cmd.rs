@@ -2197,7 +2197,7 @@ mod tests {
         assert_eq!(room.hand_count("u1"), 13);
         assert_eq!(room.hand_count("u2"), 13);
         assert!(room.start_countdown_at_ms.is_none());
-        if room.status == crate::tlmn::RoomStatus::Active {
+        if room.status == crate::tlmn::RoomStatus::Playing {
             assert!(out
                 .effects
                 .iter()
