@@ -1426,29 +1426,18 @@ pub struct JobsSnapshot {
     pub uptime_minutes: u64,
 }
 
-/// Dựng `JobsSnapshot` với số liệu thật hiện có trong Rust.
+/// Dựng `JobsSnapshot` khi gọi trực tiếp ngoài router.
 ///
-/// - RAM thật: `read_process_memory_mb` (`/proc/self/status` — RSS +
-///   VmData làm số gần nhất cho heap V8 của JS, xem hàm đó).
-/// - Lane/worker/cache/media: Rust CHƯA có job-queue/worker-pool tương
-///   đương JS (`core/jobQueue.stats()`, `workerPool.stats()`) nên để
-///   trống — thẻ/text in đúng các dòng "Chưa có tác vụ nào..." như JS
-///   khi queue trống. Dùng `build_jobs_snapshot_with` khi nguồn có.
-///
-/// Nguồn thật Wave 2 có thể điền qua `build_jobs_snapshot_with`:
-/// - Cache tin nhắn: `cache::MessageCacheClient::stats()` cho
-///   `CacheStat { name: "message-cache", size: entries, max: 0,
-///   hit_rate: "" }` (worker message-cache không có max/hit-rate —
-///   để `max` 0 và `hit_rate` "" thì text in "0 entries · hit 0%",
-///   ghi rõ ở đó nếu cần).
-/// - Media: `media::cache::MediaCache::total_bytes()` chỉ có tổng số
-///   byte, KHÔNG có số file — `media.local_files` vẫn 0 cho tới khi
-///   `MediaCache` có API đếm file; đừng bịa số file từ byte.
-/// - Lane "listen" (số worker nhóm đang chạy): `serve()` trong listen.rs
-///   giữ map worker theo nhóm — Wave 2 có thể đưa `workers.len()` làm
-///   `LaneStat { active, concurrency: active, ..Default::default() }`;
-///   hàng đợi của worker là `mpsc::unbounded_channel` nên không đọc
-///   được độ dài chờ từ phía sender — đừng bịa `pending`.
+/// - RAM: đọc từ `/proc/self/status` (RSS + VmData; VmData không phải
+///   heap allocator chính xác như V8, chỉ là số gần đúng).
+/// - Router cung cấp lane `listener` bằng atomic counters từ listen.rs:
+///   số handler đang giữ slot, số job đang chờ trong bounded queues và
+///   số worker nhóm còn sống. Queue capacity tối đa tính từ số worker
+///   nhóm hiện có × (128 command + 64 plain/game).
+/// - Các counters không lưu nhãn từng job, thời gian chờ/chạy trung bình,
+///   lỗi/retry theo lane; những trường đó giữ 0/empty, không suy diễn.
+/// - Cache message lấy từ Metrics snapshot. Worker cache không đo hit/miss;
+///   media cache chưa có số file/upload nên MediaCacheStat vẫn mặc định.
 pub fn build_jobs_snapshot(uptime_minutes: u64) -> JobsSnapshot {
     build_jobs_snapshot_with(
         uptime_minutes,
