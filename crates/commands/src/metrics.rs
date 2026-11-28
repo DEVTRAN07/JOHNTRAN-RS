@@ -131,6 +131,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
+/// Listener bounded queue/handler limits shared with `/jobs` telemetry.
+pub const RUNTIME_COMMAND_SLOTS: usize = 64;
+pub const RUNTIME_THREAD_QUEUE_CAPACITY: usize = 128;
+pub const RUNTIME_PLAIN_QUEUE_CAPACITY: usize = 64;
+
 /// Instance `Metrics` dùng chung cả tiến trình (bot chỉ có 1 tiến trình):
 /// listen.rs ghi số liệu vào đây, arm `"stats"` của router đọc từ đây.
 /// Router KHÔNG tạo `Metrics` riêng — 2 instance sẽ tách số liệu làm đôi
