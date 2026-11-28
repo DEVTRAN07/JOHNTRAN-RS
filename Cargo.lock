@@ -405,7 +405,6 @@ dependencies = [
  "store",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
  "zalo",
 ]
 
@@ -3148,7 +3147,7 @@ dependencies = [
 [[package]]
 name = "zalo-rs"
 version = "0.1.0"
-source = "git+https://github.com/DEVTRAN07/Zalo-rs?rev=fbd51d97ec80be41249cea79f96c736d8bb42cbe#fbd51d97ec80be41249cea79f96c736d8bb42cbe"
+source = "git+https://github.com/DEVTRAN07/Zalo-rs?rev=9aeb6839795beaf00e2abadcec79b25a6919b323#9aeb6839795beaf00e2abadcec79b25a6919b323"
 dependencies = [
  "aes",
  "aes-gcm",
