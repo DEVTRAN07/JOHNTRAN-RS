@@ -102,6 +102,8 @@ const FAST_ACK_TIMEOUT: Duration = Duration::from_millis(450);
 const MAX_CONCURRENT_COMMANDS: usize = 64;
 /// Số Job tối đa đang chờ trong queue của mỗi nhóm.
 const THREAD_QUEUE_CAPACITY: usize = 128;
+/// Queue riêng cho tin thường/nước game; consumer đơn giữ nguyên thứ tự.
+const THREAD_PLAIN_QUEUE_CAPACITY: usize = 64;
 /// Tối đa một thông báo quá tải cho mỗi nhóm trong khoảng thời gian này.
 const QUEUE_OVERLOAD_NOTICE_INTERVAL: Duration = Duration::from_secs(1);
 static COMMAND_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -1305,6 +1307,86 @@ fn is_music_nav(text: &str) -> bool {
 
 }
 
+/// Xử lý tin thường/nước game trong consumer tuần tự riêng.
+/// Nhờ vậy nước đi vẫn đúng thứ tự nhưng không giữ worker nhận lệnh có prefix.
+async fn process_plain_job(
+    router: &Arc<Router>,
+    bot: &Arc<ZaloBot>,
+    panel: &Arc<panel::PanelState>,
+    settings: &Arc<SettingsCache>,
+    prefix: &str,
+    job: Job,
+) {
+    shared_metrics().record_listener_stage(
+        "dispatch",
+        job.received.elapsed().as_secs_f64() * 1000.0,
+    );
+    let reply = router
+        .handle_plain_message(
+            &job.thread_id,
+            job.is_group,
+            &job.uid_from,
+            &job.text_trim,
+            &job.event_fields,
+        )
+        .await;
+    // Lưới an toàn: prefix riêng/toàn cục vừa đổi → thử lại đường lệnh.
+    let reply = if matches!(reply, Reply::None) && looks_like_prefixed(&job.text_trim) {
+        let started = Instant::now();
+        let reply = router
+            .handle_command(
+                &job.thread_id,
+                job.is_group,
+                &job.uid_from,
+                &job.text_trim,
+                &job.event_fields,
+            )
+            .await;
+        if settings_changing_command(&job.text_trim, prefix) {
+            settings.invalidate(&job.thread_id);
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let name = job
+            .text_trim
+            .strip_prefix(prefix)
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        shared_metrics().record_command(&name, elapsed_ms);
+        panel.note_command(&name, elapsed_ms);
+        reply
+    } else {
+        reply
+    };
+    let reply = if job.is_group && !matches!(reply, Reply::None) {
+        let display_name = if let Some(ref name) = job.sender_name {
+            name.clone()
+        } else {
+            router.requester_name(&job.uid_from).await
+        };
+        tag_caller_reply(reply, &job.uid_from, &display_name)
+    } else {
+        reply
+    };
+    let name = job
+        .text_trim
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    shared_metrics().record_first_response_start(
+        &name,
+        job.received.elapsed().as_secs_f64() * 1000.0,
+    );
+    let _ = send_reply(bot, panel, router, &job, reply).await;
+    shared_metrics().record_first_response(
+        &name,
+        job.received.elapsed().as_secs_f64() * 1000.0,
+    );
+}
+
 fn spawn_thread_worker(
     router: Arc<Router>,
     bot: Arc<ZaloBot>,
@@ -1328,6 +1410,29 @@ fn spawn_thread_worker(
             prefix = fallback_prefix.clone();
         }
         let mut prefix_loaded_at = Instant::now();
+
+        // Consumer tin thường chạy tách khỏi worker dispatch lệnh có prefix.
+        // Queue riêng vẫn là FIFO để nước đi Caro/Nối Từ/Sâm/Tiến Lên không đảo.
+        let (plain_tx, mut plain_rx) =
+            mpsc::channel::<(Job, String)>(THREAD_PLAIN_QUEUE_CAPACITY);
+        let plain_router = router.clone();
+        let plain_bot = bot.clone();
+        let plain_panel = panel.clone();
+        let plain_settings = settings.clone();
+        tokio::spawn(async move {
+            while let Some((job, job_prefix)) = plain_rx.recv().await {
+                process_plain_job(
+                    &plain_router,
+                    &plain_bot,
+                    &plain_panel,
+                    &plain_settings,
+                    &job_prefix,
+                    job,
+                )
+                .await;
+            }
+        });
+
         while let Some(mut job) = rx.recv().await {
             // Ghi dấu lúc lấy ra khỏi hàng đợi (log latency tách queue_ms).
             job.dequeued_at = Instant::now();
@@ -1687,58 +1792,21 @@ fn spawn_thread_worker(
                     );
                 });
             } else {
-                // Tin thường chạy nối tiếp trong worker: giữ thứ tự cho
-                // game (Caro/Nối Từ/Sâm/Tiến Lên) và điều hướng nhạc.
-                // Chặng "dispatch" như nhánh lệnh ở trên.
-                shared_metrics().record_listener_stage(
-                    "dispatch",
-                    job.received.elapsed().as_secs_f64() * 1000.0,
-                );
-                let reply = router
-                    .handle_plain_message(
-                        &job.thread_id,
-                        job.is_group,
-                        &job.uid_from,
-                        &job.text_trim,
-                        &job.event_fields,
-                    )
-                    .await;
-                // Lưới an toàn: prefix riêng/toàn cục vừa đổi → tin có
-                // prefix mới bị phân loại nhầm sang đường thường; thử lại
-                // đường lệnh khi text mở đầu bằng ký tự prefix.
-                let reply = if matches!(reply, Reply::None)
-                    && looks_like_prefixed(&job.text_trim)
-                {
-                    let reply = router
-                        .handle_command(
-                            &job.thread_id,
-                            job.is_group,
-                            &job.uid_from,
-                            &job.text_trim,
-                            &job.event_fields,
-                        )
-                        .await;
-                    if settings_changing_command(&job.text_trim, &prefix) {
-                        settings.invalidate(&job.thread_id);
+                // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận
+                // lệnh có prefix, không phải chờ game hoặc nav xử lý xong.
+                match plain_tx.try_send((job, prefix.clone())) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full((rejected, _)))
+                    | Err(mpsc::error::TrySendError::Closed((rejected, _))) => {
+                        tracing::warn!(
+                            target: "latency",
+                            thread = %rejected.thread_id,
+                            capacity = THREAD_PLAIN_QUEUE_CAPACITY,
+                            "plain-message queue full; reject newest job"
+                        );
+                        notify_queue_overload(&bot, rejected);
                     }
-                    reply
-                } else {
-                    reply
-                };
-                // Gắn tag @tên người gọi như đường lệnh (nước đi game
-                // bằng tin thường + lệnh đi qua lưới retry fallback cũng
-                // là câu trả lời của lệnh — trước đây đi thẳng không tag).
-                let reply = if job.is_group && !matches!(reply, Reply::None) {
-                    let display_name = if let Some(ref name) = job.sender_name {
-                        name.clone()
-                    } else {
-                        router.requester_name(&job.uid_from).await
-                    };
-                    tag_caller_reply(reply, &job.uid_from, &display_name)
-                } else {
-                    reply
-                };
-                let _ = send_reply(&bot, &panel, &router, &job, reply).await;
+                }
             }
         }
     });
