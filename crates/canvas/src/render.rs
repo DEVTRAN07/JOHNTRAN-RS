@@ -306,6 +306,11 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         // Thẻ xác nhận /add word — từ cấm vừa thêm + tổng số từ cấm.
         "add-word-result" | "add_word_result" => render_add_word_card(spec),
         "stk-get-result" | "stk_get_result" => render_stk_get_result(spec),
+        // Thẻ mã QR (/get qr) — nền Aurora + QR đen trên nền trắng
+        // vuông cân giữa + nội dung bên dưới (getqr.rs).
+        "get-qr" | "get_qr" => {
+            return crate::getqr::render_getqr_card(spec);
+        }
         // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
         // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
         "stk-categories" | "stk_categories" => render_stk_categories(spec),

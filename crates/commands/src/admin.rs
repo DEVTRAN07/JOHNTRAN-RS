@@ -2648,6 +2648,14 @@ mod cmd_events_admin_tests {
         assert_eq!(find_command("add").unwrap().role, 2);
         assert_eq!(find_command("add").unwrap().category, "Hệ thống");
         assert_eq!(find_command("add").unwrap().usage, "add word <từ> | add gif <url>");
+        // /get: tìm được, role 0 (subcommand qr cho mọi người; subcommand
+        // dis role 2 kiểm tra quyền trong handler), category "Tiện ích".
+        assert_eq!(find_command("get").unwrap().role, 0);
+        assert_eq!(find_command("get").unwrap().category, "Tiện ích");
+        assert_eq!(
+            find_command("get").unwrap().usage,
+            "get dis [số_lượng] | get qr <chữ/link>"
+        );
     }
 
     #[test]

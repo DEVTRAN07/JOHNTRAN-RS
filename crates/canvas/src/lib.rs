@@ -10,6 +10,7 @@
 // render_png() in-process (xem docs/ARCHITECTURE.md mục Hiệu năng).
 
 pub mod avatar_cache;
+pub mod getqr;
 pub mod menu_icons;
 pub mod menu_style;
 pub mod mybank;

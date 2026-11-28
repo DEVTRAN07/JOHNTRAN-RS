@@ -17,6 +17,7 @@ pub mod dict;
 pub mod eventcmds;
 pub mod fun;
 pub mod getdis;
+pub mod getqr;
 pub mod media;
 pub mod metrics;
 pub mod music;

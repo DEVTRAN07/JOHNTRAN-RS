@@ -2192,7 +2192,7 @@ impl Router {
                     .await;
             }
             // /get — lệnh nhóm: `dis` lấy khung Discord mới từ web Dis,
-            // `qr` tạo mã QR (arm `qr` do worker /get qr thêm khi merge).
+            // `qr` tạo mã QR.
             "get" => {
                 return self
                     .run_get(thread_id, is_group, uid_from, &args, &cfg)
@@ -4148,8 +4148,21 @@ impl Router {
                 }
                 self.run_get_dis(thread_id, uid_from, &args[1..]).await
             }
-            // Arm "qr" do worker /get qr thêm khi merge (coordinator gộp
-            // 2 worker: arm này đặt trước nhánh mặc định).
+            // Arm "qr" — tạo mã QR từ chữ/link (thẻ Canvas Aurora, role 0).
+            Some("qr") => {
+                let content = args[1..].join(" ");
+                match commands::getqr::getqr_validate(&content) {
+                    Ok(content) => {
+                        render_card_with_caption(
+                            &commands::getqr::getqr_spec(&content),
+                            commands::getqr::GETQR_CAPTION.to_string(),
+                            commands::getqr::GETQR_RENDER_FALLBACK.to_string(),
+                        )
+                        .await
+                    }
+                    Err(e) => Reply::Text(e),
+                }
+            }
             _ => Reply::Text(commands::getdis::get_usage("/")),
         }
     }
@@ -8030,6 +8043,15 @@ mod tests {
         // gif/pin/meme/afk.
         assert_eq!(command_cooldown_secs("mybank"), 2);
         assert_eq!(commands::mybank::mybank_spec()["type"], "mybank");
+    }
+
+    #[test]
+    fn get_qr_cooldown_2_giay_va_spec_dung() {
+        // /get qr render local (không gọi mạng) nên cooldown 2s như
+        // gif/pin/meme/afk/mybank.
+        assert_eq!(command_cooldown_secs("get"), 2);
+        assert_eq!(commands::getqr::getqr_spec("hello")["type"], "get-qr");
+        assert_eq!(commands::getqr::getqr_validate("").unwrap_err(), commands::getqr::GETQR_USAGE);
     }
 
     /// Router /ask với nhóm đã bật: thiếu câu hỏi → hướng dẫn; thiếu
