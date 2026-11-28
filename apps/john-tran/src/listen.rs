@@ -100,12 +100,92 @@ const FAST_ACK_TIMEOUT: Duration = Duration::from_millis(450);
 /// Giới hạn số handler lệnh chạy đồng thời trên toàn bot để bảo vệ CPU/RAM
 /// và pool kết nối; khi đầy bot trả thông báo bận ngay, không xếp hàng vô hạn.
 const MAX_CONCURRENT_COMMANDS: usize = 64;
+/// Số Job tối đa đang chờ trong queue của mỗi nhóm.
+const THREAD_QUEUE_CAPACITY: usize = 128;
+/// Tối đa một thông báo quá tải cho mỗi nhóm trong khoảng thời gian này.
+const QUEUE_OVERLOAD_NOTICE_INTERVAL: Duration = Duration::from_secs(1);
 static COMMAND_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static QUEUE_OVERLOAD_NOTICES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 fn command_slots() -> Arc<Semaphore> {
     COMMAND_SLOTS
         .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)))
         .clone()
+}
+
+/// Chặn thông báo quá tải lặp liên tục khi một nhóm flood hàng đợi.
+fn should_notify_queue_overload(thread_id: &str, now: Instant) -> bool {
+    let notices = QUEUE_OVERLOAD_NOTICES.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = notices.lock() else {
+        return false;
+    };
+    if guard
+        .get(thread_id)
+        .is_some_and(|last| now.duration_since(*last) < QUEUE_OVERLOAD_NOTICE_INTERVAL)
+    {
+        return false;
+    }
+    guard.insert(thread_id.to_string(), now);
+    if guard.len() > 4096 {
+        guard.retain(|_, at| now.duration_since(*at) < QUEUE_OVERLOAD_NOTICE_INTERVAL * 4);
+    }
+    true
+}
+
+/// Báo rõ Job bị từ chối khi queue đã đầy. Có throttle theo nhóm để
+/// flood không tạo hàng nghìn tác vụ gửi cảnh báo.
+fn notify_queue_overload(bot: &Arc<ZaloBot>, job: Job) {
+    if !should_notify_queue_overload(&job.thread_id, Instant::now()) {
+        return;
+    }
+    let bot = bot.clone();
+    tokio::spawn(async move {
+        let body = format!(
+            "⚠️ Hàng đợi nhóm đang đầy ({THREAD_QUEUE_CAPACITY} tin chờ). Tin nhắn này chưa được xử lý; vui lòng gửi lại sau."
+        );
+        let (message, mentions) = if job.is_group {
+            let name = job
+                .sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&job.uid_from);
+            let tag = format!("@{name}");
+            (
+                format!("{tag}\\nJOHNTRAN\\n{body}"),
+                vec![SendMention {
+                    uid: job.uid_from.clone(),
+                    pos: 0,
+                    len: tag.encode_utf16().count() as i64,
+                }],
+            )
+        } else {
+            (format!("JOHNTRAN\\n{body}"), Vec::new())
+        };
+        let send = if job.is_group {
+            bot.send_message_with_mentions_track(
+                &job.thread_id,
+                &message,
+                &mentions,
+                true,
+            )
+        } else {
+            bot.send_message_track(&job.thread_id, &message, false)
+        };
+        match tokio::time::timeout(FAST_ACK_TIMEOUT, send).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::debug!(
+                target: "latency",
+                thread = %job.thread_id,
+                "queue overload notice failed: {error}"
+            ),
+            Err(_) => tracing::debug!(
+                target: "latency",
+                thread = %job.thread_id,
+                "queue overload notice timeout"
+            ),
+        }
+    });
 }
 
 fn now_ms() -> u64 {
@@ -1228,8 +1308,8 @@ fn spawn_thread_worker(
     thread_id: String,
     settings: Arc<SettingsCache>,
     fallback_prefix: String,
-) -> mpsc::UnboundedSender<Job> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
+) -> mpsc::Sender<Job> {
+    let (tx, mut rx) = mpsc::channel::<Job>(THREAD_QUEUE_CAPACITY);
     tokio::spawn(async move {
         // Prefix riêng của nhóm (SettingsCache refresh tối đa 60s/lần).
         // Không dùng prefix toàn cục lúc khởi động nữa: nhóm đổi prefix
@@ -1662,35 +1742,36 @@ fn spawn_thread_worker(
 }
 
 fn enqueue_on_thread<J>(
-    workers: &mut HashMap<String, mpsc::UnboundedSender<J>>,
+    workers: &mut HashMap<String, mpsc::Sender<J>>,
     thread_id: String,
     job: J,
-    spawn: impl Fn() -> mpsc::UnboundedSender<J>,
-) {
+    spawn: impl Fn() -> mpsc::Sender<J>,
+) -> Result<(), J> {
     let mut job = job;
     if let Some(sender) = workers.get(&thread_id) {
-        match sender.send(job) {
-            Ok(()) => return,
-            Err(error) => {
+        match sender.try_send(job) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(returned)) => return Err(returned),
+            Err(mpsc::error::TrySendError::Closed(returned)) => {
                 workers.remove(&thread_id);
-                job = error.0;
+                job = returned;
             }
         }
     }
 
     let sender = spawn();
-    if let Err(error) = sender.send(job) {
-        let replacement = spawn();
-        if replacement.send(error.0).is_ok() {
-            workers.insert(thread_id, replacement);
+    match sender.try_send(job) {
+        Ok(()) => {
+            workers.insert(thread_id, sender);
+            Ok(())
         }
-    } else {
-        workers.insert(thread_id, sender);
+        Err(mpsc::error::TrySendError::Full(returned))
+        | Err(mpsc::error::TrySendError::Closed(returned)) => Err(returned),
     }
 }
 
 fn enqueue_job(
-    workers: &mut HashMap<String, mpsc::UnboundedSender<Job>>,
+    workers: &mut HashMap<String, mpsc::Sender<Job>>,
     last_seen: &mut HashMap<String, Instant>,
     job: Job,
     router: &Arc<Router>,
@@ -1703,7 +1784,7 @@ fn enqueue_job(
     last_seen.insert(thread_id.clone(), Instant::now());
     let settings = settings.clone();
     let fallback_prefix = fallback_prefix.to_string();
-    enqueue_on_thread(workers, thread_id.clone(), job, || {
+    if let Err(rejected) = enqueue_on_thread(workers, thread_id.clone(), job, || {
         spawn_thread_worker(
             router.clone(),
             bot.clone(),
@@ -1712,13 +1793,21 @@ fn enqueue_job(
             settings.clone(),
             fallback_prefix.clone(),
         )
-    });
+    }) {
+        tracing::warn!(
+            target: "latency",
+            thread = %thread_id,
+            capacity = THREAD_QUEUE_CAPACITY,
+            "thread queue full; reject newest job"
+        );
+        notify_queue_overload(bot, rejected);
+    }
 }
 
 /// Dọn worker của nhóm đã im lặng quá hạn: xóa khỏi map (drop Sender →
 /// kênh đóng → task worker kết thúc sau khi xử lý hết job đang chờ).
 fn prune_idle_workers(
-    workers: &mut HashMap<String, mpsc::UnboundedSender<Job>>,
+    workers: &mut HashMap<String, mpsc::Sender<Job>>,
     last_seen: &mut HashMap<String, Instant>,
     now: Instant,
 ) -> usize {
@@ -4290,7 +4379,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     // `TopchatHistorySync`): sống qua reconnect, reset khi sang ngày
     // mới — dùng chung cho mọi task ingestion `old_messages`.
     let topchat_history_sync = Arc::new(Mutex::new(TopchatHistorySync::default()));
-    let mut workers: HashMap<String, mpsc::UnboundedSender<Job>> = HashMap::new();
+    let mut workers: HashMap<String, mpsc::Sender<Job>> = HashMap::new();
     let mut last_seen: HashMap<String, Instant> = HashMap::new();
     let settings = Arc::new(SettingsCache::new(cfg.prefix.clone()));
     // Panel toggle anti/bot ghi thẳng store nên phải xóa cache thiết
@@ -5480,7 +5569,7 @@ mod tests {
         let spawn = {
             let completed = completed.clone();
             move || {
-                let (tx, mut rx) = mpsc::unbounded_channel::<TestJob>();
+                let (tx, mut rx) = mpsc::channel::<TestJob>(THREAD_QUEUE_CAPACITY);
                 let completed = completed.clone();
                 tokio::spawn(async move {
                     while let Some(job) = rx.recv().await {
@@ -5512,7 +5601,8 @@ mod tests {
                 done: None,
             },
             &spawn,
-        );
+        )
+        .expect("queue group-a còn chỗ");
         enqueue_on_thread(
             &mut workers,
             "group-a".to_string(),
@@ -5524,7 +5614,8 @@ mod tests {
                 done: Some(a_last_done),
             },
             &spawn,
-        );
+        )
+        .expect("queue group-a còn chỗ");
         enqueue_on_thread(
             &mut workers,
             "group-b".to_string(),
@@ -5536,7 +5627,8 @@ mod tests {
                 done: Some(b_done),
             },
             &spawn,
-        );
+        )
+        .expect("queue group-b còn chỗ");
 
         tokio::time::timeout(Duration::from_secs(2), a_started_rx)
             .await
