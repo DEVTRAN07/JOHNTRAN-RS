@@ -1528,10 +1528,9 @@ async fn process_plain_job(
             shared_metrics().record_first_response_start(&name, started_ms);
             let (send_ok, _) = send_reply(bot, panel, router, &job, reply).await;
             if send_ok {
-                shared_metrics().record_first_response(
-                    &name,
-                    job.received.elapsed().as_secs_f64() * 1000.0,
-                );
+                let elapsed_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+                shared_metrics().record_first_response(&name, elapsed_ms);
+                shared_metrics().record_final_response(&name, elapsed_ms);
             }
             return;
         }
@@ -1678,6 +1677,12 @@ async fn process_plain_job(
             );
         }
     }
+    if had_reply && send_ok {
+        shared_metrics().record_final_response(
+            &name,
+            job.received.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
 }
 
 fn spawn_thread_worker(
@@ -1812,10 +1817,10 @@ fn spawn_thread_worker(
                                 let (send_ok, _) =
                                     send_reply(&bot2, &panel2, &router2, &job, reply).await;
                                 if send_ok {
-                                    shared_metrics().record_first_response(
-                                        &cmd_word,
-                                        job.received.elapsed().as_secs_f64() * 1000.0,
-                                    );
+                                    let elapsed_ms =
+                                        job.received.elapsed().as_secs_f64() * 1000.0;
+                                    shared_metrics().record_first_response(&cmd_word, elapsed_ms);
+                                    shared_metrics().record_final_response(&cmd_word, elapsed_ms);
                                 }
                                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                                 shared_metrics().record_command(&cmd_word, elapsed_ms);
@@ -2019,6 +2024,12 @@ fn spawn_thread_worker(
                             );
                         }
                     }
+                    if had_reply && send_ok {
+                        shared_metrics().record_final_response(
+                            &name,
+                            job.received.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
                     let armed_recall = if let Some((mid, cid)) = sent_ids {
                         if let Some(secs) = recall_override {
                             if secs > 0 && mid > 0 && cid > 0 {
@@ -2105,10 +2116,9 @@ fn spawn_thread_worker(
                             let (send_ok, _) =
                                 send_reply(&bot2, &panel2, &router2, &job, reply).await;
                             if send_ok {
-                                shared_metrics().record_first_response(
-                                    &name,
-                                    job.received.elapsed().as_secs_f64() * 1000.0,
-                                );
+                                let elapsed_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+                                shared_metrics().record_first_response(&name, elapsed_ms);
+                                shared_metrics().record_final_response(&name, elapsed_ms);
                             }
                         });
                         continue;
@@ -2228,6 +2238,12 @@ fn spawn_thread_worker(
                                 job.received.elapsed().as_secs_f64() * 1000.0,
                             );
                         }
+                    }
+                    if had_reply && send_ok {
+                        shared_metrics().record_final_response(
+                            &name,
+                            job.received.elapsed().as_secs_f64() * 1000.0,
+                        );
                     }
                 });
             } else {
