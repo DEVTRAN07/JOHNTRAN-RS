@@ -11,9 +11,10 @@
   được nối trực tiếp vào handler Rust; giữ các binary tiện ích độc lập.
 - Đồng bộ README và ghi chú crate theo trạng thái thật: 73 lệnh registry,
   14 workspace members, queue/ACK listener, Anti, AutoSend, media và delmsg.
-- Nối `/jobs` với atomic telemetry của listener: slot đang bận, job
-  chờ ở bounded queues và số worker nhóm; bổ sung test cho bộ đếm và
-  cập nhật tài liệu về các trường telemetry chưa có (nhãn/timing từng job).
+- Nối `/jobs` với atomic telemetry của listener: slot đang bận, pending
+  tách riêng giữa command queue và plain/game FIFO, số worker nhóm; thẻ
+  hiển thị capacity đúng theo từng queue. Bổ sung regression tests cho
+  counter và cách định dạng capacity; nhãn/timing từng job vẫn chưa có.
 - Xóa task ACK phụ 550 ms không được hủy sau khi final reply đã gửi;
   giữ một đường ACK race ở mốc 250 ms để tránh tin tiến độ trùng và API call thừa.
 - ACK sớm không đồng nghĩa tác vụ media/AI hoàn tất dưới 1 giây.
