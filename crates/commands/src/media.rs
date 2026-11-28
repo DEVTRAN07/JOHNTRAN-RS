@@ -26,19 +26,14 @@
 //!     giới tính/sinh nhật/địa điểm luôn là "Không công khai" vì oEmbed
 //!     không trả các trường đó.
 //!
-//! Những gì router/listen cần bổ sung để các lệnh chạy đủ end-to-end
-//! (ngoài phạm vi file này):
-//!   - `QuotedMedia` (url video/ảnh/file của tin được reply) phải được rút
-//!     từ event thô (tương đương JS parseQuote) rồi truyền vào getlink /
-//!     getvd / getvoice. Khi chưa có, các lệnh đó trả đúng câu lỗi "hãy reply"
-//!     như JS.
-//!   - `MediaOutcome::Voice` (file AAC của getvoice) cần đường gửi voice
-//!     trong listen.rs (hiện Reply chỉ có Text/Attachment).
-//!   - `MediaOutcome::Card` (spec JSON của infofb) cần canvas render
-//!     thành ảnh rồi gửi (như status_spec).
-//!   - File tạm do các lệnh tạo ra: caller phải xóa sau khi gửi xong
-//!     (JS xóa trong finally sau khi send; ở đây file phải sống qua lúc
-//!     hàm trả về nên không tự xóa được).
+//! Tích hợp runtime hiện tại:
+//!   - listen.rs trích EventFields/QuotedMedia từ event Zalo; router truyền
+//!     quote vào getlink, getvd và getvoice.
+//!   - getvoice được map sang Reply::Voice; listener upload AAC và gửi
+//!     bằng API voice note thay vì gửi file đính kèm thông thường.
+//!   - infofb trả MediaOutcome::Card và router render bằng Canvas.
+//!   - File tạm được router hẹn dọn sau khi gửi; GIF nguồn được dọn sau
+//!     khi render xong thẻ động.
 
 use crate::QuotedMedia;
 use serde_json::{json, Value};
