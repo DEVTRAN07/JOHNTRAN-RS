@@ -481,12 +481,11 @@ impl PanelState {
         })
     }
 
-    /// Toàn bộ 64 lệnh theo nhóm menu — đọc từ COMMAND_REGISTRY
-    /// (không hardcode tay), quyền admin để thấy đủ 64 lệnh.
-    /// `collect_menu_groups` chỉ gom được 63 (lệnh "menu" không thuộc
-    /// nhóm nào, như JS trả null) — panel gom nốt lệnh chưa có nhóm
-    /// vào nhóm theo category của nó (vd "menu" → Tools) để đủ 64
-    /// lệnh như footer /menu.
+    /// Toàn bộ lệnh theo nhóm menu — đọc từ COMMAND_REGISTRY
+    /// (không hardcode tay), quyền admin để thấy đủ lệnh.
+    /// `collect_menu_groups` không gom "menu" (không thuộc nhóm nào,
+    /// như JS trả null) — panel cũng bỏ qua nó để tổng khớp với
+    /// footer /menu, thay vì gom vào Tools như trước.
     pub fn commands_json(&self) -> Value {
         let mut groups = commands::admin::collect_menu_groups(true, true);
         let grouped: std::collections::HashSet<&str> = groups
@@ -495,6 +494,13 @@ impl PanelState {
             .collect();
         for meta in commands::admin::COMMAND_REGISTRY {
             if grouped.contains(meta.name) {
+                continue;
+            }
+            // "menu" không thuộc nhóm nào (menu_group_for_command trả
+            // None) — nó LÀ menu, không phải lệnh trong menu; không gom
+            // vào Tools như trước (làm Tools thành 5, tổng panel lệch
+            // với /menu).
+            if meta.name == "menu" {
                 continue;
             }
             if !commands::admin::can_see(meta.role, true, true) {
@@ -1453,7 +1459,7 @@ impl PanelState {
 
     /// `GET /api/commands` — đúng shape panel cũ: danh sách phẳng
     /// `commands` (kèm `category` = tên nhóm) + `folders` (mỗi folder
-    /// kèm `count` + `commands`). Đọc từ `commands_json()` (64 lệnh).
+    /// kèm `count` + `commands`). Đọc từ `commands_json()`.
     pub fn commands_old_json(&self) -> Value {
         let v = self.commands_json();
         let total = v["total"].as_u64().unwrap_or(0);
@@ -2490,30 +2496,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lenh_du_64_theo_nhom_menu() {
+    async fn lenh_du_69_theo_nhom_menu() {
         let (st, path) = state_for_test("commands");
         let v = st.commands_json();
-        // 68 = 64 lệnh gốc + 4 lệnh mới (gif/pin/meme/afk, lên main 8d54f47f).
-        assert_eq!(v["total"], 68);
-        assert_eq!(commands::admin::COMMAND_REGISTRY.len(), 68);
-        // Tổng các nhóm cũng phải bằng 68 (lệnh "menu" được gom vào Tools).
+        // 69 = 70 lệnh registry trừ "menu" (không thuộc nhóm nào).
+        assert_eq!(v["total"], 69);
+        assert_eq!(commands::admin::COMMAND_REGISTRY.len(), 70);
+        // Tổng các nhóm cũng phải bằng 69 ("menu" không có trong danh
+        // sách lệnh của panel, giống /menu).
         let sum: usize = v["groups"]
             .as_array()
             .unwrap()
             .iter()
             .map(|g| g["count"].as_u64().unwrap_or(0) as usize)
             .sum();
-        assert_eq!(sum, 68);
-        let tools = v["groups"]
+        assert_eq!(sum, 69);
+        // "menu" không bị gom vào Tools như trước.
+        assert!(!v["groups"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|g| g["slug"] == "tools")
-            .unwrap();
-        assert!(tools["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
+            .flat_map(|g| g["commands"].as_array().unwrap().iter())
             .any(|c| c["name"] == "menu"));
         // Nhóm Anti phải có 24 lệnh (đúng menu thật của user).
         let anti = v["groups"]

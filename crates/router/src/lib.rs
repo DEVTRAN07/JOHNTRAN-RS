@@ -1134,14 +1134,14 @@ impl Router {
                     }
                 }
                 // Menu mới: lưới 10 thẻ danh mục kính mờ Aurora
-                // (core/canvas/menu.js) — nhóm + tổng 68 lệnh (64 gốc +
-                // gif/pin/meme/afk mới).
+                // (core/canvas/menu.js) — nhóm + tổng đếm từ registry thật.
                 let groups = menu_groups();
+                let total = menu_total();
                 match cmd_reply_to_reply(
                     commands::syscmds::run_menu(
                         &ctx,
                         Some(&groups),
-                        68,
+                        total,
                         &name,
                         &avatar_url,
                         &avatar_path,
@@ -6317,37 +6317,61 @@ fn render_music_page(p: &Pending) -> String {
     text
 }
 
-/// 10 nhóm menu + số lệnh — tổng 68 lệnh (64 gốc + gif/pin/meme/afk:
-/// Utility 6→7 nhờ /afk, Special 4→7 nhờ /gif, /pin, /meme);
-/// nhóm Test 0 lệnh nên không đưa vào). Thứ tự xếp theo
+/// 10 nhóm menu + số lệnh mỗi nhóm — đếm từ `collect_menu_groups`
+/// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
+/// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
+/// `c3e94d38^`), SPECIAL 8, BOT 7 (nhờ /style mới đăng ký),
+/// tổng 69 = 70 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
-/// LƯU Ý: logic fallback trong JS đếm được 63 lệnh / ADMIN 8 (lệnh
-/// `menu` không thuộc nhóm nào); menu thật trên Zalo hiển thị 64 /
-/// ADMIN 9 — giữ theo menu thật, không tự đổi.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
-    const COUNTS: &[(&str, &str, &str, u32)] = &[
-        ("Info", "info", "Thông tin tài khoản & hướng dẫn", 2),
-        ("Utility", "public", "Tiện ích dùng chung cho mọi người", 7),
-        ("Music", "music", "Tìm kiếm và nghe nhạc", 2),
-        ("Game", "game", "Trò chơi giải trí", 4),
-        ("Tools", "tools", "Tự động hóa tác vụ", 4),
-        ("Anti", "anti", "Bảo vệ nhóm và chống spam", 24),
-        ("Group", "manager", "Quản lý thành viên và tin nhắn", 3),
-        ("Admin", "admin", "Lệnh dành cho quản trị viên", 9),
-        ("Bot", "bot", "Theo dõi và điều khiển hoạt động bot", 6),
-        ("Special", "hidden", "Các lệnh đặc biệt, không hiển thị công khai", 7),
+    // Mô tả riêng của router cho từng nhóm (giữ nguyên wording cũ);
+    // số lượng lấy từ registry thật, không hardcode.
+    const DESCS: &[(&str, &str, &str)] = &[
+        ("Info", "info", "Thông tin tài khoản & hướng dẫn"),
+        ("Utility", "public", "Tiện ích dùng chung cho mọi người"),
+        ("Music", "music", "Tìm kiếm và nghe nhạc"),
+        ("Game", "game", "Trò chơi giải trí"),
+        ("Tools", "tools", "Tự động hóa tác vụ"),
+        ("Anti", "anti", "Bảo vệ nhóm và chống spam"),
+        ("Group", "manager", "Quản lý thành viên và tin nhắn"),
+        ("Admin", "admin", "Lệnh dành cho quản trị viên"),
+        ("Bot", "bot", "Theo dõi và điều khiển hoạt động bot"),
+        ("Special", "hidden", "Các lệnh đặc biệt, không hiển thị công khai"),
     ];
-    let mut groups: Vec<commands::syscmds::MenuGroup> = COUNTS
+    let counts = commands::admin::collect_menu_groups(true, false);
+    let mut groups: Vec<commands::syscmds::MenuGroup> = DESCS
         .iter()
-        .map(|(name, slug, desc, count)| commands::syscmds::MenuGroup {
-            name: name.to_string(),
-            usage: format!("{count} lệnh"),
-            category: desc.to_string(),
-            slug: slug.to_string(),
+        .map(|(name, slug, desc)| {
+            let count = counts
+                .iter()
+                .find(|gc| gc.group.slug == *slug)
+                .map(|gc| gc.count)
+                .unwrap_or(0);
+            commands::syscmds::MenuGroup {
+                name: name.to_string(),
+                usage: format!("{count} lệnh"),
+                category: desc.to_string(),
+                slug: slug.to_string(),
+            }
         })
         .collect();
     commands::syscmds::sort_menu_groups(&mut groups);
     groups
+}
+
+/// Tổng số lệnh trên menu (tổng các nhóm) — dùng thay số 68 cứng.
+fn menu_total() -> usize {
+    menu_groups()
+        .iter()
+        .map(|g| {
+            g.usage
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0)
+        })
+        .sum()
 }
 
 /// Tra tin nhắn gần đây qua worker cache (binary `message-cache`,
@@ -6863,7 +6887,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_68_lenh_dung_thu_tu() {
+    fn menu_groups_du_69_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -6876,7 +6900,24 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 68);
+        assert_eq!(total, 69);
+        let by_slug = |slug: &str| {
+            groups
+                .iter()
+                .find(|g| g.slug == slug)
+                .map(|g| {
+                    g.usage
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0)
+        };
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 7 (có /style), SPECIAL 8.
+        assert_eq!(by_slug("admin"), 8);
+        assert_eq!(by_slug("bot"), 7);
+        assert_eq!(by_slug("hidden"), 8);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(
             slugs,

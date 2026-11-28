@@ -630,17 +630,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_lenh_cu_tra_du_68() {
+    async fn api_lenh_cu_tra_du_69() {
         let st = state_for_test("");
         let r = handle_request("GET", "/panel/api/commands", "", None, &[], &st)
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&r.body).unwrap();
-        // 68 = 64 lệnh gốc + 4 lệnh mới (gif/pin/meme/afk).
-        assert_eq!(v["total"], 68);
+        // 69 = 70 lệnh registry trừ "menu" (không thuộc nhóm nào).
+        assert_eq!(v["total"], 69);
         let cmds = v["commands"].as_array().unwrap();
-        assert_eq!(cmds.len(), 68);
-        assert!(cmds.iter().any(|c| c["name"] == "menu"));
+        assert_eq!(cmds.len(), 69);
+        // "menu" không thuộc nhóm nào nên không có trong danh sách.
+        assert!(!cmds.iter().any(|c| c["name"] == "menu"));
         assert!(cmds.iter().any(|c| c["name"] == "gif"));
         assert!(!cmds[0]["category"].as_str().unwrap_or("").is_empty());
         assert!(v["folderCount"].as_u64().unwrap() > 0);
@@ -649,10 +650,10 @@ mod tests {
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&r.body).unwrap();
-        assert_eq!(v["total"], 68);
+        assert_eq!(v["total"], 69);
         assert_eq!(
             v["ready"].as_u64().unwrap() + v["blocked"].as_u64().unwrap(),
-            68
+            69
         );
     }
 
