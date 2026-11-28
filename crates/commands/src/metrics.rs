@@ -81,8 +81,9 @@
 //! - `Metrics` có MỘT instance dùng chung cả tiến trình:
 //!   `shared_metrics()` (xem cuối file). listen.rs đã ghi vào đó
 //!   (`record_message` mỗi tin qua dedup, `record_command` +
-//!   `record_first_response[_start]` + chặng `dispatch`/`ingest` ở
-//!   cuối xử lý lệnh trong worker). Router KHÔNG tạo `Metrics` riêng
+//!   `record_first_response[_start]` cho ACK/reply đầu +
+//!   `record_final_response` cho kết quả cuối đã gửi xong, cùng chặng
+//!   `dispatch`/`ingest`). Router KHÔNG tạo `Metrics` riêng
 //!   (sẽ tách số liệu làm đôi) — dùng chung instance này.
 //! - Arm `"stats"`: `run_stats(ctx, &build_stats_snapshot(shared_metrics()))`
 //!   (thay cho `StatsSnapshot { uptime_minutes, ..Default::default() }`).
