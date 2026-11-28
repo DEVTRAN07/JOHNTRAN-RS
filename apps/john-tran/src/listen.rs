@@ -1366,6 +1366,48 @@ async fn race_handler_with_ack(
     }
 }
 
+enum SendAckRace {
+    ReplyDone { ok: bool, ids: Option<(i64, i64)> },
+    AckAttempted { sent: bool },
+}
+
+/// Cho gửi final reply và ACK trung gian chạy đua; final xong trước thì
+/// hủy ACK để không cộng timeout 500ms vào một phản hồi đã sẵn sàng.
+async fn race_send_with_ack<F>(
+    send_future: &mut std::pin::Pin<Box<F>>,
+    bot: &ZaloBot,
+    job: &Job,
+    ack_command: &str,
+    metric_name: &str,
+) -> SendAckRace
+where
+    F: std::future::Future<Output = (bool, Option<(i64, i64)>)>,
+{
+    let ack_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+    tokio::select! {
+        biased;
+        result = send_future.as_mut() => {
+            SendAckRace::ReplyDone {
+                ok: result.0,
+                ids: result.1,
+            }
+        }
+        sent = send_processing_ack(bot, job, ack_command) => {
+            if sent {
+                shared_metrics().record_first_response_start(
+                    metric_name,
+                    ack_started_ms,
+                );
+                shared_metrics().record_first_response(
+                    metric_name,
+                    job.received.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            SendAckRace::AckAttempted { sent }
+        }
+    }
+}
+
 /// Reaction cuối sau khi gửi reply: chỉ thả khi bot THỰC SỰ gửi reply.
 /// `send_reply` với `Reply::None` trả `(true, None)` nên không được
 /// dựa vào `send_ok` — trước đây bot OFF (không gửi gì) vẫn thả ✅.
@@ -1563,17 +1605,22 @@ async fn process_plain_job(
         tokio::select! {
             result = &mut send_future => result,
             _ = tokio::time::sleep(FAST_ACK_DELAY) => {
-                ack_attempted = true;
-                let ack_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
-                if send_processing_ack(bot, &job, "").await {
-                    shared_metrics().record_first_response_start(&name, ack_started_ms);
-                    shared_metrics().record_first_response(
-                        &name,
-                        job.received.elapsed().as_secs_f64() * 1000.0,
-                    );
-                    first_response_recorded = true;
+                match race_send_with_ack(
+                    &mut send_future,
+                    bot,
+                    &job,
+                    "",
+                    &name,
+                )
+                .await
+                {
+                    SendAckRace::ReplyDone { ok, ids } => (ok, ids),
+                    SendAckRace::AckAttempted { sent } => {
+                        ack_attempted = true;
+                        first_response_recorded = sent;
+                        send_future.await
+                    }
                 }
-                send_future.await
             }
         }
     };
@@ -1883,19 +1930,22 @@ fn spawn_thread_worker(
                         tokio::select! {
                             result = &mut send_future => result,
                             _ = tokio::time::sleep(FAST_ACK_DELAY) => {
-                                ack_attempted = true;
-                                let ack_started_ms =
-                                    job.received.elapsed().as_secs_f64() * 1000.0;
-                                if send_processing_ack(&bot2, &job, &name).await {
-                                    shared_metrics()
-                                        .record_first_response_start(&name, ack_started_ms);
-                                    shared_metrics().record_first_response(
-                                        &name,
-                                        job.received.elapsed().as_secs_f64() * 1000.0,
-                                    );
-                                    first_response_recorded = true;
+                                match race_send_with_ack(
+                                    &mut send_future,
+                                    &bot2,
+                                    &job,
+                                    &name,
+                                    &name,
+                                )
+                                .await
+                                {
+                                    SendAckRace::ReplyDone { ok, ids } => (ok, ids),
+                                    SendAckRace::AckAttempted { sent } => {
+                                        ack_attempted = true;
+                                        first_response_recorded = sent;
+                                        send_future.await
+                                    }
                                 }
-                                send_future.await
                             }
                         }
                     };
@@ -2090,19 +2140,22 @@ fn spawn_thread_worker(
                         tokio::select! {
                             result = &mut send_future => result,
                             _ = tokio::time::sleep(FAST_ACK_DELAY) => {
-                                ack_attempted = true;
-                                let ack_started_ms =
-                                    job.received.elapsed().as_secs_f64() * 1000.0;
-                                if send_processing_ack(&bot2, &job, "").await {
-                                    shared_metrics()
-                                        .record_first_response_start(&name, ack_started_ms);
-                                    shared_metrics().record_first_response(
-                                        &name,
-                                        job.received.elapsed().as_secs_f64() * 1000.0,
-                                    );
-                                    first_response_recorded = true;
+                                match race_send_with_ack(
+                                    &mut send_future,
+                                    &bot2,
+                                    &job,
+                                    "",
+                                    &name,
+                                )
+                                .await
+                                {
+                                    SendAckRace::ReplyDone { ok, ids } => (ok, ids),
+                                    SendAckRace::AckAttempted { sent } => {
+                                        ack_attempted = true;
+                                        first_response_recorded = sent;
+                                        send_future.await
+                                    }
                                 }
-                                send_future.await
                             }
                         }
                     };
