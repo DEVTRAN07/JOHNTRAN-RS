@@ -1619,6 +1619,14 @@ pub fn format_duration(secs: i64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+/// Encode pixmap thành PNG — GIỮ `Pixmap::encode_png` mặc định của
+/// tiny-skia (nén Fast). ĐÃ ĐO 2026-11-28 (ảnh 1280x896 giả lập thẻ):
+/// Fast 2.741.019B/2.258ms, Default 2.689.473B/7.388ms,
+/// Best 1.777.757B/36.273ms — Best nhỏ hơn 35% nhưng encode chậm gấp
+/// 16 lần, làm MỌI thẻ card chậm thêm hàng chục giây nên LOẠI (user
+/// yêu cầu 07:46 giảm kích thước file, nhưng không được đánh đổi bằng
+/// encode chậm). Giữ Fast; đường giảm "chậm oan" là tách ngưỡng
+/// text 1s / card 2s (SLOW_TEXT_MS/SLOW_CARD_MS), không phải nén PNG.
 pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>, String> {
     pm.encode_png().map_err(|e| e.to_string())
 }
@@ -1817,5 +1825,36 @@ mod tests {
         let f2 = Fonts::load();
         assert_ne!(f1.pick("JT-Bold").lookup_glyph_index('A'), 0);
         assert_ne!(f2.pick("JT-Bold").lookup_glyph_index('A'), 0);
+    }
+
+    #[test]
+    fn encode_png_giu_nguyen_pixel_va_dung_fast() {
+        // encode_png PHẢI là tiny-skia Fast (xem doc trên encode_png):
+        // đã đo Best nhỏ hơn 35% nhưng encode chậm gấp 16 lần (36s cho
+        // ảnh 1280x896) nên loại. Test này khóa hành vi: encode ra PNG
+        // hợp lệ, decode lại đúng pixel (lossless), và byte phải BẰNG
+        // y hệt `Pixmap::encode_png` gốc (chứng minh không đổi encoder).
+        let w = 64u32;
+        let h = 48u32;
+        let mut pm = Pixmap::new(w, h).expect("pixmap 64x48");
+        for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
+            let x = (i as u32 % w) as u8;
+            let y = (i as u32 / w) as u8;
+            *px = PremultipliedColorU8::from_rgba(x.wrapping_mul(4), y.wrapping_mul(5), 200, 255)
+                .unwrap();
+        }
+        let out = encode_png(&pm).expect("encode");
+        let orig = pm.encode_png().expect("encode goc");
+        assert_eq!(out, orig, "encode_png phải bằng tiny-skia Fast gốc");
+        use image::GenericImageView;
+        let decoded = image::load_from_memory(&out).expect("decode PNG");
+        assert_eq!(decoded.dimensions(), (w, h));
+        let rgba = decoded.to_rgba8();
+        let p00 = rgba.get_pixel(0, 0);
+        let orig00 = pm.pixels()[0].demultiply();
+        assert_eq!(
+            [p00[0], p00[1], p00[2], p00[3]],
+            [orig00.red(), orig00.green(), orig00.blue(), orig00.alpha()]
+        );
     }
 }

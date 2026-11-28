@@ -250,10 +250,15 @@ struct StickerPoolCache {
 const SPAM_WINDOW: Duration = Duration::from_secs(10);
 const SPAM_MAX: usize = 12;
 
-/// Ngưỡng log lệnh chậm trong handle_command (ms). Log latency của
-/// listen (ms sau khi gửi xong) gộp cả chờ hàng đợi + chạy lệnh + gửi
-/// nên không tách được khâu nào chậm — timer này đo riêng phần router.
-const SLOW_COMMAND_MS: u128 = 1000;
+/// Ngưỡng log lệnh chậm trong handle_command (ms) — TÁCH theo loại trả
+/// lời (user 07:46, "hết báo chậm oan"). Card cần 2 POST Zalo (upload
+/// rồi send) nên ngưỡng 1s chung là sai: text 1000ms, card 2000ms.
+/// Log latency của listen (ms sau khi gửi xong) gộp cả chờ hàng đợi +
+/// chạy lệnh + gửi nên không tách được khâu nào chậm — timer này đo
+/// riêng phần router. Timer chỉ biết loại card khi handler đánh dấu
+/// qua `mark_card()` (đường stk render card); lệnh thường dùng ngưỡng text.
+const SLOW_TEXT_MS: u128 = 1000;
+const SLOW_CARD_MS: u128 = 2000;
 
 /// Timeout chống treo cho toàn bộ dispatch lệnh: lệnh nào cũng phải
 /// trả lời (kể cả câu báo quá giờ) thay vì treo mãi khi mạng đứng.
@@ -266,8 +271,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
 /// giờ để worker nhóm được giải phóng.
 const PLAIN_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Đo thời gian dispatch theo khâu, chỉ in khi tổng > 1s. Dùng Drop nên
-/// mọi đường `return` sớm trong handle_command đều vẫn log được (ghi tên
+/// Đo thời gian dispatch theo khâu, chỉ in khi tổng > ngưỡng (text 1s,
+/// card 2s — xem SLOW_TEXT_MS/SLOW_CARD_MS). Dùng Drop nên mọi đường
+/// `return` sớm trong handle_command đều vẫn log được (ghi tên
 /// lệnh + ms cổng vào + ms từng khâu đã đánh dấu).
 /// Log chi tiết (2026-11-28): kèm tên người gửi + tên nhóm + giờ VN lúc
 /// bắt đầu — resolve TRƯỚC ở `new()` (call site đang ở async context)
@@ -285,6 +291,9 @@ struct DispatchTimer {
     started_wall_ms: u64,
     gate_ms: Option<u128>,
     stages: Vec<(&'static str, u128)>,
+    /// true khi handler trả thẻ Canvas (đánh dấu qua `mark_card()`) —
+    /// ngưỡng log chậm là `SLOW_CARD_MS` (2s) thay vì `SLOW_TEXT_MS` (1s).
+    card: bool,
 }
 
 impl DispatchTimer {
@@ -302,7 +311,14 @@ impl DispatchTimer {
                 .unwrap_or(0),
             gate_ms: None,
             stages: Vec::new(),
+            card: false,
         }
+    }
+
+    /// Đánh dấu handler trả thẻ Canvas — ngưỡng log chậm là `SLOW_CARD_MS`
+    /// (2s). Gọi ngay sau `DispatchTimer::new` ở đường render card (stk).
+    fn mark_card(&mut self) {
+        self.card = true;
     }
 
     /// Đánh dấu hết phần cổng vào: effective_config + get_data nhóm +
@@ -320,7 +336,8 @@ impl DispatchTimer {
 impl Drop for DispatchTimer {
     fn drop(&mut self) {
         let total = self.started.elapsed().as_millis();
-        if total > SLOW_COMMAND_MS {
+        let slow_ms = if self.card { SLOW_CARD_MS } else { SLOW_TEXT_MS };
+        if total > slow_ms {
             // Giữ nguyên token cũ (`/cmd`, `nhóm <id>`, `tổng Nms`,
             // `gate=`, `stages=`) để grep cũ không vỡ; tên nhóm (nếu
             // resolve được) nằm trong ngoặc sau ID, tên người gửi + giờ
@@ -4063,6 +4080,9 @@ impl Router {
             slow_group,
             String::new(),
         );
+        // Đường này upload sticker trực tiếp rồi mới trả text "SUCCESS"
+        // nên luôn tính ngưỡng card (2s) — xem mark_card.
+        timer.mark_card();
         let source_fut = async {
             match self.download_stk_source(&bot, &source_url).await {
                 Ok(v) => Ok(v),
@@ -4668,6 +4688,8 @@ impl Router {
             slow_group,
             String::new(),
         );
+        // Thẻ bảng mục là card render — ngưỡng card (2s).
+        timer.mark_card();
         let spec = Self::stk_categories_spec();
         let path = match Self::render_png_to_temp(
             format!("stk-cats-{}.png", _now_ms()),
@@ -4741,6 +4763,8 @@ impl Router {
             slow_group,
             String::new(),
         );
+        // Thẻ chi tiết mục là card render — ngưỡng card (2s).
+        timer.mark_card();
         // Tải song song các khung trong trang (cache local trước).
         let decor_dir = decor_cache_dir();
         let mut set = tokio::task::JoinSet::new();
@@ -7083,6 +7107,18 @@ fn _now_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_timer_nguong_tach_text_card() {
+        // Ngưỡng chậm tách theo loại trả lời (user 07:46): text 1s,
+        // card 2s. Timer mặc định là text; mark_card() chuyển sang card.
+        assert_eq!(SLOW_TEXT_MS, 1000);
+        assert_eq!(SLOW_CARD_MS, 2000);
+        let mut t = DispatchTimer::new("menu", "g1", "u1".into(), "g1".into(), String::new());
+        assert!(!t.card, "mặc định là ngưỡng text");
+        t.mark_card();
+        assert!(t.card, "mark_card() chuyển sang ngưỡng card");
+    }
 
     #[test]
     fn event_flag_va_thread_bool_ghi_dung_field() {

@@ -384,6 +384,13 @@ where
 /// Loại trả lời của bot cho log latency (user 2026-11-28: lệnh nào,
 /// trả thẻ Canvas hay text, mất bao nhiêu ms): "card" = ảnh thẻ Canvas,
 /// "text" = text thường, "voice" = voice note, "không" = không trả lời.
+/// Ngưỡng log latency "Phản hồi chậm" (ms) — TÁCH theo loại trả lời
+/// (user 07:46, "hết báo chậm oan"). Card cần 2 POST Zalo (upload rồi
+/// send) nên ngưỡng 1s chung là sai: text 1000ms, card 2000ms. Voice
+/// cũng đi qua upload + send_voice nên tính ngưỡng card.
+const SLOW_TEXT_MS: u64 = 1000;
+const SLOW_CARD_MS: u64 = 2000;
+
 fn reply_kind(reply: &Reply) -> &'static str {
     match reply {
         Reply::Attachment { .. }
@@ -435,6 +442,16 @@ async fn send_reply(
     // Loại trả lời (card/text/voice/không) — tính TRƯỚC khi `match reply`
     // move reply đi (dùng cho log latency ở cuối hàm).
     let log_reply_kind = reply_kind(&reply);
+    // Card (kèm voice — cũng upload rồi gửi) dùng ngưỡng 2s, text 1s.
+    let is_card = matches!(
+        reply,
+        Reply::Attachment { .. }
+            | Reply::AttachmentWithMentions { .. }
+            | Reply::Attachments { .. }
+            | Reply::AttachmentRecall { .. }
+            | Reply::AttachmentWithMentionsRecall { .. }
+            | Reply::Voice { .. }
+    );
     let log_content = commands::syscmds::log_snippet(&job.text_trim);
     let (send_ok, sent_ids) = match reply {
         Reply::None => (true, None),
@@ -837,7 +854,9 @@ async fn send_reply(
             log_content
         )
     };
-    if ms > 1000 {
+    // Ngưỡng chậm tách theo loại trả lời: card 2s, text 1s.
+    let slow_ms = if is_card { SLOW_CARD_MS } else { SLOW_TEXT_MS };
+    if ms > slow_ms {
         tracing::warn!(
             target: "latency",
             thread = %job.thread_id,
