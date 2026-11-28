@@ -905,13 +905,9 @@ impl Router {
     /// có mentions/quoted/quoted_uid thật (không parse lại từ text).
     /// Wrapper timeout chống treo cho toàn bộ dispatch (xem
     /// COMMAND_TIMEOUT): quá 25s thì trả câu báo quá giờ thay vì treo
-    /// mãi — task lệnh không bao giờ đọng lại vô hạn.
-    /// ACK "đang xử lý": lệnh nào chạy quá ~2s thì bot gửi 1 tin
-    /// "⏳ Bot đang xử lý lệnh..." trước để user biết bot đã nhận lệnh,
-    /// thay vì im lặng rồi mới thấy kết quả/câu quá giờ. Nhóm OFF trả
-    /// None ngay nên không bao giờ tới mốc 2s; bot chưa login
-    /// (router.bot None, vd trong test) thì bỏ qua ACK. ACK gửi trong
-    /// task riêng, không chặn lệnh; tổng thời gian chờ vẫn 25s.
+    /// mãi — task lệnh không bao giờ đọng lại vô hạn. Không gửi tin
+    /// ACK "đang xử lý" giữa chừng (đã xoá: mọi lệnh đều chạy quá 2s
+    /// nên ACK bắn ra ở gần như mọi lệnh, thành spam trong chat).
     pub async fn handle_command(
         &self,
         thread_id: &str,
@@ -930,20 +926,6 @@ impl Router {
         match tokio::time::timeout(Duration::from_secs(2), inner.as_mut()).await {
             Ok(reply) => return reply,
             Err(_) => {
-                if let Some(bot) = self.bot.lock().await.clone() {
-                    let tid = thread_id.to_string();
-                    tokio::spawn(async move {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(10),
-                            bot.send_message(
-                                &tid,
-                                "⏳ Bot đang xử lý lệnh, chờ chút nhé...",
-                                is_group,
-                            ),
-                        )
-                        .await;
-                    });
-                }
                 match tokio::time::timeout(
                     COMMAND_TIMEOUT.saturating_sub(Duration::from_secs(2)),
                     inner,
