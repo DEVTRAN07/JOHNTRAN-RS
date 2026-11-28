@@ -1060,11 +1060,23 @@ impl ZaloBot {
             ttl: None,
             visibility: None,
         };
+        let send_started = std::time::Instant::now();
         let resp = self
             .api
             .send_message_options(opts)
             .await
             .map_err(|e| e.to_string())?;
+        // Đo tách: upload chunk + POST photo send đều nằm TRONG upstream
+        // `send_message_options` (Zalo-RS: `send_uploaded_attachments`
+        // là private, bot không tách được ở tầng này) nên log tổng +
+        // kích thước file để đối chiếu (file to có chậm hơn không).
+        // Tách thật 2 bước phải làm ở Zalo-RS (log trong
+        // `upload_attachment` + `send_uploaded_attachments`).
+        let file_kb = std::fs::metadata(file).map(|m| m.len() / 1024).unwrap_or(0);
+        println!(
+            "[send-attach] ms={} file_kb={file_kb} is_group={is_group}",
+            send_started.elapsed().as_millis()
+        );
         // TODO(upstream): SendMessageResponse của zalo-rs (pin d3b2cda)
         // chỉ có msg_id, KHÔNG trả cli_msg_id (clientId do upstream tự
         // sinh trong send_message/send_message_options và không trả ra).

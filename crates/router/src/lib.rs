@@ -182,6 +182,11 @@ pub struct Router {
     /// Cache thông tin nhóm (`gridInfoMap[gid]`, TTL 60 giây) để
     /// `/anti`, `/delmsg` không phải gọi `get_group_info` mỗi lần (<1s).
     group_info_cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
+    /// Cache danh sách nhóm + info nhóm cho /bot status (TTL 5 phút,
+    /// xem `BotStatusCache`): /bot status cũ gọi `get_all_groups` rồi
+    /// `get_group_info` theo từng batch 20 nhóm nối tiếp mỗi lần
+    /// (~950ms handle). Hết TTL mới gọi lại.
+    bot_status_cache: Mutex<Option<BotStatusCache>>,
     /// Đếm topchat đang chờ flush, dùng chung với listen.rs (Wave 2):
     /// listen tạo đếm trong `serve()` từ handle này (xem
     /// `topchat_pending()`), arm `"topchat"` flush + đọc chẩn đoán
@@ -207,6 +212,19 @@ struct CachedProfile {
     avatar_local_or_url: String,
     fetched_at: Instant,
 }
+
+/// Cache kết quả `get_all_groups` + `get_group_info` cho /bot status:
+/// danh sách group id + info từng nhóm (`gridInfoMap[gid]`). TTL 5 phút
+/// — danh sách nhóm + info nhóm ít đổi; cờ bật/tắt bot KHÔNG nằm trong
+/// cache này (đọc tươi từ store mỗi lần) nên /bot on/off có hiệu lực ngay.
+struct BotStatusCache {
+    fetched_at: Instant,
+    all_ids: Vec<String>,
+    info_by_id: HashMap<String, serde_json::Value>,
+}
+
+/// TTL cache /bot status: 5 phút.
+const BOT_STATUS_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Trạng thái 1 job spam/spamsticker đang chạy (port `job` trong
 /// spam.js/spamsticker.js + core/serialJob.js): đếm số tin đã gửi,
@@ -724,6 +742,7 @@ impl Router {
             autosend_tick_lock: Mutex::new(()),
             user_cache: Mutex::new(HashMap::new()),
             group_info_cache: Mutex::new(HashMap::new()),
+            bot_status_cache: Mutex::new(None),
             topchat_pending: Arc::new(std::sync::Mutex::new(
                 commands::metrics::TopchatPending::new(),
             )),
@@ -3685,10 +3704,17 @@ impl Router {
         if let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) {
             let _ = bot.add_reaction("✅", mid, cid, thread_id, is_group).await;
         }
-        let (name_opt, _, _) = self.requester_profile(uid_from).await;
-        let name = name_opt
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| "Bạn".to_string());
+        // Tên người gọi: dùng lại tên đã lấy ở đầu (requester_profile
+        // đã ghi vào user_cache khi lấy avatar / fallback 404) hoặc từ
+        // lệnh trước — requester_name đọc cache trước, chỉ gọi mạng khi
+        // chưa có. Không gọi requester_profile lần nữa (thêm 1
+        // get_user_info sau send, đuôi +343–1306ms).
+        let name = self.requester_name(uid_from).await;
+        let name = if name.trim().is_empty() || name == uid_from {
+            "Bạn".to_string()
+        } else {
+            name
+        };
         let tag = format!("@{name}");
         let decor_display = if decor.vi.is_empty() {
             decor.name.to_string()
@@ -5221,41 +5247,48 @@ async fn send_autosend_gif(
     /// /bot status: thu thập nhóm đang bật rồi vẽ thẻ Canvas "bot-groups"
     /// (port từ plugins/commands/bot.js collectEnabledGroups +
     /// sendStatusCard). Nhóm lấy theo lô 20 như JS collectBotGroupKeys.
-    async fn handle_bot_status(
+    /// Danh sách nhóm + info nhóm cho /bot status, dùng cache 5 phút
+    /// (`bot_status_cache`). Hết TTL thì gọi lại như cũ (`get_all_groups`
+    /// 10s + `get_group_info` từng batch 20); gọi lại lỗi mà còn cache
+    /// cũ thì dùng tạm cache cũ thay vì báo lỗi. Err là câu lỗi hiển thị
+    /// được (như code cũ) khi chưa có cache nào.
+    async fn bot_status_data(
         &self,
-        thread_id: &str,
-        is_group: bool,
-        cfg: &Config,
-    ) -> Reply {
-        let Some(bot) = self.bot.lock().await.clone() else {
-            return Reply::Text(commands::admin::bot_status_error_text(
-                "bot chưa đăng nhập Zalo",
-            ));
+        bot: &Arc<ZaloBot>,
+    ) -> Result<(Vec<String>, HashMap<String, serde_json::Value>), String> {
+        {
+            let guard = self.bot_status_cache.lock().await;
+            if let Some(cached) = guard.as_ref() {
+                if cached.fetched_at.elapsed() < BOT_STATUS_CACHE_TTL {
+                    return Ok((cached.all_ids.clone(), cached.info_by_id.clone()));
+                }
+            }
+        }
+        let stale = {
+            let guard = self.bot_status_cache.lock().await;
+            guard
+                .as_ref()
+                .map(|c| (c.all_ids.clone(), c.info_by_id.clone()))
         };
-        let all = match tokio::time::timeout(Duration::from_secs(10), bot.get_all_groups())
-            .await
+        let all = match tokio::time::timeout(Duration::from_secs(10), bot.get_all_groups()).await
         {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                return Reply::Text(commands::admin::bot_status_error_text(&e))
+                return match stale {
+                    Some(v) => Ok(v),
+                    None => Err(commands::admin::bot_status_error_text(&e)),
+                };
             }
             Err(_) => {
-                return Reply::Text(commands::admin::bot_status_error_text(
-                    "không lấy được danh sách nhóm (quá 10 giây)",
-                ))
+                return match stale {
+                    Some(v) => Ok(v),
+                    None => Err(commands::admin::bot_status_error_text(
+                        "không lấy được danh sách nhóm (quá 10 giây)",
+                    )),
+                };
             }
         };
         let all_ids: Vec<String> = all.grid_ver_map.keys().cloned().collect();
-        let stored = match store::threads::get_all_thread_data(&self.thread_store.store)
-            .await
-        {
-            Ok(m) => m,
-            Err(e) => {
-                return Reply::Text(commands::admin::bot_status_error_text(
-                    &e.to_string(),
-                ))
-            }
-        };
         // Group info cho tất cả nhóm (dùng chung cho cả danh sách nhóm
         // đang bật lẫn bảng quyền QTV).
         let mut info_by_id: HashMap<String, serde_json::Value> = HashMap::new();
@@ -5275,6 +5308,44 @@ async fn send_autosend_gif(
                 }
             }
         }
+        {
+            let mut guard = self.bot_status_cache.lock().await;
+            *guard = Some(BotStatusCache {
+                fetched_at: Instant::now(),
+                all_ids: all_ids.clone(),
+                info_by_id: info_by_id.clone(),
+            });
+        }
+        Ok((all_ids, info_by_id))
+    }
+
+    async fn handle_bot_status(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        cfg: &Config,
+    ) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text(commands::admin::bot_status_error_text(
+                "bot chưa đăng nhập Zalo",
+            ));
+        };
+        let (all_ids, info_by_id) = match self.bot_status_data(&bot).await {
+            Ok(v) => v,
+            Err(e) => return Reply::Text(e),
+        };
+        let stored = match store::threads::get_all_thread_data(&self.thread_store.store)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                return Reply::Text(commands::admin::bot_status_error_text(
+                    &e.to_string(),
+                ))
+            }
+        };
+        // `info_by_id` đã có từ cache `bot_status_data` ở trên (dùng
+        // chung cho cả danh sách nhóm đang bật lẫn bảng quyền QTV).
         let mut summary = commands::admin::BotGroupKeySummary {
             total_groups: all_ids.len(),
             ..Default::default()

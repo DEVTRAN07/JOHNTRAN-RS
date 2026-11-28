@@ -22,7 +22,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, PathBuilder, Pixmap, Point,
     PremultipliedColorU8, RadialGradient, Rect, SpreadMode, Stroke, Transform,
@@ -903,6 +903,37 @@ pub fn paint_aurora_background(pm: &mut Pixmap, w: u32, h: u32) {
     paint_aurora_background_opts(pm, w, h, &BgOptions::default());
 }
 
+/// Cache ảnh nền theme đã resize theo (ảnh gốc, w, h): mỗi lần render
+/// resize lại ảnh full-size về kích thước thẻ (Triangle) tốn CPU.
+/// Key bằng địa chỉ Arc của ảnh gốc — `load_theme_photo` đã cache Arc
+/// theo file nên cùng 1 file ảnh luôn cùng 1 Arc; ảnh khác (random
+/// xoay sang ảnh khác) thì key khác, không sai. Giới hạn 16 entry
+/// (số kích thước thẻ ít), đầy thì xóa hết rồi chèn lại.
+static RESIZED_BG_CACHE: LazyLock<Mutex<HashMap<(usize, u32, u32), Arc<RgbaImage>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn resized_theme_bg(img: &Arc<RgbaImage>, dw: u32, dh: u32) -> Arc<RgbaImage> {
+    let key = (Arc::as_ptr(img) as usize, dw, dh);
+    if let Ok(cache) = RESIZED_BG_CACHE.lock() {
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+    }
+    let resized = Arc::new(image::imageops::resize(
+        &**img,
+        dw,
+        dh,
+        image::imageops::FilterType::Triangle,
+    ));
+    if let Ok(mut cache) = RESIZED_BG_CACHE.lock() {
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(key, resized.clone());
+    }
+    resized
+}
+
 /// Vẽ RIÊNG ảnh theme đang active, full-bleed cover-crop, KHÔNG veil/
 /// glow / ribbon / sao / khung — để các mẫu menu dùng làm lớp nền đáy
 /// rồi phủ overlay riêng của từng mẫu lên trên (kính mờ: theme xuyên
@@ -921,7 +952,7 @@ pub fn paint_theme_photo_cover(pm: &mut Pixmap, w: u32, h: u32) -> bool {
     let scale = (wf / iw as f32).max(hf / ih as f32);
     let dw = (iw as f32 * scale).max(1.0) as u32;
     let dh = (ih as f32 * scale).max(1.0) as u32;
-    let resized = image::imageops::resize(&*img, dw, dh, image::imageops::FilterType::Triangle);
+    let resized = resized_theme_bg(&img, dw, dh);
     let ox = ((wf - dw as f32) / 2.0) as i32;
     let oy = ((hf - dh as f32) / 2.0) as i32;
     blend_image(pm, &resized, ox, oy, 1.0);
@@ -1132,6 +1163,7 @@ pub fn foil(pm: &mut Pixmap, x: f32, y: f32, w: f32, pal: &Palette) {
 // Font + text
 // ===========================================================================
 
+#[derive(Clone)]
 pub struct Fonts {
     pub regular: Font,
     pub bold: Font,
@@ -1184,8 +1216,19 @@ fn find_font(cands: &[&str]) -> Option<Font> {
     None
 }
 
+/// Cache font đã parse (OnceLock): font hệ thống không đổi trong vòng
+/// đời process — đọc + parse lại 8 font mỗi lần render tốn hàng trăm ms
+/// (probe ~5s trên VM throttle, 1.5 CPU chia sẻ). Muốn nhận font mới
+/// trên máy thì restart bot. `Font` của fontdue clone rẻ (Arc nội bộ)
+/// nên `load()` trả bản clone từ cache.
+static FONTS_CACHE: OnceLock<Fonts> = OnceLock::new();
+
 impl Fonts {
     pub fn load() -> Self {
+        FONTS_CACHE.get_or_init(Self::load_uncached).clone()
+    }
+
+    fn load_uncached() -> Self {
         let regular = find_font(&[
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaSans.ttf",
@@ -1689,5 +1732,34 @@ mod tests {
         assert_eq!((corner.red(), corner.green(), corner.blue()), (0, 0, 0));
         let outside = pm.pixel(0, 0).expect("pixel ngoài");
         assert_eq!((outside.red(), outside.green(), outside.blue()), (0, 0, 0));
+    }
+
+    #[test]
+    fn resized_theme_bg_cache_tra_lai_cung_arc() {
+        // Hồi quy tốc độ: resize lại ảnh nền full-size mỗi lần render
+        // tốn CPU — cùng ảnh gốc + cùng kích thước phải trả đúng Arc
+        // đã cache, kích thước khác thì entry khác.
+        let img = Arc::new(image::RgbaImage::from_pixel(
+            40,
+            30,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let a = resized_theme_bg(&img, 20, 15);
+        let b = resized_theme_bg(&img, 20, 15);
+        assert!(Arc::ptr_eq(&a, &b), "cùng ảnh + cùng size phải hit cache");
+        assert_eq!(a.dimensions(), (20, 15));
+        let c = resized_theme_bg(&img, 10, 8);
+        assert!(!Arc::ptr_eq(&a, &c), "khác size phải là entry khác");
+        assert_eq!(c.dimensions(), (10, 8));
+    }
+
+    #[test]
+    fn fonts_load_2_lan_deu_dung_duoc() {
+        // Cache OnceLock: load lần 2 không parse lại vẫn ra font dùng
+        // được (không panic, có glyph chữ thường).
+        let f1 = Fonts::load();
+        let f2 = Fonts::load();
+        assert_ne!(f1.pick("JT-Bold").lookup_glyph_index('A'), 0);
+        assert_ne!(f2.pick("JT-Bold").lookup_glyph_index('A'), 0);
     }
 }
