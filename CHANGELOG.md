@@ -11,8 +11,10 @@
   được nối trực tiếp vào handler Rust; giữ các binary tiện ích độc lập.
 - Đồng bộ README và ghi chú crate theo trạng thái thật: 73 lệnh registry,
   14 workspace members, queue/ACK listener, Anti, AutoSend, media và delmsg.
-- Ghi rõ giới hạn còn lại: `/jobs` chưa hiển thị đầy đủ lane/worker queue;
-  ACK sớm không đồng nghĩa tác vụ media/AI hoàn tất dưới 1 giây.
+- Nối `/jobs` với atomic telemetry của listener: slot đang bận, job
+  chờ ở bounded queues và số worker nhóm; bổ sung test cho bộ đếm và
+  cập nhật tài liệu về các trường telemetry chưa có (nhãn/timing từng job).
+- ACK sớm không đồng nghĩa tác vụ media/AI hoàn tất dưới 1 giây.
 
 ### Removed
 - Xóa 701 file không dùng nữa: `app/` (TypeScript), `core/` (catalog STK
