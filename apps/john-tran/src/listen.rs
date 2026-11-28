@@ -5724,7 +5724,7 @@ mod tests {
             },
             &spawn,
         )
-        .expect("queue group-a còn chỗ");
+        .unwrap_or_else(|_| panic!("queue group-a còn chỗ"));
         enqueue_on_thread(
             &mut workers,
             "group-a".to_string(),
@@ -5737,7 +5737,7 @@ mod tests {
             },
             &spawn,
         )
-        .expect("queue group-a còn chỗ");
+        .unwrap_or_else(|_| panic!("queue group-a còn chỗ"));
         enqueue_on_thread(
             &mut workers,
             "group-b".to_string(),
@@ -5750,7 +5750,7 @@ mod tests {
             },
             &spawn,
         )
-        .expect("queue group-b còn chỗ");
+        .unwrap_or_else(|_| panic!("queue group-b còn chỗ"));
 
         tokio::time::timeout(Duration::from_secs(2), a_started_rx)
             .await
