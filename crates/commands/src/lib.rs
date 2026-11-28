@@ -10,6 +10,7 @@ pub mod admin;
 pub mod ask;
 pub mod autocmds;
 pub mod autodown_event;
+pub mod daily_log;
 pub mod dict;
 pub mod eventcmds;
 pub mod fun;

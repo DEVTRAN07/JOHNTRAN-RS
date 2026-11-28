@@ -269,20 +269,37 @@ const PLAIN_TIMEOUT: Duration = Duration::from_secs(90);
 /// Đo thời gian dispatch theo khâu, chỉ in khi tổng > 1s. Dùng Drop nên
 /// mọi đường `return` sớm trong handle_command đều vẫn log được (ghi tên
 /// lệnh + ms cổng vào + ms từng khâu đã đánh dấu).
+/// Log chi tiết (2026-11-28): kèm tên người gửi + tên nhóm + giờ VN lúc
+/// bắt đầu — resolve TRƯỚC ở `new()` (call site đang ở async context)
+/// vì `drop()` là sync, không await cache được. Tên lấy từ cache-only
+/// (`cached_user_name`/`cached_group_name`), miss → fallback uid/ID số.
 struct DispatchTimer {
     cmd: String,
     thread_id: String,
+    sender: String,
+    group: String,
+    /// Nội dung tin nhắn đã cắt (~200 ký tự, 1 dòng) — "" khi không có
+    /// (vd bảng mục stk không gắn với 1 câu chat cụ thể).
+    content: String,
     started: Instant,
+    started_wall_ms: u64,
     gate_ms: Option<u128>,
     stages: Vec<(&'static str, u128)>,
 }
 
 impl DispatchTimer {
-    fn new(cmd: &str, thread_id: &str) -> Self {
+    fn new(cmd: &str, thread_id: &str, sender: String, group: String, content: String) -> Self {
         Self {
             cmd: cmd.to_string(),
             thread_id: thread_id.to_string(),
+            sender,
+            group,
+            content,
             started: Instant::now(),
+            started_wall_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
             gate_ms: None,
             stages: Vec::new(),
         }
@@ -304,16 +321,35 @@ impl Drop for DispatchTimer {
     fn drop(&mut self) {
         let total = self.started.elapsed().as_millis();
         if total > SLOW_COMMAND_MS {
-            println!(
-                "[slow] /{} nhóm {} tổng {}ms gate={}ms stages={:?}",
-                self.cmd,
-                self.thread_id,
-                total,
-                self.gate_ms
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".to_string()),
+            // Giữ nguyên token cũ (`/cmd`, `nhóm <id>`, `tổng Nms`,
+            // `gate=`, `stages=`) để grep cũ không vỡ; tên nhóm (nếu
+            // resolve được) nằm trong ngoặc sau ID, tên người gửi + giờ
+            // VN lúc bắt đầu + nội dung tin nhắn sau dấu `|` (nội dung
+            // rỗng thì bỏ đoạn đó). Ghi thêm vào file log ngày.
+            let time_hms = commands::syscmds::vietnam_time_hms_from_unix(
+                self.started_wall_ms / 1000,
+            );
+            let gate = self
+                .gate_ms
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let group_part = if self.group == self.thread_id {
+                self.thread_id.clone()
+            } else {
+                format!("{} ({})", self.thread_id, self.group)
+            };
+            let content_part = if self.content.is_empty() {
+                String::new()
+            } else {
+                format!(" | \"{}\"", self.content)
+            };
+            let line = format!(
+                "[slow] /{} nhóm {} | {} {}{} | tổng {}ms gate={}ms stages={:?}",
+                self.cmd, group_part, self.sender, time_hms, content_part, total, gate,
                 self.stages,
             );
+            println!("{line}");
+            commands::daily_log::append_daily_log(&line);
         }
     }
 }
@@ -980,7 +1016,14 @@ impl Router {
         let _args_str = args.join(" ");
         // Đo latency từng khâu của riêng router (drop ở cuối hàm sẽ log
         // nếu tổng > 1s — xem DispatchTimer).
-        let mut timer = DispatchTimer::new(&cmd, thread_id);
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            &cmd,
+            thread_id,
+            slow_sender,
+            slow_group,
+            commands::syscmds::log_snippet(text),
+        );
 
 
         // Chốt bật/tắt bot (JS: nhóm mặc định TẮT — bot_enabled=false).
@@ -2743,7 +2786,14 @@ impl Router {
         event_fields: &commands::EventFields,
     ) -> Reply {
         // Đo latency riêng đường tin thường (log khi > 1s).
-        let mut timer = DispatchTimer::new("plain", thread_id);
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            "plain",
+            thread_id,
+            slow_sender,
+            slow_group,
+            commands::syscmds::log_snippet(text),
+        );
         // Chốt bật/tắt bot (JS: nhóm mặc định TẮT): nhóm chưa bật thì tin
         // thường không chạy điều hướng nhạc / nước đi game — im lặng.
         // (JSON store cache cả file trong RAM nên get_data ở đây rẻ sau
@@ -3359,6 +3409,71 @@ impl Router {
         }
     }
 
+    /// Tên người gửi, CHỈ đọc cache (không fetch như `requester_name`):
+    /// dùng cho log trên đường nóng. Miss → None.
+    pub async fn cached_user_name(&self, uid: &str) -> Option<String> {
+        let guard = self.user_cache.lock().await;
+        guard
+            .get(uid)
+            .and_then(|c| c.name.clone())
+            .filter(|n| !n.trim().is_empty())
+    }
+
+    /// Tên nhóm, CHỈ đọc cache (không fetch): thử `group_info_cache`
+    /// 60s (listen seed từ cache anti sau mỗi tin nhắn) rồi
+    /// `bot_status_cache` 5 phút (nạp khi chạy `/bot status`). Cả hai
+    /// đều giữ entry `gridInfoMap[gid]` đã bóc nên đọc tên bằng
+    /// `group_name_of_info`. Miss → None (caller fallback về ID số).
+    pub async fn cached_group_name(&self, thread_id: &str) -> Option<String> {
+        {
+            let guard = self.group_info_cache.lock().await;
+            if let Some((fetched_at, cached)) = guard.get(thread_id) {
+                if fetched_at.elapsed() < Duration::from_secs(60) {
+                    let name = commands::syscmds::group_name_of_info(cached);
+                    if !name.is_empty() {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+        let guard = self.bot_status_cache.lock().await;
+        let cache = guard.as_ref()?;
+        if cache.fetched_at.elapsed() >= BOT_STATUS_CACHE_TTL {
+            return None;
+        }
+        let entry = cache.info_by_id.get(thread_id)?;
+        let name = commands::syscmds::group_name_of_info(entry);
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    /// Seed info 1 nhóm vào `group_info_cache` 60s (listen gọi sau khi
+    /// anti runtime đã nạp `get_group_info` cho tin nhắn đó — chỉ ghi
+    /// lại cache đã có, KHÔNG gọi API). Nhờ đó log `[slow]` của lệnh
+    /// sau trong cùng nhóm hiện được tên nhóm thay vì chỉ ID số.
+    pub async fn seed_group_info(&self, thread_id: &str, info: &serde_json::Value) {
+        let mut guard = self.group_info_cache.lock().await;
+        guard.insert(thread_id.to_string(), (Instant::now(), info.clone()));
+    }
+
+    /// Resolve tên người gửi + tên nhóm cho log `[slow]` (cache-only,
+    /// miss → fallback uid/ID số). Gọi ở đầu các hàm dispatch trước
+    /// khi tạo `DispatchTimer` (drop là sync, không await được).
+    async fn slow_log_ctx(&self, thread_id: &str, uid_from: &str) -> (String, String) {
+        let sender = self
+            .cached_user_name(uid_from)
+            .await
+            .unwrap_or_else(|| uid_from.to_string());
+        let group = self
+            .cached_group_name(thread_id)
+            .await
+            .unwrap_or_else(|| thread_id.to_string());
+        (sender, group)
+    }
+
     /// Spec cho renderer `music-grid` (canvas::render_search_grid):
     /// 9 bài đầu trang 1, mỗi bài có title/artist/duration/views +
     /// `thumbnailPath` (file local đã tải; thiếu thì renderer vẽ cover
@@ -3781,7 +3896,7 @@ impl Router {
                     page,
                 } => {
                     return self
-                        .send_stk_category_detail(thread_id, category_id, page)
+                        .send_stk_category_detail(thread_id, "", category_id, page)
                         .await;
                 }
                 AutoStep::ProcessStk { decoration_id } => {
@@ -3868,7 +3983,7 @@ impl Router {
                 category_id,
                 page,
             } => {
-                self.send_stk_category_detail(thread_id, category_id, page)
+                self.send_stk_category_detail(thread_id, uid_from, category_id, page)
                     .await
             }
             other => {
@@ -3939,7 +4054,14 @@ impl Router {
         // Ảnh được reply hết hạn/không còn (HTTP 404) thì fallback sang
         // avatar người gọi như Python (trước đây lỗi 404 là dừng luôn
         // dù avatar vẫn lấy được).
-        let mut timer = DispatchTimer::new(&format!("stk#{decoration_id}"), thread_id);
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            &format!("stk#{decoration_id}"),
+            thread_id,
+            slow_sender,
+            slow_group,
+            String::new(),
+        );
         let source_fut = async {
             match self.download_stk_source(&bot, &source_url).await {
                 Ok(v) => Ok(v),
@@ -4537,7 +4659,14 @@ impl Router {
         thread_id: &str,
         uid_from: &str,
     ) -> Reply {
-        let mut timer = DispatchTimer::new("stk-table", thread_id);
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            "stk-table",
+            thread_id,
+            slow_sender,
+            slow_group,
+            String::new(),
+        );
         let spec = Self::stk_categories_spec();
         let path = match Self::render_png_to_temp(
             format!("stk-cats-{}.png", _now_ms()),
@@ -4589,6 +4718,7 @@ impl Router {
     async fn send_stk_category_detail(
         &self,
         thread_id: &str,
+        uid_from: &str,
         category_id: u32,
         page: u32,
     ) -> Reply {
@@ -4602,7 +4732,14 @@ impl Router {
         let start = (page - 1) * per_page;
         let page_frames: Vec<&commands::autocmds::StkDecoration> =
             frames.iter().skip(start).take(per_page).copied().collect();
-        let mut timer = DispatchTimer::new(&format!("stk-muc{category_id}"), thread_id);
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            &format!("stk-muc{category_id}"),
+            thread_id,
+            slow_sender,
+            slow_group,
+            String::new(),
+        );
         // Tải song song các khung trong trang (cache local trước).
         let decor_dir = decor_cache_dir();
         let mut set = tokio::task::JoinSet::new();

@@ -1019,10 +1019,46 @@ impl ZaloBot {
         mentions: &[SendMention],
         is_group: bool,
     ) -> Result<i64, String> {
+        // Wrapper nội bộ không biết tên nhóm → log [send-attach] dùng ID số.
         let (msg_id, _) = self
-            .send_attachment_with_caption_track(thread_id, file, caption, mentions, is_group)
+            .send_attachment_with_caption_track(thread_id, file, caption, mentions, is_group, None)
             .await?;
         Ok(msg_id)
+    }
+
+    /// Giờ VN HH:MM:SS lúc log — client crate không phụ thuộc crate
+    /// `commands` (hướng phụ thuộc ngược) nên tính tại chỗ bằng
+    /// SystemTime + offset UTC+7, cùng công thức với
+    /// `commands::syscmds::vietnam_time_hms_from_unix`.
+    fn vn_hms_now() -> String {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let s = (secs as i64 + 7 * 3600).rem_euclid(86400);
+        format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    }
+
+    /// Cắt caption cho log (1 dòng, ~200 ký tự) — cùng quy tắc với
+    /// `commands::syscmds::log_snippet` (client không phụ thuộc commands).
+    fn snippet_200(s: &str) -> String {
+        let one_line: String = s
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let one_line = one_line.trim();
+        if one_line.chars().count() <= 200 {
+            return one_line.to_string();
+        }
+        let mut out: String = one_line.chars().take(200).collect();
+        out.push('…');
+        out
     }
 
     /// Giống `send_attachment_with_caption` nhưng trả `(msg_id, cli_msg_id)` để
@@ -1036,6 +1072,7 @@ impl ZaloBot {
         caption: &str,
         mentions: &[SendMention],
         is_group: bool,
+        group_name: Option<&str>,
     ) -> Result<(i64, i64), String> {
         let opts = SendMessageOptions {
             message: caption.to_string(),
@@ -1072,11 +1109,30 @@ impl ZaloBot {
         // kích thước file để đối chiếu (file to có chậm hơn không).
         // Tách thật 2 bước phải làm ở Zalo-RS (log trong
         // `upload_attachment` + `send_uploaded_attachments`).
+        // Log chi tiết (2026-11-28): thêm giờ VN lúc gửi xong + tên nhóm
+        // (caller ở listen truyền tên đã resolve từ cache; tầng client
+        // không có cache tên nên wrapper nội bộ truyền None → log ID số)
+        // + caption đã cắt (~200 ký tự, 1 dòng). Caption là nội dung BOT
+        // gửi (tag + JOHNTRAN + text); nội dung tin nhắn của NGƯỜI DÙNG
+        // đã có trong dòng latency / `[slow]` cùng lệnh.
         let file_kb = std::fs::metadata(file).map(|m| m.len() / 1024).unwrap_or(0);
-        println!(
-            "[send-attach] ms={} file_kb={file_kb} is_group={is_group}",
-            send_started.elapsed().as_millis()
-        );
+        let time_hms = Self::vn_hms_now();
+        let cap = Self::snippet_200(caption);
+        let cap_part = if cap.is_empty() {
+            String::new()
+        } else {
+            format!(" caption=\"{cap}\"")
+        };
+        match group_name.filter(|g| !g.is_empty() && *g != thread_id) {
+            Some(name) => println!(
+                "[send-attach] ms={} file_kb={file_kb} is_group={is_group} nhom=\"{name}\" ({thread_id}) time={time_hms}{cap_part}",
+                send_started.elapsed().as_millis()
+            ),
+            None => println!(
+                "[send-attach] ms={} file_kb={file_kb} is_group={is_group} nhom={thread_id} time={time_hms}{cap_part}",
+                send_started.elapsed().as_millis()
+            ),
+        }
         // TODO(upstream): SendMessageResponse của zalo-rs (pin d3b2cda)
         // chỉ có msg_id, KHÔNG trả cli_msg_id (clientId do upstream tự
         // sinh trong send_message/send_message_options và không trả ra).

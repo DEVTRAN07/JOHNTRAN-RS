@@ -183,6 +183,48 @@ pub fn vietnam_date_key_now() -> String {
     vietnam_date_key_from_unix(secs)
 }
 
+/// Cắt nội dung tin nhắn cho log: gộp thành 1 dòng (xuống dòng/tab →
+/// khoảng trắng), cắt ~200 ký tự (theo char, không cắt giữa ký tự
+/// UTF-8), thêm "…" khi cắt. Trả "" khi nội dung rỗng.
+/// Dùng cho khung log chat + các dòng log kỹ thuật (anti/latency/[slow]).
+pub fn log_snippet(text: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let one_line: String = text
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let one_line = one_line.trim();
+    if one_line.chars().count() <= MAX_CHARS {
+        return one_line.to_string();
+    }
+    let mut s: String = one_line.chars().take(MAX_CHARS).collect();
+    s.push('…');
+    s
+}
+
+/// Giờ Việt Nam `HH:MM:SS` (UTC+7) từ unix seconds — cùng cách tính
+/// offset như `vietnam_date_key_from_unix`, không cần chrono. Dùng cho
+/// log để user đọc giờ local thay vì timestamp UTC của tracing.
+pub fn vietnam_time_hms_from_unix(secs: u64) -> String {
+    let s = (secs as i64 + 7 * 3600).rem_euclid(86400);
+    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+/// Giờ Việt Nam hiện tại `HH:MM:SS`.
+pub fn vietnam_time_hms_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    vietnam_time_hms_from_unix(secs)
+}
+
 /// Số ngày kể từ epoch từ lịch Gregorius — nghịch đảo của
 /// `civil_from_days` (thuật toán Howard Hinnant).
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -253,6 +295,17 @@ pub fn extract_group_name(resp: &Value, thread_id: &str) -> String {
         }
     }
     str_field(resp, &["name", "groupName"])
+}
+
+/// Tên nhóm từ 1 object info của RIÊNG nhóm đó (đã bóc
+/// `gridInfoMap[gid]` — dạng cache trong `group_info_cache` của router
+/// và `group_info` của anti runtime). Khác `extract_group_name` (nhận
+/// cả response `get_group_info` rồi tự tìm theo id).
+pub fn group_name_of_info(info: &Value) -> String {
+    match info {
+        Value::String(s) => s.clone(),
+        _ => str_field(info, &["name", "groupName", "title", "displayName"]),
+    }
 }
 
 fn extract_uid_from_find_user(v: &Value) -> Option<String> {
@@ -2299,6 +2352,41 @@ mod tests {
         assert_eq!(vietnam_date_key_from_unix(1764003600), "2025-11-25");
         assert_eq!(vietnam_date_key_from_unix(1764003599), "2025-11-24");
         assert_eq!(format_unix_date(946684800), "01/01/2000");
+    }
+
+    #[test]
+    fn vietnam_time_hms_dung_gio_viet() {
+        // Unix 0 = 07:00:00 giờ VN; 1764003600 = 2025-11-25 00:00:00 +07.
+        assert_eq!(vietnam_time_hms_from_unix(0), "07:00:00");
+        assert_eq!(vietnam_time_hms_from_unix(1764003600), "00:00:00");
+        assert_eq!(vietnam_time_hms_from_unix(1764003600 + 3661), "01:01:01");
+        // Hết ngày vẫn quay về 00:00 (không tràn sang 24:xx).
+        assert_eq!(vietnam_time_hms_from_unix(1764089999), "23:59:59");
+    }
+
+    #[test]
+    fn group_name_of_info_doc_ten_nhom() {
+        let info = serde_json::json!({"name": "Nhóm test", "groupId": "123"});
+        assert_eq!(group_name_of_info(&info), "Nhóm test");
+        let info2 = serde_json::json!({"groupName": "Nhóm B"});
+        assert_eq!(group_name_of_info(&info2), "Nhóm B");
+        let info3 = serde_json::json!({"adminIds": ["1"]});
+        assert_eq!(group_name_of_info(&info3), "");
+    }
+
+    #[test]
+    fn log_snippet_gop_dong_va_cat_200_ky_tu() {
+        assert_eq!(log_snippet("  /stk 1\nstk 2\t"), "/stk 1 stk 2");
+        assert_eq!(log_snippet(""), "");
+        let long = "a".repeat(250);
+        let got = log_snippet(&long);
+        assert_eq!(got.chars().count(), 201); // 200 ký tự + "…"
+        assert!(got.ends_with('…'));
+        // Không cắt giữa ký tự UTF-8 (emoji tính 1 char).
+        let emoji = "😀".repeat(250);
+        let got2 = log_snippet(&emoji);
+        assert_eq!(got2.chars().count(), 201);
+        assert!(got2.is_char_boundary(got2.len()));
     }
 
     #[test]

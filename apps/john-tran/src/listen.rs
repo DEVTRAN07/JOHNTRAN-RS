@@ -49,7 +49,8 @@ use commands::metrics::{
     TOPCHAT_DEFAULT_MAX_HISTORY_PAGES, TOPCHAT_HISTORY_VERSION,
 };
 use commands::syscmds::{
-    extract_group_name, make_personal_message, vietnam_date_key_now, welcome_card_spec, CacheStat,
+    extract_group_name, group_name_of_info, make_personal_message, vietnam_date_key_now,
+    vietnam_time_hms_from_unix, vietnam_time_hms_now, welcome_card_spec, CacheStat,
 };
 use commands::EventFields;
 use media::cache::MediaCache;
@@ -116,6 +117,10 @@ struct Job {
     event_fields: EventFields,
     msg_id: Option<String>,
     cli_msg_id: Option<String>,
+    /// Unix ms lúc Zalo tạo tin nhắn (`data.ts`, 0 = không rõ) — dùng
+    /// cho log latency để hiện giờ VN của TIN NHẮN (không phải giờ
+    /// nhận/xử lý xong). Đặt lúc tạo Job trong ingest.
+    msg_ts_ms: u64,
     received: Instant,
     /// Lúc worker nhóm lấy job ra khỏi hàng đợi — để tách ms chờ hàng
     /// đợi (queue_ms) khỏi ms chạy lệnh + gửi trong log latency.
@@ -376,13 +381,48 @@ where
     out
 }
 
+/// Loại trả lời của bot cho log latency (user 2026-11-28: lệnh nào,
+/// trả thẻ Canvas hay text, mất bao nhiêu ms): "card" = ảnh thẻ Canvas,
+/// "text" = text thường, "voice" = voice note, "không" = không trả lời.
+fn reply_kind(reply: &Reply) -> &'static str {
+    match reply {
+        Reply::Attachment { .. }
+        | Reply::AttachmentWithMentions { .. }
+        | Reply::Attachments { .. }
+        | Reply::AttachmentRecall { .. }
+        | Reply::AttachmentWithMentionsRecall { .. } => "card",
+        Reply::Voice { .. } => "voice",
+        Reply::Text(_)
+        | Reply::TextWithMentions { .. }
+        | Reply::StyledText { .. } => "text",
+        Reply::None => "không",
+    }
+}
+
 async fn send_reply(
     bot: &ZaloBot,
     panel: &panel::PanelState,
+    router: &Router,
     job: &Job,
     reply: Reply,
 ) -> (bool, Option<(i64, i64)>) {
     let send_started = Instant::now();
+    // Context chi tiết cho log latency + [send-attach]: tên người gửi đã
+    // có trong job, tên nhóm resolve cache-only (anti đã seed từ tin nhắn
+    // — xem `seed_group_info` trong `enforce_anti`). Miss → fallback ID số.
+    let log_sender = job
+        .sender_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| job.uid_from.clone());
+    let log_group_name = router
+        .cached_group_name(&job.thread_id)
+        .await
+        .unwrap_or_else(|| job.thread_id.clone());
+    // Loại trả lời (card/text/voice/không) — tính TRƯỚC khi `match reply`
+    // move reply đi (dùng cho log latency ở cuối hàm).
+    let log_reply_kind = reply_kind(&reply);
+    let log_content = commands::syscmds::log_snippet(&job.text_trim);
     let (send_ok, sent_ids) = match reply {
         Reply::None => (true, None),
         Reply::Text(msg) => {
@@ -506,6 +546,7 @@ async fn send_reply(
                         &text,
                         &[],
                         job.is_group,
+                    Some(log_group_name.as_str()),
                     ),
                 ),
             )
@@ -596,6 +637,7 @@ async fn send_reply(
                             caption,
                             caption_mentions,
                             job.is_group,
+                        Some(log_group_name.as_str()),
                         ),
                     )
                     .await;
@@ -654,6 +696,7 @@ async fn send_reply(
                         &text,
                         &mentions,
                         job.is_group,
+                    Some(log_group_name.as_str()),
                     ),
                 ),
             )
@@ -697,6 +740,7 @@ async fn send_reply(
                         &text,
                         &[],
                         job.is_group,
+                    Some(log_group_name.as_str()),
                     ),
                 ),
             )
@@ -744,6 +788,7 @@ async fn send_reply(
                         &text,
                         &mentions,
                         job.is_group,
+                    Some(log_group_name.as_str()),
                     ),
                 ),
             )
@@ -804,28 +849,64 @@ async fn send_reply(
         .next()
         .unwrap_or("")
         .to_string();
+    // Giờ VN của TIN NHẮN (`data.ts` lúc tạo Job); 0 = không rõ → giờ hiện tại.
+    let log_time_hms = if job.msg_ts_ms > 0 {
+        vietnam_time_hms_from_unix(job.msg_ts_ms / 1000)
+    } else {
+        vietnam_time_hms_now()
+    };
+    // Dòng file log ngày (terminal vẫn in qua tracing như cũ) — cùng
+    // field với 2 nhánh dưới, chỉ khác nhãn chậm/nhanh.
+    let file_line = |slow: bool| {
+        format!(
+            "{} [latency] {} thread={} group_name=\"{}\" sender=\"{}\" cmd={} tra_loi={} ms={} queue_ms={} send_ms={} noi_dung=\"{}\"",
+            log_time_hms,
+            if slow { "Phản hồi chậm" } else { "Phản hồi" },
+            job.thread_id,
+            log_group_name,
+            log_sender,
+            cmd,
+            log_reply_kind,
+            ms,
+            queue_ms,
+            send_ms,
+            log_content
+        )
+    };
     if ms > 1000 {
         tracing::warn!(
             target: "latency",
             thread = %job.thread_id,
+            group_name = %log_group_name,
+            sender = %log_sender,
+            time = %log_time_hms,
             is_group = job.is_group,
             ms,
             queue_ms,
             send_ms,
             cmd = %cmd,
+            tra_loi = %log_reply_kind,
+            noi_dung = %log_content,
             "Phản hồi chậm"
         );
+        commands::daily_log::append_daily_log(&file_line(true));
     } else {
         tracing::debug!(
             target: "latency",
             thread = %job.thread_id,
+            group_name = %log_group_name,
+            sender = %log_sender,
+            time = %log_time_hms,
             is_group = job.is_group,
             ms,
             queue_ms,
             send_ms,
             cmd = %cmd,
+            tra_loi = %log_reply_kind,
+            noi_dung = %log_content,
             "Phản hồi"
         );
+        commands::daily_log::append_daily_log(&file_line(false));
     }
     (send_ok, sent_ids)
 }
@@ -1271,7 +1352,7 @@ fn spawn_thread_worker(
                     // `final_reaction`): Reply::None → không thả gì.
                     let had_reply = !matches!(reply, Reply::None);
                     let (send_ok, sent_ids) =
-                        send_reply(&bot2, &panel2, &job, reply).await;
+                        send_reply(&bot2, &panel2, &router2, &job, reply).await;
                     let armed_recall = if let Some((mid, cid)) = sent_ids {
                         if let Some(secs) = recall_override {
                             if secs > 0 && mid > 0 && cid > 0 {
@@ -1367,7 +1448,7 @@ fn spawn_thread_worker(
                         &name,
                         job.received.elapsed().as_secs_f64() * 1000.0,
                     );
-                    send_reply(&bot2, &panel2, &job, reply).await;
+                    send_reply(&bot2, &panel2, &router2, &job, reply).await;
                     shared_metrics().record_first_response(
                         &name,
                         job.received.elapsed().as_secs_f64() * 1000.0,
@@ -1425,7 +1506,7 @@ fn spawn_thread_worker(
                 } else {
                     reply
                 };
-                let _ = send_reply(&bot, &panel, &job, reply).await;
+                let _ = send_reply(&bot, &panel, &router, &job, reply).await;
             }
         }
     });
@@ -2484,6 +2565,115 @@ async fn cached_group_info(
     info
 }
 
+/// Giá trị `group_info` đã cache của 1 nhóm (CHỈ đọc, không fetch —
+/// khác `cached_group_info` ở trên, hàm đó FETCH khi miss). Dùng cho
+/// log chi tiết + seed tên nhóm sang cache router.
+async fn cached_group_info_value(rt: &AntiRuntime, thread_id: &str) -> Option<Value> {
+    let guard = rt.inner.lock().await;
+    let (v, at) = guard.group_info.get(thread_id)?;
+    if at.elapsed() >= GROUP_INFO_TTL {
+        return None;
+    }
+    Some(v.clone())
+}
+
+/// Tên nhóm, CHỈ đọc cache `group_info` của anti runtime (đã nạp bởi
+/// `resolve_bot_role` trên đường tin nhắn). Miss/hết TTL → None.
+async fn cached_group_name(rt: &AntiRuntime, thread_id: &str) -> Option<String> {
+    let v = cached_group_info_value(rt, thread_id).await?;
+    let name = group_name_of_info(&v);
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Tên nhóm cho log (khung chat/latency): thử cache anti trước rồi
+/// cache router, đều miss → trả ID số. Chỉ đọc cache, KHÔNG fetch.
+async fn group_name_for_log(
+    rt: &AntiRuntime,
+    router: &Router,
+    thread_id: &str,
+) -> String {
+    if let Some(name) = cached_group_name(rt, thread_id).await {
+        return name;
+    }
+    if let Some(name) = router.cached_group_name(thread_id).await {
+        return name;
+    }
+    thread_id.to_string()
+}
+
+/// Uid người gửi trích từ event thô (`data.uidFrom` / `uidFrom`).
+fn uid_of_event(event: &Value) -> String {
+    let data = event.get("data").unwrap_or(event);
+    data.get("uidFrom")
+        .or_else(|| data.get("uid_from"))
+        .or_else(|| event.get("uidFrom"))
+        .and_then(value_to_string)
+        .unwrap_or_default()
+}
+
+/// Context chi tiết cho log anti (đã resolve 1 lần trong enforce_anti,
+/// truyền xuống execute_anti_actions để log tóm tắt khi xử lý xong).
+/// Tất cả đều trích từ event / đọc cache, KHÔNG gọi API.
+struct AntiLogCtx {
+    sender: String,
+    group_name: String,
+    time_hms: String,
+    content: String,
+}
+
+/// Nội dung text của tin nhắn trích từ event thô — cùng cách
+/// `parse_message_event` lấy text (`data.content` là chuỗi, hoặc
+/// object thì lấy `title`). Tin không có text (ảnh/sticker/voice)
+/// trả "".
+fn event_text(event: &Value) -> String {
+    let data = event.get("data").unwrap_or(event);
+    match data.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(o)) => o
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Context chi tiết cho log anti: tên người gửi, tên nhóm, giờ VN của
+/// tin nhắn, nội dung (~200 ký tự, 1 dòng). Tên gửi fallback về uid
+/// ("" → "-"); tên nhóm fallback về ID số; giờ fallback về `now_ms`
+/// khi event không có timestamp.
+async fn anti_log_ctx(
+    rt: &AntiRuntime,
+    thread_id: &str,
+    event: &Value,
+    now_ms: u64,
+) -> AntiLogCtx {
+    let uid = uid_of_event(event);
+    let sender = display_name_of(event, &uid);
+    let sender = if sender.trim().is_empty() {
+        "-".to_string()
+    } else {
+        sender
+    };
+    let group_name = cached_group_name(rt, thread_id)
+        .await
+        .unwrap_or_else(|| thread_id.to_string());
+    let time_hms = message_timestamp_ms(event)
+        .map(|ts| vietnam_time_hms_from_unix(ts / 1000))
+        .unwrap_or_else(|| vietnam_time_hms_from_unix(now_ms / 1000));
+    let content = commands::syscmds::log_snippet(&event_text(event));
+    AntiLogCtx {
+        sender,
+        group_name,
+        time_hms,
+        content,
+    }
+}
+
 async fn resolve_bot_role(rt: &AntiRuntime, bot: &ZaloBot, thread_id: &str) -> anti::BotRole {
     {
         let guard = rt.inner.lock().await;
@@ -2586,7 +2776,20 @@ async fn execute_anti_actions(
     actions: Vec<anti::AntiAction>,
     plan_state_changed: bool,
     now_ms: u64,
+    log_ctx: &AntiLogCtx,
 ) -> HashSet<String> {
+    // Lý do vi phạm lấy từ notice trong actions (violation có `reason`,
+    // nude thì chỉ có điểm số) — dùng cho dòng tóm tắt cuối hàm.
+    let reason = actions
+        .iter()
+        .find_map(|a| match a {
+            anti::AntiAction::SendViolationNotice { data, .. } => Some(data.reason.clone()),
+            anti::AntiAction::SendNudeNotice { data, .. } => {
+                Some(format!("ảnh nhạy cảm ({}%)", data.score_pct))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "-".to_string());
     let mut delete = DeleteReport::default();
     let mut kick = KickReport::default();
     let mut kicked: HashSet<String> = HashSet::new();
@@ -2901,6 +3104,32 @@ async fn execute_anti_actions(
             }
         }
     }
+    // Tóm tắt xử lý (user 2026-11-28: log anti phải thấy tin bị xóa/chặn
+    // + lý do): chỉ log khi thật sự đã xóa hoặc kick (cảnh cáo đơn lẻ
+    // đã có notice gửi về nhóm). Giữ nguyên field cũ không có — dòng
+    // này mới hoàn toàn nên dùng đúng field đã chốt (group/group_name/
+    // sender/time/noi_dung) + kết quả xử lý; ghi thêm vào file ngày.
+    if delete.attempted > 0 || kick.attempted {
+        let err = delete
+            .first_error
+            .clone()
+            .or_else(|| kick.error.clone())
+            .unwrap_or_default();
+        tracing::warn!(target: "anti", group = %thread_id, group_name = %log_ctx.group_name, sender = %log_ctx.sender, time = %log_ctx.time_hms, noi_dung = %log_ctx.content, xoa = format!("{}/{}", delete.deleted, delete.attempted), kick = kick.succeeded, ly_do = %reason, loi = %err, "Anti đã xử lý tin vi phạm");
+        commands::daily_log::append_daily_log(&format!(
+            "{} [anti] Anti đã xử lý tin vi phạm group={} group_name=\"{}\" sender=\"{}\" xoa={}/{} kick={} ly_do=\"{}\" noi_dung=\"{}\"{}",
+            log_ctx.time_hms,
+            thread_id,
+            log_ctx.group_name,
+            log_ctx.sender,
+            delete.deleted,
+            delete.attempted,
+            kick.succeeded,
+            reason,
+            log_ctx.content,
+            if err.is_empty() { String::new() } else { format!(" loi=\"{err}\"") }
+        ));
+    }
     kicked
 }
 
@@ -2931,6 +3160,11 @@ async fn enforce_anti(
         return HashSet::new();
     }
     let bot_role = resolve_bot_role(rt, bot, thread_id).await;
+    // Seed tên nhóm sang cache router để log [slow]/latency của lệnh sau
+    // trong nhóm hiện tên (chỉ đọc lại cache anti vừa nạp, KHÔNG fetch).
+    if let Some(info) = cached_group_info_value(rt, thread_id).await {
+        router.seed_group_info(thread_id, &info).await;
+    }
     ensure_anti_state(rt, router, thread_id).await;
     let mut outcome = rt
         .with_input(
@@ -3055,6 +3289,9 @@ async fn enforce_anti(
             }
         };
     }
+    // Context chi tiết cho log (tính 1 lần, dùng chung các nhánh dưới):
+    // tên người gửi + tên nhóm + giờ VN + nội dung tin nhắn (cache/event only).
+    let log_ctx = anti_log_ctx(rt, thread_id, &event, now_ms).await;
     match outcome {
         anti::AntiOutcome::Ignore {
             reason,
@@ -3062,7 +3299,19 @@ async fn enforce_anti(
         } => {
             // Log lý do bỏ qua để chẩn đoán từ xa (vd bot-chua-co-qtv,
             // khong-co-co-bat, tin-do-bot-gui): trước đây Ignore mất hút.
-            tracing::warn!(target: "anti", group = %thread_id, %reason, "Anti bỏ qua tin nhắn");
+            // Giữ nguyên field cũ (group, reason), append tên nhóm +
+            // tên người gửi + giờ VN + nội dung vào cuối; ghi thêm vào
+            // file log ngày (terminal vẫn in qua tracing như cũ).
+            tracing::warn!(target: "anti", group = %thread_id, %reason, group_name = %log_ctx.group_name, sender = %log_ctx.sender, time = %log_ctx.time_hms, noi_dung = %log_ctx.content, "Anti bỏ qua tin nhắn");
+            commands::daily_log::append_daily_log(&format!(
+                "{} [anti] Anti bỏ qua tin nhắn group={} group_name=\"{}\" sender=\"{}\" reason={} noi_dung=\"{}\"",
+                log_ctx.time_hms,
+                thread_id,
+                log_ctx.group_name,
+                log_ctx.sender,
+                reason,
+                log_ctx.content
+            ));
             if state_changed {
                 if let Err(e) = save_anti_state(rt, router, thread_id).await {
                     println!("[anti] lưu state nhóm {thread_id} lỗi: {e}");
@@ -3074,11 +3323,29 @@ async fn enforce_anti(
             actions,
             state_changed,
         } => {
-            execute_anti_actions(rt, router, bot, thread_id, actions, state_changed, now_ms)
-                .await
+            execute_anti_actions(
+                rt,
+                router,
+                bot,
+                thread_id,
+                actions,
+                state_changed,
+                now_ms,
+                &log_ctx,
+            )
+            .await
         }
         anti::AntiOutcome::Observed { rule } => {
-            tracing::info!(target: "anti", group = %thread_id, %rule, "Tin nhắn khớp quy tắc Anti (observe)");
+            tracing::info!(target: "anti", group = %thread_id, %rule, group_name = %log_ctx.group_name, sender = %log_ctx.sender, time = %log_ctx.time_hms, noi_dung = %log_ctx.content, "Tin nhắn khớp quy tắc Anti (observe)");
+            commands::daily_log::append_daily_log(&format!(
+                "{} [anti] Tin nhắn khớp quy tắc Anti (observe) group={} group_name=\"{}\" sender=\"{}\" rule={} noi_dung=\"{}\"",
+                log_ctx.time_hms,
+                thread_id,
+                log_ctx.group_name,
+                log_ctx.sender,
+                rule,
+                log_ctx.content
+            ));
             HashSet::new()
         }
         anti::AntiOutcome::NeedUrlScan(_)
@@ -3701,6 +3968,131 @@ fn display_name_of(raw: &Value, uid_from: &str) -> String {
         .to_string()
 }
 
+/// Loại tin cho khung log chat (user 2026-11-28: lệnh / tin thường /
+/// ảnh / sticker / voice). Text bắt đầu bằng prefix nhóm → "lệnh";
+/// còn lại theo `msgType` (`chat.sticker`, `chat.photo`/`chat.image`/
+/// `chat.gif`, `chat.voice`/`voice`/`audio`, `chat.video`); không rõ
+/// thì "tin thường". Chỉ đọc event, không gọi API.
+fn message_kind(raw: &Value, text: &str, prefix: &str) -> &'static str {
+    if !prefix.is_empty() && text.trim_start().starts_with(prefix) {
+        return "lệnh";
+    }
+    let mt = message_type_of(raw).to_ascii_lowercase();
+    if mt.contains("sticker") {
+        "sticker"
+    } else if mt.contains("photo") || mt.contains("image") || mt.contains("gif") || mt.contains("doodle") {
+        "ảnh"
+    } else if mt.contains("voice") || mt.contains("audio") {
+        "voice"
+    } else if mt.contains("video") {
+        "video"
+    } else {
+        "tin thường"
+    }
+}
+
+/// Vẽ 1 khung log cho 1 tin nhắn đến (box viền Unicode): mỗi chat 1 khung
+/// riêng để dễ nhìn/quản lý (user 2026-11-28). Trả String nhiều dòng
+/// (không in trực tiếp để test được + ghi file được). Nội dung đã cắt
+/// ~200 ký tự, 1 dòng (caller cắt trước bằng `log_snippet`).
+/// Các dòng: người gửi (+ vai trò + uid), nhóm, loại tin, nội dung.
+fn chat_frame(
+    time_hms: &str,
+    sender: &str,
+    role_label: &str,
+    uid: &str,
+    group: &str,
+    kind: &str,
+    content: &str,
+) -> String {
+    let sender_line = if uid.is_empty() {
+        format!("Người gửi: {sender} ({role_label})")
+    } else {
+        format!("Người gửi: {sender} ({role_label}) · {uid}")
+    };
+    let lines = vec![
+        sender_line,
+        format!("Nhóm: {group}"),
+        format!("Loại: {kind}"),
+        format!("Nội dung: {content}"),
+    ];
+    let inner = lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(20);
+    let dash = |n: usize| "─".repeat(n);
+    let mut out = String::new();
+    let head_fill = (inner + 4).saturating_sub(time_hms.len() + 5);
+    out.push_str(&format!("┌─ {time_hms} {}┐\n", dash(head_fill)));
+    for line in &lines {
+        let pad = inner.saturating_sub(line.chars().count());
+        out.push_str(&format!("│ {}{} │\n", line, " ".repeat(pad)));
+    }
+    out.push_str(&format!("└{}┘", dash(inner + 2)));
+    out
+}
+
+/// Bảng 6 màu ANSI sáng cho viền khung log chat (user 2026-11-28: mỗi
+/// tin 1 khung, viền tô 1 màu ngẫu nhiên — cyan / green / yellow /
+/// magenta / blue / white-bright). Chỉ dùng cho TERMINAL — file log
+/// ngày giữ text thuần (không mã ANSI) để đọc/grep được. Màu theo
+/// level của tracing (WARN/ERROR...) và banner boot giữ nguyên, không
+/// đổi.
+const FRAME_BORDER_COLORS: [&str; 6] = ["96", "92", "93", "95", "94", "97"];
+
+/// Chọn 1 màu viền khung từ seed — trộn xorshift64* y hệt
+/// `random_text_colors` trong canvas/theme.rs (seed lấy từ
+/// `canvas::theme::render_seed()` ở điểm gọi), rồi lấy `seed % 6`.
+fn frame_border_color(seed: u64) -> &'static str {
+    let mut x = seed ^ 0x2545f4914f6cdd1d;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    let mixed = x.wrapping_mul(0x2545f4914f6cdd1d);
+    FRAME_BORDER_COLORS[(mixed % FRAME_BORDER_COLORS.len() as u64) as usize]
+}
+
+/// Tô màu CHỈ ký tự viền của khung (┌─┐│└─┘): dòng đầu/cuối tô toàn bộ
+/// ký tự viền; các dòng giữa chỉ tô ký tự │ ở đầu/cuối dòng — nội dung
+/// người dùng có chứa `─` cũng không bị tô. Các ký tự viền kề nhau gom
+/// thành 1 span ANSI (`\x1b[<mã>m...\x1b[0m`) cho gọn. Khung không có
+/// viền thì trả nguyên.
+fn colorize_frame_border(frame: &str, color_code: &str) -> String {
+    const BORDER: [char; 6] = ['┌', '─', '┐', '│', '└', '┘'];
+    let lines: Vec<&str> = frame.lines().collect();
+    let total = lines.len();
+    let mut out = String::with_capacity(frame.len() + 64);
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let n = chars.len();
+        let mut open = false;
+        for (j, c) in chars.iter().enumerate() {
+            let is_border = if i == 0 || i + 1 == total {
+                BORDER.contains(c)
+            } else {
+                (j == 0 || j + 1 == n) && *c == '│'
+            };
+            if is_border && !open {
+                out.push_str(&format!("\x1b[{color_code}m"));
+                open = true;
+            } else if !is_border && open {
+                out.push_str("\x1b[0m");
+                open = false;
+            }
+            out.push(*c);
+        }
+        if open {
+            out.push_str("\x1b[0m");
+        }
+    }
+    out
+}
+
 /// Chạy vòng listen cho tới khi cần thoát (SIGINT/SIGTERM hoặc
 /// 3 lần fail liên tiếp). Caller (main) dọn dẹp rồi exit(2) như cũ.
 /// `panel` nhận số liệu tin/lệnh/lỗi + tin gần đây + log cho panel
@@ -4180,7 +4572,32 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                             .observe_group_message(&thread_obs, &raw_obs, &bot_uid_obs, now_obs)
                                             .await
                                         {
-                                            tracing::info!(target: "anti", mode = "observe", group = %thread_obs, %rule, "Tin nhắn khớp quy tắc Anti");
+                                            // Chi tiết cho log (cache/event only):
+                                            // tên người gửi từ event, tên nhóm
+                                            // từ cache router, giờ VN của tin.
+                                            let obs_uid = uid_of_event(&raw_obs);
+                                            let obs_sender = display_name_of(&raw_obs, &obs_uid);
+                                            let obs_sender = if obs_sender.trim().is_empty() {
+                                                "-".to_string()
+                                            } else {
+                                                obs_sender
+                                            };
+                                            let obs_group = router_obs
+                                                .cached_group_name(&thread_obs)
+                                                .await
+                                                .unwrap_or_else(|| thread_obs.clone());
+                                            let obs_time = message_timestamp_ms(&raw_obs)
+                                                .map(|ts| vietnam_time_hms_from_unix(ts / 1000))
+                                                .unwrap_or_else(vietnam_time_hms_now);
+                                            let obs_content =
+                                                commands::syscmds::log_snippet(&event_text(
+                                                    &raw_obs,
+                                                ));
+                                            tracing::info!(target: "anti", mode = "observe", group = %thread_obs, %rule, group_name = %obs_group, sender = %obs_sender, time = %obs_time, noi_dung = %obs_content, "Tin nhắn khớp quy tắc Anti");
+                                            commands::daily_log::append_daily_log(&format!(
+                                                "{} [anti] Tin nhắn khớp quy tắc Anti group={} group_name=\"{}\" sender=\"{}\" rule={} noi_dung=\"{}\"",
+                                                obs_time, thread_obs, obs_group, obs_sender, rule, obs_content
+                                            ));
                                         }
                                     });
                                 }
@@ -4274,6 +4691,80 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                             });
                                         }
                                     }
+                                }
+                                // Khung log chat (user 2026-11-28: 1 chat = 1
+                                // khung riêng để dễ nhìn/quản lý): in cho MỌI
+                                // tin đã parse + qua dedup — kể cả nhóm đang
+                                // tắt bot, chat riêng, tin không text (ảnh/
+                                // sticker/voice) — vì khung là nhật ký tin
+                                // đến, không phải log xử lý lệnh. Đặt sau
+                                // spawn anti (đã có group_settings để biết
+                                // prefix nhóm) và TRƯỚC các `continue` bỏ
+                                // tin riêng/self/rỗng ở dưới. Ghi thêm vào
+                                // file log ngày; terminal vẫn in như cũ.
+                                {
+                                    let frame_time = message_timestamp_ms(raw)
+                                        .map(|ts| {
+                                            vietnam_time_hms_from_unix(ts / 1000)
+                                        })
+                                        .unwrap_or_else(vietnam_time_hms_now);
+                                    let frame_sender = display_name_of(raw, &uid_from);
+                                    let frame_role = match commands::syscmds::requester_role(
+                                        &uid_from, &cfg,
+                                    ) {
+                                        "owner" => "Chủ",
+                                        "admin" => "Admin",
+                                        "support" => "Hỗ trợ",
+                                        _ => "Thường",
+                                    };
+                                    let frame_group = if is_group {
+                                        let name = group_name_for_log(
+                                            &anti_rt, &router, &thread_id,
+                                        )
+                                        .await;
+                                        if name == thread_id {
+                                            name
+                                        } else {
+                                            format!("{name} ({thread_id})")
+                                        }
+                                    } else {
+                                        "Chat riêng".to_string()
+                                    };
+                                    let frame_prefix = group_settings
+                                        .as_ref()
+                                        .map(|gs| gs.prefix.as_str())
+                                        .unwrap_or(cfg.prefix.as_str());
+                                    let frame_kind =
+                                        message_kind(raw, &text, frame_prefix);
+                                    let frame_content = if text.trim().is_empty() {
+                                        match frame_kind {
+                                            "sticker" => "[Sticker]".to_string(),
+                                            "ảnh" => "[Ảnh]".to_string(),
+                                            "voice" => "[Voice]".to_string(),
+                                            "video" => "[Video]".to_string(),
+                                            _ => "[Tin nhắn]".to_string(),
+                                        }
+                                    } else {
+                                        commands::syscmds::log_snippet(&text)
+                                    };
+                                    let frame = chat_frame(
+                                        &frame_time,
+                                        &frame_sender,
+                                        frame_role,
+                                        &uid_from,
+                                        &frame_group,
+                                        frame_kind,
+                                        &frame_content,
+                                    );
+                                    // Terminal: viền khung tô 1 màu ANSI
+                                    // ngẫu nhiên (mỗi tin 1 màu); file log
+                                    // ngày giữ text thuần, KHÔNG mã ANSI.
+                                    let colored = colorize_frame_border(
+                                        &frame,
+                                        frame_border_color(canvas::theme::render_seed()),
+                                    );
+                                    println!("{colored}");
+                                    commands::daily_log::append_daily_log(&frame);
                                 }
                                 // Bỏ qua chat riêng nếu tắt.
                                 if !is_group && !cfg.allow_private_command {
@@ -4427,6 +4918,8 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         event_fields,
                                         msg_id: raw_msg_id,
                                         cli_msg_id,
+                                        msg_ts_ms: message_timestamp_ms(raw)
+                                            .unwrap_or_else(now_ms),
                                         received,
                                         dequeued_at: received,
                                     },
@@ -4514,6 +5007,89 @@ mod tests {
         assert!(key(42, "text") != key(43, "photo"));
         assert!(key(43, "photo") == key(43, "photo"));
         assert!(key(0, "text") != key(0, "photo"));
+    }
+
+    #[test]
+    fn chat_frame_du_4_dong_va_can_le() {
+        let frame = chat_frame(
+            "07:39:12",
+            "Trần Đình Quang",
+            "Chủ",
+            "418669971689260834",
+            "Nhóm test (1071396243319512371)",
+            "lệnh",
+            "/stk 1",
+        );
+        let lines: Vec<&str> = frame.lines().collect();
+        assert_eq!(lines.len(), 6); // header + 4 dòng + footer
+        assert!(lines[0].starts_with("┌─ 07:39:12 "));
+        assert!(lines[0].ends_with('┐'));
+        assert!(lines[5].starts_with('└') && lines[5].ends_with('┘'));
+        // Mọi dòng cùng độ rộng (tính theo char) để khung không lệch.
+        let widths: Vec<usize> = lines.iter().map(|l| l.chars().count()).collect();
+        assert!(
+            widths.iter().all(|w| *w == widths[0]),
+            "dòng lệch: {widths:?}\n{frame}"
+        );
+        assert!(frame.contains("Người gửi: Trần Đình Quang (Chủ) · 418669971689260834"));
+        assert!(frame.contains("Nhóm: Nhóm test (1071396243319512371)"));
+        assert!(frame.contains("Loại: lệnh"));
+        assert!(frame.contains("Nội dung: /stk 1"));
+    }
+
+    #[test]
+    fn message_kind_phan_loai_dung() {
+        let cmd = json!({"data": {"msgType": "chat.text", "content": "/menu"}});
+        assert_eq!(message_kind(&cmd, "/menu", "/"), "lệnh");
+        let plain = json!({"data": {"msgType": "chat.text", "content": "hello"}});
+        assert_eq!(message_kind(&plain, "hello", "/"), "tin thường");
+        let sticker = json!({"data": {"msgType": "chat.sticker"}});
+        assert_eq!(message_kind(&sticker, "", "/"), "sticker");
+        let photo = json!({"data": {"msgType": "chat.photo"}});
+        assert_eq!(message_kind(&photo, "", "/"), "ảnh");
+        let voice = json!({"data": {"msgType": "chat.voice"}});
+        assert_eq!(message_kind(&voice, "", "/"), "voice");
+        // Text không bắt đầu bằng prefix nhóm thì không phải lệnh.
+        let other_prefix = json!({"data": {"msgType": "chat.text"}});
+        assert_eq!(message_kind(&other_prefix, "/menu", "!"), "tin thường");
+    }
+
+    #[test]
+    fn colorize_frame_border_chi_to_vien() {
+        let frame = chat_frame(
+            "07:39:12",
+            "Trần Đình Quang",
+            "Chủ",
+            "418669971689260834",
+            "Nhóm test (1071396243319512371)",
+            "lệnh",
+            "/stk 1 ─ test",
+        );
+        assert!(!frame.contains('\x1b')); // khung thuần không có ANSI
+        let colored = colorize_frame_border(&frame, "96");
+        // Viền được tô: góc trái trên + góc phải dưới nằm trong span màu.
+        assert!(colored.contains("\x1b[96m┌"));
+        assert!(colored.contains("┘\x1b[0m"));
+        // Nội dung KHÔNG bị tô: tên/người gửi, lệnh và ký tự ─ trong
+        // nội dung đứng ngoài mọi span ANSI (không có escape ngay trước).
+        assert!(!colored.contains("\x1b[96mTrần"));
+        assert!(!colored.contains("\x1b[96m/stk"));
+        assert!(!colored.contains("\x1b[96m─ test"));
+        // Bỏ mã ANSI thì về đúng khung thuần (file log dùng bản này).
+        let stripped: String = colored.replace("\x1b[96m", "").replace("\x1b[0m", "");
+        assert_eq!(stripped, frame);
+    }
+
+    #[test]
+    fn frame_border_color_nam_trong_bang_6_mau() {
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..1000u64 {
+            let c = frame_border_color(seed);
+            assert!(FRAME_BORDER_COLORS.contains(&c), "mã lạ: {c}");
+            seen.insert(c);
+        }
+        // Trộn đều: 1000 seed phải ra nhiều màu khác nhau, không dồn 1 màu.
+        assert!(seen.len() >= 4, "chỉ ra {} màu: {seen:?}", seen.len());
     }
 
     #[test]
