@@ -26,6 +26,14 @@ fn cache_key(store: &Store, thread_id: &str) -> (String, String) {
     (source, thread_id.to_string())
 }
 
+/// Seed một ThreadData đã được đọc/parse từ cùng record ở tầng gọi.
+/// Tránh đọc store lần hai khi listener cần cả field có kiểu lẫn key JSON thô.
+pub fn cache_data(store: &Store, thread_id: &str, data: ThreadData) {
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(cache_key(store, thread_id), (data, Instant::now()));
+    }
+}
+
 pub async fn get_data(store: &Store, thread_id: &str) -> Result<ThreadData, StoreError> {
     let key = cache_key(store, thread_id);
     {
