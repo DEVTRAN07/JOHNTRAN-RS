@@ -246,26 +246,37 @@ async fn discover_client_id_candidates(client: &reqwest::Client) -> Result<Vec<S
         }
     }
 
+    // Tải 15 bundle JS SONG SONG (JoinSet) thay vì nối tiếp: mỗi bundle
+    // timeout 5s nên bản nối tiếp cũ tốn tới ~10s+ ở lần search đầu
+    // sau restart (log live 19:04: search 9993ms) — song song thì chỉ
+    // còn bằng bundle chậm nhất. Kết quả gom giống hệt bản nối tiếp
+    // (cùng tập URL, cùng thứ tự ưu tiên qua `candidates.contains`).
     let script_urls = script_urls_from_html(&html);
+    let mut fetch_set = tokio::task::JoinSet::new();
     for url in script_urls.iter().take(15) {
-        let Ok(resp) = client
-            .get(url)
-            .header("User-Agent", UA)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-        else {
-            continue;
-        };
-        let Ok(js) = resp.text().await else {
-            continue;
-        };
-        for id in extract_all_client_ids(&js)
-            .into_iter()
-            .chain(extract_all_client_ids(url))
-        {
-            if !candidates.contains(&id) {
-                candidates.push(id);
+        let client = client.clone();
+        let url = url.clone();
+        fetch_set.spawn(async move {
+            let resp = client
+                .get(&url)
+                .header("User-Agent", UA)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .ok()?;
+            let js = resp.text().await.ok()?;
+            Some((url, js))
+        });
+    }
+    while let Some(joined) = fetch_set.join_next().await {
+        if let Ok(Some((url, js))) = joined {
+            for id in extract_all_client_ids(&js)
+                .into_iter()
+                .chain(extract_all_client_ids(&url))
+            {
+                if !candidates.contains(&id) {
+                    candidates.push(id);
+                }
             }
         }
     }
@@ -301,6 +312,19 @@ async fn discover_client_id(client: &reqwest::Client) -> Result<String, MusicErr
     let first = candidates[0].clone();
     set_cached_client_id(&first);
     Ok(first)
+}
+
+/// Làm ấm cache `client_id` SoundCloud ở nền khi bot khởi động: lần
+/// search /scl đầu tiên sau restart phải trả chi phí discovery (tải
+/// trang chủ + 15 bundle JS, tới ~10s trên log live 19:04) — warmup
+/// ở boot để search đầu chỉ còn 1 lần gọi API. Best-effort: lỗi/mất
+/// mạng thì thôi, search đầu sẽ tự discovery lại. Giới hạn 30s để
+/// task nền không treo mãi.
+pub async fn warmup_client_id(client: &reqwest::Client) {
+    match tokio::time::timeout(Duration::from_secs(30), discover_client_id(client)).await {
+        Ok(Ok(_)) => println!("[scl] warmup client_id xong"),
+        _ => println!("[scl] warmup client_id chưa được (search đầu sẽ tự lấy)"),
+    }
 }
 
 async fn api_get(
@@ -852,5 +876,27 @@ mod tests {
             None => std::env::remove_var("FFMPEG_PATH"),
         }
         assert_eq!(ffmpeg_bin(), "ffmpeg");
+    }
+
+    /// Discovery dùng `client_id` đã cache thì không chạm mạng: warmup
+    /// ở boot xong, search /scl đầu tiên không phải tải lại trang chủ
+    /// + bundle JS. (Khôi phục cache cũ sau test để không ảnh hưởng
+    /// test khác trong cùng process.)
+    #[tokio::test]
+    async fn discovery_dung_client_id_da_cache_khong_cham_mang() {
+        let prev = cached_client_id();
+        set_cached_client_id("test-client-id-123");
+        let client = reqwest::Client::new();
+        let candidates = discover_client_id_candidates(&client)
+            .await
+            .expect("có cache thì discovery không lỗi");
+        assert!(
+            candidates.contains(&"test-client-id-123".to_string()),
+            "candidates phải chứa id đã cache, thực tế: {candidates:?}"
+        );
+        match prev {
+            Some(v) => set_cached_client_id(&v),
+            None => clear_cached_client_id(),
+        }
     }
 }

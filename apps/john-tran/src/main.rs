@@ -476,7 +476,7 @@ async fn main() {
         ));
     }
     // Chi tiết hơn JS: JS không in số lệnh đã nạp. Số nhóm lấy từ đúng
-    // bảng menu (/menu dùng collect_menu_groups) — 10 nhóm, 73 lệnh.
+    // bảng menu (/menu dùng collect_menu_groups) — 10 nhóm, 64 lệnh.
     let command_total = commands::admin::COMMAND_REGISTRY.len();
     let group_total = commands::admin::collect_menu_groups(true, true).len();
     log.info(&format!(
@@ -592,6 +592,9 @@ async fn main() {
         });
     }
     router.set_config_path(config_path).await;
+    // Làm ấm client_id SoundCloud ở nền để lệnh /scl đầu tiên sau
+    // restart không phải chờ discovery (~10s trên log live 19:04).
+    router.spawn_music_warmup();
     // Gắn bot vào panel (tra tên nhóm + gửi tin từ mục Zalo Chat).
     panel_state.set_bot(bot.clone());
     panel_state.set_logged_in(true);
