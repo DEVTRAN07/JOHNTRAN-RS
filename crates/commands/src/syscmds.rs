@@ -112,20 +112,40 @@ fn now_millis() -> u128 {
         .unwrap_or(0)
 }
 
-/// Ghi PNG render được ra file tạm, trả đường dẫn (router gửi xong tự dọn
-/// như khối `finally` của JS).
-fn write_png_temp(prefix: &str, thread_id: &str, png: &[u8]) -> Result<PathBuf, String> {
+/// Ghi ảnh card render được ra file tạm (.jpg), trả đường dẫn (router gửi xong tự dọn).
+fn write_png_temp(prefix: &str, thread_id: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let path =
-        std::env::temp_dir().join(format!("{}-{}-{}.png", prefix, thread_id, now_millis()));
-    std::fs::write(&path, png).map_err(|e| e.to_string())?;
+        std::env::temp_dir().join(format!("{}-{}-{}.jpg", prefix, thread_id, now_millis()));
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
-/// Render PNG + ghi file tạm trên blocking pool thay vì trên executor
-/// async: `canvas::render_png` decode ảnh nền + resize + encode PNG
-/// đồng bộ (vài trăm ms với canvas 1280px). Mọi lệnh vẽ thẻ
-/// (/menu, /stats, /topchat, /jobs, /card, /welcome) đều qua đây để
-/// 1 lần render không làm chậm các task khác trên cùng worker thread.
+static CARD_BYTES_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<u8>)>>,
+> = std::sync::OnceLock::new();
+
+fn is_cacheable_card_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "mybank"
+            | "noitu-guide"
+            | "noitu_guide"
+            | "stk-categories"
+            | "stk_categories"
+            | "stk-category"
+            | "stk_category"
+            | "anti-panel"
+            | "anti_panel"
+            | "events"
+            | "admin"
+            | "menu-folder"
+            | "menu_folder"
+    )
+}
+
+/// Render card JPEG + ghi file tạm trên blocking pool thay vì trên executor
+/// async: mọi lệnh vẽ thẻ (/menu, /stats, /topchat, /jobs, /card, /welcome)
+/// đều qua đây; JPEG nhỏ hơn PNG 10-20x giúp upload Zalo < 1s.
 pub(crate) async fn render_png_temp(
     prefix: &str,
     thread_id: &str,
@@ -134,8 +154,35 @@ pub(crate) async fn render_png_temp(
     let prefix = prefix.to_string();
     let thread_id = thread_id.to_string();
     tokio::task::spawn_blocking(move || {
-        let png = canvas::render_png(&spec)?;
-        write_png_temp(&prefix, &thread_id, &png)
+        let kind = spec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let cache_key = if is_cacheable_card_type(kind) {
+            serde_json::to_string(&spec).ok()
+        } else {
+            None
+        };
+        if let Some(ref key) = cache_key {
+            let map = CARD_BYTES_CACHE
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(guard) = map.lock() {
+                if let Some((ts, bytes)) = guard.get(key) {
+                    if ts.elapsed() < std::time::Duration::from_secs(30) {
+                        return write_png_temp(&prefix, &thread_id, bytes);
+                    }
+                }
+            }
+        }
+        let jpg = canvas::render_jpeg(&spec)?;
+        if let Some(key) = cache_key {
+            let map = CARD_BYTES_CACHE
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut guard) = map.lock() {
+                if guard.len() >= 32 {
+                    guard.clear();
+                }
+                guard.insert(key, (std::time::Instant::now(), jpg.clone()));
+            }
+        }
+        write_png_temp(&prefix, &thread_id, &jpg)
     })
     .await
     .map_err(|e| format!("render task lỗi: {e}"))?
@@ -1837,6 +1884,16 @@ pub fn card_spec(user: &CardUser) -> Value {
 /// Chạy lệnh `card`. Ảnh đại diện thật cần tải trước rồi đưa bytes vào
 /// spec — renderer Rust chưa có nên spec chỉ mang `avatarUrl` (nhánh JS
 /// khi thiếu ảnh cũng vẽ fallback chữ cái đầu).
+fn shared_avatar_http() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(1500))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 pub async fn run_card(
     ctx: &CmdCtx<'_>,
     mentions: &[Mention],
@@ -1865,16 +1922,11 @@ pub async fn run_card(
                 .map(|e| e > std::time::Duration::from_secs(15 * 60))
                 .unwrap_or(true);
         if need_download {
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_millis(1500))
-                .build()
-            {
-                if let Ok(resp) = client.get(&user.avatar_url).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            if !bytes.is_empty() {
-                                let _ = std::fs::write(&avt_path, &bytes);
-                            }
+            if let Ok(resp) = shared_avatar_http().get(&user.avatar_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() {
+                            let _ = std::fs::write(&avt_path, &bytes);
                         }
                     }
                 }

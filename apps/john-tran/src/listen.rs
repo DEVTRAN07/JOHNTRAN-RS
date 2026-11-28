@@ -469,20 +469,61 @@ async fn send_reply(
             // Gửi styled kèm mention người gọi (đã gắn ở tag_caller_reply);
             // Zalo từ chối (styled + mention chưa hỗ trợ) thì fallback
             // text thường NHƯNG vẫn kèm mention thật, không mất tag.
-            let styled = tokio::time::timeout(
-                Duration::from_secs(30),
-                bot.send_styled_message_with_mentions_track(
-                    &job.thread_id,
-                    &text,
-                    &mentions,
-                    job.is_group,
-                ),
-            )
-            .await;
+            static STYLED_WITH_MENTIONS_SUPPORTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(true);
+            static STYLED_PLAIN_SUPPORTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(true);
+            let try_styled = if mentions.is_empty() {
+                STYLED_PLAIN_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                STYLED_WITH_MENTIONS_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let styled = if try_styled {
+                Some(
+                    tokio::time::timeout(
+                        Duration::from_secs(30),
+                        api_timed(
+                            "sendStyledMessage",
+                            bot.send_styled_message_with_mentions_track(
+                                &job.thread_id,
+                                &text,
+                                &mentions,
+                                job.is_group,
+                            ),
+                        ),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
             match styled {
-                Ok(Ok(ids)) => (true, Some(ids)),
-                _ => {
-                    eprintln!("[send] styled text bị từ chối, fallback text thường");
+                Some(Ok(Ok(ids))) => (true, Some(ids)),
+                styled_err => {
+                    if let Some(ref err_res) = styled_err {
+                        let reason = match err_res {
+                            Ok(Err(e)) => {
+                                if mentions.is_empty() {
+                                    STYLED_PLAIN_SUPPORTED
+                                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                                } else {
+                                    STYLED_WITH_MENTIONS_SUPPORTED
+                                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                e.as_str()
+                            }
+                            Err(_) => "timeout 30s",
+                            Ok(Ok(_)) => "",
+                        };
+                        eprintln!(
+                            "[send] styled text bị từ chối ({reason}), fallback text thường"
+                        );
+                        commands::daily_log::append_daily_log(&format!(
+                            "{} [send] styled text fallback: {}",
+                            vietnam_time_hms_now(),
+                            reason
+                        ));
+                    }
                     let r = tokio::time::timeout(
                         Duration::from_secs(30),
                         api_timed(
@@ -1243,12 +1284,13 @@ fn spawn_thread_worker(
                             .ok()
                             .and_then(|d| d.bot_enabled),
                     );
-                    if prefix_command_may_reply(
+                    let may_reply = prefix_command_may_reply(
                         job.is_group,
                         bot_enabled,
                         &cmd_word,
                         first_arg,
-                    ) {
+                    );
+                    if may_reply {
                         fire_reaction(
                             &bot2,
                             "👀",
@@ -1274,6 +1316,21 @@ fn spawn_thread_worker(
                         .next()
                         .unwrap_or("")
                         .to_string();
+                    let ack_handle = if may_reply && cmd_word != "stk" {
+                        let ack_bot = bot2.clone();
+                        let ack_tid = job.thread_id.clone();
+                        let ack_is_group = job.is_group;
+                        Some(tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(550)).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                ack_bot.send_message_track(&ack_tid, "⏳ Đang xử lý...", ack_is_group),
+                            )
+                            .await;
+                        }))
+                    } else {
+                        None
+                    };
                     let started = Instant::now();
                     let reply = router2
                         .handle_command(
@@ -1284,6 +1341,9 @@ fn spawn_thread_worker(
                             &job.event_fields,
                         )
                         .await;
+                    if let Some(h) = ack_handle {
+                        h.abort();
+                    }
                     // Lệnh đổi thiết lập nhóm (/bot, /anti*, /autokick):
                     // xóa cache thiết lập ngay để cờ mới có hiệu lực ở
                     // đường thực thi anti từ tin tiếp theo, không chờ
@@ -3544,16 +3604,16 @@ async fn handle_group_event(
             &avatar_path,
             mode,
         );
-        let sent_card = match canvas::render_png(&spec) {
-            Ok(png) => {
+        let sent_card = match canvas::render_jpeg(&spec) {
+            Ok(jpg) => {
                 let path = std::env::temp_dir().join(format!(
-                    "welcome-{mode}-{thread_id}-{uid}-{}.png",
+                    "welcome-{mode}-{thread_id}-{uid}-{}.jpg",
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis())
                         .unwrap_or(0)
                 ));
-                match std::fs::write(&path, &png) {
+                match std::fs::write(&path, &jpg) {
                     Ok(()) => {
                         let sent = bot
                             .send_attachment_with_caption(

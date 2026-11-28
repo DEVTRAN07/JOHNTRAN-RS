@@ -592,13 +592,13 @@ fn private_target(bot: &zalo::ZaloBot, uid: &str) -> String {
 /// khi gửi). Dùng chung cho adapter (qua `spawn_blocking`) và timer
 /// (đã chạy trên thread nền riêng).
 fn render_spec_to_temp(spec: &serde_json::Value, prefix: &str) -> Option<std::path::PathBuf> {
-    let png = canvas::render_png(spec).ok()?;
+    let jpg = canvas::render_jpeg(spec).ok()?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("{prefix}-{ts}.png"));
-    std::fs::write(&path, &png).ok()?;
+    let path = std::env::temp_dir().join(format!("{prefix}-{ts}.jpg"));
+    std::fs::write(&path, &jpg).ok()?;
     Some(path)
 }
 
@@ -1900,15 +1900,15 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
         _ => None,
     }) {
         let caption = with_pending_notices(ctx.thread_id, caption);
-        if let Ok(Ok(png)) =
-            tokio::task::spawn_blocking(move || canvas::render_png(&spec)).await
+        if let Ok(Ok(jpg)) =
+            tokio::task::spawn_blocking(move || canvas::render_jpeg(&spec)).await
         {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!("ghepchu-{ts}.png"));
-            if std::fs::write(&path, &png).is_ok() {
+            let path = std::env::temp_dir().join(format!("ghepchu-{ts}.jpg"));
+            if std::fs::write(&path, &jpg).is_ok() {
                 return CmdReply::Attachment {
                     text: caption,
                     file: path,
@@ -1940,15 +1940,15 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
         });
         // Render thẻ hướng dẫn trên thread blocking: render đồng bộ
         // chặn thread async, làm chậm mọi lệnh khác đang chờ.
-        if let Ok(Ok(png)) =
-            tokio::task::spawn_blocking(move || canvas::render_png(&spec)).await
+        if let Ok(Ok(jpg)) =
+            tokio::task::spawn_blocking(move || canvas::render_jpeg(&spec)).await
         {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!("noitu-guide-{ts}.png"));
-            if std::fs::write(&path, &png).is_ok() {
+            let path = std::env::temp_dir().join(format!("noitu-guide-{ts}.jpg"));
+            if std::fs::write(&path, &jpg).is_ok() {
                 return CmdReply::Attachment {
                     text: msg.clone(),
                     file: path,

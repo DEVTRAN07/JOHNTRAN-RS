@@ -239,6 +239,31 @@ fn stroke_rounded_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, 
 
 /// Vẽ 1 thẻ từ spec JSON, trả PNG bytes. `kind` = loại thẻ (xem dispatch).
 pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
+    dispatch_with_format(spec, None)
+}
+
+/// Vẽ 1 thẻ từ spec JSON, trả JPEG bytes (q88 — nhỏ hơn PNG 10-20x để upload Zalo < 1s).
+pub fn dispatch_jpeg(spec: &Value) -> Result<Vec<u8>, String> {
+    dispatch_with_format(spec, Some(88))
+}
+
+fn png_bytes_to_jpeg(png: Vec<u8>, quality: u8) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let img = image::load_from_memory(&png).map_err(|e| e.to_string())?;
+    let rgb = img.to_rgb8();
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    enc.write_image(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8>, String> {
     let kind = spec
         .get("type")
         .and_then(|v| v.as_str())
@@ -256,7 +281,11 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         // (Lệnh /style gọi style_picker::render_style_picker_png trực
         // tiếp; arm này để canvas-render bin và test vẽ được picker.)
         "style-picker" | "style_picker" => {
-            return crate::style_picker::render_style_picker_png(spec);
+            let png = crate::style_picker::render_style_picker_png(spec)?;
+            return match jpeg_quality {
+                Some(q) => png_bytes_to_jpeg(png, q),
+                None => Ok(png),
+            };
         }
         // Thẻ Bảo vệ nhóm cho /anti trần (ảnh mẫu: lưới toggle 2 cột).
         "anti-panel" | "anti_panel" => render_anti_panel(spec),
@@ -301,7 +330,11 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
                 .get("template")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1) as u8;
-            return crate::mybank::render_mybank_card_template(t);
+            let png = crate::mybank::render_mybank_card_template(t)?;
+            return match jpeg_quality {
+                Some(q) => png_bytes_to_jpeg(png, q),
+                None => Ok(png),
+            };
         }
         // Thẻ xác nhận /add word — từ cấm vừa thêm + tổng số từ cấm.
         "add-word-result" | "add_word_result" => render_add_word_card(spec),
@@ -309,7 +342,11 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         // Thẻ mã QR (/get qr) — nền Aurora + QR đen trên nền trắng
         // vuông cân giữa + nội dung bên dưới (getqr.rs).
         "get-qr" | "get_qr" => {
-            return crate::getqr::render_getqr_card(spec);
+            let png = crate::getqr::render_getqr_card(spec)?;
+            return match jpeg_quality {
+                Some(q) => png_bytes_to_jpeg(png, q.max(92)),
+                None => Ok(png),
+            };
         }
         // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
         // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
@@ -323,7 +360,10 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         "ghepchu" | "ghep_chu" => render_ghepchu(spec),
         other => return Err(format!("unknown canvas type: {other}")),
     };
-    encode_png(&pm)
+    match jpeg_quality {
+        Some(q) => encode_jpeg(&pm, q),
+        None => encode_png(&pm),
+    }
 }
 
 fn get_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {

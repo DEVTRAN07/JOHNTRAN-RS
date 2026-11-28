@@ -26,6 +26,11 @@ pub fn render_png(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
     render::dispatch(spec)
 }
 
+/// Vẽ theo spec JSON, trả JPEG bytes (nhỏ hơn PNG 10-20x để upload Zalo < 1s).
+pub fn render_jpeg(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
+    render::dispatch_jpeg(spec)
+}
+
 /// Vẽ thẻ media-card động cho /gif, trả bytes GIF (không phải PNG).
 /// `gif_path` là file GIF gốc đã tải về (xem `render::render_media_gif`).
 pub fn render_media_gif(

@@ -539,44 +539,86 @@ pub fn blend_image_clipped(
     let (iw, ih) = img.dimensions();
     let pw = pm.width() as i32;
     let ph = pm.height() as i32;
+    if iw == 0 || ih == 0 || pw <= 0 || ph <= 0 || alpha <= 0.0 {
+        return;
+    }
+    let y_start = 0.max(-oy);
+    let y_end = (ih as i32).min(ph - oy);
+    let x_start = 0.max(-ox);
+    let x_end = (iw as i32).min(pw - ox);
+    if y_start >= y_end || x_start >= x_end {
+        return;
+    }
+    let raw = img.as_raw();
+    let iw_usize = iw as usize;
+    let pw_usize = pw as usize;
     let data = pm.pixels_mut();
-    for y in 0..ih as i32 {
-        let dy = oy + y;
-        if dy < 0 || dy >= ph {
-            continue;
-        }
-        for x in 0..iw as i32 {
-            let dx = ox + x;
-            if dx < 0 || dx >= pw {
-                continue;
+    let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if alpha_u32 == 0 {
+        return;
+    }
+
+    if matches!(clip, Clip::None) && alpha_u32 == 255 {
+        for y in y_start..y_end {
+            let dy = (oy + y) as usize;
+            let src_row = (y as usize) * iw_usize;
+            let dst_row = dy * pw_usize;
+            for x in x_start..x_end {
+                let si = (src_row + x as usize) * 4;
+                let sa = raw[si + 3] as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let di = dst_row + (ox + x) as usize;
+                let sr = raw[si];
+                let sg = raw[si + 1];
+                let sb = raw[si + 2];
+                if sa == 255 {
+                    // SAFETY: alpha is 255 so r/g/b <= 255 == a.
+                    data[di] = PremultipliedColorU8::from_rgba(sr, sg, sb, 255).unwrap_or(data[di]);
+                    continue;
+                }
+                let dst = data[di];
+                let inv = 255 - sa;
+                let oa = ((sa * 255 + dst.alpha() as u32 * inv + 127) / 255).min(255) as u8;
+                let or = (((sr as u32 * sa) + dst.red() as u32 * inv + 127) / 255).min(oa as u32) as u8;
+                let og = (((sg as u32 * sa) + dst.green() as u32 * inv + 127) / 255).min(oa as u32) as u8;
+                let ob = (((sb as u32 * sa) + dst.blue() as u32 * inv + 127) / 255).min(oa as u32) as u8;
+                data[di] = PremultipliedColorU8::from_rgba(or, og, ob, oa).unwrap_or(dst);
             }
+        }
+        return;
+    }
+
+    for y in y_start..y_end {
+        let dy = oy + y;
+        let src_row = (y as usize) * iw_usize;
+        let dst_row = (dy as usize) * pw_usize;
+        for x in x_start..x_end {
+            let dx = ox + x;
             if !clip.contains(dx as f32 + 0.5, dy as f32 + 0.5) {
                 continue;
             }
-            let sp = img.get_pixel(x as u32, y as u32).0;
-            let sa = (sp[3] as f32 / 255.0) * alpha;
-            if sa <= 0.0 {
+            let si = (src_row + x as usize) * 4;
+            let sa = (raw[si + 3] as u32 * alpha_u32 + 127) / 255;
+            if sa == 0 {
                 continue;
             }
-            let idx = (dy as u32 * (pw as u32) + dx as u32) as usize;
-            let dst = data[idx];
-            let da = dst.alpha() as f32 / 255.0;
-            let dr = dst.red() as f32 / 255.0;
-            let dg = dst.green() as f32 / 255.0;
-            let db = dst.blue() as f32 / 255.0;
-            let sr = sp[0] as f32 / 255.0;
-            let sg = sp[1] as f32 / 255.0;
-            let sb = sp[2] as f32 / 255.0;
-            let out_a = sa + da * (1.0 - sa);
-            if out_a <= 0.0 {
+            let di = dst_row + dx as usize;
+            let sr = raw[si];
+            let sg = raw[si + 1];
+            let sb = raw[si + 2];
+            if sa == 255 {
+                data[di] = PremultipliedColorU8::from_rgba(sr, sg, sb, 255).unwrap_or(data[di]);
                 continue;
             }
-            let inv = 1.0 / out_a;
-            let or = ((sr * sa + dr * da * (1.0 - sa)) * inv * 255.0) as u8;
-            let og = ((sg * sa + dg * da * (1.0 - sa)) * inv * 255.0) as u8;
-            let ob = ((sb * sa + db * da * (1.0 - sa)) * inv * 255.0) as u8;
-            let oa = (out_a * 255.0) as u8;
-            data[idx] = PremultipliedColorU8::from_rgba(or, og, ob, oa).unwrap_or(dst);
+            let dst = data[di];
+            let inv = 255 - sa;
+            let oa = ((sa * 255 + dst.alpha() as u32 * inv + 127) / 255).min(255) as u8;
+            let or = (((sr as u32 * sa) + dst.red() as u32 * inv + 127) / 255).min(oa as u32) as u8;
+            let og = (((sg as u32 * sa) + dst.green() as u32 * inv + 127) / 255).min(oa as u32) as u8;
+            let ob = (((sb as u32 * sa) + dst.blue() as u32 * inv + 127) / 255).min(oa as u32) as u8;
+            data[di] = PremultipliedColorU8::from_rgba(or, og, ob, oa).unwrap_or(dst);
         }
     }
 }
@@ -1552,6 +1594,28 @@ pub fn draw_text(
     draw_text_max(pm, fonts, family, text, x, y, size, color, align, None);
 }
 
+static GLYPH_CACHE: LazyLock<
+    Mutex<HashMap<(usize, u32, u32), (fontdue::Metrics, Arc<Vec<u8>>)>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn rasterize_cached(font: &fontdue::Font, ch: char, size: f32) -> (fontdue::Metrics, Arc<Vec<u8>>) {
+    let key = (font as *const fontdue::Font as usize, ch as u32, size.to_bits());
+    if let Ok(cache) = GLYPH_CACHE.lock() {
+        if let Some((m, bmp)) = cache.get(&key) {
+            return (*m, bmp.clone());
+        }
+    }
+    let (metrics, bitmap) = font.rasterize(ch, size);
+    let bmp = Arc::new(bitmap);
+    if let Ok(mut cache) = GLYPH_CACHE.lock() {
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(key, (metrics, bmp.clone()));
+    }
+    (metrics, bmp)
+}
+
 pub fn draw_text_max(
     pm: &mut Pixmap,
     fonts: &Fonts,
@@ -1579,7 +1643,7 @@ pub fn draw_text_max(
         if !has_glyph(font, ch) {
             continue;
         }
-        let (metrics, bitmap) = font.rasterize(ch, size);
+        let (metrics, bitmap) = rasterize_cached(font, ch, size);
         if metrics.width > 0 && metrics.height > 0 {
             let gx = (cx + metrics.xmin as f32).round() as i32;
             let gy = (y - metrics.height as f32 - metrics.ymin as f32).round() as i32;
@@ -1759,6 +1823,38 @@ pub fn format_duration(secs: i64) -> String {
 /// text 1s / card 2s (SLOW_TEXT_MS/SLOW_CARD_MS), không phải nén PNG.
 pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>, String> {
     pm.encode_png().map_err(|e| e.to_string())
+}
+
+/// Encode pixmap thành JPEG (mặc định quality 88): kích thước nhỏ hơn PNG
+/// ~10-20 lần (~50-110 KB thay vì ~800 KB-2.7 MB) giúp upload Zalo < 1s.
+pub fn encode_jpeg(pm: &Pixmap, quality: u8) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let w = pm.width();
+    let h = pm.height();
+    let pixels = pm.pixels();
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for p in pixels {
+        let a = p.alpha();
+        if a == 255 {
+            rgb.push(p.red());
+            rgb.push(p.green());
+            rgb.push(p.blue());
+        } else if a == 0 {
+            rgb.push(0);
+            rgb.push(0);
+            rgb.push(0);
+        } else {
+            let a_u16 = a as u16;
+            rgb.push(((p.red() as u16 * 255) / a_u16).min(255) as u8);
+            rgb.push(((p.green() as u16 * 255) / a_u16).min(255) as u8);
+            rgb.push(((p.blue() as u16 * 255) / a_u16).min(255) as u8);
+        }
+    }
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -2133,5 +2229,21 @@ mod tests {
             [p00[0], p00[1], p00[2], p00[3]],
             [orig00.red(), orig00.green(), orig00.blue(), orig00.alpha()]
         );
+    }
+
+    #[test]
+    fn encode_jpeg_tao_anh_hop_le_va_nho_hon_png() {
+        let w = 256u32;
+        let h = 192u32;
+        let mut pm = Pixmap::new(w, h).expect("pixmap");
+        for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
+            let x = (i as u32 % w) as u8;
+            let y = (i as u32 / w) as u8;
+            *px = PremultipliedColorU8::from_rgba(x, y, x ^ y, 255).unwrap();
+        }
+        let png = encode_png(&pm).expect("encode_png");
+        let jpg = encode_jpeg(&pm, 88).expect("encode_jpeg");
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]), "JPEG magic header");
+        assert!(jpg.len() < png.len(), "JPEG ({}) nhỏ hơn PNG ({})", jpg.len(), png.len());
     }
 }

@@ -1433,7 +1433,7 @@ impl Router {
                 // Render trên blocking pool (không chặn executor async).
                 match Self::render_png_to_temp(
                     format!(
-                        "status-{thread_id}-{}.png",
+                        "status-{thread_id}-{}.jpg",
                         SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_millis())
@@ -2663,17 +2663,17 @@ impl Router {
         // sẽ chặn thread async, làm chậm mọi lệnh khác đang chờ.
         let spec_for_render = spec.clone();
         let rendered =
-            tokio::task::spawn_blocking(move || canvas::render_png(&spec_for_render)).await;
+            tokio::task::spawn_blocking(move || canvas::render_jpeg(&spec_for_render)).await;
         match rendered {
-            Ok(Ok(png)) => {
+            Ok(Ok(jpg)) => {
                 let path = std::env::temp_dir().join(format!(
-                    "nowplaying-{thread_id}-{}.png",
+                    "nowplaying-{thread_id}-{}.jpg",
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis())
                         .unwrap_or(0)
                 ));
-                match std::fs::write(&path, &png) {
+                match std::fs::write(&path, &jpg) {
                     Ok(()) => {
                         schedule_cleanup(path.clone());
                         if let Some(thumb) = thumb_path {
@@ -3175,10 +3175,56 @@ impl Router {
         file_name: String,
         spec: serde_json::Value,
     ) -> Result<PathBuf, String> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<String, (Instant, Vec<u8>)>>,
+        > = std::sync::OnceLock::new();
         tokio::task::spawn_blocking(move || {
-            let png = canvas::render_png(&spec)?;
+            let kind = spec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let cacheable = matches!(
+                kind,
+                "mybank"
+                    | "noitu-guide"
+                    | "noitu_guide"
+                    | "stk-categories"
+                    | "stk_categories"
+                    | "stk-category"
+                    | "stk_category"
+                    | "anti-panel"
+                    | "anti_panel"
+                    | "events"
+                    | "admin"
+                    | "menu-folder"
+                    | "menu_folder"
+            );
+            let cache_key = if cacheable {
+                serde_json::to_string(&spec).ok()
+            } else {
+                None
+            };
+            if let Some(ref key) = cache_key {
+                let map = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                if let Ok(guard) = map.lock() {
+                    if let Some((ts, bytes)) = guard.get(key) {
+                        if ts.elapsed() < Duration::from_secs(30) {
+                            let path = std::env::temp_dir().join(&file_name);
+                            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                            return Ok(path);
+                        }
+                    }
+                }
+            }
+            let jpg = canvas::render_jpeg(&spec)?;
+            if let Some(key) = cache_key {
+                let map = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                if let Ok(mut guard) = map.lock() {
+                    if guard.len() >= 32 {
+                        guard.clear();
+                    }
+                    guard.insert(key, (Instant::now(), jpg.clone()));
+                }
+            }
             let path = std::env::temp_dir().join(file_name);
-            std::fs::write(&path, &png).map_err(|e| e.to_string())?;
+            std::fs::write(&path, &jpg).map_err(|e| e.to_string())?;
             Ok(path)
         })
         .await
@@ -3327,15 +3373,15 @@ impl Router {
         // đồng bộ ở đây chặn thread async, làm chậm mọi lệnh khác.
         let spec_for_render = spec.clone();
         let rendered =
-            tokio::task::spawn_blocking(move || canvas::render_png(&spec_for_render)).await;
+            tokio::task::spawn_blocking(move || canvas::render_jpeg(&spec_for_render)).await;
         match rendered {
-            Ok(Ok(png)) => {
+            Ok(Ok(jpg)) => {
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
                     .unwrap_or(0);
-                let path = std::env::temp_dir().join(format!("music-grid-{thread_id}-{ts}.png"));
-                if std::fs::write(&path, &png).is_ok() {
+                let path = std::env::temp_dir().join(format!("music-grid-{thread_id}-{ts}.jpg"));
+                if std::fs::write(&path, &jpg).is_ok() {
                     schedule_cleanup(path.clone());
                     // Số chọn bài là số THEO TRANG (badge trên thẻ cũng
                     // vẽ theo trang 1..=số bài của trang) — không ghi
@@ -3830,16 +3876,16 @@ impl Router {
             &avatar_path,
             "goodbye",
         );
-        match canvas::render_png(&spec) {
-            Ok(png) => {
+        match canvas::render_jpeg(&spec) {
+            Ok(jpg) => {
                 let path = std::env::temp_dir().join(format!(
-                    "welcome-goodbye-{thread_id}-{}.png",
+                    "welcome-goodbye-{thread_id}-{}.jpg",
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis())
                         .unwrap_or(0)
                 ));
-                match std::fs::write(&path, &png) {
+                match std::fs::write(&path, &jpg) {
                     Ok(()) => {
                         schedule_cleanup(path.clone());
                         if let Err(e) = bot
@@ -4306,43 +4352,69 @@ impl Router {
         );
         // Kết quả là thẻ Canvas — ngưỡng card (2s).
         timer.mark_card();
-        // 1) Tải trang danh sách elwey.
-        let html = match self
-            .http
-            .get(commands::getdis::ELWEY_DECORATIONS_URL)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            )
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    return Reply::Text(format!(
-                        "❌ Tải danh sách khung từ web Dis lỗi: {e}"
-                    ))
-                }
-            },
-            Ok(resp) => {
-                return Reply::Text(format!(
-                    "❌ Tải danh sách khung từ web Dis lỗi HTTP {}.",
-                    resp.status()
+        // 1) Tải trang danh sách elwey (cache 5 phút để lặp /get dis không tải lại HTML).
+        static ELWEY_CACHE: std::sync::OnceLock<
+            Mutex<(Instant, Vec<commands::getdis::ElweyFrame>)>,
+        > = std::sync::OnceLock::new();
+        let cached_listed = {
+            let m = ELWEY_CACHE.get_or_init(|| {
+                Mutex::new((
+                    Instant::now() - Duration::from_secs(600),
+                    Vec::new(),
                 ))
-            }
-            Err(e) => {
-                return Reply::Text(format!("❌ Tải danh sách khung từ web Dis lỗi: {e}"))
+            });
+            let g = m.lock().await;
+            if !g.1.is_empty() && g.0.elapsed() < Duration::from_secs(300) {
+                Some(g.1.clone())
+            } else {
+                None
             }
         };
-        let listed = commands::getdis::parse_elwey_decorations(&html);
-        if listed.is_empty() {
-            return Reply::Text(
-                "❌ Không đọc được danh sách khung từ web Dis (trang đổi cấu trúc?). Thử lại sau ít phút."
-                    .to_string(),
-            );
-        }
+        let listed = if let Some(list) = cached_listed {
+            list
+        } else {
+            let html = match self
+                .http
+                .get(commands::getdis::ELWEY_DECORATIONS_URL)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                )
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.text().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return Reply::Text(format!(
+                            "❌ Tải danh sách khung từ web Dis lỗi: {e}"
+                        ))
+                    }
+                },
+                Ok(resp) => {
+                    return Reply::Text(format!(
+                        "❌ Tải danh sách khung từ web Dis lỗi HTTP {}.",
+                        resp.status()
+                    ))
+                }
+                Err(e) => {
+                    return Reply::Text(format!("❌ Tải danh sách khung từ web Dis lỗi: {e}"))
+                }
+            };
+            let parsed = commands::getdis::parse_elwey_decorations(&html);
+            if parsed.is_empty() {
+                return Reply::Text(
+                    "❌ Không đọc được danh sách khung từ web Dis (trang đổi cấu trúc?). Thử lại sau ít phút."
+                        .to_string(),
+                );
+            }
+            if let Some(m) = ELWEY_CACHE.get() {
+                let mut g = m.lock().await;
+                *g = (Instant::now(), parsed.clone());
+            }
+            parsed
+        };
         timer.stage("fetch-list");
         // 2) LỌC TRỪ khung đã có (hash + tên chuẩn hoá) — chỉ lấy mới.
         let (known_hashes, known_names) = commands::autocmds::stk_known_frame_keys();
@@ -4472,7 +4544,7 @@ impl Router {
             "newCategories": new_cats_json,
         });
         let path = match Self::render_png_to_temp(
-            format!("stk-get-{}.png", _now_ms()),
+            format!("stk-get-{}.jpg", _now_ms()),
             spec,
         )
         .await
@@ -5218,7 +5290,7 @@ impl Router {
         timer.mark_card();
         let spec = Self::stk_categories_spec();
         let path = match Self::render_png_to_temp(
-            format!("stk-cats-{}.png", _now_ms()),
+            format!("stk-cats-{}.jpg", _now_ms()),
             spec,
         )
         .await
@@ -5372,7 +5444,7 @@ impl Router {
             "footerRight": "Xem các mục khác: stk dis",
         });
         let path = match Self::render_png_to_temp(
-            format!("stk-muc{category_id}-{ts}.png",),
+            format!("stk-muc{category_id}-{ts}.jpg",),
             spec,
         )
         .await
@@ -5829,7 +5901,7 @@ async fn send_autosend_gif(
         // Render trên blocking pool (không chặn executor async).
         match Self::render_png_to_temp(
             format!(
-                "anti-{}.png",
+                "anti-{}.jpg",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -6518,19 +6590,19 @@ async fn send_autosend_gif(
         // Render trên blocking pool (không chặn executor async). Giữ đúng
         // 2 nhánh fallback cũ: ghi file lỗi → câu lỗi; vẽ lỗi → bảng
         // text quyền QTV.
-        let rendered = tokio::task::spawn_blocking(move || canvas::render_png(&spec))
+        let rendered = tokio::task::spawn_blocking(move || canvas::render_jpeg(&spec))
             .await
             .map_err(|e| format!("render task lỗi: {e}"));
         match rendered {
-            Ok(Ok(png)) => {
+            Ok(Ok(jpg)) => {
                 let path = std::env::temp_dir().join(format!(
-                    "bot-groups-{}.png",
+                    "bot-groups-{}.jpg",
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis())
                         .unwrap_or(0)
                 ));
-                match std::fs::write(&path, &png) {
+                match std::fs::write(&path, &jpg) {
                     Ok(()) => {
                         schedule_cleanup(path.clone());
                         // JS /bot status gửi 2 tin: thẻ bot-groups rồi 1
@@ -6615,7 +6687,7 @@ async fn render_card_with_caption(
     fallback: String,
 ) -> Reply {
     let file_name = format!(
-        "card-{}.png",
+        "card-{}.jpg",
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -6763,7 +6835,7 @@ async fn render_folder_menu(
 
     match Router::render_png_to_temp(
         format!(
-            "folder-{}-{}.png",
+            "folder-{}-{}.jpg",
             found.group.slug,
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -6883,7 +6955,7 @@ impl Router {
         }];
         match Self::render_png_to_temp(
             format!(
-                "anti-{}.png",
+                "anti-{}.jpg",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())

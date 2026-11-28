@@ -649,7 +649,7 @@ mod tests {
             } => {
                 assert_eq!(recall_secs, 8, "tb 1 tự hủy sau 8s");
                 assert!(file.exists(), "thẻ tb 1 phải được ghi ra file");
-                assert_eq!(file.extension().and_then(|e| e.to_str()), Some("png"));
+                assert_eq!(file.extension().and_then(|e| e.to_str()), Some("jpg"));
                 let _ = std::fs::remove_file(&file);
             }
             _ => panic!("người thường, nhóm tb 1 phải bị chặn bằng thẻ AttachmentRecall"),
