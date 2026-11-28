@@ -1,10 +1,15 @@
-//! commands — registry 64 lệnh theo nhóm chức năng (sơ đồ §4).
-//! KHUNG registry cho phase sau: mỗi module dưới đây sẽ chứa các lệnh
-//! của nhóm đó dưới dạng hàm/module Rust gọi in-process (không spawn
-//! binary mỗi lệnh — xem docs/ARCHITECTURE.md mục Hiệu năng).
-//! Hiện tại chỉ có khung module để biên dịch được; logic lệnh là phase sau.
-//! Các binary lệnh cũ (menu, card, autosend, upt) tạm thời giữ ở
-//! src/bin/*.rs để router vẫn spawn được như cũ.
+//! commands — thư viện handler Rust in-process và metadata cho 73 lệnh.
+//!
+//! Các module bên dưới chứa logic theo nhóm (media, music, game, admin,
+//! anti, hệ thống và tiện ích). Router dựng CmdCtx từ event Zalo, gọi
+//! handler phù hợp rồi chuyển CmdReply / MediaOutcome sang Reply để gửi.
+//! COMMAND_REGISTRY trong admin.rs là nguồn metadata dùng cho /menu,
+//! /cmd và kiểm tra vai trò.
+//!
+//! Một số binary độc lập/compatibility vẫn nằm trong src/bin hoặc
+//! crates/media/src/bin; router không còn dùng chúng làm tiến trình con
+//! cho từng lệnh. Các dịch vụ runtime như bridge, message-cache và
+//! supervisor vẫn là binary Rust riêng.
 
 pub mod addcmds;
 pub mod admin;
