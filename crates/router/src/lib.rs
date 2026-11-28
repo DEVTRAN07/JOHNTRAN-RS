@@ -8,13 +8,14 @@
 // - Lệnh admin (role 2, commands::admin): restart, adduser, bot,
 //   update, reloadconfig — map AdminStep sang Reply + hiệu ứng.
 // - Lệnh anti (anti): hub `anti` + 22 toggle ghi cờ vào ThreadData.
-// - Lệnh binary (spawn binary cùng thư mục như bridge làm): tiktok,
-//   infofb, getavt, getvd, getvoice, girl, hon, vdgirl, adc, getlink.
-//   Mỗi binary in JSON ra stdout, router parse JSON và trả text / file
-//   đính kèm.
-// - Lệnh in-process (commands): spam, spamsticker, stk, delmsg,
-//   autokick, autodown, autosend — chạy qua AutoStep/EventStep, job
-//   spam/sticker chạy nền 1 job/nhóm (port core/serialJob.js).
+// - Các lệnh từng chạy bằng binary riêng (tiktok, infofb, getavt, getvd,
+//   getvoice, girl, hon, vdgirl, adc, getlink) đã được chuyển sang
+//   commands/* và dispatch in-process; router không spawn tiến trình
+//   cho từng lệnh nữa. Bridge, cache worker và supervisor là dịch vụ
+//   runtime riêng, không phải đường chạy lệnh.
+// - Lệnh in-process (commands): media, music, game, anti, spam, stk,
+//   delmsg, autokick, autodown, autosend — job dài chạy tách task/queue
+//   để không chặn listener và các lệnh nhẹ.
 // - Lệnh tự có trong router: menu, id, upt, stats, help.
 // - Chống spam như JS: tối đa 12 lệnh / 10 giây / user / nhóm.
 // - Thoát process (restart exit 2, update exit 3): router KHÔNG exit ngay
@@ -414,93 +415,6 @@ const MUSIC_PAGE_SIZE: usize = 7;
 /// Câu từ chối khi không đủ quyền admin bot — y hệt JS
 /// (core/runtime/middleware/permissions.js: ROLE_DENIED_MESSAGE).
 const ROLE_DENIED: &str = "🚫 Bạn không có quyền sử dụng lệnh này.";
-
-fn binary_path(name: &str) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join(name);
-            if cand.exists() {
-                return cand;
-            }
-        }
-    }
-    PathBuf::from(name)
-}
-
-async fn run_binary(name: &str, args: &[String]) -> Result<serde_json::Value, String> {
-    let path = binary_path(name);
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::process::Command::new(&path)
-            .args(args)
-            .output(),
-    )
-    .await
-    .map_err(|_| format!("{name} timeout sau 30s"))?
-    .map_err(|e| format!("không chạy được {name}: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
-        .map_err(|_| format!("{name} trả về không phải JSON: {}", stdout.trim().chars().take(200).collect::<String>()))?;
-    if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
-        if !err.is_empty() {
-            return Err(err.to_string());
-        }
-    }
-    // Một số binary trả {"error": null} — coi là ok.
-    if parsed.get("error").is_some_and(|v| !v.is_null()) {
-        if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
-            return Err(err.to_string());
-        }
-    }
-    Ok(parsed)
-}
-
-/// Từ JSON của binary, rút ra (text, file đính kèm nếu có).
-fn reply_from_json(cmd: &str, v: &serde_json::Value) -> Reply {
-    // Ưu tiên file đính kèm.
-    for key in ["audioPath", "imagePath", "gifPath", "pngPath", "canvasPath"] {
-        if let Some(p) = v.get(key).and_then(|x| x.as_str()) {
-            if !p.is_empty() {
-                let text = v
-                    .get("text")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                return Reply::Attachment {
-                    text,
-                    file: PathBuf::from(p),
-                };
-            }
-        }
-    }
-    // Media URL -> trả link dạng text.
-    for key in ["mediaUrl", "videoUrl", "play", "hdplay", "wmplay"] {
-        if let Some(u) = v.get(key).and_then(|x| x.as_str()) {
-            if !u.is_empty() {
-                let title = v
-                    .get("title")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                if title.is_empty() {
-                    return Reply::Text(u.to_string());
-                }
-                return Reply::Text(format!("{title}\n{u}"));
-            }
-        }
-    }
-    // Text trực tiếp.
-    for key in ["lyrics", "lyric", "text", "code", "link", "url", "result"] {
-        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-            if !s.is_empty() {
-                return Reply::Text(s.to_string());
-            }
-        }
-    }
-    // Còn lại: in JSON gọn, cắt 2000 ký tự.
-    let s = serde_json::to_string_pretty(v).unwrap_or_default();
-    let short: String = s.chars().take(2000).collect();
-    Reply::Text(format!("{cmd}: {short}"))
-}
 
 /// Bảng alias của JS (plugins/commands/*/config.aliases), đối chiếu trực tiếp
 /// từ file JS. Trả về tên lệnh gốc; lệnh không có alias thì trả lại chính nó.
