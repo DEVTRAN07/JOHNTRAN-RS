@@ -3120,6 +3120,18 @@ impl Router {
     /// Chỉ khóa std Mutex để kiểm tra (không await khi đang giữ khóa);
     /// khóa theo thứ tự handler → games như adapter trong fun.rs.
     /// Mutex poisoned → None (fail-closed: tin thường bị bỏ qua).
+    /// Nước đi tin thường có khớp một ván đang hoạt động hay không.
+    /// Listener dùng để ACK sớm cho Job đã xếp sau một lượt game chậm;
+    /// trả false cho chat thường để tránh gửi ACK không cần thiết.
+    pub fn is_active_game_message(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+        text: &str,
+    ) -> bool {
+        Self::active_game_for_message(thread_id, uid_from, text).is_some()
+    }
+
     fn active_game_for_message(
         thread_id: &str,
         uid_from: &str,
