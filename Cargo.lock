@@ -309,8 +309,11 @@ dependencies = [
 name = "canvas"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "fontdue",
  "image",
+ "qrcode",
+ "rqrr",
  "serde",
  "serde_json",
  "tiny-skia",
@@ -405,6 +408,7 @@ dependencies = [
  "store",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
  "zalo",
 ]
 
@@ -1388,6 +1392,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "image",
+ "png 0.17.16",
  "rand 0.8.8",
  "regex",
  "reqwest",
@@ -1997,6 +2002,7 @@ dependencies = [
  "serde_json",
  "store",
  "tokio",
+ "urlencoding",
  "zalo",
 ]
 

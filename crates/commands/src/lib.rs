@@ -17,6 +17,7 @@ pub mod fun;
 pub mod media;
 pub mod metrics;
 pub mod music;
+pub mod mybank;
 pub mod newcmds;
 pub mod sent_registry;
 pub mod stylecmd;

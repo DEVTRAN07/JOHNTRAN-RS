@@ -12,6 +12,8 @@
 pub mod avatar_cache;
 pub mod menu_icons;
 pub mod menu_style;
+pub mod mybank;
+pub mod mybank_assets;
 pub mod profile_card;
 pub mod render;
 pub mod style_picker;

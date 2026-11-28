@@ -578,7 +578,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
-        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" => 2,
+        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -1657,6 +1657,49 @@ impl Router {
                         .await
                     }
                 }
+            }
+            "mybank" => {
+                // /mybank — thẻ QR ngân hàng (nền theo mẫu + QR BIDV ghép
+                // lên bảng trắng, thông tin NH/chủ TK/STK decode từ QR
+                // thật). Role 0: mọi người trong nhóm đã bật bot đều dùng
+                // được; /mybank <1-3> đổi mẫu nền (chỉ admin bot role 2 +
+                // QTV nhóm). Caption do listen.rs gắn tag + JOHNTRAN lên đầu.
+                let mut caption = commands::mybank::MYBANK_CAPTION.to_string();
+                let template = if args.is_empty() {
+                    // Trần: vẽ theo mẫu đang chọn (mặc định 1).
+                    commands::mybank::load_mybank_template_default()
+                } else {
+                    match args[0].parse::<u8>() {
+                        Ok(n) if (1..=commands::mybank::MYBANK_TEMPLATE_COUNT).contains(&n) => {
+                            let allowed = Self::is_admin(&cfg, uid_from)
+                                || self
+                                    .bot_and_group_info(thread_id)
+                                    .await
+                                    .and_then(|(_, info)| {
+                                        group_admin_state(info.as_ref(), uid_from)
+                                    })
+                                    .unwrap_or(false);
+                            if !allowed {
+                                return Reply::Text(ROLE_DENIED.to_string());
+                            }
+                            if let Err(e) = commands::mybank::save_mybank_template_default(n) {
+                                return Reply::Text(e);
+                            }
+                            caption = format!("✅ Đã chọn mẫu {n}. {caption}");
+                            n
+                        }
+                        _ => {
+                            // Số sai / không phải số: 1 dòng hướng dẫn.
+                            return Reply::Text(commands::mybank::MYBANK_USAGE.to_string());
+                        }
+                    }
+                };
+                render_card_with_caption(
+                    &commands::mybank::mybank_spec_for(template),
+                    caption,
+                    commands::mybank::MYBANK_RENDER_FALLBACK.to_string(),
+                )
+                .await
             }
             "hon" => {
                 let mention_uid = ctx.mentions.first().map(|m| m.uid.as_str());
@@ -6606,7 +6649,7 @@ fn render_music_page(p: &Pending) -> String {
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
 /// `c3e94d38^`), SPECIAL 8, BOT 7 (nhờ /style mới đăng ký),
-/// tổng 69 = 70 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// tổng 70 = 71 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -7281,7 +7324,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_69_lenh_dung_thu_tu() {
+    fn menu_groups_du_70_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -7294,7 +7337,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 69);
+        assert_eq!(total, 70);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -7308,10 +7351,12 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // ADMIN 8 (số 9 cũ là số ảo), BOT 7 (có /style), SPECIAL 8.
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 7 (có /style), SPECIAL 8,
+        // UTILITY 8 (có /mybank).
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 7);
         assert_eq!(by_slug("hidden"), 8);
+        assert_eq!(by_slug("public"), 8);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(
             slugs,
@@ -7626,6 +7671,13 @@ mod tests {
     fn ask_cooldown_5_giay() {
         // /ask gọi API AI nên cooldown 5s (như lyric/noi), chống spam.
         assert_eq!(command_cooldown_secs("ask"), 5);
+    }
+
+    fn mybank_cooldown_2_giay_va_spec_dung() {
+        // /mybank render local (không gọi mạng) nên cooldown 2s như
+        // gif/pin/meme/afk.
+        assert_eq!(command_cooldown_secs("mybank"), 2);
+        assert_eq!(commands::mybank::mybank_spec()["type"], "mybank");
     }
 
     /// Router /ask với nhóm đã bật: thiếu câu hỏi → hướng dẫn; thiếu

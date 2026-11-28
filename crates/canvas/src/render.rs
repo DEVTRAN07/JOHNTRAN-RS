@@ -294,6 +294,15 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
         "media-card" | "media_card" => render_media_card(spec),
         // Thẻ hỏi AI (/ask) — câu hỏi + lời chào + câu trả lời AI.
         "ask-card" | "ask_card" => render_ask_card(spec),
+        // Thẻ QR ngân hàng (/mybank) — nền theo mẫu đã chọn + QR BIDV
+        // ghép lên bảng trắng (mybank.rs render trực tiếp theo spec).
+        "mybank" => {
+            let t = spec
+                .get("template")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as u8;
+            return crate::mybank::render_mybank_card_template(t);
+        }
         // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
         // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
         "stk-categories" | "stk_categories" => render_stk_categories(spec),
