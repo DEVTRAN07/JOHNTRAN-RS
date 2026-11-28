@@ -2601,7 +2601,7 @@ mod tests {
         assert!(text.contains("1. menu: 5 lần"));
         assert!(text.contains("Nhạc: 3 tìm kiếm / 2 tải"));
         assert!(text.contains("KẾT QUẢ CUỐI ĐÃ GỬI XONG"));
-        assert!(text.contains("scl: P95 1.800 ms"));
+        assert!(text.contains("scl: P95 1800 ms"));
         assert!(!text.contains("Chưa có dữ liệu"));
     }
 
