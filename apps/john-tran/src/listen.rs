@@ -93,7 +93,7 @@ const CACHE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// 150s đủ cover 120s chờ `file_done` + thời gian upload.
 const ATTACH_SEND_TIMEOUT: Duration = Duration::from_secs(150);
 /// Sau 250ms chưa có kết quả, bắt đầu gửi ACK để người dùng biết bot đã nhận lệnh.
-/// Đây là thời gian ACK bắt đầu, không phải cam kết API Zalo giao tin trong 450ms.
+/// Đây là thời gian ACK bắt đầu, không phải cam kết API Zalo giao tin trong 250ms.
 const FAST_ACK_DELAY: Duration = Duration::from_millis(250);
 /// Không để việc gửi ACK giữ worker quá lâu nếu API Zalo đang chậm.
 const FAST_ACK_TIMEOUT: Duration = Duration::from_millis(500);
