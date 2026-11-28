@@ -1305,6 +1305,108 @@ async fn run_ytdlp_dump_json(yt_dlp_path: &str, url: &str) -> Result<Value, Ytdl
         .map_err(|e| YtdlpError::Failed(format!("yt-dlp trả JSON lỗi: {e}")))
 }
 
+/// Tải file media bằng chính yt-dlp (`yt-dlp -o <dir>/ytdlp.%(ext)s
+/// <page_url>`). Dùng khi tải trực tiếp URL CDN đã trích bị chặn —
+/// thường HTTP 403 (URL hết hạn / chặn hotlink / thiếu header mà chỉ
+/// yt-dlp mới xử lý được: nó tự trích lại URL mới nên không dính URL
+/// cũ đã chết). `--max-filesize` chặn file vượt cap như đường tải
+/// trực tiếp. Trả (bytes, content-type đoán từ đuôi file thật).
+async fn download_via_ytdlp(
+    yt_dlp_path: &str,
+    page_url: &str,
+    is_video: bool,
+    dir: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, String), YtdlpError> {
+    let template = dir.join("ytdlp.%(ext)s");
+    let format = if is_video { "bv+ba/b" } else { "ba/b" };
+    let max_arg = format!("{}M", (max_bytes / 1_048_576).max(1));
+    let fut = tokio::process::Command::new(yt_dlp_path)
+        .args([
+            "--no-playlist",
+            "--no-warnings",
+            "--max-filesize",
+            &max_arg,
+            "-f",
+            format,
+            "-o",
+            &template.to_string_lossy(),
+            page_url,
+        ])
+        .output();
+    let out = match tokio::time::timeout(DOWNLOAD_TIMEOUT, fut).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(YtdlpError::Missing);
+        }
+        Ok(Err(e)) => return Err(YtdlpError::Failed(e.to_string())),
+        Err(_) => {
+            return Err(YtdlpError::Failed(format!(
+                "yt-dlp tải quá thời gian {}s",
+                DOWNLOAD_TIMEOUT.as_secs()
+            )));
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        return Err(YtdlpError::Failed(if last.is_empty() {
+            format!("yt-dlp lỗi (exit {})", out.status)
+        } else {
+            truncate_chars(last, 200)
+        }));
+    }
+    // Tìm file yt-dlp vừa tải (đuôi thật do yt-dlp chọn).
+    let mut found: Option<PathBuf> = None;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("ytdlp.") {
+                found = Some(e.path());
+                break;
+            }
+        }
+    }
+    let Some(path) = found else {
+        return Err(YtdlpError::Failed(
+            "yt-dlp chạy xong nhưng không thấy file tải về".to_string(),
+        ));
+    };
+    let bytes = std::fs::read(&path).map_err(|e| YtdlpError::Failed(e.to_string()))?;
+    if bytes.is_empty() {
+        return Err(YtdlpError::Failed(
+            "yt-dlp tải về file rỗng".to_string(),
+        ));
+    }
+    if (bytes.len() as u64) > max_bytes {
+        return Err(YtdlpError::Failed(format!(
+            "video quá lớn ({} > {}MB)",
+            fmt_bytes(bytes.len() as u64),
+            max_bytes / 1_048_576
+        )));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ct = match ext.as_str() {
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    };
+    Ok((bytes, ct.to_string()))
+}
+
 /// Chọn URL media trực tiếp từ `formats` của yt-dlp: ưu tiên format
 /// gộp (video+audio) có độ phân giải cao nhất; nếu không có thì
 /// video-only tốt nhất + audio-only tốt nhất (trả về cặp
@@ -1603,14 +1705,49 @@ async fn download_and_send_inner(
                     },
                 ),
             ];
-            let (b, ct) = download_bytes(
+            // Tải trực tiếp URL CDN đã trích; lỗi (thường HTTP 403: URL
+            // hết hạn / CDN chặn hotlink) thì tải lại bằng chính yt-dlp
+            // từ trang gốc — yt-dlp tự trích URL mới nên qua được.
+            // Lỗi vượt cap dung lượng thì không fallback (yt-dlp cũng
+            // sẽ tải đúng file to đó).
+            let max_bytes = (max_video_mb.max(1)) * 1_048_576;
+            let (b, ct) = match download_bytes(
                 ctx.http,
                 media_url,
                 &headers,
                 DOWNLOAD_TIMEOUT,
-                (max_video_mb.max(1)) * 1_048_576,
+                max_bytes,
             )
-            .await?;
+            .await
+            {
+                Ok(v) => v,
+                Err(e) if !e.starts_with("nội dung quá lớn") => {
+                    if info.page_url.is_empty() {
+                        return Err(e);
+                    }
+                    println!(
+                        "[autodown] tải trực tiếp lỗi ({e}), fallback yt-dlp: {media_url}"
+                    );
+                    match download_via_ytdlp(
+                        ctx.yt_dlp_path,
+                        &info.page_url,
+                        !info.video_url.is_empty(),
+                        dir,
+                        max_bytes,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(YtdlpError::Missing) => {
+                            return Err(YT_DLP_MISSING_MSG.to_string());
+                        }
+                        Err(YtdlpError::Failed(f)) => {
+                            return Err(format!("{e}; yt-dlp cũng lỗi: {f}"));
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             if b.is_empty() {
                 return Err("empty media".to_string());
             }
@@ -2487,6 +2624,208 @@ mod tests {
             "lỗi phải nhắc yt-dlp, nhận được: {err}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- tải: fallback yt-dlp khi CDN trả 403 (lỗi user gặp live) ---
+
+    /// Server HTTP nội bộ trả cùng 1 status + body cho mọi request
+    /// (tải trực tiếp thử lại 1 lần nên cần phục vụ ≥2 kết nối).
+    fn serve_status(status: u16, body: Vec<u8>) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reason = match status {
+            200 => "OK",
+            403 => "Forbidden",
+            _ => "Error",
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        addr
+    }
+
+    /// yt-dlp GIẢ (script bash): ghi bytes cố định ra file `-o`
+    /// (đổi `%(ext)s` → mp4) + chạm marker `called` để chứng minh nó
+    /// đã chạy. `fail=true` thì chạm marker rồi exit 1.
+    fn fake_ytdlp(dir: &std::path::Path, fail: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("yt-dlp");
+        let body = if fail {
+            "#!/bin/bash\ntouch \"$(dirname \"$0\")/called\"\necho \"fake yt-dlp boom\" >&2\nexit 1\n"
+        } else {
+            "#!/bin/bash\nout=\"\"; prev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\ntouch \"$(dirname \"$0\")/called\"\nout=\"${out//%(ext)s/mp4}\"\nprintf 'FAKEYTDLPBYTES' > \"$out\"\n"
+        };
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    fn test_media_info(video_url: String) -> MediaInfo {
+        MediaInfo {
+            platform: Platform::TikTok,
+            source: "yt-dlp".to_string(),
+            title: "Clip hay".to_string(),
+            author: "An".to_string(),
+            duration: 42,
+            thumbnail: String::new(),
+            video_url,
+            audio_url: String::new(),
+            page_url: "https://www.tiktok.com/@u/video/1".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tai_truc_tiep_403_thi_fallback_ytdlp() {
+        // Tái hiện đúng lỗi user gặp: CDN trả 403 cho GET trực tiếp →
+        // phải tải bằng yt-dlp và trả SendMedia, không báo lỗi 403.
+        let addr = serve_status(403, Vec::new());
+        let info = test_media_info(format!("http://{addr}/v.mp4"));
+        let http = test_client();
+        let (cache, root) = test_cache("dl403-fallback");
+        let fake_dir = std::env::temp_dir().join(format!(
+            "autodown_fake_ytdlp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&fake_dir);
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        let fake = fake_ytdlp(&fake_dir, false);
+        let ctx = AutodownEventCtx {
+            http: &http,
+            media_cache: &cache,
+            allowed_hosts: &[],
+            tiktok_api_url: "",
+            facebook_cookies: "",
+            yt_dlp_path: fake.to_str().unwrap(),
+            prefix: "/",
+        };
+        let step = download_and_send(200, &ctx, &info)
+            .await
+            .expect("403 phải fallback yt-dlp, không được lỗi");
+        match step {
+            AutodownStep::SendMedia { text, file, temp_dir } => {
+                assert!(text.contains("AutoDown [tiktok]"), "caption: {text}");
+                assert_eq!(std::fs::read(&file).unwrap(), b"FAKEYTDLPBYTES");
+                assert_eq!(file.extension().and_then(|e| e.to_str()), Some("mp4"));
+                let _ = std::fs::remove_dir_all(&temp_dir);
+            }
+            other => panic!("phải ra SendMedia, nhận được: {other:?}"),
+        }
+        assert!(
+            fake_dir.join("called").exists(),
+            "yt-dlp giả phải được gọi khi tải trực tiếp 403"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fake_dir);
+    }
+
+    #[tokio::test]
+    async fn tai_truc_tiep_403_va_thieu_ytdlp_thi_bao_loi_ro() {
+        // 403 + máy không có yt-dlp → lỗi rõ "chưa cài yt-dlp".
+        let addr = serve_status(403, Vec::new());
+        let info = test_media_info(format!("http://{addr}/v.mp4"));
+        let http = test_client();
+        let (cache, root) = test_cache("dl403-noytdlp");
+        let ctx = AutodownEventCtx {
+            http: &http,
+            media_cache: &cache,
+            allowed_hosts: &[],
+            tiktok_api_url: "",
+            facebook_cookies: "",
+            yt_dlp_path: "/khong/co/yt-dlp",
+            prefix: "/",
+        };
+        let err = download_and_send(200, &ctx, &info).await.unwrap_err();
+        assert!(
+            err.contains("chưa cài yt-dlp"),
+            "lỗi phải nhắc cài yt-dlp, nhận được: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn tai_truc_tiep_ok_thi_khong_goi_ytdlp() {
+        // Tải trực tiếp thành công → không chạm yt-dlp (giữ đường nhanh).
+        let addr = serve_status(200, b"DIRECTBYTES".to_vec());
+        let info = test_media_info(format!("http://{addr}/v.mp4"));
+        let http = test_client();
+        let (cache, root) = test_cache("dl200-noytdlp");
+        let fake_dir = std::env::temp_dir().join(format!(
+            "autodown_fake_ytdlp_ok_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&fake_dir);
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        let fake = fake_ytdlp(&fake_dir, true);
+        let ctx = AutodownEventCtx {
+            http: &http,
+            media_cache: &cache,
+            allowed_hosts: &[],
+            tiktok_api_url: "",
+            facebook_cookies: "",
+            yt_dlp_path: fake.to_str().unwrap(),
+            prefix: "/",
+        };
+        let step = download_and_send(200, &ctx, &info)
+            .await
+            .expect("tải trực tiếp 200 phải thành công");
+        match step {
+            AutodownStep::SendMedia { file, temp_dir, .. } => {
+                assert_eq!(std::fs::read(&file).unwrap(), b"DIRECTBYTES");
+                let _ = std::fs::remove_dir_all(&temp_dir);
+            }
+            other => panic!("phải ra SendMedia, nhận được: {other:?}"),
+        }
+        assert!(
+            !fake_dir.join("called").exists(),
+            "tải trực tiếp OK thì không được gọi yt-dlp"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fake_dir);
+    }
+
+    #[tokio::test]
+    async fn tai_truc_tiep_vuot_cap_thi_khong_fallback_ytdlp() {
+        // Vượt cap dung lượng → lỗi "quá lớn", không fallback yt-dlp
+        // (yt-dlp cũng sẽ tải đúng file to đó).
+        let addr = serve_status(200, vec![b'x'; 2 * 1024 * 1024]);
+        let info = test_media_info(format!("http://{addr}/v.mp4"));
+        let http = test_client();
+        let (cache, root) = test_cache("dl200-toolarge");
+        let fake_dir = std::env::temp_dir().join(format!(
+            "autodown_fake_ytdlp_big_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&fake_dir);
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        let fake = fake_ytdlp(&fake_dir, false);
+        let ctx = AutodownEventCtx {
+            http: &http,
+            media_cache: &cache,
+            allowed_hosts: &[],
+            tiktok_api_url: "",
+            facebook_cookies: "",
+            yt_dlp_path: fake.to_str().unwrap(),
+            prefix: "/",
+        };
+        let err = download_and_send(1, &ctx, &info).await.unwrap_err();
+        assert!(err.contains("quá lớn"), "lỗi phải báo quá lớn: {err}");
+        assert!(
+            !fake_dir.join("called").exists(),
+            "vượt cap thì không được gọi yt-dlp"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fake_dir);
     }
 
     // --- extra_urls_text: URL trong event thô ---
