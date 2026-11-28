@@ -89,20 +89,22 @@ fn hex(hex: &str, a: f32) -> Rgba {
 }
 
 /// 10 nhóm thật của /menu (y hệt spec render mẫu menu-style-*.png và
-/// `menu_groups()` trong router): INFO 2, UTILITY 6, MUSIC 2, GAME 4,
-/// TOOLS 4, ANTI 24, GROUP 3, ADMIN 9, BOT 6, SPECIAL 4 = 64 lệnh.
+/// `menu_groups()` trong router): INFO 2, UTILITY 7, MUSIC 2, GAME 4,
+/// TOOLS 4, ANTI 24, GROUP 3, ADMIN 8, BOT 7, SPECIAL 8 = 69 lệnh.
+/// Canvas không phụ thuộc crate commands (tránh vòng tròn) nên bảng này
+/// hardcode — thêm/bớt lệnh thì sửa cả registry lẫn bảng này.
 fn menu_groups_json() -> Value {
     serde_json::json!([
         {"name":"Info","usage":"2 lệnh","category":"Thông tin tài khoản & hướng dẫn","slug":"info"},
-        {"name":"Utility","usage":"6 lệnh","category":"Tiện ích dùng chung cho mọi người","slug":"public"},
+        {"name":"Utility","usage":"7 lệnh","category":"Tiện ích dùng chung cho mọi người","slug":"public"},
         {"name":"Music","usage":"2 lệnh","category":"Tìm kiếm và nghe nhạc","slug":"music"},
-        {"name":"Game","usage":"4 lệnh","category":"Trò chơi giải trí","slug":"game"},
-        {"name":"Tools","usage":"4 lệnh","category":"Tự động hóa tác vụ","slug":"tools"},
+        {"name":"Game","usage":"4 lệnh","category":"Game và hoạt động giải trí","slug":"game"},
+        {"name":"Tools","usage":"4 lệnh","category":"Công cụ tự động và xử lý tác vụ","slug":"tools"},
         {"name":"Anti","usage":"24 lệnh","category":"Bảo vệ nhóm và chống spam","slug":"anti"},
         {"name":"Group","usage":"3 lệnh","category":"Quản lý thành viên và tin nhắn","slug":"manager"},
-        {"name":"Admin","usage":"9 lệnh","category":"Lệnh dành cho quản trị viên","slug":"admin"},
-        {"name":"Bot","usage":"6 lệnh","category":"Theo dõi và điều khiển hoạt động bot","slug":"bot"},
-        {"name":"Special","usage":"4 lệnh","category":"Các lệnh đặc biệt, không hiển thị công khai","slug":"hidden"}
+        {"name":"Admin","usage":"8 lệnh","category":"Lệnh dành cho quản trị viên","slug":"admin"},
+        {"name":"Bot","usage":"7 lệnh","category":"Theo dõi và điều khiển hoạt động bot","slug":"bot"},
+        {"name":"Special","usage":"8 lệnh","category":"Các lệnh đặc biệt, không hiển thị công khai","slug":"hidden"}
     ])
 }
 
@@ -117,7 +119,7 @@ fn menu_thumb_spec(style_id: u8) -> Value {
         "prefix": "/",
         "page": 1,
         "commands": menu_groups_json(),
-        "totalCommands": 64,
+        "totalCommands": 69,
         "menuStyle": style_id,
     })
 }

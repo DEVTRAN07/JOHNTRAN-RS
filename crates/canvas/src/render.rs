@@ -1478,20 +1478,22 @@ struct MenuCmd {
 }
 
 /// Lệnh của 1 nhóm menu theo slug (sắp theo tên như collect_menu_groups).
-/// Nhóm "admin" trong menu live đếm 9 lệnh (gồm cả `menu`); registry hiện
-/// có 8 lệnh admin + lệnh /style (stylecmd.rs, role 2, chưa đăng ký
-/// registry) — /style không có trong danh sách này.
+/// BẢNG NÀY PHẢI KHỚP registry (`commands::admin::COMMAND_REGISTRY` +
+/// `menu_group_for_command`): thêm/bớt/đổi nhóm lệnh thì sửa cả hai chỗ.
+/// Thẻ menu chính dùng `menu_groups()` ở router, chi tiết thư mục dùng
+/// `collect_menu_groups`; chip tag + badge role ở đây đọc bảng này.
 fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
     match slug {
         "info" => &[
             MenuCmd { name: "id", desc: "Lấy userId người dùng / ID nhóm", role: 0 },
-            MenuCmd { name: "card", desc: "Thẻ hồ sơ người dùng", role: 0 },
+            MenuCmd { name: "infofb", desc: "Thông tin người dùng Facebook", role: 0 },
         ],
         "public" => &[
+            MenuCmd { name: "afk", desc: "Báo vắng mặt (chỉ admin bot); ai tag admin sẽ thấy thẻ AFK", role: 2 },
+            MenuCmd { name: "card", desc: "Thẻ hồ sơ người dùng (layout Kenne400k)", role: 0 },
             MenuCmd { name: "getavt", desc: "Lấy ảnh đại diện người dùng", role: 0 },
             MenuCmd { name: "getlink", desc: "Lấy link từ tin nhắn reply", role: 0 },
             MenuCmd { name: "getvd", desc: "Gửi lại bản gốc video reply", role: 0 },
-            MenuCmd { name: "infofb", desc: "Thông tin người dùng Facebook", role: 0 },
             MenuCmd { name: "getvoice", desc: "Trích audio từ video reply", role: 0 },
             MenuCmd { name: "tiktok", desc: "Tải video/nhạc TikTok theo link", role: 0 },
         ],
@@ -1545,7 +1547,6 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
         "admin" => &[
             MenuCmd { name: "adc", desc: "Áp dụng code hoặc tải code lên", role: 2 },
             MenuCmd { name: "admin", desc: "Quản lý admin và support của bot", role: 2 },
-            MenuCmd { name: "menu", desc: "Hiển thị danh mục chức năng dạng Card", role: 0 },
             MenuCmd { name: "reloadconfig", desc: "Tải lại config", role: 2 },
             MenuCmd { name: "restart", desc: "Khởi động lại bot", role: 2 },
             MenuCmd { name: "spam", desc: "Spam tin nhắn có tag người dùng", role: 2 },
@@ -1555,16 +1556,21 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
         ],
         "bot" => &[
             MenuCmd { name: "bot", desc: "Bật/tắt bot theo nhóm", role: 2 },
-            MenuCmd { name: "cmd", desc: "Quản lý lệnh theo cấu trúc menu mới", role: 2 },
+            MenuCmd { name: "command", desc: "Quản lý lệnh theo cấu trúc menu mới", role: 2 },
             MenuCmd { name: "events", desc: "Bật/tắt sự kiện tự động", role: 2 },
             MenuCmd { name: "jobs", desc: "Theo dõi queue và worker", role: 1 },
             MenuCmd { name: "stats", desc: "Thống kê hoạt động bot và cache", role: 0 },
             MenuCmd { name: "status", desc: "Bảng trạng thái bot và thiết bị", role: 0 },
+            MenuCmd { name: "style", desc: "Chọn mẫu hiển thị menu và mẫu thông báo theo nhóm", role: 2 },
         ],
         "hidden" => &[
+            MenuCmd { name: "ask", desc: "Chat với AI (GPT + Gemini đua song song, model nhanh nhất trả lời)", role: 0 },
+            MenuCmd { name: "gif", desc: "Tìm ảnh động GIF theo từ khóa, trả thẻ Canvas GIF động", role: 0 },
             MenuCmd { name: "girl", desc: "Xem ảnh ngẫu nhiên", role: 0 },
             MenuCmd { name: "hon", desc: "Hôn người bạn tag", role: 0 },
+            MenuCmd { name: "meme", desc: "Xem ảnh meme ngẫu nhiên, trả thẻ Canvas", role: 0 },
             MenuCmd { name: "noi", desc: "Đọc văn bản thành giọng nói", role: 0 },
+            MenuCmd { name: "pin", desc: "Tìm ảnh trên Pinterest theo từ khóa, trả thẻ Canvas", role: 0 },
             MenuCmd { name: "vdgirl", desc: "Xem video ngẫu nhiên", role: 0 },
         ],
         _ => &[],
