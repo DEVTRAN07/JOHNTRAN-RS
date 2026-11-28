@@ -80,6 +80,8 @@ const WORKER_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const SETTINGS_TTL: Duration = Duration::from_secs(60);
 /// TTL cache thông tin nhóm (role bot + adminIds) từ get_group_info.
 const GROUP_INFO_TTL: Duration = Duration::from_secs(5 * 60);
+/// Cooldown ngắn sau cache miss/lỗi get_group_info để tránh request lặp theo flood.
+const GROUP_INFO_MISS_TTL: Duration = Duration::from_secs(3);
 /// Số tin gốc giữ trong bộ nhớ cho anti-recall (tra theo cliMsgId).
 const RECENT_CAP: usize = 5000;
 /// Chu kỳ flush snapshot cache tin nhắn ra đĩa (để /delmsg tra được).
@@ -3059,6 +3061,9 @@ struct AntiRuntimeInner {
     /// Kết quả get_group_info đã bóc gridInfoMap (cache để khỏi gọi lại
     /// mỗi tin: dùng chung cho role bot + kiểm tra QTV nhóm).
     group_info: HashMap<String, (Value, Instant)>,
+    /// Cache miss/lỗi ngắn hạn và single-flight khi nhiều pipeline cùng cần role.
+    group_info_misses: HashMap<String, Instant>,
+    group_info_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Khóa tuần tự theo nhóm cho autokick (tương đương `runThreadQueue`
     /// của JS): 2 tin vi phạm liên tiếp trong 1 nhóm phải đọc violations
     /// nối tiếp nhau, không cùng đọc map cũ rồi cùng cảnh cáo lần 1/3.
@@ -3082,6 +3087,8 @@ impl AntiRuntime {
                 recall: anti::IntentionalRecall::default(),
                 roles: HashMap::new(),
                 group_info: HashMap::new(),
+                group_info_misses: HashMap::new(),
+                group_info_locks: HashMap::new(),
                 autokick_locks: HashMap::new(),
             }),
             badwords: anti::handle::load_badwords_file("assets/spam/badwords.txt"),
@@ -3281,32 +3288,82 @@ async fn cached_group_info(
     bot: &ZaloBot,
     thread_id: &str,
 ) -> Option<Value> {
-    {
-        let guard = rt.inner.lock().await;
-        if let Some((v, at)) = guard.group_info.get(thread_id) {
+    // Cache hit/miss nhanh và lấy single-flight lock theo nhóm. Nhóm khác
+    // vẫn fetch song song, Anti + autokick cùng nhóm chỉ tạo một request.
+    let load_lock = {
+        let mut guard = rt.inner.lock().await;
+        if let Some((value, at)) = guard.group_info.get(thread_id) {
             if at.elapsed() < GROUP_INFO_TTL {
-                return Some(v.clone());
+                return Some(value.clone());
             }
         }
+        if guard
+            .group_info_misses
+            .get(thread_id)
+            .is_some_and(|at| at.elapsed() < GROUP_INFO_MISS_TTL)
+        {
+            return None;
+        }
+        if guard.group_info_locks.len() > 4096 {
+            guard
+                .group_info_locks
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        if guard.group_info_misses.len() > 4096 {
+            guard
+                .group_info_misses
+                .retain(|_, at| at.elapsed() < GROUP_INFO_MISS_TTL);
+        }
+        guard
+            .group_info_locks
+            .entry(thread_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _load_guard = load_lock.lock().await;
+
+    // Double-check sau khi lấy khóa: pipeline khác có thể vừa nạp xong.
+    {
+        let guard = rt.inner.lock().await;
+        if let Some((value, at)) = guard.group_info.get(thread_id) {
+            if at.elapsed() < GROUP_INFO_TTL {
+                return Some(value.clone());
+            }
+        }
+        if guard
+            .group_info_misses
+            .get(thread_id)
+            .is_some_and(|at| at.elapsed() < GROUP_INFO_MISS_TTL)
+        {
+            return None;
+        }
     }
+
     let info = match bot.get_group_info(vec![thread_id.to_string()]).await {
-        Ok(v) => group_info_of(&v, thread_id),
-        Err(e) => {
-            // Lỗi fetch: log to + KHÔNG cache (caller cũng không cache
-            // role Unknown — tránh anti chết 5 phút sau 1 lần lỗi mạng).
-            tracing::warn!(target: "anti", group = %thread_id, error = %e, "get_group_info lỗi — không cache, lần sau thử lại");
+        Ok(value) => group_info_of(&value, thread_id),
+        Err(error) => {
+            tracing::warn!(
+                target: "anti",
+                group = %thread_id,
+                error = %error,
+                "get_group_info lỗi — cooldown ngắn, không kick khi chưa xác minh role"
+            );
             None
         }
     };
     let mut guard = rt.inner.lock().await;
     match &info {
-        Some(v) => {
+        Some(value) => {
             guard
                 .group_info
-                .insert(thread_id.to_string(), (v.clone(), Instant::now()));
+                .insert(thread_id.to_string(), (value.clone(), Instant::now()));
+            guard.group_info_misses.remove(thread_id);
         }
         None => {
             guard.group_info.remove(thread_id);
+            guard
+                .group_info_misses
+                .insert(thread_id.to_string(), Instant::now());
         }
     }
     info
