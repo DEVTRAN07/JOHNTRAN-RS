@@ -138,7 +138,7 @@ pub async fn handle_request(
     }
     // Token (nếu có cấu hình) áp cho cả trang HTML lẫn API.
     if !state.check_token(query_param(query, "token"), auth_header) {
-        if path == "/panel" {
+        if path == "/panel" || path == "/panel/" {
             return Some(Response::html(401, page::token_page().to_string()));
         }
         return Some(Response::json_err(
@@ -685,6 +685,26 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r.status, 200);
+    }
+
+    #[tokio::test]
+    async fn token_form_ca_panel_va_panel_slash() {
+        let st = state_for_test("secret123");
+        // Không token: cả /panel lẫn /panel/ đều trả form nhập token (HTML 401),
+        // còn API vẫn trả JSON 401.
+        for p in ["/panel", "/panel/"] {
+            let r = handle_request("GET", p, "", None, &[], &st).await.unwrap();
+            assert_eq!(r.status, 401, "{p} phai 401");
+            assert_eq!(r.content_type, "text/html; charset=utf-8", "{p} phai tra HTML");
+            let body = String::from_utf8_lossy(&r.body);
+            assert!(body.contains("Panel token"), "{p} phai tra form nhap token");
+        }
+        let r = handle_request("GET", "/panel/api/bots", "", None, &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 401);
+        assert_eq!(r.content_type, "application/json");
+        assert!(serde_json::from_slice::<Value>(&r.body).is_ok());
     }
 
     #[tokio::test]
