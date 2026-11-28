@@ -1255,13 +1255,11 @@ fn spawn_thread_worker(
                 let prefix2 = prefix.clone();
                 let settings2 = settings.clone();
                 tokio::spawn(async move {
-                    // 👀: báo đã nhận lệnh (tính năng nhánh) — CHỈ khi
-                    // lệnh có thể được trả lời. Nhóm OFF thì
-                    // handle_command trả Reply::None (im lặng hoàn toàn,
-                    // chỉ /bot on|status|trần lọt) — thả 👀 lúc đó khiến
-                    // user tưởng lệnh đã chạy. Đọc bot_enabled tươi từ
-                    // store (không qua SettingsCache 60s) để không thả
-                    // nhầm trong cửa sổ vừa tắt bot.
+                    // 👀: báo đã nhận lệnh — CHỈ khi lệnh có thể được trả lời.
+                    // Nhóm OFF thì handle_command trả Reply::None (im lặng
+                    // hoàn toàn, chỉ /bot on|status|trần lọt). Dùng settings
+                    // cache đã nạp khi worker tạo; mọi lệnh /bot và thao tác
+                    // panel invalidate cache ngay khi thay đổi thiết lập.
                     let cmd_rest = job
                         .text_trim
                         .strip_prefix(prefix2.as_str())
