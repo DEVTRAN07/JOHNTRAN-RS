@@ -1419,21 +1419,24 @@ async fn process_plain_job(
     } else {
         reply
     };
+    let had_reply = !matches!(reply, Reply::None);
     let name = job
         .text_trim
         .split_whitespace()
         .next()
         .unwrap_or("")
         .to_string();
-    shared_metrics().record_first_response_start(
-        &name,
-        job.received.elapsed().as_secs_f64() * 1000.0,
-    );
-    let _ = send_reply(bot, panel, router, &job, reply).await;
-    shared_metrics().record_first_response(
-        &name,
-        job.received.elapsed().as_secs_f64() * 1000.0,
-    );
+    let send_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+    let (send_ok, _) = send_reply(bot, panel, router, &job, reply).await;
+    if had_reply {
+        shared_metrics().record_first_response_start(&name, send_started_ms);
+        if send_ok {
+            shared_metrics().record_first_response(
+                &name,
+                job.received.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+    }
 }
 
 fn spawn_thread_worker(
@@ -1559,8 +1562,20 @@ fn spawn_thread_worker(
                                 } else {
                                     Reply::Text(message)
                                 };
+                                let first_response_started_ms =
+                                    job.received.elapsed().as_secs_f64() * 1000.0;
+                                shared_metrics().record_first_response_start(
+                                    &cmd_word,
+                                    first_response_started_ms,
+                                );
                                 let (send_ok, _) =
                                     send_reply(&bot2, &panel2, &router2, &job, reply).await;
+                                if send_ok {
+                                    shared_metrics().record_first_response(
+                                        &cmd_word,
+                                        job.received.elapsed().as_secs_f64() * 1000.0,
+                                    );
+                                }
                                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                                 shared_metrics().record_command(&cmd_word, elapsed_ms);
                                 panel2.note_command(&cmd_word, elapsed_ms);
