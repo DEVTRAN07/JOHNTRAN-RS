@@ -2247,7 +2247,6 @@ fn spawn_thread_worker(
                     }
                 });
             } else {
-                // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận            } else {
                 // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận
                 // lệnh có prefix, không phải chờ game hoặc nav xử lý xong.
                 match plain_tx.try_send((job, prefix.clone())) {
