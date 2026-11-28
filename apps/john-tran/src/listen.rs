@@ -3066,6 +3066,8 @@ struct AntiRuntimeInner {
     /// Cache miss/lỗi ngắn hạn và single-flight khi nhiều pipeline cùng cần role.
     group_info_misses: HashMap<String, Instant>,
     group_info_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Single-flight nạp anti_state: tránh nhiều event cùng đọc rồi ghi đè snapshot cũ.
+    anti_state_load_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Khóa tuần tự theo nhóm cho autokick (tương đương `runThreadQueue`
     /// của JS): 2 tin vi phạm liên tiếp trong 1 nhóm phải đọc violations
     /// nối tiếp nhau, không cùng đọc map cũ rồi cùng cảnh cáo lần 1/3.
@@ -3091,6 +3093,7 @@ impl AntiRuntime {
                 group_info: HashMap::new(),
                 group_info_misses: HashMap::new(),
                 group_info_locks: HashMap::new(),
+                anti_state_load_locks: HashMap::new(),
                 autokick_locks: HashMap::new(),
             }),
             badwords: anti::handle::load_badwords_file("assets/spam/badwords.txt"),
@@ -3156,6 +3159,25 @@ impl AntiRuntime {
 /// Nạp state Anti của nhóm từ store vào bộ nhớ (lần đầu gặp nhóm).
 /// Key store `anti_state:<thread_id>` (xem anti::state).
 async fn ensure_anti_state(rt: &AntiRuntime, router: &Router, thread_id: &str) {
+    let load_lock = {
+        let mut guard = rt.inner.lock().await;
+        if guard.states.contains_key(thread_id) {
+            return;
+        }
+        if guard.anti_state_load_locks.len() > 4096 {
+            guard
+                .anti_state_load_locks
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        guard
+            .anti_state_load_locks
+            .entry(thread_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _load_guard = load_lock.lock().await;
+
+    // Double-check sau lock: event khác có thể đã nạp state trong lúc chờ.
     if rt.inner.lock().await.states.contains_key(thread_id) {
         return;
     }
@@ -3165,14 +3187,13 @@ async fn ensure_anti_state(rt: &AntiRuntime, router: &Router, thread_id: &str) {
         .get(&anti::anti_state_key(thread_id))
         .await
     {
-        Ok(Some(s)) => anti::from_json_str(&s),
+        Ok(Some(value)) => anti::from_json_str(&value),
         _ => anti::AntiState::default(),
     };
-    rt.inner
-        .lock()
-        .await
-        .states
-        .insert(thread_id.to_string(), loaded);
+    let mut guard = rt.inner.lock().await;
+    // Entry chỉ có thể được thêm trong task này hoặc qua nạp song song;
+    // không ghi đè state đã có bất kể thứ tự hoàn tất request.
+    guard.states.entry(thread_id.to_string()).or_insert(loaded);
 }
 
 async fn save_anti_state(
