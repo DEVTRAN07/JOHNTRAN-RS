@@ -674,10 +674,18 @@ fn is_valid_decor_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Đọc khung từ ổ cứng (local cache). Trả None khi chưa có hoặc hỏng
-/// → caller tải lại từ GitHub.
+/// → caller tải lại từ GitHub. "Hỏng" ở đây gồm cả file PNG decode
+/// được nhưng TRẮNG/TRONG SUỐT (không có pixel trang trí nào — tải
+/// dở, ghi nhầm tên, cache cũ thời JS): chỉ kiểm tra magic PNG +
+/// kích thước thì file đó vẫn qua, ghép ra sticker không có hiệu ứng
+/// (user báo 2026-11-28). Kiểm tra nội dung qua
+/// `media::sticker_composite::decor_frame_is_usable` (decode frame
+/// đầu, đếm pixel nhìn thấy được).
 fn read_local_decor_frame(dir: &std::path::Path, file: &str) -> Option<Vec<u8>> {
     let bytes = std::fs::read(dir.join(file)).ok()?;
-    is_valid_decor_bytes(&bytes).then_some(bytes)
+    (is_valid_decor_bytes(&bytes)
+        && media::sticker_composite::decor_frame_is_usable(&bytes))
+    .then_some(bytes)
 }
 
 /// Lưu khung xuống ổ cứng (ghi file tạm rồi rename để không ai đọc
@@ -728,9 +736,11 @@ async fn fetch_decor_frame_bytes(
         }
         Err(e) => return Err(format!("Tải khung #{decoration_id} lỗi: {e}")),
     };
-    if !is_valid_decor_bytes(&downloaded) {
+    if !is_valid_decor_bytes(&downloaded)
+        || !media::sticker_composite::decor_frame_is_usable(&downloaded)
+    {
         return Err(format!(
-            "Tải khung #{decoration_id} lỗi: dữ liệu tải về không phải file PNG hợp lệ."
+            "Tải khung #{decoration_id} lỗi: dữ liệu tải về không phải file PNG hợp lệ hoặc khung trống (không có pixel trang trí nào)."
         ));
     }
     save_local_decor_frame(dir, file, &downloaded);
@@ -4576,6 +4586,14 @@ impl Router {
             }
         };
         timer.stage("compose");
+        // Chẩn đoán để phân biệt lỗi ghép vs lỗi upload/gửi khi user
+        // báo sticker không có hiệu ứng: ghép đúng thì frames>1 (khung
+        // động), animated=true, size>0. Dán dòng này kèm
+        // [stk-upload-diag] khi báo lỗi.
+        eprintln!(
+            "[stk-compose] decor=#{decoration_id} frames={} animated={} size={}B",
+            composited.frame_count, composited.animated, composited.size
+        );
 
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -8674,12 +8692,36 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Bytes PNG giả (magic PNG + đủ lớn) để test cache khung local —
-    /// chỉ cần qua được `is_valid_decor_bytes`, không cần ảnh thật.
+    /// Bytes PNG THẬT 32x32 (8 pixel đỏ trên nền trong suốt) để test
+    /// cache khung local — phải decode được VÀ có pixel nhìn thấy
+    /// được thì `read_local_decor_frame` mới nhận (xem
+    /// `decor_frame_is_usable`); fixture giả cũ (magic + 0xAB) không
+    /// decode được nên không dùng nữa.
     fn fake_decor_png_bytes() -> Vec<u8> {
-        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
-        v.extend(std::iter::repeat(0xAB).take(200));
-        v
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 32, 0, 0, 0,
+            32, 8, 6, 0, 0, 0, 115, 122, 122, 244, 0, 0, 0, 53, 73, 68, 65, 84, 120, 156, 237,
+            210, 65, 17, 0, 32, 12, 196, 192, 42, 137, 127, 81, 245, 114, 184, 104, 129, 201, 26,
+            200, 39, 213, 144, 134, 212, 150, 213, 184, 174, 229, 23, 122, 154, 3, 107, 148, 195,
+            105, 148, 195, 73, 210, 151, 26, 114, 0, 126, 102, 16, 185, 246, 130, 164, 240, 0, 0,
+            0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ]
+    }
+
+    /// Bytes PNG THẬT 128x128 trong suốt hoàn toàn (magic + >100 byte
+    /// nên qua được `is_valid_decor_bytes`, nhưng 0 pixel nhìn thấy
+    /// được): đại diện file khung tải dở/ghi nhầm — phải bị loại để
+    /// tải lại, không được dùng để ghép.
+    fn blank_decor_png_bytes() -> Vec<u8> {
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 128, 0, 0, 0,
+            128, 8, 6, 0, 0, 0, 195, 62, 97, 203, 0, 0, 0, 86, 73, 68, 65, 84, 120, 156, 237, 193,
+            49, 1, 0, 0, 0, 194, 160, 245, 79, 109, 12, 31, 160, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 224, 111, 0, 143, 0, 1, 62, 25, 99, 187, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ]
     }
 
     /// Server HTTP giả: trả `body` cho mọi request, đếm số request.
@@ -8818,7 +8860,42 @@ mod tests {
             read_local_decor_frame(&dir, "1_a.png").is_none(),
             "file hỏng phải trả None để tải lại"
         );
+        // File PNG trắng/trong suốt (magic + >100 byte, decode được
+        // nhưng 0 pixel nhìn thấy) cũng phải trả None để tải lại —
+        // nếu không /stk ghép ra sticker không có hiệu ứng.
+        std::fs::write(dir.join("1_a.png"), blank_decor_png_bytes())
+            .expect("ghi đè file khung trắng");
+        assert!(
+            read_local_decor_frame(&dir, "1_a.png").is_none(),
+            "file khung trắng phải trả None để tải lại"
+        );
         assert!(read_local_decor_frame(&dir, "chua-co.png").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Server trả về PNG trắng (tải "thành công" nhưng không có nội
+    /// dung) → báo lỗi rõ, KHÔNG lưu file xuống ổ cứng.
+    #[tokio::test]
+    async fn decor_frame_fetch_blank_png_reports_error_and_saves_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "router-decor-trang-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (url, hits) = spawn_counting_png_server(blank_decor_png_bytes());
+        let http = reqwest::Client::new();
+        let err = fetch_decor_frame_bytes(&http, &dir, "13_test.png", &url, 13)
+            .await
+            .expect_err("khung trắng phải trả Err");
+        assert!(
+            err.contains("Tải khung #13"),
+            "lỗi phải nêu rõ khung nào: {err}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !dir.join("13_test.png").exists(),
+            "khung trắng không được lưu xuống ổ cứng"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -243,6 +243,19 @@ fn get_decor_frames(
             "khung không có frame nào".to_string(),
         ));
     }
+    // Khung trắng (decode được nhưng frame đầu không có pixel trang
+    // trí nào) thì loại ngay, không đưa vào cache — nếu không mọi /stk
+    // với khung đó đều ra sticker không có hiệu ứng cho đến khi
+    // restart bot (cache sống theo process, key theo số khung).
+    if let Some((first, _)) = frames.first() {
+        let total = (first.width() as usize) * (first.height() as usize);
+        let need = (total / 1000).max(1);
+        if count_visible_pixels(first, need) < need {
+            return Err(StickerCompositeError::InvalidFrame(
+                "khung trống, không có pixel trang trí nào".to_string(),
+            ));
+        }
+    }
     let entry = Arc::new(sample_decor_frames(frames));
     let mut cache = DECOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.map.len() >= MAX_DECOR_CACHE {
@@ -364,6 +377,37 @@ pub fn first_frame_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
         )
         .map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// Đếm pixel nhìn thấy được (alpha > 30) trong 1 frame RGBA — dừng
+/// sớm khi đủ `can` pixel (khung thật có hàng nghìn pixel nên dừng
+/// ngay; khung trắng phải quét hết ảnh, vẫn rẻ ở 288x288).
+fn count_visible_pixels(img: &RgbaImage, can: usize) -> usize {
+    let mut n = 0usize;
+    for p in img.pixels() {
+        if p[3] > 30 {
+            n += 1;
+            if n >= can {
+                break;
+            }
+        }
+    }
+    n
+}
+
+/// Frame đầu của 1 khung có đủ nội dung nhìn thấy được không (alpha
+/// > 30, ≥0.1% tổng số pixel). Khung Discord thật luôn có hàng nghìn
+/// pixel trang trí ở frame đầu (mẫu 5 khung thật: frame đầu ≥1875 px
+/// trên lưới mẫu bước 2, tức ≥7500 px thật); file PNG trắng/trong
+/// suốt (tải dở, ghi nhầm tên, cache hỏng) có 0 px → false để
+/// caller tải lại thay vì ghép ra sticker không có hiệu ứng.
+pub fn decor_frame_is_usable(bytes: &[u8]) -> bool {
+    let Ok((first, _)) = decode_first_frame(bytes) else {
+        return false;
+    };
+    let total = (first.width() as usize) * (first.height() as usize);
+    let need = (total / 1000).max(1);
+    count_visible_pixels(&first, need) >= need
 }
 
 /// Frame ĐẦU của 1 sticker WebP đã ghép, encode lại thành WebP TĨNH
@@ -610,6 +654,34 @@ mod tests {
         buf
     }
 
+    /// Dựng APNG `n` frame mà hoạ tiết nằm NGOÀI vòng tròn avatar
+    /// (viền 10px quanh mép canvas, như khung Discord thật): dùng để
+    /// bắt lỗi composite làm mất hiệu ứng khung — test cũ chỉ vẽ ô
+    /// vuông giữa (nằm trong vòng tròn) nên không bắt được.
+    fn apng_ring_bytes(n: u32, dur_ms: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut enc = png::Encoder::new(&mut buf, CANVAS_SIZE, CANVAS_SIZE);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_animated(n, 0).unwrap();
+        let mut w = enc.write_header().unwrap();
+        for i in 0..n {
+            let mut frame = RgbaImage::new(CANVAS_SIZE, CANVAS_SIZE);
+            let px = Rgba([(i * 40 % 256) as u8, 120, 200, 255]);
+            for y in 0..CANVAS_SIZE {
+                for x in 0..CANVAS_SIZE {
+                    if x < 10 || x >= CANVAS_SIZE - 10 || y < 10 || y >= CANVAS_SIZE - 10 {
+                        frame.put_pixel(x, y, px);
+                    }
+                }
+            }
+            w.set_frame_delay(dur_ms, 1000).unwrap();
+            w.write_image_data(frame.as_raw()).unwrap();
+        }
+        w.finish().unwrap();
+        buf
+    }
+
     /// Dựng GIF động `n` frame bằng `image` crate.
     fn gif_bytes(n: u32) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -744,6 +816,72 @@ mod tests {
     }
 
     #[test]
+    fn compose_keeps_decor_outside_avatar_circle() {
+        // Hoi quy loi user bao 2026-11-28: sticker ve khong co hieu ung
+        // khung. Khung that co hoạ tiết NGOAI vong tron avatar (vien
+        // quanh mep canvas) — output phai giu nguyen cac pixel do.
+        let source = png_bytes(&solid_rgba(400, 300, Rgba([220, 30, 30, 255])));
+        let frame = apng_ring_bytes(6, 50);
+        let out = compose_sticker(&source, &frame, 906, None).unwrap();
+        assert!(out.animated);
+        let decoded = decode_frames(&out.bytes).unwrap();
+        let first = &decoded[0].0;
+        // Goc canvas thuoc vien khung -> KHONG trong suot (khung de len).
+        assert_ne!(first.get_pixel(0, 0)[3], 0);
+        assert_ne!(first.get_pixel(287, 287)[3], 0);
+        // Dem pixel khung nhin thay duoc NGOAI vong tron avatar.
+        let mut outside = 0u32;
+        for y in 0..CANVAS_SIZE {
+            for x in 0..CANVAS_SIZE {
+                let d = ((x as f32 - 144.0).powi(2) + (y as f32 - 144.0).powi(2)).sqrt();
+                if d > 125.0 && first.get_pixel(x, y)[3] > 30 {
+                    outside += 1;
+                }
+            }
+        }
+        assert!(
+            outside > 1000,
+            "khung ngoai vong tron phai con, chi co {outside} px"
+        );
+        // Giua anh van la avatar do (WebP lossy nen chi kiem tra gan dung).
+        let c = first.get_pixel(144, 144);
+        assert!(
+            c[0] > 180 && c[1] < 80 && c[2] < 80 && c[3] == 255,
+            "giua anh phai la avatar do, co {:?}",
+            c.0
+        );
+    }
+
+    #[test]
+    fn decor_frame_is_usable_rejects_blank_png() {
+        // PNG trong suot hoan toan (khung tai do/ghi nham) -> false.
+        let blank = png_bytes(&solid_rgba(64, 64, Rgba([0, 0, 0, 0])));
+        assert!(!decor_frame_is_usable(&blank));
+        // PNG co pixel nhin thay duoc -> true.
+        let vis = png_bytes(&solid_rgba(64, 64, Rgba([200, 30, 30, 255])));
+        assert!(decor_frame_is_usable(&vis));
+        // Rac khong phai PNG -> false.
+        assert!(!decor_frame_is_usable(&[0xABu8; 200]));
+        assert!(!decor_frame_is_usable(&[]));
+    }
+
+    #[test]
+    fn compose_blank_decor_frame_errors() {
+        // Khung trang khong duoc dua vao cache hay ghep ra sticker
+        // khong co hieu ung — phai bao loi ro de router tai lai.
+        let source = png_bytes(&solid_rgba(200, 200, Rgba([30, 200, 90, 255])));
+        let blank = png_bytes(&solid_rgba(
+            CANVAS_SIZE,
+            CANVAS_SIZE,
+            Rgba([0, 0, 0, 0]),
+        ));
+        assert!(matches!(
+            compose_sticker(&source, &blank, 907, None),
+            Err(StickerCompositeError::InvalidFrame(_))
+        ));
+    }
+
+    #[test]
     fn animated_gif_source_keeps_animation() {
         // Số frame output theo KHUNG (Python lặp theo frame khung,
         // avatar quay vòng): khung APNG 6 frame + nguồn GIF 3 frame
@@ -759,11 +897,18 @@ mod tests {
     #[test]
     fn static_source_with_static_decor_stays_static_and_transparent() {
         let source = png_bytes(&solid_rgba(200, 200, Rgba([30, 200, 90, 255])));
-        let frame = png_bytes(&solid_rgba(
-            CANVAS_SIZE,
-            CANVAS_SIZE,
-            Rgba([0, 0, 0, 0]),
-        ));
+        // Khung TINH co pixel nhin thay duoc (o vuong duc 10..30, nam
+        // ngoai vong tron avatar) — khung trong suot hoan toan nay bi
+        // loai boi rule chong khung trang (xem
+        // `compose_blank_decor_frame_errors`), khong dung lam fixture
+        // tinh nua.
+        let mut decor_img = RgbaImage::new(CANVAS_SIZE, CANVAS_SIZE);
+        for y in 10..30 {
+            for x in 10..30 {
+                decor_img.put_pixel(x, y, Rgba([200, 30, 30, 255]));
+            }
+        }
+        let frame = png_bytes(&decor_img);
         let out = compose_sticker(&source, &frame, 903, None).unwrap();
         assert!(!out.animated);
         assert_eq!(out.frame_count, 1);
