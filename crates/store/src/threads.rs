@@ -149,6 +149,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Listener có thể parse ThreadData và key JSON thô từ cùng một GET;
+    /// cache_data phải giúp router/lệnh dùng lại dữ liệu mà không GET lần hai.
+    #[tokio::test]
+    async fn cache_data_seed_duoc_get_data() {
+        let (store, dir) = temp_store("seed-cache");
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        data.prefix = Some("!".to_string());
+        cache_data(&store, "g-seed", data);
+
+        let cached = get_data(&store, "g-seed").await.unwrap();
+        assert_eq!(cached.bot_enabled, Some(true));
+        assert_eq!(cached.prefix.as_deref(), Some("!"));
+        // Seed cache không ghi ngược store và cũng không cần request đọc thứ hai.
+        assert!(store.get("g-seed").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Record hỏng (không phải object JSON) thì set_data ghi mới sạch
     /// thay vì lỗi.
     #[tokio::test]
