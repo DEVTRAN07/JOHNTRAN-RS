@@ -1,9 +1,11 @@
 //! Số liệu trực tiếp cho bot: bộ đếm lệnh + bảng đếm topchat.
 //!
-//! Hai lệnh còn đang trả dữ liệu rỗng vì chưa có nguồn số liệu thật:
-//! - `/topchat`: đếm tin nhắn theo nhóm theo ngày (JS:
-//!   `plugins/events/topchatCounter.js` + `core/topchat/stats.js`).
-//! - `/stats`: bộ đếm lệnh + độ trễ (JS: `metrics` trong `core/`).
+//! Nguồn số liệu runtime:
+//! - `/topchat`: bộ đếm theo nhóm/ngày, flush gộp qua ThreadStore và
+//!   hợp nhất các trang `old_messages` mà Zalo gửi về.
+//! - `/stats`: bộ đếm lệnh, first/final response, handler/API/SDK latency,
+//!   event-loop lag và cache snapshot; các trường chưa có nguồn được nêu
+//!   riêng ở mục CHƯA CÓ bên dưới.
 //!
 //! Thiết kế (khớp JS, không chặn đường trả lời — tiêu chí <1s):
 //! - `Metrics` là bộ đếm sống trong bộ nhớ của tiến trình, khóa trong
