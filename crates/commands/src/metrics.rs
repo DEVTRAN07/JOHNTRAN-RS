@@ -1486,6 +1486,29 @@ mod metrics_tests {
     }
 
     #[test]
+    fn runtime_queue_counters_track_live_slots_and_saturate_at_zero() {
+        let m = Metrics::new();
+        assert_eq!(m.runtime_queue_stats(), (0, 0, 0));
+
+        // Drop/dequeue thừa không làm bộ đếm âm khi startup hoặc worker đóng.
+        m.runtime_job_dequeued();
+        m.runtime_slot_released();
+        m.runtime_group_worker_stopped();
+        assert_eq!(m.runtime_queue_stats(), (0, 0, 0));
+
+        m.runtime_job_enqueued();
+        m.runtime_job_enqueued();
+        m.runtime_slot_acquired();
+        m.runtime_group_worker_started();
+        assert_eq!(m.runtime_queue_stats(), (1, 2, 1));
+
+        m.runtime_job_dequeued();
+        m.runtime_slot_released();
+        m.runtime_group_worker_stopped();
+        assert_eq!(m.runtime_queue_stats(), (0, 1, 0));
+    }
+
+    #[test]
     fn record_command_dem_dung_va_latency_tong_hop() {
         let m = Metrics::new();
         m.record_command("menu", 10.0);
