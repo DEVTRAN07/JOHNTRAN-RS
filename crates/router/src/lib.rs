@@ -182,6 +182,13 @@ pub struct Router {
     /// Cache hồ sơ + đường dẫn avatar local của người dùng (TTL 15 phút)
     /// để không gọi `get_user_info` + tải ảnh lặp lại mỗi lệnh (<1s).
     user_cache: Mutex<HashMap<String, CachedProfile>>,
+    /// Cache BYTES avatar theo uid (TTL 15 phút = USER_CACHE_TTL) cho /stk
+    /// (slow3): trước đây mỗi lần /stk đều tải lại avatar từ CDN — CDN
+    /// lỗi thì Zalo-RS retry 4 lần × connect-timeout 5s ≈ 18s rồi lệnh
+    /// timeout 25s (log live dis 260 fetch 18060ms). Key là uid vì URL
+    /// avatar có ký `key`+`time` hết hạn liên tục, không dùng làm key được.
+    /// Chỉ /stk dùng (đường render thẻ dùng cache file riêng).
+    avatar_bytes_cache: Mutex<HashMap<String, (Vec<u8>, Instant)>>,
     /// Cache thông tin nhóm (`gridInfoMap[gid]`, TTL 60 giây) để
     /// `/anti`, `/delmsg` không phải gọi `get_group_info` mỗi lần (<1s).
     group_info_cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
@@ -754,6 +761,7 @@ impl Router {
             autosend_gifs: Mutex::new(None),
             autosend_tick_lock: Mutex::new(()),
             user_cache: Mutex::new(HashMap::new()),
+            avatar_bytes_cache: Mutex::new(HashMap::new()),
             group_info_cache: Mutex::new(HashMap::new()),
             bot_status_cache: Mutex::new(None),
             topchat_pending: Arc::new(std::sync::Mutex::new(
@@ -4403,6 +4411,80 @@ impl Router {
         }
     }
 
+    /// Đọc bytes avatar từ cache theo uid. `allow_stale=false` (đường
+    /// chính): chỉ hit khi còn TTL 15 phút. `allow_stale=true` (fallback
+    /// khi tải lỗi): lấy cả bản hết TTL để /stk ghép tiếp thay vì fail.
+    async fn avatar_cache_get(&self, uid: &str, allow_stale: bool) -> Option<Vec<u8>> {
+        let guard = self.avatar_bytes_cache.lock().await;
+        guard.get(uid).and_then(|(b, at)| {
+            if allow_stale || at.elapsed() < USER_CACHE_TTL {
+                Some(b.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Ghi bytes avatar vào cache, giới hạn 200 entry (~40MB tối đa,
+    /// avatar ~50-200KB): hết TTL thì dọn, vẫn đầy thì xóa hết (avatar
+    /// tải lại được).
+    async fn avatar_cache_put(&self, uid: &str, bytes: Vec<u8>) {
+        let mut guard = self.avatar_bytes_cache.lock().await;
+        if guard.len() >= 200 {
+            guard.retain(|_, (_, at)| at.elapsed() < USER_CACHE_TTL);
+            if guard.len() >= 200 {
+                guard.clear();
+            }
+        }
+        guard.insert(uid.to_string(), (bytes, Instant::now()));
+    }
+
+    /// Tải bytes avatar của uid, có cache + fail-fast (slow3).
+    /// - Cache hit (TTL 15 phút) → trả ngay, không chạm mạng (dis 99 live
+    ///   chỉ 37ms là nhờ avatar đã cache ở lớp khác; đường này trước đây
+    ///   KHÔNG cache bytes nên dis 260 phải tải lại rồi lỗi).
+    /// - Cache miss → tải qua `fetch_zalo_media` với deadline TỔNG 5s:
+    ///   Zalo-RS retry nội bộ 4 lần × connect-timeout 5s có thể đốt ~20s
+    ///   nếu để mặc định (log live dis 260 fetch 18060ms).
+    /// - Tải lỗi/timeout mà còn bản cache cũ (hết TTL) → dùng bản cũ, ghép
+    ///   tiếp thay vì fail; chỉ khi không có cache mới trả lỗi nhanh để
+    ///   /stk báo rõ thay vì treo tới timeout 25s của lệnh.
+    async fn download_avatar_bytes(
+        &self,
+        bot: &ZaloBot,
+        uid: &str,
+        avatar_url: &str,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = self.avatar_cache_get(uid, false).await {
+            return Ok(bytes);
+        }
+        let url = avatar_url.to_string();
+        let dl = async { bot.fetch_zalo_media(&url).await.map(|(b, _)| b) };
+        match tokio::time::timeout(Duration::from_secs(5), dl).await {
+            Ok(Ok(bytes)) => {
+                self.avatar_cache_put(uid, bytes.clone()).await;
+                Ok(bytes)
+            }
+            Ok(Err(e)) => match self.avatar_cache_get(uid, true).await {
+                Some(bytes) => {
+                    eprintln!("[stk] tải avatar lỗi ({e}), dùng cache cũ uid={uid}");
+                    Ok(bytes)
+                }
+                None => Err(format!("Không tải được avatar: {e}")),
+            },
+            Err(_) => match self.avatar_cache_get(uid, true).await {
+                Some(bytes) => {
+                    eprintln!("[stk] tải avatar timeout 5s, dùng cache cũ uid={uid}");
+                    Ok(bytes)
+                }
+                None => Err(
+                    "Không tải được avatar (hết 5s, mạng Zalo CDN chậm). Thử lại sau."
+                        .to_string(),
+                ),
+            },
+        }
+    }
+
     /// Tải ảnh nguồn cho /stk: URL media Zalo → `fetch_zalo_media`
     /// (phiên đăng nhập), URL khác → GET thường. Trả (bytes,
     /// content-type) để router đoán định dạng nguồn cho đường FFmpeg.
@@ -4870,7 +4952,16 @@ impl Router {
         // nên luôn tính ngưỡng card (2s) — xem mark_card.
         timer.mark_card();
         let source_fut = async {
-            match self.download_stk_source(&bot, &source_url).await {
+            // Avatar người gọi đi qua cache bytes + fail-fast 5s (slow3);
+            // ảnh reply giữ đường tải thường (không cache theo uid).
+            let first = if using_avatar {
+                self.download_avatar_bytes(&bot, uid_from, &source_url)
+                    .await
+                    .map(|b| (b, String::new()))
+            } else {
+                self.download_stk_source(&bot, &source_url).await
+            };
+            match first {
                 Ok(v) => Ok(v),
                 Err(e) => {
                     if quoted_url.is_some() && is_stk_not_found_error(&e) && !uid_from.is_empty() {
@@ -4879,7 +4970,11 @@ impl Router {
                             true => Err(format!(
                                 "Tải ảnh gốc lỗi: {e}. Không lấy được avatar để thay thế."
                             )),
-                            false => match self.download_stk_source(&bot, avatar.trim()).await {
+                            false => match self
+                                .download_avatar_bytes(&bot, uid_from, avatar.trim())
+                                .await
+                                .map(|b| (b, String::new()))
+                            {
                                 Ok(v) => Ok(v),
                                 Err(e2) => Err(format!(
                                     "Tải ảnh gốc lỗi: {e}. Avatar thay thế cũng lỗi: {e2}"
@@ -8261,6 +8356,39 @@ mod tests {
             .await
             .expect("đọc ThreadData");
         assert_eq!(back.bot_enabled, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn avatar_bytes_cache_hit_ghi_de_va_gioi_han_entry() {
+        // slow3: cache bytes avatar theo uid — hit không chạm mạng, ghi đè
+        // được, đầy 200 entry thì dọn hết rồi ghi entry mới.
+        let dir = std::env::temp_dir().join(format!(
+            "router-avatar-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        assert_eq!(router.avatar_cache_get("u1", false).await, None);
+        router.avatar_cache_put("u1", vec![1, 2, 3]).await;
+        assert_eq!(
+            router.avatar_cache_get("u1", false).await,
+            Some(vec![1, 2, 3])
+        );
+        router.avatar_cache_put("u1", vec![9]).await;
+        assert_eq!(router.avatar_cache_get("u1", false).await, Some(vec![9]));
+        for i in 0..201 {
+            router.avatar_cache_put(&format!("u{i}"), vec![0]).await;
+        }
+        // Đã đầy 200 entry mới → put thứ 201 dọn hết rồi ghi entry mới
+        // (len về 1): u1 bị xóa khi dọn, chỉ còn entry mới nhất.
+        assert_eq!(router.avatar_cache_get("u1", true).await, None);
+        assert_eq!(
+            router.avatar_cache_get("u200", false).await,
+            Some(vec![0])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

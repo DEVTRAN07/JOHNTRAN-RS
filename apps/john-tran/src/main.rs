@@ -625,6 +625,34 @@ async fn main() {
         }
     }
 
+    // Giữ ấm connection pool HTTP (slow3): reqwest pool hết hạn sau 90s
+    // idle (Zalo-RS http.rs `pool_idle_timeout`), mà lệnh cách nhau hàng
+    // phút nên POST đầu tiên của mỗi lệnh luôn phải mở lại DNS+TCP+TLS —
+    // log live 20:45: /bot on 1 POST text mất 1958ms (queue_ms=1, không
+    // phải hàng đợi). Task nền gọi keep_alive() mỗi 45s (< 90s) để giữ 1
+    // kết nối sống tới host chat (wpa.chat.zalo.me).
+    // QUAN TRỌNG sau head mới (fast-ack): listen.rs mới gửi ACK sau 250ms
+    // với timeout chỉ 500ms — POST lạnh ~2s thì ACK timeout, user không
+    // thấy gì; chỉ khi pool ấm thì ACK mới về kịp 500ms. Warmer này là
+    // điều kiện để fast-ack hoạt động, không phải tối ưu phụ.
+    // Giới hạn đã biết: tin nhóm gửi qua service "group"
+    // (/api/group/sendmsg), keep_alive chỉ ấm service "chat" — nếu 2
+    // service khác host thì ACK nhóm vẫn lạnh; đo live sẽ quyết định
+    // (log "fast ACK timeout" + first-response stats trên head mới).
+    // Best-effort: lỗi chỉ log, không ảnh hưởng listen.
+    {
+        let warm_bot = bot.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(45));
+            loop {
+                tick.tick().await;
+                if let Err(e) = warm_bot.keep_alive().await {
+                    eprintln!("[warm] keep_alive lỗi: {e}");
+                }
+            }
+        });
+    }
+
     // Vòng listen chính (tách sang listen.rs): tự reconnect như JS cũ
     // (delay 5s -> 60s, tối đa 3 lần fail liên tiếp thì thoát code 2
     // để supervisor restart). Trả về khi vòng listen kết thúc.

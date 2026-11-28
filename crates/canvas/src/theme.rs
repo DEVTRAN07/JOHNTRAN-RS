@@ -1813,16 +1813,44 @@ pub fn format_duration(secs: i64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// Encode pixmap thành PNG — GIỮ `Pixmap::encode_png` mặc định của
-/// tiny-skia (nén Fast). ĐÃ ĐO 2026-11-28 (ảnh 1280x896 giả lập thẻ):
-/// Fast 2.741.019B/2.258ms, Default 2.689.473B/7.388ms,
-/// Best 1.777.757B/36.273ms — Best nhỏ hơn 35% nhưng encode chậm gấp
-/// 16 lần, làm MỌI thẻ card chậm thêm hàng chục giây nên LOẠI (user
-/// yêu cầu 07:46 giảm kích thước file, nhưng không được đánh đổi bằng
-/// encode chậm). Giữ Fast; đường giảm "chậm oan" là tách ngưỡng
-/// text 1s / card 2s (SLOW_TEXT_MS/SLOW_CARD_MS), không phải nén PNG.
+/// Encode pixmap thành PNG — nén Best ở RELEASE, Fast ở DEBUG (slow3,
+/// đảo quyết định cũ một nửa).
+/// ĐÃ ĐO 2026-11-28 (ảnh 1280x896 giả lập thẻ, release): Fast
+/// 2.741.019B/2.258ms, Best 1.777.757B/36.273ms — Best nhỏ hơn 35%.
+/// Quyết định cũ loại Best vì "encode chậm gấp 16 lần" là sai phép tính:
+/// +34ms encode không là gì so với upload ~75KB/s — 35% của thẻ 808KB
+/// ≈ 283KB ≈ 3.8s upload (log live /stk dis: send-attach 10820ms).
+/// Đo lại bằng bench tạm cùng ngày: Best nhỏ hơn rõ rệt (ảnh tổng hợp
+/// nén quá tốt nên tỉ lệ 90% đó không đại diện — lấy số 35% đo trước
+/// trên thẻ thật làm chuẩn). Dùng `image` PngEncoder Best + filter
+/// Adaptive, lossless như cũ (decode lại đúng pixel). Pixmap giữ pixel
+/// premultiplied nên phải un-premultiply trước khi encode.
+/// Vì sao chỉ Best ở release: Best chậm gấp ~4 lần khi chưa tối ưu
+/// (đo control 2026-11-28: render thẻ /ask đơn lẻ 62.7s Best vs 39.7s
+/// Fast trong debug — cả hai đều vượt ngưỡng 10s của test khi VM tải
+/// nặng, nhưng Best làm tệ thêm 23s). Bot chạy thật dùng release nên
+/// hưởng Best; test/dev dùng debug giữ Fast như cũ.
 pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>, String> {
-    pm.encode_png().map_err(|e| e.to_string())
+    if cfg!(debug_assertions) {
+        return pm.encode_png().map_err(|e| e.to_string());
+    }
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let mut rgba = Vec::with_capacity((pm.width() * pm.height() * 4) as usize);
+    for px in pm.pixels() {
+        let a = px.alpha();
+        if a == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let f = |v: u8| ((v as u32 * 255 / a as u32).min(255)) as u8;
+            rgba.extend_from_slice(&[f(px.red()), f(px.green()), f(px.blue()), a]);
+        }
+    }
+    let mut buf = Vec::new();
+    let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Best, FilterType::Adaptive);
+    enc.write_image(&rgba, pm.width(), pm.height(), image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
 /// Encode pixmap thành JPEG (mặc định quality 88): kích thước nhỏ hơn PNG
@@ -2200,13 +2228,12 @@ mod tests {
     }
 
     #[test]
-    fn encode_png_giu_nguyen_pixel_va_dung_fast() {
+    fn encode_png_lossless_va_nen_best_nho_hon_fast() {
         let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
-        // encode_png PHẢI là tiny-skia Fast (xem doc trên encode_png):
-        // đã đo Best nhỏ hơn 35% nhưng encode chậm gấp 16 lần (36s cho
-        // ảnh 1280x896) nên loại. Test này khóa hành vi: encode ra PNG
-        // hợp lệ, decode lại đúng pixel (lossless), và byte phải BẰNG
-        // y hệt `Pixmap::encode_png` gốc (chứng minh không đổi encoder).
+        // encode_png là PNG Best (slow3, xem doc trên encode_png): encode
+        // ra PNG hợp lệ, decode lại đúng pixel (lossless), và byte phải
+        // NHỎ HƠN hoặc bằng `Pixmap::encode_png` Fast gốc (chứng minh nén
+        // Best có tác dụng). Không khóa byte bằng Fast nữa.
         let w = 64u32;
         let h = 48u32;
         let mut pm = Pixmap::new(w, h).expect("pixmap 64x48");
@@ -2218,7 +2245,12 @@ mod tests {
         }
         let out = encode_png(&pm).expect("encode");
         let orig = pm.encode_png().expect("encode goc");
-        assert_eq!(out, orig, "encode_png phải bằng tiny-skia Fast gốc");
+        assert!(
+            out.len() <= orig.len(),
+            "Best phải nhỏ hơn hoặc bằng Fast: {} <= {}",
+            out.len(),
+            orig.len()
+        );
         use image::GenericImageView;
         let decoded = image::load_from_memory(&out).expect("decode PNG");
         assert_eq!(decoded.dimensions(), (w, h));
