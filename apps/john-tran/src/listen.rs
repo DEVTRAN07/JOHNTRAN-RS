@@ -152,7 +152,7 @@ fn notify_queue_overload(bot: &Arc<ZaloBot>, job: Job) {
                 .unwrap_or(&job.uid_from);
             let tag = format!("@{name}");
             (
-                format!("{tag}\\nJOHNTRAN\\n{body}"),
+                format!("{tag}\nJOHNTRAN\n{body}"),
                 vec![SendMention {
                     uid: job.uid_from.clone(),
                     pos: 0,
@@ -160,17 +160,21 @@ fn notify_queue_overload(bot: &Arc<ZaloBot>, job: Job) {
                 }],
             )
         } else {
-            (format!("JOHNTRAN\\n{body}"), Vec::new())
+            (format!("JOHNTRAN\n{body}"), Vec::new())
         };
-        let send = if job.is_group {
-            bot.send_message_with_mentions_track(
-                &job.thread_id,
-                &message,
-                &mentions,
-                true,
-            )
-        } else {
-            bot.send_message_track(&job.thread_id, &message, false)
+        let send = async {
+            if job.is_group {
+                bot.send_message_with_mentions_track(
+                    &job.thread_id,
+                    &message,
+                    &mentions,
+                    true,
+                )
+                .await
+            } else {
+                bot.send_message_track(&job.thread_id, &message, false)
+                    .await
+            }
         };
         match tokio::time::timeout(FAST_ACK_TIMEOUT, send).await {
             Ok(Ok(_)) => {}
@@ -5555,6 +5559,32 @@ mod tests {
         hold: Option<oneshot::Receiver<()>>,
         started: Option<oneshot::Sender<()>>,
         done: Option<oneshot::Sender<()>>,
+    }
+
+    #[tokio::test]
+    async fn thread_queue_rejects_new_job_when_full() {
+        let mut workers = HashMap::new();
+        let (tx, mut rx) = mpsc::channel::<&'static str>(1);
+        tx.try_send("already-queued").unwrap();
+        workers.insert("group-a".to_string(), tx);
+
+        let result = enqueue_on_thread(
+            &mut workers,
+            "group-a".to_string(),
+            "new-job",
+            || panic!("queue đã tồn tại, không được tạo worker khác"),
+        );
+        assert_eq!(result, Err("new-job"));
+        assert_eq!(rx.recv().await, Some("already-queued"));
+
+        let accepted = enqueue_on_thread(
+            &mut workers,
+            "group-a".to_string(),
+            "after-drain",
+            || panic!("phải dùng worker cũ"),
+        );
+        assert_eq!(accepted, Ok(()));
+        assert_eq!(rx.recv().await, Some("after-drain"));
     }
 
     #[tokio::test]
