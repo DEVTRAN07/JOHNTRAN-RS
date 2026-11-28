@@ -123,17 +123,24 @@ fn command_slots() -> Arc<Semaphore> {
 
 /// Giữ đúng số slot đang chạy cho /jobs; permit tự nhả khi task kết thúc
 /// hoặc bị cancel, nên bộ đếm không bị kẹt khi handler gặp lỗi.
-struct TrackedCommandPermit(tokio::sync::OwnedSemaphorePermit);
+struct TrackedCommandPermit {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
 
 impl TrackedCommandPermit {
     fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
         shared_metrics().runtime_slot_acquired();
-        Self(permit)
+        Self {
+            permit: Some(permit),
+        }
     }
 }
 
 impl Drop for TrackedCommandPermit {
     fn drop(&mut self) {
+        // Nhả semaphore trước, sau đó mới hạ counter để /jobs không thấy
+        // slot rảnh sớm hơn trạng thái semaphore thật.
+        drop(self.permit.take());
         shared_metrics().runtime_slot_released();
     }
 }
