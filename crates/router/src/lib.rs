@@ -1971,14 +1971,36 @@ impl Router {
                 if !Self::is_support(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
-                let (rss_mb, data_mb) = commands::syscmds::read_process_memory_mb();
-                let snapshot = commands::syscmds::JobsSnapshot {
-                    memory_rss_mb: rss_mb,
-                    memory_heap_mb: data_mb,
-                    uptime_minutes: self.started_at.elapsed().as_secs() / 60,
-                    caches: commands::metrics::shared_metrics().cache_stats(),
+                let metrics = commands::metrics::shared_metrics();
+                let (active, pending, group_workers) = metrics.runtime_queue_stats();
+                let queue_capacity_per_group =
+                    (commands::metrics::RUNTIME_THREAD_QUEUE_CAPACITY
+                        + commands::metrics::RUNTIME_PLAIN_QUEUE_CAPACITY) as u64;
+                // Mỗi worker nhóm sở hữu 1 queue command + 1 FIFO plain/game.
+                // max_pending là tổng capacity của các queue hiện còn sống.
+                let max_pending = group_workers.saturating_mul(queue_capacity_per_group);
+                let listener_lane = commands::syscmds::LaneStat {
+                    active,
+                    pending,
+                    concurrency: commands::metrics::RUNTIME_COMMAND_SLOTS as u64,
+                    max_pending,
                     ..Default::default()
                 };
+                let handler_pool = commands::syscmds::WorkerPoolStat {
+                    name: "handler-slots".to_string(),
+                    busy: active,
+                    workers: commands::metrics::RUNTIME_COMMAND_SLOTS as u64,
+                    pending,
+                    max_pending,
+                    failed: 0,
+                };
+                let snapshot = commands::syscmds::build_jobs_snapshot_with(
+                    self.started_at.elapsed().as_secs() / 60,
+                    vec![("listener".to_string(), listener_lane)],
+                    vec![handler_pool],
+                    metrics.cache_stats(),
+                    commands::syscmds::MediaCacheStat::default(),
+                );
                 cmd_reply_to_reply(commands::syscmds::run_jobs(&ctx, &snapshot).await)
             }
             // /admin quản lý danh sách admin/support (plugins/commands/admin.js).
