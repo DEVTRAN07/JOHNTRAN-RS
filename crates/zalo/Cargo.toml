@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2021"
 
 [dependencies]
-zalo-rs = { git = "https://github.com/DEVTRAN07/Zalo-rs", rev = "9aeb6839795beaf00e2abadcec79b25a6919b323" }
+zalo-rs = { git = "https://github.com/DEVTRAN07/Zalo-rs", rev = "5a30820dd8d5c5dad317d3f8c593fa9776a034d9" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
