@@ -2899,6 +2899,204 @@ impl Router {
         }
     }
 
+    // =======================================================================
+    // Rank/EXP — port plugins/events/rank.js (sự kiện tự động, không phải
+    // lệnh gõ). JS cộng EXP cho mỗi tin thường trong nhóm khi `event_rank`
+    // bật; toggle `/events rank on|off` đã có từ trước, nhưng Rust chưa
+    // hề cộng EXP — đây là phần còn sót duy nhất bên JS.
+    // =======================================================================
+
+    /// EXP cần để lên level tiếp theo — `expForLevel` của rank.js:
+    /// `round(100 * level^1.4)`.
+    fn exp_for_level(level: i64) -> i64 {
+        let level = level.max(1) as f64;
+        (100.0 * level.powf(1.4)).round() as i64
+    }
+
+    /// EXP cộng cho 1 tin — rank.js: `min(round(5 + len*0.5), 30)`,
+    /// `len` là độ dài UTF-16 của nội dung đã trim (như `String.length`).
+    fn rank_gain(len_utf16: usize) -> i64 {
+        ((5.0 + len_utf16 as f64 * 0.5).round() as i64).min(30)
+    }
+
+    /// Trạng thái sau khi cộng EXP — đúng 1 lần lên level mỗi tin như JS
+    /// (khối `if`, không vòng lặp): đủ ngưỡng thì level+1, EXP dư giữ lại.
+    /// Trả (level_mới, exp_mới, có_lên_level).
+    fn rank_next_state(level: i64, xp: i64, gained: i64) -> (i64, i64, bool) {
+        let exp = xp + gained;
+        let need = Self::exp_for_level(level);
+        if exp >= need {
+            (level + 1, exp - need, true)
+        } else {
+            (level, exp, false)
+        }
+    }
+
+    /// Đọc số từ JSON thô của thread — dữ liệu cũ do JS ghi là số JSON
+    /// (i64 hoặc f64 đều nhận); thiếu/không phải số → 0.
+    fn raw_i64(value: Option<&serde_json::Value>) -> i64 {
+        match value {
+            Some(serde_json::Value::Number(n)) => n
+                .as_i64()
+                .or_else(|| n.as_f64().map(|f| f as i64))
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// Spec thẻ VIP "Level up!" — đúng `renderVipCard` của rank.js
+    /// (theme success, icon 🎉, 2 rows: Level mới + Cách lên level).
+    fn rank_levelup_spec(new_level: i64, new_xp: i64) -> serde_json::Value {
+        serde_json::json!({
+            "type": "vip",
+            "theme": "success",
+            "icon": "🎉",
+            "title": "Level up!",
+            "subtitle": format!("Chúc mừng @. đã lên level {new_level}"),
+            "rows": [
+                {
+                    "label": "Level mới",
+                    "lines": [
+                        format!("🏆 Level {new_level}"),
+                        format!("✨ EXP: {new_xp}/{}", Self::exp_for_level(new_level)),
+                    ],
+                },
+                {
+                    "label": "Cách lên level",
+                    "lines": ["💬 Chat trong nhóm để nhận EXP (30s/lần)"],
+                },
+            ],
+            "footer": "ᴶᴼᴴᴺ ᵀᴿᴬᴺ",
+        })
+    }
+
+    /// Gửi thẻ level-up (chạy nền, không chặn đường tin thường).
+    /// Caption = tag @tên + JOHNTRAN như mọi câu bot gửi; lỗi render/ghi
+    /// file thì gửi text thay thế để người dùng vẫn biết mình lên level.
+    async fn send_rank_levelup(
+        bot: std::sync::Arc<ZaloBot>,
+        thread_id: String,
+        uid: String,
+        name: String,
+        new_level: i64,
+        new_xp: i64,
+    ) {
+        let (header, mention) = Self::direct_tag_header(&name, &uid);
+        let caption = format!("{header}🎉 Chúc mừng bạn đã lên level {new_level}!");
+        let mentions = vec![mention];
+        let spec = Self::rank_levelup_spec(new_level, new_xp);
+        match canvas::render_png(&spec) {
+            Ok(png) => {
+                let path = std::env::temp_dir().join(format!(
+                    "rank-levelup-{thread_id}-{}.png",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                ));
+                match std::fs::write(&path, &png) {
+                    Ok(()) => {
+                        schedule_cleanup(path.clone());
+                        if let Err(e) = bot
+                            .send_attachment_with_caption(
+                                &thread_id,
+                                &path.to_string_lossy(),
+                                &caption,
+                                &mentions,
+                                true,
+                            )
+                            .await
+                        {
+                            println!("[rank] gửi thẻ level-up lỗi: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        println!("[rank] ghi thẻ level-up lỗi: {e}");
+                        let _ = bot
+                            .send_message_with_mentions(&thread_id, &caption, &mentions, true)
+                            .await;
+                    }
+                }
+            }
+            Err(e) => {
+                println!("[rank] vẽ thẻ level-up lỗi: {e}");
+                let _ = bot
+                    .send_message_with_mentions(&thread_id, &caption, &mentions, true)
+                    .await;
+            }
+        }
+    }
+
+    /// Cộng EXP cho 1 tin thường — port `plugins/events/rank.js`.
+    /// Điều kiện y hệt JS: nhóm bật `event_rank`, nội dung đã trim ≥3
+    /// ký tự (độ dài UTF-16), không bắt đầu bằng prefix nhóm, không phải
+    /// tin của chính acc bot, mỗi người 30s mới được cộng 1 lần.
+    /// Lưu đúng key JS (`rankExp_<uid>` / `rankLv_<uid>` / `rankXp_<uid>`)
+    /// để dữ liệu rank cũ của nhóm dùng tiếp được.
+    /// Side effect — không đổi reply; lên level thì thẻ VIP gửi nền.
+    /// Mọi lỗi đều nuốt lặng để không bao giờ làm hỏng đường tin thường.
+    async fn rank_award(&self, thread_id: &str, uid_from: &str, text: &str, prefix: &str) {
+        let content = text.trim();
+        if content.is_empty() {
+            return;
+        }
+        let len_utf16 = content.encode_utf16().count();
+        if len_utf16 < 3 {
+            return;
+        }
+        if !prefix.is_empty() && content.starts_with(prefix) {
+            return;
+        }
+        if uid_from.is_empty() {
+            return;
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return;
+        };
+        if uid_from == bot.uid {
+            return;
+        }
+        let raw = self.raw_thread_json(thread_id).await;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let exp_key = format!("rankExp_{uid_from}");
+        let last = Self::raw_i64(raw.get(exp_key.as_str()));
+        if now_ms - last < 30_000 {
+            return;
+        }
+        let lv_key = format!("rankLv_{uid_from}");
+        let xp_key = format!("rankXp_{uid_from}");
+        let level = Self::raw_i64(raw.get(lv_key.as_str())).max(1);
+        let xp = Self::raw_i64(raw.get(xp_key.as_str())).max(0);
+        let gained = Self::rank_gain(len_utf16);
+        let (new_level, new_xp, leveled_up) = Self::rank_next_state(level, xp, gained);
+        let mut keys: Vec<(&str, serde_json::Value)> = vec![
+            (exp_key.as_str(), serde_json::json!(now_ms)),
+            (xp_key.as_str(), serde_json::json!(new_xp)),
+        ];
+        if leveled_up {
+            keys.push((lv_key.as_str(), serde_json::json!(new_level)));
+        }
+        if let Err(e) = self.set_raw_thread_keys(thread_id, &keys).await {
+            println!("[rank] ghi EXP lỗi: {e}");
+            return;
+        }
+        if leveled_up {
+            let (name_opt, _, _) = self.requester_profile(uid_from).await;
+            let mut name = name_opt.unwrap_or_default();
+            if !Self::usable_display_name(&name) {
+                name = self.requester_name(uid_from).await;
+            }
+            let thread_id = thread_id.to_string();
+            let uid = uid_from.to_string();
+            tokio::spawn(Self::send_rank_levelup(
+                bot, thread_id, uid, name, new_level, new_xp,
+            ));
+        }
+    }
+
     /// Tin nhắn thường (không prefix) cho game: số ô Caro, cụm Nối Từ,
     /// mã lá bài Sâm/Tiến Lên... — gọi SAU handle_nav (nhạc đang chờ
     /// ưu tiên số/next/prev/out) và CHỈ khi đang có ván game active
@@ -2960,6 +3158,26 @@ impl Router {
                 .unwrap_or(false);
             if !enabled {
                 return Reply::None;
+            }
+            // Rank/EXP (plugins/events/rank.js): tin thường đủ dài trong
+            // nhóm bật event_rank được cộng EXP; lên level thì thẻ VIP
+            // gửi nền. Side effect — không đổi reply; chạy trước AFK /
+            // game / nav để cả nước đi game cũng được cộng EXP như JS
+            // (chỉ lệnh mới bị trừ).
+            if data
+                .as_ref()
+                .and_then(|d| d.event_rank)
+                .unwrap_or(false)
+            {
+                let prefix = match data
+                    .as_ref()
+                    .and_then(|d| d.prefix.clone())
+                    .filter(|p| !p.is_empty())
+                {
+                    Some(p) => p,
+                    None => self.effective_config().await.prefix.clone(),
+                };
+                self.rank_award(thread_id, uid_from, text, &prefix).await;
             }
             // AFK (/afk): admin nhắn lại tin thường → gỡ AFK + thẻ "đã
             // quay lại"; ai tag admin đang AFK → thẻ báo AFK (tên + lý
@@ -3939,6 +4157,29 @@ impl Router {
             return Err("dữ liệu nhóm không phải object".to_string());
         };
         obj.insert(key.to_string(), value);
+        let text = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        self.thread_store
+            .store
+            .set(thread_id, &text)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Ghi nhiều key vào JSON thô của thread trong 1 lần đọc + 1 lần ghi
+    /// (rank EXP cần ghi 2–3 key cùng lúc; ghi từng key riêng sẽ đọc+ghi
+    /// lại cả record mỗi lần).
+    async fn set_raw_thread_keys(
+        &self,
+        thread_id: &str,
+        keys: &[(&str, serde_json::Value)],
+    ) -> Result<(), String> {
+        let mut v = self.raw_thread_json(thread_id).await;
+        let Some(obj) = v.as_object_mut() else {
+            return Err("dữ liệu nhóm không phải object".to_string());
+        };
+        for (key, value) in keys {
+            obj.insert(key.to_string(), value.clone());
+        }
         let text = serde_json::to_string(&v).map_err(|e| e.to_string())?;
         self.thread_store
             .store
@@ -8020,6 +8261,107 @@ mod tests {
             .await
             .expect("đọc ThreadData");
         assert_eq!(back.bot_enabled, Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rank_exp_for_level_giong_js() {
+        // rank.js: expForLevel = round(100 * level^1.4).
+        assert_eq!(Router::exp_for_level(1), 100);
+        assert_eq!(Router::exp_for_level(2), 264);
+        assert_eq!(Router::exp_for_level(3), 466);
+        assert_eq!(Router::exp_for_level(5), 952);
+        assert_eq!(Router::exp_for_level(10), 2512);
+    }
+
+    #[test]
+    fn rank_gain_giong_js() {
+        // rank.js: gain = min(round(5 + len*0.5), 30) — len tính theo
+        // UTF-16 như String.length; Math.round(6.5) = 7 (làm tròn lên).
+        assert_eq!(Router::rank_gain(3), 7);
+        assert_eq!(Router::rank_gain(10), 10);
+        assert_eq!(Router::rank_gain(50), 30);
+        assert_eq!(Router::rank_gain(100), 30);
+    }
+
+    #[test]
+    fn rank_next_state_chi_len_1_level_moi_tin() {
+        // rank.js chỉ lên 1 level mỗi tin (khối if, không vòng lặp);
+        // EXP dư giữ lại sang level sau.
+        assert_eq!(Router::rank_next_state(1, 95, 6), (2, 1, true));
+        assert_eq!(Router::rank_next_state(1, 50, 6), (1, 56, false));
+        assert_eq!(Router::rank_next_state(2, 260, 6), (3, 2, true));
+        assert_eq!(Router::rank_next_state(1, 0, 30), (1, 30, false));
+    }
+
+    #[test]
+    fn rank_levelup_spec_dung_noi_dung_js() {
+        // rank.js renderVipCard: title "Level up!", subtitle chúc mừng,
+        // rows Level mới (🏆 + ✨ EXP x/y) và Cách lên level.
+        let spec = Router::rank_levelup_spec(2, 5);
+        assert_eq!(spec.get("type").and_then(|v| v.as_str()), Some("vip"));
+        assert_eq!(
+            spec.get("title").and_then(|v| v.as_str()),
+            Some("Level up!")
+        );
+        let subtitle = spec
+            .get("subtitle")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(subtitle.contains("level 2"), "subtitle: {subtitle}");
+        let rows = spec.get("rows").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows.len(), 2);
+        let first = rows[0].get("lines").and_then(|v| v.as_array()).unwrap();
+        let texts: Vec<&str> = first
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("🏆 Level 2")));
+        assert!(texts.iter().any(|t| t.contains("✨ EXP: 5/264")));
+    }
+
+    #[tokio::test]
+    async fn rank_set_raw_thread_keys_ghi_nhieu_key_1_lan() {
+        // Rank ghi rankExp/rankXp (+rankLv khi lên level) trong 1 lần
+        // đọc+ghi; các field ThreadData cũ vẫn còn nguyên.
+        let dir = std::env::temp_dir().join(format!(
+            "router-rank-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        data.event_rank = Some(true);
+        router
+            .thread_store
+            .set_data("t1", &data)
+            .await
+            .expect("ghi ThreadData");
+        router
+            .set_raw_thread_keys(
+                "t1",
+                &[
+                    ("rankExp_123", serde_json::json!(1700000000000i64)),
+                    ("rankLv_123", serde_json::json!(2)),
+                    ("rankXp_123", serde_json::json!(5)),
+                ],
+            )
+            .await
+            .expect("ghi key rank");
+        let raw = router.raw_thread_json("t1").await;
+        assert_eq!(
+            Router::raw_i64(raw.get("rankExp_123")),
+            1700000000000
+        );
+        assert_eq!(Router::raw_i64(raw.get("rankLv_123")), 2);
+        assert_eq!(Router::raw_i64(raw.get("rankXp_123")), 5);
+        assert_eq!(
+            raw.get("event_rank").and_then(|v| v.as_bool()),
+            Some(true)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
