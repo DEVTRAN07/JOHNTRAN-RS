@@ -5333,10 +5333,32 @@ impl Router {
         );
         // Thẻ chi tiết mục là card render — ngưỡng card (2s).
         timer.mark_card();
-        // Tải song song các khung trong trang (cache local trước).
+        // Preview là cache bền theo ID khung: lần mở mục đầu decode
+        // APNG/PNG/GIF/WebP một lần; các lần sau đọc PNG đã tạo, không
+        // decode lại 20 ảnh mỗi lượt xem.
         let decor_dir = decor_cache_dir();
-        let mut set = tokio::task::JoinSet::new();
+        let preview_dir = decor_dir.join(".previews");
+        let _ = std::fs::create_dir_all(&preview_dir);
+        let mut preview_map: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
+        let mut missing_frames = Vec::new();
         for d in &page_frames {
+            let preview_path = preview_dir.join(format!("{}.png", d.id));
+            let cached_ok = std::fs::read(&preview_path)
+                .map(|bytes| {
+                    bytes.len() > 8
+                        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                })
+                .unwrap_or(false);
+            if cached_ok {
+                preview_map.insert(d.id, preview_path.to_string_lossy().to_string());
+            } else {
+                missing_frames.push(*d);
+            }
+        }
+
+        let mut set = tokio::task::JoinSet::new();
+        for d in &missing_frames {
             let http = self.http.clone();
             let dir = decor_dir.clone();
             let file = d.file.to_string();
@@ -5351,45 +5373,56 @@ impl Router {
         }
         let mut by_id: std::collections::HashMap<u32, Vec<u8>> =
             std::collections::HashMap::new();
-        while let Some(r) = set.join_next().await {
-            if let Ok((id, Ok(bytes))) = r {
+        while let Some(result) = set.join_next().await {
+            if let Ok((id, Ok(bytes))) = result {
                 by_id.insert(id, bytes);
             }
         }
         timer.stage("fetch");
-        // Decode frame đầu từng khung (spawn_blocking) → file PNG tạm.
+
+        // Chỉ decode những preview cache miss; ghi cache atomically để
+        // event đồng thời không đọc phải PNG đang ghi dở.
         let ts = _now_ms();
-        let previews: Vec<(u32, String)> =
+        let decoded: Vec<(u32, String)> =
             match tokio::task::spawn_blocking(move || {
+                let _ = std::fs::create_dir_all(&preview_dir);
                 let mut out: Vec<(u32, String)> = Vec::new();
                 for (id, bytes) in by_id {
                     let Ok(png) = media::sticker_composite::first_frame_png(&bytes) else {
                         continue;
                     };
-                    let path = std::env::temp_dir()
-                        .join(format!("stk-prev-{id}-{ts}.png"));
-                    if std::fs::write(&path, &png).is_ok() {
-                        schedule_cleanup(path.clone());
-                        out.push((id, path.to_string_lossy().to_string()));
+                    let path = preview_dir.join(format!("{id}.png"));
+                    let tmp = preview_dir.join(format!(
+                        ".{id}-{ts}-{}.tmp",
+                        std::thread::current().name().unwrap_or("preview")
+                    ));
+                    if std::fs::write(&tmp, &png).is_ok() {
+                        if std::fs::rename(&tmp, &path).is_ok()
+                            || path.exists()
+                        {
+                            out.push((id, path.to_string_lossy().to_string()));
+                        }
+                        let _ = std::fs::remove_file(&tmp);
                     }
                 }
                 out
             })
             .await
             {
-                Ok(v) => v,
-                Err(e) => {
-                    return Reply::Text(format!("❌ Lỗi xử lý ảnh xem trước: {e}"));
+                Ok(value) => value,
+                Err(error) => {
+                    return Reply::Text(format!("❌ Lỗi xử lý ảnh xem trước: {error}"));
                 }
             };
-        if previews.is_empty() {
+        for (id, path) in decoded {
+            preview_map.insert(id, path);
+        }
+        if preview_map.is_empty() {
             return Reply::Text(format!(
                 "❌ Không tải được ảnh khung nào của mục #{category_id} ({}). Thử lại sau ít phút.",
                 cat.name
             ));
         }
-        let preview_map: std::collections::HashMap<u32, String> =
-            previews.into_iter().collect();
         timer.stage("preview");
         let frames_json: Vec<serde_json::Value> = page_frames
             .iter()
