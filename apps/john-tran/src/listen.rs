@@ -92,6 +92,11 @@ const CACHE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Zalo mà file chưa tới, nhóm nhìn như bot im lặng (/vdgirl).
 /// 150s đủ cover 120s chờ `file_done` + thời gian upload.
 const ATTACH_SEND_TIMEOUT: Duration = Duration::from_secs(150);
+/// Sau 450ms chưa có kết quả, bắt đầu gửi ACK để người dùng biết bot đã nhận lệnh.
+/// Đây là thời gian ACK bắt đầu, không phải cam kết API Zalo giao tin trong 450ms.
+const FAST_ACK_DELAY: Duration = Duration::from_millis(450);
+/// Không để việc gửi ACK giữ worker quá lâu nếu API Zalo đang chậm.
+const FAST_ACK_TIMEOUT: Duration = Duration::from_millis(450);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -1143,6 +1148,35 @@ fn prefix_command_may_reply(
     cmd == "bot" && matches!(first_arg, "" | "on" | "status")
 }
 
+/// Tạo ACK cho lệnh còn chạy sau FAST_ACK_DELAY.
+/// Dùng mention thật trong nhóm và giữ quy tắc JOHNTRAN nằm dưới dòng tag.
+fn build_processing_ack(
+    is_group: bool,
+    uid_from: &str,
+    sender_name: Option<&str>,
+    command: &str,
+) -> (String, Vec<SendMention>) {
+    let message = format!(
+        "⏳ Đang xử lý lệnh /{command}. Kết quả sẽ được gửi tiếp."
+    );
+    if is_group {
+        let display_name = sender_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(uid_from);
+        let tag = format!("@{display_name}");
+        let text = format!("{tag}\nJOHNTRAN\n{message}");
+        let mention = SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        };
+        (text, vec![mention])
+    } else {
+        (format!("JOHNTRAN\n{message}"), Vec::new())
+    }
+}
+
 /// Reaction cuối sau khi gửi reply: chỉ thả khi bot THỰC SỰ gửi reply.
 /// `send_reply` với `Reply::None` trả `(true, None)` nên không được
 /// dựa vào `send_ok` — trước đây bot OFF (không gửi gì) vẫn thả ✅.
@@ -1235,14 +1269,10 @@ fn spawn_thread_worker(
                     let mut cmd_parts = cmd_rest.split_whitespace();
                     let cmd_word = cmd_parts.next().unwrap_or("").to_lowercase();
                     let first_arg = cmd_parts.next().unwrap_or("");
-                    let bot_enabled = commands::admin::is_group_bot_enabled(
-                        router2
-                            .thread_store
-                            .get_data(&job.thread_id)
-                            .await
-                            .ok()
-                            .and_then(|d| d.bot_enabled),
-                    );
+                    // Dùng SettingsCache đã nạp ở đầu worker thay vì đọc Store
+                    // thêm lần nữa cho từng lệnh. /bot on|off và thao tác từ
+                    // panel đều invalidate cache ngay sau khi thay đổi.
+                    let bot_enabled = settings2.get(&router2, &job.thread_id).await.bot_enabled;
                     if prefix_command_may_reply(
                         job.is_group,
                         bot_enabled,
@@ -1275,15 +1305,91 @@ fn spawn_thread_worker(
                         .unwrap_or("")
                         .to_string();
                     let started = Instant::now();
-                    let reply = router2
-                        .handle_command(
-                            &job.thread_id,
-                            job.is_group,
-                            &job.uid_from,
-                            &job.text_trim,
-                            &job.event_fields,
-                        )
-                        .await;
+                    // Chạy handler trong task riêng để việc gửi ACK không làm
+                    // dừng xử lý lệnh. Lệnh hoàn tất trước 450ms không nhận ACK;
+                    // lệnh còn chạy sẽ được báo đã nhận, sau đó vẫn gửi kết quả
+                    // cuối cùng như bình thường.
+                    let command_router = router2.clone();
+                    let command_thread_id = job.thread_id.clone();
+                    let command_is_group = job.is_group;
+                    let command_uid = job.uid_from.clone();
+                    let command_text = job.text_trim.clone();
+                    let command_fields = job.event_fields.clone();
+                    let mut command_task = tokio::spawn(async move {
+                        command_router
+                            .handle_command(
+                                &command_thread_id,
+                                command_is_group,
+                                &command_uid,
+                                &command_text,
+                                &command_fields,
+                            )
+                            .await
+                    });
+                    let reply = tokio::select! {
+                        result = &mut command_task => {
+                            match result {
+                                Ok(reply) => reply,
+                                Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
+                            }
+                        }
+                        _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                            if command_task.is_finished() {
+                                match command_task.await {
+                                    Ok(reply) => reply,
+                                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
+                                }
+                            } else {
+                                let (ack_text, ack_mentions) = build_processing_ack(
+                                    job.is_group,
+                                    &job.uid_from,
+                                    job.sender_name.as_deref(),
+                                    &name,
+                                );
+                                let ack_result = if job.is_group {
+                                    tokio::time::timeout(
+                                        FAST_ACK_TIMEOUT,
+                                        bot2.send_message_with_mentions_track(
+                                            &job.thread_id,
+                                            &ack_text,
+                                            &ack_mentions,
+                                            job.is_group,
+                                        ),
+                                    )
+                                    .await
+                                } else {
+                                    tokio::time::timeout(
+                                        FAST_ACK_TIMEOUT,
+                                        bot2.send_message_track(
+                                            &job.thread_id,
+                                            &ack_text,
+                                            job.is_group,
+                                        ),
+                                    )
+                                    .await
+                                };
+                                match ack_result {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(error)) => tracing::debug!(
+                                        target: "latency",
+                                        thread = %job.thread_id,
+                                        cmd = %name,
+                                        "fast ACK gửi thất bại: {error}"
+                                    ),
+                                    Err(_) => tracing::debug!(
+                                        target: "latency",
+                                        thread = %job.thread_id,
+                                        cmd = %name,
+                                        "fast ACK timeout"
+                                    ),
+                                }
+                                match command_task.await {
+                                    Ok(reply) => reply,
+                                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
+                                }
+                            }
+                        }
+                    };
                     // Lệnh đổi thiết lập nhóm (/bot, /anti*, /autokick):
                     // xóa cache thiết lập ngay để cờ mới có hiệu lực ở
                     // đường thực thi anti từ tin tiếp theo, không chờ
@@ -5834,6 +5940,24 @@ mod tests {
         assert!(prefix_command_may_reply(true, false, "bot", ""));
         // Chat riêng không qua chốt OFF.
         assert!(prefix_command_may_reply(false, false, "menu", ""));
+    }
+
+    #[test]
+    fn processing_ack_dung_mention_utf16_va_johntran() {
+        let (text, mentions) =
+            build_processing_ack(true, "uid-1", Some("Quang 😎"), "stk");
+        let tag = "@Quang 😎";
+        assert!(text.starts_with("@Quang 😎\nJOHNTRAN\n"));
+        assert!(text.contains("Đang xử lý lệnh /stk"));
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].uid, "uid-1");
+        assert_eq!(mentions[0].pos, 0);
+        assert_eq!(mentions[0].len, tag.encode_utf16().count() as i64);
+
+        let (private_text, private_mentions) =
+            build_processing_ack(false, "uid-1", Some("Quang"), "menu");
+        assert!(private_text.starts_with("JOHNTRAN\n"));
+        assert!(private_mentions.is_empty());
     }
 
     #[test]
