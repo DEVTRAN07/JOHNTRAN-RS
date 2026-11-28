@@ -30,7 +30,7 @@
 //! thông báo timeout gửi kèm lệnh/tin game tiếp theo trong nhóm (xem
 //! `PENDING_NOTICES` — timer không cầm được `&ZaloBot` để gửi ngay).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -482,6 +482,29 @@ static PENDING_NOTICES: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const MAX_PENDING_NOTICES: usize = 3;
 
+/// Test-only override: ép một thread game dùng queue notice kể cả khi
+/// test khác đã đăng ký GAME_SENDER toàn cục. Tránh race giữa các test
+/// chạy song song; production không có nhánh này.
+#[cfg(test)]
+static FORCE_QUEUE_NOTICE_THREADS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+struct ForceQueueNoticeGuard(String);
+
+#[cfg(test)]
+impl Drop for ForceQueueNoticeGuard {
+    fn drop(&mut self) {
+        lock_recover(&FORCE_QUEUE_NOTICE_THREADS).remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+fn force_queue_notice_for_test(thread_id: &str) -> ForceQueueNoticeGuard {
+    lock_recover(&FORCE_QUEUE_NOTICE_THREADS).insert(thread_id.to_string());
+    ForceQueueNoticeGuard(thread_id.to_string())
+}
+
 fn queue_notice(thread_id: &str, text: String) {
     if text.trim().is_empty() {
         return;
@@ -723,6 +746,14 @@ fn deliver_or_queue(
     group_mentions: Vec<zalo::SendMention>,
     dms: Vec<TimeoutDm>,
 ) {
+    #[cfg(test)]
+    if lock_recover(&FORCE_QUEUE_NOTICE_THREADS).contains(thread_id) {
+        queue_notice(thread_id, group_text);
+        for (uid, _, _) in dms {
+            eprintln!("[game] timeout: chua co bot, bo DM cho {uid}");
+        }
+        return;
+    }
     let sender = game_sender();
     match (sender.rt, sender.bot) {
         (Some(rt), Some(bot)) => {
@@ -3125,6 +3156,7 @@ mod tests {
     #[tokio::test]
     async fn tlmn_timer_het_gio_xep_thong_bao_khi_chua_co_bot() {
         let thread = "t-timer-tlmn-live";
+        let _queue_mode = force_queue_notice_for_test(thread);
         assert!(take_notices(thread).is_empty());
         let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
         let _ = reply_attachment(tlmn(&ctx).await);
