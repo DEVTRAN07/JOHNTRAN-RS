@@ -1219,21 +1219,11 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
         );
     }
 
-    let decoration_id = tokens[0].parse::<u32>().unwrap_or(0);
-    if !(1..=200).contains(&decoration_id) {
-        return StkArgs {
-            decoration_id: Some(decoration_id),
-            error: Some(format!(
-                "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến 200."
-            )),
-            ..Default::default()
-        };
-    }
-
-    StkArgs {
-        decoration_id: Some(decoration_id),
-        ..Default::default()
-    }
+    // Số trần `/stk 1` là SAI CÚ PHÁP (user chốt 2026-11-28): cú pháp
+    // đúng là `/stk dis <số>`, cho đúng với `/stk dis muc <số>`.
+    StkArgs::err(
+        "Cú pháp: /stk dis <1-200> để ghép khung, /stk dis muc <1-10> để xem chi tiết mục.",
+    )
 }
 
 /// Số 1–3 chữ số (regex JS /^\d{1,3}$/).
@@ -1249,7 +1239,7 @@ pub fn stk_help_text(prefix: &str) -> String {
          Xem bảng mục: {prefix}stk\n\
          Xem chi tiết mục: {prefix}stk dis muc <1-10>\n\
          1. Reply vào ảnh, sticker, GIF hoặc video.\n\
-         2. Gõ: {prefix}stk dis <1-200> (hoặc {prefix}stk <1-200>)\n\
+         2. Gõ: {prefix}stk dis <1-200>\n\
          \n\
          Ví dụ: {prefix}stk dis 12\n\
          Không reply media? Bot sẽ thử dùng avatar Zalo của người gửi lệnh."
@@ -1965,13 +1955,16 @@ mod tests {
         assert!(a.menu && a.decoration_id.is_none() && a.error.is_none());
         let a = parse_stk_args(&args(&["menu"]));
         assert!(a.menu);
+        // Số trần là SAI CÚ PHÁP (user chốt 2026-11-28): chỉ còn
+        // `/stk dis <số>` mới ghép khung được.
         let a = parse_stk_args(&args(&["12"]));
-        assert_eq!(a.decoration_id, Some(12));
-        assert!(a.error.is_none());
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+        assert!(a.error.as_deref().unwrap().contains("/stk dis"));
+        assert!(a.decoration_id.is_none());
         let a = parse_stk_args(&args(&["0"]));
-        assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
         let a = parse_stk_args(&args(&["201"]));
-        assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
         // `dis` trần → bảng mục (không còn là lỗi như bản cũ).
         let a = parse_stk_args(&args(&["dis"]));
         assert!(a.menu && a.error.is_none());
@@ -2063,10 +2056,16 @@ mod tests {
         let step = stk_plan(&args(&["dis", "12"]), "/");
         assert!(matches!(step, AutoStep::ProcessStk { decoration_id: 12 }));
         let step = stk_plan(&args(&["12"]), "/");
-        assert!(matches!(step, AutoStep::ProcessStk { decoration_id: 12 }));
+        match step {
+            AutoStep::Reply(t) => {
+                assert!(t.contains("Cú pháp:"), "got: {t}");
+                assert!(t.contains("/stk dis"), "got: {t}");
+            }
+            _ => panic!("mong Reply lỗi cú pháp số trần, got {step:?}"),
+        }
         let step = stk_plan(&args(&["999"]), "/");
         match step {
-            AutoStep::Reply(t) => assert!(t.starts_with("⚠️ Khung #999 không tồn tại")),
+            AutoStep::Reply(t) => assert!(t.contains("Cú pháp:"), "got: {t}"),
             _ => panic!("mong Reply lỗi, got {step:?}"),
         }
         let step = stk_plan(&args(&["dis", "muc", "11"]), "/");

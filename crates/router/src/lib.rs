@@ -2852,13 +2852,23 @@ impl Router {
     /// "stk dis muc 1")? Trả args sau từ "stk" (rỗng = bảng mục).
     /// Chỉ khớp khi token đầu đúng là "stk" — không chạm nước đi
     /// game (số ô Caro, từ Nối Từ, mã lá bài) hay điều hướng nhạc.
+    /// Số trần không dấu (`stk 1`) KHÔNG phải lệnh (user chốt
+    /// 2026-11-28): không chứa prefix nên coi như câu thường —
+    /// trả None để tin rơi xuống xử lý thường, không báo lỗi.
     fn bare_stk_args(text: &str) -> Option<Vec<String>> {
         let mut parts = text.split_whitespace();
         let first = parts.next()?;
         if !first.eq_ignore_ascii_case("stk") {
             return None;
         }
-        Some(parts.map(|s| s.to_string()).collect())
+        let args: Vec<String> = parts.map(|s| s.to_string()).collect();
+        if args.len() == 1
+            && !args[0].is_empty()
+            && args[0].chars().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(args)
     }
 
     /// Tin nhắn thường có phải nước đi của 1 ván game đang active không.
@@ -3869,7 +3879,7 @@ impl Router {
     }
 
     /// Ghép khung Discord vào ảnh/sticker được reply (hoặc avatar người
-    /// gửi) rồi upload & gửi custom sticker WebP lên Zalo (/stk <1-200>).
+    /// gửi) rồi upload & gửi custom sticker WebP lên Zalo (/stk dis <1-200>).
     ///
     /// Viết lại GỌN theo code Python gốc của user (`handle_stk_dis` +
     /// `process_discord_decor`): reaction ⏳ ngay → lấy URL media từ
@@ -3920,7 +3930,7 @@ impl Router {
         }
         let Some(source_url) = source_url else {
             return Reply::Text(
-                "⚠️ Không tìm thấy ảnh hoặc sticker trong tin nhắn được reply!\n👉 Hãy Reply vào ảnh/sticker của bạn rồi gõ: /stk <1-200>."
+                "⚠️ Không tìm thấy ảnh hoặc sticker trong tin nhắn được reply!\n👉 Hãy Reply vào ảnh/sticker của bạn rồi gõ: /stk dis <1-200>."
                     .to_string(),
             );
         };
@@ -8867,6 +8877,14 @@ mod tests {
             matches!(r, Reply::Text(ref t) if t.contains("Mục #99 không tồn tại")),
             "got: {r:?}"
         );
+        // Số trần `/stk 1` là SAI CÚ PHÁP (user chốt 2026-11-28).
+        let r = router
+            .handle_command("g1", true, "u1", "/stk 1", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("Cú pháp:") && t.contains("/stk dis")),
+            "got: {r:?}"
+        );
     }
 
     #[tokio::test]
@@ -8877,6 +8895,14 @@ mod tests {
         assert_eq!(
             Router::bare_stk_args("STK dis muc 1"),
             Some(vec!["dis".to_string(), "muc".to_string(), "1".to_string()])
+        );
+        // Số trần không dấu (`stk 1`) không phải lệnh: bỏ qua hoàn
+        // toàn, không route tới run_stk, không báo lỗi.
+        assert_eq!(Router::bare_stk_args("stk 1"), None);
+        assert_eq!(Router::bare_stk_args("stk 12"), None);
+        assert_eq!(
+            Router::bare_stk_args("stk dis 1"),
+            Some(vec!["dis".to_string(), "1".to_string()])
         );
         assert_eq!(Router::bare_stk_args("stkfoo"), None);
         assert_eq!(Router::bare_stk_args("hello"), None);
@@ -8901,6 +8927,11 @@ mod tests {
         );
         let r = router
             .handle_plain_message("g1", true, "u1", "stkfoo", &fields)
+            .await;
+        assert!(matches!(r, Reply::None), "got: {r:?}");
+        // "stk 1" không dấu rơi xuống như câu thường: không reply.
+        let r = router
+            .handle_plain_message("g1", true, "u1", "stk 1", &fields)
             .await;
         assert!(matches!(r, Reply::None), "got: {r:?}");
     }
