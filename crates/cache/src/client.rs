@@ -616,14 +616,18 @@ mod tests {
     }
 
     /// Đường dẫn binary worker thật. `CARGO_BIN_EXE_...` do cargo set cho
-    /// test target của package; fallback là target/debug cạnh manifest
-    /// (cargo test đã build bin của package).
+    /// test target của package. Workspace JOHNTRAN-RS đặt target-dir ở
+    /// `../johntran-target`; vẫn fallback `target/debug` cho cấu hình mặc định.
     fn worker_bin() -> PathBuf {
         if let Some(path) = option_env!("CARGO_BIN_EXE_message_cache") {
             return PathBuf::from(path);
         }
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/debug/message-cache")
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let external_target = workspace.join("../johntran-target/debug/message-cache");
+        if external_target.is_file() {
+            return external_target;
+        }
+        workspace.join("target/debug/message-cache")
     }
 
     fn now_ms() -> i64 {
