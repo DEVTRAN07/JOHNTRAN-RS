@@ -4179,28 +4179,8 @@ impl Router {
         let step = commands::autocmds::stk_plan(args, &cfg.prefix);
         match step {
             commands::autocmds::AutoStep::ProcessStk { decoration_id } => {
-                // Phản hồi <1s (user chốt 19:08): ack ngay như /scl pick
-                // rồi mới ghép+upload — server transcode WebP động mất
-                // 3-12s (log live 19:02-19:06), code phía bot không rút
-                // được; ack là phản hồi đầu tiên user thấy. Chỉ ack khi
-                // khung tồn tại (tránh ack rồi báo lỗi khung không có).
-                // Ack là 1 POST thường (~0.3-1s), không kèm tag như ack
-                // của /scl pick; sticker + SUCCESS tới sau như cũ.
-                if commands::autocmds::stk_decoration(decoration_id).is_some()
-                    && commands::autocmds::stk_frame_url(decoration_id).is_some()
-                {
-                    if let Some(bot) = self.bot.lock().await.clone() {
-                        let _ = bot
-                            .send_message(
-                                thread_id,
-                                &format!(
-                                    "⏳ Đang ghép khung #{decoration_id}, chờ chút..."
-                                ),
-                                is_group,
-                            )
-                            .await;
-                    }
-                }
+                // Ack "Đang ghép khung..." đã XÓA theo lệnh user 20:45 —
+                // không gửi tin ack riêng nữa.
                 self.process_stk(
                     thread_id,
                     is_group,
@@ -4692,69 +4672,47 @@ impl Router {
         let path_str = path.to_string_lossy().to_string();
         // Upload/gửi qua API Zalo trước đây không timeout — treo vô hạn
         // thì /stk treo theo. Chặn 30s mỗi bước.
-        // Upload động + tĩnh SONG SONG (join!): trước đây nối tiếp,
-        // upload tĩnh 0.1-4.4s cộng dồn vào tổng — log live 19:02-19:06:
-        // dis 200 upload 8.8s + upload-static 4.4s = 13.2s, vượt
-        // COMMAND_TIMEOUT 25s. Hai upload độc lập (file khác nhau) nên
-        // chạy cùng lúc, tổng = max(2 bên) thay vì tổng. Lỗi upload động
-        // vẫn trả lỗi như cũ; upload tĩnh lỗi thì fallback URL động.
-        // Lưu ý: join! chờ cả 2 xong nên lỗi upload động (hiếm, fail
-        // nhanh) có thể bị giữ lại tối đa bằng thời gian upload tĩnh.
-        // 2 stage cùng mốc thời gian sau join (cùng hoàn thành 1 lúc).
-        let (uploaded_res, static_url_opt) = tokio::join!(
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                bot.upload_sticker_image(&path_str, thread_id, is_group),
-            ),
-            async {
-                if composited.animated {
-                    upload_static_sticker_url(
-                        &bot,
-                        &composited,
-                        decoration_id,
-                        thread_id,
-                        is_group,
-                    )
-                    .await
-                } else {
-                    None
-                }
-            }
-        );
-        timer.stage("upload");
-        timer.stage("upload-static");
-        let uploaded = match uploaded_res {
+        // Upload/gửi qua API Zalo trước đây không timeout — treo vô hạn
+        // thì /stk treo theo. Chặn 30s mỗi bước. CHỈ 1 lần upload (đúng
+        // JS `processSticker`): lần upload tĩnh thứ 2 (c5321bdc, slow2
+        // song song hóa bằng join!) đã bỏ — cùng 1 URL cho cả 2 field.
+        let uploaded = match tokio::time::timeout(
+            Duration::from_secs(30),
+            bot.upload_sticker_image(&path_str, thread_id, is_group),
+        )
+        .await
+        {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return Reply::Text(format!("❌ Upload sticker lỗi: {e}")),
             Err(_) => return Reply::Text("❌ Upload sticker quá 30 giây.".to_string()),
         };
+        timer.stage("upload");
         // Server không trả fileUrl/oriUrl cho upload sticker (log live
         // [stk-upload-diag] 2026-11-28) nên `pick_*` lấy biến thể tốt
-        // nhất còn lại: hdUrl trước normalUrl (đúng `original_url()`
-        // của upstream cho ảnh). Log TÊN field đã chọn (không log giá
-        // trị URL) để lần test live sau chốt được hdUrl có giữ
-        // animation không. URL gửi đi dựng qua `build_sticker_url`
-        // (cắt query cũ + `?sticker.webp`) rồi gắn watermark đã
-        // percent-encode.
+        // nhất còn lại: normalUrl trước hdUrl (đúng JS `processSticker`;
+        // hdUrl CHẾT theo live 19:04 — tĩnh + nền trắng). Log TÊN field
+        // đã chọn (không log giá trị URL). URL gửi đi dựng qua
+        // `sticker_send_url` = `build_sticker_url(..., force_webp=true)`
+        // đúng JS (ép đuôi `.webp` + `?sticker.webp`, không watermark).
         let Some((pick_field, file_url)) =
             zalo::client::pick_sticker_original_url_field(&uploaded)
         else {
             return Reply::Text("❌ Server không trả về URL sticker sau khi upload.".to_string());
         };
         eprintln!("[stk-upload-diag] pick={pick_field}");
-        let animated_url = sticker_send_url(&file_url);
-        // URL TĨNH cho mobile: frame đầu encode lại thành WebP tĩnh
-        // rồi upload riêng — mobile decode `staticImgUrl` bằng bộ
-        // giải mã ảnh tĩnh nên WebP động ở đó rớt (chỉ PC xem được,
-        // PC dùng `webp.url`). Khung tĩnh thì output vốn đã tĩnh,
-        // dùng chung URL động. Upload tĩnh lỗi → fallback URL động
-        // (hành vi cũ), không làm hỏng lệnh.
-        let static_url = static_url_opt.unwrap_or_else(|| animated_url.clone());
+        // Đúng JS `processSticker`: CÙNG 1 URL cho cả `staticImgUrl`
+        // lẫn `animationImgUrl` — JS gửi normalUrl đã ép `.webp` cho
+        // cả 2 field và sticker động cả PC lẫn điện thoại. Tách URL
+        // tĩnh riêng (c5321bdc) tốn thêm 1 lần upload 3-12s (live
+        // 19:02-19:06: dis 200 vượt COMMAND_TIMEOUT 25s vì 2 lần
+        // upload) mà vẫn tĩnh cả 2 đầu — bỏ tách, chỉ 1 lần upload.
+        // Khung tĩnh thì output vốn đã tĩnh nên cùng URL vẫn đúng.
+        let sticker_url = sticker_send_url(&file_url);
         match tokio::time::timeout(
             Duration::from_secs(30),
             bot.send_custom_sticker_url(
-                &static_url,
-                Some(&animated_url),
+                &sticker_url,
+                Some(&sticker_url),
                 thread_id,
                 is_group,
                 None,
@@ -7374,54 +7332,14 @@ fn schedule_cleanup(path: PathBuf) {
 /// Watermark cũ nối UTF-8 thô `?Concubiếtbay...` ngay sau URL —
 /// nếu URL CDN vốn đã có query thì dấu `?` thứ hai làm hỏng tham
 /// số, mobile fetch mới có thể 403 (desktop dùng cache nên vẫn hiện).
+/// Dựng URL gửi sticker — đúng JS `buildStickerUrl(url, true)`
+/// (core/stickerService.js): cắt query cũ, ép đuôi thành `.webp`,
+/// thêm `?sticker.webp`, KHÔNG gắn watermark. Bản cũ dùng
+/// `force_webp=false` + watermark percent-encode sau `?sticker.webp`
+/// nên URL giữ đuôi `.jpg` của CDN và không kết thúc bằng
+/// `?sticker.webp` — client decode tĩnh + nền trắng (live 19:04).
 fn sticker_send_url(cdn_url: &str) -> String {
-    format!(
-        "{}&{}",
-        zalo::client::build_sticker_url(cdn_url, false),
-        urlencoding::encode(
-            media::sticker_composite::STK_WATERMARK.trim_start_matches('?')
-        )
-    )
-}
-
-/// Upload frame đầu (WebP tĩnh) của sticker đã ghép để lấy URL tĩnh
-/// cho `staticImgUrl`. Trả None khi bất kỳ bước nào lỗi — caller
-/// fallback sang URL động (hành vi cũ), không làm hỏng lệnh /stk.
-async fn upload_static_sticker_url(
-    bot: &ZaloBot,
-    composited: &media::sticker_composite::CompositedSticker,
-    decoration_id: u32,
-    thread_id: &str,
-    is_group: bool,
-) -> Option<String> {
-    let first = match media::sticker_composite::first_frame_webp(&composited.bytes) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("[stk] encode frame đầu tĩnh lỗi: {e}");
-            return None;
-        }
-    };
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("stk-static-{decoration_id}-{ts}.webp"));
-    if std::fs::write(&path, &first).is_err() {
-        return None;
-    }
-    schedule_cleanup(path.clone());
-    let path_str = path.to_string_lossy().to_string();
-    let uploaded = match tokio::time::timeout(
-        Duration::from_secs(30),
-        bot.upload_sticker_image(&path_str, thread_id, is_group),
-    )
-    .await
-    {
-        Ok(Ok(v)) => v,
-        _ => return None,
-    };
-    let file_url = zalo::client::pick_sticker_original_url(&uploaded)?;
-    Some(sticker_send_url(&file_url))
+    zalo::client::build_sticker_url(cdn_url, true)
 }
 
 /// Tải ảnh bìa SoundCloud (`Track.thumbnail`) về file temp để renderer

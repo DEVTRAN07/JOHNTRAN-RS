@@ -2002,7 +2002,6 @@ dependencies = [
  "serde_json",
  "store",
  "tokio",
- "urlencoding",
  "zalo",
 ]
 
@@ -3153,7 +3152,7 @@ dependencies = [
 [[package]]
 name = "zalo-rs"
 version = "0.1.0"
-source = "git+https://github.com/DEVTRAN07/Zalo-rs?rev=f9d0f71a8edc40e2ea3fb16ef6029d777201f1d1#f9d0f71a8edc40e2ea3fb16ef6029d777201f1d1"
+source = "git+https://github.com/DEVTRAN07/Zalo-rs?rev=043c9d1159ba45029f72e990deb1c71bddf7e0d3#043c9d1159ba45029f72e990deb1c71bddf7e0d3"
 dependencies = [
  "aes",
  "aes-gcm",

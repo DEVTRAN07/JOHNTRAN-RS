@@ -502,14 +502,17 @@ fn sticker_upload_url(file_base: &str, is_group: bool, encrypted_params: &str) -
 /// normalUrl/hdUrl/thumbUrl) — và response cũng không có `fileId` nên
 /// không thể chờ event WS `file_done` như đường upload file/video của
 /// upstream (file_done chỉ dành cho `asyncfile/upload`). Vì vậy URL
-/// gốc là không lấy được; trong các biến thể còn lại, `hdUrl` được ưu
-/// tiên trước `normalUrl` — đúng thứ tự `original_url()` của upstream
-/// cho ảnh (oriUrl → hdUrl → normalUrl) và đúng log live: server luôn
-/// trả hdUrl; `normalUrl` là bản đã flatten (mất animation/alpha) nên
-/// chỉ là fallback cuối. LƯU Ý: hdUrl có giữ animation của WebP hay
-/// không thì code không chứng minh được (pipeline ảnh của server là
-/// hộp đen) — log `[stk-upload-diag] pick=<tên field>` ở call site ghi
-/// lại field đã chọn để lần test live sau chốt được.
+/// gốc là không lấy được; trong các biến thể còn lại, `normalUrl` được
+/// ưu tiên trước `hdUrl` — đúng thứ tự JS gốc `processSticker`
+/// (`data.normalUrl || data.hdUrl || ...`, core/stickerService.js) mà
+/// sticker động được ở thời JS. Giả thuyết hdUrl CHẾT theo log live
+/// 19:04 ngày 2026-11-28: `pick=hdUrl` cho sticker TĨNH + NỀN TRẮNG
+/// (hdUrl flatten cả animation lẫn alpha); trước đó pick normalUrl
+/// thì tĩnh nhưng KHÔNG nền trắng. Animation thực sự được khôi phục
+/// bởi `build_sticker_url(..., force_webp=true)` ở call site (ép
+/// đuôi `.webp` + `?sticker.webp` đúng JS), không phải bởi field nào.
+/// Log `[stk-upload-diag] pick=<tên field>` ở call site ghi lại field
+/// đã chọn để lần test live sau chốt được.
 pub fn pick_sticker_original_url(uploaded: &Value) -> Option<String> {
     pick_sticker_original_url_field(uploaded).map(|(_, u)| u)
 }
@@ -533,14 +536,15 @@ pub fn pick_sticker_original_url_field(uploaded: &Value) -> Option<(&'static str
             return Some((key, u));
         }
     }
-    // Fallback cuối: biến thể đã xử lý — hdUrl trước normalUrl (xem
-    // doc ở trên), thumbUrl cuối cùng.
-    for key in ["hdUrl", "normalUrl", "thumbUrl"] {
+    // Fallback cuối: biến thể đã xử lý — normalUrl trước hdUrl (đúng
+    // JS `processSticker`; hdUrl đã chứng minh flatten nền trắng ở
+    // live 19:04), thumbUrl cuối cùng.
+    for key in ["normalUrl", "hdUrl", "thumbUrl"] {
         if let Some(u) = data.and_then(|d| non_empty(d.get(key))) {
             return Some((key, u));
         }
     }
-    for key in ["hdUrl", "normalUrl", "thumbUrl"] {
+    for key in ["normalUrl", "hdUrl", "thumbUrl"] {
         if let Some(u) = non_empty(uploaded.get(key)) {
             return Some((key, u));
         }
@@ -551,19 +555,17 @@ pub fn pick_sticker_original_url_field(uploaded: &Value) -> Option<(&'static str
 /// Lấy URL CDN từ kết quả `uploadStickerImage` — thứ tự ưu tiên
 /// ORIGINAL trước (quyết định của user: mọi ảnh bot gửi đều dạng gốc,
 /// không dùng HD, không dùng Thường):
-/// data.oriUrl || data.fileUrl || data.file_url || data.hdUrl ||
-/// data.normalUrl || data.thumbUrl || data.url || root.oriUrl ||
-/// root.fileUrl || root.file_url || root.hdUrl || root.normalUrl ||
+/// data.oriUrl || data.fileUrl || data.file_url || data.normalUrl ||
+/// data.hdUrl || data.thumbUrl || data.url || root.oriUrl ||
+/// root.fileUrl || root.file_url || root.normalUrl || root.hdUrl ||
 /// root.thumbUrl || root.url.
-/// `oriUrl` là URL ảnh gốc Zalo trả về (không nén — cũng là thứ sửa
-/// nghi vấn nền trắng /stk: normalUrl đã flatten nền trong suốt);
-/// `fileUrl` là fallback khi chunk response tự mang URL file trực
-/// tiếp (upstream `RawUploadResponse::file_url`: dùng khi event
-/// `file_done` không tới — thiếu nó là mất URL oan). `normalUrl` /
-/// `hdUrl` / `thumbUrl` chỉ là fallback khi server không trả URL gốc —
-/// trong đó hdUrl đứng trước normalUrl (đúng `original_url()` của
-/// upstream cho ảnh; log live 2026-11-28: server luôn trả hdUrl,
-/// normalUrl là bản đã flatten).
+/// `oriUrl` là URL ảnh gốc Zalo trả về (không nén); `fileUrl` là
+/// fallback khi chunk response tự mang URL file trực tiếp (upstream
+/// `RawUploadResponse::file_url`: dùng khi event `file_done` không
+/// tới — thiếu nó là mất URL oan). `normalUrl` / `hdUrl` / `thumbUrl`
+/// chỉ là fallback khi server không trả URL gốc — trong đó normalUrl
+/// đứng trước hdUrl (đúng JS `processSticker`; hdUrl đã chứng minh
+/// flatten nền trắng ở live 19:04 ngày 2026-11-28).
 /// Cờ `is_original` trong params custom sticker GIỮ NGUYÊN 0 (JS gốc
 /// hardcode 0, không điều khiển chất lượng) — không động vào.
 /// Public để router (luồng /stk `ProcessStk`)
@@ -579,8 +581,8 @@ pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
         "oriUrl",
         "fileUrl",
         "file_url",
-        "hdUrl",
         "normalUrl",
+        "hdUrl",
         "thumbUrl",
         "url",
     ] {
@@ -592,8 +594,8 @@ pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
         "oriUrl",
         "fileUrl",
         "file_url",
-        "hdUrl",
         "normalUrl",
+        "hdUrl",
         "thumbUrl",
         "url",
     ] {
@@ -2822,28 +2824,29 @@ mod tests {
             Some("https://rh")
         );
         // Shape live thật 2026-11-28 ([stk-upload-diag]: chỉ có
-        // normalUrl/hdUrl/thumbUrl, không fileUrl/oriUrl) -> hdUrl
-        // thắng normalUrl (đúng `original_url()` của upstream cho ảnh).
+        // normalUrl/hdUrl/thumbUrl, không fileUrl/oriUrl) -> normalUrl
+        // thắng hdUrl (đúng JS `processSticker`; hdUrl flatten nền
+        // trắng ở live 19:04).
         let live: Value = serde_json::from_str(
             r#"{"normalUrl": "https://n", "hdUrl": "https://h", "thumbUrl": "https://t", "photoId": "1", "clientFileId": 7, "chunkId": 1}"#,
         )
         .unwrap();
         assert_eq!(
             pick_sticker_original_url(&live).as_deref(),
-            Some("https://h")
+            Some("https://n")
         );
         assert_eq!(
             pick_sticker_original_url_field(&live),
-            Some(("hdUrl", "https://h".to_string()))
+            Some(("normalUrl", "https://n".to_string()))
         );
-        // Cùng shape đó nhưng bọc trong `data` -> cũng lấy hdUrl.
+        // Cùng shape đó nhưng bọc trong `data` -> cũng lấy normalUrl.
         let live_data: Value = serde_json::from_str(
             r#"{"data": {"normalUrl": "https://n", "hdUrl": "https://h", "thumbUrl": "https://t"}}"#,
         )
         .unwrap();
         assert_eq!(
             pick_sticker_original_url(&live_data).as_deref(),
-            Some("https://h")
+            Some("https://n")
         );
         // fileUrl có mặt thì vẫn thắng hdUrl (URL gốc trước biến thể).
         let v5: Value = serde_json::from_str(
@@ -2860,6 +2863,28 @@ mod tests {
     }
 
     #[test]
+    fn build_sticker_url_force_webp_dung_dang_js() {
+        // Đúng JS `buildStickerUrl(url, true)` (core/stickerService.js):
+        // cắt mọi query cũ, ép đuôi thành `.webp`, cuối cùng thêm
+        // `?sticker.webp` — URL kết thúc ĐÚNG bằng `?sticker.webp`
+        // (không gắn thêm watermark sau nó như bản cũ).
+        assert_eq!(
+            build_sticker_url("https://cdn/x.jpg?foo=1&bar=2", true),
+            "https://cdn/x.webp?sticker.webp"
+        );
+        assert_eq!(
+            build_sticker_url("https://cdn/x.webp?sticker.webp", true),
+            "https://cdn/x.webp?sticker.webp"
+        );
+        // force_webp=false giữ nguyên đuôi gốc (hành vi cũ — KHÔNG
+        // dùng cho /stk nữa vì đuôi .jpg khiến client decode tĩnh).
+        assert_eq!(
+            build_sticker_url("https://cdn/x.jpg", false),
+            "https://cdn/x.jpg?sticker.webp"
+        );
+    }
+
+    #[test]
     fn pick_sticker_cdn_url_priority() {
         // Ưu tiên URL GỐC trước: data.oriUrl thắng normalUrl/hdUrl.
         let v: Value = serde_json::from_str(
@@ -2873,13 +2898,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pick_sticker_cdn_url(&v).as_deref(), Some("https://f"));
-        // Chỉ có normalUrl/hdUrl -> lấy hdUrl (biến thể tốt nhất còn
-        // lại, đúng `original_url()` của upstream cho ảnh).
+        // Chỉ có normalUrl/hdUrl -> lấy normalUrl (đúng JS
+        // `processSticker`; hdUrl flatten nền trắng ở live 19:04).
         let v: Value = serde_json::from_str(
             r#"{"data": {"normalUrl": "https://n", "hdUrl": "https://h"}}"#,
         )
         .unwrap();
-        assert_eq!(pick_sticker_cdn_url(&v).as_deref(), Some("https://h"));
+        assert_eq!(pick_sticker_cdn_url(&v).as_deref(), Some("https://n"));
         // data không có thì xuống root; data.url sau thumbUrl.
         let v2: Value = serde_json::from_str(
             r#"{"data": {"url": "https://du"}, "thumbUrl": "https://rt"}"#,
