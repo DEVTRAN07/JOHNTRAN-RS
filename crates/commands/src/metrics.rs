@@ -23,11 +23,11 @@
 //!   `hydrateRankingAvatars`).
 //!
 //! CHƯA CÓ (ghi rõ, không giấu):
-//! - Snapshot `jobs`: listener đã đo số slot đang chạy, số job còn chờ
-//!   trong bounded queues và số worker nhóm còn sống (atomic counters).
-//!   Chưa đo lịch sử từng job, nhãn job đang chạy/chờ, wait/run trung bình,
-//!   lỗi/retry/reject theo lane; media cache cũng chưa có file/hit/upload
-//!   telemetry. Các trường chưa có nguồn vẫn để 0/empty, không bịa.
+//! - Snapshot `jobs`: listener đo slot đang chạy, pending riêng cho queue
+//!   lệnh có prefix và queue plain/game, cùng số group worker còn sống
+//!   (atomic counters). Chưa đo lịch sử từng job, nhãn job đang chạy/chờ,
+//!   wait/run trung bình, lỗi/retry/reject theo lane; media cache cũng chưa
+//!   có file/hit/upload telemetry. Các trường chưa có nguồn vẫn để 0/empty.
 //! - `slow_handlers`: router đo thời gian chỉ phần chạy lệnh
 //!   (`handle_command_inner`, từ lúc vào `match cmd` — đã qua chốt
 //!   bật/tắt/cooldown) qua `record_handler_latency`.
