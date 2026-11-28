@@ -5618,7 +5618,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     // Không chờ terminal/file log; queue đầy chỉ
                                     // bỏ bản ghi log, tuyệt đối không chặn/mất lệnh.
                                     if chat_log_tx.try_send((colored, frame)).is_err() {
-                                        tracing::warn!(
+                                        tracing::debug!(
                                             target: "latency",
                                             capacity = CHAT_LOG_QUEUE_CAPACITY,
                                             "chat log queue full/closed; drop log frame"
