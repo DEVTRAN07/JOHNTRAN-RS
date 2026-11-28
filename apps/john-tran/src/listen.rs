@@ -1915,60 +1915,171 @@ fn spawn_thread_worker(
             } else if is_music_nav(&job.text_trim)
                 && router.has_pending_music(&job.thread_id, &job.uid_from).await
             {
-                // Chọn nhạc (gõ số sau /scl): resolve + tải/convert có
-                // thể mất tới ~90s. Trước đây tin thường chạy nối tiếp
-                // trong worker nên 1 lần chọn nhạc chặn toàn bộ hàng đợi
-                // của nhóm (mọi lệnh sau đều chờ — đúng mẫu WARN 11s).
-                // Chỉ spawn khi đang có pending nhạc: khi đó text số/chữ
-                // nav chắc chắn là Pick (handle_nav ưu tiên trước game),
-                // còn nước đi game vẫn chạy nối tiếp giữ thứ tự.
+                // Chọn nhạc bằng số/next sau /scl chạy riêng để không chặn
+                // game; vẫn dùng semaphore chung và ACK sớm nếu tải/convert lâu.
+                let permit = match command_slots().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let router2 = router.clone();
+                        let bot2 = bot.clone();
+                        let panel2 = panel.clone();
+                        tokio::spawn(async move {
+                            let name = job
+                                .text_trim
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("music")
+                                .to_string();
+                            let message = format!(
+                                "⚠️ Bot đang xử lý tối đa {MAX_CONCURRENT_COMMANDS} yêu cầu cùng lúc. Yêu cầu nhạc chưa chạy; vui lòng chọn lại sau vài giây."
+                            );
+                            let reply = if job.is_group {
+                                let display_name = job
+                                    .sender_name
+                                    .as_deref()
+                                    .unwrap_or(&job.uid_from);
+                                tag_caller_reply(
+                                    Reply::Text(message),
+                                    &job.uid_from,
+                                    display_name,
+                                )
+                            } else {
+                                Reply::Text(format!("JOHNTRAN\n{message}"))
+                            };
+                            let started_ms =
+                                job.received.elapsed().as_secs_f64() * 1000.0;
+                            shared_metrics()
+                                .record_first_response_start(&name, started_ms);
+                            let (send_ok, _) =
+                                send_reply(&bot2, &panel2, &router2, &job, reply).await;
+                            if send_ok {
+                                shared_metrics().record_first_response(
+                                    &name,
+                                    job.received.elapsed().as_secs_f64() * 1000.0,
+                                );
+                            }
+                        });
+                        continue;
+                    }
+                };
                 let router2 = router.clone();
                 let bot2 = bot.clone();
                 let panel2 = panel.clone();
                 tokio::spawn(async move {
-                    // Tên để ghi first-response: từ đầu tiên của tin nav
-                    // (số/chữ như "1", "next").
+                    // Slot giữ tới khi handler + tải/convert + gửi xong.
+                    let _music_permit = permit;
                     let name = job
                         .text_trim
                         .split_whitespace()
                         .next()
                         .unwrap_or("")
                         .to_string();
-                    let reply = router2
-                        .handle_plain_message(
-                            &job.thread_id,
-                            job.is_group,
-                            &job.uid_from,
-                            &job.text_trim,
-                            &job.event_fields,
-                        )
-                        .await;
-                    // Gắn tag @tên người gọi như đường lệnh (chọn nhạc
-                    // bằng số/next/prev không prefix cũng là câu trả lời
-                    // của lệnh /scl — trước đây đi thẳng không tag).
+                    let handler_router = router2.clone();
+                    let thread_id = job.thread_id.clone();
+                    let is_group = job.is_group;
+                    let uid = job.uid_from.clone();
+                    let text = job.text_trim.clone();
+                    let fields = job.event_fields.clone();
+                    let mut handler_task = tokio::spawn(async move {
+                        handler_router
+                            .handle_plain_message(
+                                &thread_id,
+                                is_group,
+                                &uid,
+                                &text,
+                                &fields,
+                            )
+                            .await
+                    });
+                    let mut ack_attempted = false;
+                    let mut first_response_recorded = false;
+                    let reply = tokio::select! {
+                        result = &mut handler_task => {
+                            match result {
+                                Ok(reply) => reply,
+                                Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi chọn nhạc: {error}")),
+                            }
+                        }
+                        _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                            if handler_task.is_finished() {
+                                match handler_task.await {
+                                    Ok(reply) => reply,
+                                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi chọn nhạc: {error}")),
+                                }
+                            } else {
+                                ack_attempted = true;
+                                let ack_started_ms =
+                                    job.received.elapsed().as_secs_f64() * 1000.0;
+                                if send_processing_ack(&bot2, &job, "").await {
+                                    shared_metrics()
+                                        .record_first_response_start(&name, ack_started_ms);
+                                    shared_metrics().record_first_response(
+                                        &name,
+                                        job.received.elapsed().as_secs_f64() * 1000.0,
+                                    );
+                                    first_response_recorded = true;
+                                }
+                                match handler_task.await {
+                                    Ok(reply) => reply,
+                                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi chọn nhạc: {error}")),
+                                }
+                            }
+                        }
+                    };
                     let reply = if job.is_group && !matches!(reply, Reply::None) {
                         let display_name = if let Some(ref name) = job.sender_name {
                             name.clone()
                         } else {
-                            router2.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
+                            router2
+                                .cached_user_name(&job.uid_from)
+                                .await
+                                .unwrap_or_else(|| job.uid_from.clone())
                         };
                         tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
                         reply
                     };
-                    // First response của JS metrics: lệnh → bắt đầu gửi /
-                    // gửi xong reply đầu tiên (tính từ lúc nhận event).
-                    shared_metrics().record_first_response_start(
-                        &name,
-                        job.received.elapsed().as_secs_f64() * 1000.0,
+                    let had_reply = !matches!(reply, Reply::None);
+                    let send_started_ms =
+                        job.received.elapsed().as_secs_f64() * 1000.0;
+                    let mut send_future = Box::pin(
+                        send_reply(&bot2, &panel2, &router2, &job, reply),
                     );
-                    send_reply(&bot2, &panel2, &router2, &job, reply).await;
-                    shared_metrics().record_first_response(
-                        &name,
-                        job.received.elapsed().as_secs_f64() * 1000.0,
-                    );
+                    let (send_ok, _) = if !had_reply || ack_attempted {
+                        send_future.await
+                    } else {
+                        tokio::select! {
+                            result = &mut send_future => result,
+                            _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                                ack_attempted = true;
+                                let ack_started_ms =
+                                    job.received.elapsed().as_secs_f64() * 1000.0;
+                                if send_processing_ack(&bot2, &job, "").await {
+                                    shared_metrics()
+                                        .record_first_response_start(&name, ack_started_ms);
+                                    shared_metrics().record_first_response(
+                                        &name,
+                                        job.received.elapsed().as_secs_f64() * 1000.0,
+                                    );
+                                    first_response_recorded = true;
+                                }
+                                send_future.await
+                            }
+                        }
+                    };
+                    if had_reply && !first_response_recorded {
+                        shared_metrics()
+                            .record_first_response_start(&name, send_started_ms);
+                        if send_ok {
+                            shared_metrics().record_first_response(
+                                &name,
+                                job.received.elapsed().as_secs_f64() * 1000.0,
+                            );
+                        }
+                    }
                 });
             } else {
+                // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận            } else {
                 // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận
                 // lệnh có prefix, không phải chờ game hoặc nav xử lý xong.
                 match plain_tx.try_send((job, prefix.clone())) {
