@@ -58,10 +58,10 @@ use router::{Reply, Router};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use zalo::{
     expand_group_messages, parse_message_event, parse_recall_event, SendMention, ZaloBot,
     ZaloEvent as ListenerEvent,
@@ -80,6 +80,8 @@ const WORKER_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const SETTINGS_TTL: Duration = Duration::from_secs(60);
 /// TTL cache thông tin nhóm (role bot + adminIds) từ get_group_info.
 const GROUP_INFO_TTL: Duration = Duration::from_secs(5 * 60);
+/// Cooldown ngắn sau cache miss/lỗi get_group_info để tránh request lặp theo flood.
+const GROUP_INFO_MISS_TTL: Duration = Duration::from_secs(3);
 /// Số tin gốc giữ trong bộ nhớ cho anti-recall (tra theo cliMsgId).
 const RECENT_CAP: usize = 5000;
 /// Chu kỳ flush snapshot cache tin nhắn ra đĩa (để /delmsg tra được).
@@ -92,6 +94,109 @@ const CACHE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Zalo mà file chưa tới, nhóm nhìn như bot im lặng (/vdgirl).
 /// 150s đủ cover 120s chờ `file_done` + thời gian upload.
 const ATTACH_SEND_TIMEOUT: Duration = Duration::from_secs(150);
+/// Sau 250ms chưa có kết quả, bắt đầu gửi ACK để người dùng biết bot đã nhận lệnh.
+/// Đây là thời gian ACK bắt đầu, không phải cam kết API Zalo giao tin trong 250ms.
+const FAST_ACK_DELAY: Duration = Duration::from_millis(250);
+/// Không để việc gửi ACK giữ worker quá lâu nếu API Zalo đang chậm.
+const FAST_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// Giới hạn số handler lệnh chạy đồng thời trên toàn bot để bảo vệ CPU/RAM
+/// và pool kết nối; khi đầy bot trả thông báo bận ngay, không xếp hàng vô hạn.
+const MAX_CONCURRENT_COMMANDS: usize = 64;
+/// Số Job tối đa đang chờ trong queue của mỗi nhóm.
+const THREAD_QUEUE_CAPACITY: usize = 128;
+/// Queue riêng cho tin thường/nước game; consumer đơn giữ nguyên thứ tự.
+const THREAD_PLAIN_QUEUE_CAPACITY: usize = 64;
+/// Nhật ký chat ghi trên worker blocking riêng, không chặn vòng nhận WebSocket.
+const CHAT_LOG_QUEUE_CAPACITY: usize = 2048;
+/// Tối đa một thông báo quá tải cho mỗi nhóm trong khoảng thời gian này.
+const QUEUE_OVERLOAD_NOTICE_INTERVAL: Duration = Duration::from_secs(1);
+static COMMAND_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static QUEUE_OVERLOAD_NOTICES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn command_slots() -> Arc<Semaphore> {
+    COMMAND_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)))
+        .clone()
+}
+
+/// Chặn thông báo quá tải lặp liên tục khi một nhóm flood hàng đợi.
+fn should_notify_queue_overload(thread_id: &str, now: Instant) -> bool {
+    let notices = QUEUE_OVERLOAD_NOTICES.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = notices.lock() else {
+        return false;
+    };
+    if guard
+        .get(thread_id)
+        .is_some_and(|last| now.duration_since(*last) < QUEUE_OVERLOAD_NOTICE_INTERVAL)
+    {
+        return false;
+    }
+    guard.insert(thread_id.to_string(), now);
+    if guard.len() > 4096 {
+        guard.retain(|_, at| now.duration_since(*at) < QUEUE_OVERLOAD_NOTICE_INTERVAL * 4);
+    }
+    true
+}
+
+/// Báo rõ Job bị từ chối khi queue đã đầy. Có throttle theo nhóm để
+/// flood không tạo hàng nghìn tác vụ gửi cảnh báo.
+fn notify_queue_overload(bot: &Arc<ZaloBot>, job: Job, capacity: usize) {
+    if !should_notify_queue_overload(&job.thread_id, Instant::now()) {
+        return;
+    }
+    let bot = bot.clone();
+    tokio::spawn(async move {
+        let body = format!(
+            "⚠️ Hàng đợi nhóm đang đầy ({capacity} tin chờ). Tin nhắn này chưa được xử lý; vui lòng gửi lại sau."
+        );
+        let (message, mentions) = if job.is_group {
+            let name = job
+                .sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&job.uid_from);
+            let tag = format!("@{name}");
+            (
+                format!("{tag}\nJOHNTRAN\n{body}"),
+                vec![SendMention {
+                    uid: job.uid_from.clone(),
+                    pos: 0,
+                    len: tag.encode_utf16().count() as i64,
+                }],
+            )
+        } else {
+            (format!("JOHNTRAN\n{body}"), Vec::new())
+        };
+        let send = async {
+            if job.is_group {
+                bot.send_message_with_mentions_track(
+                    &job.thread_id,
+                    &message,
+                    &mentions,
+                    true,
+                )
+                .await
+            } else {
+                bot.send_message_track(&job.thread_id, &message, false)
+                    .await
+            }
+        };
+        match tokio::time::timeout(FAST_ACK_TIMEOUT, send).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::debug!(
+                target: "latency",
+                thread = %job.thread_id,
+                "queue overload notice failed: {error}"
+            ),
+            Err(_) => tracing::debug!(
+                target: "latency",
+                thread = %job.thread_id,
+                "queue overload notice timeout"
+            ),
+        }
+    });
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -1184,6 +1289,170 @@ fn prefix_command_may_reply(
     cmd == "bot" && matches!(first_arg, "" | "on" | "status")
 }
 
+/// Tạo ACK cho lệnh còn chạy sau FAST_ACK_DELAY.
+/// Dùng mention thật trong nhóm và giữ quy tắc JOHNTRAN nằm dưới dòng tag.
+fn build_processing_ack(
+    is_group: bool,
+    uid_from: &str,
+    sender_name: Option<&str>,
+    command: &str,
+) -> (String, Vec<SendMention>) {
+    let message = if command.trim().is_empty() {
+        "⏳ Đang xử lý yêu cầu của bạn. Kết quả sẽ được gửi tiếp.".to_string()
+    } else {
+        format!("⏳ Đang xử lý lệnh /{command}. Kết quả sẽ được gửi tiếp.")
+    };
+    if is_group {
+        let display_name = sender_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(uid_from);
+        let tag = format!("@{display_name}");
+        let text = format!("{tag}\nJOHNTRAN\n{message}");
+        let mention = SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        };
+        (text, vec![mention])
+    } else {
+        (format!("JOHNTRAN\n{message}"), Vec::new())
+    }
+}
+
+/// Gửi ACK có tag thật trong nhóm; timeout ngắn để ACK không khóa task lâu.
+async fn send_processing_ack(bot: &ZaloBot, job: &Job, command: &str) -> bool {
+    let (message, mentions) = build_processing_ack(
+        job.is_group,
+        &job.uid_from,
+        job.sender_name.as_deref(),
+        command,
+    );
+    let result = if job.is_group {
+        tokio::time::timeout(
+            FAST_ACK_TIMEOUT,
+            bot.send_message_with_mentions_track(
+                &job.thread_id,
+                &message,
+                &mentions,
+                true,
+            ),
+        )
+        .await
+    } else {
+        tokio::time::timeout(
+            FAST_ACK_TIMEOUT,
+            bot.send_message_track(&job.thread_id, &message, false),
+        )
+        .await
+    };
+    match result {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) => {
+            tracing::debug!(
+                target: "latency",
+                thread = %job.thread_id,
+                cmd = %command,
+                "fast ACK gửi thất bại: {error}"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::debug!(
+                target: "latency",
+                thread = %job.thread_id,
+                cmd = %command,
+                "fast ACK timeout"
+            );
+            false
+        }
+    }
+}
+
+enum HandlerAckRace {
+    HandlerDone(Reply),
+    AckAttempted { sent: bool },
+}
+
+/// Cho handler và ACK chạy đua: nếu kết quả cuối xong trước, hủy ACK
+/// để không chèn thêm tối đa 500ms vào một lệnh vốn đã nhanh.
+async fn race_handler_with_ack(
+    handler_task: &mut tokio::task::JoinHandle<Reply>,
+    bot: &ZaloBot,
+    job: &Job,
+    ack_command: &str,
+    metric_name: &str,
+    error_context: &str,
+) -> HandlerAckRace {
+    let ack_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+    tokio::select! {
+        biased;
+        result = &mut *handler_task => {
+            HandlerAckRace::HandlerDone(match result {
+                Ok(reply) => reply,
+                Err(error) => Reply::Text(format!(
+                    "❌ Lỗi nội bộ khi {error_context}: {error}"
+                )),
+            })
+        }
+        sent = send_processing_ack(bot, job, ack_command) => {
+            if sent {
+                shared_metrics().record_first_response_start(
+                    metric_name,
+                    ack_started_ms,
+                );
+                shared_metrics().record_first_response(
+                    metric_name,
+                    job.received.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            HandlerAckRace::AckAttempted { sent }
+        }
+    }
+}
+
+enum SendAckRace {
+    ReplyDone { ok: bool, ids: Option<(i64, i64)> },
+    AckAttempted { sent: bool },
+}
+
+/// Cho gửi final reply và ACK trung gian chạy đua; final xong trước thì
+/// hủy ACK để không cộng timeout 500ms vào một phản hồi đã sẵn sàng.
+async fn race_send_with_ack<F>(
+    send_future: &mut std::pin::Pin<Box<F>>,
+    bot: &ZaloBot,
+    job: &Job,
+    ack_command: &str,
+    metric_name: &str,
+) -> SendAckRace
+where
+    F: std::future::Future<Output = (bool, Option<(i64, i64)>)>,
+{
+    let ack_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+    tokio::select! {
+        biased;
+        result = send_future.as_mut() => {
+            SendAckRace::ReplyDone {
+                ok: result.0,
+                ids: result.1,
+            }
+        }
+        sent = send_processing_ack(bot, job, ack_command) => {
+            if sent {
+                shared_metrics().record_first_response_start(
+                    metric_name,
+                    ack_started_ms,
+                );
+                shared_metrics().record_first_response(
+                    metric_name,
+                    job.received.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            SendAckRace::AckAttempted { sent }
+        }
+    }
+}
+
 /// Reaction cuối sau khi gửi reply: chỉ thả khi bot THỰC SỰ gửi reply.
 /// `send_reply` với `Reply::None` trả `(true, None)` nên không được
 /// dựa vào `send_ok` — trước đây bot OFF (không gửi gì) vẫn thả ✅.
@@ -1218,6 +1487,199 @@ fn is_music_nav(text: &str) -> bool {
 
 }
 
+/// Xử lý tin thường/nước game trong consumer tuần tự riêng.
+/// Nhờ vậy nước đi vẫn đúng thứ tự nhưng không giữ worker nhận lệnh có prefix.
+async fn process_plain_job(
+    router: &Arc<Router>,
+    bot: &Arc<ZaloBot>,
+    panel: &Arc<panel::PanelState>,
+    settings: &Arc<SettingsCache>,
+    prefix: &str,
+    job: Job,
+) {
+    // Dùng chung 64 slot với lệnh có prefix: giới hạn cả game/render
+    // plain trên toàn bot, không để nhiều nhóm cùng dồn CPU/RAM.
+    let _plain_permit = match command_slots().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let name = job
+                .text_trim
+                .split_whitespace()
+                .next()
+                .unwrap_or("game")
+                .to_string();
+            let message = format!(
+                "⚠️ Bot đang xử lý tối đa {MAX_CONCURRENT_COMMANDS} yêu cầu cùng lúc. Yêu cầu của bạn chưa chạy; vui lòng gửi lại sau vài giây."
+            );
+            let reply = if job.is_group {
+                let display_name = job
+                    .sender_name
+                    .as_deref()
+                    .unwrap_or(&job.uid_from);
+                tag_caller_reply(
+                    Reply::Text(message),
+                    &job.uid_from,
+                    display_name,
+                )
+            } else {
+                Reply::Text(format!("JOHNTRAN\n{message}"))
+            };
+            let started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+            shared_metrics().record_first_response_start(&name, started_ms);
+            let (send_ok, _) = send_reply(bot, panel, router, &job, reply).await;
+            if send_ok {
+                shared_metrics().record_first_response(
+                    &name,
+                    job.received.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            return;
+        }
+    };
+    shared_metrics().record_listener_stage(
+        "dispatch",
+        job.received.elapsed().as_secs_f64() * 1000.0,
+    );
+    let name = job
+        .text_trim
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let command_router = router.clone();
+    let command_thread_id = job.thread_id.clone();
+    let command_is_group = job.is_group;
+    let command_uid = job.uid_from.clone();
+    let command_text = job.text_trim.clone();
+    let command_fields = job.event_fields.clone();
+    let command_prefix = prefix.to_string();
+    let handler_settings = settings.clone();
+    let handler_panel = panel.clone();
+    let mut handler_task = tokio::spawn(async move {
+        let reply = command_router
+            .handle_plain_message(
+                &command_thread_id,
+                command_is_group,
+                &command_uid,
+                &command_text,
+                &command_fields,
+            )
+            .await;
+        // Prefix vừa đổi nhưng worker chưa refresh cache: fallback cũng
+        // nằm trong task được ACK sớm, không chờ handler tới 25 giây.
+        if matches!(reply, Reply::None) && looks_like_prefixed(&command_text) {
+            let started = Instant::now();
+            let command_reply = command_router
+                .handle_command(
+                    &command_thread_id,
+                    command_is_group,
+                    &command_uid,
+                    &command_text,
+                    &command_fields,
+                )
+                .await;
+            if settings_changing_command(&command_text, &command_prefix) {
+                handler_settings.invalidate(&command_thread_id);
+            }
+            let command_name = command_text
+                .strip_prefix(&command_prefix)
+                .unwrap_or("")
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            shared_metrics().record_command(&command_name, elapsed_ms);
+            handler_panel.note_command(&command_name, elapsed_ms);
+            command_reply
+        } else {
+            reply
+        }
+    });
+    // Tin thường/game vẫn được consumer xử lý FIFO, nhưng người gửi nhận
+    // ACK sớm nếu engine/render/nav chưa trả kết quả sau 250ms.
+    let mut ack_attempted = false;
+    let mut first_response_recorded = false;
+    let reply = tokio::select! {
+        result = &mut handler_task => {
+            match result {
+                Ok(reply) => reply,
+                Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý yêu cầu: {error}")),
+            }
+        }
+        _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+            match race_handler_with_ack(
+                &mut handler_task,
+                bot,
+                &job,
+                "",
+                &name,
+                "xử lý yêu cầu",
+            )
+            .await
+            {
+                HandlerAckRace::HandlerDone(reply) => reply,
+                HandlerAckRace::AckAttempted { sent } => {
+                    ack_attempted = true;
+                    first_response_recorded = sent;
+                    match handler_task.await {
+                        Ok(reply) => reply,
+                        Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý yêu cầu: {error}")),
+                    }
+                }
+            }
+        }
+    };
+    let reply = reply;
+    let reply = if job.is_group && !matches!(reply, Reply::None) {
+        let display_name = if let Some(ref name) = job.sender_name {
+            name.clone()
+        } else {
+            router.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
+        };
+        tag_caller_reply(reply, &job.uid_from, &display_name)
+    } else {
+        reply
+    };
+    let had_reply = !matches!(reply, Reply::None);
+    let send_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+    let mut send_future = Box::pin(send_reply(bot, panel, router, &job, reply));
+    let (send_ok, _) = if !had_reply || ack_attempted {
+        send_future.await
+    } else {
+        tokio::select! {
+            result = &mut send_future => result,
+            _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                match race_send_with_ack(
+                    &mut send_future,
+                    bot,
+                    &job,
+                    "",
+                    &name,
+                )
+                .await
+                {
+                    SendAckRace::ReplyDone { ok, ids } => (ok, ids),
+                    SendAckRace::AckAttempted { sent } => {
+                        ack_attempted = true;
+                        first_response_recorded = sent;
+                        send_future.await
+                    }
+                }
+            }
+        }
+    };
+    if had_reply && !first_response_recorded {
+        shared_metrics().record_first_response_start(&name, send_started_ms);
+        if send_ok {
+            shared_metrics().record_first_response(
+                &name,
+                job.received.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+    }
+}
+
 fn spawn_thread_worker(
     router: Arc<Router>,
     bot: Arc<ZaloBot>,
@@ -1225,8 +1687,8 @@ fn spawn_thread_worker(
     thread_id: String,
     settings: Arc<SettingsCache>,
     fallback_prefix: String,
-) -> mpsc::UnboundedSender<Job> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
+) -> mpsc::Sender<Job> {
+    let (tx, mut rx) = mpsc::channel::<Job>(THREAD_QUEUE_CAPACITY);
     tokio::spawn(async move {
         // Prefix riêng của nhóm (SettingsCache refresh tối đa 60s/lần).
         // Không dùng prefix toàn cục lúc khởi động nữa: nhóm đổi prefix
@@ -1241,6 +1703,29 @@ fn spawn_thread_worker(
             prefix = fallback_prefix.clone();
         }
         let mut prefix_loaded_at = Instant::now();
+
+        // Consumer tin thường chạy tách khỏi worker dispatch lệnh có prefix.
+        // Queue riêng vẫn là FIFO để nước đi Caro/Nối Từ/Sâm/Tiến Lên không đảo.
+        let (plain_tx, mut plain_rx) =
+            mpsc::channel::<(Job, String)>(THREAD_PLAIN_QUEUE_CAPACITY);
+        let plain_router = router.clone();
+        let plain_bot = bot.clone();
+        let plain_panel = panel.clone();
+        let plain_settings = settings.clone();
+        tokio::spawn(async move {
+            while let Some((job, job_prefix)) = plain_rx.recv().await {
+                process_plain_job(
+                    &plain_router,
+                    &plain_bot,
+                    &plain_panel,
+                    &plain_settings,
+                    &job_prefix,
+                    job,
+                )
+                .await;
+            }
+        });
+
         while let Some(mut job) = rx.recv().await {
             // Ghi dấu lúc lấy ra khỏi hàng đợi (log latency tách queue_ms).
             job.dequeued_at = Instant::now();
@@ -1262,13 +1747,11 @@ fn spawn_thread_worker(
                 let prefix2 = prefix.clone();
                 let settings2 = settings.clone();
                 tokio::spawn(async move {
-                    // 👀: báo đã nhận lệnh (tính năng nhánh) — CHỈ khi
-                    // lệnh có thể được trả lời. Nhóm OFF thì
-                    // handle_command trả Reply::None (im lặng hoàn toàn,
-                    // chỉ /bot on|status|trần lọt) — thả 👀 lúc đó khiến
-                    // user tưởng lệnh đã chạy. Đọc bot_enabled tươi từ
-                    // store (không qua SettingsCache 60s) để không thả
-                    // nhầm trong cửa sổ vừa tắt bot.
+                    // 👀: báo đã nhận lệnh — CHỈ khi lệnh có thể được trả lời.
+                    // Nhóm OFF thì handle_command trả Reply::None (im lặng
+                    // hoàn toàn, chỉ /bot on|status|trần lọt). Dùng settings
+                    // cache đã nạp khi worker tạo; mọi lệnh /bot và thao tác
+                    // panel invalidate cache ngay khi thay đổi thiết lập.
                     let cmd_rest = job
                         .text_trim
                         .strip_prefix(prefix2.as_str())
@@ -1276,14 +1759,10 @@ fn spawn_thread_worker(
                     let mut cmd_parts = cmd_rest.split_whitespace();
                     let cmd_word = cmd_parts.next().unwrap_or("").to_lowercase();
                     let first_arg = cmd_parts.next().unwrap_or("");
-                    let bot_enabled = commands::admin::is_group_bot_enabled(
-                        router2
-                            .thread_store
-                            .get_data(&job.thread_id)
-                            .await
-                            .ok()
-                            .and_then(|d| d.bot_enabled),
-                    );
+                    // Dùng SettingsCache đã nạp ở đầu worker thay vì đọc Store
+                    // thêm lần nữa cho từng lệnh. /bot on|off và thao tác từ
+                    // panel đều invalidate cache ngay sau khi thay đổi.
+                    let bot_enabled = settings2.get(&router2, &job.thread_id).await.bot_enabled;
                     let may_reply = prefix_command_may_reply(
                         job.is_group,
                         bot_enabled,
@@ -1300,6 +1779,63 @@ fn spawn_thread_worker(
                             job.is_group,
                         );
                     }
+                    // Không tạo thêm handler vô hạn khi nhiều người spam lệnh
+                    // cùng lúc. 64 slot dùng chung toàn bot; đầy thì trả báo bận
+                    // ngay, không bỏ tin trong im lặng và không giữ queue tăng mãi.
+                    let command_permit = if may_reply {
+                        match command_slots().try_acquire_owned() {
+                            Ok(permit) => Some(permit),
+                            Err(_) => {
+                                let started = Instant::now();
+                                let message = format!(
+                                    "⚠️ Bot đang xử lý tối đa {MAX_CONCURRENT_COMMANDS} lệnh cùng lúc. Lệnh /{cmd_word} chưa được chạy; vui lòng thử lại sau vài giây."
+                                );
+                                let reply = if job.is_group {
+                                    let display_name = job
+                                        .sender_name
+                                        .as_deref()
+                                        .unwrap_or(&job.uid_from);
+                                    tag_caller_reply(
+                                        Reply::Text(message),
+                                        &job.uid_from,
+                                        display_name,
+                                    )
+                                } else {
+                                    Reply::Text(message)
+                                };
+                                let first_response_started_ms =
+                                    job.received.elapsed().as_secs_f64() * 1000.0;
+                                shared_metrics().record_first_response_start(
+                                    &cmd_word,
+                                    first_response_started_ms,
+                                );
+                                let (send_ok, _) =
+                                    send_reply(&bot2, &panel2, &router2, &job, reply).await;
+                                if send_ok {
+                                    shared_metrics().record_first_response(
+                                        &cmd_word,
+                                        job.received.elapsed().as_secs_f64() * 1000.0,
+                                    );
+                                }
+                                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                shared_metrics().record_command(&cmd_word, elapsed_ms);
+                                panel2.note_command(&cmd_word, elapsed_ms);
+                                if let Some(react) = final_reaction(true, send_ok, false) {
+                                    fire_reaction(
+                                        &bot2,
+                                        react,
+                                        job.msg_id.as_deref(),
+                                        job.cli_msg_id.as_deref(),
+                                        &job.thread_id,
+                                        job.is_group,
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     // Chặng listener "dispatch": event tới → worker bắt đầu
                     // chạy lệnh (gồm thời gian chờ trong hàng đợi của
                     // worker nhóm). Ghi vào Metrics dùng chung để `/stats`
@@ -1332,18 +1868,65 @@ fn spawn_thread_worker(
                         None
                     };
                     let started = Instant::now();
-                    let reply = router2
-                        .handle_command(
-                            &job.thread_id,
-                            job.is_group,
-                            &job.uid_from,
-                            &job.text_trim,
-                            &job.event_fields,
-                        )
-                        .await;
-                    if let Some(h) = ack_handle {
-                        h.abort();
-                    }
+                    // Chạy handler trong task riêng để việc gửi ACK không làm
+                    // dừng xử lý lệnh. Lệnh hoàn tất trước 450ms không nhận ACK;
+                    // lệnh còn chạy sẽ được báo đã nhận, sau đó vẫn gửi kết quả
+                    // cuối cùng như bình thường.
+                    let command_router = router2.clone();
+                    let command_thread_id = job.thread_id.clone();
+                    let command_is_group = job.is_group;
+                    let command_uid = job.uid_from.clone();
+                    let command_text = job.text_trim.clone();
+                    let command_fields = job.event_fields.clone();
+                    // Giữ slot tới khi cả handler + gửi reply/upload kết thúc,
+                    // không nhả ngay khi handler vừa tạo xong Attachment.
+                    let _command_permit = command_permit;
+                    let mut command_task = tokio::spawn(async move {
+                        command_router
+                            .handle_command(
+                                &command_thread_id,
+                                command_is_group,
+                                &command_uid,
+                                &command_text,
+                                &command_fields,
+                            )
+                            .await
+                    });
+                    // Một ACK duy nhất cho mỗi lệnh: nếu handler chậm thì ACK
+                    // trong lúc xử lý; nếu handler nhanh nhưng gửi card/file chậm
+                    // thì ACK ở giai đoạn gửi bên dưới.
+                    let mut ack_attempted = false;
+                    let mut first_response_recorded = false;
+                    let reply = tokio::select! {
+                        result = &mut command_task => {
+                            match result {
+                                Ok(reply) => reply,
+                                Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
+                            }
+                        }
+                        _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                            match race_handler_with_ack(
+                                &mut command_task,
+                                &bot2,
+                                &job,
+                                &name,
+                                &name,
+                                "xử lý lệnh",
+                            )
+                            .await
+                            {
+                                HandlerAckRace::HandlerDone(reply) => reply,
+                                HandlerAckRace::AckAttempted { sent } => {
+                                    ack_attempted = true;
+                                    first_response_recorded = sent;
+                                    match command_task.await {
+                                        Ok(reply) => reply,
+                                        Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
+                                    }
+                                }
+                            }
+                        }
+                    };
                     // Lệnh đổi thiết lập nhóm (/bot, /anti*, /autokick):
                     // xóa cache thiết lập ngay để cờ mới có hiệu lực ở
                     // đường thực thi anti từ tin tiếp theo, không chờ
@@ -1376,7 +1959,7 @@ fn spawn_thread_worker(
                         let display_name = if let Some(ref name) = job.sender_name {
                             name.clone()
                         } else {
-                            router2.requester_name(&job.uid_from).await
+                            router2.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
                         };
                         tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
@@ -1397,8 +1980,45 @@ fn spawn_thread_worker(
                     // Reaction cuối chỉ khi bot THỰC SỰ gửi reply (xem
                     // `final_reaction`): Reply::None → không thả gì.
                     let had_reply = !matches!(reply, Reply::None);
-                    let (send_ok, sent_ids) =
-                        send_reply(&bot2, &panel2, &router2, &job, reply).await;
+                    let mut send_future =
+                        Box::pin(send_reply(&bot2, &panel2, &router2, &job, reply));
+                    let send_started_ms =
+                        job.received.elapsed().as_secs_f64() * 1000.0;
+                    let (send_ok, sent_ids) = if !had_reply || ack_attempted {
+                        send_future.await
+                    } else {
+                        tokio::select! {
+                            result = &mut send_future => result,
+                            _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                                match race_send_with_ack(
+                                    &mut send_future,
+                                    &bot2,
+                                    &job,
+                                    &name,
+                                    &name,
+                                )
+                                .await
+                                {
+                                    SendAckRace::ReplyDone { ok, ids } => (ok, ids),
+                                    SendAckRace::AckAttempted { sent } => {
+                                        ack_attempted = true;
+                                        first_response_recorded = sent;
+                                        send_future.await
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if had_reply && !first_response_recorded {
+                        shared_metrics()
+                            .record_first_response_start(&name, send_started_ms);
+                        if send_ok {
+                            shared_metrics().record_first_response(
+                                &name,
+                                job.received.elapsed().as_secs_f64() * 1000.0,
+                            );
+                        }
+                    }
                     let armed_recall = if let Some((mid, cid)) = sent_ids {
                         if let Some(secs) = recall_override {
                             if secs > 0 && mid > 0 && cid > 0 {
@@ -1447,112 +2067,186 @@ fn spawn_thread_worker(
             } else if is_music_nav(&job.text_trim)
                 && router.has_pending_music(&job.thread_id, &job.uid_from).await
             {
-                // Chọn nhạc (gõ số sau /scl): resolve + tải/convert có
-                // thể mất tới ~90s. Trước đây tin thường chạy nối tiếp
-                // trong worker nên 1 lần chọn nhạc chặn toàn bộ hàng đợi
-                // của nhóm (mọi lệnh sau đều chờ — đúng mẫu WARN 11s).
-                // Chỉ spawn khi đang có pending nhạc: khi đó text số/chữ
-                // nav chắc chắn là Pick (handle_nav ưu tiên trước game),
-                // còn nước đi game vẫn chạy nối tiếp giữ thứ tự.
+                // Chọn nhạc bằng số/next sau /scl chạy riêng để không chặn
+                // game; vẫn dùng semaphore chung và ACK sớm nếu tải/convert lâu.
+                let permit = match command_slots().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let router2 = router.clone();
+                        let bot2 = bot.clone();
+                        let panel2 = panel.clone();
+                        tokio::spawn(async move {
+                            let name = job
+                                .text_trim
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("music")
+                                .to_string();
+                            let message = format!(
+                                "⚠️ Bot đang xử lý tối đa {MAX_CONCURRENT_COMMANDS} yêu cầu cùng lúc. Yêu cầu nhạc chưa chạy; vui lòng chọn lại sau vài giây."
+                            );
+                            let reply = if job.is_group {
+                                let display_name = job
+                                    .sender_name
+                                    .as_deref()
+                                    .unwrap_or(&job.uid_from);
+                                tag_caller_reply(
+                                    Reply::Text(message),
+                                    &job.uid_from,
+                                    display_name,
+                                )
+                            } else {
+                                Reply::Text(format!("JOHNTRAN\n{message}"))
+                            };
+                            let started_ms =
+                                job.received.elapsed().as_secs_f64() * 1000.0;
+                            shared_metrics()
+                                .record_first_response_start(&name, started_ms);
+                            let (send_ok, _) =
+                                send_reply(&bot2, &panel2, &router2, &job, reply).await;
+                            if send_ok {
+                                shared_metrics().record_first_response(
+                                    &name,
+                                    job.received.elapsed().as_secs_f64() * 1000.0,
+                                );
+                            }
+                        });
+                        continue;
+                    }
+                };
                 let router2 = router.clone();
                 let bot2 = bot.clone();
                 let panel2 = panel.clone();
                 tokio::spawn(async move {
-                    // Tên để ghi first-response: từ đầu tiên của tin nav
-                    // (số/chữ như "1", "next").
+                    // Slot giữ tới khi handler + tải/convert + gửi xong.
+                    let _music_permit = permit;
                     let name = job
                         .text_trim
                         .split_whitespace()
                         .next()
                         .unwrap_or("")
                         .to_string();
-                    let reply = router2
-                        .handle_plain_message(
-                            &job.thread_id,
-                            job.is_group,
-                            &job.uid_from,
-                            &job.text_trim,
-                            &job.event_fields,
-                        )
-                        .await;
-                    // Gắn tag @tên người gọi như đường lệnh (chọn nhạc
-                    // bằng số/next/prev không prefix cũng là câu trả lời
-                    // của lệnh /scl — trước đây đi thẳng không tag).
+                    let handler_router = router2.clone();
+                    let thread_id = job.thread_id.clone();
+                    let is_group = job.is_group;
+                    let uid = job.uid_from.clone();
+                    let text = job.text_trim.clone();
+                    let fields = job.event_fields.clone();
+                    let mut handler_task = tokio::spawn(async move {
+                        handler_router
+                            .handle_plain_message(
+                                &thread_id,
+                                is_group,
+                                &uid,
+                                &text,
+                                &fields,
+                            )
+                            .await
+                    });
+                    let mut ack_attempted = false;
+                    let mut first_response_recorded = false;
+                    let reply = tokio::select! {
+                        result = &mut handler_task => {
+                            match result {
+                                Ok(reply) => reply,
+                                Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi chọn nhạc: {error}")),
+                            }
+                        }
+                        _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                            match race_handler_with_ack(
+                                &mut handler_task,
+                                &bot2,
+                                &job,
+                                "",
+                                &name,
+                                "chọn nhạc",
+                            )
+                            .await
+                            {
+                                HandlerAckRace::HandlerDone(reply) => reply,
+                                HandlerAckRace::AckAttempted { sent } => {
+                                    ack_attempted = true;
+                                    first_response_recorded = sent;
+                                    match handler_task.await {
+                                        Ok(reply) => reply,
+                                        Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi chọn nhạc: {error}")),
+                                    }
+                                }
+                            }
+                        }
+                    };
                     let reply = if job.is_group && !matches!(reply, Reply::None) {
                         let display_name = if let Some(ref name) = job.sender_name {
                             name.clone()
                         } else {
-                            router2.requester_name(&job.uid_from).await
+                            router2
+                                .cached_user_name(&job.uid_from)
+                                .await
+                                .unwrap_or_else(|| job.uid_from.clone())
                         };
                         tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
                         reply
                     };
-                    // First response của JS metrics: lệnh → bắt đầu gửi /
-                    // gửi xong reply đầu tiên (tính từ lúc nhận event).
-                    shared_metrics().record_first_response_start(
-                        &name,
-                        job.received.elapsed().as_secs_f64() * 1000.0,
+                    let had_reply = !matches!(reply, Reply::None);
+                    let send_started_ms =
+                        job.received.elapsed().as_secs_f64() * 1000.0;
+                    let mut send_future = Box::pin(
+                        send_reply(&bot2, &panel2, &router2, &job, reply),
                     );
-                    send_reply(&bot2, &panel2, &router2, &job, reply).await;
-                    shared_metrics().record_first_response(
-                        &name,
-                        job.received.elapsed().as_secs_f64() * 1000.0,
-                    );
+                    let (send_ok, _) = if !had_reply || ack_attempted {
+                        send_future.await
+                    } else {
+                        tokio::select! {
+                            result = &mut send_future => result,
+                            _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                                match race_send_with_ack(
+                                    &mut send_future,
+                                    &bot2,
+                                    &job,
+                                    "",
+                                    &name,
+                                )
+                                .await
+                                {
+                                    SendAckRace::ReplyDone { ok, ids } => (ok, ids),
+                                    SendAckRace::AckAttempted { sent } => {
+                                        ack_attempted = true;
+                                        first_response_recorded = sent;
+                                        send_future.await
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if had_reply && !first_response_recorded {
+                        shared_metrics()
+                            .record_first_response_start(&name, send_started_ms);
+                        if send_ok {
+                            shared_metrics().record_first_response(
+                                &name,
+                                job.received.elapsed().as_secs_f64() * 1000.0,
+                            );
+                        }
+                    }
                 });
             } else {
-                // Tin thường chạy nối tiếp trong worker: giữ thứ tự cho
-                // game (Caro/Nối Từ/Sâm/Tiến Lên) và điều hướng nhạc.
-                // Chặng "dispatch" như nhánh lệnh ở trên.
-                shared_metrics().record_listener_stage(
-                    "dispatch",
-                    job.received.elapsed().as_secs_f64() * 1000.0,
-                );
-                let reply = router
-                    .handle_plain_message(
-                        &job.thread_id,
-                        job.is_group,
-                        &job.uid_from,
-                        &job.text_trim,
-                        &job.event_fields,
-                    )
-                    .await;
-                // Lưới an toàn: prefix riêng/toàn cục vừa đổi → tin có
-                // prefix mới bị phân loại nhầm sang đường thường; thử lại
-                // đường lệnh khi text mở đầu bằng ký tự prefix.
-                let reply = if matches!(reply, Reply::None)
-                    && looks_like_prefixed(&job.text_trim)
-                {
-                    let reply = router
-                        .handle_command(
-                            &job.thread_id,
-                            job.is_group,
-                            &job.uid_from,
-                            &job.text_trim,
-                            &job.event_fields,
-                        )
-                        .await;
-                    if settings_changing_command(&job.text_trim, &prefix) {
-                        settings.invalidate(&job.thread_id);
+                // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận            } else {
+                // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận
+                // lệnh có prefix, không phải chờ game hoặc nav xử lý xong.
+                match plain_tx.try_send((job, prefix.clone())) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full((rejected, _)))
+                    | Err(mpsc::error::TrySendError::Closed((rejected, _))) => {
+                        tracing::warn!(
+                            target: "latency",
+                            thread = %rejected.thread_id,
+                            capacity = THREAD_PLAIN_QUEUE_CAPACITY,
+                            "plain-message queue full; reject newest job"
+                        );
+                        notify_queue_overload(&bot, rejected, THREAD_PLAIN_QUEUE_CAPACITY);
                     }
-                    reply
-                } else {
-                    reply
-                };
-                // Gắn tag @tên người gọi như đường lệnh (nước đi game
-                // bằng tin thường + lệnh đi qua lưới retry fallback cũng
-                // là câu trả lời của lệnh — trước đây đi thẳng không tag).
-                let reply = if job.is_group && !matches!(reply, Reply::None) {
-                    let display_name = if let Some(ref name) = job.sender_name {
-                        name.clone()
-                    } else {
-                        router.requester_name(&job.uid_from).await
-                    };
-                    tag_caller_reply(reply, &job.uid_from, &display_name)
-                } else {
-                    reply
-                };
-                let _ = send_reply(&bot, &panel, &router, &job, reply).await;
+                }
             }
         }
     });
@@ -1560,35 +2254,36 @@ fn spawn_thread_worker(
 }
 
 fn enqueue_on_thread<J>(
-    workers: &mut HashMap<String, mpsc::UnboundedSender<J>>,
+    workers: &mut HashMap<String, mpsc::Sender<J>>,
     thread_id: String,
     job: J,
-    spawn: impl Fn() -> mpsc::UnboundedSender<J>,
-) {
+    spawn: impl Fn() -> mpsc::Sender<J>,
+) -> Result<(), J> {
     let mut job = job;
     if let Some(sender) = workers.get(&thread_id) {
-        match sender.send(job) {
-            Ok(()) => return,
-            Err(error) => {
+        match sender.try_send(job) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(returned)) => return Err(returned),
+            Err(mpsc::error::TrySendError::Closed(returned)) => {
                 workers.remove(&thread_id);
-                job = error.0;
+                job = returned;
             }
         }
     }
 
     let sender = spawn();
-    if let Err(error) = sender.send(job) {
-        let replacement = spawn();
-        if replacement.send(error.0).is_ok() {
-            workers.insert(thread_id, replacement);
+    match sender.try_send(job) {
+        Ok(()) => {
+            workers.insert(thread_id, sender);
+            Ok(())
         }
-    } else {
-        workers.insert(thread_id, sender);
+        Err(mpsc::error::TrySendError::Full(returned))
+        | Err(mpsc::error::TrySendError::Closed(returned)) => Err(returned),
     }
 }
 
 fn enqueue_job(
-    workers: &mut HashMap<String, mpsc::UnboundedSender<Job>>,
+    workers: &mut HashMap<String, mpsc::Sender<Job>>,
     last_seen: &mut HashMap<String, Instant>,
     job: Job,
     router: &Arc<Router>,
@@ -1601,7 +2296,7 @@ fn enqueue_job(
     last_seen.insert(thread_id.clone(), Instant::now());
     let settings = settings.clone();
     let fallback_prefix = fallback_prefix.to_string();
-    enqueue_on_thread(workers, thread_id.clone(), job, || {
+    if let Err(rejected) = enqueue_on_thread(workers, thread_id.clone(), job, || {
         spawn_thread_worker(
             router.clone(),
             bot.clone(),
@@ -1610,13 +2305,21 @@ fn enqueue_job(
             settings.clone(),
             fallback_prefix.clone(),
         )
-    });
+    }) {
+        tracing::warn!(
+            target: "latency",
+            thread = %thread_id,
+            capacity = THREAD_QUEUE_CAPACITY,
+            "thread queue full; reject newest job"
+        );
+        notify_queue_overload(bot, rejected, THREAD_QUEUE_CAPACITY);
+    }
 }
 
 /// Dọn worker của nhóm đã im lặng quá hạn: xóa khỏi map (drop Sender →
 /// kênh đóng → task worker kết thúc sau khi xử lý hết job đang chờ).
 fn prune_idle_workers(
-    workers: &mut HashMap<String, mpsc::UnboundedSender<Job>>,
+    workers: &mut HashMap<String, mpsc::Sender<Job>>,
     last_seen: &mut HashMap<String, Instant>,
     now: Instant,
 ) -> usize {
@@ -2226,16 +2929,45 @@ async fn load_group_settings(
     thread_id: &str,
     global_prefix: &str,
 ) -> GroupSettings {
-    let data = router.thread_store.get_data(thread_id).await.ok();
-    let raw: Value = router
-        .thread_store
-        .store
-        .get(thread_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or(Value::Null);
+    // Một lần đọc duy nhất cho cả ThreadData và các key thô
+    // (auto_kick/autodown...). Seed cache dùng chung để router/lệnh
+    // phía sau không phải GET lại cùng record.
+    let (raw, data) = match router.thread_store.store.get(thread_id).await {
+        Ok(raw_text) => {
+            let raw = raw_text
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(Value::Null);
+            let data = match raw_text
+                .as_deref()
+                .map(serde_json::from_str::<store::ThreadData>)
+            {
+                Some(Ok(data)) => {
+                    store::threads::cache_data(
+                        &router.thread_store.store,
+                        thread_id,
+                        data.clone(),
+                    );
+                    data
+                }
+                // Record không tồn tại: ThreadStore::get_data vốn trả
+                // default và cache nó; JSON hỏng/parse lỗi thì không seed.
+                None => {
+                    let data = store::ThreadData::default();
+                    store::threads::cache_data(
+                        &router.thread_store.store,
+                        thread_id,
+                        data.clone(),
+                    );
+                    data
+                }
+                Some(Err(_)) => store::ThreadData::default(),
+            };
+            (raw, Some(data))
+        }
+        // GET lỗi: giữ fail behavior cũ và tuyệt đối không cache default.
+        Err(_) => (Value::Null, None),
+    };
     let mut settings = GroupSettings::default();
     settings.prefix = global_prefix.to_string();
     if let Some(d) = data.as_ref() {
@@ -2271,6 +3003,9 @@ async fn load_group_settings(
 
 struct SettingsCache {
     map: Mutex<HashMap<String, (GroupSettings, Instant)>>,
+    /// Một loader cho mỗi nhóm: burst đầu tiên không phát nhiều GET trùng
+    /// lên JSON/Supabase khi tất cả event cùng gặp cache miss.
+    load_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     global_prefix: String,
 }
 
@@ -2278,6 +3013,7 @@ impl SettingsCache {
     fn new(global_prefix: String) -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
+            load_locks: Mutex::new(HashMap::new()),
             global_prefix,
         }
     }
@@ -2291,6 +3027,31 @@ impl SettingsCache {
                 }
             }
         }
+
+        // Coalesce các lần cache miss cùng nhóm; nhóm khác vẫn nạp song song.
+        let load_lock = {
+            let mut locks = self.load_locks.lock().unwrap();
+            if locks.len() > 4096 {
+                // Bỏ lock không còn waiter/holder để map không tăng vô hạn.
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
+            locks
+                .entry(thread_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _load_guard = load_lock.lock().await;
+
+        // Double-check sau khi lấy lock: event trước có thể vừa nạp xong.
+        {
+            let map = self.map.lock().unwrap();
+            if let Some((s, at)) = map.get(thread_id) {
+                if at.elapsed() < SETTINGS_TTL {
+                    return s.clone();
+                }
+            }
+        }
+
         let fresh = load_group_settings(router, thread_id, &self.global_prefix).await;
         self.map
             .lock()
@@ -2358,6 +3119,11 @@ struct AntiRuntimeInner {
     /// Kết quả get_group_info đã bóc gridInfoMap (cache để khỏi gọi lại
     /// mỗi tin: dùng chung cho role bot + kiểm tra QTV nhóm).
     group_info: HashMap<String, (Value, Instant)>,
+    /// Cache miss/lỗi ngắn hạn và single-flight khi nhiều pipeline cùng cần role.
+    group_info_misses: HashMap<String, Instant>,
+    group_info_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Single-flight nạp anti_state: tránh nhiều event cùng đọc rồi ghi đè snapshot cũ.
+    anti_state_load_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Khóa tuần tự theo nhóm cho autokick (tương đương `runThreadQueue`
     /// của JS): 2 tin vi phạm liên tiếp trong 1 nhóm phải đọc violations
     /// nối tiếp nhau, không cùng đọc map cũ rồi cùng cảnh cáo lần 1/3.
@@ -2381,6 +3147,9 @@ impl AntiRuntime {
                 recall: anti::IntentionalRecall::default(),
                 roles: HashMap::new(),
                 group_info: HashMap::new(),
+                group_info_misses: HashMap::new(),
+                group_info_locks: HashMap::new(),
+                anti_state_load_locks: HashMap::new(),
                 autokick_locks: HashMap::new(),
             }),
             badwords: anti::handle::load_badwords_file("assets/spam/badwords.txt"),
@@ -2446,6 +3215,25 @@ impl AntiRuntime {
 /// Nạp state Anti của nhóm từ store vào bộ nhớ (lần đầu gặp nhóm).
 /// Key store `anti_state:<thread_id>` (xem anti::state).
 async fn ensure_anti_state(rt: &AntiRuntime, router: &Router, thread_id: &str) {
+    let load_lock = {
+        let mut guard = rt.inner.lock().await;
+        if guard.states.contains_key(thread_id) {
+            return;
+        }
+        if guard.anti_state_load_locks.len() > 4096 {
+            guard
+                .anti_state_load_locks
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        guard
+            .anti_state_load_locks
+            .entry(thread_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _load_guard = load_lock.lock().await;
+
+    // Double-check sau lock: event khác có thể đã nạp state trong lúc chờ.
     if rt.inner.lock().await.states.contains_key(thread_id) {
         return;
     }
@@ -2455,14 +3243,13 @@ async fn ensure_anti_state(rt: &AntiRuntime, router: &Router, thread_id: &str) {
         .get(&anti::anti_state_key(thread_id))
         .await
     {
-        Ok(Some(s)) => anti::from_json_str(&s),
+        Ok(Some(value)) => anti::from_json_str(&value),
         _ => anti::AntiState::default(),
     };
-    rt.inner
-        .lock()
-        .await
-        .states
-        .insert(thread_id.to_string(), loaded);
+    let mut guard = rt.inner.lock().await;
+    // Entry chỉ có thể được thêm trong task này hoặc qua nạp song song;
+    // không ghi đè state đã có bất kể thứ tự hoàn tất request.
+    guard.states.entry(thread_id.to_string()).or_insert(loaded);
 }
 
 async fn save_anti_state(
@@ -2580,32 +3367,82 @@ async fn cached_group_info(
     bot: &ZaloBot,
     thread_id: &str,
 ) -> Option<Value> {
-    {
-        let guard = rt.inner.lock().await;
-        if let Some((v, at)) = guard.group_info.get(thread_id) {
+    // Cache hit/miss nhanh và lấy single-flight lock theo nhóm. Nhóm khác
+    // vẫn fetch song song, Anti + autokick cùng nhóm chỉ tạo một request.
+    let load_lock = {
+        let mut guard = rt.inner.lock().await;
+        if let Some((value, at)) = guard.group_info.get(thread_id) {
             if at.elapsed() < GROUP_INFO_TTL {
-                return Some(v.clone());
+                return Some(value.clone());
             }
         }
+        if guard
+            .group_info_misses
+            .get(thread_id)
+            .is_some_and(|at| at.elapsed() < GROUP_INFO_MISS_TTL)
+        {
+            return None;
+        }
+        if guard.group_info_locks.len() > 4096 {
+            guard
+                .group_info_locks
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        if guard.group_info_misses.len() > 4096 {
+            guard
+                .group_info_misses
+                .retain(|_, at| at.elapsed() < GROUP_INFO_MISS_TTL);
+        }
+        guard
+            .group_info_locks
+            .entry(thread_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _load_guard = load_lock.lock().await;
+
+    // Double-check sau khi lấy khóa: pipeline khác có thể vừa nạp xong.
+    {
+        let guard = rt.inner.lock().await;
+        if let Some((value, at)) = guard.group_info.get(thread_id) {
+            if at.elapsed() < GROUP_INFO_TTL {
+                return Some(value.clone());
+            }
+        }
+        if guard
+            .group_info_misses
+            .get(thread_id)
+            .is_some_and(|at| at.elapsed() < GROUP_INFO_MISS_TTL)
+        {
+            return None;
+        }
     }
+
     let info = match bot.get_group_info(vec![thread_id.to_string()]).await {
-        Ok(v) => group_info_of(&v, thread_id),
-        Err(e) => {
-            // Lỗi fetch: log to + KHÔNG cache (caller cũng không cache
-            // role Unknown — tránh anti chết 5 phút sau 1 lần lỗi mạng).
-            tracing::warn!(target: "anti", group = %thread_id, error = %e, "get_group_info lỗi — không cache, lần sau thử lại");
+        Ok(value) => group_info_of(&value, thread_id),
+        Err(error) => {
+            tracing::warn!(
+                target: "anti",
+                group = %thread_id,
+                error = %error,
+                "get_group_info lỗi — cooldown ngắn, không kick khi chưa xác minh role"
+            );
             None
         }
     };
     let mut guard = rt.inner.lock().await;
     match &info {
-        Some(v) => {
+        Some(value) => {
             guard
                 .group_info
-                .insert(thread_id.to_string(), (v.clone(), Instant::now()));
+                .insert(thread_id.to_string(), (value.clone(), Instant::now()));
+            guard.group_info_misses.remove(thread_id);
         }
         None => {
             guard.group_info.remove(thread_id);
+            guard
+                .group_info_misses
+                .insert(thread_id.to_string(), Instant::now());
         }
     }
     info
@@ -4188,7 +5025,17 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     // `TopchatHistorySync`): sống qua reconnect, reset khi sang ngày
     // mới — dùng chung cho mọi task ingestion `old_messages`.
     let topchat_history_sync = Arc::new(Mutex::new(TopchatHistorySync::default()));
-    let mut workers: HashMap<String, mpsc::UnboundedSender<Job>> = HashMap::new();
+    // Ghi terminal + file log trên một worker blocking để giữ thứ tự
+    // nhưng không đưa disk/stdout I/O vào đường nhận event.
+    let (chat_log_tx, mut chat_log_rx) =
+        mpsc::channel::<(String, String)>(CHAT_LOG_QUEUE_CAPACITY);
+    tokio::task::spawn_blocking(move || {
+        while let Some((colored, plain)) = chat_log_rx.blocking_recv() {
+            println!("{colored}");
+            commands::daily_log::append_daily_log(&plain);
+        }
+    });
+    let mut workers: HashMap<String, mpsc::Sender<Job>> = HashMap::new();
     let mut last_seen: HashMap<String, Instant> = HashMap::new();
     let settings = Arc::new(SettingsCache::new(cfg.prefix.clone()));
     // Panel toggle anti/bot ghi thẳng store nên phải xóa cache thiết
@@ -4824,8 +5671,15 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         &frame,
                                         frame_border_color(canvas::theme::render_seed()),
                                     );
-                                    println!("{colored}");
-                                    commands::daily_log::append_daily_log(&frame);
+                                    // Không chờ terminal/file log; queue đầy chỉ
+                                    // bỏ bản ghi log, tuyệt đối không chặn/mất lệnh.
+                                    if chat_log_tx.try_send((colored, frame)).is_err() {
+                                        tracing::debug!(
+                                            target: "latency",
+                                            capacity = CHAT_LOG_QUEUE_CAPACITY,
+                                            "chat log queue full/closed; drop log frame"
+                                        );
+                                    }
                                 }
                                 // Bỏ qua chat riêng nếu tắt.
                                 if !is_group && !cfg.allow_private_command {
@@ -4882,89 +5736,83 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                             }
                                             if gs.auto_kick.enabled {
                                                 // Lọc nhanh bằng config cache: chỉ tin
-                                                // khớp từ cấm mới đi tiếp (đúng thứ
-                                                // tự JS — get_group_info chỉ gọi
-                                                // SAU khi khớp, tránh gọi cho mọi tin).
+                                                // khớp từ cấm mới spawn pipeline (đúng
+                                                // thứ tự JS). Không gọi get_group_info
+                                                // trong vòng nhận event.
                                                 let action = autokick_event_action(
                                                     &gs.auto_kick,
                                                     &uid_from,
                                                     &text_trim,
                                                 );
-                                                if !matches!(action, AutoKickEventAction::NoAction)
-                                                {
-                                                    // Miễn trừ (JS handleEvent
-                                                    // autokick.js:133-203): bỏ qua
-                                                    // tin của chính bot, admin/support
-                                                    // bot, QTV nhóm. Không xác minh
-                                                    // được QTV thì theo JS (`!== false`)
-                                                    // cũng bỏ qua — thà bỏ lọt 1 tin vi
-                                                    // phạm còn hơn kick nhầm QTV/admin.
-                                                    let privileged =
+                                                if !matches!(action, AutoKickEventAction::NoAction) {
+                                                    let router2 = router.clone();
+                                                    let bot2 = bot.clone();
+                                                    let tid2 = thread_id.clone();
+                                                    let uid2 = uid_from.clone();
+                                                    let name2 = display_name_of(raw, &uid_from);
+                                                    let text2 = text_trim.clone();
+                                                    let prefix2 = gs.prefix.clone();
+                                                    let rt2 = anti_rt.clone();
+                                                    let is_self2 = is_self;
+                                                    let privileged2 =
                                                         is_privileged_uid(&cfg, &uid_from);
-                                                    let group_admin = if is_self || privileged {
-                                                        // Đã miễn trừ, khỏi gọi
-                                                        // get_group_info.
-                                                        None
-                                                    } else {
-                                                        group_admin_state_of(
-                                                            cached_group_info(
-                                                                &anti_rt, &bot, &thread_id,
-                                                            )
-                                                            .await
-                                                            .as_ref(),
-                                                            &uid_from,
+                                                    tokio::spawn(async move {
+                                                        // Tuần tự theo thread: giữ lock xuyên
+                                                        // suốt refresh config → xác minh role
+                                                        // → warn/kick → lưu. Mọi API group
+                                                        // chạy trong task này, không chặn ingest.
+                                                        let lock = rt2.autokick_lock(&tid2).await;
+                                                        let _guard = lock.lock().await;
+                                                        let fresh = load_group_settings(
+                                                            &router2, &tid2, &prefix2,
                                                         )
-                                                    };
-                                                    if autokick_should_process(
-                                                        is_self,
-                                                        privileged,
-                                                        group_admin,
-                                                        &action,
-                                                    ) {
-                                                        let router2 = router.clone();
-                                                        let bot2 = bot.clone();
-                                                        let tid2 = thread_id.clone();
-                                                        let uid2 = uid_from.clone();
-                                                        let name2 =
-                                                            display_name_of(raw, &uid_from);
-                                                        let text2 = text_trim.clone();
-                                                        let prefix2 = gs.prefix.clone();
-                                                        let rt2 = anti_rt.clone();
-                                                        tokio::spawn(async move {
-                                                            // Tuần tự theo thread (tương
-                                                            // đương runThreadQueue của JS):
-                                                            // khóa giữ xuyên suốt đọc-lại-
-                                                            // config → quyết định → warn/kick
-                                                            // → lưu, để 2 tin vi phạm liên
-                                                            // tiếp không cùng đọc map
-                                                            // violations cũ rồi cùng cảnh
-                                                            // cáo lần 1/3.
-                                                            let lock =
-                                                                rt2.autokick_lock(&tid2).await;
-                                                            let _guard = lock.lock().await;
-                                                            let fresh =
-                                                                load_group_settings(
-                                                                    &router2, &tid2, &prefix2,
-                                                                )
-                                                                .await;
-                                                            let fresh_action =
-                                                                autokick_event_action(
-                                                                    &fresh.auto_kick,
+                                                        .await;
+                                                        let fresh_action = autokick_event_action(
+                                                            &fresh.auto_kick,
+                                                            &uid2,
+                                                            &text2,
+                                                        );
+                                                        if matches!(
+                                                            fresh_action,
+                                                            AutoKickEventAction::NoAction
+                                                        ) {
+                                                            return;
+                                                        }
+                                                        // Role QTV được xác minh trong
+                                                        // consumer nền; lỗi/miss giữ
+                                                        // fail-closed để không kick nhầm.
+                                                        let group_admin =
+                                                            if is_self2 || privileged2 {
+                                                                None
+                                                            } else {
+                                                                group_admin_state_of(
+                                                                    cached_group_info(
+                                                                        &rt2, &bot2, &tid2,
+                                                                    )
+                                                                    .await
+                                                                    .as_ref(),
                                                                     &uid2,
-                                                                    &text2,
-                                                                );
-                                                            run_autokick(
-                                                                &router2,
-                                                                &bot2,
-                                                                &tid2,
-                                                                &uid2,
-                                                                &name2,
-                                                                fresh.auto_kick,
-                                                                fresh_action,
-                                                            )
-                                                            .await;
-                                                        });
-                                                    }
+                                                                )
+                                                            };
+                                                        if !autokick_should_process(
+                                                            is_self2,
+                                                            privileged2,
+                                                            group_admin,
+                                                            &fresh_action,
+                                                        ) {
+                                                            return;
+                                                        }
+                                                        run_autokick(
+                                                            &router2,
+                                                            &bot2,
+                                                            &tid2,
+                                                            &uid2,
+                                                            &name2,
+                                                            fresh.auto_kick,
+                                                            fresh_action,
+                                                        )
+                                                        .await;
+                                                    });
                                                 }
                                             }
                                         }
@@ -5367,6 +6215,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thread_queue_rejects_new_job_when_full() {
+        let mut workers = HashMap::new();
+        let (tx, mut rx) = mpsc::channel::<&'static str>(1);
+        tx.try_send("already-queued").unwrap();
+        workers.insert("group-a".to_string(), tx);
+
+        let result = enqueue_on_thread(
+            &mut workers,
+            "group-a".to_string(),
+            "new-job",
+            || panic!("queue đã tồn tại, không được tạo worker khác"),
+        );
+        assert_eq!(result, Err("new-job"));
+        assert_eq!(rx.recv().await, Some("already-queued"));
+
+        let accepted = enqueue_on_thread(
+            &mut workers,
+            "group-a".to_string(),
+            "after-drain",
+            || panic!("phải dùng worker cũ"),
+        );
+        assert_eq!(accepted, Ok(()));
+        assert_eq!(rx.recv().await, Some("after-drain"));
+    }
+
+    #[tokio::test]
     async fn thread_workers_preserve_order_without_blocking_other_threads() {
         let mut workers = HashMap::new();
         let completed = Arc::new(Mutex::new(Vec::new()));
@@ -5378,7 +6252,7 @@ mod tests {
         let spawn = {
             let completed = completed.clone();
             move || {
-                let (tx, mut rx) = mpsc::unbounded_channel::<TestJob>();
+                let (tx, mut rx) = mpsc::channel::<TestJob>(THREAD_QUEUE_CAPACITY);
                 let completed = completed.clone();
                 tokio::spawn(async move {
                     while let Some(job) = rx.recv().await {
@@ -5410,7 +6284,8 @@ mod tests {
                 done: None,
             },
             &spawn,
-        );
+        )
+        .unwrap_or_else(|_| panic!("queue group-a còn chỗ"));
         enqueue_on_thread(
             &mut workers,
             "group-a".to_string(),
@@ -5422,7 +6297,8 @@ mod tests {
                 done: Some(a_last_done),
             },
             &spawn,
-        );
+        )
+        .unwrap_or_else(|_| panic!("queue group-a còn chỗ"));
         enqueue_on_thread(
             &mut workers,
             "group-b".to_string(),
@@ -5434,7 +6310,8 @@ mod tests {
                 done: Some(b_done),
             },
             &spawn,
-        );
+        )
+        .unwrap_or_else(|_| panic!("queue group-b còn chỗ"));
 
         tokio::time::timeout(Duration::from_secs(2), a_started_rx)
             .await
@@ -5897,6 +6774,24 @@ mod tests {
     }
 
     #[test]
+    fn processing_ack_dung_mention_utf16_va_johntran() {
+        let (text, mentions) =
+            build_processing_ack(true, "uid-1", Some("Quang 😎"), "stk");
+        let tag = "@Quang 😎";
+        assert!(text.starts_with("@Quang 😎\nJOHNTRAN\n"));
+        assert!(text.contains("Đang xử lý lệnh /stk"));
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].uid, "uid-1");
+        assert_eq!(mentions[0].pos, 0);
+        assert_eq!(mentions[0].len, tag.encode_utf16().count() as i64);
+
+        let (private_text, private_mentions) =
+            build_processing_ack(false, "uid-1", Some("Quang"), "menu");
+        assert!(private_text.starts_with("JOHNTRAN\n"));
+        assert!(private_mentions.is_empty());
+    }
+
+    #[test]
     fn final_reaction_khong_tha_khi_khong_co_reply() {
         // Regression: bot OFF trả Reply::None nhưng send_reply trả
         // (true, None) nên reaction cuối thành ✅. Cổng phải dựa vào
@@ -5910,5 +6805,3 @@ mod tests {
         assert_eq!(final_reaction(true, false, true), Some("😢"));
     }
 }
-
-

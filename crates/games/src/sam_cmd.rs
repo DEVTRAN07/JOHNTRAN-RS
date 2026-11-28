@@ -1475,7 +1475,10 @@ mod tests {
         assert_eq!(hand["view"], "hand");
         assert_eq!(hand["hand"].as_array().unwrap().len(), 10);
         assert_eq!(hand["isTurn"], true);
-        assert_eq!(hand["hand"][0]["suit"].as_str().unwrap().len(), 1);
+        assert!(matches!(
+            hand["hand"][0]["suit"].as_str(),
+            Some("b" | "ch" | "r" | "c")
+        ));
         assert!(hand["hand"][0]["rank"].as_u64().unwrap() >= 3);
     }
 

@@ -2516,6 +2516,18 @@ mod tests {
         }
     }
 
+    /// Lấy caption từ text hoặc card; dùng cho game đã render Canvas.
+    fn reply_caption(reply: CmdReply) -> String {
+        match reply {
+            CmdReply::Text(text)
+            | CmdReply::Attachment { text, .. }
+            | CmdReply::AttachmentWithMentions { text, .. }
+            | CmdReply::AttachmentRecall { text, .. }
+            | CmdReply::Voice { text, .. } => text,
+            CmdReply::None => panic!("mong đợi reply có caption, nhận None"),
+        }
+    }
+
     /// Tên loại reply để ghi vào panic (CmdReply không derive Debug).
     fn cmd_reply_kind(reply: &CmdReply) -> &'static str {
         match reply {
@@ -2575,10 +2587,10 @@ mod tests {
             Box::leak(format!("/tmp/fun-110-caro-off-store-{}.json", std::process::id()).into_boxed_str());
         // Mở ván solo rồi tắt: phải trả lại bàn cờ "CARO ĐÃ HỦY".
         let ctx = ctx_for_test_full(thread, "u1", vec!["solo".to_string()], false, store_path, "");
-        let t = reply_text(caro(&ctx).await);
+        let t = reply_caption(caro(&ctx).await);
         assert!(t.contains("BẮT ĐẦU CARO SOLO"), "{t}");
         let ctx = ctx_for_test_full(thread, "u1", vec!["off".to_string()], true, store_path, "");
-        let t = reply_text(caro(&ctx).await);
+        let t = reply_caption(caro(&ctx).await);
         assert!(t.contains("⚔️ CARO ĐÃ HỦY"), "{t}");
         assert!(t.contains("🚫 Admin đã tắt Game Caro"), "{t}");
         let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
@@ -2593,11 +2605,11 @@ mod tests {
         // u1 (tên An) mở phòng pvp, u2 (tên Bình) join: câu báo phải
         // hiện tên Bình, không hiện UID u2.
         let ctx = ctx_for_test_full(thread, "u1", vec!["pvp".to_string()], false, store_path, "An");
-        let t = reply_text(caro(&ctx).await);
+        let t = reply_caption(caro(&ctx).await);
         assert!(t.contains("An"), "chủ phòng phải hiện tên An: {t}");
         assert!(!t.contains("u1"), "không được hiện UID chủ phòng: {t}");
         let ctx = ctx_for_test_full(thread, "u2", vec!["join".to_string()], false, store_path, "Bình");
-        let t = reply_text(caro(&ctx).await);
+        let t = reply_caption(caro(&ctx).await);
         assert!(t.contains("Bình"), "người join phải hiện tên Bình: {t}");
         assert!(!t.contains("u2"), "không được hiện UID người join: {t}");
     }
