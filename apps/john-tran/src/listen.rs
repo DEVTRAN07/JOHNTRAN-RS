@@ -1624,6 +1624,7 @@ fn spawn_thread_worker(
                     // trong lúc xử lý; nếu handler nhanh nhưng gửi card/file chậm
                     // thì ACK ở giai đoạn gửi bên dưới.
                     let mut ack_attempted = false;
+                    let mut first_response_recorded = false;
                     let reply = tokio::select! {
                         result = &mut command_task => {
                             match result {
@@ -1639,7 +1640,17 @@ fn spawn_thread_worker(
                                 }
                             } else {
                                 ack_attempted = true;
-                                let _ = send_processing_ack(&bot2, &job, &name).await;
+                                let ack_started_ms =
+                                    job.received.elapsed().as_secs_f64() * 1000.0;
+                                if send_processing_ack(&bot2, &job, &name).await {
+                                    shared_metrics()
+                                        .record_first_response_start(&name, ack_started_ms);
+                                    shared_metrics().record_first_response(
+                                        &name,
+                                        job.received.elapsed().as_secs_f64() * 1000.0,
+                                    );
+                                    first_response_recorded = true;
+                                }
                                 match command_task.await {
                                     Ok(reply) => reply,
                                     Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
@@ -1702,6 +1713,8 @@ fn spawn_thread_worker(
                     let had_reply = !matches!(reply, Reply::None);
                     let mut send_future =
                         Box::pin(send_reply(&bot2, &panel2, &router2, &job, reply));
+                    let send_started_ms =
+                        job.received.elapsed().as_secs_f64() * 1000.0;
                     let (send_ok, sent_ids) = if !had_reply || ack_attempted {
                         send_future.await
                     } else {
@@ -1709,11 +1722,31 @@ fn spawn_thread_worker(
                             result = &mut send_future => result,
                             _ = tokio::time::sleep(FAST_ACK_DELAY) => {
                                 ack_attempted = true;
-                                let _ = send_processing_ack(&bot2, &job, &name).await;
+                                let ack_started_ms =
+                                    job.received.elapsed().as_secs_f64() * 1000.0;
+                                if send_processing_ack(&bot2, &job, &name).await {
+                                    shared_metrics()
+                                        .record_first_response_start(&name, ack_started_ms);
+                                    shared_metrics().record_first_response(
+                                        &name,
+                                        job.received.elapsed().as_secs_f64() * 1000.0,
+                                    );
+                                    first_response_recorded = true;
+                                }
                                 send_future.await
                             }
                         }
                     };
+                    if had_reply && !first_response_recorded {
+                        shared_metrics()
+                            .record_first_response_start(&name, send_started_ms);
+                        if send_ok {
+                            shared_metrics().record_first_response(
+                                &name,
+                                job.received.elapsed().as_secs_f64() * 1000.0,
+                            );
+                        }
+                    }
                     let armed_recall = if let Some((mid, cid)) = sent_ids {
                         if let Some(secs) = recall_override {
                             if secs > 0 && mid > 0 && cid > 0 {
