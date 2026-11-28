@@ -219,6 +219,9 @@ fn value_to_string(v: &Value) -> Option<String> {
 struct Job {
     thread_id: String,
     is_group: bool,
+    /// Snapshot bot_enabled từ SettingsCache lúc ingest, tránh store lookup
+    /// lần nữa khi Job chờ trong FIFO game.
+    bot_enabled: bool,
     uid_from: String,
     sender_name: Option<String>,
     text_trim: String,
@@ -2262,9 +2265,9 @@ fn spawn_thread_worker(
                 // của một ván active, ACK ngay tại queue. Chat thường không
                 // bị ACK nhầm; việc xử lý game vẫn giữ một consumer tuần tự.
                 if job.is_group
+                    && job.bot_enabled
                     && plain_busy.load(Ordering::Acquire)
                     && plain_tx.capacity() > 0
-                    && settings.get(&router, &job.thread_id).await.bot_enabled
                     && router.is_active_game_message(
                         &job.thread_id,
                         &job.uid_from,
@@ -5909,6 +5912,10 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     Job {
                                         thread_id,
                                         is_group,
+                                        bot_enabled: group_settings
+                                            .as_ref()
+                                            .map(|gs| gs.bot_enabled)
+                                            .unwrap_or(false),
                                         uid_from,
                                         sender_name,
                                         text_trim,
