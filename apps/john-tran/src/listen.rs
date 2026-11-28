@@ -136,14 +136,14 @@ fn should_notify_queue_overload(thread_id: &str, now: Instant) -> bool {
 
 /// Báo rõ Job bị từ chối khi queue đã đầy. Có throttle theo nhóm để
 /// flood không tạo hàng nghìn tác vụ gửi cảnh báo.
-fn notify_queue_overload(bot: &Arc<ZaloBot>, job: Job) {
+fn notify_queue_overload(bot: &Arc<ZaloBot>, job: Job, capacity: usize) {
     if !should_notify_queue_overload(&job.thread_id, Instant::now()) {
         return;
     }
     let bot = bot.clone();
     tokio::spawn(async move {
         let body = format!(
-            "⚠️ Hàng đợi nhóm đang đầy ({THREAD_QUEUE_CAPACITY} tin chờ). Tin nhắn này chưa được xử lý; vui lòng gửi lại sau."
+            "⚠️ Hàng đợi nhóm đang đầy ({capacity} tin chờ). Tin nhắn này chưa được xử lý; vui lòng gửi lại sau."
         );
         let (message, mentions) = if job.is_group {
             let name = job
@@ -1877,7 +1877,7 @@ fn spawn_thread_worker(
                             capacity = THREAD_PLAIN_QUEUE_CAPACITY,
                             "plain-message queue full; reject newest job"
                         );
-                        notify_queue_overload(&bot, rejected);
+                        notify_queue_overload(&bot, rejected, THREAD_PLAIN_QUEUE_CAPACITY);
                     }
                 }
             }
@@ -1945,7 +1945,7 @@ fn enqueue_job(
             capacity = THREAD_QUEUE_CAPACITY,
             "thread queue full; reject newest job"
         );
-        notify_queue_overload(bot, rejected);
+        notify_queue_overload(bot, rejected, THREAD_QUEUE_CAPACITY);
     }
 }
 
