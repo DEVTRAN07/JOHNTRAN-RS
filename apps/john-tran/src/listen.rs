@@ -1464,7 +1464,7 @@ async fn process_plain_job(
         let display_name = if let Some(ref name) = job.sender_name {
             name.clone()
         } else {
-            router.requester_name(&job.uid_from).await
+            router.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
         };
         tag_caller_reply(reply, &job.uid_from, &display_name)
     } else {
@@ -1771,7 +1771,7 @@ fn spawn_thread_worker(
                         let display_name = if let Some(ref name) = job.sender_name {
                             name.clone()
                         } else {
-                            router2.requester_name(&job.uid_from).await
+                            router2.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
                         };
                         tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
@@ -1911,7 +1911,7 @@ fn spawn_thread_worker(
                         let display_name = if let Some(ref name) = job.sender_name {
                             name.clone()
                         } else {
-                            router2.requester_name(&job.uid_from).await
+                            router2.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
                         };
                         tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
