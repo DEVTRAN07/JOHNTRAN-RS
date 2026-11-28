@@ -29,7 +29,8 @@
 
 use crate::{DashMap, StoreError};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub const TABLES: [&str; 4] = ["bot_threads", "bot_users", "bot_metrics", "bot_stats"];
@@ -125,6 +126,9 @@ pub struct SupabaseClient {
     key: String,
     client: reqwest::Client,
     mirror: DashMap<String, String>,
+    /// Bảng đã sync thành công (hoặc xác nhận không tồn tại). Key vắng mặt
+    /// ở bảng này là None từ mirror, không cần HTTP GET lặp lại mỗi lần.
+    loaded_tables: Mutex<HashSet<String>>,
 }
 
 impl SupabaseClient {
@@ -135,6 +139,7 @@ impl SupabaseClient {
             key: key.to_string(),
             client: reqwest::Client::new(),
             mirror: DashMap::new(),
+            loaded_tables: Mutex::new(HashSet::new()),
         }
     }
 
@@ -166,14 +171,22 @@ impl SupabaseClient {
                 Ok(rows) => {
                     any_success = true;
                     for (id, data) in rows {
-                        self.mirror
-                            .insert(id, decode_value(&data));
+                        self.mirror.insert(id, decode_value(&data));
                     }
+                    self.loaded_tables
+                        .lock()
+                        .unwrap()
+                        .insert(table.to_string());
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    // Bảng thiếu không phải lỗi sync — bỏ qua như bản JS.
+                    // Bảng thiếu là trạng thái đã biết: các key của bảng này
+                    // trả None từ cache, không gọi GET 404 lặp trên từng event.
                     if msg.contains("missing-table") {
+                        self.loaded_tables
+                            .lock()
+                            .unwrap()
+                            .insert(table.to_string());
                         continue;
                     }
                     if first_error.is_none() {
@@ -245,6 +258,12 @@ impl SupabaseClient {
             return Ok(Some(v));
         }
         let table = table_for_key(key);
+        // sync() đã tải trọn bảng này (hoặc xác nhận bảng không có):
+        // key không ở mirror là chưa tồn tại tại snapshot, trả None ngay.
+        // Bảng sync lỗi không được đánh dấu nên vẫn fallback HTTP GET.
+        if self.loaded_tables.lock().unwrap().contains(table) {
+            return Ok(None);
+        }
         let url = format!(
             "{}?id=eq.{}&select=id,data",
             self.rest_url(table),
@@ -372,6 +391,28 @@ mod tests {
         assert_eq!(table_for_key("support:123"), "bot_users");
         assert_eq!(table_for_key("BotStats:foo"), "bot_stats");
         assert_eq!(table_for_key("123456789"), "bot_threads");
+    }
+
+    #[tokio::test]
+    async fn missing_key_in_synced_table_is_a_local_cache_miss() {
+        // Không cần Supabase server: bảng đã được sync nhưng key chưa có
+        // phải trả None ngay, không gọi HTTP GET tới host không tồn tại.
+        let client = SupabaseClient::new("http://127.0.0.1:1", "test-key");
+        client
+            .loaded_tables
+            .lock()
+            .unwrap()
+            .insert("bot_threads".to_string());
+        assert_eq!(client.get("new-group-id").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn unsynced_table_still_uses_remote_fallback() {
+        // Khi sync chưa xác nhận bảng, get vẫn thử remote và trả lỗi mạng
+        // thật thay vì giả định key không tồn tại.
+        let client = SupabaseClient::new("http://127.0.0.1:1", "test-key");
+        let result = client.get("new-group-id").await;
+        assert!(result.is_err());
     }
 
     #[test]
