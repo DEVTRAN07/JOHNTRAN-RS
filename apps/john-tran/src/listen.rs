@@ -1775,7 +1775,7 @@ fn spawn_thread_worker(
         tokio::spawn(async move {
             let _worker_metrics_guard = plain_worker_metrics_guard;
             while let Some((job, job_prefix)) = plain_rx.recv().await {
-                shared_metrics().runtime_job_dequeued();
+                shared_metrics().runtime_plain_job_dequeued();
                 plain_busy_worker.store(true, Ordering::Release);
                 process_plain_job(
                     &plain_router,
@@ -1792,7 +1792,7 @@ fn spawn_thread_worker(
 
         let _worker_metrics_guard = worker_metrics_guard;
         while let Some(mut job) = rx.recv().await {
-            shared_metrics().runtime_job_dequeued();
+            shared_metrics().runtime_command_job_dequeued();
             // Ghi dấu lúc lấy ra khỏi hàng đợi (log latency tách queue_ms).
             job.dequeued_at = Instant::now();
             if prefix_loaded_at.elapsed() > SETTINGS_TTL {
@@ -2326,12 +2326,12 @@ fn spawn_thread_worker(
                 }
                 // Đưa tin thường vào FIFO riêng; worker chính tiếp tục nhận
                 // lệnh có prefix, không phải chờ game hoặc nav xử lý xong.
-                shared_metrics().runtime_job_enqueued();
+                shared_metrics().runtime_plain_job_enqueued();
                 match plain_tx.try_send((job, prefix.clone())) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full((rejected, _)))
                     | Err(mpsc::error::TrySendError::Closed((rejected, _))) => {
-                        shared_metrics().runtime_job_dequeued();
+                        shared_metrics().runtime_plain_job_dequeued();
                         tracing::warn!(
                             target: "latency",
                             thread = %rejected.thread_id,
@@ -2392,7 +2392,7 @@ fn enqueue_job(
     let fallback_prefix = fallback_prefix.to_string();
     // Tăng trước try_send để receiver có thể dequeue ngay mà bộ đếm
     // không bị âm; nhánh Full/Closed bên dưới hoàn lại đúng một đơn vị.
-    shared_metrics().runtime_job_enqueued();
+    shared_metrics().runtime_command_job_enqueued();
     if let Err(rejected) = enqueue_on_thread(workers, thread_id.clone(), job, || {
         spawn_thread_worker(
             router.clone(),
@@ -2403,7 +2403,7 @@ fn enqueue_job(
             fallback_prefix.clone(),
         )
     }) {
-        shared_metrics().runtime_job_dequeued();
+        shared_metrics().runtime_command_job_dequeued();
         tracing::warn!(
             target: "latency",
             thread = %thread_id,
