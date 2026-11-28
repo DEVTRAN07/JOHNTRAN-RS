@@ -1487,10 +1487,17 @@ pub fn build_jobs_snapshot_with(
 
 /// Một lane dạng text — port y hệt `formatLane` trong `jobs.js`.
 pub fn format_lane(name: &str, lane: &LaneStat) -> String {
+    // Queue lane có max_pending riêng; worker/handler lane dùng concurrency.
+    // Ưu tiên capacity hàng chờ để /jobs không hiện "tối đa 0" cho queue.
+    let limit = if lane.max_pending > 0 {
+        lane.max_pending
+    } else {
+        lane.concurrency
+    };
     let mut lines = vec![
         format!(
             "• {}: {} chạy / {} chờ (tối đa {})",
-            name, lane.active, lane.pending, lane.concurrency
+            name, lane.active, lane.pending, limit
         ),
         format!(
             "  Hoàn tất {} · lỗi {} · retry {} · từ chối {}",
@@ -2657,6 +2664,25 @@ mod tests {
         assert_eq!(snap2.caches[0].name, "message-cache");
         let text = build_jobs_text(&snap2);
         assert!(text.contains("music: 2 chạy / 3 chờ (tối đa 5)"));
+    }
+
+    #[test]
+    fn jobs_lane_hien_dung_capacity_queue_thay_vi_concurrency() {
+        let lane = LaneStat {
+            pending: 4,
+            concurrency: 0,
+            max_pending: 192,
+            ..Default::default()
+        };
+        assert!(format_lane("command", &lane).contains("0 chạy / 4 chờ (tối đa 192)"));
+
+        let handler = LaneStat {
+            active: 3,
+            concurrency: 64,
+            max_pending: 0,
+            ..Default::default()
+        };
+        assert!(format_lane("handler-slots", &handler).contains("3 chạy / 0 chờ (tối đa 64)"));
     }
 
     #[test]
