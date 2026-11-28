@@ -1252,9 +1252,11 @@ fn build_processing_ack(
     sender_name: Option<&str>,
     command: &str,
 ) -> (String, Vec<SendMention>) {
-    let message = format!(
-        "⏳ Đang xử lý lệnh /{command}. Kết quả sẽ được gửi tiếp."
-    );
+    let message = if command.trim().is_empty() {
+        "⏳ Đang xử lý yêu cầu của bạn. Kết quả sẽ được gửi tiếp.".to_string()
+    } else {
+        format!("⏳ Đang xử lý lệnh /{command}. Kết quả sẽ được gửi tiếp.")
+    };
     if is_group {
         let display_name = sender_name
             .map(str::trim)
@@ -1370,15 +1372,64 @@ async fn process_plain_job(
         "dispatch",
         job.received.elapsed().as_secs_f64() * 1000.0,
     );
-    let reply = router
-        .handle_plain_message(
-            &job.thread_id,
-            job.is_group,
-            &job.uid_from,
-            &job.text_trim,
-            &job.event_fields,
-        )
-        .await;
+    let name = job
+        .text_trim
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let command_router = router.clone();
+    let command_thread_id = job.thread_id.clone();
+    let command_is_group = job.is_group;
+    let command_uid = job.uid_from.clone();
+    let command_text = job.text_trim.clone();
+    let command_fields = job.event_fields.clone();
+    let mut handler_task = tokio::spawn(async move {
+        command_router
+            .handle_plain_message(
+                &command_thread_id,
+                command_is_group,
+                &command_uid,
+                &command_text,
+                &command_fields,
+            )
+            .await
+    });
+    // Tin thường/game vẫn được consumer xử lý FIFO, nhưng người gửi nhận
+    // ACK sớm nếu engine/render/nav chưa trả kết quả sau 250ms.
+    let mut ack_attempted = false;
+    let mut first_response_recorded = false;
+    let reply = tokio::select! {
+        result = &mut handler_task => {
+            match result {
+                Ok(reply) => reply,
+                Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý yêu cầu: {error}")),
+            }
+        }
+        _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+            if handler_task.is_finished() {
+                match handler_task.await {
+                    Ok(reply) => reply,
+                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý yêu cầu: {error}")),
+                }
+            } else {
+                ack_attempted = true;
+                let ack_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+                if send_processing_ack(bot, &job, "").await {
+                    shared_metrics().record_first_response_start(&name, ack_started_ms);
+                    shared_metrics().record_first_response(
+                        &name,
+                        job.received.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    first_response_recorded = true;
+                }
+                match handler_task.await {
+                    Ok(reply) => reply,
+                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý yêu cầu: {error}")),
+                }
+            }
+        }
+    };
     // Lưới an toàn: prefix riêng/toàn cục vừa đổi → thử lại đường lệnh.
     let reply = if matches!(reply, Reply::None) && looks_like_prefixed(&job.text_trim) {
         let started = Instant::now();
@@ -1420,15 +1471,29 @@ async fn process_plain_job(
         reply
     };
     let had_reply = !matches!(reply, Reply::None);
-    let name = job
-        .text_trim
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
     let send_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
-    let (send_ok, _) = send_reply(bot, panel, router, &job, reply).await;
-    if had_reply {
+    let mut send_future = Box::pin(send_reply(bot, panel, router, &job, reply));
+    let (send_ok, _) = if !had_reply || ack_attempted {
+        send_future.await
+    } else {
+        tokio::select! {
+            result = &mut send_future => result,
+            _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                ack_attempted = true;
+                let ack_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+                if send_processing_ack(bot, &job, "").await {
+                    shared_metrics().record_first_response_start(&name, ack_started_ms);
+                    shared_metrics().record_first_response(
+                        &name,
+                        job.received.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    first_response_recorded = true;
+                }
+                send_future.await
+            }
+        }
+    };
+    if had_reply && !first_response_recorded {
         shared_metrics().record_first_response_start(&name, send_started_ms);
         if send_ok {
             shared_metrics().record_first_response(
