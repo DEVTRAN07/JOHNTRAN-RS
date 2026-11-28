@@ -2364,10 +2364,13 @@ mod tests {
         let room = games.tlmn.get("t-ai").unwrap();
         assert_eq!(room.hand_count("a1"), 0);
         let deadline = room.start_countdown_at_ms.unwrap();
-        let out = h.handle_countdown_complete(&mut games, &mut wallet, &mut ledger, "t-ai", deadline);
-        let text = out.joined_text();
-        assert!(text.contains("Đã chia bài luyện tập cho Admin"), "{text}");
-        assert_eq!(games.tlmn.get("t-ai").unwrap().hand_count("a1"), 13);
+        let _out =
+            h.handle_countdown_complete(&mut games, &mut wallet, &mut ledger, "t-ai", deadline);
+        let room = games.tlmn.get("t-ai").unwrap();
+        // Sau chia bài, một bộ ngẫu nhiên có thể kết thúc ngay do "tới trắng";
+        // invariant ổn định là bài đã được chia đủ 13 lá và countdown đã xóa.
+        assert_eq!(room.hand_count("a1"), 13);
+        assert!(room.start_countdown_at_ms.is_none());
     }
 
     #[test]

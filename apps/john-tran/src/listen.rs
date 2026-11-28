@@ -1607,7 +1607,7 @@ async fn process_plain_job(
                 Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý yêu cầu: {error}")),
             }
         }
-        _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(job.received + FAST_ACK_DELAY)) => {
             match race_handler_with_ack(
                 &mut handler_task,
                 bot,
@@ -1649,7 +1649,7 @@ async fn process_plain_job(
     } else {
         tokio::select! {
             result = &mut send_future => result,
-            _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(job.received + FAST_ACK_DELAY)) => {
                 match race_send_with_ack(
                     &mut send_future,
                     bot,
@@ -1904,7 +1904,7 @@ fn spawn_thread_worker(
                                 Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
                             }
                         }
-                        _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(job.received + FAST_ACK_DELAY)) => {
                             match race_handler_with_ack(
                                 &mut command_task,
                                 &bot2,
@@ -1989,7 +1989,7 @@ fn spawn_thread_worker(
                     } else {
                         tokio::select! {
                             result = &mut send_future => result,
-                            _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(job.received + FAST_ACK_DELAY)) => {
                                 match race_send_with_ack(
                                     &mut send_future,
                                     &bot2,
@@ -2152,7 +2152,7 @@ fn spawn_thread_worker(
                                 Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi chọn nhạc: {error}")),
                             }
                         }
-                        _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(job.received + FAST_ACK_DELAY)) => {
                             match race_handler_with_ack(
                                 &mut handler_task,
                                 &bot2,
@@ -2199,7 +2199,7 @@ fn spawn_thread_worker(
                     } else {
                         tokio::select! {
                             result = &mut send_future => result,
-                            _ = tokio::time::sleep(FAST_ACK_DELAY) => {
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(job.received + FAST_ACK_DELAY)) => {
                                 match race_send_with_ack(
                                     &mut send_future,
                                     &bot2,
