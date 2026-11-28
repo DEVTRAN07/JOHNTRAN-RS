@@ -476,7 +476,7 @@ async fn main() {
         ));
     }
     // Chi tiết hơn JS: JS không in số lệnh đã nạp. Số nhóm lấy từ đúng
-    // bảng menu (/menu dùng collect_menu_groups) — 10 nhóm, 64 lệnh.
+    // bảng menu (/menu dùng collect_menu_groups) — 10 nhóm, 73 lệnh.
     let command_total = commands::admin::COMMAND_REGISTRY.len();
     let group_total = commands::admin::collect_menu_groups(true, true).len();
     log.info(&format!(
