@@ -1187,7 +1187,27 @@ impl Router {
                             if phone.trim().is_empty() { None } else { Some(phone.as_str()) };
                         match &bot {
                             Some(bot) => {
-                                match bot.send_message(thread_id, &message, is_group).await
+                                // Tag @tên người gọi + JOHNTRAN như mọi
+                                // câu trả lời lệnh khác (quy tắc tag
+                                // 2026-11-27) — trước đây text này gửi
+                                // trần rồi trả None nên không qua lớp tag
+                                // ở listen. Tên rỗng/"—" thì
+                                // `requester_name` trả uid.
+                                let mut display_name = sender_name.clone();
+                                if !Self::usable_display_name(&display_name) {
+                                    display_name = self.requester_name(uid_from).await;
+                                }
+                                let (header, mention) =
+                                    Self::direct_tag_header(&display_name, uid_from);
+                                let tagged = format!("{header}{message}");
+                                match bot
+                                    .send_message_with_mentions(
+                                        thread_id,
+                                        &tagged,
+                                        &[mention],
+                                        is_group,
+                                    )
+                                    .await
                                 {
                                     Ok(_) => {
                                         if let Err(e) = bot
@@ -3212,12 +3232,37 @@ impl Router {
         }
     }
 
+    /// Tên hiển thị dùng được cho tag hay chưa: rỗng hoặc placeholder
+    /// "—" mà `parse_card_user` (syscmds) đặt khi hồ sơ có avatar/dob
+    /// nhưng không có tên đều coi như chưa có tên — tag phải hiện uid
+    /// chứ không hiện "—".
+    fn usable_display_name(name: &str) -> bool {
+        let n = name.trim();
+        !n.is_empty() && n != "—"
+    }
+
+    /// Dòng tag "@Tên\nJOHNTRAN\n" + mention thật cho tin gửi trực tiếp
+    /// (không qua `tag_caller_reply` ở listen): đúng format quy tắc tag
+    /// 2026-11-27, độ dài mention tính theo UTF-16 như Zalo yêu cầu.
+    fn direct_tag_header(name: &str, uid: &str) -> (String, SendMention) {
+        let tag = format!("@{name}");
+        let len = tag.encode_utf16().count() as i64;
+        (
+            format!("{tag}\nJOHNTRAN\n"),
+            SendMention {
+                uid: uid.to_string(),
+                pos: 0,
+                len,
+            },
+        )
+    }
+
     pub async fn requester_name(&self, uid: &str) -> String {
         {
             let guard = self.user_cache.lock().await;
             if let Some(cached) = guard.get(uid) {
                 if let Some(ref name) = cached.name {
-                    if !name.trim().is_empty() {
+                    if Self::usable_display_name(name) {
                         return name.clone();
                     }
                 }
@@ -3233,7 +3278,7 @@ impl Router {
         .await
         {
             if let Some(u) = commands::syscmds::pick_user_profile(&raw, uid) {
-                if !u.name.trim().is_empty() {
+                if Self::usable_display_name(&u.name) {
                     let mut guard = self.user_cache.lock().await;
                     guard.insert(
                         uid.to_string(),
@@ -3267,6 +3312,40 @@ impl Router {
                     fetched_at: Instant::now(),
                 },
             );
+        }
+    }
+
+    /// Lấy tên của chính acc bot 1 lần rồi cache để tag @tên không hiện
+    /// số UID khi lookup tên cho chính uid bot trượt (user chỉ có 1 acc
+    /// nên toàn tự gõ lệnh bằng acc bot). Chạy nền sau login, không
+    /// chặn boot; timeout 5s như `requester_profile`. Tên đã cache mà
+    /// dùng được thì thôi (không fetch lại).
+    pub async fn seed_own_name(&self, bot: &ZaloBot) {
+        let uid = bot.uid.clone();
+        if uid.is_empty() {
+            return;
+        }
+        {
+            let guard = self.user_cache.lock().await;
+            if let Some(cached) = guard.get(&uid) {
+                if let Some(ref name) = cached.name {
+                    if Self::usable_display_name(name) {
+                        return;
+                    }
+                }
+            }
+        }
+        if let Ok(Ok(raw)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            bot.get_user_info(&[uid.as_str()]),
+        )
+        .await
+        {
+            if let Some(u) = commands::syscmds::pick_user_profile(&raw, &uid) {
+                if Self::usable_display_name(&u.name) {
+                    self.seed_user_name(&uid, &u.name).await;
+                }
+            }
         }
     }
 
@@ -3374,7 +3453,10 @@ impl Router {
     ) {
         let Some(bot) = bot else { return };
         let (name_opt, avatar_url, avatar_path) = self.requester_profile(uid_from).await;
-        let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+        let mut name = name_opt.unwrap_or_else(|| uid_from.to_string());
+        if !Self::usable_display_name(&name) {
+            name = self.requester_name(uid_from).await;
+        }
         let mut group_name = String::new();
         if let Ok(resp) = bot.get_group_info(vec![thread_id.to_string()]).await {
             group_name = commands::syscmds::extract_group_name(&resp, thread_id);
@@ -3387,8 +3469,16 @@ impl Router {
                 "Nhóm Zalo".to_string()
             };
         }
+        // Tag @tên người gọi + JOHNTRAN như mọi câu trả lời lệnh khác
+        // (quy tắc tag 2026-11-27) — caption gốc chỉ có "@." để mention
+        // nên không qua lớp tag ở listen. Dời vị trí mention theo độ dài
+        // UTF-16 của dòng tag chèn thêm.
+        let (header, _) = Self::direct_tag_header(&name, uid_from);
+        let header_len = header.encode_utf16().count();
         let (caption, mention) =
             commands::syscmds::make_personal_message(uid_from, &name, true);
+        let caption = format!("{header}{caption}");
+        let mention = mention.map(|(pos, u)| (pos + header_len, u));
         let mentions: Vec<SendMention> = match &mention {
             Some((pos, u)) => vec![SendMention {
                 uid: u.clone(),
@@ -3434,7 +3524,9 @@ impl Router {
                     }
                     Err(e) => {
                         println!("[welcome] ghi thẻ goodbye test lỗi: {e}");
-                        let _ = bot.send_message(thread_id, &caption, is_group).await;
+                        let _ = bot
+                            .send_message_with_mentions(thread_id, &caption, &mentions, is_group)
+                            .await;
                     }
                 }
             }
@@ -6811,6 +6903,48 @@ mod tests {
         ));
         assert!(!welcome_test_needs_goodbye(&args("status"), &att));
         assert!(!welcome_test_needs_goodbye(&args("test"), &Reply::None));
+    }
+
+    #[test]
+    fn usable_display_name_loai_ten_rong_va_placeholder() {
+        assert!(Router::usable_display_name("An Nguyễn"));
+        assert!(!Router::usable_display_name(""));
+        assert!(!Router::usable_display_name("   "));
+        // Placeholder "—" của parse_card_user không phải tên thật.
+        assert!(!Router::usable_display_name("—"));
+        assert!(!Router::usable_display_name(" — "));
+    }
+
+    #[test]
+    fn direct_tag_header_dung_format_va_do_dai_utf16() {
+        let (header, m) = Router::direct_tag_header("An Nguyễn", "123");
+        assert_eq!(header, "@An Nguyễn\nJOHNTRAN\n");
+        assert_eq!(m.uid, "123");
+        assert_eq!(m.pos, 0);
+        // "@An Nguyễn" = 10 đơn vị UTF-16 (không có ký tự ngoài BMP).
+        assert_eq!(m.len, 10);
+        // Tên có ký tự ngoài BMP (emoji) thì len tính theo UTF-16,
+        // không phải số char: "@A😀" = 1 + 1 + 2 = 4.
+        let (_, m2) = Router::direct_tag_header("A😀", "9");
+        assert_eq!(m2.len, 4);
+    }
+
+    #[test]
+    fn welcome_goodbye_tag_doi_vi_tri_mention() {
+        // Caption gốc "👋 Tạm biệt @. ..." có mention tại vị trí
+        // utf16_len("👋 Tạm biệt "); chèn header tag vào đầu thì vị trí
+        // mention dời đúng bằng độ dài UTF-16 của header, vẫn trỏ
+        // đúng vào "@." trong caption đã gắn tag.
+        let (header, _) = Router::direct_tag_header("An Nguyễn", "123");
+        let header_len = header.encode_utf16().count();
+        let (caption, mention) =
+            commands::syscmds::make_personal_message("123", "An Nguyễn", true);
+        let (pos, _) = mention.expect("goodbye phải có mention");
+        let tagged = format!("{header}{caption}");
+        let units: Vec<u16> = tagged.encode_utf16().collect();
+        let shifted = pos + header_len;
+        assert_eq!(units[shifted], '@' as u16);
+        assert_eq!(units[shifted + 1], '.' as u16);
     }
 
     #[test]

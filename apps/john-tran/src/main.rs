@@ -582,6 +582,15 @@ async fn main() {
     // router biết đường dẫn config.toml (CONFIG) để /reloadconfig
     // đọc đúng file.
     router.set_bot(bot.clone()).await;
+    // Seed tên của chính acc bot (tag @tên): lookup tên cho uid của bot
+    // hay trượt nên tag hiện số UID — lấy 1 lần sau login, chạy nền.
+    {
+        let bot_seed = bot.clone();
+        let router_seed = router.clone();
+        tokio::spawn(async move {
+            router_seed.seed_own_name(&bot_seed).await;
+        });
+    }
     router.set_config_path(config_path).await;
     // Gắn bot vào panel (tra tên nhóm + gửi tin từ mục Zalo Chat).
     panel_state.set_bot(bot.clone());
