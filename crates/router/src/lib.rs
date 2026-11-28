@@ -4651,14 +4651,20 @@ impl Router {
             Err(_) => return Reply::Text("❌ Upload sticker quá 30 giây.".to_string()),
         };
         timer.stage("upload");
-        // Python dùng thẳng fileUrl gốc (KHÔNG lấy biến thể
-        // normalUrl/hdUrl đã qua xử lý — đó là nguồn gốc nền trắng và
-        // mất animation ở bản cũ). URL gửi đi dựng qua
-        // `build_sticker_url` (cắt query cũ + `?sticker.webp`) rồi
-        // gắn watermark đã percent-encode.
-        let Some(file_url) = zalo::client::pick_sticker_original_url(&uploaded) else {
+        // Server không trả fileUrl/oriUrl cho upload sticker (log live
+        // [stk-upload-diag] 2026-11-28) nên `pick_*` lấy biến thể tốt
+        // nhất còn lại: hdUrl trước normalUrl (đúng `original_url()`
+        // của upstream cho ảnh). Log TÊN field đã chọn (không log giá
+        // trị URL) để lần test live sau chốt được hdUrl có giữ
+        // animation không. URL gửi đi dựng qua `build_sticker_url`
+        // (cắt query cũ + `?sticker.webp`) rồi gắn watermark đã
+        // percent-encode.
+        let Some((pick_field, file_url)) =
+            zalo::client::pick_sticker_original_url_field(&uploaded)
+        else {
             return Reply::Text("❌ Server không trả về URL sticker sau khi upload.".to_string());
         };
+        eprintln!("[stk-upload-diag] pick={pick_field}");
         let animated_url = sticker_send_url(&file_url);
         // URL TĨNH cho mobile: frame đầu encode lại thành WebP tĩnh
         // rồi upload riêng — mobile decode `staticImgUrl` bằng bộ
