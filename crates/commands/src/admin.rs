@@ -473,7 +473,7 @@ pub fn update_start(
     }
     if !supervisor_managed {
         return AdminStep::Reply(
-            "Không tìm thấy tiến trình giám sát để cập nhật an toàn. Hãy khởi động bằng npm start (hoặc dùng bot do Panel quản lý); không chạy trực tiếp JohnTran.js."
+            "Không tìm thấy tiến trình giám sát để cập nhật an toàn. Hãy chạy bot dưới supervisor rồi gõ /update lại (trên Mac: JT_BOT_BIN=/Users/devtran/johntran-target/release/john-tran ../johntran-target/release/john-tran-supervisor ~/JOHNTRAN-RS)."
                 .to_string(),
         );
     }
@@ -678,9 +678,15 @@ mod tests {
             }
             other => panic!("sai bước: {other:?}"),
         }
-        // Không có giám sát → lỗi giám sát.
+        // Không có giám sát → lỗi giám sát, hướng dẫn chạy dưới
+        // supervisor (không còn chữ thời JS: npm start / JohnTran.js).
         match update_start(false, false, true) {
-            AdminStep::Reply(t) => assert!(t.contains("Không tìm thấy tiến trình giám sát")),
+            AdminStep::Reply(t) => {
+                assert!(t.contains("Không tìm thấy tiến trình giám sát"));
+                assert!(t.contains("supervisor"));
+                assert!(!t.contains("npm start"));
+                assert!(!t.contains("JohnTran.js"));
+            }
             other => panic!("sai bước: {other:?}"),
         }
         // Có giám sát nhưng không phải git clone → lỗi git.

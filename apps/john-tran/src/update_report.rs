@@ -74,6 +74,11 @@ pub struct UpdateResult {
     /// Lỗi (supervisor đã cắt tối đa 700 ký tự khi ghi).
     #[serde(default)]
     pub error: String,
+    /// Ghi chú thêm của supervisor (vd đã tự bỏ thay đổi local ở
+    /// Cargo.lock trước khi pull). Field mới ngoài shape JS — có
+    /// default để file kết quả cũ (không có field) vẫn đọc được.
+    #[serde(default)]
+    pub note: String,
     #[serde(rename = "completedAt", default, deserialize_with = "de_u64_or_string")]
     pub completed_at: u64,
 }
@@ -198,32 +203,44 @@ pub fn format_update_report(report: &UpdateResult) -> String {
         } else {
             format!("Lý do: {}", first_n_chars(&report.error, 450))
         };
-        return [
+        let mut lines = vec![
             "❌ CẬP NHẬT JOHNTRAN-RS THẤT BẠI".to_string(),
             format!("Phiên bản đang chạy: {new_commit}"),
             reason,
             "Bot giữ nguyên mã nguồn hiện tại.".to_string(),
-        ]
-        .join("\n");
+        ];
+        append_note(&mut lines, report);
+        return lines.join("\n");
     }
 
     if !report.updated {
-        return [
+        let mut lines = vec![
             "✅ JOHNTRAN-RS ĐÃ Ở BẢN MỚI NHẤT".to_string(),
             format!("Phiên bản hiện tại: {new_commit}"),
             "Đã đồng bộ với GitHub main, không có commit mới.".to_string(),
-        ]
-        .join("\n");
+        ];
+        append_note(&mut lines, report);
+        return lines.join("\n");
     }
 
-    [
+    let mut lines = vec![
         "✅ CẬP NHẬT JOHNTRAN-RS THÀNH CÔNG".to_string(),
         format!("Phiên bản cũ: {old_commit}"),
         format!("Phiên bản mới: {new_commit}"),
         format!("Số file thay đổi: {}", report.changed_files),
         "Bot đã khởi động lại bằng mã nguồn mới.".to_string(),
-    ]
-    .join("\n")
+    ];
+    append_note(&mut lines, report);
+    lines.join("\n")
+}
+
+/// Thêm dòng ghi chú của supervisor vào cuối báo cáo (nếu có).
+/// Ghi chú rỗng → không thêm dòng, báo cáo giữ y hệt JS cũ.
+fn append_note(lines: &mut Vec<String>, report: &UpdateResult) {
+    let note = report.note.trim();
+    if !note.is_empty() {
+        lines.push(format!("Ghi chú: {}", first_n_chars(note, 300)));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,6 +353,7 @@ mod tests {
             new_sha: "b".repeat(40),
             changed_files: 3,
             error: String::new(),
+            note: String::new(),
             completed_at: now_millis(),
         }
     }
@@ -420,6 +438,21 @@ mod tests {
         let text = format_update_report(&r);
         assert!(text.contains("Phiên bản cũ: unknown"));
         assert!(text.contains("Phiên bản mới: unknown"));
+    }
+
+    #[test]
+    fn format_co_ghi_chu_thi_them_dong_ghi_chu() {
+        // Supervisor tự bỏ Cargo.lock bẩn → ghi chú phải hiện cuối báo cáo.
+        let mut r = sample_result();
+        r.note = "Đã tự bỏ thay đổi local ở Cargo.lock (do cargo sửa lúc build) rồi kéo code mới."
+            .to_string();
+        let text = format_update_report(&r);
+        assert!(text.ends_with(
+            "Ghi chú: Đã tự bỏ thay đổi local ở Cargo.lock (do cargo sửa lúc build) rồi kéo code mới."
+        ));
+        // Không có ghi chú → báo cáo giữ y hệt cũ, không thêm dòng.
+        let r = sample_result();
+        assert!(!format_update_report(&r).contains("Ghi chú:"));
     }
 
     #[test]

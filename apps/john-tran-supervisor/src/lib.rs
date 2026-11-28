@@ -146,6 +146,11 @@ pub struct UpdateResult {
     pub changed_files: usize,
     /// Lỗi, cắt tối đa 700 ký tự như JS.
     pub error: String,
+    /// Ghi chú thêm cho nhóm (vd supervisor đã tự bỏ thay đổi local
+    /// ở Cargo.lock trước khi pull). Field mới ngoài shape JS —
+    /// có default để file kết quả cũ (không có field) vẫn đọc được.
+    #[serde(default)]
+    pub note: String,
     #[serde(rename = "completedAt")]
     pub completed_at: u64,
 }
@@ -423,6 +428,64 @@ pub async fn git_pull(
     Ok(out.stdout)
 }
 
+/// Liệt kê file bẩn trong repo (`git status --porcelain`).
+/// Trả về danh sách đường dẫn; repo sạch → vec rỗng.
+/// Rename `cũ -> mới` thì lấy tên mới. Lệnh lỗi (vd không phải
+/// git repo) → Err để nơi gọi quyết định (thường vẫn thử pull).
+pub async fn git_dirty_files(git_bin: &str, repo_dir: &Path) -> Result<Vec<String>, String> {
+    let out = run_command(
+        git_bin,
+        &["status", "--porcelain"],
+        repo_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status thất bại: {}",
+            last_chars(&format!("{}{}", out.stdout, out.stderr), 300)
+        ));
+    }
+    Ok(out
+        .stdout
+        .lines()
+        .filter_map(|l| {
+            // Dạng `XY <path>` (XY = trạng thái staged/unstaged).
+            let path = l.get(3..)?.trim();
+            if path.is_empty() {
+                return None;
+            }
+            let path = path.split(" -> ").last().unwrap_or(path).trim();
+            let path = path.trim_matches('"');
+            if path.is_empty() {
+                None
+            } else {
+                Some(path.to_string())
+            }
+        })
+        .collect())
+}
+
+/// Bỏ thay đổi local ở đúng 1 file (`git checkout -- <path>`).
+/// Chỉ dùng cho file máy tự sửa (Cargo.lock) — KHÔNG gọi với
+/// file user sửa tay.
+pub async fn git_discard_file(git_bin: &str, repo_dir: &Path, path: &str) -> Result<(), String> {
+    let out = run_command(
+        git_bin,
+        &["checkout", "--", path],
+        repo_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(format!(
+            "git checkout -- {path} thất bại: {}",
+            last_chars(&format!("{}{}", out.stdout, out.stderr), 300)
+        ));
+    }
+    Ok(())
+}
+
 pub async fn git_changed_files(
     git_bin: &str,
     repo_dir: &Path,
@@ -460,6 +523,8 @@ pub struct UpdateOutcome {
     pub new_sha: String,
     pub changed_files: usize,
     pub error: String,
+    /// Ghi chú thêm để ghi vào file kết quả (vd đã tự bỏ Cargo.lock).
+    pub note: String,
 }
 
 fn write_result_for(repo_dir: &Path, request: &Option<UpdateRequest>, outcome: &UpdateOutcome) {
@@ -476,6 +541,7 @@ fn write_result_for(repo_dir: &Path, request: &Option<UpdateRequest>, outcome: &
         new_sha: outcome.new_sha.clone(),
         changed_files: outcome.changed_files,
         error: outcome.error.chars().take(700).collect(),
+        note: outcome.note.chars().take(300).collect(),
         completed_at: now_millis(),
     };
     match write_update_result(repo_dir, &result) {
@@ -516,6 +582,66 @@ pub async fn do_update(cfg: &SupervisorConfig) -> UpdateOutcome {
             log_line(&format!("không đọc được commit hiện tại: {e}"));
             String::new()
         });
+    // Cargo.lock hay bị cargo sửa lúc build trên máy (đổi version dep
+    // phụ) nên `git pull` hay kẹt ở đúng file này dù user không sửa
+    // gì tay — như lần pull 992d6bb7..6c6637d8 thất bại ngày 2026-11-28.
+    // Chỉ file này bẩn → tự bỏ rồi pull tiếp. File khác bẩn → DỪNG
+    // và báo rõ danh sách, KHÔNG bỏ thay đổi của user.
+    let mut note = String::new();
+    match git_dirty_files(&cfg.git_bin, &cfg.repo_dir).await {
+        Ok(dirty) => {
+            if !dirty.is_empty() {
+                if dirty.len() == 1 && dirty[0] == "Cargo.lock" {
+                    log_line(
+                        "Cargo.lock bẩn (do cargo sửa lúc build) — tự bỏ thay đổi rồi pull tiếp",
+                    );
+                    if let Err(e) =
+                        git_discard_file(&cfg.git_bin, &cfg.repo_dir, "Cargo.lock").await
+                    {
+                        let outcome = UpdateOutcome {
+                            status: "failed",
+                            updated: false,
+                            old_sha: old_sha.clone(),
+                            new_sha: old_sha.clone(),
+                            changed_files: 0,
+                            error: e,
+                            note: String::new(),
+                        };
+                        write_result_for(&cfg.repo_dir, &request, &outcome);
+                        return outcome;
+                    }
+                    note = "Đã tự bỏ thay đổi local ở Cargo.lock (do cargo sửa lúc build) rồi kéo code mới."
+                        .to_string();
+                } else {
+                    let shown: Vec<&str> = dirty.iter().map(|s| s.as_str()).take(10).collect();
+                    let mut list = shown.join(", ");
+                    if dirty.len() > 10 {
+                        list.push_str(&format!(" và {} file khác", dirty.len() - 10));
+                    }
+                    let e = format!(
+                        "Không pull được: thư mục repo còn thay đổi chưa commit: {list}. Hãy commit hoặc bỏ thay đổi rồi chạy /update lại."
+                    );
+                    log_line(&e);
+                    let outcome = UpdateOutcome {
+                        status: "failed",
+                        updated: false,
+                        old_sha: old_sha.clone(),
+                        new_sha: old_sha.clone(),
+                        changed_files: 0,
+                        error: e,
+                        note: String::new(),
+                    };
+                    write_result_for(&cfg.repo_dir, &request, &outcome);
+                    return outcome;
+                }
+            }
+        }
+        Err(e) => {
+            // Không kiểm tra được trạng thái (vd không phải git repo) —
+            // để git pull báo lỗi như cũ thay vì dừng sớm.
+            log_line(&format!("không kiểm tra được file bẩn: {e} — vẫn thử git pull"));
+        }
+    }
     if let Err(e) = git_pull(&cfg.git_bin, &cfg.repo_dir, cfg.pull_timeout).await {
         log_line(&format!("git pull thất bại: {e}"));
         let outcome = UpdateOutcome {
@@ -525,6 +651,7 @@ pub async fn do_update(cfg: &SupervisorConfig) -> UpdateOutcome {
             new_sha: old_sha.clone(),
             changed_files: 0,
             error: e,
+            note,
         };
         write_result_for(&cfg.repo_dir, &request, &outcome);
         return outcome;
@@ -562,6 +689,7 @@ pub async fn do_update(cfg: &SupervisorConfig) -> UpdateOutcome {
                 new_sha: old_sha,
                 changed_files,
                 error: e,
+                note,
             };
             write_result_for(&cfg.repo_dir, &request, &outcome);
             return outcome;
@@ -577,6 +705,7 @@ pub async fn do_update(cfg: &SupervisorConfig) -> UpdateOutcome {
         new_sha,
         changed_files,
         error: String::new(),
+        note,
     };
     write_result_for(&cfg.repo_dir, &request, &outcome);
     outcome
@@ -928,7 +1057,10 @@ mod tests {
 
     /// Script git giả: `rev-parse HEAD` trả OLD ở lần gọi đầu, NEW ở
     /// các lần sau; `pull` fail nếu có file pull_fail; `diff` in nội
-    /// dung file diff. Trả về đường dẫn script (đã chmod +x).
+    /// dung file diff; `status` in nội dung file status (porcelain,
+    /// test tự ghi); `checkout` ghi lại lời gọi; `pull` ghi dấu
+    /// pull_calls để test biết pull có chạy không. Trả về đường dẫn
+    /// script (đã chmod +x).
     fn write_fake_git(dir: &Path, old: &str, new: &str, diff: &str, pull_fail: bool) -> PathBuf {
         let state = dir.join("git-state");
         std::fs::create_dir_all(&state).unwrap();
@@ -948,8 +1080,17 @@ if [ "$1" = "rev-parse" ]; then
   exit 0
 fi
 if [ "$1" = "pull" ]; then
+  echo "pull" >> "$STATE_DIR/pull_calls"
   if [ -f "$STATE_DIR/pull_fail" ]; then echo "fatal: unable to connect" >&2; exit 1; fi
   echo "Already up to date."
+  exit 0
+fi
+if [ "$1" = "status" ]; then
+  cat "$STATE_DIR/status" 2>/dev/null
+  exit 0
+fi
+if [ "$1" = "checkout" ]; then
+  echo "$@" >> "$STATE_DIR/checkout_calls"
   exit 0
 fi
 if [ "$1" = "diff" ]; then
@@ -1136,6 +1277,7 @@ exit 1
             new_sha: "b".repeat(40),
             changed_files: 3,
             error: String::new(),
+            note: "ghi chú thử".to_string(),
             completed_at: 1700000001000,
         };
         write_update_result(&dir, &result).unwrap();
@@ -1146,6 +1288,7 @@ exit 1
         assert_eq!(back, result);
         assert_eq!(back.status, "success");
         assert!(back.updated);
+        assert_eq!(back.note, "ghi chú thử");
 
         // Result id khác → request còn nguyên.
         write_request(&dir, "req-2");
@@ -1243,6 +1386,96 @@ exit 1
             serde_json::from_str(&std::fs::read_to_string(result_path(&dir)).unwrap()).unwrap();
         assert_eq!(res.status, "failed");
         assert!(!res.error.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn do_update_chi_ban_cargo_lock_thi_tu_bo_roi_pull() {
+        // Lỗi thật ngày 2026-11-28: pull 992d6bb7..6c6637d8 kẹt vì
+        // Cargo.lock bẩn (do cargo sửa lúc build). Chỉ file này bẩn
+        // → supervisor tự bỏ rồi pull tiếp, ghi chú vào kết quả.
+        let dir = test_dir("dirty-lock");
+        write_request(&dir, "req-5");
+        let old = "1111111111111111111111111111111111111111";
+        let new = "2222222222222222222222222222222222222222";
+        let git = write_fake_git(&dir, old, new, "Cargo.lock\n", false);
+        std::fs::write(dir.join("git-state/status"), " M Cargo.lock\n").unwrap();
+        let cfg = test_cfg(&dir, "sh", &[], git.to_str().unwrap(), "cargo");
+        let out = do_update(&cfg).await;
+        assert_eq!(out.status, "success");
+        assert!(out.updated);
+        assert!(out.note.contains("Cargo.lock"));
+        // Đã gọi `git checkout -- Cargo.lock` rồi mới pull.
+        let calls = std::fs::read_to_string(dir.join("git-state/checkout_calls")).unwrap();
+        assert!(
+            calls.contains("checkout -- Cargo.lock"),
+            "checkout không được gọi: {calls}"
+        );
+        assert!(dir.join("git-state/pull_calls").exists());
+        let res: UpdateResult =
+            serde_json::from_str(&std::fs::read_to_string(result_path(&dir)).unwrap()).unwrap();
+        assert_eq!(res.status, "success");
+        assert!(res.note.contains("Cargo.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn do_update_ban_file_khac_thi_dung_bao_danh_sach() {
+        // File user sửa tay thì KHÔNG được tự bỏ — dừng và báo rõ.
+        let dir = test_dir("dirty-other");
+        write_request(&dir, "req-6");
+        let sha = "1111111111111111111111111111111111111111";
+        let git = write_fake_git(&dir, sha, sha, "", false);
+        std::fs::write(dir.join("git-state/status"), " M config.toml\n M Cargo.lock\n").unwrap();
+        let cfg = test_cfg(&dir, "sh", &[], git.to_str().unwrap(), "cargo");
+        let out = do_update(&cfg).await;
+        assert_eq!(out.status, "failed");
+        assert!(!out.updated);
+        assert!(
+            out.error.contains("config.toml"),
+            "lỗi phải nêu file bẩn: {}",
+            out.error
+        );
+        assert!(out.error.contains("Cargo.lock"));
+        // Không pull, không checkout.
+        assert!(!dir.join("git-state/pull_calls").exists());
+        assert!(!dir.join("git-state/checkout_calls").exists());
+        let res: UpdateResult =
+            serde_json::from_str(&std::fs::read_to_string(result_path(&dir)).unwrap()).unwrap();
+        assert_eq!(res.status, "failed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn git_dirty_files_parse_rename_va_untracked() {
+        let dir = test_dir("dirty-parse");
+        let git = write_fake_git(&dir, "a", "a", "", false);
+        std::fs::write(
+            dir.join("git-state/status"),
+            " M Cargo.lock\n?? moi.txt\nR  cu.rs -> moi.rs\n",
+        )
+        .unwrap();
+        let dirty = git_dirty_files(git.to_str().unwrap(), &dir).await.unwrap();
+        assert_eq!(dirty, vec!["Cargo.lock", "moi.txt", "moi.rs"]);
+        // Trạng thái sạch → vec rỗng.
+        std::fs::write(dir.join("git-state/status"), "").unwrap();
+        let dirty = git_dirty_files(git.to_str().unwrap(), &dir).await.unwrap();
+        assert!(dirty.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_is_cargo_built_nhan_target_ngoai_repo() {
+        // Setup thật của user: target-dir = ../johntran-target
+        // (theo .cargo/config.toml) → binary ở đó PHẢI được coi là
+        // cargo-built để supervisor build lại khi /update.
+        let dir = test_dir("target-ngoai");
+        let bin = cargo_target_dir(&dir).join("release/john-tran");
+        let cfg = test_cfg(&dir, bin.to_str().unwrap(), &[], "git", "cargo");
+        assert!(bot_is_cargo_built(&cfg));
+        // Binary ngoài hẳn (vd /usr/local/bin) → không build.
+        let cfg = test_cfg(&dir, "/usr/local/bin/john-tran", &[], "git", "cargo");
+        assert!(!bot_is_cargo_built(&cfg));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
