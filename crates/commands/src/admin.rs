@@ -985,7 +985,7 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         version: "1.0.0",
         role: 0,
         category: "Tiện ích",
-        description: "Tự động tải media từ link trong nhóm (pure JS)",
+        description: "Tự động tải media từ link trong nhóm",
         usage: "autodown on|off|status",
     },
     CommandMeta {
@@ -1040,7 +1040,7 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         role: 2,
         category: "MyBot",
         description: "Quản lý lệnh theo cấu trúc menu mới",
-        usage: "cmd <list|folders|info|load|unload|reload>",
+        usage: "cmd <list|folders|info> (load/reload/unload → /update)",
     },
     CommandMeta {
         name: "delmsg",
@@ -1170,7 +1170,7 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "menu",
-        aliases: &[],
+        aliases: &["help"],
         version: "5.4.0",
         role: 0,
         category: "Tiện ích",
@@ -1233,7 +1233,7 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     },
     CommandMeta {
         name: "scl",
-        aliases: &[],
+        aliases: &["music", "nhac"],
         version: "3.0.0",
         role: 0,
         category: "Nhạc",
@@ -1283,7 +1283,7 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         role: 0,
         category: "Tiện ích",
         description: "Xem menu Discord và tạo sticker bằng một trong 200 khung",
-        usage: "stk [1-200] (reply ảnh/sticker/GIF/video)",
+        usage: "stk dis <số> | stk dis muc <số> (reply ảnh/sticker/GIF/video)",
     },
     CommandMeta {
         name: "style",
@@ -1610,6 +1610,9 @@ pub fn folder_meta(category: &str) -> (String, String, String) {
         "Hành động" => ("✨".into(), "hanhdong".into(), "Tương tác thành viên".into()),
         "Game" => ("🎮".into(), "game".into(), "Mini-games and fun".into()),
         "AI" => ("🤖".into(), "ai".into(), "Trí tuệ nhân tạo".into()),
+        "Anti" => ("🚫".into(), "anti".into(), "Bảo vệ nhóm".into()),
+        "MyBot" => ("🤖".into(), "mybot".into(), "Quản lý bot".into()),
+        "Quản lý nhóm" => ("👥".into(), "quanlynhom".into(), "Quản lý thành viên".into()),
         "Khác" => ("📦".into(), "khac".into(), "Các tiện ích khác".into()),
         other => (
             "📁".into(),
@@ -1624,8 +1627,11 @@ pub fn folder_meta(category: &str) -> (String, String, String) {
 /// (kiểu vi), lệnh trong thư mục sắp theo tên.
 pub fn collect_all_commands(is_admin: bool, is_support: bool) -> Vec<FolderCommands> {
     let mut folders: Vec<FolderCommands> = Vec::new();
+    // "menu" không thuộc thư mục nào — loại khỏi folders cho khớp
+    // /cmd list (menu_group_for_command trả null cho "menu").
     for meta in COMMAND_REGISTRY
         .iter()
+        .filter(|c| c.name != "menu")
         .filter(|c| can_see(c.role, is_admin, is_support))
     {
         let category = canonical_category(meta.category);
@@ -1717,7 +1723,7 @@ pub const CMD_ROLE: u8 = 2;
 
 /// Text hướng dẫn khi gọi /cmd không có action hợp lệ — y hệt JS.
 pub fn cmd_help_text() -> String {
-    "JOHNTRAN · COMMAND CENTER\n/cmd list — Danh sách thư mục menu mới\n/cmd folders — Toàn bộ lệnh\n/cmd info <lệnh> — Chi tiết lệnh\n/cmd load <file> — Tải lệnh\n/cmd reload <file> — Nạp lại lệnh\n/cmd unload <lệnh> — Gỡ lệnh"
+    "JOHNTRAN · COMMAND CENTER\n/cmd list — Danh sách thư mục menu mới\n/cmd folders — Toàn bộ lệnh\n/cmd info <lệnh> — Chi tiết lệnh\n/cmd load|reload|unload — Bản Rust không nạp/gỡ lệnh lúc chạy, dùng /update"
         .to_string()
 }
 
@@ -1757,8 +1763,9 @@ pub fn cmd_step(
         )),
         "info" => AdminStep::Reply(cmd_info_text(&name, prefix)),
         "load" | "reload" => {
-            // JS: tên không hợp lệ → câu dùng; file không tồn tại →
-            // "Không tìm thấy plugins/commands/<name>.js".
+            // Bản Rust biên dịch sẵn: không có "nạp file lệnh" lúc chạy
+            // như JS (không còn plugins/commands/*.js). Mọi tên — kể cả
+            // "all" (nạp hết) hay tên lạ — đều trỏ sang /update.
             if name.is_empty()
                 || !name
                     .chars()
@@ -1766,17 +1773,19 @@ pub fn cmd_step(
             {
                 return AdminStep::Reply("Dùng: /cmd load <tên file lệnh>".to_string());
             }
-            if find_command(&name).is_none() {
-                return AdminStep::Reply(format!(
-                    "Không tìm thấy plugins/commands/{name}.js"
-                ));
+            if name == "all" {
+                return AdminStep::Reply(
+                    "Nạp lại toàn bộ lệnh (load all) ở bản Rust chính là cập nhật bot: dùng /update (hoặc /up, /capnhat) để bot tự pull code mới, build lại và restart."
+                        .to_string(),
+                );
             }
             AdminStep::Reply(cmd_not_supported_text())
         }
         "unload" => {
-            // JS: lệnh chưa được tải → "Lệnh chưa được tải: <name>".
-            if find_command(&name).is_none() {
-                return AdminStep::Reply(format!("Lệnh chưa được tải: {name}"));
+            // Bản Rust biên dịch sẵn: không có trạng thái "đã tải/chưa
+            // tải" như JS — gỡ lệnh cũng trỏ sang /update.
+            if name.is_empty() {
+                return AdminStep::Reply("Dùng: /cmd unload <tên lệnh>".to_string());
             }
             AdminStep::Reply(cmd_not_supported_text())
         }
@@ -2780,7 +2789,36 @@ mod cmd_events_admin_tests {
             false,
         ) {
             AdminStep::Reply(t) => {
-                assert_eq!(t, "Không tìm thấy plugins/commands/xyz-khong-co.js")
+                assert!(t.contains("không hỗ trợ nạp/gỡ lệnh lúc chạy"));
+                assert!(t.contains("/update"));
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(
+            &args(&["load", "all"]),
+            "/",
+            "JOHNTRAN",
+            "4.0.0",
+            true,
+            false,
+        ) {
+            AdminStep::Reply(t) => {
+                assert!(t.contains("load all"));
+                assert!(t.contains("/update"));
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(
+            &args(&["reload", "all"]),
+            "/",
+            "JOHNTRAN",
+            "4.0.0",
+            true,
+            false,
+        ) {
+            AdminStep::Reply(t) => {
+                assert!(t.contains("load all"));
+                assert!(t.contains("/update"));
             }
             other => panic!("sai bước: {other:?}"),
         }
@@ -2803,7 +2841,38 @@ mod cmd_events_admin_tests {
             true,
             false,
         ) {
-            AdminStep::Reply(t) => assert_eq!(t, "Lệnh chưa được tải: xyz-khong-co"),
+            AdminStep::Reply(t) => {
+                assert!(t.contains("không hỗ trợ nạp/gỡ lệnh lúc chạy"));
+                assert!(t.contains("/update"));
+            }
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(
+            &args(&["unload", ""]),
+            "/",
+            "JOHNTRAN",
+            "4.0.0",
+            true,
+            false,
+        ) {
+            AdminStep::Reply(t) => assert_eq!(t, "Dùng: /cmd unload <tên lệnh>"),
+            other => panic!("sai bước: {other:?}"),
+        }
+        // /cmd info tìm được lệnh qua alias mới đăng ký.
+        match cmd_step(&args(&["info", "help"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+            AdminStep::Reply(t) => assert!(t.contains("Tên: menu")),
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(&args(&["info", "music"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+            AdminStep::Reply(t) => assert!(t.contains("Tên: scl")),
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(&args(&["info", "nhac"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+            AdminStep::Reply(t) => assert!(t.contains("Tên: scl")),
+            other => panic!("sai bước: {other:?}"),
+        }
+        match cmd_step(&args(&["info", "info"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+            AdminStep::Reply(t) => assert!(t.contains("Tên: card")),
             other => panic!("sai bước: {other:?}"),
         }
     }

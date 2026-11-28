@@ -453,7 +453,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "getcode" | "upcode" => "adc",
         "autodl" => "autodown",
         "kick" | "tucam" => "autokick",
-        "cardinfo" | "userinfo" => "card",
+        "cardinfo" | "userinfo" | "info" => "card",
         "command" => "cmd",
         "event" | "sk" => "events",
         "avt" | "avatar" => "getavt",
@@ -7345,7 +7345,7 @@ mod tests {
         assert_eq!(resolve_alias("tucam"), "autokick");
         assert_eq!(resolve_alias("cardinfo"), "card");
         assert_eq!(resolve_alias("userinfo"), "card");
-        assert_eq!(resolve_alias("info"), "info");
+        assert_eq!(resolve_alias("info"), "card");
         assert_eq!(resolve_alias("command"), "cmd");
         assert_eq!(resolve_alias("queue"), "jobs");
         assert_eq!(resolve_alias("jobstatus"), "jobs");
