@@ -58,10 +58,10 @@ use router::{Reply, Router};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use zalo::{
     expand_group_messages, parse_message_event, parse_recall_event, SendMention, ZaloBot,
     ZaloEvent as ListenerEvent,
@@ -97,6 +97,16 @@ const ATTACH_SEND_TIMEOUT: Duration = Duration::from_secs(150);
 const FAST_ACK_DELAY: Duration = Duration::from_millis(450);
 /// Không để việc gửi ACK giữ worker quá lâu nếu API Zalo đang chậm.
 const FAST_ACK_TIMEOUT: Duration = Duration::from_millis(450);
+/// Giới hạn số handler lệnh chạy đồng thời trên toàn bot để bảo vệ CPU/RAM
+/// và pool kết nối; khi đầy bot trả thông báo bận ngay, không xếp hàng vô hạn.
+const MAX_CONCURRENT_COMMANDS: usize = 64;
+static COMMAND_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn command_slots() -> Arc<Semaphore> {
+    COMMAND_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)))
+        .clone()
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -1271,12 +1281,13 @@ fn spawn_thread_worker(
                     // thêm lần nữa cho từng lệnh. /bot on|off và thao tác từ
                     // panel đều invalidate cache ngay sau khi thay đổi.
                     let bot_enabled = settings2.get(&router2, &job.thread_id).await.bot_enabled;
-                    if prefix_command_may_reply(
+                    let may_reply = prefix_command_may_reply(
                         job.is_group,
                         bot_enabled,
                         &cmd_word,
                         first_arg,
-                    ) {
+                    );
+                    if may_reply {
                         fire_reaction(
                             &bot2,
                             "👀",
@@ -1286,6 +1297,51 @@ fn spawn_thread_worker(
                             job.is_group,
                         );
                     }
+                    // Không tạo thêm handler vô hạn khi nhiều người spam lệnh
+                    // cùng lúc. 64 slot dùng chung toàn bot; đầy thì trả báo bận
+                    // ngay, không bỏ tin trong im lặng và không giữ queue tăng mãi.
+                    let command_permit = if may_reply {
+                        match command_slots().try_acquire_owned() {
+                            Ok(permit) => Some(permit),
+                            Err(_) => {
+                                let started = Instant::now();
+                                let message = format!(
+                                    "⚠️ Bot đang xử lý tối đa {MAX_CONCURRENT_COMMANDS} lệnh cùng lúc. Lệnh /{cmd_word} chưa được chạy; vui lòng thử lại sau vài giây."
+                                );
+                                let reply = if job.is_group {
+                                    let display_name = job
+                                        .sender_name
+                                        .as_deref()
+                                        .unwrap_or(&job.uid_from);
+                                    tag_caller_reply(
+                                        Reply::Text(message),
+                                        &job.uid_from,
+                                        display_name,
+                                    )
+                                } else {
+                                    Reply::Text(message)
+                                };
+                                let (send_ok, _) =
+                                    send_reply(&bot2, &panel2, &router2, &job, reply).await;
+                                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                shared_metrics().record_command(&cmd_word, elapsed_ms);
+                                panel2.note_command(&cmd_word, elapsed_ms);
+                                if let Some(react) = final_reaction(true, send_ok, false) {
+                                    fire_reaction(
+                                        &bot2,
+                                        react,
+                                        job.msg_id.as_deref(),
+                                        job.cli_msg_id.as_deref(),
+                                        &job.thread_id,
+                                        job.is_group,
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     // Chặng listener "dispatch": event tới → worker bắt đầu
                     // chạy lệnh (gồm thời gian chờ trong hàng đợi của
                     // worker nhóm). Ghi vào Metrics dùng chung để `/stats`
@@ -1314,6 +1370,8 @@ fn spawn_thread_worker(
                     let command_text = job.text_trim.clone();
                     let command_fields = job.event_fields.clone();
                     let mut command_task = tokio::spawn(async move {
+                        // Permit chỉ được nhả khi handler thật sự kết thúc.
+                        let _command_permit = command_permit;
                         command_router
                             .handle_command(
                                 &command_thread_id,
