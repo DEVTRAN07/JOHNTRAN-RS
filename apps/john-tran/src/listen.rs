@@ -2872,27 +2872,42 @@ async fn load_group_settings(
     // Một lần đọc duy nhất cho cả ThreadData và các key thô
     // (auto_kick/autodown...). Seed cache dùng chung để router/lệnh
     // phía sau không phải GET lại cùng record.
-    let raw_text = router
-        .thread_store
-        .store
-        .get(thread_id)
-        .await
-        .ok()
-        .flatten();
-    let data = raw_text
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<store::ThreadData>(s).ok())
-        .unwrap_or_default();
-    store::threads::cache_data(
-        &router.thread_store.store,
-        thread_id,
-        data.clone(),
-    );
-    let raw: Value = raw_text
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .unwrap_or(Value::Null);
-    let data = Some(data);
+    let (raw, data) = match router.thread_store.store.get(thread_id).await {
+        Ok(raw_text) => {
+            let raw = raw_text
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(Value::Null);
+            let data = match raw_text
+                .as_deref()
+                .map(serde_json::from_str::<store::ThreadData>)
+            {
+                Some(Ok(data)) => {
+                    store::threads::cache_data(
+                        &router.thread_store.store,
+                        thread_id,
+                        data.clone(),
+                    );
+                    data
+                }
+                // Record không tồn tại: ThreadStore::get_data vốn trả
+                // default và cache nó; JSON hỏng/parse lỗi thì không seed.
+                None => {
+                    let data = store::ThreadData::default();
+                    store::threads::cache_data(
+                        &router.thread_store.store,
+                        thread_id,
+                        data.clone(),
+                    );
+                    data
+                }
+                Some(Err(_)) => store::ThreadData::default(),
+            };
+            (raw, Some(data))
+        }
+        // GET lỗi: giữ fail behavior cũ và tuyệt đối không cache default.
+        Err(_) => (Value::Null, None),
+    };
     let mut settings = GroupSettings::default();
     settings.prefix = global_prefix.to_string();
     if let Some(d) = data.as_ref() {
