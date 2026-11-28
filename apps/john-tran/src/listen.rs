@@ -1919,7 +1919,7 @@ fn spawn_thread_worker(
                         .to_string();
                     let started = Instant::now();
                     // Chạy handler trong task riêng để việc gửi ACK không làm
-                    // dừng xử lý lệnh. Lệnh hoàn tất trước 450ms không nhận ACK;
+                    // dừng xử lý lệnh. Lệnh hoàn tất trước 250ms không nhận ACK;
                     // lệnh còn chạy sẽ được báo đã nhận, sau đó vẫn gửi kết quả
                     // cuối cùng như bình thường.
                     let command_router = router2.clone();
