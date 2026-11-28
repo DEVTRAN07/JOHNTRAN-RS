@@ -140,12 +140,15 @@ pub struct Router {
     pub config: Config,
     pub thread_store: ThreadStore,
     anti_observer: Mutex<anti_observe::GroupObserver>,
-    music: Mutex<MusicEngine>,
+    music: Arc<Mutex<MusicEngine>>,
     pending_music: Mutex<HashMap<String, Pending>>,
     /// Khóa đang phát nhạc theo nhóm (JS: `sendingLock` trong
     /// `core/music/command.js`, key `{threadId}:scl`): chỉ 1 bài
     /// /scl được phát mỗi nhóm tại 1 thời điểm.
-    sending_music: Mutex<HashSet<String>>,
+    /// Bọc Arc để task nền pick nhạc (spawn từ `handle_nav`) giữ
+    /// được khóa/engine sau khi dispatcher đã trả — gỡ khóa mọi
+    /// đường (kể cả panic) nên không bao giờ kẹt như trước.
+    sending_music: Arc<Mutex<HashSet<String>>>,
     spam: Mutex<HashMap<(String, String), Vec<Instant>>>,
     started_at: Instant,
     /// ZaloBot đã login — main gắn bằng set_bot() sau khi login xong.
@@ -716,9 +719,9 @@ impl Router {
             config,
             thread_store,
             anti_observer: Mutex::new(anti_observe::GroupObserver::new()),
-            music: Mutex::new(MusicEngine::new(vec![])),
+            music: Arc::new(Mutex::new(MusicEngine::new(vec![]))),
             pending_music: Mutex::new(HashMap::new()),
-            sending_music: Mutex::new(HashSet::new()),
+            sending_music: Arc::new(Mutex::new(HashSet::new())),
             spam: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
             bot: Mutex::new(None),
@@ -2175,23 +2178,87 @@ impl Router {
                         );
                     }
                 }
-                let reply = self
-                    .send_picked_track(thread_id, is_group, &track, idx, total, pick_quality)
-                    .await;
-                self.sending_music.lock().await.remove(&lock_key);
-                reply
+                // Chưa login thì báo lỗi ngay như cũ (không spawn task
+                // nền, không giữ khóa) — test pick khi chưa login dựa
+                // vào câu này trả đồng bộ từ handle_nav.
+                let Some(bot) = self.bot.lock().await.clone() else {
+                    self.sending_music.lock().await.remove(&lock_key);
+                    commands::metrics::shared_metrics().record_error();
+                    return Reply::Text(
+                        "❌ Chưa đăng nhập Zalo nên không phát được nhạc.".to_string(),
+                    );
+                };
+                // Pick chạy NỀN: pipeline resolve→tải→convert→upload
+                // thường mất 10–40s+, vượt COMMAND_TIMEOUT 25s của đường
+                // lệnh (và 90s của đường tin thường khi mạng chậm) nên
+                // await tại chỗ gần như luôn chết giữa chừng, voice không
+                // bao giờ gửi. Spawn task riêng thì handle_nav trả ngay,
+                // không bị drop; task tự gửi voice + thẻ now-playing
+                // (hoặc câu lỗi) qua bot khi xong, kèm tag người gọi như
+                // listen.rs vẫn làm ở đường đồng bộ.
+                // Tên người gọi lấy trước khi spawn (cache-first, tối đa
+                // 800ms khi chưa cache) để task nền gắn tag được.
+                let caller_name = self.requester_name(uid_from).await;
+                let music_slot = Arc::clone(&self.music);
+                let lock_slot = Arc::clone(&self.sending_music);
+                let http = self.http.clone();
+                let thread_id_owned = thread_id.to_string();
+                let uid_owned = uid_from.to_string();
+                let bot_for_panic = Arc::clone(&bot);
+                tokio::spawn(async move {
+                    // Task trong: chạy pipeline; task ngoài await
+                    // JoinHandle để gỡ khóa MỌI đường — kể cả khi
+                    // pipeline panic (JoinHandle trả Err) hay bị hủy —
+                    // khóa kẹt là nguyên nhân mọi pick sau đều báo
+                    // "Đang phát bài khác..." tới khi restart bot.
+                    let pick = tokio::spawn(Self::run_scl_pick(
+                        bot,
+                        http,
+                        music_slot,
+                        thread_id_owned.clone(),
+                        is_group,
+                        track,
+                        idx,
+                        total,
+                        pick_quality,
+                        uid_owned,
+                        caller_name,
+                    ));
+                    let outcome = pick.await;
+                    lock_slot.lock().await.remove(&lock_key);
+                    if let Err(e) = outcome {
+                        if e.is_panic() {
+                            println!("[scl-pick] task panic ở nhóm {thread_id_owned}");
+                            let _ = bot_for_panic
+                                .send_message(
+                                    &thread_id_owned,
+                                    "❌ Phát nhạc lỗi không xác định, thử lại sau.",
+                                    is_group,
+                                )
+                                .await;
+                        }
+                    }
+                });
+                Reply::None
             }
         }
     }
 
-    /// Phát 1 bài đã chọn: ack → tải mp3 → convert AAC → gửi voice →
-    /// thẻ now-playing (JS `sendTrack` trong `core/music/command.js`).
-    /// Voice là kết quả chính; thẻ chỉ trang trí nên gửi sau voice.
-    /// Lỗi ở bước nào thì trả đúng câu lỗi đó + ghi `record_error`
-    /// (router biết chắc lệnh lỗi — không gọi `record_command_error`
-    /// để khỏi đếm trùng với `record_command` của listen).
-    async fn send_picked_track(
-        &self,
+    /// Pipeline phát 1 bài đã chọn: ack → resolve → tải mp3 → convert
+    /// AAC → gửi voice → thẻ now-playing (JS `sendTrack` trong
+    /// `core/music/command.js`). Voice là kết quả chính; thẻ chỉ trang
+    /// trí nên gửi sau voice. Lỗi ở bước nào thì trả đúng câu lỗi đó +
+    /// ghi `record_error` (router biết chắc lệnh lỗi — không gọi
+    /// `record_command_error` để khỏi đếm trùng với `record_command`
+    /// của listen). Hàm thuần (không `&self`): chạy trong task nền
+    /// spawn từ `handle_nav` nên không giữ được `&Router`; mọi thứ
+    /// cần thiết (bot/http/engine) được truyền vào rõ ràng. Tiến trình
+    /// hiện bằng 1 reaction duy nhất đổi mặt trên tin ACK
+    /// (🔍→⬇️→🎵→📤→✅/❌, best-effort) thay vì spam thêm tin mới.
+    async fn scl_pick_pipeline(
+        bot: &Arc<ZaloBot>,
+        http: &reqwest::Client,
+        engine: &mut MusicEngine,
         thread_id: &str,
         is_group: bool,
         track: &music::Track,
@@ -2199,15 +2266,10 @@ impl Router {
         total: usize,
         quality: Option<i64>,
     ) -> Reply {
-        let Some(bot) = self.bot.lock().await.clone() else {
-            commands::metrics::shared_metrics().record_error();
-            return Reply::Text(
-                "❌ Chưa đăng nhập Zalo nên không phát được nhạc.".to_string(),
-            );
-        };
         let title_short: String = track.title.chars().take(100).collect();
-        // Ack trước khi tải/chuyển đổi (chọn bài có thể mất nhiều giây).
-        if let Err(e) = bot
+        // Ack trước khi tải/chuyển đổi (chọn bài có thể mất nhiều giây);
+        // giữ lại msg_id để reaction tiến trình bám vào đúng tin này.
+        let ack_id = match bot
             .send_message(
                 thread_id,
                 &format!(
@@ -2217,24 +2279,27 @@ impl Router {
             )
             .await
         {
-            println!("[music] gửi ack chọn bài lỗi: {e}");
-        }
-        let link = track.source_url.clone().unwrap_or_default();
-        // Resolve stream URL bằng checkout/checkin (như /lyric): resolve
-        // gọi mạng SoundCloud, giữ khóa `music` xuyên suốt sẽ chặn mọi
-        // lệnh nhạc khác toàn bot trong lúc chờ mạng — checkout rồi
-        // checkin sau, không giữ lock khi await.
-        let stream_url = {
-            let mut engine = self.checkout_music().await;
-            let r = engine.resolve("scl", track).await;
-            self.checkin_music(engine).await;
-            r
+            Ok(id) => Some(id),
+            Err(e) => {
+                println!("[music] gửi ack chọn bài lỗi: {e}");
+                None
+            }
         };
+        Self::scl_progress(bot, ack_id, thread_id, is_group, "🔍").await;
+        let link = track.source_url.clone().unwrap_or_default();
+        // Resolve stream URL: engine đã checkout sẵn bởi `run_scl_pick`
+        // (giữ khóa `music` xuyên suốt sẽ chặn mọi lệnh nhạc khác toàn
+        // bot trong lúc chờ mạng — checkout rồi checkin sau, không giữ
+        // lock khi await).
+        let stream_url = engine.resolve("scl", track).await;
+        if stream_url.is_ok() {
+            Self::scl_progress(bot, ack_id, thread_id, is_group, "⬇️").await;
+        }
         let downloaded = match stream_url {
             // Quality đã tách từ lệnh (128/320, mặc định 128k ở HLS
             // nếu None) — trước đây luôn truyền None nên `/scl ... 320`
             // không bao giờ có tác dụng.
-            Ok(url) => music::soundcloud::download_to_file(&self.http, &url, "mp3", &link, quality)
+            Ok(url) => music::soundcloud::download_to_file(http, &url, "mp3", &link, quality)
                 .await
                 .map(PathBuf::from),
             Err(e) => Err(e),
@@ -2246,6 +2311,7 @@ impl Router {
                 p
             }
             Err(e) => {
+                Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không tải được bài \"{title}\": {e}\nLink: {link}",
@@ -2253,6 +2319,7 @@ impl Router {
                 ));
             }
         };
+        Self::scl_progress(bot, ack_id, thread_id, is_group, "🎵").await;
         // Convert MP3 → AAC bằng ffmpeg (blocking, tối đa 180s như JS
         // `processAudio`).
         let mp3_for_convert = mp3_path.clone();
@@ -2267,6 +2334,7 @@ impl Router {
             Ok(Ok(Ok(p))) => p,
             Ok(Ok(Err(e))) => {
                 schedule_cleanup(mp3_path);
+                Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không phát được bài \"{title}\": {e}",
@@ -2275,6 +2343,7 @@ impl Router {
             }
             Ok(Err(e)) => {
                 schedule_cleanup(mp3_path);
+                Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không phát được bài \"{title}\": chuyển AAC lỗi: {e}",
@@ -2283,6 +2352,7 @@ impl Router {
             }
             Err(_) => {
                 schedule_cleanup(mp3_path);
+                Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không phát được bài \"{title}\": chuyển AAC quá thời gian",
@@ -2292,6 +2362,7 @@ impl Router {
         };
         schedule_cleanup(mp3_path.clone());
         schedule_cleanup(aac_path.clone());
+        Self::scl_progress(bot, ack_id, thread_id, is_group, "📤").await;
         // Upload AAC rồi gửi voice (không gửi file mp3 đính kèm).
         match bot
             .upload_voice_url(&aac_path.to_string_lossy(), thread_id, is_group)
@@ -2299,14 +2370,19 @@ impl Router {
         {
             Ok(voice_url) => {
                 if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
+                    Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                     commands::metrics::shared_metrics().record_error();
                     return Reply::Text(format!(
                         "❌ Không gửi được voice bài \"{title}\": {e}",
                         title = track.title,
                     ));
                 }
+                // Voice đã tới tay — đánh dấu xong ngay trước khi render
+                // thẻ (render có thể chậm, không để user chờ mới thấy ✅).
+                Self::scl_progress(bot, ack_id, thread_id, is_group, "✅").await;
             }
             Err(e) => {
+                Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
                 return Reply::Text(format!(
                     "❌ Không tải được voice bài \"{title}\": {e}",
@@ -2318,7 +2394,7 @@ impl Router {
         // tải trước khi render — lỗi/timeout thì bỏ qua, renderer tự
         // vẽ cover fallback; lỗi ảnh không được làm hỏng voice đã gửi.
         let thumb_path = match &track.thumbnail {
-            Some(url) => download_thumbnail(&self.http, url).await,
+            Some(url) => download_thumbnail(http, url).await,
             None => None,
         };
         let card_text = format!(
@@ -2376,6 +2452,233 @@ impl Router {
                 text: card_text,
                 mentions: vec![],
             },
+        }
+    }
+
+    /// Chạy pipeline pick nhạc trong task nền (spawn từ `handle_nav`):
+    /// checkout engine, chạy pipeline, checkin engine, gắn tag người
+    /// gọi rồi tự gửi Reply cuối qua bot. Không trả Reply về cho
+    /// dispatcher nữa — dispatcher đã trả `Reply::None` ngay lúc spawn
+    /// nên không còn bị `COMMAND_TIMEOUT` 25s drop giữa chừng.
+    async fn run_scl_pick(
+        bot: Arc<ZaloBot>,
+        http: reqwest::Client,
+        music_slot: Arc<Mutex<MusicEngine>>,
+        thread_id: String,
+        is_group: bool,
+        track: music::Track,
+        idx: usize,
+        total: usize,
+        quality: Option<i64>,
+        uid_from: String,
+        caller_name: String,
+    ) {
+        let mut engine = {
+            let mut guard = music_slot.lock().await;
+            std::mem::replace(&mut *guard, MusicEngine::new(vec![]))
+        };
+        let started = Instant::now();
+        let reply = Self::scl_pick_pipeline(
+            &bot, &http, &mut engine, &thread_id, is_group, &track, idx, total, quality,
+        )
+        .await;
+        let reply = Self::tag_scl_reply(reply, &uid_from, &caller_name);
+        // Checkin engine trước khi gửi reply cuối (gửi có thể mất vài
+        // giây do upload ảnh; không giữ engine trong lúc đó). Pipeline
+        // luôn trả Reply nên checkin chạy mọi đường; chỉ panic thật mới
+        // thoát sớm — khi đó slot giữ engine rỗng, vẫn chạy được, chỉ
+        // mất cache resolve như `checkout_music` đã ghi chú.
+        *music_slot.lock().await = engine;
+        println!(
+            "[scl-pick] nhóm {thread_id} xong sau {}ms",
+            started.elapsed().as_millis()
+        );
+        Self::send_scl_reply(&bot, &thread_id, is_group, reply).await;
+    }
+
+    /// Reaction tiến trình trên tin ACK (best-effort, lỗi thì thôi):
+    /// Zalo chỉ cho 1 reaction/tin nên mặt reaction ĐỔI theo bước, tin
+    /// ACK giữ nguyên 1 tin, không spam thêm. `cli_msg_id` luôn "0"
+    /// vì `send_message_track` chưa nhận được clientId thật từ
+    /// upstream — nếu Zalo đòi cli id thật thì reaction lặng lẽ không
+    /// hiện, voice + thẻ vẫn gửi bình thường.
+    async fn scl_progress(
+        bot: &ZaloBot,
+        ack_id: Option<i64>,
+        thread_id: &str,
+        is_group: bool,
+        icon: &str,
+    ) {
+        if let Some(id) = ack_id {
+            let _ = bot
+                .add_reaction(icon, &id.to_string(), "0", thread_id, is_group)
+                .await;
+        }
+    }
+
+    /// Gửi Reply cuối của pipeline pick nền qua bot (thay cho listen.rs
+    /// gửi hộ ở đường đồng bộ). Chỉ các variant pipeline có thể trả mới
+    /// được gửi; `Voice`/`None` không xảy ra ở đây.
+    async fn send_scl_reply(bot: &ZaloBot, thread_id: &str, is_group: bool, reply: Reply) {
+        match reply {
+            Reply::Text(t) => {
+                let _ = bot.send_message(thread_id, &t, is_group).await;
+            }
+            Reply::TextWithMentions { text, mentions } => {
+                let _ = bot
+                    .send_message_with_mentions(thread_id, &text, &mentions, is_group)
+                    .await;
+            }
+            Reply::Attachment { text, file } => {
+                let _ = bot
+                    .send_attachment_with_caption(
+                        thread_id,
+                        &file.to_string_lossy(),
+                        &text,
+                        &[],
+                        is_group,
+                    )
+                    .await;
+            }
+            Reply::AttachmentWithMentions { text, file, mentions } => {
+                let _ = bot
+                    .send_attachment_with_caption(
+                        thread_id,
+                        &file.to_string_lossy(),
+                        &text,
+                        &mentions,
+                        is_group,
+                    )
+                    .await;
+            }
+            Reply::Attachments { text, files, mentions } => {
+                let mut first = true;
+                for file in &files {
+                    if first {
+                        let _ = bot
+                            .send_attachment_with_caption(
+                                thread_id,
+                                &file.to_string_lossy(),
+                                &text,
+                                &mentions,
+                                is_group,
+                            )
+                            .await;
+                        first = false;
+                    } else {
+                        let _ = bot
+                            .send_attachment(thread_id, &file.to_string_lossy(), is_group)
+                            .await;
+                    }
+                }
+            }
+            Reply::AttachmentRecall { text, file, .. }
+            | Reply::AttachmentWithMentionsRecall { text, file, .. } => {
+                // Đường nền không hẹn thu hồi được (recall sống ở
+                // listen.rs) nên gửi như ảnh thường — thẻ now-playing
+                // không dùng variant này.
+                let _ = bot
+                    .send_attachment_with_caption(
+                        thread_id,
+                        &file.to_string_lossy(),
+                        &text,
+                        &[],
+                        is_group,
+                    )
+                    .await;
+            }
+            Reply::StyledText { text, .. } => {
+                let _ = bot.send_message(thread_id, &text, is_group).await;
+            }
+            Reply::Voice { .. } | Reply::None => {}
+        }
+    }
+
+    /// Gắn tag người gọi vào Reply cuối của pipeline nền — tương đương
+    /// `tag_caller_reply` của listen.rs ở đường đồng bộ (listen gắn tag
+    /// trước khi gửi; đường nền tự gửi nên phải tự gắn): "@Tên" +
+    /// "JOHNTRAN" + mention thật ở đầu. Pipeline chỉ trả Text /
+    /// Attachment / StyledText (chưa có mention) nên chủ yếu là
+    /// prepend; variant đã có mention thì dời span cũ theo.
+    fn tag_scl_reply(reply: Reply, uid_from: &str, display_name: &str) -> Reply {
+        let name = if display_name.trim().is_empty() {
+            uid_from
+        } else {
+            display_name.trim()
+        };
+        let tag = format!("@{name}");
+        let tag_len = tag.encode_utf16().count() as i64;
+        let mk_caller = || SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag_len,
+        };
+        // Prepend "@Tên\nJOHNTRAN\n" + dời mention cũ (đơn vị UTF-16).
+        let prepend = |text: String, mut mentions: Vec<SendMention>| -> (String, Vec<SendMention>) {
+            if mentions.iter().any(|m| m.uid == uid_from) {
+                // Đã mention người gọi rồi — chỉ đảm bảo có JOHNTRAN
+                // dưới dòng tag của chính người gọi.
+                if text.starts_with(&tag) {
+                    return (insert_johntran_under_tag(&text), mentions);
+                }
+                return (text, mentions);
+            }
+            if text.starts_with(&tag) {
+                // Text đã có "@Tên" ở đầu nhưng thiếu mention thật —
+                // chỉ thêm mention đúng span, không prepend nữa.
+                mentions.insert(0, mk_caller());
+                return (insert_johntran_under_tag(&text), mentions);
+            }
+            let shift = tag_len + 10; // "@Tên" + "\nJOHNTRAN\n"
+            for m in mentions.iter_mut() {
+                m.pos += shift;
+            }
+            mentions.insert(0, mk_caller());
+            (
+                insert_johntran_under_tag(&format!("{tag}\n{text}")),
+                mentions,
+            )
+        };
+        match reply {
+            Reply::None => Reply::None,
+            Reply::Text(t) => {
+                let (text, mentions) = prepend(t, vec![]);
+                Reply::TextWithMentions { text, mentions }
+            }
+            Reply::TextWithMentions { text, mentions } => {
+                let (text, mentions) = prepend(text, mentions);
+                Reply::TextWithMentions { text, mentions }
+            }
+            Reply::Attachment { text, file } => {
+                let (text, mentions) = prepend(text, vec![]);
+                Reply::AttachmentWithMentions { text, file, mentions }
+            }
+            Reply::AttachmentWithMentions { text, file, mentions } => {
+                let (text, mentions) = prepend(text, mentions);
+                Reply::AttachmentWithMentions { text, file, mentions }
+            }
+            Reply::Attachments { text, files, mentions } => {
+                let (text, mentions) = prepend(text, mentions);
+                Reply::Attachments { text, files, mentions }
+            }
+            Reply::AttachmentRecall { text, file, recall_secs } => {
+                let (text, mentions) = prepend(text, vec![]);
+                Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs }
+            }
+            Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs } => {
+                let (text, mentions) = prepend(text, mentions);
+                Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs }
+            }
+            Reply::Voice { text, file, mentions } => {
+                let (text, mentions) = prepend(text, mentions);
+                Reply::Voice { text, file, mentions }
+            }
+            Reply::StyledText { text, mentions } => {
+                // Đường nền gửi text thường nên đổi sang TextWithMentions
+                // (giữ tag), không giữ variant styled của listen.
+                let (text, mentions) = prepend(text, mentions);
+                Reply::TextWithMentions { text, mentions }
+            }
         }
     }
 
@@ -7359,6 +7662,80 @@ mod tests {
                 "phải báo đang phát bài khác: {t}"
             ),
             _ => panic!("Pick khi lock bận phải trả Text"),
+        }
+    }
+
+    /// Pick khi chưa login: báo lỗi đồng bộ 2 lần liên tiếp — chứng
+    /// minh nhánh "chưa login" trong `handle_nav` đã gỡ khóa (không
+    /// spawn task nền, không giữ khóa): lần 2 không được báo "Đang
+    /// phát bài khác" (đó là triệu chứng khóa kẹt trước đây).
+    #[tokio::test]
+    async fn pick_khong_bot_khoa_duoc_go_sau_loi() {
+        let router = scl_test_router_with_pending("g1").await;
+        for _ in 0..2 {
+            // Pick tiêu thụ pending (remove) nên nạp lại mỗi lần —
+            // điều cần kiểm chứng là khóa, không phải pending.
+            router
+                .pending_music
+                .lock()
+                .await
+                .insert(
+                    Router::music_pending_key("g1", "u1"),
+                    Pending {
+                        provider_name: "scl".to_string(),
+                        tracks: vec![scl_test_track(1), scl_test_track(2)],
+                        query: "test".to_string(),
+                        page: 1,
+                        quality: None,
+                    },
+                );
+            let r = router.handle_nav("g1", true, "u1", "1", None).await;
+            match r {
+                Reply::Text(t) => assert!(
+                    t.contains("Chưa đăng nhập Zalo"),
+                    "pick chưa login phải báo lỗi login, nhận: {t}"
+                ),
+                _ => panic!("pick chưa login phải trả Text lỗi"),
+            }
+        }
+        assert!(
+            !router.sending_music.lock().await.contains("g1:scl"),
+            "khóa g1:scl phải được gỡ sau pick lỗi"
+        );
+    }
+
+    /// `tag_scl_reply`: gắn "@Tên\nJOHNTRAN\n..." + mention thật đúng
+    /// span UTF-16 cho cả Text lẫn Attachment (đường nền tự gửi, không
+    /// có listen.rs gắn tag hộ).
+    #[tokio::test]
+    async fn tag_scl_reply_gan_tag_va_johntran_dung_vi_tri() {
+        let tagged = Router::tag_scl_reply(Reply::Text("hello".to_string()), "u1", "Tên");
+        match tagged {
+            Reply::TextWithMentions { text, mentions } => {
+                assert_eq!(text, "@Tên\nJOHNTRAN\nhello");
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].uid, "u1");
+                assert_eq!(mentions[0].pos, 0);
+                assert_eq!(mentions[0].len, 4, "len tính theo UTF-16: @Tên = 4");
+            }
+            _ => panic!("Text phải đổi thành TextWithMentions có tag"),
+        }
+        let tagged = Router::tag_scl_reply(
+            Reply::Attachment {
+                text: "card".to_string(),
+                file: PathBuf::from("/tmp/x.png"),
+            },
+            "u9",
+            "",
+        );
+        match tagged {
+            Reply::AttachmentWithMentions { text, mentions, .. } => {
+                assert_eq!(text, "@u9\nJOHNTRAN\ncard", "tên rỗng thì tag bằng uid");
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].uid, "u9");
+                assert_eq!(mentions[0].len, 3, "len tính theo UTF-16: @u9 = 3");
+            }
+            _ => panic!("Attachment phải đổi thành AttachmentWithMentions có tag"),
         }
     }
 
