@@ -1324,6 +1324,48 @@ async fn send_processing_ack(bot: &ZaloBot, job: &Job, command: &str) -> bool {
     }
 }
 
+enum HandlerAckRace {
+    HandlerDone(Reply),
+    AckAttempted { sent: bool },
+}
+
+/// Cho handler và ACK chạy đua: nếu kết quả cuối xong trước, hủy ACK
+/// để không chèn thêm tối đa 500ms vào một lệnh vốn đã nhanh.
+async fn race_handler_with_ack(
+    handler_task: &mut tokio::task::JoinHandle<Reply>,
+    bot: &ZaloBot,
+    job: &Job,
+    ack_command: &str,
+    metric_name: &str,
+    error_context: &str,
+) -> HandlerAckRace {
+    let ack_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
+    tokio::select! {
+        biased;
+        result = &mut *handler_task => {
+            HandlerAckRace::HandlerDone(match result {
+                Ok(reply) => reply,
+                Err(error) => Reply::Text(format!(
+                    "❌ Lỗi nội bộ khi {error_context}: {error}"
+                )),
+            })
+        }
+        sent = send_processing_ack(bot, job, ack_command) => {
+            if sent {
+                shared_metrics().record_first_response_start(
+                    metric_name,
+                    ack_started_ms,
+                );
+                shared_metrics().record_first_response(
+                    metric_name,
+                    job.received.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            HandlerAckRace::AckAttempted { sent }
+        }
+    }
+}
+
 /// Reaction cuối sau khi gửi reply: chỉ thả khi bot THỰC SỰ gửi reply.
 /// `send_reply` với `Reply::None` trả `(true, None)` nên không được
 /// dựa vào `send_ok` — trước đây bot OFF (không gửi gì) vẫn thả ✅.
@@ -1479,25 +1521,24 @@ async fn process_plain_job(
             }
         }
         _ = tokio::time::sleep(FAST_ACK_DELAY) => {
-            if handler_task.is_finished() {
-                match handler_task.await {
-                    Ok(reply) => reply,
-                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý yêu cầu: {error}")),
-                }
-            } else {
-                ack_attempted = true;
-                let ack_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
-                if send_processing_ack(bot, &job, "").await {
-                    shared_metrics().record_first_response_start(&name, ack_started_ms);
-                    shared_metrics().record_first_response(
-                        &name,
-                        job.received.elapsed().as_secs_f64() * 1000.0,
-                    );
-                    first_response_recorded = true;
-                }
-                match handler_task.await {
-                    Ok(reply) => reply,
-                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý yêu cầu: {error}")),
+            match race_handler_with_ack(
+                &mut handler_task,
+                bot,
+                &job,
+                "",
+                &name,
+                "xử lý yêu cầu",
+            )
+            .await
+            {
+                HandlerAckRace::HandlerDone(reply) => reply,
+                HandlerAckRace::AckAttempted { sent } => {
+                    ack_attempted = true;
+                    first_response_recorded = sent;
+                    match handler_task.await {
+                        Ok(reply) => reply,
+                        Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý yêu cầu: {error}")),
+                    }
                 }
             }
         }
@@ -1757,27 +1798,24 @@ fn spawn_thread_worker(
                             }
                         }
                         _ = tokio::time::sleep(FAST_ACK_DELAY) => {
-                            if command_task.is_finished() {
-                                match command_task.await {
-                                    Ok(reply) => reply,
-                                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
-                                }
-                            } else {
-                                ack_attempted = true;
-                                let ack_started_ms =
-                                    job.received.elapsed().as_secs_f64() * 1000.0;
-                                if send_processing_ack(&bot2, &job, &name).await {
-                                    shared_metrics()
-                                        .record_first_response_start(&name, ack_started_ms);
-                                    shared_metrics().record_first_response(
-                                        &name,
-                                        job.received.elapsed().as_secs_f64() * 1000.0,
-                                    );
-                                    first_response_recorded = true;
-                                }
-                                match command_task.await {
-                                    Ok(reply) => reply,
-                                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
+                            match race_handler_with_ack(
+                                &mut command_task,
+                                &bot2,
+                                &job,
+                                &name,
+                                &name,
+                                "xử lý lệnh",
+                            )
+                            .await
+                            {
+                                HandlerAckRace::HandlerDone(reply) => reply,
+                                HandlerAckRace::AckAttempted { sent } => {
+                                    ack_attempted = true;
+                                    first_response_recorded = sent;
+                                    match command_task.await {
+                                        Ok(reply) => reply,
+                                        Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi xử lý lệnh: {error}")),
+                                    }
                                 }
                             }
                         }
@@ -2005,27 +2043,24 @@ fn spawn_thread_worker(
                             }
                         }
                         _ = tokio::time::sleep(FAST_ACK_DELAY) => {
-                            if handler_task.is_finished() {
-                                match handler_task.await {
-                                    Ok(reply) => reply,
-                                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi chọn nhạc: {error}")),
-                                }
-                            } else {
-                                ack_attempted = true;
-                                let ack_started_ms =
-                                    job.received.elapsed().as_secs_f64() * 1000.0;
-                                if send_processing_ack(&bot2, &job, "").await {
-                                    shared_metrics()
-                                        .record_first_response_start(&name, ack_started_ms);
-                                    shared_metrics().record_first_response(
-                                        &name,
-                                        job.received.elapsed().as_secs_f64() * 1000.0,
-                                    );
-                                    first_response_recorded = true;
-                                }
-                                match handler_task.await {
-                                    Ok(reply) => reply,
-                                    Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi chọn nhạc: {error}")),
+                            match race_handler_with_ack(
+                                &mut handler_task,
+                                &bot2,
+                                &job,
+                                "",
+                                &name,
+                                "chọn nhạc",
+                            )
+                            .await
+                            {
+                                HandlerAckRace::HandlerDone(reply) => reply,
+                                HandlerAckRace::AckAttempted { sent } => {
+                                    ack_attempted = true;
+                                    first_response_recorded = sent;
+                                    match handler_task.await {
+                                        Ok(reply) => reply,
+                                        Err(error) => Reply::Text(format!("❌ Lỗi nội bộ khi chọn nhạc: {error}")),
+                                    }
                                 }
                             }
                         }
