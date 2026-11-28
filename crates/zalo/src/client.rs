@@ -1644,7 +1644,27 @@ impl ZaloBot {
             return Err(format!("Upload failed with status {status}"));
         }
         let body = resp.bytes().await.map_err(|e| e.to_string())?;
-sticker_upload_response_value(&body, &client.ctx().secret_key)
+        let value = sticker_upload_response_value(&body, &client.ctx().secret_key)?;
+        // Chẩn đoán như [upload-diag] của Zalo-RS: chỉ ghi TÊN key +
+        // key URL nào có (không ghi giá trị URL). Dùng để chốt xem
+        // server có trả `fileUrl` không — `pick_sticker_original_url`
+        // fallback sang `normalUrl` (bản flatten, mất animation/alpha)
+        // là 1 nghi phạm khiến sticker /stk không xem được trên mobile.
+        if let Some(obj) = value.as_object() {
+            let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+            println!(
+                "[stk-upload-diag] keys=[{}] fileUrl={} file_url={} url={} oriUrl={} normalUrl={} hdUrl={} thumbUrl={}",
+                keys.join(","),
+                obj.contains_key("fileUrl"),
+                obj.contains_key("file_url"),
+                obj.contains_key("url"),
+                obj.contains_key("oriUrl"),
+                obj.contains_key("normalUrl"),
+                obj.contains_key("hdUrl"),
+                obj.contains_key("thumbUrl"),
+            );
+        }
+        Ok(value)
     }
 
     /// Gửi sticker tùy chỉnh bằng URL CDN — nửa còn lại của luồng

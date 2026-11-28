@@ -366,6 +366,17 @@ pub fn first_frame_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Frame ĐẦU của 1 sticker WebP đã ghép, encode lại thành WebP TĨNH
+/// (1 frame, quality 45 như `compose_sticker`). Dùng cho URL tĩnh
+/// (`staticImgUrl`) khi gửi sticker: mobile decode trường tĩnh bằng
+/// bộ giải mã ảnh tĩnh nên WebP động ở đó rớt (chỉ PC xem được),
+/// trong khi desktop dùng `webp.url` nên vẫn xem được. Ảnh tĩnh thì
+/// frame đầu chính là toàn bộ ảnh.
+pub fn first_frame_webp(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (first, _) = decode_first_frame(bytes)?;
+    encode_webp(&[first], &[100], WEBP_QUALITY).map_err(|e| e.to_string())
+}
+
 /// Encode các frame thành WebP: 1 frame → WebP tĩnh thường; nhiều
 /// frame → WebP động (`webp::AnimEncoder`, loop 0, timestamps cộng
 /// dồn theo duration). Quality 45, method 2 như Python.
@@ -662,6 +673,45 @@ mod tests {
         ];
         let anim = encode_webp(&frames, &[50, 50, 50], 45).unwrap();
         assert_eq!(count_webp_frames(&anim), 3);
+    }
+
+    #[test]
+    fn first_frame_webp_lay_dung_frame_dau_dang_tinh() {
+        // WebP động 3 frame → frame đầu encode lại thành WebP TĨNH
+        // (0 chunk ANMF), đúng kích thước canvas, giữ màu frame đầu.
+        let frames = vec![
+            solid_rgba(CANVAS_SIZE, CANVAS_SIZE, Rgba([10, 20, 30, 255])),
+            solid_rgba(CANVAS_SIZE, CANVAS_SIZE, Rgba([40, 50, 60, 255])),
+            solid_rgba(CANVAS_SIZE, CANVAS_SIZE, Rgba([70, 80, 90, 255])),
+        ];
+        let anim = encode_webp(&frames, &[50, 50, 50], 45).unwrap();
+        assert_eq!(count_webp_frames(&anim), 3);
+        let still = first_frame_webp(&anim).unwrap();
+        assert_eq!(count_webp_frames(&still), 0);
+        let (img, animated) = decode_first_frame(&still).unwrap();
+        assert!(!animated);
+        assert_eq!(img.dimensions(), (CANVAS_SIZE, CANVAS_SIZE));
+        // WebP là lossy (quality 45) nên màu decode lệch ±vài đơn
+        // vị so với gốc — chỉ kiểm tra gần đúng, không bằng tuyệt đối.
+        let px = img.get_pixel(0, 0);
+        assert_eq!(px[3], 255);
+        for (i, want) in [10u8, 20, 30].iter().enumerate() {
+            assert!(
+                (px[i] as i16 - *want as i16).abs() <= 5,
+                "kênh {i}: có {} muốn {want}",
+                px[i]
+            );
+        }
+        // WebP tĩnh sẵn có → frame đầu là chính nó.
+        let one = encode_webp(
+            &[solid_rgba(CANVAS_SIZE, CANVAS_SIZE, Rgba([10, 20, 30, 255]))],
+            &[50],
+            45,
+        )
+        .unwrap();
+        let still2 = first_frame_webp(&one).unwrap();
+        assert_eq!(count_webp_frames(&still2), 0);
+        assert!(first_frame_webp(&[0u8; 5]).is_err());
     }
 
     #[test]

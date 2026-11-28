@@ -18,3 +18,4 @@ zalo = { path = "../zalo" }
 anti = { path = "../anti" }
 games = { path = "../games" }
 media = { path = "../media" }
+urlencoding = "2"
