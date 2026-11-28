@@ -28,7 +28,7 @@
 //!   `failedUntil`). Lệnh KHÔNG chặn chờ tải: ảnh thiếu thì render
 //!   fallback gradient, download chạy nền cho lần sau (như JS `prepare()`
 //!   chỉ chờ tối đa 2200ms rồi vẽ tiếp).
-//! - File PNG thẻ gallery ghi ra thư mục tạm rồi xóa sau 60s (như JS
+//! - File JPEG thẻ gallery ghi ra thư mục tạm rồi xóa sau 60s (như JS
 //!   `cleanupLater`); role 2 do router kiểm tra trước khi gọi (registry
 //!   đã có entry theme role 2).
 
@@ -999,14 +999,16 @@ mod tests {
             std::fs::write(dir.join(bg.file), &jpeg).unwrap();
         }
 
-        // Không tham số → thẻ gallery, notice rỗng.
+        // Không tham số → thẻ gallery JPEG, notice rỗng.
         let ctx = ctx_for_test(vec![]);
         let reply = run_theme(&ctx).await;
         let file = match reply {
             CmdReply::Attachment { text, file } => {
                 assert_eq!(text, "");
                 assert!(file.exists(), "PNG thẻ phải được ghi ra file");
-                assert_eq!(file.extension().and_then(|e| e.to_str()), Some("png"));
+                // Canvas gửi JPEG để giảm kích thước upload; tên hàm
+                // render_png_temp giữ tương thích API cũ nhưng file thực là .jpg.
+                assert_eq!(file.extension().and_then(|e| e.to_str()), Some("jpg"));
                 file
             }
             other => panic!("gallery phải trả Attachment, got {:?}", std::mem::discriminant(&other)),
