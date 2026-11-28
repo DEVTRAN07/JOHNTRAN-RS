@@ -1431,7 +1431,7 @@ impl Router {
                     spec["latencyMs"] = serde_json::json!(ms);
                 }
                 // Render trên blocking pool (không chặn executor async).
-                match Self::render_png_to_temp(
+                match Self::render_jpeg_to_temp(
                     format!(
                         "status-{thread_id}-{}.jpg",
                         SystemTime::now()
@@ -3183,7 +3183,7 @@ impl Router {
     /// đồng bộ (vài trăm ms với canvas 1280px), giữ trên executor sẽ làm
     /// chậm mọi task khác trên cùng worker thread. Trả đường dẫn file tạm;
     /// caller giữ nguyên câu fallback khi Err.
-    async fn render_png_to_temp(
+    async fn render_jpeg_to_temp(
         file_name: String,
         spec: serde_json::Value,
     ) -> Result<PathBuf, String> {
@@ -3244,7 +3244,7 @@ impl Router {
     }
 
     /// Render thẻ GIF động + ghi file tạm trên blocking pool (như
-    /// render_png_to_temp): `canvas::render_media_gif` decode GIF gốc +
+    /// render_jpeg_to_temp): `canvas::render_media_gif` decode GIF gốc +
     /// vẽ khung Aurora lên từng frame + encode lại (đồng bộ, nặng) nên
     /// phải chạy trên blocking pool. Trả đường dẫn file tạm; caller giữ
     /// nguyên câu fallback khi Err.
@@ -3454,9 +3454,9 @@ impl Router {
             "footer": "JOHNTRAN • MUSIC"
         });
         let fallback = music::command::usage_text("scl", "SoundCloud", prefix);
-        match Self::render_png_to_temp(
+        match Self::render_jpeg_to_temp(
             format!(
-                "music-usage-{}.png",
+                "music-usage-{}.jpg",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -4535,7 +4535,7 @@ impl Router {
             "frames": frames_json,
             "newCategories": new_cats_json,
         });
-        let path = match Self::render_png_to_temp(
+        let path = match Self::render_jpeg_to_temp(
             format!("stk-get-{}.jpg", _now_ms()),
             spec,
         )
@@ -5259,7 +5259,7 @@ impl Router {
         // Thẻ bảng mục là card render — ngưỡng card (2s).
         timer.mark_card();
         let spec = Self::stk_categories_spec();
-        let path = match Self::render_png_to_temp(
+        let path = match Self::render_jpeg_to_temp(
             format!("stk-cats-{}.jpg", _now_ms()),
             spec,
         )
@@ -5413,7 +5413,7 @@ impl Router {
             "footerLeft": "Ghép khung: stk dis <số> (Ví dụ: stk dis 1)",
             "footerRight": "Xem các mục khác: stk dis",
         });
-        let path = match Self::render_png_to_temp(
+        let path = match Self::render_jpeg_to_temp(
             format!("stk-muc{category_id}-{ts}.jpg",),
             spec,
         )
@@ -5869,7 +5869,7 @@ async fn send_autosend_gif(
             "footer": "JOHNTRAN • GROUP SECURITY"
         });
         // Render trên blocking pool (không chặn executor async).
-        match Self::render_png_to_temp(
+        match Self::render_jpeg_to_temp(
             format!(
                 "anti-{}.jpg",
                 SystemTime::now()
@@ -6663,7 +6663,7 @@ async fn render_card_with_caption(
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
-    match Router::render_png_to_temp(file_name, spec.clone()).await {
+    match Router::render_jpeg_to_temp(file_name, spec.clone()).await {
         Ok(path) => {
             schedule_cleanup(path.clone());
             Reply::Attachment { text: caption, file: path }
@@ -6803,7 +6803,7 @@ async fn render_folder_menu(
         len: tag.encode_utf16().count() as i64,
     }];
 
-    match Router::render_png_to_temp(
+    match Router::render_jpeg_to_temp(
         format!(
             "folder-{}-{}.jpg",
             found.group.slug,
@@ -6923,7 +6923,7 @@ impl Router {
             pos: 0,
             len: tag.encode_utf16().count() as i64,
         }];
-        match Self::render_png_to_temp(
+        match Self::render_jpeg_to_temp(
             format!(
                 "anti-{}.jpg",
                 SystemTime::now()
@@ -8318,8 +8318,8 @@ mod tests {
                 );
                 let bytes = std::fs::read(&file).expect("đọc file thẻ");
                 assert!(
-                    bytes.starts_with(b"\x89PNG"),
-                    "thẻ /ask phải là PNG Canvas"
+                    bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+                    "thẻ /ask phải là JPEG Canvas"
                 );
                 assert!(!bytes.is_empty());
                 let _ = std::fs::remove_file(&file);
@@ -8418,15 +8418,15 @@ mod tests {
             },
         );
         // Một trang nhạc trả về thẻ lưới (Attachment, caption ghi số
-        // trang) — file PNG phải tồn tại và đúng là ảnh PNG.
+        // trang) — file JPEG phải tồn tại và đúng là ảnh JPEG.
         let caption_of = |r: Reply| match r {
             Reply::Attachment { text, file }
             | Reply::AttachmentWithMentions { text, file, .. } => {
                 assert!(file.exists(), "thẻ lưới nhạc chưa ghi file: {}", file.display());
                 let bytes = std::fs::read(&file).expect("đọc file thẻ lưới");
                 assert!(
-                    bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
-                    "thẻ lưới nhạc phải là file PNG, nhận {} byte",
+                    bytes.len() > 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+                    "thẻ lưới nhạc phải là file JPEG, nhận {} byte",
                     bytes.len()
                 );
                 text
@@ -8535,7 +8535,7 @@ mod tests {
     }
 
     /// `/scl` không args và `/scl 320` / `/scl 128` / `/scl -q 320`
-    /// đều trả THẺ usage Canvas (Attachment PNG), không trả text
+    /// đều trả THẺ usage Canvas (Attachment JPEG), không trả text
     /// thuần và không im lặng.
     #[tokio::test]
     async fn scl_khong_args_va_chi_quality_tra_the_usage_canvas() {
@@ -8556,8 +8556,8 @@ mod tests {
                     assert!(file.exists(), "thẻ usage chưa ghi file");
                     let bytes = std::fs::read(&file).expect("đọc file thẻ usage");
                     assert!(
-                        bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
-                        "thẻ usage phải là file PNG"
+                        bytes.len() > 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+                        "thẻ usage phải là file JPEG"
                     );
                     assert!(
                         text.contains("scl <từ khóa>"),
@@ -9661,12 +9661,50 @@ mod tests {
         assert!(!is_stk_not_found_error(""));
     }
 
-    /// Đọc kích thước PNG từ chunk IHDR (không cần crate image).
-    fn png_dims(bytes: &[u8]) -> (u32, u32) {
-        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']), "phải là PNG");
-        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-        (w, h)
+    /// Đọc kích thước JPEG từ marker SOF (không cần thêm crate image).
+    fn jpeg_dims(bytes: &[u8]) -> (u32, u32) {
+        assert!(bytes.starts_with(&[0xFF, 0xD8]), "phải là JPEG");
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD8 || marker == 0xD9 || marker == 0x01
+                || (0xD0..=0xD7).contains(&marker)
+            {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let segment_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if segment_len < 2 || i + segment_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7
+                    | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+            ) {
+                if segment_len < 7 {
+                    break;
+                }
+                let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return (width, height);
+            }
+            i += segment_len;
+        }
+        panic!("JPEG thiếu marker SOF hợp lệ");
     }
 
     fn router_bat_san(dir_name: &str) -> (Router, std::path::PathBuf) {
@@ -9716,7 +9754,7 @@ mod tests {
                 assert_eq!(mentions[0].uid, "u1");
                 assert_eq!(mentions[0].pos, 0);
                 let bytes = std::fs::read(&file).expect("đọc file thẻ");
-                assert_eq!(png_dims(&bytes), (750, 506));
+                assert_eq!(jpeg_dims(&bytes), (750, 506));
             }
             other => panic!("mong AttachmentWithMentions, got {other:?}"),
         }
@@ -9754,7 +9792,7 @@ mod tests {
                 assert!(text.contains("Mục 1: Anime & Biểu Cảm"), "got: {text}");
                 assert!(text.contains("khung #1–#20"));
                 let bytes = std::fs::read(&file).expect("đọc file thẻ");
-                assert_eq!(png_dims(&bytes), (750, 878));
+                assert_eq!(jpeg_dims(&bytes), (750, 878));
             }
             other => panic!("mong Attachment chi tiết mục, got {other:?}"),
         }
