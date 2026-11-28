@@ -17,15 +17,21 @@ pub const MENU_STYLE_DEFAULT: u8 = 1;
 pub enum MenuBg {
     /// Nền Aurora hiện tại (photo nếu có, không thì gradient + glow + sao).
     Aurora,
-    /// Navy đậm đặc + glow nhẹ (Classic Modern Grid).
+    /// Navy đậm đặc + glow nhẹ (Classic Modern Grid) — ảnh theme làm
+    /// nền nếu có, phủ voan navy mờ; không có ảnh thì nền cứng.
     Navy,
-    /// Nền Aurora mạnh hơn, kính mờ HUD (Aurora Cyber HUD V2).
+    /// Nền Aurora mạnh hơn, kính mờ HUD (Aurora Cyber HUD V2) — ảnh
+    /// theme làm nền nếu có, quầng + gradient tối phủ lên; không có
+    /// ảnh thì nền tối cứng.
     Hud,
     /// Photo làm mờ + kính mờ sáng (Frosted Glass Welcome).
     Frost,
-    /// Gradient pastel sáng (Pastel Neumorphic).
+    /// Gradient pastel sáng (Pastel Neumorphic) — ảnh theme làm nền
+    /// nếu có, phủ gradient pastel mờ; không có ảnh thì gradient đục.
     Pastel,
-    /// Gradient tím đậm + sao dày (Starry Night Cyber Glass).
+    /// Gradient tím đậm + sao dày (Starry Night Cyber Glass) — ảnh
+    /// theme làm nền nếu có, phủ gradient tím mờ; không có ảnh thì
+    /// gradient đục.
     Starry,
 }
 

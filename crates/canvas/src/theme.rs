@@ -903,6 +903,31 @@ pub fn paint_aurora_background(pm: &mut Pixmap, w: u32, h: u32) {
     paint_aurora_background_opts(pm, w, h, &BgOptions::default());
 }
 
+/// Vẽ RIÊNG ảnh theme đang active, full-bleed cover-crop, KHÔNG veil/
+/// glow / ribbon / sao / khung — để các mẫu menu dùng làm lớp nền đáy
+/// rồi phủ overlay riêng của từng mẫu lên trên (kính mờ: theme xuyên
+/// qua thẻ). Trả true nếu có ảnh và đã vẽ; false nếu không có ảnh
+/// (caller fallback về nền cứng của mẫu đó).
+pub fn paint_theme_photo_cover(pm: &mut Pixmap, w: u32, h: u32) -> bool {
+    let Some(img) = active_theme_photo() else {
+        return false;
+    };
+    let (iw, ih) = img.dimensions();
+    if iw == 0 || ih == 0 {
+        return false;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let scale = (wf / iw as f32).max(hf / ih as f32);
+    let dw = (iw as f32 * scale).max(1.0) as u32;
+    let dh = (ih as f32 * scale).max(1.0) as u32;
+    let resized = image::imageops::resize(&*img, dw, dh, image::imageops::FilterType::Triangle);
+    let ox = ((wf - dw as f32) / 2.0) as i32;
+    let oy = ((hf - dh as f32) / 2.0) as i32;
+    blend_image(pm, &resized, ox, oy, 1.0);
+    true
+}
+
 /// Port JS theme.paintBackground: ảnh photo full-bleed (cover crop) nếu có,
 /// không thì gradient fallback; veil navy; glow aurora; 3 ribbon bezier;
 /// 72 sao xác định; vignette; khung cyan mỏng.
@@ -910,23 +935,8 @@ pub fn paint_aurora_background_opts(pm: &mut Pixmap, w: u32, h: u32, opts: &BgOp
     let wf = w as f32;
     let hf = h as f32;
     // Layer 0: ảnh nền photo (cover crop) hoặc gradient fallback.
-    match active_theme_photo() {
-        Some(img) => {
-            let (iw, ih) = img.dimensions();
-            if iw > 0 && ih > 0 {
-                let scale = (wf / iw as f32).max(hf / ih as f32);
-                let dw = (iw as f32 * scale).max(1.0) as u32;
-                let dh = (ih as f32 * scale).max(1.0) as u32;
-                let resized =
-                    image::imageops::resize(&*img, dw, dh, image::imageops::FilterType::Triangle);
-                let ox = ((wf - dw as f32) / 2.0) as i32;
-                let oy = ((hf - dh as f32) / 2.0) as i32;
-                blend_image(pm, &resized, ox, oy, 1.0);
-            } else {
-                paint_fallback_gradient(pm, wf, hf);
-            }
-        }
-        None => paint_fallback_gradient(pm, wf, hf),
+    if !paint_theme_photo_cover(pm, w, h) {
+        paint_fallback_gradient(pm, wf, hf);
     }
     // Layer 1: navy veil.
     linear_gradient_rect(

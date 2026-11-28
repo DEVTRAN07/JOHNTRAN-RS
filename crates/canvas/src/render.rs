@@ -1680,15 +1680,23 @@ fn menu_paint_bg(pm: &mut Pixmap, st: &MenuStyle, w: u32, h: u32) {
             );
         }
         MenuBg::Navy => {
-            fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#0a1122", 1.0));
+            // Ảnh theme làm nền nếu có, phủ voan navy mờ để giữ bản sắc
+            // + chữ nổi; không có ảnh thì nền cứng như cũ.
+            if paint_theme_photo_cover(pm, w, h) {
+                fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#0a1122", 0.55));
+            } else {
+                fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#0a1122", 1.0));
+            }
             radial_glow(pm, wf * 0.15, hf * 0.10, wf * 0.50, Rgba::from_hex("#2b6cff", 0.20));
             radial_glow(pm, wf * 0.85, hf * 0.90, wf * 0.50, Rgba::from_hex("#7a5cff", 0.16));
         }
         MenuBg::Hud => {
-            // Nền ảnh tối kiểu demo 2: không có ảnh photo thật trên máy
-            // nên vẽ nền tối + quầng ấm ở giữa-phải (gợi ảnh) + quầng
-            // lạnh góc trên-trái + tối viền để chữ nổi.
-            fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#070a13", 1.0));
+            // Ảnh theme làm nền nếu có (quầng + gradient tối phủ lên trên
+            // để chữ nổi, kiểu demo 2: danh sách trên nền ảnh); không có
+            // ảnh thì vẽ nền tối + quầng (gợi ảnh) như cũ.
+            if !paint_theme_photo_cover(pm, w, h) {
+                fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#070a13", 1.0));
+            }
             radial_glow(pm, wf * 0.62, hf * 0.48, wf * 0.42, Rgba::from_hex("#6b4a2f", 0.42));
             radial_glow(pm, wf * 0.30, hf * 0.30, wf * 0.36, Rgba::from_hex("#2b3a5c", 0.45));
             radial_glow(pm, wf * 0.85, hf * 0.85, wf * 0.30, Rgba::from_hex("#1d2f55", 0.35));
@@ -1763,43 +1771,86 @@ fn menu_paint_bg(pm: &mut Pixmap, st: &MenuStyle, w: u32, h: u32) {
             );
         }
         MenuBg::Pastel => {
-            linear_gradient_rect(
-                pm,
-                0.0,
-                0.0,
-                wf,
-                hf,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                hf,
-                &[
-                    (0.0, Rgba::from_hex("#fbe9e7", 1.0)),
-                    (0.5, Rgba::from_hex("#f3e9f2", 1.0)),
-                    (1.0, Rgba::from_hex("#e3ecf7", 1.0)),
-                ],
-            );
+            // Ảnh theme làm nền nếu có, phủ gradient pastel MỜ để ảnh
+            // xuyên qua (kính mờ); không có ảnh thì gradient đục như cũ.
+            if paint_theme_photo_cover(pm, w, h) {
+                linear_gradient_rect(
+                    pm,
+                    0.0,
+                    0.0,
+                    wf,
+                    hf,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    hf,
+                    &[
+                        (0.0, Rgba::from_hex("#fbe9e7", 0.55)),
+                        (0.5, Rgba::from_hex("#f3e9f2", 0.55)),
+                        (1.0, Rgba::from_hex("#e3ecf7", 0.55)),
+                    ],
+                );
+            } else {
+                linear_gradient_rect(
+                    pm,
+                    0.0,
+                    0.0,
+                    wf,
+                    hf,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    hf,
+                    &[
+                        (0.0, Rgba::from_hex("#fbe9e7", 1.0)),
+                        (0.5, Rgba::from_hex("#f3e9f2", 1.0)),
+                        (1.0, Rgba::from_hex("#e3ecf7", 1.0)),
+                    ],
+                );
+            }
             radial_glow(pm, wf * 0.12, hf * 0.12, wf * 0.40, Rgba::from_hex("#ffcdd2", 0.55));
             radial_glow(pm, wf * 0.88, hf * 0.85, wf * 0.40, Rgba::from_hex("#bbdefb", 0.55));
         }
         MenuBg::Starry => {
-            linear_gradient_rect(
-                pm,
-                0.0,
-                0.0,
-                wf,
-                hf,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                hf,
-                &[
-                    (0.0, Rgba::from_hex("#170b38", 1.0)),
-                    (1.0, Rgba::from_hex("#070412", 1.0)),
-                ],
-            );
+            // Ảnh theme làm nền nếu có, phủ gradient tím đậm MỜ để ảnh
+            // xuyên qua (kính mờ); không có ảnh thì gradient đục như cũ.
+            if paint_theme_photo_cover(pm, w, h) {
+                linear_gradient_rect(
+                    pm,
+                    0.0,
+                    0.0,
+                    wf,
+                    hf,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    hf,
+                    &[
+                        (0.0, Rgba::from_hex("#170b38", 0.60)),
+                        (1.0, Rgba::from_hex("#070412", 0.60)),
+                    ],
+                );
+            } else {
+                linear_gradient_rect(
+                    pm,
+                    0.0,
+                    0.0,
+                    wf,
+                    hf,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    hf,
+                    &[
+                        (0.0, Rgba::from_hex("#170b38", 1.0)),
+                        (1.0, Rgba::from_hex("#070412", 1.0)),
+                    ],
+                );
+            }
             radial_glow(pm, wf * 0.15, hf * 0.10, wf * 0.50, Rgba::from_hex("#7a5cff", 0.30));
             radial_glow(pm, wf * 0.85, hf * 0.90, wf * 0.45, Rgba::from_hex("#2b6cff", 0.25));
             menu_stars(pm, wf, hf, 130, 0x9e3779b9);
@@ -9317,5 +9368,99 @@ mod tests {
         }
         let spec = json!({"type": "tb", "tbStyle": 9, "text": "x"});
         assert!(dispatch(&spec).is_ok(), "tbStyle lạ phải về mặc định 2");
+    }
+
+    /// Hồi quy: cả 6 mẫu menu đều phải đọc ảnh theme làm nền — có ảnh
+    /// thì nền khác hẳn nền cứng (ảnh xuyên qua lớp phủ mờ), không có
+    /// ảnh thì fallback đúng nền cứng cũ.
+    #[test]
+    fn menu_style_nen_doc_anh_theme() {
+        // Ảnh theme giả: xanh lá đặc (0,255,0) — khác hẳn mọi nền cứng.
+        let dir = std::env::temp_dir().join(format!(
+            "menu-theme-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục theme test");
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([0, 255, 0]));
+        img.save(dir.join("hinh-nen-gai-xinh-sexy-27.jpg"))
+            .expect("ghi jpg theme test");
+        std::fs::write(
+            dir.join("selection.json"),
+            r#"{"selected":"1","mode":"manual"}"#,
+        )
+        .expect("ghi selection test");
+        // Guard khôi phục THEME_DIR + dọn cache khi test xong (kể cả panic).
+        struct ThemeDirGuard {
+            prev: Option<String>,
+        }
+        impl Drop for ThemeDirGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var("THEME_DIR", v),
+                    None => std::env::remove_var("THEME_DIR"),
+                }
+                invalidate_theme_photo_cache("1");
+            }
+        }
+        let prev = std::env::var("THEME_DIR")
+            .or_else(|_| std::env::var("JT_THEME_DIR"))
+            .ok();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
+        let _guard = ThemeDirGuard { prev };
+        invalidate_theme_photo_cache("1");
+        assert!(
+            active_theme_photo().is_some(),
+            "ảnh theme giả phải load được"
+        );
+
+        let mean_abs_diff = |a: &Pixmap, b: &Pixmap| -> f32 {
+            let mut sum = 0f64;
+            let mut n = 0u64;
+            for y in 0..a.height() {
+                for x in 0..a.width() {
+                    let pa = a.pixel(x, y).expect("pixel a");
+                    let pb = b.pixel(x, y).expect("pixel b");
+                    sum += (pa.red() as i32 - pb.red() as i32).unsigned_abs() as f64
+                        + (pa.green() as i32 - pb.green() as i32).unsigned_abs() as f64
+                        + (pa.blue() as i32 - pb.blue() as i32).unsigned_abs() as f64;
+                    n += 1;
+                }
+            }
+            (sum / (n as f64 * 3.0)) as f32
+        };
+        let render_bg = |sid: u8| -> Pixmap {
+            let st = crate::menu_style::menu_style(sid);
+            let mut pm = new_pixmap(160, 112);
+            menu_paint_bg(&mut pm, &st, 160, 112);
+            pm
+        };
+        let mut with_photo: Vec<Pixmap> = Vec::new();
+        for sid in 1..=6u8 {
+            with_photo.push(render_bg(sid));
+        }
+        // Không có ảnh: thư mục theme rỗng → fallback nền cứng.
+        let empty = std::env::temp_dir().join(format!(
+            "menu-theme-empty-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).expect("tạo thư mục theme rỗng");
+        std::env::set_var("THEME_DIR", empty.to_str().unwrap());
+        invalidate_theme_photo_cache("1");
+        assert!(
+            active_theme_photo().is_none(),
+            "thư mục rỗng thì không có ảnh theme"
+        );
+        for (i, sid) in (1..=6u8).enumerate() {
+            let plain = render_bg(sid);
+            let diff = mean_abs_diff(&with_photo[i], &plain);
+            assert!(
+                diff > 15.0,
+                "mẫu {sid} có ảnh theme thì nền phải khác nền cứng (diff={diff:.1})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }
