@@ -4987,7 +4987,13 @@ async fn send_autosend_gif(
     ));
     if std::fs::write(&path, &bytes).is_ok() {
         let p = path.to_string_lossy().to_string();
-        let _ = bot.send_attachment(thread_id, &p, is_group).await;
+        // GIF phải đi endpoint `gif?` riêng của Zalo mới động
+        // (đúng JS vendored `sendMessage.js` nhánh gif — thumbnail
+        // qua upthumb + 1 chunk + MD5). Gửi qua đường ảnh
+        // `photo_original` (send_attachment) bị server flatten thành
+        // ảnh tĩnh nên autosend trước đây chỉ ra ảnh tĩnh. Lỗi vẫn
+        // im lặng như cũ (không spam nhóm).
+        let _ = bot.send_gif(thread_id, &p, "", is_group).await;
         schedule_cleanup(path);
     }
 }

@@ -586,6 +586,66 @@ pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
     None
 }
 
+/// Kích thước (rộng, cao) của 1 file GIF, đọc từ header GIF
+/// (Logical Screen Descriptor, bytes 6..10, u16 little-endian).
+/// Trả None khi không phải GIF (magic khác GIF87a/GIF89a), thiếu
+/// byte, hoặc rộng/cao = 0. Dùng cho đường gửi GIF riêng (`gif?`):
+/// JS lấy kích thước qua `imageMetadataGetter` (sharp); Rust đọc
+/// thẳng header, không cần thêm dependency.
+pub fn gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 10 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Params JSON cho 1 lần gửi GIF qua endpoint `gif?` — port đúng
+/// JS vendored (`vendor/zalo-client/dist/api/sendMessage.js`,
+/// nhánh gif trong `handleAttachment`): `msg` là caption (autosend
+/// gửi text riêng nên ""), `thumb_url` là URL thumbnail từ
+/// `upthumb`, `checksum_md5` là MD5 hex toàn bộ bytes GIF.
+/// `visibility`/`grid` chỉ có khi gửi vào nhóm, `toid` chỉ có khi
+/// gửi riêng — y hệt JS (field undefined thì bị lược).
+fn gif_send_params(
+    client_id: &str,
+    file_name: &str,
+    total_size: u64,
+    width: u32,
+    height: u32,
+    msg: &str,
+    thread_id: &str,
+    is_group: bool,
+    thumb_url: &str,
+    checksum_md5: &str,
+) -> Value {
+    let mut params = serde_json::json!({
+        "clientId": client_id,
+        "fileName": file_name,
+        "totalSize": total_size,
+        "width": width,
+        "height": height,
+        "msg": msg,
+        "type": 1,
+        "ttl": 0,
+        "checksum": checksum_md5,
+        "totalChunk": 1,
+        "chunkId": 1,
+        "thumb": thumb_url,
+    });
+    if is_group {
+        params["visibility"] = serde_json::json!(0);
+        params["grid"] = Value::String(thread_id.to_string());
+    } else {
+        params["toid"] = Value::String(thread_id.to_string());
+    }
+    params
+}
+
 const STICKER_SUFFIX: &str = "?sticker.webp";
 
 /// Áp đúng quy tắc JS `buildStickerUrl` (core/stickerService.js):
@@ -1779,6 +1839,188 @@ impl ZaloBot {
         Ok(result)
     }
 
+    /// Tạo thumbnail cho GIF — port đúng JS `upthumb` trong
+    /// sendMessage.js (vendored zalo-client): POST toàn bộ bytes GIF
+    /// làm `fileContent` (filename "blob", contentType "image/png")
+    /// lên `{file}/api/message/upthumb?` — CHÚ Ý: JS dùng base
+    /// `/api/message/` (ThreadType.User) CẢ KHI gửi vào nhóm, giữ
+    /// nguyên như vậy. Trả thumb URL server trả về.
+    async fn upthumb_gif(&self, gif_bytes: &[u8]) -> Result<String, String> {
+        let client = self.api.api_client();
+        let params = serde_json::json!({
+            "clientId": now_ms(),
+            "imei": client.ctx().imei,
+        });
+        let encrypted = client
+            .encode_aes(&params.to_string())
+            .ok_or_else(|| "Không mã hóa được thông tin upthumb.".to_string())?;
+        let file_base = client
+            .service_url("file", "/api")
+            .map_err(|e| e.to_string())?;
+        let upload_path = format!("{}/message/upthumb", file_base.trim_end_matches('/'));
+        let url = client
+            .make_url(&upload_path, &[("params", encrypted)], true)
+            .map_err(|e| e.to_string())?;
+        let base = session_base(client);
+        let http = zalo_rs::http::get_http(&base)
+            .await
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new().part(
+            "fileContent",
+            reqwest::multipart::Part::bytes(gif_bytes.to_vec())
+                .file_name("blob")
+                .mime_str("image/png")
+                .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new())),
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_static("https://chat.zalo.me"),
+        );
+        headers.insert(
+            reqwest::header::REFERER,
+            reqwest::header::HeaderValue::from_static("https://chat.zalo.me/"),
+        );
+        if let Ok(ua) = reqwest::header::HeaderValue::from_str(&client.ctx().user_agent) {
+            headers.insert(reqwest::header::USER_AGENT, ua);
+        }
+        let resp = http
+            .client
+            .post(&url)
+            .headers(headers)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("Upthumb GIF lỗi HTTP {status}"));
+        }
+        let body = resp.bytes().await.map_err(|e| e.to_string())?;
+        let value = sticker_upload_response_value(&body, &client.ctx().secret_key)?;
+        value
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "Upthumb GIF không trả về URL thumbnail.".to_string())
+    }
+
+    /// Gửi 1 file GIF ĐỘNG qua endpoint GIF riêng của Zalo
+    /// (`/api/group|message/gif?`) — port đúng JS vendored
+    /// (`vendor/zalo-client/dist/api/sendMessage.js`, nhánh gif
+    /// trong `handleAttachment`): thumbnail qua `upthumb` + 1 chunk
+    /// duy nhất (totalChunk=1, chunkId=1) + checksum MD5 + params
+    /// mã hóa AES. ĐÂY mới là đường gửi GIF thật của Zalo; gửi GIF
+    /// qua `send_attachment` (đường ảnh `photo_original`) bị server
+    /// flatten thành ảnh tĩnh nên autosend trước đây chỉ ra ảnh tĩnh
+    /// (cùng họ lỗi HD: `oriUrl` fallback về `normalUrl`). Lỗi trả
+    /// nguyên văn để caller quyết định (autosend nuốt im như cũ).
+    pub async fn send_gif(
+        &self,
+        thread_id: &str,
+        file_path: &str,
+        msg: &str,
+        is_group: bool,
+    ) -> Result<Value, String> {
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| format!("Không tìm thấy file GIF cần gửi: {e}"))?;
+        let (width, height) =
+            gif_dimensions(&bytes).ok_or_else(|| "File không phải GIF hợp lệ.".to_string())?;
+        let file_name = Path::new(file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.gif")
+            .to_string();
+        let total_size = bytes.len() as u64;
+        let checksum = zalo_rs::crypto::md5_hex(&bytes);
+        let thumb_url = self.upthumb_gif(&bytes).await?;
+        let client_id = now_ms().to_string();
+        let params = gif_send_params(
+            &client_id,
+            &file_name,
+            total_size,
+            width,
+            height,
+            msg,
+            thread_id,
+            is_group,
+            &thumb_url,
+            &checksum,
+        );
+        let client = self.api.api_client();
+        let encrypted = client
+            .encode_aes(&params.to_string())
+            .ok_or_else(|| "Không mã hóa được thông tin gửi GIF.".to_string())?;
+        let file_base = client
+            .service_url("file", "/api")
+            .map_err(|e| e.to_string())?;
+        let upload_path = format!(
+            "{}/{}/gif",
+            file_base.trim_end_matches('/'),
+            if is_group { "group" } else { "message" }
+        );
+        let url = client
+            .make_url(
+                &upload_path,
+                &[
+                    ("nretry", "0".to_string()),
+                    ("params", encrypted),
+                    ("type", "1".to_string()),
+                ],
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        let base = session_base(client);
+        let http = zalo_rs::http::get_http(&base)
+            .await
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new().part(
+            "chunkContent",
+            reqwest::multipart::Part::bytes(bytes)
+                .file_name(file_name)
+                .mime_str("application/octet-stream")
+                .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new())),
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_static("https://chat.zalo.me"),
+        );
+        headers.insert(
+            reqwest::header::REFERER,
+            reqwest::header::HeaderValue::from_static("https://chat.zalo.me/"),
+        );
+        if let Ok(ua) = reqwest::header::HeaderValue::from_str(&client.ctx().user_agent) {
+            headers.insert(reqwest::header::USER_AGENT, ua);
+        }
+        let resp = http
+            .client
+            .post(&url)
+            .headers(headers)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("Gửi GIF lỗi HTTP {status}"));
+        }
+        let body = resp.bytes().await.map_err(|e| e.to_string())?;
+        // Response GIF: thử parse kiểu envelope upload trước (như
+        // sticker), không được thì JSON thường (resolveResponse của
+        // JS cũng chỉ parse JSON đã giải mã); 2xx mà không parse
+        // được vẫn tính là gửi xong để caller không báo lỗi oan.
+        match sticker_upload_response_value(&body, &client.ctx().secret_key) {
+            Ok(v) => Ok(v),
+            Err(_) => match serde_json::from_slice::<Value>(&body) {
+                Ok(v) => Ok(v),
+                Err(_) => Ok(serde_json::json!({})),
+            },
+        }
+    }
+
     /// Tải media từ CDN Zalo bằng phiên đăng nhập — đúng JS
     /// `api.fetchZaloMedia({url})` (core/stickerService.js):
     /// chỉ nhận URL host CDN Zalo, ≤20MB, ≥64 byte, trả
@@ -2656,6 +2898,78 @@ mod tests {
         assert!(
             sticker_upload_response_value(body.as_bytes(), "BBBBBBBBBBBBBBBBBBBBBB==").is_err()
         );
+    }
+
+    // Đường gửi GIF riêng (`gif?`): đọc kích thước từ header GIF.
+    #[test]
+    fn gif_dimensions_doc_header_gif_that() {
+        // Header GIF89a thật: rộng 500 (0x01F4 LE), cao 280 (0x0118 LE).
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&[0xF4, 0x01, 0x18, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(gif_dimensions(&gif), Some((500, 280)));
+        // GIF87a cũng đọc được.
+        let mut gif87 = b"GIF87a".to_vec();
+        gif87.extend_from_slice(&[0x40, 0x01, 0xF0, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(gif_dimensions(&gif87), Some((320, 240)));
+        // Không phải GIF -> None (PNG, rỗng, thiếu byte).
+        assert_eq!(gif_dimensions(b"\x89PNG\r\n\x1a\n0000000000"), None);
+        assert_eq!(gif_dimensions(b""), None);
+        assert_eq!(gif_dimensions(b"GIF89a\x01"), None);
+        // Rộng = 0 -> None (header hỏng, không gửi kích thước bậy).
+        let mut zero = b"GIF89a".to_vec();
+        zero.extend_from_slice(&[0x00, 0x00, 0x18, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(gif_dimensions(&zero), None);
+    }
+
+    // Params gửi GIF đúng shape JS vendored (nhánh gif sendMessage.js).
+    #[test]
+    fn gif_send_params_dung_shape_js() {
+        let checksum = zalo_rs::crypto::md5_hex(b"abc");
+        assert_eq!(checksum, "900150983cd24fb0d6963f7d28e17f72");
+        let p = gif_send_params(
+            "1700000000000",
+            "autosend-1.gif",
+            12345,
+            500,
+            280,
+            "",
+            "1071396243319512371",
+            true,
+            "https://thumb/x",
+            &checksum,
+        );
+        assert_eq!(p["clientId"], "1700000000000");
+        assert_eq!(p["fileName"], "autosend-1.gif");
+        assert_eq!(p["totalSize"], 12345);
+        assert_eq!(p["width"], 500);
+        assert_eq!(p["height"], 280);
+        assert_eq!(p["msg"], "");
+        assert_eq!(p["type"], 1);
+        assert_eq!(p["ttl"], 0);
+        assert_eq!(p["totalChunk"], 1);
+        assert_eq!(p["chunkId"], 1);
+        assert_eq!(p["checksum"], "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(p["thumb"], "https://thumb/x");
+        // Nhóm: có grid + visibility 0, không có toid.
+        assert_eq!(p["grid"], "1071396243319512371");
+        assert_eq!(p["visibility"], 0);
+        assert!(p.get("toid").is_none());
+        // Riêng: có toid, không có grid/visibility.
+        let p2 = gif_send_params(
+            "1",
+            "a.gif",
+            10,
+            100,
+            100,
+            "",
+            "418669971689260834",
+            false,
+            "https://thumb/x",
+            &checksum,
+        );
+        assert_eq!(p2["toid"], "418669971689260834");
+        assert!(p2.get("grid").is_none());
+        assert!(p2.get("visibility").is_none());
     }
 
     #[test]
