@@ -178,8 +178,11 @@ struct MetricsInner {
     first_response_start_by_command: HashMap<String, VecDeque<f64>>,
     /// Mẫu "lệnh → Zalo gửi xong" (first response) toàn bộ lệnh.
     first_response: VecDeque<f64>,
-    /// Mẫu "lệnh → Zalo gửi xong" theo từng lệnh.
+    /// Mẫu "lệnh → Zalo gửi xong" theo từng lệnh (ACK hoặc reply đầu).
     first_response_by_command: HashMap<String, VecDeque<f64>>,
+    /// Mẫu thời gian nhận event → gửi xong kết quả cuối cùng theo lệnh;
+    /// không bị thay thế bởi ACK sớm.
+    final_response_by_command: HashMap<String, VecDeque<f64>>,
     /// Mẫu độ trễ từng chặng listener ("ingest", "dispatch", ...) —
     /// chặng nào chưa từng đo thì vắng mặt (snapshot để trống).
     listener_stages: HashMap<String, VecDeque<f64>>,
@@ -220,6 +223,7 @@ impl MetricsInner {
             first_response_start_by_command: HashMap::new(),
             first_response: VecDeque::new(),
             first_response_by_command: HashMap::new(),
+            final_response_by_command: HashMap::new(),
             listener_stages: HashMap::new(),
             handler_latencies: HashMap::new(),
             api_calls: HashMap::new(),
@@ -380,6 +384,21 @@ impl Metrics {
         MetricsInner::push_named_sample(
             first_response,
             first_response_by_command,
+            name,
+            latency_ms,
+        );
+    }
+
+    /// Ghi nhận độ trễ tới khi Zalo gửi xong KẾT QUẢ CUỐI của lệnh.
+    /// Khác first-response: ACK trung gian không kết thúc mẫu này.
+    pub fn record_final_response(&self, name: &str, latency_ms: f64) {
+        if !latency_ms.is_finite() || latency_ms < 0.0 {
+            return;
+        }
+        let name = if name.is_empty() { "unknown" } else { name };
+        let mut inner = self.inner.lock().unwrap();
+        MetricsInner::push_stage_sample(
+            &mut inner.final_response_by_command,
             name,
             latency_ms,
         );
@@ -640,6 +659,7 @@ pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
     let first_response_by_command = cmd_latency_list(&inner.first_response_by_command);
     let first_response_start_by_command =
         cmd_latency_list(&inner.first_response_start_by_command);
+    let final_response_by_command = cmd_latency_list(&inner.final_response_by_command);
     let listener_stages = cmd_latency_list(&inner.listener_stages);
     let slow_handlers = cmd_latency_list(&inner.handler_latencies);
     let api_calls = cmd_latency_list(&inner.api_calls);
@@ -668,6 +688,7 @@ pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
         api_calls,
         first_response_start_by_command,
         first_response_by_command,
+        final_response_by_command,
         sdk_phases,
         event_loop,
         uptime_minutes: inner.started_at.elapsed().as_secs() / 60,
@@ -1691,6 +1712,13 @@ mod metrics_tests {
         assert_eq!(snap.first_response_by_command.len(), 2);
         assert_eq!(snap.first_response_by_command[0].command, "menu");
         assert_eq!(snap.first_response_start_by_command.len(), 1);
+        assert!(snap.final_response_by_command.is_empty());
+        m.record_final_response("menu", 1_250.0);
+        m.record_final_response("menu", 700.0);
+        let completed = m.snapshot_stats();
+        assert_eq!(completed.final_response_by_command.len(), 1);
+        assert_eq!(completed.final_response_by_command[0].command, "menu");
+        assert!((completed.final_response_by_command[0].avg_ms - 975.0).abs() < 1e-6);
         assert_eq!(snap.listener_stages.len(), 2);
         // dispatch P95 (200) > ingest P95 (15) -> đứng đầu.
         assert_eq!(snap.listener_stages[0].command, "dispatch");
