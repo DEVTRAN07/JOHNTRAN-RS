@@ -1601,9 +1601,24 @@ pub fn autosend_plan(
                 "⚠️ Nhóm này chưa bật autosend. Gõ `autosend on` trước đã.".to_string(),
             );
         }
-        return AutoStep::Reply(
-            "📩 Tin thử autosend\nNếu thấy tin này là tính năng hoạt động.".to_string(),
-        );
+        // Gửi TIN THẬT theo giờ hiện tại + GIF (như tin chào mừng khi
+        // bật): dùng lại step SetAutosendThenReply — router gửi
+        // `immediate` qua send_autosend_welcome (text + GIF ngẫu nhiên).
+        // Giữ nguyên trạng thái: không đổi cờ bật, không đánh dấu giờ
+        // đã gửi (để tick theo giờ vẫn chạy bình thường).
+        let gif_url = {
+            let mut rng = rand::thread_rng();
+            gif_urls.choose(&mut rng).cloned()
+        };
+        return AutoStep::SetAutosendThenReply {
+            enabled: state.enabled,
+            hour_key: state.last_hour_key.clone(),
+            text: "📩 Đã gửi tin thử autosend.".to_string(),
+            immediate: Some(AutosendSend {
+                text: autosend_welcome_message_at(now_unix_secs),
+                gif_url,
+            }),
+        };
     }
 
     if args.first().map(|s| s.as_str()) == Some("all") {
@@ -2237,6 +2252,65 @@ mod tests {
         match step {
             AutoStep::Reply(t) => assert!(t.contains("chỉ có thể dùng trong nhóm")),
             _ => panic!("mong Reply chỉ-nhóm, got {step:?}"),
+        }
+    }
+
+    #[test]
+    fn autosend_plan_test_gui_tin_that_va_gif() {
+        // Đã bật + test lúc 07:00 → gửi tin thật theo giờ + GIF, KHÔNG
+        // đổi trạng thái (cờ bật giữ nguyên, không đánh dấu giờ đã gửi).
+        let state = AutosendState {
+            enabled: true,
+            last_hour_key: Some("2026-11-25-06".to_string()),
+        };
+        let gifs = vec![s("https://i.imgur.com/WgrgquD.gif")];
+        let step = autosend_plan(&args(&["test"]), true, &state, &gifs, 1_795_564_800);
+        match step {
+            AutoStep::SetAutosendThenReply {
+                enabled,
+                hour_key,
+                text,
+                immediate,
+            } => {
+                assert!(enabled);
+                assert_eq!(hour_key.as_deref(), Some("2026-11-25-06"));
+                assert!(text.contains("Đã gửi tin thử"));
+                let imm = immediate.expect("test phải gửi tin thật ngay");
+                assert!(imm.text.contains("Bây Giờ Là: 07:00"));
+                assert_eq!(
+                    imm.gif_url.as_deref(),
+                    Some("https://i.imgur.com/WgrgquD.gif")
+                );
+            }
+            _ => panic!("mong SetAutosendThenReply, got {step:?}"),
+        }
+        // Alias "thu" cũng vậy.
+        let step = autosend_plan(&args(&["thu"]), true, &state, &gifs, 1_795_564_800);
+        assert!(matches!(
+            step,
+            AutoStep::SetAutosendThenReply { .. }
+        ));
+        // Giờ im lặng (03:00) → vẫn gửi tin fallback, không đánh dấu giờ.
+        let step = autosend_plan(&args(&["test"]), true, &state, &gifs, 1_795_636_800);
+        match step {
+            AutoStep::SetAutosendThenReply {
+                hour_key, immediate, ..
+            } => {
+                assert_eq!(hour_key.as_deref(), Some("2026-11-25-06"));
+                let imm = immediate.expect("giờ im lặng vẫn gửi tin fallback");
+                assert!(imm.text.contains("Đây Là Tin Nhắn Tự Động (1 tiếng/lần)"));
+            }
+            _ => panic!("mong SetAutosendThenReply, got {step:?}"),
+        }
+        // Không có gif → chỉ gửi text, vẫn là tin thật.
+        let step = autosend_plan(&args(&["test"]), true, &state, &[], 1_795_564_800);
+        match step {
+            AutoStep::SetAutosendThenReply { immediate, .. } => {
+                let imm = immediate.expect("không gif vẫn gửi text thật");
+                assert!(imm.gif_url.is_none());
+                assert!(imm.text.contains("Bây Giờ Là: 07:00"));
+            }
+            _ => panic!("mong SetAutosendThenReply, got {step:?}"),
         }
     }
 }
