@@ -2453,6 +2453,17 @@ impl Router {
         }
     }
 
+    /// Upload voice thiếu `fileUrl` có đáng thử lại không: upstream
+    /// (Zalo-RS `resolve_file_url`) trả đúng câu
+    /// "Upload finished without a fileUrl (file_done event never
+    /// arrived)" khi server không trả `fileUrl` trong chunk response
+    /// và event `file_done` cũng không về trong 120s. Mỗi lần upload
+    /// là độc lập nên thử lại 1 lần thường qua được; các lỗi upload
+    /// khác (mạng rớt, file lỗi, hết dung lượng...) thì KHÔNG retry.
+    fn scl_upload_thieu_file_url(e: &str) -> bool {
+        e.contains("without a fileUrl") || e.contains("file_done event never arrived")
+    }
+
     /// Pipeline phát 1 bài đã chọn: ack → resolve → tải mp3 → convert
     /// AAC → gửi voice → thẻ now-playing (JS `sendTrack` trong
     /// `core/music/command.js`). Voice là kết quả chính; thẻ chỉ trang
@@ -2573,10 +2584,31 @@ impl Router {
         schedule_cleanup(aac_path.clone());
         Self::scl_progress(bot, ack_id, thread_id, is_group, "📤").await;
         // Upload AAC rồi gửi voice (không gửi file mp3 đính kèm).
-        match bot
-            .upload_voice_url(&aac_path.to_string_lossy(), thread_id, is_group)
-            .await
-        {
+        // Server thỉnh thoảng không trả `fileUrl` (chunk không có +
+        // event `file_done` không về trong 120s) — lỗi này thử lại
+        // 1 lần sau 3s, mỗi lần upload là độc lập nên thường qua
+        // được; các lỗi khác báo luôn, không retry.
+        let mut lan_thu = 0;
+        let voice_url = loop {
+            match bot
+                .upload_voice_url(&aac_path.to_string_lossy(), thread_id, is_group)
+                .await
+            {
+                Ok(url) => break Ok(url),
+                Err(e) => {
+                    lan_thu += 1;
+                    if lan_thu == 1 && Self::scl_upload_thieu_file_url(&e) {
+                        println!(
+                            "[scl-pick] upload voice thiếu fileUrl, thử lại lần 2 sau 3s: {e}"
+                        );
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                    break Err(e);
+                }
+            }
+        };
+        match voice_url {
             Ok(voice_url) => {
                 if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
                     Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
@@ -8469,6 +8501,34 @@ mod tests {
                 _ => panic!("/scl {args:?} phải trả thẻ usage Canvas"),
             }
         }
+    }
+
+    #[test]
+    fn scl_chi_retry_khi_upload_thieu_file_url() {
+        // Lỗi live 2026-11-28: server không trả fileUrl (chunk không
+        // có + event file_done không về trong 120s) — thử lại 1 lần
+        // thường qua vì mỗi lần upload độc lập.
+        assert!(Router::scl_upload_thieu_file_url(
+            "Upload finished without a fileUrl (file_done event never arrived)"
+        ));
+        assert!(Router::scl_upload_thieu_file_url(
+            "Upload finished without a fileUrl"
+        ));
+        assert!(Router::scl_upload_thieu_file_url(
+            "file_done event never arrived"
+        ));
+        // Các lỗi upload khác thì KHÔNG retry.
+        assert!(!Router::scl_upload_thieu_file_url(
+            "connection reset by peer"
+        ));
+        assert!(!Router::scl_upload_thieu_file_url(
+            "Zalo không trả URL file âm thanh sau upload."
+        ));
+        assert!(!Router::scl_upload_thieu_file_url(""));
+        assert!(!Router::scl_upload_thieu_file_url("timeout"));
+        assert!(!Router::scl_upload_thieu_file_url(
+            "Upload finished without a response"
+        ));
     }
 
     fn scl_test_track(i: i64) -> music::Track {
