@@ -7,6 +7,12 @@
 //! YouTube, Twitter (X) — đúng `supportedPlatforms` của JS; link khác
 //! (vd drive.google.com, imgur...) bị bỏ qua lặng lẽ.
 //!
+//! Trình tải chính là yt-dlp (binary ngoài, 1000+ trang): trích media
+//! trực tiếp qua `yt-dlp --dump-json`, fallback extractor cũ theo
+//! nền tảng khi yt-dlp lỗi (TikTok: tikwm; còn lại: og-meta/page-scan).
+//! Máy chạy bot cần cài yt-dlp (`brew install yt-dlp` trên Mac);
+//! thiếu binary thì autodown báo rõ về nhóm thay vì lỗi chung chung.
+//!
 //! Luồng đúng bản JS (kể cả thứ tự kiểm tra trong vòng lặp từng URL):
 //! 1. Bỏ qua tin không phải nhóm, nhóm tắt autodown, config global tắt,
 //!    tin nhắn là lệnh (bắt đầu bằng prefix).
@@ -36,8 +42,9 @@
 //!
 //! Khác biệt có chủ ý so với bản JS:
 //! - JS trích URL cả từ `event.data.content/propertyExt/quote/href/msg`
-//!   (object event Zalo đầy đủ); bản Rust chỉ nhận text tin nhắn —
-//!   router/listen truyền text đã gộp (xem điểm tích hợp cuối file).
+//!   (object event Zalo đầy đủ); bản Rust trích từ text tin nhắn +
+//!   thêm URL quét từ event thô (`extra_urls_text` — link dạng thẻ
+//!   không có text vẫn bắt được; listen truyền text đã gộp).
 //! - Không dùng crate `regex` (commands không có dep này): quét
 //!   URL/meta-tag/googlevideo bằng code tay, đã test khớp các mẫu JS.
 //! - JS cắt chuỗi theo đơn vị UTF-16; bản Rust cắt theo ký tự (char) —
@@ -312,6 +319,50 @@ pub fn extract_urls(text: &str) -> Vec<String> {
 
 /// Port JS `isCommandMessage`: text (đã trim đầu) bắt đầu bằng prefix
 /// thì là lệnh → pipeline bỏ qua. Prefix rỗng coi như không có prefix.
+/// Trích thêm URL từ event thô (tin dạng thẻ link/attachment có thể
+/// không có text — URL nằm trong `content.href`/`quote`/`msg`...).
+/// Quét đệ quy mọi chuỗi trong JSON (sâu tối đa 5), chạy `extract_urls`
+/// trên từng chuỗi, khử trùng (giữ thứ tự xuất hiện), nối bằng khoảng
+/// trắng để gộp vào text đưa cho `plan_supported_urls`. Chỉ dùng làm
+/// đầu vào phụ (đã lọc nền tảng ở `plan_supported_urls`) nên URL CDN
+/// của chính attachment cũng không lọt qua.
+pub fn extra_urls_text(raw: &serde_json::Value) -> String {
+    fn walk(
+        v: &serde_json::Value,
+        depth: usize,
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        match v {
+            serde_json::Value::String(s) => {
+                for u in extract_urls(s) {
+                    if seen.insert(u.clone()) {
+                        out.push(u);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, depth - 1, out, seen);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (_, val) in map {
+                    walk(val, depth - 1, out, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    walk(raw, 5, &mut out, &mut seen);
+    out.join(" ")
+}
+
 pub fn is_command_message(text: &str, prefix: &str) -> bool {
     if prefix.is_empty() {
         return false;
@@ -422,7 +473,7 @@ pub fn safe_filename(s: &str, fallback: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
     pub platform: Platform,
-    /// Nguồn trích xuất: base tikwm / `"og-meta"` / `"page-scan"`.
+    /// Nguồn trích xuất: `"yt-dlp"` / base tikwm / `"og-meta"` / `"page-scan"`.
     pub source: String,
     pub title: String,
     pub author: String,
@@ -464,6 +515,9 @@ pub struct AutodownEventCtx<'a> {
     pub tiktok_api_url: &'a str,
     /// Cookie Facebook/Instagram (`config.media.facebook_cookies`, "" = không có).
     pub facebook_cookies: &'a str,
+    /// Đường dẫn binary yt-dlp (`config.autodown.yt_dlp_path`,
+    /// `"yt-dlp"` = tìm qua PATH).
+    pub yt_dlp_path: &'a str,
     /// Prefix lệnh (`"/"`) — tin bắt đầu bằng prefix thì bỏ qua.
     pub prefix: &'a str,
 }
@@ -1192,15 +1246,198 @@ async fn extract_generic(
     extract_og_media(http, url, Platform::Generic, allowed_hosts, "").await
 }
 
+/// Timeout chạy yt-dlp 1 lần (tải trang + trích JSON). Chạy trong task
+/// nền autodown nên không vướng tiêu chí <1s của lệnh.
+const YT_DLP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Thông báo khi máy chạy bot chưa cài yt-dlp — trả về nhóm để user
+/// biết phải làm gì, thay vì lỗi chung chung.
+pub const YT_DLP_MISSING_MSG: &str =
+    "chưa cài yt-dlp trên máy chạy bot — cài bằng `brew install yt-dlp` rồi restart bot";
+
+/// Lỗi của yt-dlp: thiếu binary (báo rõ, không fallback) hay chạy lỗi
+/// / không có media (caller fallback extractor cũ).
+enum YtdlpError {
+    Missing,
+    Failed(String),
+}
+
+/// Chạy `yt-dlp --dump-json --no-playlist <url>` 1 lần, trả JSON.
+/// `--no-warnings` để stdout là JSON sạch (cảnh báo không lẫn vào).
+async fn run_ytdlp_dump_json(yt_dlp_path: &str, url: &str) -> Result<Value, YtdlpError> {
+    let fut = tokio::process::Command::new(yt_dlp_path)
+        .args(["--dump-json", "--no-playlist", "--no-warnings", url])
+        .output();
+    let out = match tokio::time::timeout(YT_DLP_TIMEOUT, fut).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(YtdlpError::Missing);
+        }
+        Ok(Err(e)) => return Err(YtdlpError::Failed(e.to_string())),
+        Err(_) => {
+            return Err(YtdlpError::Failed(
+                "yt-dlp quá thời gian 90s".to_string(),
+            ));
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        return Err(YtdlpError::Failed(if last.is_empty() {
+            format!("yt-dlp lỗi (exit {})", out.status)
+        } else {
+            truncate_chars(last, 200)
+        }));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    serde_json::from_str(trimmed)
+        .or_else(|_| {
+            // Phòng khi có nhiều dòng JSON: thử dòng đầu tiên.
+            let first = trimmed.lines().next().unwrap_or("");
+            serde_json::from_str(first)
+        })
+        .map_err(|e| YtdlpError::Failed(format!("yt-dlp trả JSON lỗi: {e}")))
+}
+
+/// Chọn URL media trực tiếp từ `formats` của yt-dlp: ưu tiên format
+/// gộp (video+audio) có độ phân giải cao nhất; nếu không có thì
+/// video-only tốt nhất + audio-only tốt nhất (trả về cặp
+/// `(video_url, audio_url)`).
+fn pick_ytdlp_media(formats: &[Value]) -> (String, String) {
+    fn codec(v: &Value, key: &str) -> String {
+        as_trimmed_str(v.get(key))
+    }
+    fn has_codec(c: &str) -> bool {
+        !c.is_empty() && c != "none"
+    }
+    fn height(v: &Value) -> i64 {
+        v.get("height").and_then(|x| x.as_i64()).unwrap_or(0)
+    }
+    fn size(v: &Value) -> i64 {
+        v.get("filesize")
+            .and_then(|x| x.as_i64())
+            .or_else(|| v.get("filesize_approx").and_then(|x| x.as_i64()))
+            .unwrap_or(0)
+    }
+    fn url_of(v: &Value) -> String {
+        as_trimmed_str(v.get("url"))
+    }
+    let mut best_combined: Option<&Value> = None;
+    let mut best_video: Option<&Value> = None;
+    let mut best_audio: Option<&Value> = None;
+    for f in formats {
+        if url_of(f).is_empty() {
+            continue;
+        }
+        let vc = codec(f, "vcodec");
+        let ac = codec(f, "acodec");
+        let key = (height(f), size(f));
+        let better = |cur: &Option<&Value>| match cur {
+            None => true,
+            Some(c) => key > (height(c), size(c)),
+        };
+        if has_codec(&vc) && has_codec(&ac) {
+            if better(&best_combined) {
+                best_combined = Some(f);
+            }
+        } else if has_codec(&vc) {
+            if better(&best_video) {
+                best_video = Some(f);
+            }
+        } else if has_codec(&ac) {
+            if better(&best_audio) {
+                best_audio = Some(f);
+            }
+        }
+    }
+    if let Some(f) = best_combined {
+        return (url_of(f), String::new());
+    }
+    (
+        best_video.map(url_of).unwrap_or_default(),
+        best_audio.map(url_of).unwrap_or_default(),
+    )
+}
+
+/// Parse JSON `yt-dlp --dump-json` thành MediaInfo. Trả `None` khi
+/// không có URL media trực tiếp nào dùng được.
+fn parse_ytdlp_json(v: &Value, platform: Platform, page_url: &str) -> Option<MediaInfo> {
+    let title = as_trimmed_str(v.get("title"));
+    let author = as_trimmed_str(v.get("uploader")).if_empty(as_trimmed_str(v.get("channel")));
+    let duration = v
+        .get("duration")
+        .and_then(|x| x.as_f64())
+        .map(|d| d as i64)
+        .unwrap_or(0);
+    let thumbnail = as_trimmed_str(v.get("thumbnail"));
+    let page = as_trimmed_str(v.get("webpage_url")).if_empty(page_url.to_string());
+    let (video_url, audio_url) = match v.get("formats").and_then(|f| f.as_array()) {
+        Some(formats) if !formats.is_empty() => pick_ytdlp_media(formats),
+        _ => (as_trimmed_str(v.get("url")), String::new()),
+    };
+    if video_url.is_empty() && audio_url.is_empty() {
+        return None;
+    }
+    Some(MediaInfo {
+        platform,
+        source: "yt-dlp".to_string(),
+        title: if title.is_empty() {
+            format!("{} video", platform.as_str())
+        } else {
+            title
+        },
+        author,
+        duration,
+        thumbnail,
+        video_url,
+        audio_url,
+        page_url: page,
+    })
+}
+
+/// Trích media bằng yt-dlp (trình tải chính — 1000+ trang).
+/// Thiếu binary → `Missing`; chạy lỗi / không có media → `Failed`.
+async fn extract_with_ytdlp(
+    yt_dlp_path: &str,
+    platform: Platform,
+    url: &str,
+) -> Result<MediaInfo, YtdlpError> {
+    let json = run_ytdlp_dump_json(yt_dlp_path, url).await?;
+    parse_ytdlp_json(&json, platform, url).ok_or_else(|| {
+        YtdlpError::Failed("yt-dlp không tìm được media trực tiếp".to_string())
+    })
+}
+
 /// Trích media info từ link theo nền tảng (chỉ gọi mạng, không chạm
 /// state): kiểm tra circuit + ghi kết quả circuit do caller làm
 /// (xem `autodown_handle_event_concurrent`) để không giữ lock state
 /// xuyên suốt lúc tải trang/oEmbed.
+///
+/// Thứ tự: yt-dlp trước (trình tải chính); thiếu binary thì báo rõ
+/// (không fallback — extractor cũ cũng sẽ lỗi và che mất nguyên nhân);
+/// yt-dlp chạy lỗi thì fallback extractor cũ theo nền tảng
+/// (TikTok: tikwm; còn lại: og-meta/page-scan).
 async fn extract_by_platform(
     ctx: &AutodownEventCtx<'_>,
     platform: Platform,
     url: &str,
 ) -> Result<MediaInfo, String> {
+    match extract_with_ytdlp(ctx.yt_dlp_path, platform, url).await {
+        Ok(info) => return Ok(info),
+        Err(YtdlpError::Missing) => return Err(YT_DLP_MISSING_MSG.to_string()),
+        Err(YtdlpError::Failed(e)) => {
+            println!(
+                "[autodown] yt-dlp lỗi ({} {url}), fallback extractor cũ: {e}",
+                platform.as_str()
+            );
+        }
+    }
     match platform {
         Platform::TikTok => extract_tiktok(ctx.http, url, ctx.tiktok_api_url).await,
         Platform::Facebook | Platform::Instagram => {
@@ -1581,6 +1818,7 @@ mod tests {
             allowed_hosts: &[],
             tiktok_api_url: "",
             facebook_cookies: "",
+            yt_dlp_path: "yt-dlp",
             prefix: "/",
         }
     }
@@ -2153,5 +2391,125 @@ mod tests {
         let out = autodown_handle_event(&mut st, &ctx, "xem https://youtu.be/abc", "t1", true, true).await;
         assert!(out.is_empty(), "cache lỗi → bỏ qua, không thử lại trong 60s");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- yt-dlp: chọn format / parse JSON (dữ liệu mẫu cố định, offline) ---
+
+    fn ytdlp_sample_formats() -> Vec<Value> {
+        vec![
+            serde_json::json!({"format_id": "18", "url": "https://cdn.example/360.mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "filesize": 1000}),
+            serde_json::json!({"format_id": "22", "url": "https://cdn.example/720.mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "filesize": 5000}),
+            serde_json::json!({"format_id": "137", "url": "https://cdn.example/1080v.mp4", "vcodec": "avc1", "acodec": "none", "height": 1080, "filesize": 9000}),
+            serde_json::json!({"format_id": "140", "url": "https://cdn.example/audio.m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 800}),
+        ]
+    }
+
+    #[test]
+    fn ytdlp_pick_format_uu_tien_format_gop() {
+        // Có format gộp 720p → lấy nó, không lấy video-only 1080p.
+        let (video, audio) = pick_ytdlp_media(&ytdlp_sample_formats());
+        assert_eq!(video, "https://cdn.example/720.mp4");
+        assert!(audio.is_empty());
+    }
+
+    #[test]
+    fn ytdlp_pick_format_tach_video_audio_khi_khong_co_gop() {
+        let formats = vec![
+            serde_json::json!({"format_id": "136", "url": "https://cdn.example/720v.mp4", "vcodec": "avc1", "acodec": "none", "height": 720, "filesize": 4000}),
+            serde_json::json!({"format_id": "137", "url": "https://cdn.example/1080v.mp4", "vcodec": "avc1", "acodec": "none", "height": 1080, "filesize": 9000}),
+            serde_json::json!({"format_id": "139", "url": "https://cdn.example/audio-low.m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 300}),
+            serde_json::json!({"format_id": "140", "url": "https://cdn.example/audio.m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 800}),
+        ];
+        let (video, audio) = pick_ytdlp_media(&formats);
+        assert_eq!(video, "https://cdn.example/1080v.mp4");
+        assert_eq!(audio, "https://cdn.example/audio.m4a");
+    }
+
+    #[test]
+    fn ytdlp_pick_format_bo_format_khong_url_va_rong() {
+        assert_eq!(pick_ytdlp_media(&[]), (String::new(), String::new()));
+        let formats = vec![
+            serde_json::json!({"format_id": "999", "vcodec": "avc1", "acodec": "mp4a", "height": 720}),
+        ];
+        assert_eq!(pick_ytdlp_media(&formats), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn ytdlp_parse_json_du_field() {
+        let v: Value = serde_json::json!({
+            "title": "Clip hay",
+            "uploader": "Kênh A",
+            "duration": 125.6,
+            "thumbnail": "https://cdn.example/thumb.jpg",
+            "webpage_url": "https://www.youtube.com/watch?v=abc",
+            "formats": ytdlp_sample_formats(),
+        });
+        let info = parse_ytdlp_json(&v, Platform::Youtube, "https://youtu.be/abc").unwrap();
+        assert_eq!(info.source, "yt-dlp");
+        assert_eq!(info.title, "Clip hay");
+        assert_eq!(info.author, "Kênh A");
+        assert_eq!(info.duration, 125);
+        assert_eq!(info.thumbnail, "https://cdn.example/thumb.jpg");
+        assert_eq!(info.video_url, "https://cdn.example/720.mp4");
+        assert_eq!(info.page_url, "https://www.youtube.com/watch?v=abc");
+    }
+
+    #[test]
+    fn ytdlp_parse_json_khong_co_media() {
+        // Không formats, không url gốc → None.
+        let v: Value = serde_json::json!({"title": "Clip", "formats": []});
+        assert!(parse_ytdlp_json(&v, Platform::Youtube, "https://youtu.be/abc").is_none());
+        // Chỉ có url gốc (extractor đơn giản) → dùng làm video_url.
+        let v2: Value = serde_json::json!({"title": "Clip", "url": "https://cdn.example/direct.mp4"});
+        let info = parse_ytdlp_json(&v2, Platform::Twitter, "https://x.com/u/status/1").unwrap();
+        assert_eq!(info.video_url, "https://cdn.example/direct.mp4");
+    }
+
+    #[tokio::test]
+    async fn extract_by_platform_ytdlp_thieu_binary_bao_loi_ro() {
+        // Binary không tồn tại → lỗi rõ "chưa cài yt-dlp", không gọi mạng.
+        let http = test_client();
+        let (cache, root) = test_cache("ytdlp-missing");
+        let ctx = AutodownEventCtx {
+            http: &http,
+            media_cache: &cache,
+            allowed_hosts: &[],
+            tiktok_api_url: "",
+            facebook_cookies: "",
+            yt_dlp_path: "/khong/co/yt-dlp",
+            prefix: "/",
+        };
+        let err = extract_by_platform(&ctx, Platform::Youtube, "https://youtu.be/abc")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("yt-dlp"),
+            "lỗi phải nhắc yt-dlp, nhận được: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- extra_urls_text: URL trong event thô ---
+
+    #[test]
+    fn extra_urls_text_lay_href_trong_content_object() {
+        let raw: Value = serde_json::json!({
+            "data": {
+                "content": {"title": "xem này", "href": "https://youtu.be/abc"},
+                "msg": "gửi bạn https://www.tiktok.com/@u/video/1 nhé",
+                "quote": {"content": "https://youtu.be/abc"}
+            }
+        });
+        let got = extra_urls_text(&raw);
+        assert!(got.contains("https://youtu.be/abc"), "got={got}");
+        assert!(got.contains("https://www.tiktok.com/@u/video/1"), "got={got}");
+        // Trùng (href + quote) → chỉ 1 lần.
+        assert_eq!(got.matches("https://youtu.be/abc").count(), 1);
+    }
+
+    #[test]
+    fn extra_urls_text_rong_khi_khong_co_link() {
+        let raw: Value = serde_json::json!({"data": {"content": "hello", "uidFrom": "123"}});
+        assert!(extra_urls_text(&raw).is_empty());
     }
 }

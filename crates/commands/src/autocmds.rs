@@ -1322,6 +1322,14 @@ pub struct AutodownConfig {
     pub max_concurrent_downloads: u32,
     #[serde(default = "default_max_video_mb")]
     pub max_video_mb: u32,
+    /// Đường dẫn binary yt-dlp — trình tải chính của autodown
+    /// (1000+ trang: YouTube, TikTok, Facebook, Instagram, Twitter/X...).
+    /// `"yt-dlp"` = tìm qua PATH; có thể ghi đường dẫn tuyệt đối,
+    /// vd `/opt/homebrew/bin/yt-dlp`. Máy chạy bot cần cài yt-dlp
+    /// (`brew install yt-dlp` trên Mac) — thiếu binary thì autodown
+    /// báo rõ về nhóm thay vì lỗi chung chung.
+    #[serde(default = "default_yt_dlp_path")]
+    pub yt_dlp_path: String,
 }
 
 fn default_true() -> bool {
@@ -1351,6 +1359,9 @@ fn default_max_concurrent() -> u32 {
 fn default_max_video_mb() -> u32 {
     200
 }
+fn default_yt_dlp_path() -> String {
+    "yt-dlp".to_string()
+}
 
 impl Default for AutodownConfig {
     fn default() -> Self {
@@ -1364,6 +1375,7 @@ impl Default for AutodownConfig {
             cache_ttl_ms: 600_000,
             max_concurrent_downloads: 3,
             max_video_mb: 200,
+            yt_dlp_path: "yt-dlp".to_string(),
         }
     }
 }
@@ -1400,7 +1412,8 @@ pub fn autodown_status_text(
          • Cache TTL: {}s | Dedup: {}s\n\
          • Max concurrent: {} | Max video: {}MB\n\
          • Active downloads: {}\n\
-         • Circuits: {circuits}",
+         • Circuits: {circuits}\n\
+         • yt-dlp: {}",
         if group_enabled { "BẬT" } else { "TẮT" },
         cfg.enabled,
         cfg.rate_limit_max,
@@ -1412,6 +1425,7 @@ pub fn autodown_status_text(
         cfg.max_concurrent_downloads,
         cfg.max_video_mb,
         stats.active_downloads,
+        cfg.yt_dlp_path,
     )
 }
 

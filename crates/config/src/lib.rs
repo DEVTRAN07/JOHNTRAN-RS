@@ -162,6 +162,9 @@ pub struct AutodownConfig {
     pub cache_ttl_ms: u64,
     pub max_concurrent_downloads: u32,
     pub max_video_mb: u32,
+    /// Đường dẫn binary yt-dlp — trình tải chính của autodown.
+    /// `"yt-dlp"` = tìm qua PATH (máy chạy bot cần `brew install yt-dlp`).
+    pub yt_dlp_path: String,
 }
 
 impl Default for AutodownConfig {
@@ -176,6 +179,7 @@ impl Default for AutodownConfig {
             cache_ttl_ms: 600_000,
             max_concurrent_downloads: 3,
             max_video_mb: 200,
+            yt_dlp_path: "yt-dlp".to_string(),
         }
     }
 }
@@ -726,6 +730,12 @@ fn apply_env_value(cfg: &mut Config, path: &[String], raw: &str) {
         ("autodown", "max_video_mb", 2) => {
             cfg.autodown.max_video_mb = parse_u32_env(raw, cfg.autodown.max_video_mb)
         }
+        ("autodown", "yt_dlp_path", 2) => {
+            let v = unquote(raw);
+            if !v.is_empty() {
+                cfg.autodown.yt_dlp_path = v;
+            }
+        }
         _ => {}
     }
 }
@@ -1266,6 +1276,12 @@ fn apply_toml_scalar(cfg: &mut Config, section: &str, key: &str, val: &TomlValue
         ("autodown", "max_video_mb") => {
             cfg.autodown.max_video_mb = toml_u64(val, cfg.autodown.max_video_mb as u64) as u32
         }
+        ("autodown", "yt_dlp_path") => {
+            let v = toml_str(val);
+            if !v.is_empty() {
+                cfg.autodown.yt_dlp_path = v;
+            }
+        }
         _ => {}
     }
 }
@@ -1621,6 +1637,12 @@ pub fn load(path: &str) -> Config {
                 }
                 ("autodown", "max_video_mb") => {
                     cfg.autodown.max_video_mb = parse_u32(val, cfg.autodown.max_video_mb)
+                }
+                ("autodown", "yt_dlp_path") => {
+                    let v = strip_quotes(val);
+                    if !v.is_empty() {
+                        cfg.autodown.yt_dlp_path = v;
+                    }
                 }
                 _ => {}
             }

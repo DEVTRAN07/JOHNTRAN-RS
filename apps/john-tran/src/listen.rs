@@ -3629,6 +3629,8 @@ struct AutodownHandle {
     allowed_hosts: Vec<String>,
     tiktok_api_url: String,
     facebook_cookies: String,
+    /// Đường dẫn binary yt-dlp (`config.autodown.yt_dlp_path`).
+    yt_dlp_path: String,
 }
 
 async fn run_autodown(
@@ -3648,6 +3650,7 @@ async fn run_autodown(
         allowed_hosts: &handle.allowed_hosts,
         tiktok_api_url: &handle.tiktok_api_url,
         facebook_cookies: &handle.facebook_cookies,
+        yt_dlp_path: &handle.yt_dlp_path,
         prefix,
     };
     let steps =
@@ -4126,6 +4129,7 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
         allowed_hosts: cfg.privacy.allowed_hosts.clone(),
         tiktok_api_url: cfg.services.tiktok_api_url.clone(),
         facebook_cookies: cfg.media.facebook_cookies.clone(),
+        yt_dlp_path: cfg.autodown.yt_dlp_path.clone(),
     });
     let allow_self_anti = cfg.allow_self_anti;
     let mut flush_tick = tokio::time::interval(Duration::from_millis(topchat_flush_ms()));
@@ -4740,7 +4744,23 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     continue;
                                 }
                                 let text_trim = text.trim().to_string();
-                                if text_trim.is_empty() {
+                                // 2.6 (autodown): link dạng thẻ/attachment
+                                // có thể không có text — URL nằm trong
+                                // `content.href`/`quote`/`msg` của event
+                                // thô. Trích thêm để autodown vẫn bắt được.
+                                let autodown_extra = if is_group {
+                                    commands::autodown_event::extra_urls_text(raw)
+                                } else {
+                                    String::new()
+                                };
+                                let autodown_may_run = is_group
+                                    && group_settings
+                                        .as_ref()
+                                        .map(|gs| gs.bot_enabled && gs.autodown_enabled)
+                                        .unwrap_or(false);
+                                if text_trim.is_empty()
+                                    && (autodown_extra.is_empty() || !autodown_may_run)
+                                {
                                     continue;
                                 }
                                 // 2.6 (autodown) + 2.12 (autokick): chỉ
@@ -4753,7 +4773,15 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                                 let ad2 = autodown.clone();
                                                 let bot2 = bot.clone();
                                                 let tid2 = thread_id.clone();
-                                                let text2 = text_trim.clone();
+                                                // Gộp thêm URL trích từ event
+                                                // thô (link dạng thẻ không
+                                                // có text) để autodown xử
+                                                // lý cùng lúc với text.
+                                                let text2 = if autodown_extra.is_empty() {
+                                                    text_trim.clone()
+                                                } else {
+                                                    format!("{text_trim} {autodown_extra}")
+                                                };
                                                 let prefix2 = gs.prefix.clone();
                                                 tokio::spawn(async move {
                                                     run_autodown(&ad2, &bot2, &tid2, &text2, &prefix2).await;
@@ -4848,6 +4876,12 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                             }
                                         }
                                     }
+                                }
+                                // Tin không text (chỉ có link dạng thẻ) đã
+                                // cho autodown chạy ở trên thì dừng ở đây —
+                                // không đưa vào hàng đợi lệnh.
+                                if text_trim.is_empty() {
+                                    continue;
                                 }
                                 // Rút mentions / quote / quoted_uid 1 lần từ
                                 // event thô (parseQuote + extractMentions của

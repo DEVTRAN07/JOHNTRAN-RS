@@ -748,6 +748,7 @@ impl Router {
                     cache_ttl_ms: config.autodown.cache_ttl_ms,
                     max_concurrent_downloads: config.autodown.max_concurrent_downloads,
                     max_video_mb: config.autodown.max_video_mb,
+                    yt_dlp_path: config.autodown.yt_dlp_path.clone(),
                 },
             ),
         ));

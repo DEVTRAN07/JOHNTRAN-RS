@@ -157,7 +157,7 @@ cache_ttl = 300000 # thời gian nhớ danh sách chọn bài (ms)
 soundcloud_client_id = "" # để trống = bot tự lấy client_id từ asset chính chủ SoundCloud
 soundcloud_client_secret = "" # API chính thức: set MUSIC__SOUNDCLOUD_CLIENT_SECRET, không commit secret
 
-# ===== TẢI MEDIA (autodown — pure JS, không cần Python/yt-dlp) =====
+# ===== TẢI MEDIA (autodown — trình tải chính là yt-dlp, 1000+ trang) =====
 [media]
 # Cookie TikTok để qua anti-bot khi lấy thông tin profile/video.
 # Lấy: đăng nhập tiktok.com trên trình duyệt → F12 Console → document.cookie → copy chuỗi.
@@ -178,3 +178,4 @@ url_dedup_ttl_ms = 120000 # tránh xử lý trùng cùng 1 link trong khoảng n
 cache_ttl_ms = 600000 # cache media đã tải (ms) = 10 phút
 max_concurrent_downloads = 3 # số tải song đồng thời tối đa
 max_video_mb = 200 # giới hạn dung lượng video mỗi file (MB)
+yt_dlp_path = "yt-dlp" # đường dẫn binary yt-dlp (tìm qua PATH); máy chạy bot CẦN cài yt-dlp: brew install yt-dlp (Mac) — thiếu thì autodown báo rõ về nhóm
