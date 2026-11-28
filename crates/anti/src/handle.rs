@@ -715,6 +715,43 @@ pub fn utf16_slice(text: &str, pos: usize, len: usize) -> Option<String> {
     String::from_utf16(&units[pos..end]).ok()
 }
 
+/// Parse một giá trị JSON có thể là object sẵn hoặc chuỗi JSON chứa object.
+/// Server echo có thể trả chuỗi JSON như lúc gửi, hoặc object đã parse.
+fn as_json_object(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(_) => Some(v.clone()),
+        Value::String(s) => serde_json::from_str::<Value>(s).ok().filter(|p| p.is_object()),
+        _ => None,
+    }
+}
+
+/// Có phải sticker tùy chỉnh (custom sticker) gửi qua đường ảnh không.
+///
+/// `/stk` gửi sticker qua POST `/api/group/photo_url` nên server echo trả về
+/// tin dạng ảnh (`msgType` kiểu photo) — `get_message_kind` xếp nhầm thành
+/// `"photo"` và luật `/antistk` không khớp. Dấu sticker nằm trong content:
+/// `properties.ext.sSrcStr == "@NGH_STICKER"` hoặc `jcp.pStickerType == 1`.
+/// Dấu `@NGH_STICKER` là duy nhất cho sticker tùy chỉnh — ảnh thường (menu
+/// card, ảnh user gửi) không có nên không false-positive.
+pub fn is_custom_sticker_message(data: &Value) -> bool {
+    let Some(content) = data.get("content").filter(|v| v.is_object()) else {
+        return false;
+    };
+    if let Some(props) = content.get("properties").and_then(as_json_object) {
+        if let Some(ext) = props.get("ext").and_then(as_json_object) {
+            if ext.get("sSrcStr").and_then(|v| v.as_str()) == Some("@NGH_STICKER") {
+                return true;
+            }
+        }
+    }
+    if let Some(jcp) = content.get("jcp").and_then(as_json_object) {
+        if jcp.get("pStickerType").and_then(|v| v.as_u64()) == Some(1) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Loại tin nhắn — port `getMessageKind`. Trả `None` khi không xác định
 /// được loại (JS trả `null` khi `msgType` rỗng).
 pub fn get_message_kind(data: &Value) -> Option<&'static str> {
@@ -734,6 +771,12 @@ pub fn get_message_kind(data: &Value) -> Option<&'static str> {
         .to_lowercase();
     let content_href = v_str(&content, "href").unwrap_or("").to_lowercase();
 
+    // Sticker tùy chỉnh gửi qua đường ảnh (vd /stk): echo trả về dạng photo
+    // nhưng content mang dấu @NGH_STICKER/pStickerType — kiểm tra ĐẦU TIÊN
+    // vì dấu này là xác định tuyệt đối, tránh bị nhánh gif/photo chặn trước.
+    if is_custom_sticker_message(data) {
+        return Some("sticker");
+    }
     if msg_type.contains("qr")
         || v_bool(&content, "isQr")
         || v_bool(&content, "isQR")
@@ -835,7 +878,10 @@ pub fn is_photo_message(data: &Value) -> bool {
 /// Có phải tin nhắn sticker không (port `isStickerMessage`).
 pub fn is_sticker_message(data: &Value) -> bool {
     let msg_type = v_str(data, "msgType").unwrap_or("").to_lowercase();
-    msg_type == "chat.sticker" || msg_type == "sticker" || msg_type.ends_with(".sticker")
+    msg_type == "chat.sticker"
+        || msg_type == "sticker"
+        || msg_type.ends_with(".sticker")
+        || is_custom_sticker_message(data)
 }
 
 /// Text thuần của tin nhắn — port `extractPlainMessageText`.
@@ -2970,6 +3016,71 @@ mod tests {
             let out2 = h.plan(AntiEventType::Message, &ev_text("chao"));
             assert!(is_ignore(&out2), "co {flag} khong chan tin chu: {out2:?}");
         }
+    }
+
+    #[test]
+    fn anti_sticker_chan_custom_sticker_qua_photo_url() {
+        // /stk gửi sticker qua đường ảnh: msgType chat.photo nhưng content
+        // mang dấu @NGH_STICKER → luật anti_sticker phải chặn.
+        let mut h = Harness::new();
+        h.flags.anti_sticker = true;
+        let event = ev_kind(
+            "chat.photo",
+            json!({"title": "", "href": "https://x/s.webp", "properties": "{\"subType\":0,\"ext\":\"{\\\"sSrcStr\\\":\\\"@NGH_STICKER\\\",\\\"sSrcType\\\":0}\"}"}),
+        );
+        let out = h.plan(AntiEventType::Message, &event);
+        assert!(has_delete(actions_of(&out).expect("co anti_sticker phai xoa custom sticker")));
+        // Biến thể dấu jcp (chuỗi JSON).
+        let event2 = ev_kind(
+            "chat.photo",
+            json!({"title": "", "href": "https://x/s.webp", "jcp": "{\"pStickerType\":1}"}),
+        );
+        let out2 = h.plan(AntiEventType::Message, &event2);
+        assert!(has_delete(actions_of(&out2).expect("co anti_sticker phai xoa sticker dau jcp")));
+        // Sát live hơn: tin do chính bot gửi (isSelf) + allow_self_anti.
+        let mut h2 = Harness::new();
+        h2.flags.anti_sticker = true;
+        h2.allow_self_anti = true;
+        let self_event = json!({"threadId": "G1", "isSelf": true, "data": {"uidFrom": "BOT1", "dName": "Bot", "msgType": "chat.photo", "content": {"title": "", "href": "https://x/s.webp", "properties": "{\"subType\":0,\"ext\":\"{\\\"sSrcStr\\\":\\\"@NGH_STICKER\\\",\\\"sSrcType\\\":0}\"}"}, "cliMsgId": "c1", "msgId": "m1"}});
+        let out3 = h2.plan(AntiEventType::Message, &self_event);
+        assert!(has_delete(
+            actions_of(&out3).expect("allow_self_anti: phai xoa custom sticker do bot gui")
+        ));
+    }
+
+    #[test]
+    fn anti_sticker_khong_chan_anh_thuong() {
+        // Chống false-positive — QUAN TRỌNG: menu card bot gửi là ảnh thường.
+        let mut h = Harness::new();
+        h.flags.anti_sticker = true;
+        let out = h.plan(AntiEventType::Message, &ev_photo());
+        assert!(is_ignore(&out), "anh thuong khong bi chan boi anti_sticker: {out:?}");
+        // Ảnh có properties nhưng sSrcStr khác thì cũng không chặn.
+        let event = ev_kind(
+            "chat.photo",
+            json!({"title": "", "href": "https://x/a.jpg", "properties": "{\"subType\":0,\"ext\":\"{\\\"sSrcStr\\\":\\\"@OTHER\\\",\\\"sSrcType\\\":0}\"}"}),
+        );
+        let out2 = h.plan(AntiEventType::Message, &event);
+        assert!(is_ignore(&out2), "anh co sSrcStr khac khong bi chan: {out2:?}");
+    }
+
+    #[test]
+    fn get_message_kind_nhan_custom_sticker() {
+        let photo_sticker = json!({"msgType": "chat.photo", "content": {"href": "https://x/s.webp", "properties": "{\"ext\":\"{\\\"sSrcStr\\\":\\\"@NGH_STICKER\\\"}\"}"}});
+        assert_eq!(get_message_kind(&photo_sticker), Some("sticker"));
+        let photo = json!({"msgType": "chat.photo", "content": {"href": "https://x/a.jpg"}});
+        assert_eq!(get_message_kind(&photo), Some("photo"));
+    }
+
+    #[test]
+    fn is_sticker_message_nhan_custom_sticker() {
+        let by_props = json!({"msgType": "chat.photo", "content": {"properties": "{\"ext\":\"{\\\"sSrcStr\\\":\\\"@NGH_STICKER\\\"}\"}"}});
+        assert!(is_sticker_message(&by_props));
+        // Dạng object (không phải chuỗi JSON) cũng phải nhận.
+        let by_jcp = json!({"msgType": "chat.photo", "content": {"jcp": {"pStickerType": 1}}});
+        assert!(is_sticker_message(&by_jcp));
+        let photo = json!({"msgType": "chat.photo", "content": {"href": "https://x/a.jpg"}});
+        assert!(!is_sticker_message(&photo));
     }
 
     #[test]
