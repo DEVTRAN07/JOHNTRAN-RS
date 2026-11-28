@@ -14,9 +14,8 @@
 //! 3 = Aurora Cyber HUD V2 (demo 2), 4 = Frosted Glass Welcome (demo 3),
 //! 5 = Pastel Neumorphic (demo 4), 6 = Starry Night Cyber Glass (demo 5).
 //! 2 mẫu tb: 1 = Thẻ RTF Hiện Đại, 2 = Minimalist Capsule 1 dòng (mặc định).
-//! Nội dung trong thumbnail: 10 mục tổng thật của /menu (INFO 2, UTILITY 6,
-//! MUSIC 2, GAME 4, TOOLS 4, ANTI 24, GROUP 3, ADMIN 9, BOT 6, SPECIAL 4 =
-//! 64 lệnh); tb dùng ví dụ đã chốt 21:47 (Anti-Link).
+//! Thumbnail dùng chung renderer menu hiện tại để số liệu lấy từ registry
+//! thay vì đóng đinh số lệnh cũ; tb dùng ví dụ đã chốt 21:47 (Anti-Link).
 
 use serde_json::Value;
 use tiny_skia::Pixmap;
