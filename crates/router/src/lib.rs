@@ -33,7 +33,7 @@ use zalo::{SendMention, ZaloBot};
 use rand::seq::SliceRandom;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::{Store, ThreadData, ThreadStore};
@@ -622,14 +622,26 @@ fn read_local_decor_frame(dir: &std::path::Path, file: &str) -> Option<Vec<u8>> 
 
 /// Lưu khung xuống ổ cứng (ghi file tạm rồi rename để không ai đọc
 /// phải file tải dở). Lỗi ghi chỉ bỏ qua, không chặn gửi sticker.
+/// Tên file tạm riêng cho từng writer STK. PID tránh trùng giữa process,
+/// sequence nguyên tử tránh trùng giữa task cùng key / cùng mili-giây.
+static STK_CACHE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn unique_stk_cache_temp_path(dir: &std::path::Path, key: &str) -> PathBuf {
+    let sequence = STK_CACHE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{key}-{}-{sequence}.tmp", std::process::id()))
+}
+
+/// Lưu khung xuống ổ cứng bằng file tạm riêng rồi rename atomically.
+/// Writer thua race chỉ xóa file tạm của chính nó.
 fn save_local_decor_frame(dir: &std::path::Path, file: &str, bytes: &[u8]) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let tmp = dir.join(format!(".{file}.tmp"));
+    let tmp = unique_stk_cache_temp_path(dir, file);
     if std::fs::write(&tmp, bytes).is_ok() {
         let _ = std::fs::rename(&tmp, dir.join(file));
     }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 /// Lấy bytes khung Discord: có file local thì đọc từ ổ cứng luôn;
@@ -5352,8 +5364,8 @@ impl Router {
                         continue;
                     };
                     let path = preview_dir.join(format!("{id}.png"));
-                    let thread_tag = format!("{:?}", std::thread::current().id());
-                    let tmp = preview_dir.join(format!(".{id}-{ts}-{thread_tag}.tmp"));
+                    let tmp =
+                        unique_stk_cache_temp_path(&preview_dir, &format!("{id}-{ts}"));
                     if std::fs::write(&tmp, &png).is_ok() {
                         let installed = std::fs::rename(&tmp, &path).is_ok()
                             || std::fs::read(&path)
@@ -10206,5 +10218,22 @@ mod tests {
         assert!(!mentions_within_first_line("@An\nChào bạn!", &m2));
         // Không có mention nào → chèn được (không span nào để lệch).
         assert!(mentions_within_first_line("@An\nChào bạn!", &[]));
+    }
+}
+
+
+#[cfg(test)]
+mod stk_cache_temp_path_tests {
+    use super::unique_stk_cache_temp_path;
+    use std::path::Path;
+
+    #[test]
+    fn concurrent_stk_writers_get_distinct_temp_paths() {
+        let dir = Path::new("data/discord_decor");
+        let first = unique_stk_cache_temp_path(dir, "frame-42.png");
+        let second = unique_stk_cache_temp_path(dir, "frame-42.png");
+        assert_ne!(first, second);
+        assert!(first.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
+        assert!(second.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
     }
 }
