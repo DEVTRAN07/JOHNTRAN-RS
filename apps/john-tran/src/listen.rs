@@ -1744,6 +1744,9 @@ fn spawn_thread_worker(
 ) -> mpsc::Sender<Job> {
     let (tx, mut rx) = mpsc::channel::<Job>(THREAD_QUEUE_CAPACITY);
     tokio::spawn(async move {
+        // Một group worker sở hữu cả command queue và plain/game FIFO.
+        // Giữ counter cho tới khi cả hai consumer đều kết thúc.
+        let worker_metrics_guard = Arc::new(GroupWorkerMetricsGuard::new());
         // Prefix riêng của nhóm (SettingsCache refresh tối đa 60s/lần).
         // Không dùng prefix toàn cục lúc khởi động nữa: nhóm đổi prefix
         // riêng hoặc /reloadconfig đổi prefix toàn cục đều có hiệu lực
@@ -1768,7 +1771,9 @@ fn spawn_thread_worker(
         let plain_bot = bot.clone();
         let plain_panel = panel.clone();
         let plain_settings = settings.clone();
+        let plain_worker_metrics_guard = worker_metrics_guard.clone();
         tokio::spawn(async move {
+            let _worker_metrics_guard = plain_worker_metrics_guard;
             while let Some((job, job_prefix)) = plain_rx.recv().await {
                 shared_metrics().runtime_job_dequeued();
                 plain_busy_worker.store(true, Ordering::Release);
@@ -1785,7 +1790,7 @@ fn spawn_thread_worker(
             }
         });
 
-        let _worker_metrics_guard = GroupWorkerMetricsGuard::new();
+        let _worker_metrics_guard = worker_metrics_guard;
         while let Some(mut job) = rx.recv().await {
             shared_metrics().runtime_job_dequeued();
             // Ghi dấu lúc lấy ra khỏi hàng đợi (log latency tách queue_ms).
