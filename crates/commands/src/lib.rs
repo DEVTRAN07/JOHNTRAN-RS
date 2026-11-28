@@ -6,6 +6,7 @@
 //! Các binary lệnh cũ (menu, card, autosend, upt) tạm thời giữ ở
 //! src/bin/*.rs để router vẫn spawn được như cũ.
 
+pub mod addcmds;
 pub mod admin;
 pub mod addword;
 pub mod ask;

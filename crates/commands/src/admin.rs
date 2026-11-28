@@ -731,7 +731,7 @@ pub struct CommandMeta {
     pub usage: &'static str,
 }
 
-/// Toàn bộ 72 lệnh của bot, sắp theo tên (a→z).
+/// Toàn bộ 73 lệnh của bot, sắp theo tên (a→z).
 pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     CommandMeta {
         name: "adc",
@@ -1208,7 +1208,7 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         role: 2,
         category: "Hệ thống",
         description: "Thêm dữ liệu cho bot (từ cấm, theme, GIF...)",
-        usage: "add word <từ>",
+        usage: "add word <từ> | add gif <url>",
     },
     CommandMeta {
         name: "noi",
@@ -2647,7 +2647,7 @@ mod cmd_events_admin_tests {
         assert_eq!(find_command("mybank").unwrap().usage, "mybank");
         assert_eq!(find_command("add").unwrap().role, 2);
         assert_eq!(find_command("add").unwrap().category, "Hệ thống");
-        assert_eq!(find_command("add").unwrap().usage, "add word <từ>");
+        assert_eq!(find_command("add").unwrap().usage, "add word <từ> | add gif <url>");
     }
 
     #[test]

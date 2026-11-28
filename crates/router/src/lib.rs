@@ -1776,12 +1776,10 @@ impl Router {
                 }
                 cmd_reply_to_reply(commands::themecmd::run_theme(&ctx).await)
             }
-            // /add word — thêm từ cấm cho anti (addword::parse_word_arg +
-            // anti::extra_words + reload observer đang chạy). Role 2 (chỉ
-            // admin bot, như /theme). Các subcommand khác của `add`
-            // (theme, gif) do worker song song xây — arm này chỉ xử lý
-            // `word`, còn lại trả hướng dẫn (coordinator gộp các arm
-            // `add` khi đẩy).
+            // /add — thêm nội dung vào kho của bot: `word` thêm từ cấm
+            // cho anti, `gif` thêm GIF vào kho autosend. Role 2 (chỉ
+            // admin bot, như /theme). Subcommand `theme` do worker khác
+            // xây — thêm arm sau ở lần đẩy của nó.
             "add" => {
                 if !Self::is_admin(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
@@ -1813,7 +1811,29 @@ impl Router {
                             Err(e) => Reply::Text(e),
                         }
                     }
-                    _ => Reply::Text(commands::addword::ADD_WORD_USAGE.to_string()),
+                    "gif" => {
+                        match commands::addcmds::run_add_gif(&self.http, &args[1..]).await {
+                            commands::addcmds::AddGifOutcome::Text(t) => Reply::Text(t),
+                            commands::addcmds::AddGifOutcome::Card {
+                                spec,
+                                caption,
+                                preview,
+                            } => {
+                                let reply = render_card_with_caption(
+                                    &spec,
+                                    caption,
+                                    "✅ Đã thêm GIF vào kho autosend.".to_string(),
+                                )
+                                .await;
+                                let _ = std::fs::remove_file(&preview);
+                                // GIF mới phải xoay ngay trong tin theo giờ
+                                // kế tiếp: xóa cache danh sách đã nạp.
+                                self.invalidate_autosend_gifs().await;
+                                reply
+                            }
+                        }
+                    }
+                    _ => Reply::Text("Dùng: /add word <từ> | /add gif <url>".to_string()),
                 }
             }
             // /style — chọn mẫu menu + mẫu tb theo nhóm
@@ -3839,8 +3859,9 @@ impl Router {
         }
     }
 
-    /// URL GIF autosend (assets/autosend.json, 64 gif imgur) — nạp lười
-    /// 1 lần rồi cache trong RAM. File thiếu/hỏng → danh sách rỗng
+    /// URL GIF autosend (assets/autosend.json, 64 gif imgur) + overlay
+    /// GIF thêm bằng `/add gif` (`data/autosend_gifs_extra.json`) — nạp
+    /// lười 1 lần rồi cache trong RAM. File thiếu/hỏng → danh sách rỗng
     /// (autosend_plan tự chọn gif ngẫu nhiên, rỗng thì không kèm GIF).
     async fn autosend_gif_urls(&self) -> Vec<String> {
         {
@@ -3849,12 +3870,17 @@ impl Router {
                 return g.clone();
             }
         }
-        let urls: Vec<String> = std::fs::read_to_string("assets/autosend.json")
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let base = commands::autocmds::load_base_autosend_gifs();
+        let extra = commands::autocmds::load_extra_autosend_gifs();
+        let urls = commands::autocmds::merge_autosend_gif_urls(&base, &extra);
         *self.autosend_gifs.lock().await = Some(urls.clone());
         urls
+    }
+
+    /// Xóa cache danh sách GIF autosend đã nạp (sau `/add gif` để tin
+    /// theo giờ kế tiếp xoay cả GIF mới thêm, không cần restart bot).
+    async fn invalidate_autosend_gifs(&self) {
+        *self.autosend_gifs.lock().await = None;
     }
 
     /// Thực thi một AutoStep (spam/spamsticker/stk/autodown/autosend):
@@ -6974,8 +7000,8 @@ fn render_music_page(p: &Pending) -> String {
 /// 10 nhóm menu + số lệnh mỗi nhóm — đếm từ `collect_menu_groups`
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
-/// `c3e94d38^`), SPECIAL 8, BOT 7 (nhờ /style mới đăng ký),
-/// tổng 70 = 71 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// `c3e94d38^`), SPECIAL 8, BOT 8 (có /style + /add),
+/// tổng 72 = 73 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {

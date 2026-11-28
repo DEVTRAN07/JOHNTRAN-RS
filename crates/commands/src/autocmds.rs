@@ -2113,6 +2113,119 @@ pub fn autosend_plan(
 }
 
 // ===========================================================================
+// Kho GIF autosend — overlay runtime cho /add gif
+// ===========================================================================
+//
+// Danh sách gốc (64 URL imgur) nằm trong `assets/autosend.json` và được
+// router đọc từ đĩa lúc chạy (`Router::autosend_gif_urls`) — KHÔNG phải
+// hằng compile-time. GIF thêm bằng `/add gif` KHÔNG sửa file gốc mà ghi
+// vào overlay `data/autosend_gifs_extra.json` (dưới `data/*` → gitignored,
+// không vào commit); lúc gửi, router gộp gốc + overlay (khử trùng, giữ
+// thứ tự: gốc trước, thêm sau) rồi mới chọn ngẫu nhiên.
+
+/// Đường dẫn overlay GIF autosend thêm bằng `/add gif` (tương đối theo
+/// thư mục làm việc của bot, như `assets/autosend.json`).
+pub const AUTOSEND_EXTRA_GIFS_FILE: &str = "data/autosend_gifs_extra.json";
+
+/// Kích thước tối đa 1 GIF thêm bằng `/add gif` (giống cap ảnh theme).
+pub const ADD_GIF_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Đọc danh sách GIF gốc (`assets/autosend.json`, 64 URL imgur).
+/// File thiếu/hỏng → danh sách rỗng (autosend_plan tự bỏ qua GIF).
+pub fn load_base_autosend_gifs() -> Vec<String> {
+    load_base_autosend_gifs_from(Path::new("assets/autosend.json"))
+}
+
+pub fn load_base_autosend_gifs_from(path: &Path) -> Vec<String> {
+    load_autosend_gif_list_from(path)
+}
+
+/// Đọc overlay GIF thêm bằng `/add gif`. File chưa có/hỏng → rỗng.
+pub fn load_extra_autosend_gifs() -> Vec<String> {
+    load_extra_autosend_gifs_from(Path::new(AUTOSEND_EXTRA_GIFS_FILE))
+}
+
+pub fn load_extra_autosend_gifs_from(path: &Path) -> Vec<String> {
+    load_autosend_gif_list_from(path)
+}
+
+/// Đọc 1 file JSON danh sách URL (mảng string). Thiếu/hỏng/sai dạng → rỗng.
+fn load_autosend_gif_list_from(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(list) = value.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Ghi overlay GIF (ghi atom: file tạm + rename, như save_local_decor_frame).
+pub fn save_extra_autosend_gifs(urls: &[String]) -> Result<(), String> {
+    save_extra_autosend_gifs_to(Path::new(AUTOSEND_EXTRA_GIFS_FILE), urls)
+}
+
+pub fn save_extra_autosend_gifs_to(path: &Path, urls: &[String]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let text = serde_json::to_string_pretty(urls).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Gộp danh sách gốc + overlay: gốc trước, thêm sau, khử trùng (giữ URL
+/// xuất hiện đầu tiên). Dùng cho mọi chỗ chọn GIF autosend.
+pub fn merge_autosend_gif_urls(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(base.len() + extra.len());
+    for url in base.iter().chain(extra.iter()) {
+        if !out.iter().any(|u| u == url) {
+            out.push(url.clone());
+        }
+    }
+    out
+}
+
+/// Thêm 1 URL GIF vào overlay. Trả `(da_them, tong_sau_khi_gop)`:
+/// - `da_them = false` khi URL đã có trong gốc hoặc overlay (không ghi lại).
+/// - `tong_sau_khi_gop` = số GIF trong kho sau khi gộp (gốc + overlay).
+pub fn add_extra_autosend_gif(url: &str) -> Result<(bool, usize), String> {
+    add_extra_autosend_gif_at(
+        url,
+        Path::new("assets/autosend.json"),
+        Path::new(AUTOSEND_EXTRA_GIFS_FILE),
+    )
+}
+
+fn add_extra_autosend_gif_at(
+    url: &str,
+    base_path: &Path,
+    extra_path: &Path,
+) -> Result<(bool, usize), String> {
+    let url = url.trim().to_string();
+    let base = load_autosend_gif_list_from(base_path);
+    let mut extra = load_extra_autosend_gifs_from(extra_path);
+    if base.iter().any(|u| u == &url) || extra.iter().any(|u| u == &url) {
+        let total = merge_autosend_gif_urls(&base, &extra).len();
+        return Ok((false, total));
+    }
+    extra.push(url);
+    save_extra_autosend_gifs_to(extra_path, &extra)?;
+    let total = merge_autosend_gif_urls(&base, &extra).len();
+    Ok((true, total))
+}
+
+// ===========================================================================
 // Catalog 200 khung Discord (core/data/stkDiscord200.json)
 // ===========================================================================
 //
@@ -2866,6 +2979,78 @@ mod tests {
             }
             _ => panic!("mong SetAutosendThenReply, got {step:?}"),
         }
+    }
+
+    // ---------- overlay GIF autosend (/add gif) ----------
+    fn addgif_tmp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("addgif-test-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn autosend_gif_overlay_luu_doc_gop_khu_trung() {
+        let dir = addgif_tmp_dir("overlay");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("extra.json");
+        // Chưa có file → rỗng.
+        assert!(load_extra_autosend_gifs_from(&path).is_empty());
+        // Lưu + đọc lại.
+        let urls = vec![
+            s("https://i.imgur.com/AAA.gif"),
+            s("https://i.imgur.com/BBB.gif"),
+        ];
+        save_extra_autosend_gifs_to(&path, &urls).expect("ghi overlay");
+        assert_eq!(load_extra_autosend_gifs_from(&path), urls);
+        // Gộp: gốc trước, thêm sau, khử trùng.
+        let base = vec![
+            s("https://i.imgur.com/AAA.gif"),
+            s("https://i.imgur.com/CCC.gif"),
+        ];
+        let merged = merge_autosend_gif_urls(&base, &load_extra_autosend_gifs_from(&path));
+        assert_eq!(
+            merged,
+            vec![
+                s("https://i.imgur.com/AAA.gif"),
+                s("https://i.imgur.com/CCC.gif"),
+                s("https://i.imgur.com/BBB.gif"),
+            ]
+        );
+        // File hỏng → rỗng, không crash.
+        std::fs::write(&path, "{khong-phai-json").unwrap();
+        assert!(load_extra_autosend_gifs_from(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosend_gif_add_extra_trung_thi_khong_ghi_lai() {
+        let dir = addgif_tmp_dir("add");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.json");
+        let extra_path = dir.join("extra.json");
+        std::fs::write(
+            &base_path,
+            "[\"https://i.imgur.com/BASE.gif\"]",
+        )
+        .unwrap();
+        // Thêm mới → (true, 2).
+        let (added, total) =
+            add_extra_autosend_gif_at("https://i.imgur.com/NEW.gif", &base_path, &extra_path)
+                .expect("thêm mới");
+        assert!(added);
+        assert_eq!(total, 2);
+        // Thêm lại URL vừa thêm → (false, 2), không ghi đè.
+        let (added, total) =
+            add_extra_autosend_gif_at("https://i.imgur.com/NEW.gif", &base_path, &extra_path)
+                .expect("thêm trùng overlay");
+        assert!(!added);
+        assert_eq!(total, 2);
+        // Thêm URL đã có trong gốc → (false, 2).
+        let (added, total) =
+            add_extra_autosend_gif_at("https://i.imgur.com/BASE.gif", &base_path, &extra_path)
+                .expect("thêm trùng gốc");
+        assert!(!added);
+        assert_eq!(total, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -518,7 +518,7 @@ async fn meme_api_random(http: &reqwest::Client) -> Result<FoundImage, String> {
 /// `referer`: gửi kèm header Referer khi tải (vd Pinterest chặn
 /// hotlink nếu thiếu `Referer: https://www.pinterest.com/`); `None`
 /// thì không gửi.
-async fn download_to_temp(
+pub(crate) async fn download_to_temp(
     http: &reqwest::Client,
     url: &str,
     prefix: &str,
