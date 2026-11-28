@@ -2869,16 +2869,30 @@ async fn load_group_settings(
     thread_id: &str,
     global_prefix: &str,
 ) -> GroupSettings {
-    let data = router.thread_store.get_data(thread_id).await.ok();
-    let raw: Value = router
+    // Một lần đọc duy nhất cho cả ThreadData và các key thô
+    // (auto_kick/autodown...). Seed cache dùng chung để router/lệnh
+    // phía sau không phải GET lại cùng record.
+    let raw_text = router
         .thread_store
         .store
         .get(thread_id)
         .await
         .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .flatten();
+    let data = raw_text
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<store::ThreadData>(s).ok())
+        .unwrap_or_default();
+    store::threads::cache_data(
+        &router.thread_store.store,
+        thread_id,
+        data.clone(),
+    );
+    let raw: Value = raw_text
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .unwrap_or(Value::Null);
+    let data = Some(data);
     let mut settings = GroupSettings::default();
     settings.prefix = global_prefix.to_string();
     if let Some(d) = data.as_ref() {
