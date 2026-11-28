@@ -5583,89 +5583,83 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                             }
                                             if gs.auto_kick.enabled {
                                                 // Lọc nhanh bằng config cache: chỉ tin
-                                                // khớp từ cấm mới đi tiếp (đúng thứ
-                                                // tự JS — get_group_info chỉ gọi
-                                                // SAU khi khớp, tránh gọi cho mọi tin).
+                                                // khớp từ cấm mới spawn pipeline (đúng
+                                                // thứ tự JS). Không gọi get_group_info
+                                                // trong vòng nhận event.
                                                 let action = autokick_event_action(
                                                     &gs.auto_kick,
                                                     &uid_from,
                                                     &text_trim,
                                                 );
-                                                if !matches!(action, AutoKickEventAction::NoAction)
-                                                {
-                                                    // Miễn trừ (JS handleEvent
-                                                    // autokick.js:133-203): bỏ qua
-                                                    // tin của chính bot, admin/support
-                                                    // bot, QTV nhóm. Không xác minh
-                                                    // được QTV thì theo JS (`!== false`)
-                                                    // cũng bỏ qua — thà bỏ lọt 1 tin vi
-                                                    // phạm còn hơn kick nhầm QTV/admin.
-                                                    let privileged =
+                                                if !matches!(action, AutoKickEventAction::NoAction) {
+                                                    let router2 = router.clone();
+                                                    let bot2 = bot.clone();
+                                                    let tid2 = thread_id.clone();
+                                                    let uid2 = uid_from.clone();
+                                                    let name2 = display_name_of(raw, &uid_from);
+                                                    let text2 = text_trim.clone();
+                                                    let prefix2 = gs.prefix.clone();
+                                                    let rt2 = anti_rt.clone();
+                                                    let is_self2 = is_self;
+                                                    let privileged2 =
                                                         is_privileged_uid(&cfg, &uid_from);
-                                                    let group_admin = if is_self || privileged {
-                                                        // Đã miễn trừ, khỏi gọi
-                                                        // get_group_info.
-                                                        None
-                                                    } else {
-                                                        group_admin_state_of(
-                                                            cached_group_info(
-                                                                &anti_rt, &bot, &thread_id,
-                                                            )
-                                                            .await
-                                                            .as_ref(),
-                                                            &uid_from,
+                                                    tokio::spawn(async move {
+                                                        // Tuần tự theo thread: giữ lock xuyên
+                                                        // suốt refresh config → xác minh role
+                                                        // → warn/kick → lưu. Mọi API group
+                                                        // chạy trong task này, không chặn ingest.
+                                                        let lock = rt2.autokick_lock(&tid2).await;
+                                                        let _guard = lock.lock().await;
+                                                        let fresh = load_group_settings(
+                                                            &router2, &tid2, &prefix2,
                                                         )
-                                                    };
-                                                    if autokick_should_process(
-                                                        is_self,
-                                                        privileged,
-                                                        group_admin,
-                                                        &action,
-                                                    ) {
-                                                        let router2 = router.clone();
-                                                        let bot2 = bot.clone();
-                                                        let tid2 = thread_id.clone();
-                                                        let uid2 = uid_from.clone();
-                                                        let name2 =
-                                                            display_name_of(raw, &uid_from);
-                                                        let text2 = text_trim.clone();
-                                                        let prefix2 = gs.prefix.clone();
-                                                        let rt2 = anti_rt.clone();
-                                                        tokio::spawn(async move {
-                                                            // Tuần tự theo thread (tương
-                                                            // đương runThreadQueue của JS):
-                                                            // khóa giữ xuyên suốt đọc-lại-
-                                                            // config → quyết định → warn/kick
-                                                            // → lưu, để 2 tin vi phạm liên
-                                                            // tiếp không cùng đọc map
-                                                            // violations cũ rồi cùng cảnh
-                                                            // cáo lần 1/3.
-                                                            let lock =
-                                                                rt2.autokick_lock(&tid2).await;
-                                                            let _guard = lock.lock().await;
-                                                            let fresh =
-                                                                load_group_settings(
-                                                                    &router2, &tid2, &prefix2,
-                                                                )
-                                                                .await;
-                                                            let fresh_action =
-                                                                autokick_event_action(
-                                                                    &fresh.auto_kick,
+                                                        .await;
+                                                        let fresh_action = autokick_event_action(
+                                                            &fresh.auto_kick,
+                                                            &uid2,
+                                                            &text2,
+                                                        );
+                                                        if matches!(
+                                                            fresh_action,
+                                                            AutoKickEventAction::NoAction
+                                                        ) {
+                                                            return;
+                                                        }
+                                                        // Role QTV được xác minh trong
+                                                        // consumer nền; lỗi/miss giữ
+                                                        // fail-closed để không kick nhầm.
+                                                        let group_admin =
+                                                            if is_self2 || privileged2 {
+                                                                None
+                                                            } else {
+                                                                group_admin_state_of(
+                                                                    cached_group_info(
+                                                                        &rt2, &bot2, &tid2,
+                                                                    )
+                                                                    .await
+                                                                    .as_ref(),
                                                                     &uid2,
-                                                                    &text2,
-                                                                );
-                                                            run_autokick(
-                                                                &router2,
-                                                                &bot2,
-                                                                &tid2,
-                                                                &uid2,
-                                                                &name2,
-                                                                fresh.auto_kick,
-                                                                fresh_action,
-                                                            )
-                                                            .await;
-                                                        });
-                                                    }
+                                                                )
+                                                            };
+                                                        if !autokick_should_process(
+                                                            is_self2,
+                                                            privileged2,
+                                                            group_admin,
+                                                            &fresh_action,
+                                                        ) {
+                                                            return;
+                                                        }
+                                                        run_autokick(
+                                                            &router2,
+                                                            &bot2,
+                                                            &tid2,
+                                                            &uid2,
+                                                            &name2,
+                                                            fresh.auto_kick,
+                                                            fresh_action,
+                                                        )
+                                                        .await;
+                                                    });
                                                 }
                                             }
                                         }
