@@ -1,5 +1,6 @@
 use super::{anti_flag, Router};
-use anti::handle::{load_badwords_file, MessageObserver};
+use anti::extra_words::merged_badwords;
+use anti::handle::MessageObserver;
 use anti::{AntiEventType, AntiFlags};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -14,7 +15,9 @@ impl GroupObserver {
     pub(super) fn new() -> Self {
         Self {
             groups: HashMap::new(),
-            messages: MessageObserver::new(load_badwords_file("assets/spam/badwords.txt")),
+            // Danh sách gộp: mặc định + badwords.txt + overlay `/add word`
+            // (khởi động cũng đọc overlay, không chỉ lúc thêm).
+            messages: MessageObserver::new(merged_badwords()),
         }
     }
 
@@ -54,14 +57,21 @@ impl Router {
         Ok(())
     }
 
+    /// Tải lại danh sách từ cấm vào observer đang chạy (mặc định +
+    /// badwords.txt + overlay `/add word`) — gọi sau khi `/add word`
+    /// lưu file xong, không cần restart bot.
+    pub async fn reload_anti_badwords(&self) {
+        let words = merged_badwords();
+        self.anti_observer.lock().await.messages.set_badwords(words);
+    }
+
     pub async fn observe_group_message(
         &self,
         thread_id: &str,
         event: &Value,
         bot_id: &str,
         now_ms: u64,
-    ) -> Option<String> {
-        let allow_self = self
+    ) -> Option<String> {        let allow_self = self
             .config_override
             .read()
             .await

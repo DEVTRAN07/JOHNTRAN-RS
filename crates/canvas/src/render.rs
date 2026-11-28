@@ -303,6 +303,8 @@ pub fn dispatch(spec: &Value) -> Result<Vec<u8>, String> {
                 .unwrap_or(1) as u8;
             return crate::mybank::render_mybank_card_template(t);
         }
+        // Thẻ xác nhận /add word — từ cấm vừa thêm + tổng số từ cấm.
+        "add-word-result" | "add_word_result" => render_add_word_card(spec),
         // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
         // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
         "stk-categories" | "stk_categories" => render_stk_categories(spec),
@@ -542,6 +544,98 @@ fn render_media_card(spec: &Value) -> Pixmap {
 
 /// Số dòng tối đa của câu trả lời trên thẻ /ask.
 pub const ASK_ANSWER_MAX_LINES: usize = 26;
+
+/// Thẻ xác nhận /add word — từ cấm vừa thêm (chữ lớn, căn giữa) +
+/// tổng số từ cấm hiện có + ghi chú Anti-Word.
+/// Spec: { "type": "add-word-result", "word", "total" }.
+fn render_add_word_card(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
+    let word = sanitize_glyphs(get_str(spec, "word").unwrap_or(""));
+    let total = spec.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+    let w = WIDTH;
+    let pad = s(30.0);
+    let content_w = w as f32 - pad * 2.0;
+    let cx = w as f32 / 2.0;
+
+    // Từ cấm: tối đa 2 dòng (từ/cụm dài thì wrap, giữ thẻ gọn).
+    let word_lines: Vec<String> = wrap_text_lines(&fonts, &word, s(30.0), true, content_w)
+        .into_iter()
+        .take(2)
+        .collect();
+    let word_lines = if word_lines.is_empty() {
+        vec!["(trống)".to_string()]
+    } else {
+        word_lines
+    };
+    let total_text = format!("Tổng số từ cấm: {}", fmt_vi(total));
+
+    let mut content_h = s(66.0); // header
+    content_h += word_lines.len() as f32 * s(42.0);
+    content_h += s(12.0);
+    content_h += s(30.0); // dòng tổng số
+    content_h += s(12.0);
+    content_h += s(26.0); // ghi chú
+    content_h += s(20.0); // đệm dưới
+    let h = (content_h.max(s(230.0)) as u32).max(1);
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+
+    // Header: icon bot + "ĐÃ THÊM TỪ CẤM" + dấu tick xanh canh phải.
+    draw_bot_icon(&mut pm, &fonts, pad + s(20.0), s(38.0), s(20.0));
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        "ĐÃ THÊM TỪ CẤM",
+        pad + s(48.0),
+        s(46.0),
+        content_w - s(48.0) - s(60.0),
+        s(25.0),
+        true,
+        &pal.ink,
+    );
+    draw_text_right(
+        &mut pm,
+        &fonts,
+        "✅",
+        w as f32 - pad,
+        s(46.0),
+        s(25.0),
+        true,
+        &pal.green,
+    );
+
+    // Từ vừa thêm, chữ lớn căn giữa.
+    let mut y = s(66.0) + s(38.0);
+    for line in &word_lines {
+        draw_text_centered(&mut pm, &fonts, line, cx, y, s(30.0), true, &pal.accent);
+        y += s(42.0);
+    }
+    y += s(12.0);
+    draw_text_centered(
+        &mut pm,
+        &fonts,
+        &total_text,
+        cx,
+        y,
+        s(20.0),
+        false,
+        &pal.ink,
+    );
+    y += s(30.0) + s(12.0);
+    draw_text_centered(
+        &mut pm,
+        &fonts,
+        "Tin chứa từ này sẽ bị Anti xóa (khi bật Anti-Word).",
+        cx,
+        y,
+        s(16.0),
+        false,
+        &pal.mute,
+    );
+    pm
+}
 
 fn render_ask_card(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
@@ -1564,6 +1658,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "update", desc: "Lấy code mới từ GitHub và restart", role: 2 },
         ],
         "bot" => &[
+            MenuCmd { name: "add", desc: "Thêm dữ liệu cho bot (từ cấm, theme, GIF...)", role: 2 },
             MenuCmd { name: "bot", desc: "Bật/tắt bot theo nhóm", role: 2 },
             MenuCmd { name: "command", desc: "Quản lý lệnh theo cấu trúc menu mới", role: 2 },
             MenuCmd { name: "events", desc: "Bật/tắt sự kiện tự động", role: 2 },
@@ -8792,6 +8887,17 @@ mod tests {
         });
         let png = dispatch(&spec).expect("theme");
         assert_eq!(png_size(&png), (750, 594));
+    }
+
+    #[test]
+    fn add_word_card_renders_750x230() {
+        let spec = json!({
+            "type": "add-word-result",
+            "word": "đồ ngu",
+            "total": 12
+        });
+        let png = dispatch(&spec).expect("add-word-result");
+        assert_eq!(png_size(&png), (750, 230));
     }
 
     #[test]

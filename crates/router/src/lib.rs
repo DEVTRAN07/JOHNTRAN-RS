@@ -578,7 +578,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
-        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" => 2,
+        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -1774,6 +1774,46 @@ impl Router {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
                 cmd_reply_to_reply(commands::themecmd::run_theme(&ctx).await)
+            }
+            // /add word — thêm từ cấm cho anti (addword::parse_word_arg +
+            // anti::extra_words + reload observer đang chạy). Role 2 (chỉ
+            // admin bot, như /theme). Các subcommand khác của `add`
+            // (theme, gif) do worker song song xây — arm này chỉ xử lý
+            // `word`, còn lại trả hướng dẫn (coordinator gộp các arm
+            // `add` khi đẩy).
+            "add" => {
+                if !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
+                let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+                match sub {
+                    "word" => {
+                        let raw = match commands::addword::parse_word_arg(&args[1..]) {
+                            Ok(w) => w,
+                            Err(e) => return Reply::Text(e),
+                        };
+                        match anti::extra_words::add_extra_word(&raw) {
+                            Ok(anti::extra_words::AddWordResult::Added { total, .. }) => {
+                                // Tải lại danh sách vào observer đang chạy
+                                // (không cần restart bot) rồi vẽ thẻ xác nhận.
+                                self.reload_anti_badwords().await;
+                                render_card_with_caption(
+                                    &commands::addword::add_word_spec(&raw, total),
+                                    commands::addword::ADD_WORD_CAPTION.to_string(),
+                                    commands::addword::ADD_WORD_RENDER_FALLBACK.to_string(),
+                                )
+                                .await
+                            }
+                            Ok(anti::extra_words::AddWordResult::AlreadyExists {
+                                total, ..
+                            }) => Reply::Text(format!(
+                                "Từ \"{raw}\" đã có trong danh sách cấm rồi (tổng {total} từ)."
+                            )),
+                            Err(e) => Reply::Text(e),
+                        }
+                    }
+                    _ => Reply::Text(commands::addword::ADD_WORD_USAGE.to_string()),
+                }
             }
             // /style — chọn mẫu menu + mẫu tb theo nhóm
             // (stylecmd::run_style). KHÔNG chặn role ở đây như /theme:
@@ -7337,7 +7377,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 70);
+        assert_eq!(total, 71);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -7351,10 +7391,10 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // ADMIN 8 (số 9 cũ là số ảo), BOT 7 (có /style), SPECIAL 8,
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 8,
         // UTILITY 8 (có /mybank).
         assert_eq!(by_slug("admin"), 8);
-        assert_eq!(by_slug("bot"), 7);
+        assert_eq!(by_slug("bot"), 8);
         assert_eq!(by_slug("hidden"), 8);
         assert_eq!(by_slug("public"), 8);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();

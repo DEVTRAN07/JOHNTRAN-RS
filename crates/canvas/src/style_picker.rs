@@ -91,7 +91,9 @@ fn hex(hex: &str, a: f32) -> Rgba {
 
 /// 10 nhóm thật của /menu (y hệt spec render mẫu menu-style-*.png và
 /// `menu_groups()` trong router): INFO 2, UTILITY 7, MUSIC 2, GAME 4,
-/// TOOLS 4, ANTI 24, GROUP 3, ADMIN 8, BOT 7, SPECIAL 8 = 69 lệnh.
+/// TOOLS 4, ANTI 24, GROUP 3, ADMIN 8, BOT 8, SPECIAL 8 = 70 lệnh.
+/// (LƯU Ý: tổng này chưa gồm /mybank — follow-up riêng sẽ thêm mybank
+/// vào Utility, lúc đó tổng thành 71; xem `menu_cmds_for`.)
 /// Canvas không phụ thuộc crate commands (tránh vòng tròn) nên bảng này
 /// hardcode — thêm/bớt lệnh thì sửa cả registry lẫn bảng này.
 fn menu_groups_json() -> Value {
@@ -104,7 +106,7 @@ fn menu_groups_json() -> Value {
         {"name":"Anti","usage":"24 lệnh","category":"Bảo vệ nhóm và chống spam","slug":"anti"},
         {"name":"Group","usage":"3 lệnh","category":"Quản lý thành viên và tin nhắn","slug":"manager"},
         {"name":"Admin","usage":"8 lệnh","category":"Lệnh dành cho quản trị viên","slug":"admin"},
-        {"name":"Bot","usage":"7 lệnh","category":"Theo dõi và điều khiển hoạt động bot","slug":"bot"},
+        {"name":"Bot","usage":"8 lệnh","category":"Theo dõi và điều khiển hoạt động bot","slug":"bot"},
         {"name":"Special","usage":"8 lệnh","category":"Các lệnh đặc biệt, không hiển thị công khai","slug":"hidden"}
     ])
 }
@@ -120,7 +122,7 @@ fn menu_thumb_spec(style_id: u8) -> Value {
         "prefix": "/",
         "page": 1,
         "commands": menu_groups_json(),
-        "totalCommands": 69,
+        "totalCommands": 70,
         "menuStyle": style_id,
     })
 }

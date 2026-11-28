@@ -48,6 +48,7 @@
 //! - `antisex` và `antinude` chung key `anti_nude` y hệt bản JS.
 
 pub mod ai_check;
+pub mod extra_words;
 pub mod features;
 pub mod handle;
 pub mod hub;
