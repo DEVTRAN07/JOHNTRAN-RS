@@ -861,6 +861,8 @@ pub struct StatsSnapshot {
     pub api_calls: Vec<CmdLatency>,
     pub first_response_start_by_command: Vec<CmdLatency>,
     pub first_response_by_command: Vec<CmdLatency>,
+    /// Thời gian nhận tin → gửi xong kết quả cuối (không tính ACK trung gian).
+    pub final_response_by_command: Vec<CmdLatency>,
     pub sdk_phases: Vec<CmdLatency>,
     pub event_loop: Option<EventLoopStat>,
     pub uptime_minutes: u64,
@@ -983,8 +985,10 @@ pub fn build_stats_text(s: &StatsSnapshot) -> String {
         &s.first_response_start_by_command,
         "Chưa đủ mẫu",
     ));
-    lines.push("📨 LỆNH → ZALO GỬI XONG (P95)".to_string());
+    lines.push("📨 PHẢN HỒI ĐẦU TIÊN (ACK HOẶC KẾT QUẢ) (P95)".to_string());
     lines.extend(latency_lines(&s.first_response_by_command, "Chưa đủ mẫu"));
+    lines.push("✅ KẾT QUẢ CUỐI ĐÃ GỬI XONG (P95)".to_string());
+    lines.extend(latency_lines(&s.final_response_by_command, "Chưa đủ mẫu"));
     lines.push("🔬 CÁC GIAI ĐOẠN SDK ZALO (P95)".to_string());
     lines.extend(latency_lines(&s.sdk_phases, "Chưa đủ mẫu"));
     lines.push("🧠 EVENT LOOP".to_string());
@@ -1050,6 +1054,7 @@ pub fn stats_spec(s: &StatsSnapshot) -> Value {
         "messageDeliveryAge": latency_json(&s.message_delivery_age),
         "firstResponseStartByCommand": cmd_latency_json(&s.first_response_start_by_command),
         "firstResponseByCommand": cmd_latency_json(&s.first_response_by_command),
+        "finalResponseByCommand": cmd_latency_json(&s.final_response_by_command),
         "sdkPhases": cmd_latency_json(&s.sdk_phases),
         "listenerStages": cmd_latency_json(&s.listener_stages),
         "apiCalls": cmd_latency_json(&s.api_calls),
