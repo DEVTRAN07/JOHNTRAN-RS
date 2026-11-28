@@ -3037,11 +3037,19 @@ async fn execute_anti_actions(
                 }
             }
             CollectedNotice::Join(data) => {
-                let text = render_join_notice(&data, &kick);
+                let (text, mentions) = render_join_notice(&data, &kick);
                 if text.is_empty() {
                     continue;
                 }
-                if let Err(e) = bot.send_message(thread_id, &text, true).await {
+                if let Err(e) = bot
+                    .send_message_with_mentions(
+                        thread_id,
+                        &text,
+                        &to_send_mentions(&mentions),
+                        true,
+                    )
+                    .await
+                {
                     println!("[anti] gửi notice join lỗi: {e}");
                 } else {
                     remember_echo(rt, thread_id, &text, now_ms).await;

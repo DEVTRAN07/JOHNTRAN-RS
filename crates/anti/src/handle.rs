@@ -1506,6 +1506,9 @@ pub struct ViolationNoticeData {
     pub member_name: String,
     pub member_uid: String,
     pub reason: String,
+    /// Key map cảnh cáo, vd `"anti_link_warnings"` — dùng để tra tiêu đề +
+    /// câu cấm cho mẫu thông báo xóa tin thống nhất (mẫu user chốt 2026-11-28).
+    pub rule_key: String,
     /// Tin vi phạm do chính bot gửi (chỉ thu hồi, không cảnh cáo/kick).
     pub bot_authored: bool,
     /// `Some(n)`: cảnh cáo lần n/3. `None` khi `should_kick` hoặc bot gửi.
@@ -1518,6 +1521,78 @@ pub struct ViolationNoticeData {
     pub persist_error: Option<String>,
 }
 
+/// Dòng "Đã xóa tin nhắn (n/3)" cho mẫu thông báo xóa tin thống nhất
+/// (user chốt 2026-11-28). `deleted_ok` = việc xóa/thu hồi đã thành công;
+/// khi xóa thất bại thì báo rõ "Chưa xóa được" thay vì nhận vơ đã xóa.
+pub fn delete_count_line(count: u8, limit: u8, deleted_ok: bool) -> String {
+    if deleted_ok {
+        format!("🗑 Đã xóa tin nhắn ({count}/{limit})")
+    } else {
+        format!("🗑 Chưa xóa được tin nhắn ({count}/{limit})")
+    }
+}
+
+/// Tra tiêu đề + câu cấm cho mẫu thông báo xóa tin thống nhất theo
+/// `warning_key` (vd `"anti_link_warnings"`) và `reason`.
+/// Invite được tách riêng khỏi link thường bằng tiền tố reason.
+pub fn anti_notice_kind(warning_key: &str, reason: &str) -> (&'static str, &'static str) {
+    match warning_key {
+        "anti_card_warnings" => ("ANTI CARD", "danh thiếp"),
+        "anti_doodle_warnings" => ("ANTI DOODLE", "nét vẽ doodle"),
+        "anti_file_warnings" => ("ANTI FILE", "tập tin đính kèm"),
+        "anti_gif_warnings" => ("ANTI GIF", "ảnh động GIF"),
+        "anti_location_warnings" => ("ANTI LOCATION", "vị trí bản đồ"),
+        "anti_video_warnings" => ("ANTI VIDEO", "video"),
+        "anti_voice_warnings" => ("ANTI VOICE", "tin nhắn thoại"),
+        "anti_sticker_warnings" => ("ANTI STICKER", "sticker"),
+        "anti_qr_warnings" => ("ANTI QR", "mã QR"),
+        "anti_photo_warnings" => ("ANTI PHOTO", "hình ảnh"),
+        "anti_other_warnings" => ("ANTI OTHER", "tin nhắn lỗi"),
+        "anti_taghide_warnings" => ("ANTI TAG HIDE", "nhắc tên ẩn"),
+        "anti_word_warnings" => ("ANTI WORD", "từ ngữ bị cấm"),
+        "anti_link_warnings" => {
+            if reason.starts_with("phát hiện link mời nhóm khác") {
+                ("ANTI INVITE", "link mời nhóm khác")
+            } else {
+                ("ANTI LINK", "liên kết")
+            }
+        }
+        "anti_sticker_spam_warnings" => ("ANTI STICKER LAG", "sticker liên tục"),
+        "anti_spam_warnings" => ("ANTI SPAM", "tin nhắn spam"),
+        "anti_reaction_warnings" => ("ANTI REACTION", "cảm xúc dồn dập"),
+        _ => ("ANTI", "nội dung bị cấm"),
+    }
+}
+
+/// Render mẫu thông báo xóa tin thống nhất (user chốt 2026-11-28, text,
+/// giữ ký tự cây):
+/// ```text
+/// 🚫        ANTI LINK
+/// ├ 👤 @Tên
+/// ├ 🗑 Đã xóa tin nhắn (1/3)
+/// └ ✅ Vui lòng không gửi liên kết
+/// ```
+/// `body_lines` là các dòng giữa (dòng 3 trở đi, trừ dòng nhắc cuối);
+/// `remind` là toàn bộ dòng nhắc cuối sau ký tự `└ ` (thường
+/// `"✅ Vui lòng không gửi {forbid}"`).
+/// Trả `(text, mentions)` — `{member}` được thay bằng `@tên` + mention thật.
+pub fn render_anti_notice(
+    title: &str,
+    member_name: &str,
+    member_uid: &str,
+    body_lines: &[String],
+    remind: &str,
+) -> (String, Vec<NoticeMention>) {
+    let mut lines: Vec<String> = Vec::with_capacity(body_lines.len() + 3);
+    lines.push(format!("🚫        {title}"));
+    lines.push("├ 👤 {member}".to_string());
+    for line in body_lines {
+        lines.push(format!("├ {line}"));
+    }
+    lines.push(format!("└ {remind}"));
+    mention_message(&lines.join("\n"), member_name, member_uid)
+}
+
 /// Render thông báo vi phạm — port phần notice trong `enforceAntiViolation`.
 /// Trả `(text đã thay {member}, mentions)`.
 pub fn render_violation_notice(
@@ -1525,37 +1600,49 @@ pub fn render_violation_notice(
     delete: &DeleteReport,
     kick: &KickReport,
 ) -> (String, Vec<NoticeMention>) {
+    // Mẫu thông báo xóa tin thống nhất (user chốt 2026-11-28).
+    // Số (n/3) là số cảnh cáo thật từ `register_violation` (Warned n / kick
+    // ở lần 4); khi lưu cảnh cáo lỗi thì count giữ 3 để không bịa số.
+    let (title, forbid) = anti_notice_kind(&data.rule_key, &data.reason);
     if data.bot_authored {
         let delete_note = match &delete.first_error {
             Some(err) => delete_failure_note(delete.deleted, delete.attempted, err),
             None => "Đã thu hồi tin nhắn thử nghiệm.".to_string(),
         };
-        let template = format!(
-            "🚫 {{member}}, {}\n{} Bỏ qua cảnh cáo và không kick tài khoản bot.",
-            data.reason, delete_note
+        return render_anti_notice(
+            title,
+            &data.member_name,
+            &data.member_uid,
+            &[delete_note],
+            "✅ Bỏ qua cảnh cáo và không kick tài khoản bot.",
         );
-        return mention_message(&template, &data.member_name, &data.member_uid);
     }
 
-    let warning_note = if let Some(pe) = &data.persist_error {
-        format!("⚠️ Chưa lưu được cảnh cáo nên bot chưa kick: {pe}")
+    let count = data
+        .warned_count
+        .unwrap_or(ANTI_NUDE_WARNING_LIMIT);
+    let deleted_ok = delete.first_error.is_none();
+    let mut body = vec![delete_count_line(count, ANTI_NUDE_WARNING_LIMIT, deleted_ok)];
+    if let Some(pe) = &data.persist_error {
+        body.push(format!("⚠️ Chưa lưu được cảnh cáo nên bot chưa kick: {pe}"));
     } else if data.should_kick {
         if kick.attempted && !kick.succeeded {
-            "⚠️ Đã đủ 3 lần cảnh cáo; bot thử kick nhưng Zalo từ chối kick thành viên. Bot sẽ thử lại khi thành viên tái phạm.".to_string()
+            body.push("⚠️ Đã đủ 3 lần cảnh cáo; bot thử kick nhưng Zalo từ chối kick thành viên. Bot sẽ thử lại khi thành viên tái phạm.".to_string());
         } else {
-            "⛔ Đã đủ 3 lần cảnh cáo. Vi phạm lần thứ 4, bot đã kick thành viên.".to_string()
+            body.push("⛔ Đã kick thành viên (vi phạm lần thứ 4).".to_string());
         }
-    } else if let Some(n) = data.warned_count {
-        format!("⚠️ Cảnh cáo lần {n}/3. Sau 3 lần cảnh cáo, vi phạm lần thứ 4 sẽ bị kick.")
-    } else {
-        String::new()
-    };
-    let mut template = format!("🚫 {{member}}, {}\n{}", data.reason, warning_note);
-    if let Some(err) = &delete.first_error {
-        template.push('\n');
-        template.push_str(&delete_failure_note(delete.deleted, delete.attempted, err));
     }
-    mention_message(&template, &data.member_name, &data.member_uid)
+    if let Some(err) = &delete.first_error {
+        body.push(delete_failure_note(delete.deleted, delete.attempted, err));
+    }
+    // Dòng nhắc cuối: "Vui lòng không gửi {forbid}".
+    render_anti_notice(
+        title,
+        &data.member_name,
+        &data.member_uid,
+        &body,
+        &format!("✅ Vui lòng không gửi {forbid}"),
+    )
 }
 
 /// Dữ liệu để render thông báo AI phát hiện ảnh 18+.
@@ -1574,96 +1661,84 @@ pub struct NudeNoticeData {
     pub cleanup_error: Option<String>,
 }
 
-/// Render thông báo nude — port phần notice trong khối `anti_nude` của JS.
+/// Render thông báo nude — mẫu xóa tin thống nhất (user chốt 2026-11-28).
+/// Điểm AI (`score_pct`) KHÔNG hiện trong text nữa (chỉ để log/chẩn đoán).
 pub fn render_nude_notice(
     data: &NudeNoticeData,
     delete: &DeleteReport,
     kick: &KickReport,
 ) -> (String, Vec<NoticeMention>) {
-    let mut actions: Vec<String> = Vec::new();
-    let delete_part = match &delete.first_error {
-        Some(_) => "chưa thu hồi/xóa được ảnh".to_string(),
-        None => {
-            if data.bot_authored {
-                "đã thu hồi ảnh thử nghiệm".to_string()
-            } else {
-                "đã xóa ảnh".to_string()
-            }
-        }
+    // Mẫu thống nhất: ANTI NUDE / "ảnh nhạy cảm 18+".
+    let count = data.warned_count.unwrap_or(ANTI_NUDE_WARNING_LIMIT);
+    let deleted_ok = delete.first_error.is_none();
+    let action = if data.bot_authored {
+        "Đã thu hồi ảnh thử nghiệm.".to_string()
+    } else {
+        delete_count_line(count, ANTI_NUDE_WARNING_LIMIT, deleted_ok)
     };
-    actions.push(delete_part);
+    let mut body = vec![action];
     if data.bot_authored {
-        actions.push("bỏ qua cảnh cáo và kick tài khoản bot khi tự kiểm tra".to_string());
+        body.push("Bỏ qua cảnh cáo và không kick tài khoản bot.".to_string());
     } else if let Some(pe) = &data.persist_error {
-        actions.push("chưa lưu được lượt cảnh cáo nên chưa kick".to_string());
-        let _ = pe;
+        body.push(format!("⚠️ Chưa lưu được cảnh cáo nên bot chưa kick: {pe}"));
     } else if data.should_kick {
         if kick.attempted && !kick.succeeded {
-            actions.push(
-                "đã đủ 3 lần cảnh cáo nhưng Zalo chưa cho kick; bot sẽ thử lại ở lần vi phạm tiếp theo"
-                    .to_string(),
-            );
+            body.push("⚠️ Đã đủ 3 lần cảnh cáo; bot thử kick nhưng Zalo từ chối kick thành viên. Bot sẽ thử lại khi thành viên tái phạm.".to_string());
         } else {
-            actions.push("đã đủ 3 lần cảnh cáo và đã kick thành viên".to_string());
+            body.push("⛔ Đã kick thành viên (vi phạm lần thứ 4).".to_string());
         }
-    } else if let Some(n) = data.warned_count {
-        actions.push(format!(
-            "cảnh cáo lần {n}/{}; tái phạm tiếp theo sẽ bị kick",
-            ANTI_NUDE_WARNING_LIMIT
-        ));
     }
-    let mut text = format!(
-        "⛔ AI phát hiện ảnh vi phạm (điểm sexual {}%). {{member}}: {}.",
-        data.score_pct,
-        actions.join(", ")
-    );
     if let Some(err) = &delete.first_error {
-        text.push_str(&format!("\n⚠️ {err}"));
-    }
-    if let Some(pe) = &data.persist_error {
-        text.push_str(&format!("\n⚠️ {pe}"));
-    }
-    if data.should_kick && kick.attempted && !kick.succeeded {
-        if let Some(err) = &kick.error {
-            text.push_str(&format!("\n⚠️ {err}"));
-        }
+        body.push(delete_failure_note(delete.deleted, delete.attempted, err));
     }
     if let Some(ce) = &data.cleanup_error {
-        text.push_str(&format!("\n⚠️ {ce}"));
+        body.push(format!("⚠️ {ce}"));
     }
-    mention_message(&text, &data.member_name, &data.member_uid)
+    let remind = if data.bot_authored {
+        "✅ Bỏ qua cảnh cáo và không kick tài khoản bot."
+    } else {
+        "✅ Vui lòng không gửi ảnh nhạy cảm 18+"
+    };
+    render_anti_notice("ANTI NUDE", &data.member_name, &data.member_uid, &body, remind)
 }
 
-/// Dữ liệu để render thông báo anti-join (text thường, không mention).
+/// Dữ liệu để render thông báo anti-join.
 #[derive(Debug, Clone)]
 pub struct JoinNoticeData {
     pub member_name: String,
+    pub member_uid: String,
     pub warned_count: Option<u8>,
     pub should_kick: bool,
 }
 
-/// Render thông báo anti-join — port phần notice trong khối `group_event`.
-pub fn render_join_notice(data: &JoinNoticeData, kick: &KickReport) -> String {
-    if let Some(n) = data.warned_count {
-        format!(
-            "🚨 Anti-Join: {} đã tái tham gia nhóm nhiều lần trong 10 phút. Cảnh cáo lần {n}/3; lần tái phạm tiếp theo sẽ bị kick.",
-            data.member_name
-        )
-    } else if data.should_kick {
+/// Render thông báo anti-join — mẫu xóa tin thống nhất (user chốt
+/// 2026-11-28). Join không xóa tin nên dòng giữa ghi nhận tái tham gia;
+/// vẫn có mention thật (cần `member_uid`, đã có sẵn trong `join_flow`).
+pub fn render_join_notice(
+    data: &JoinNoticeData,
+    kick: &KickReport,
+) -> (String, Vec<NoticeMention>) {
+    let count = data.warned_count.unwrap_or(ANTI_NUDE_WARNING_LIMIT);
+    let mut body = vec![format!(
+        "🚪 Đã ghi nhận tái tham gia nhóm ({count}/3)"
+    )];
+    if data.should_kick {
         if kick.attempted && !kick.succeeded {
             let err = kick.error.clone().unwrap_or_default();
-            format!(
-                "⚠️ Anti-Join: đã đủ 3 lần cảnh cáo nhưng Zalo chưa cho kick thành viên. Bot sẽ thử lại khi thành viên tái tham gia: {err}"
-            )
+            body.push(format!(
+                "⚠️ Đã đủ 3 lần cảnh cáo; bot thử kick nhưng Zalo từ chối kick thành viên. Bot sẽ thử lại khi thành viên tái tham gia: {err}"
+            ));
         } else {
-            format!(
-                "⛔ Anti-Join: {} đã vi phạm sau 3 lần cảnh cáo và bị kick khỏi nhóm.",
-                data.member_name
-            )
+            body.push("⛔ Đã kick thành viên (vi phạm lần thứ 4).".to_string());
         }
-    } else {
-        String::new()
     }
+    render_anti_notice(
+        "ANTI JOIN",
+        &data.member_name,
+        &data.member_uid,
+        &body,
+        "✅ Vui lòng không ra vào nhóm liên tục.",
+    )
 }
 
 /// Dữ liệu để render thông báo spam reaction.
@@ -1675,28 +1750,32 @@ pub struct ReactionNoticeData {
     pub should_kick: bool,
 }
 
-/// Render thông báo reaction — port phần notice trong khối `reaction`.
+/// Render thông báo reaction — mẫu xóa tin thống nhất (user chốt
+/// 2026-11-28). Reaction không xóa được nên dòng giữa ghi nhận spam cảm xúc
+/// kèm số cảnh cáo thật (n/3), không nhận vơ "Đã xóa".
 pub fn render_reaction_notice(
     data: &ReactionNoticeData,
     kick: &KickReport,
 ) -> (String, Vec<NoticeMention>) {
-    let template = if let Some(n) = data.warned_count {
-        format!(
-            "🚨 {{member}}, phát hiện spam cảm xúc (hơn 5 reaction/10 giây). Cảnh cáo {n}/3; tái phạm lần 4 sẽ bị kick."
-        )
-    } else if data.should_kick {
+    let count = data.warned_count.unwrap_or(ANTI_NUDE_WARNING_LIMIT);
+    let mut body = vec![format!("😡 Đã ghi nhận spam cảm xúc ({count}/3)")];
+    if data.should_kick {
         if kick.attempted && !kick.succeeded {
             let err = kick.error.clone().unwrap_or_default();
-            format!(
-                "⚠️ {{member}}, đã đủ 3 lần cảnh cáo Anti-Reaction nhưng chưa kick được: {err}"
-            )
+            body.push(format!(
+                "⚠️ Đã đủ 3 lần cảnh cáo; bot thử kick nhưng Zalo từ chối kick thành viên. Bot sẽ thử lại khi thành viên tái phạm: {err}"
+            ));
         } else {
-            "⛔ {member}, đã tái phạm spam cảm xúc sau 3 lần cảnh cáo và bị kick khỏi nhóm.".to_string()
+            body.push("⛔ Đã kick thành viên (vi phạm lần thứ 4).".to_string());
         }
-    } else {
-        String::new()
-    };
-    mention_message(&template, &data.member_name, &data.member_uid)
+    }
+    render_anti_notice(
+        "ANTI REACTION",
+        &data.member_name,
+        &data.member_uid,
+        &body,
+        "✅ Vui lòng không spam cảm xúc.",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1987,6 +2066,7 @@ impl<'a> Plan<'a> {
                     member_name: violation.user_name.clone(),
                     member_uid: violation.user_id.clone(),
                     reason: violation.reason.clone(),
+                    rule_key: violation.warning_key.clone(),
                     bot_authored: true,
                     warned_count: None,
                     should_kick: false,
@@ -2004,6 +2084,7 @@ impl<'a> Plan<'a> {
                         member_name: violation.user_name.clone(),
                         member_uid: violation.user_id.clone(),
                         reason: violation.reason.clone(),
+                        rule_key: violation.warning_key.clone(),
                         bot_authored: false,
                         warned_count: Some(n),
                         should_kick: false,
@@ -2026,6 +2107,7 @@ impl<'a> Plan<'a> {
                         member_name: violation.user_name.clone(),
                         member_uid: violation.user_id.clone(),
                         reason: violation.reason.clone(),
+                        rule_key: violation.warning_key.clone(),
                         bot_authored: false,
                         warned_count: None,
                         should_kick: true,
@@ -2340,6 +2422,7 @@ impl<'a> Plan<'a> {
                     thread_id: self.thread_id.clone(),
                     data: JoinNoticeData {
                         member_name: display,
+                        member_uid: uid.clone(),
                         warned_count: Some(next),
                         should_kick: false,
                     },
@@ -2359,11 +2442,12 @@ impl<'a> Plan<'a> {
                     thread_id: self.thread_id.clone(),
                     user_id: uid.clone(),
                 });
-                actions.push(AntiAction::ClearJoinRecord { user_id: uid });
+                actions.push(AntiAction::ClearJoinRecord { user_id: uid.clone() });
                 actions.push(AntiAction::SendJoinNotice {
                     thread_id: self.thread_id.clone(),
                     data: JoinNoticeData {
                         member_name: display,
+                        member_uid: uid.clone(),
                         warned_count: None,
                         should_kick: true,
                     },
@@ -3693,6 +3777,7 @@ mod tests {
             member_name: "An".to_string(),
             member_uid: "U1".to_string(),
             reason: "không được gửi link trong nhóm này.".to_string(),
+            rule_key: "anti_link_warnings".to_string(),
             bot_authored: false,
             warned_count: Some(2),
             should_kick: false,
@@ -3701,16 +3786,18 @@ mod tests {
         let delete = DeleteReport { attempted: 1, deleted: 1, first_error: None };
         let kick = KickReport::default();
         let text = render_violation_notice(&data, &delete, &kick).0;
-        assert!(text.contains("An"));
-        assert!(text.contains("Cảnh cáo lần 2/3"));
-        assert!(text.contains("không được gửi link"));
+        // Mẫu xóa tin thống nhất (user chốt 2026-11-28).
+        assert!(text.contains("🚫        ANTI LINK"));
+        assert!(text.contains("├ 👤 @An"));
+        assert!(text.contains("├ 🗑 Đã xóa tin nhắn (2/3)"));
+        assert!(text.contains("└ ✅ Vui lòng không gửi liên kết"));
         let kicked = ViolationNoticeData {
             warned_count: None,
             should_kick: true,
             ..data
         };
         let text2 = render_violation_notice(&kicked, &delete, &kick).0;
-        assert!(text2.contains("kick thành viên"));
+        assert!(text2.contains("⛔ Đã kick thành viên (vi phạm lần thứ 4)."));
     }
 
     #[test]
@@ -3728,8 +3815,89 @@ mod tests {
         let delete = DeleteReport { attempted: 1, deleted: 1, first_error: None };
         let kick = KickReport::default();
         let text = render_nude_notice(&data, &delete, &kick).0;
-        assert!(text.contains("95%"));
-        assert!(text.contains("1/3"));
+        // Mẫu xóa tin thống nhất; điểm AI không hiện trong text.
+        assert!(!text.contains("95%"));
+        assert!(text.contains("🚫        ANTI NUDE"));
+        assert!(text.contains("├ 🗑 Đã xóa tin nhắn (1/3)"));
+        assert!(text.contains("└ ✅ Vui lòng không gửi ảnh nhạy cảm 18+"));
+    }
+
+    #[test]
+    fn anti_notice_kind_map_dung_tung_rule() {
+        assert_eq!(
+            anti_notice_kind("anti_link_warnings", "không được gửi link trong nhóm này."),
+            ("ANTI LINK", "liên kết")
+        );
+        assert_eq!(
+            anti_notice_kind("anti_link_warnings", "phát hiện link mời nhóm khác"),
+            ("ANTI INVITE", "link mời nhóm khác")
+        );
+        assert_eq!(
+            anti_notice_kind("anti_spam_warnings", ""),
+            ("ANTI SPAM", "tin nhắn spam")
+        );
+        assert_eq!(
+            anti_notice_kind("anti_gif_warnings", ""),
+            ("ANTI GIF", "ảnh động GIF")
+        );
+        assert_eq!(
+            anti_notice_kind("anti_sticker_spam_warnings", ""),
+            ("ANTI STICKER LAG", "sticker liên tục")
+        );
+        assert_eq!(
+            anti_notice_kind("anti_word_warnings", ""),
+            ("ANTI WORD", "từ ngữ bị cấm")
+        );
+        assert_eq!(anti_notice_kind("key_la", ""), ("ANTI", "nội dung bị cấm"));
+    }
+
+    #[test]
+    fn render_anti_notice_dung_khung_cay() {
+        let (text, mentions) = render_anti_notice(
+            "ANTI SPAM",
+            "Hvuong",
+            "U9",
+            &["🗑 Đã xóa tin nhắn (1/3)".to_string()],
+            "✅ Vui lòng không gửi tin nhắn spam",
+        );
+        assert_eq!(
+            text,
+            "🚫        ANTI SPAM\n├ 👤 @Hvuong\n├ 🗑 Đã xóa tin nhắn (1/3)\n└ ✅ Vui lòng không gửi tin nhắn spam"
+        );
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].uid, "U9");
+    }
+
+    #[test]
+    fn render_join_notice_co_mention_that() {
+        let data = JoinNoticeData {
+            member_name: "Binh".to_string(),
+            member_uid: "U2".to_string(),
+            warned_count: Some(1),
+            should_kick: false,
+        };
+        let (text, mentions) = render_join_notice(&data, &KickReport::default());
+        assert!(text.contains("🚫        ANTI JOIN"));
+        assert!(text.contains("├ 👤 @Binh"));
+        assert!(text.contains("🚪 Đã ghi nhận tái tham gia nhóm (1/3)"));
+        assert!(text.contains("└ ✅ Vui lòng không ra vào nhóm liên tục."));
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].uid, "U2");
+    }
+
+    #[test]
+    fn render_reaction_notice_khong_nhan_vo_da_xoa() {
+        let data = ReactionNoticeData {
+            member_name: "Chi".to_string(),
+            member_uid: "U3".to_string(),
+            warned_count: Some(2),
+            should_kick: false,
+        };
+        let (text, _) = render_reaction_notice(&data, &KickReport::default());
+        assert!(text.contains("🚫        ANTI REACTION"));
+        assert!(text.contains("😡 Đã ghi nhận spam cảm xúc (2/3)"));
+        assert!(!text.contains("Đã xóa"));
+        assert!(text.contains("└ ✅ Vui lòng không spam cảm xúc."));
     }
 
     #[test]
