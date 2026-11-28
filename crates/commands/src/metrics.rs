@@ -21,9 +21,11 @@
 //!   `hydrateRankingAvatars`).
 //!
 //! CHƯA CÓ (ghi rõ, không giấu):
-//! - Snapshot `jobs`: Rust chưa có job-queue/worker-pool tương đương JS
-//!   (`core/jobQueue`, worker pool) nên lane/worker để trống — xem
-//!   `syscmds::build_jobs_snapshot` (RAM thật, còn lại chờ nguồn).
+//! - Snapshot `jobs`: listener đã đo số slot đang chạy, số job còn chờ
+//!   trong bounded queues và số worker nhóm còn sống (atomic counters).
+//!   Chưa đo lịch sử từng job, nhãn job đang chạy/chờ, wait/run trung bình,
+//!   lỗi/retry/reject theo lane; media cache cũng chưa có file/hit/upload
+//!   telemetry. Các trường chưa có nguồn vẫn để 0/empty, không bịa.
 //! - `slow_handlers`: router đo thời gian chỉ phần chạy lệnh
 //!   (`handle_command_inner`, từ lúc vào `match cmd` — đã qua chốt
 //!   bật/tắt/cooldown) qua `record_handler_latency`.
@@ -95,9 +97,10 @@
 //!   `serve()` trong listen.rs lấy đúng handle đó thay vì tạo riêng;
 //!   arm đọc `snapshot_diagnostics()` thay cho
 //!   `TopchatDiagnostics::default()`.
-//! - Arm `"jobs"`: `run_jobs(ctx, &build_jobs_snapshot_with(...))` —
-//!   xem `syscmds::build_jobs_snapshot` để biết nguồn thật nào điền
-//!   được ngay (RAM) và nguồn nào chưa có (lane/worker).
+//! - Arm `"jobs"`: lấy `shared_metrics().runtime_queue_stats()` để
+//!   dựng lane listener + pool handler-slots; queue counts được cập nhật
+//!   ngay lúc enqueue/dequeue, slot dùng RAII để tự giảm khi task kết thúc.
+//!   Cache đọc từ `cache_stats()`; media và thống kê từng job chưa có.
 //! - Các mục còn lại của `/stats` cũng đã có nguồn thật (không còn
 //!   hardcode rỗng trong `build_stats_snapshot`):
 //!   `record_handler_latency` — router (`HandlerTimer` trước
