@@ -183,8 +183,9 @@ rồi khởi động lại bot.
   Đây là cơ chế phản hồi sớm, không phải cam kết mọi tác vụ tải media/AI hoặc
   mọi lần gửi qua Zalo hoàn tất dưới 1 giây.
 - `autosend` đã được nối vào ticker 60 giây và quét các nhóm được bật.
-  `/jobs` hiện có số RAM và cache tin nhắn; số liệu lane/worker chi tiết
-  vẫn chưa phản ánh đầy đủ queue đang chạy.
+  `/jobs` đọc số slot xử lý đang bận, số job chờ trong queue listener,
+  số worker nhóm và cache tin nhắn. Chưa có nhãn/timing từng job, thống kê
+  wait/run, retry/failure theo lane hoặc media-cache hit/file counts.
 - Anti event đã đi qua `anti::plan_anti_event`; tùy cờ nhóm, pipeline có thể
   tiếp tục kiểm tra URL, AI hoặc QR. Hành động thực tế còn phụ thuộc cấu hình,
   quyền bot trong nhóm và phản hồi API Zalo.
