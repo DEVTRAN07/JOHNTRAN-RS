@@ -1058,6 +1058,45 @@ fn fire_reaction(
     });
 }
 
+/// Lệnh có prefix có thể được trả lời không — mirror chốt bật/tắt bot
+/// trong `router::handle_command_inner`: nhóm OFF thì im lặng hoàn toàn,
+/// chỉ `/bot on`, `/bot status` và `/bot` trần lọt qua (để admin bật
+/// bot / xem danh sách nhóm đang bật). Chat riêng không qua chốt này.
+/// Dùng để quyết định có thả reaction 👀 "đã nhận lệnh" không: nhóm
+/// OFF mà thả 👀 thì user tưởng lệnh đã chạy dù bot không trả gì.
+fn prefix_command_may_reply(
+    is_group: bool,
+    bot_enabled: bool,
+    cmd: &str,
+    first_arg: &str,
+) -> bool {
+    if !is_group || bot_enabled {
+        return true;
+    }
+    cmd == "bot" && matches!(first_arg, "" | "on" | "status")
+}
+
+/// Reaction cuối sau khi gửi reply: chỉ thả khi bot THỰC SỰ gửi reply.
+/// `send_reply` với `Reply::None` trả `(true, None)` nên không được
+/// dựa vào `send_ok` — trước đây bot OFF (không gửi gì) vẫn thả ✅.
+/// Trả `None` = không thả reaction gì.
+fn final_reaction(
+    had_reply: bool,
+    send_ok: bool,
+    armed_recall: bool,
+) -> Option<&'static str> {
+    if !had_reply {
+        return None;
+    }
+    Some(if !send_ok {
+        "😢"
+    } else if armed_recall {
+        "⏳"
+    } else {
+        "✅"
+    })
+}
+
 /// Text có phải điều hướng nhạc không prefix (số chọn bài / next / prev /
 /// out...) — khớp điều kiện `handle_nav` của router: số thuần hoặc 1
 /// trong các từ nav.
@@ -1115,15 +1154,43 @@ fn spawn_thread_worker(
                 let prefix2 = prefix.clone();
                 let settings2 = settings.clone();
                 tokio::spawn(async move {
-                    // 👀: báo đã nhận lệnh (tính năng nhánh).
-                    fire_reaction(
-                        &bot2,
-                        "👀",
-                        job.msg_id.as_deref(),
-                        job.cli_msg_id.as_deref(),
-                        &job.thread_id,
-                        job.is_group,
+                    // 👀: báo đã nhận lệnh (tính năng nhánh) — CHỈ khi
+                    // lệnh có thể được trả lời. Nhóm OFF thì
+                    // handle_command trả Reply::None (im lặng hoàn toàn,
+                    // chỉ /bot on|status|trần lọt) — thả 👀 lúc đó khiến
+                    // user tưởng lệnh đã chạy. Đọc bot_enabled tươi từ
+                    // store (không qua SettingsCache 60s) để không thả
+                    // nhầm trong cửa sổ vừa tắt bot.
+                    let cmd_rest = job
+                        .text_trim
+                        .strip_prefix(prefix2.as_str())
+                        .unwrap_or("");
+                    let mut cmd_parts = cmd_rest.split_whitespace();
+                    let cmd_word = cmd_parts.next().unwrap_or("").to_lowercase();
+                    let first_arg = cmd_parts.next().unwrap_or("");
+                    let bot_enabled = commands::admin::is_group_bot_enabled(
+                        router2
+                            .thread_store
+                            .get_data(&job.thread_id)
+                            .await
+                            .ok()
+                            .and_then(|d| d.bot_enabled),
                     );
+                    if prefix_command_may_reply(
+                        job.is_group,
+                        bot_enabled,
+                        &cmd_word,
+                        first_arg,
+                    ) {
+                        fire_reaction(
+                            &bot2,
+                            "👀",
+                            job.msg_id.as_deref(),
+                            job.cli_msg_id.as_deref(),
+                            &job.thread_id,
+                            job.is_group,
+                        );
+                    }
                     // Chặng listener "dispatch": event tới → worker bắt đầu
                     // chạy lệnh (gồm thời gian chờ trong hàng đợi của
                     // worker nhóm). Ghi vào Metrics dùng chung để `/stats`
@@ -1200,6 +1267,9 @@ fn spawn_thread_worker(
                     };
                     // Gửi qua send_reply (bản _track) để lấy id tin đã
                     // gửi, rồi hẹn tự thu hồi (tính năng nhánh).
+                    // Reaction cuối chỉ khi bot THỰC SỰ gửi reply (xem
+                    // `final_reaction`): Reply::None → không thả gì.
+                    let had_reply = !matches!(reply, Reply::None);
                     let (send_ok, sent_ids) =
                         send_reply(&bot2, &panel2, &job, reply).await;
                     let armed_recall = if let Some((mid, cid)) = sent_ids {
@@ -1236,21 +1306,16 @@ fn spawn_thread_worker(
                     } else {
                         false
                     };
-                    let react = if !send_ok {
-                        "😢"
-                    } else if armed_recall {
-                        "⏳"
-                    } else {
-                        "✅"
-                    };
-                    fire_reaction(
-                        &bot2,
-                        react,
-                        job.msg_id.as_deref(),
-                        job.cli_msg_id.as_deref(),
-                        &job.thread_id,
-                        job.is_group,
-                    );
+                    if let Some(react) = final_reaction(had_reply, send_ok, armed_recall) {
+                        fire_reaction(
+                            &bot2,
+                            react,
+                            job.msg_id.as_deref(),
+                            job.cli_msg_id.as_deref(),
+                            &job.thread_id,
+                            job.is_group,
+                        );
+                    }
                 });
             } else if is_music_nav(&job.text_trim)
                 && router.has_pending_music(&job.thread_id, &job.uid_from).await
@@ -5142,6 +5207,37 @@ mod tests {
         assert_eq!(parse_auto_recall_secs(Some("60".into())), 60);
         assert_eq!(parse_auto_recall_secs(Some("8".into())), 8);
         assert_eq!(parse_auto_recall_secs(Some("  30  ".into())), 30);
+    }
+
+    #[test]
+    fn prefix_command_may_reply_chi_bot_on_status_khi_off() {
+        // Nhóm đang bật: lệnh nào cũng có thể được trả lời.
+        assert!(prefix_command_may_reply(true, true, "menu", ""));
+        assert!(prefix_command_may_reply(true, true, "bot", "off"));
+        // Nhóm OFF: chỉ /bot on|status|trần lọt, còn lại im lặng.
+        assert!(!prefix_command_may_reply(true, false, "menu", ""));
+        assert!(!prefix_command_may_reply(true, false, "stk", "1"));
+        assert!(!prefix_command_may_reply(true, false, "bot", "off"));
+        assert!(!prefix_command_may_reply(true, false, "bot", "xyz"));
+        assert!(prefix_command_may_reply(true, false, "bot", "on"));
+        assert!(prefix_command_may_reply(true, false, "bot", "status"));
+        assert!(prefix_command_may_reply(true, false, "bot", ""));
+        // Chat riêng không qua chốt OFF.
+        assert!(prefix_command_may_reply(false, false, "menu", ""));
+    }
+
+    #[test]
+    fn final_reaction_khong_tha_khi_khong_co_reply() {
+        // Regression: bot OFF trả Reply::None nhưng send_reply trả
+        // (true, None) nên reaction cuối thành ✅. Cổng phải dựa vào
+        // Reply, không dựa vào send_ok.
+        assert_eq!(final_reaction(false, true, false), None);
+        assert_eq!(final_reaction(false, false, false), None);
+        // Reply thật: giữ nguyên ✅/😢/⏳ như cũ.
+        assert_eq!(final_reaction(true, true, false), Some("✅"));
+        assert_eq!(final_reaction(true, false, false), Some("😢"));
+        assert_eq!(final_reaction(true, true, true), Some("⏳"));
+        assert_eq!(final_reaction(true, false, true), Some("😢"));
     }
 }
 
