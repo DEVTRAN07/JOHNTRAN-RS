@@ -2511,13 +2511,28 @@ mod tests {
 
     #[test]
     fn encode_jpeg_tao_anh_hop_le_va_nho_hon_png() {
+        // Ảnh GIỐNG THẺ THẬT: gradient + nhiễu giả-ngẫu nhiên xác định
+        // (mô phỏng ảnh nền photo + chữ/UI của thẻ). Gradient mượt thuần
+        // (x, y, x^y) KHÔNG đại diện: PNG Best nén gradient mượt xuống
+        // 1312B, nhỏ hơn JPEG88 6454B (đo release) nên assert cũ fail ở
+        // release dù encode đúng — Best chỉ thua JPEG trên nội dung có
+        // texture như thẻ thật (đo 2026-11-28: JPEG nhỏ hơn PNG 10-20x).
+        // Nhiễu ±32 đủ phá bộ lọc PNG nhưng vẫn giữ ảnh giống photo.
+        // Đo sau sửa (VM, 256x192): release JPEG88 25850B vs PNG Best
+        // 112270B (nhỏ hơn 4.3x); debug PNG Fast còn lớn hơn nên càng thắng.
         let w = 256u32;
         let h = 192u32;
         let mut pm = Pixmap::new(w, h).expect("pixmap");
+        let mut s: u32 = 0x9E3779B9;
         for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
-            let x = (i as u32 % w) as u8;
-            let y = (i as u32 / w) as u8;
-            *px = PremultipliedColorU8::from_rgba(x, y, x ^ y, 255).unwrap();
+            let x = (i as u32 % w) as i16;
+            let y = (i as u32 / w) as i16;
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            let n = ((s >> 24) as i16 - 128) / 4;
+            let c = |v: i16| v.saturating_add(n).clamp(0, 255) as u8;
+            *px = PremultipliedColorU8::from_rgba(c(x), c(y), c(x ^ y), 255).unwrap();
         }
         let png = encode_png(&pm).expect("encode_png");
         let jpg = encode_jpeg(&pm, 88).expect("encode_jpeg");
