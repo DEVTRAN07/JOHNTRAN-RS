@@ -187,6 +187,10 @@ mod tests {
             .observe_group_message("on", &message("on"), "bot", 4)
             .await
             .is_none());
+        // Batch persist (mục 9): set_data() chỉ đổi RAM — flush mới
+        // tạo/ghi file trên đĩa (trước đây set() ghi file ngay nên
+        // remove_file() ở cuối test luôn thấy file).
+        store.flush().await.unwrap();
         std::fs::remove_file(db).unwrap();
     }
 }

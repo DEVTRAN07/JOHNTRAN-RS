@@ -58,14 +58,35 @@ impl Store {
     }
     pub async fn set(&self, key: &str, value: &str) -> Result<(), StoreError> {
         match &self.backend {
-            StoreBackend::Json(p) => p.set(key, value).await,
+            StoreBackend::Json(p) => {
+                p.set(key, value).await?;
+                // Batch persist (mục 9): set() chỉ đổi RAM + đánh dirty,
+                // flusher nền ghi gộp sau 1 chu kỳ — gọi ở đây để task
+                // nền được khởi động (JsonStore chỉ giữ &self, không
+                // spawn được; Store mới giữ Arc<JsonStore>).
+                p.ensure_flusher();
+                Ok(())
+            }
             StoreBackend::Supabase(client) => client.set(key, value).await,
         }
     }
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
         match &self.backend {
-            StoreBackend::Json(p) => p.delete(key).await,
+            StoreBackend::Json(p) => {
+                p.delete(key).await?;
+                p.ensure_flusher();
+                Ok(())
+            }
             StoreBackend::Supabase(client) => client.delete(key).await,
+        }
+    }
+    /// Ghi ngay mọi thay đổi chưa flush ra đĩa (backend JSON; Supabase
+    /// ghi remote ngay từng set() nên đây là no-op). Dùng ở đường quan
+    /// trọng (rank lên level) và shutdown — xem `JsonStore::flush`.
+    pub async fn flush(&self) -> Result<(), StoreError> {
+        match &self.backend {
+            StoreBackend::Json(p) => p.flush().await,
+            StoreBackend::Supabase(_) => Ok(()),
         }
     }
     pub async fn all(&self) -> Result<HashMap<String, String>, StoreError> {

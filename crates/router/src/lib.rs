@@ -3257,6 +3257,12 @@ impl Router {
             return;
         }
         if leveled_up {
+            // Lên level là dữ liệu quan trọng (mục 9): ghi đĩa ngay thay
+            // vì đợi chu kỳ debounce — best-effort, lỗi thì flusher nền
+            // ghi lại kỳ sau.
+            if let Err(e) = self.thread_store.store.flush().await {
+                println!("[rank] flush sau khi lên level lỗi: {e}");
+            }
             let (name_opt, _, _) = self.requester_profile(uid_from).await;
             let mut name = name_opt.unwrap_or_default();
             if !Self::usable_display_name(&name) {

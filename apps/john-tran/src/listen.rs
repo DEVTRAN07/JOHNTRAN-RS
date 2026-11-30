@@ -6135,6 +6135,15 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
         })
         .await;
     }
+    // Batch persist (mục 9): flush nốt đếm topchat chờ trong RAM rồi
+    // ghi store JSON ra đĩa trước khi dừng — set() đã debounce nên dữ
+    // liệu mới nhất có thể còn chưa ghi. Best-effort: lỗi chỉ log.
+    if !topchat_pending.lock().unwrap().is_empty() {
+        flush_topchat_to_store(&router.thread_store, &topchat_pending).await;
+    }
+    if let Err(e) = router.thread_store.store.flush().await {
+        println!("[store] flush cuối khi shutdown lỗi: {e}");
+    }
     // Dừng listener đang giữ — chỉ gọi khi shutdown thật (vòng lặp đã
     // thoát do SIGINT/SIGTERM hoặc 3 lần fail liên tiếp).
     bot.stop_listen().await;
