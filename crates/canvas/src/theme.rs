@@ -19,7 +19,7 @@
 use fontdue::{Font, FontSettings};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -1089,23 +1089,127 @@ fn ribbon(pm: &mut Pixmap, w: f32, h: f32, y: f32, bend: f32, color: Rgba, line_
     pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
+/// LRU có giới hạn cả số mục lẫn tổng bytes (perf2, phương án C):
+/// `HashMap` + `VecDeque` thứ tự dùng (cũ nhất ở đầu). Đầy thì đuổi
+/// từng mục cũ nhất, KHÔNG `clear()` toàn bộ như trước (clear toàn bộ
+/// làm cache thrash: vừa nạp lại 6 ảnh nền thì lần render sau lại
+/// decode lại từ đầu). `get` chạm (touch) mục trúng để nó thành mới
+/// nhất; `get` cũng đếm hits/misses để đo hiệu quả cache.
+pub(crate) struct LruCache<K, V> {
+    map: HashMap<K, (V, usize)>,
+    order: VecDeque<K>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> LruCache<K, V> {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        LruCache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            hits: 0,
+            misses: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        if self.map.contains_key(key) {
+            self.hits += 1;
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.map.get(key).map(|(v, _)| v)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) {
+        if let Some((_, old_bytes)) = self.map.remove(&key) {
+            self.bytes -= old_bytes;
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+        }
+        self.map.insert(key.clone(), (value, bytes));
+        self.order.push_back(key);
+        self.bytes += bytes;
+        while (self.map.len() > self.max_entries || self.bytes > self.max_bytes)
+            && self.map.len() > 1
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some((_, old_bytes)) = self.map.remove(&oldest) {
+                    self.bytes -= old_bytes;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub(crate) fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
 /// Nền Aurora với options mặc định (như status.js gọi paintBackground()).
 pub fn paint_aurora_background(pm: &mut Pixmap, w: u32, h: u32) {
     paint_aurora_background_opts(pm, w, h, &BgOptions::default());
+}
+
+/// Nền Aurora KHÔNG qua cache base — dùng cho `status` / `stats` /
+/// `jobs` (perf2): 3 thẻ này vẽ nền rồi ghi đè nhiều panel, không
+/// hưởng lợi từ cache mà còn giữ 1 base ít dùng trong LRU; vẽ trực
+/// tiếp bằng code cũ y hệt (ảnh resolve 1 lần).
+pub fn paint_aurora_background_nocache(pm: &mut Pixmap, w: u32, h: u32) {
+    paint_aurora_background_opts_nocache(pm, w, h, &BgOptions::default());
+}
+
+pub fn paint_aurora_background_opts_nocache(
+    pm: &mut Pixmap,
+    w: u32,
+    h: u32,
+    opts: &BgOptions,
+) {
+    let photo = active_theme_photo();
+    paint_aurora_background_opts_with_photo(pm, w, h, opts, photo.as_ref());
 }
 
 /// Cache ảnh nền theme đã resize theo (ảnh gốc, w, h): mỗi lần render
 /// resize lại ảnh full-size về kích thước thẻ (Triangle) tốn CPU.
 /// Key bằng địa chỉ Arc của ảnh gốc — `load_theme_photo` đã cache Arc
 /// theo file nên cùng 1 file ảnh luôn cùng 1 Arc; ảnh khác (random
-/// xoay sang ảnh khác) thì key khác, không sai. Giới hạn 16 entry
-/// (số kích thước thẻ ít), đầy thì xóa hết rồi chèn lại.
-static RESIZED_BG_CACHE: LazyLock<Mutex<HashMap<(usize, u32, u32), Arc<RgbaImage>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// xoay sang ảnh khác) thì key khác, không sai. Giới hạn 16 entry /
+/// 128MB, đuổi LRU từng mục cũ nhất (perf2: trước đây `clear()` toàn
+/// bộ khi đầy).
+static RESIZED_BG_CACHE: LazyLock<Mutex<LruCache<(usize, u32, u32), Arc<RgbaImage>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(16, 128 * 1024 * 1024)));
 
 fn resized_theme_bg(img: &Arc<RgbaImage>, dw: u32, dh: u32) -> Arc<RgbaImage> {
     let key = (Arc::as_ptr(img) as usize, dw, dh);
-    if let Ok(cache) = RESIZED_BG_CACHE.lock() {
+    if let Ok(mut cache) = RESIZED_BG_CACHE.lock() {
         if let Some(hit) = cache.get(&key) {
             return hit.clone();
         }
@@ -1117,12 +1221,47 @@ fn resized_theme_bg(img: &Arc<RgbaImage>, dw: u32, dh: u32) -> Arc<RgbaImage> {
         image::imageops::FilterType::Triangle,
     ));
     if let Ok(mut cache) = RESIZED_BG_CACHE.lock() {
-        if cache.len() >= 16 {
-            cache.clear();
-        }
-        cache.insert(key, resized.clone());
+        cache.insert(key, resized.clone(), (dw as usize) * (dh as usize) * 4);
     }
     resized
+}
+
+#[cfg(test)]
+fn resized_bg_cache_len() -> usize {
+    RESIZED_BG_CACHE.lock().map(|c| c.len()).unwrap_or(0)
+}
+
+/// Cache NỀN AURORA ĐÃ VẼ (perf2, phương án C): chỉ cache lớp nền,
+/// KHÔNG cache cả thẻ — màu chữ ngẫu nhiên (`render_seed()`),
+/// đồng hồ sống (`hcm_clock()`), avatar `(mtime, len)` đều vẽ tươi
+/// sau khi copy base, nên không bị đóng băng.
+///
+/// Key = `(w, h, toàn bộ bit BgOptions, địa chỉ Arc ảnh theme đang
+/// active — 0 nếu fallback gradient)`. Ảnh xoay ngẫu nhiên thì key
+/// đổi theo ảnh → miss và vẽ lại đúng ảnh đó. Cap 16 mục / 64MB,
+/// đuổi LRU từng mục cũ nhất.
+type BgBaseKey = (u32, u32, [u32; 5], usize);
+const BG_BASE_CACHE_MAX_ENTRIES: usize = 16;
+const BG_BASE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+static BG_BASE_CACHE: LazyLock<Mutex<LruCache<BgBaseKey, Arc<Pixmap>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(BG_BASE_CACHE_MAX_ENTRIES, BG_BASE_CACHE_MAX_BYTES)));
+
+/// (hits, misses, số mục) của cache nền đã vẽ — để đo hiệu quả
+/// (log `[timing]` / `/jobs` đọc qua đây).
+pub fn bg_base_cache_stats() -> (u64, u64, usize) {
+    match BG_BASE_CACHE.lock() {
+        Ok(c) => (c.hits(), c.misses(), c.len()),
+        Err(_) => (0, 0, 0),
+    }
+}
+
+/// Xóa cache nền đã vẽ (dùng trong test; production không cần gọi —
+/// LRU tự đuổi mục cũ).
+pub fn bg_base_cache_clear() {
+    if let Ok(mut c) = BG_BASE_CACHE.lock() {
+        c.clear();
+    }
 }
 
 /// Vẽ RIÊNG ảnh theme đang active, full-bleed cover-crop, KHÔNG veil/
@@ -1131,7 +1270,20 @@ fn resized_theme_bg(img: &Arc<RgbaImage>, dw: u32, dh: u32) -> Arc<RgbaImage> {
 /// qua thẻ). Trả true nếu có ảnh và đã vẽ; false nếu không có ảnh
 /// (caller fallback về nền cứng của mẫu đó).
 pub fn paint_theme_photo_cover(pm: &mut Pixmap, w: u32, h: u32) -> bool {
-    let Some(img) = active_theme_photo() else {
+    paint_theme_photo_cover_with_photo(pm, w, h, active_theme_photo().as_ref())
+}
+
+/// Biến thể `_photo` của `paint_theme_photo_cover`: vẽ bằng đúng ảnh
+/// đã resolve sẵn (gọi 1 lần ở `paint_aurora_background_opts`) thay
+/// vì resolve lại — ảnh random xoay mỗi lần gọi nên resolve 2 lần
+/// có thể ra 2 ảnh khác nhau.
+pub fn paint_theme_photo_cover_with_photo(
+    pm: &mut Pixmap,
+    w: u32,
+    h: u32,
+    img: Option<&Arc<RgbaImage>>,
+) -> bool {
+    let Some(img) = img else {
         return false;
     };
     let (iw, ih) = img.dimensions();
@@ -1153,11 +1305,75 @@ pub fn paint_theme_photo_cover(pm: &mut Pixmap, w: u32, h: u32) -> bool {
 /// Port JS theme.paintBackground: ảnh photo full-bleed (cover crop) nếu có,
 /// không thì gradient fallback; veil navy; glow aurora; 3 ribbon bezier;
 /// 72 sao xác định; vignette; khung cyan mỏng.
+/// Nền Aurora, CÓ cache base (đường mặc định): chỉ dùng đường nhanh
+/// khi pixmap còn trống toàn 0 và đúng kích thước — mọi call-site
+/// hiện tại đều vẽ lên `new_pixmap` mới nên điều kiện này đúng; nếu
+/// pixmap đã có nội dung (blend lên nền cũ) thì vẽ lại trực tiếp bằng
+/// code cũ y hệt, giữ ngữ nghĩa blend cũ. Ảnh theme resolve MỘT lần
+/// rồi vẽ bằng đúng ảnh đó (biến thể `_photo`).
 pub fn paint_aurora_background_opts(pm: &mut Pixmap, w: u32, h: u32, opts: &BgOptions) {
+    let photo = active_theme_photo();
+    let key: BgBaseKey = (
+        w,
+        h,
+        [
+            opts.veil_alpha[0].to_bits(),
+            opts.veil_alpha[1].to_bits(),
+            opts.veil_alpha[2].to_bits(),
+            opts.vignette_alpha.to_bits(),
+            opts.aurora_strength.to_bits(),
+        ],
+        photo.as_ref().map_or(0, |img| Arc::as_ptr(img) as usize),
+    );
+    let blank = w > 0
+        && h > 0
+        && pm.width() == w
+        && pm.height() == h
+        && pm.data().iter().all(|&b| b == 0);
+    if blank {
+        let hit = BG_BASE_CACHE
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(&key).cloned());
+        if let Some(base) = hit {
+            pm.data_mut().copy_from_slice(base.data());
+            return;
+        }
+        // Miss: vẽ nền vào pixmap mới bằng đúng ảnh đã resolve, lưu
+        // base rồi copy sang pixmap của caller.
+        if let Some(mut base_pm) = Pixmap::new(w, h) {
+            paint_aurora_background_opts_with_photo(
+                &mut base_pm,
+                w,
+                h,
+                opts,
+                photo.as_ref(),
+            );
+            let base = Arc::new(base_pm);
+            if let Ok(mut cache) = BG_BASE_CACHE.lock() {
+                cache.insert(key, base.clone(), (w as usize) * (h as usize) * 4);
+            }
+            pm.data_mut().copy_from_slice(base.data());
+            return;
+        }
+        // Pixmap::new thất bại (w/h = 0): rơi xuống vẽ trực tiếp.
+    }
+    paint_aurora_background_opts_with_photo(pm, w, h, opts, photo.as_ref());
+}
+
+/// Biến thể `_photo` của `paint_aurora_background_opts`: vẽ nền bằng
+/// đúng ảnh đã resolve sẵn, không tự resolve lại.
+pub fn paint_aurora_background_opts_with_photo(
+    pm: &mut Pixmap,
+    w: u32,
+    h: u32,
+    opts: &BgOptions,
+    photo: Option<&Arc<RgbaImage>>,
+) {
     let wf = w as f32;
     let hf = h as f32;
     // Layer 0: ảnh nền photo (cover crop) hoặc gradient fallback.
-    if !paint_theme_photo_cover(pm, w, h) {
+    if !paint_theme_photo_cover_with_photo(pm, w, h, photo) {
         paint_fallback_gradient(pm, wf, hf);
     }
     // Layer 1: navy veil.
@@ -2277,5 +2493,91 @@ mod tests {
         let jpg = encode_jpeg(&pm, 88).expect("encode_jpeg");
         assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]), "JPEG magic header");
         assert!(jpg.len() < png.len(), "JPEG ({}) nhỏ hơn PNG ({})", jpg.len(), png.len());
+    }
+
+    /// perf2 phương án C — cache nền đã vẽ: lần 1 miss, lần 2 hit,
+    /// 2 base cùng key giống pixel nhau; pixmap không trống thì
+    /// không chạm cache (vẽ trực tiếp, giữ ngữ nghĩa blend cũ).
+    #[test]
+    fn bg_base_cache_hit_giong_pixel_va_dem_hits() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "theme-bg-test-{}-{}",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục test");
+        let prev = std::env::var("THEME_DIR").ok();
+        std::env::set_var("THEME_DIR", dir.to_str().unwrap());
+        // Thư mục theme trống → không có ảnh → fallback gradient, key ổn định.
+        bg_base_cache_clear();
+        let (h0, m0, _) = bg_base_cache_stats();
+        let (w, h) = (320u32, 200u32);
+        let mut pm1 = Pixmap::new(w, h).expect("pixmap");
+        paint_aurora_background_opts(&mut pm1, w, h, &BgOptions::default());
+        let mut pm2 = Pixmap::new(w, h).expect("pixmap");
+        paint_aurora_background_opts(&mut pm2, w, h, &BgOptions::default());
+        let (h1, m1, len) = bg_base_cache_stats();
+        assert_eq!(m1 - m0, 1, "lần 1 miss đúng 1");
+        assert_eq!(h1 - h0, 1, "lần 2 hit đúng 1");
+        assert_eq!(len, 1, "chỉ 1 base trong cache");
+        assert_eq!(
+            pm1.data(),
+            pm2.data(),
+            "cùng key → base giống pixel nhau"
+        );
+        // Pixmap không trống: không chạm cache, vẽ trực tiếp.
+        let mut pm3 = Pixmap::new(w, h).expect("pixmap");
+        pm3.pixels_mut()[0] =
+            PremultipliedColorU8::from_rgba(255, 0, 0, 255).unwrap();
+        paint_aurora_background_opts(&mut pm3, w, h, &BgOptions::default());
+        let (h2, m2, _) = bg_base_cache_stats();
+        assert_eq!((h2, m2), (h1, m1), "pixmap không trống → không chạm cache");
+        assert_eq!(
+            pm1.data(),
+            pm3.data(),
+            "vẽ trực tiếp trên pixmap bẩn phải ra cùng nền (lớp nền phủ kín)"
+        );
+        match prev {
+            Some(v) => std::env::set_var("THEME_DIR", v),
+            None => std::env::remove_var("THEME_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // Đo riêng cost vẽ nền ở khổ /menu thật (750x527): miss (vẽ
+        // đủ lớp) so với hit (copy base đã vẽ).
+        bg_base_cache_clear();
+        let (bw, bh) = (750u32, 527u32);
+        let t1 = std::time::Instant::now();
+        let mut pm_a = Pixmap::new(bw, bh).expect("pixmap");
+        paint_aurora_background_opts(&mut pm_a, bw, bh, &BgOptions::default());
+        let d_miss = t1.elapsed();
+        let t2 = std::time::Instant::now();
+        let mut pm_b = Pixmap::new(bw, bh).expect("pixmap");
+        paint_aurora_background_opts(&mut pm_b, bw, bh, &BgOptions::default());
+        let d_hit = t2.elapsed();
+        eprintln!("[perf2-test] bg 750x527 miss {d_miss:?} hit {d_hit:?}");
+        assert_eq!(pm_a.data(), pm_b.data());
+    }
+
+    /// perf2 — cache ảnh nền đã resize: nạp 20 kích thước khác nhau
+    /// thì entries ≤ 16 (LRU đuổi mục cũ, không clear toàn bộ).
+    #[test]
+    fn resized_bg_cache_lru_gioi_han_16() {
+        let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
+        let img = Arc::new(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        for i in 0..20u32 {
+            let _ = resized_theme_bg(&img, 100 + i, 100);
+        }
+        assert!(
+            resized_bg_cache_len() <= 16,
+            "resized cache phải ≤ 16 mục, thực tế {}",
+            resized_bg_cache_len()
+        );
     }
 }

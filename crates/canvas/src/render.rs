@@ -1146,17 +1146,21 @@ fn draw_avatar(pm: &mut Pixmap, fonts: &Fonts, cx: f32, cy: f32, d: f32, name: &
 /// /menu, /status... trước đây đọc + decode lại ảnh nền JPEG 1280px
 /// (vài chục–vài trăm ms) trong khi ảnh nền hiếm khi đổi. Key gồm
 /// mtime + len nên file nền bị thay (vd /theme tải ảnh mới đè lên)
-/// sẽ tự miss cache. Tối đa 6 ảnh (~mỗi ảnh nền 1280×900 ≈ 4.6MB);
-/// đầy thì xóa hết để đơn giản (ảnh nền chỉ có 3 + avatar lẻ).
+/// sẽ tự miss cache. LRU tối đa 32 mục + ~192MB (perf2: trước đây
+/// cap 6 rồi `clear()` toàn bộ khi đầy — vừa nạp đủ 6 ảnh thì lần
+/// render sau lại decode lại từ đầu); đầy thì đuổi từng mục cũ nhất.
 static IMAGE_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, (std::time::SystemTime, u64, std::sync::Arc<image::RgbaImage>)>>,
+    std::sync::Mutex<
+        LruCache<String, (std::time::SystemTime, u64, std::sync::Arc<image::RgbaImage>)>,
+    >,
 > = std::sync::OnceLock::new();
 
-fn image_cache(
-) -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, (std::time::SystemTime, u64, std::sync::Arc<image::RgbaImage>)>,
+fn image_cache() -> &'static std::sync::Mutex<
+    LruCache<String, (std::time::SystemTime, u64, std::sync::Arc<image::RgbaImage>)>,
 > {
-    IMAGE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    IMAGE_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(LruCache::new(32, 192 * 1024 * 1024))
+    })
 }
 
 /// Đọc ảnh local (JPEG/PNG) thành RgbaImage. None nếu đọc lỗi.
@@ -1164,10 +1168,12 @@ fn load_local_image(path: &str) -> Result<image::RgbaImage, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     let mtime = meta.modified().map_err(|e| e.to_string())?;
     let len = meta.len();
-    if let Ok(cache) = image_cache().lock() {
-        if let Some((cached_mtime, cached_len, img)) = cache.get(path) {
-            if *cached_mtime == mtime && *cached_len == len {
-                return Ok((**img).clone());
+    if let Ok(mut cache) = image_cache().lock() {
+        if let Some((cached_mtime, cached_len, img)) =
+            cache.get(&path.to_string()).map(|(m, l, img)| (*m, *l, img.clone()))
+        {
+            if cached_mtime == mtime && cached_len == len {
+                return Ok((*img).clone());
             }
         }
     }
@@ -1175,12 +1181,11 @@ fn load_local_image(path: &str) -> Result<image::RgbaImage, String> {
     let img = image::load_from_memory(&data).map_err(|e| e.to_string())?;
     let rgba = img.to_rgba8();
     if let Ok(mut cache) = image_cache().lock() {
-        if cache.len() >= 6 {
-            cache.clear();
-        }
+        let bytes = (rgba.width() as usize) * (rgba.height() as usize) * 4;
         cache.insert(
             path.to_string(),
             (mtime, len, std::sync::Arc::new(rgba.clone())),
+            bytes,
         );
     }
     Ok(rgba)
@@ -5565,7 +5570,7 @@ fn render_status(spec: &Value) -> Pixmap {
     let w = WIDTH;
     let h = s(525.0) as u32;
     let mut pm = new_pixmap(w, h);
-    paint_aurora_background(&mut pm, w, h);
+    paint_aurora_background_nocache(&mut pm, w, h);
     let text = pal.ink;
     let muted = pal.mute;
     let accent = pal.accent;
@@ -5999,7 +6004,7 @@ fn render_stats(spec: &Value) -> Pixmap {
     let h = s(y) as u32;
 
     let mut pm = new_pixmap(w, h);
-    paint_aurora_background(&mut pm, w, h);
+    paint_aurora_background_nocache(&mut pm, w, h);
     let day = opt_str(daily, "day").unwrap_or("N/A");
     let uptime = get_str(spec, "uptime").unwrap_or("N/A");
     let count = opt_i64(latency, "count", 0);
@@ -6153,7 +6158,7 @@ fn render_jobs(spec: &Value) -> Pixmap {
     let h = s(y) as u32;
 
     let mut pm = new_pixmap(w, h);
-    paint_aurora_background(&mut pm, w, h);
+    paint_aurora_background_nocache(&mut pm, w, h);
     let uptime = get_str(spec, "uptime").unwrap_or("LIVE");
     mon_header(&mut pm, &fonts, "SPEED ENGINE", "Trạng thái hàng đợi, worker và bộ nhớ", uptime, &pal, &tc);
     let pad = s(28.0);
@@ -9989,5 +9994,83 @@ mod tests {
             "rows": [], "lines": ["Phi Thăng Tiên Giới đã mở trong nhóm này."] });
         let png = dispatch(&notice).expect("tutien notice");
         assert_eq!(png_size(&png), (750, 760));
+    }
+
+    /// perf2 phương án C (a) — LRU ảnh đã decode: nạp 40 ảnh thì
+    /// entries ≤ 32 (đuổi từng mục cũ nhất, không clear toàn bộ);
+    /// nạp lại ảnh còn trong cache thì hit counter tăng.
+    #[test]
+    fn image_cache_lru_40_anh_gioi_han_32_va_hit_tang() {
+        let dir = std::env::temp_dir().join(format!(
+            "img-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo thư mục test");
+        if let Ok(mut cache) = image_cache().lock() {
+            cache.clear();
+        }
+        for i in 0..40u32 {
+            let path = dir.join(format!("img-{i:02}.png"));
+            let img = image::RgbImage::from_pixel(16, 16, image::Rgb([i as u8, 100, 200]));
+            img.save(&path).expect("ghi png test");
+            load_local_image(path.to_str().unwrap()).expect("load ảnh test");
+        }
+        let (len, hits0) = image_cache()
+            .lock()
+            .map(|c| (c.len(), c.hits()))
+            .unwrap_or((0, 0));
+        assert!(len <= 32, "LRU cap 32 mục, thực tế {len}");
+        assert!(len >= 32, "nạp 40 ảnh 1KB thì cache phải đầy 32 mục, thực tế {len}");
+        // Ảnh mới nhất còn trong cache → hit.
+        let last = dir.join("img-39.png");
+        load_local_image(last.to_str().unwrap()).expect("load lại ảnh mới nhất");
+        let hits1 = image_cache().lock().map(|c| c.hits()).unwrap_or(0);
+        assert!(hits1 > hits0, "load lại ảnh còn cache phải tăng hit ({hits0} -> {hits1})");
+        // Ảnh cũ nhất đã bị đuổi → miss (không còn trong cache).
+        let first = dir.join("img-00.png");
+        load_local_image(first.to_str().unwrap()).expect("load lại ảnh cũ nhất");
+        let len2 = image_cache().lock().map(|c| c.len()).unwrap_or(0);
+        assert!(len2 <= 32, "sau khi nạp lại ảnh cũ vẫn ≤ 32 mục, thực tế {len2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// perf2 phương án C (b) — render /menu 2 lần: lần 2 phải hit
+    /// cache nền đã vẽ; in thời gian 2 lần để đo speedup.
+    #[test]
+    fn menu_render_lan_2_hit_bg_cache() {
+        let spec = json!({
+            "type": "menu",
+            "requesterName": "Quang Tran",
+            "botVersion": "v4.0.0",
+            "prefix": "/",
+            "totalCommands": 64,
+            "commands": [
+                {"name": "Info", "usage": "2 lệnh", "category": "Thông tin tài khoản", "slug": "info"},
+                {"name": "Utility", "usage": "6 lệnh", "category": "Tiện ích dùng chung", "slug": "public"},
+                {"name": "Music", "usage": "2 lệnh", "category": "Nghe nhạc trực tuyến", "slug": "music"},
+                {"name": "Game", "usage": "4 lệnh", "category": "Trò chơi giải trí", "slug": "game"},
+                {"name": "Tools", "usage": "4 lệnh", "category": "Tự động hóa tác vụ", "slug": "tools"},
+                {"name": "Anti", "usage": "24 lệnh", "category": "Bảo vệ nhóm", "slug": "anti"},
+                {"name": "Group", "usage": "3 lệnh", "category": "Quản lý thành viên", "slug": "manager"},
+                {"name": "Admin", "usage": "9 lệnh", "category": "Quản trị bot", "slug": "admin"},
+                {"name": "Bot", "usage": "6 lệnh", "category": "Theo dõi bot", "slug": "mybot"},
+                {"name": "Special", "usage": "4 lệnh", "category": "Lệnh đặc biệt", "slug": "hidden"}
+            ]
+        });
+        bg_base_cache_clear();
+        let t1 = std::time::Instant::now();
+        let png1 = dispatch(&spec).expect("menu lần 1");
+        let d1 = t1.elapsed();
+        let (h0, m0, _) = bg_base_cache_stats();
+        let t2 = std::time::Instant::now();
+        let png2 = dispatch(&spec).expect("menu lần 2");
+        let d2 = t2.elapsed();
+        let (h1, m1, _) = bg_base_cache_stats();
+        eprintln!("[perf2-test] /menu lần 1 {d1:?} lần 2 {d2:?} hits {h0}->{h1} misses {m0}->{m1}");
+        assert_eq!(png_size(&png1), (750, 527));
+        assert_eq!(png_size(&png2), (750, 527));
+        assert!(m0 >= 1, "lần 1 phải miss bg-base ít nhất 1 (thực tế {m0})");
+        assert!(h1 > h0, "lần 2 phải hit bg-base cache ({h0} -> {h1})");
     }
 }
