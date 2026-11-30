@@ -52,7 +52,7 @@ pub const TUTIEN_NAME: &str = "tt";
 /// Mô tả (registry).
 pub const TUTIEN_DESCRIPTION: &str = "Phi Thăng Tiên Giới — tu tiên theo nhóm";
 /// Cách dùng (registry).
-pub const TUTIEN_USAGE: &str = "tt [hd|hoso|linhcan|daohieu|diemdanh|va|van|tinhtoa|dk|luyen|an|duc|ch|pet|pb|thap|sanboss|tm|on|off|join|out]";
+pub const TUTIEN_USAGE: &str = "tt [hd|hoso|linhcan|daohieu|diemdanh|va|van|tinhtoa|dk|luyen|an|duc|ch|pet|pb|thap|sanboss|tm|cp|tui|mac|ban|soi|shop|choden|trade|pk|bxh|on|off|join|out]";
 
 /// File lưu bền state Tu Tiên (cùng thư mục `data/` với
 /// `data/tlmn_wallet.json`; `.gitignore` đã chặn `data/*`).
@@ -64,6 +64,7 @@ pub const TUTIEN_FILE_ENV: &str = "TUTIEN_FILE";
 pub const SHORT_KEYWORDS: &[&str] = &[
     "hd", "hoso", "linhcan", "daohieu", "diemdanh", "on", "off", "va", "van", "tinhtoa", "dk",
     "luyen", "duc", "an", "ch", "pet", "pb", "thap", "sanboss", "tm",
+    "cp", "tui", "mac", "ban", "soi", "shop", "choden", "trade", "pk", "bxh",
 ];
 
 // ── Linh Căn Ngũ Hành ───────────────────────────────────────────────────────
@@ -386,6 +387,134 @@ pub fn stage_monster_name(stage: u32) -> &'static str {
     MONSTERS[((stage.max(1) - 1) % 10) as usize]
 }
 
+// ── GĐ4: vật phẩm / shop / chợ đen ─────────────────────────────────────────
+//
+// Kho đồ (`Player::inventory`: mã vật phẩm → số lượng) + vũ khí đang mặc
+// (`equipped_weapon`: mã) + đạo lữ (`partner_uid`/`partner_name`) +
+// cooldown PK. Giá bán = 1/2 giá mua (làm tròn xuống). Vũ khí đang mặc
+// cộng lực chiến +15/cấp theo đúng công thức GĐ3 (`power_of_gear`),
+// CỘNG THÊM vào lực chiến rèn (`weapon_level`) — vũ khí rèn là vũ khí
+// gốc, vũ khí mua là vũ khí cầm tay.
+
+/// Gộp chữ có dấu về chữ gốc (à/á/â/ã... → a, đ → d), bỏ khoảng trắng /
+/// gạch dưới / gạch ngang, viết thường — để `/tt shop mua kiem sat`
+/// khớp "Kiếm Sắt" và `/tt soi @Nguyễn Văn A` khớp tên hiển thị.
+pub fn fold_query(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_whitespace() || c == '_' || c == '-' {
+            continue;
+        }
+        let base = match c {
+            'à' | 'á' | 'â' | 'ã' | 'ả' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+            'è' | 'é' | 'ê' | 'ẻ' | 'ẹ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
+            'ì' | 'í' | 'î' | 'ỉ' | 'ị' => 'i',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ỏ' | 'ọ' | 'ơ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' => 'o',
+            'ù' | 'ú' | 'û' | 'ủ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 'u',
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            'đ' => 'd',
+            other => other,
+        };
+        for lc in base.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    Weapon,
+    Pill,
+}
+
+/// Định nghĩa 1 vật phẩm trong catalog (shop + chợ đen).
+#[derive(Debug, Clone, Copy)]
+pub struct ItemDef {
+    pub code: &'static str,
+    pub name: &'static str,
+    pub kind: ItemKind,
+    /// Cấp vũ khí (chỉ vũ khí; đan = 0). Lực chiến +15/cấp.
+    pub level: u32,
+    /// Giá mua (Linh Thạch). Giá bán = giá mua / 2 (làm tròn xuống).
+    pub price: i64,
+    pub tag: &'static str,
+    pub rarity: &'static str,
+    pub desc: &'static str,
+}
+
+/// Hàng cửa hàng thường (mua bằng `/tt shop mua <mã>`).
+pub const SHOP_ITEMS: &[ItemDef] = &[
+    ItemDef { code: "kiem_go", name: "Kiếm Gỗ", kind: ItemKind::Weapon, level: 1, price: 100, tag: "Kiếm", rarity: "Thường", desc: "Vũ khí cấp 1 · +15 lực chiến" },
+    ItemDef { code: "kiem_sat", name: "Kiếm Sắt", kind: ItemKind::Weapon, level: 3, price: 500, tag: "Kiếm", rarity: "Thượng phẩm", desc: "Vũ khí cấp 3 · +45 lực chiến" },
+    ItemDef { code: "kiem_bac", name: "Kiếm Bạc", kind: ItemKind::Weapon, level: 5, price: 1_500, tag: "Kiếm", rarity: "Thượng phẩm", desc: "Vũ khí cấp 5 · +75 lực chiến" },
+    ItemDef { code: "kiem_vang", name: "Kiếm Vàng", kind: ItemKind::Weapon, level: 8, price: 4_000, tag: "Kiếm", rarity: "Cực phẩm", desc: "Vũ khí cấp 8 · +120 lực chiến" },
+    ItemDef { code: "thuong_long", name: "Thương Long", kind: ItemKind::Weapon, level: 10, price: 8_000, tag: "Thương", rarity: "Cực phẩm", desc: "Vũ khí cấp 10 · +150 lực chiến" },
+    ItemDef { code: "dan_tu_khi", name: "Tụ Khí Đan", kind: ItemKind::Pill, level: 0, price: 60, tag: "Đan", rarity: "Thượng phẩm", desc: "Ăn bằng /tt an · +EXP theo cấp" },
+];
+
+/// Hàng hiếm chỉ bán ở chợ đen (không bán ở shop thường).
+pub const CHODEN_ITEMS: &[ItemDef] = &[
+    ItemDef { code: "cung_nguyet", name: "Cung Nguyệt", kind: ItemKind::Weapon, level: 11, price: 12_000, tag: "Cung", rarity: "Cực phẩm", desc: "Vũ khí cấp 11 · +165 lực chiến" },
+    ItemDef { code: "kiem_ma", name: "Kiếm Ma", kind: ItemKind::Weapon, level: 12, price: 15_000, tag: "Kiếm", rarity: "Truyền Thuyết", desc: "Vũ khí cấp 12 · +180 lực chiến" },
+    ItemDef { code: "dao_huyet", name: "Đao Huyết", kind: ItemKind::Weapon, level: 13, price: 18_000, tag: "Đao", rarity: "Truyền Thuyết", desc: "Vũ khí cấp 13 · +195 lực chiến" },
+    ItemDef { code: "phat_tran", name: "Phất Trần Tiên", kind: ItemKind::Weapon, level: 14, price: 20_000, tag: "Phất", rarity: "Truyền Thuyết", desc: "Vũ khí cấp 14 · +210 lực chiến" },
+    ItemDef { code: "thuong_thien", name: "Thương Thiên", kind: ItemKind::Weapon, level: 15, price: 25_000, tag: "Thương", rarity: "Truyền Thuyết", desc: "Vũ khí cấp 15 · +225 lực chiến" },
+];
+
+/// Tìm vật phẩm theo mã hoặc tên (không phân biệt hoa/thường, dấu,
+/// khoảng trắng — "kiem sat", "Kiếm Sắt", "kiemsat" đều khớp).
+pub fn find_item(query: &str) -> Option<&'static ItemDef> {
+    let q = fold_query(query.trim().trim_start_matches('@'));
+    if q.is_empty() {
+        return None;
+    }
+    SHOP_ITEMS
+        .iter()
+        .chain(CHODEN_ITEMS.iter())
+        .find(|d| fold_query(d.code) == q || fold_query(d.name) == q)
+}
+
+/// Giá bán lại = 1/2 giá mua, làm tròn xuống.
+pub fn sell_price(item: &ItemDef) -> i64 {
+    item.price / 2
+}
+
+/// Lực chiến cộng thêm khi mặc vũ khí này: +15/cấp (công thức GĐ3).
+pub fn weapon_power(item: &ItemDef) -> i64 {
+    item.level as i64 * 15
+}
+
+/// Hàng chợ đen hôm nay: 3–5 món hiếm, xoay vòng theo ngày (Asia/Saigon)
+/// — cùng 1 ngày luôn ra cùng 1 danh sách, ngày sau đổi món.
+pub fn choden_items_for_day(day_number: u64) -> Vec<&'static ItemDef> {
+    let n = CHODEN_ITEMS.len();
+    let count = 3 + (day_number % 3) as usize;
+    let start = (day_number % n as u64) as usize;
+    (0..count).map(|i| &CHODEN_ITEMS[(start + i) % n]).collect()
+}
+
+/// Số ngày (Asia/Saigon) từ epoch — dùng cho vòng xoay chợ đen.
+pub fn saigon_day_number(now_ms: u64) -> u64 {
+    (now_ms / 1_000 + 7 * 3_600) / 86_400
+}
+
+/// Số ô túi đồ tối đa (hiển thị trên thẻ `/tt tui`).
+pub const TUI_CAP: u32 = 24;
+/// Cooldown PK: 5 phút/lượt thách đấu (chống spam).
+pub const PK_COOLDOWN_MS: u64 = 5 * 60 * 1_000;
+/// PK thắng: +100 EXP; cướp tối đa 100 Linh Thạch từ người thua.
+pub const PK_WIN_EXP: u64 = 100;
+pub const PK_WIN_LT: i64 = 100;
+/// PK thua: +5 EXP an ủi, không mất đồ.
+pub const PK_LOSE_EXP: u64 = 5;
+
+/// Tỉ lệ thắng PK: 50% khi ngang lực chiến, ±1% mỗi 6 lực chiến chênh,
+/// kẹp [5%, 95%] — cùng công thức vượt ải (`va_win_chance`).
+pub fn pk_win_chance(my_power: i64, foe_power: i64) -> f64 {
+    (0.5 + (my_power - foe_power) as f64 / 600.0).clamp(0.05, 0.95)
+}
+
 // ── Ngày Asia/Saigon (UTC+7) ───────────────────────────────────────────────
 
 /// Ngày hiện tại dạng "YYYY-MM-DD" (múi giờ +07 như JS).
@@ -521,6 +650,17 @@ pub struct Player {
     pub ch_blocked_until_ms: u64,
     /// Tên tông môn của mình trong nhóm này (None = chưa vào tông).
     pub sect: Option<String>,
+    // ── GĐ4 ──────────────────────────────────────────────────────────
+    /// Kho đồ: mã vật phẩm → số lượng (`/tt tui` / `shop` / `ban` /
+    /// `trade`). Vũ khí đang mặc KHÔNG nằm trong kho (đã lấy ra).
+    pub inventory: HashMap<String, u32>,
+    /// Mã vũ khí đang mặc (None = tay không). Lực chiến +15/cấp.
+    pub equipped_weapon: Option<String>,
+    /// Đạo lữ (`/tt cp`): uid + tên hiển thị của người kia (None = độc thân).
+    pub partner_uid: Option<String>,
+    pub partner_name: Option<String>,
+    /// Mốc ms hết cooldown PK (5 phút/lượt thách đấu).
+    pub pk_blocked_until_ms: u64,
 }
 
 impl Default for Player {
@@ -553,6 +693,11 @@ impl Default for Player {
             thap_blocked_until_ms: 0,
             ch_blocked_until_ms: 0,
             sect: None,
+            inventory: HashMap::new(),
+            equipped_weapon: None,
+            partner_uid: None,
+            partner_name: None,
+            pk_blocked_until_ms: 0,
         }
     }
 }
@@ -574,7 +719,8 @@ impl Player {
     pub fn realm(&self) -> String {
         realm_name(self.level())
     }
-    /// Lực chiến đầy đủ (cấp hiệu dụng + chuỗi + ải đã qua + đồ đạc/pet GĐ3).
+    /// Lực chiến đầy đủ (cấp hiệu dụng + chuỗi + ải đã qua + đồ đạc/pet GĐ3
+    /// + vũ khí đang mặc GĐ4).
     pub fn power(&self) -> i64 {
         power_of_total(
             self.level(),
@@ -583,7 +729,23 @@ impl Player {
             self.weapon_level,
             self.enhance_level,
             self.pet.as_ref().map(|p| p.level).unwrap_or(0),
-        )
+        ) + self.equipped_power()
+    }
+    /// Lực chiến cộng thêm từ vũ khí đang mặc: +15/cấp (0 = tay không).
+    pub fn equipped_power(&self) -> i64 {
+        self.equipped_weapon
+            .as_deref()
+            .and_then(find_item)
+            .map(weapon_power)
+            .unwrap_or(0)
+    }
+    /// Tên vũ khí đang mặc (None = chưa mặc gì).
+    pub fn equipped_weapon_name(&self) -> Option<&'static str> {
+        self.equipped_weapon.as_deref().and_then(find_item).map(|d| d.name)
+    }
+    /// Tổng số món trong túi (kể cả đan, chưa kể vũ khí đang mặc).
+    pub fn bag_count(&self) -> u32 {
+        self.inventory.values().sum::<u32>() + self.pills
     }
     /// Ải hiện tại (hồ sơ cũ stage = 0 → ải 1).
     pub fn stage_no(&self) -> u32 {
@@ -653,6 +815,10 @@ impl TuTienState {
         self.players.get(&player_key(thread_id, uid))
     }
 
+    pub fn get_mut(&mut self, thread_id: &str, uid: &str) -> Option<&mut Player> {
+        self.players.get_mut(&player_key(thread_id, uid))
+    }
+
     /// Lấy hồ sơ, chưa có thì tạo mới (random Linh Căn + đạo hiệu
     /// mặc định theo Linh Căn, Linh Thạch 0, Luyện Khí tầng 1).
     pub fn get_or_create(&mut self, thread_id: &str, uid: &str, name: &str) -> &mut Player {
@@ -687,6 +853,11 @@ impl TuTienState {
                 thap_blocked_until_ms: 0,
                 ch_blocked_until_ms: 0,
                 sect: None,
+                inventory: HashMap::new(),
+                equipped_weapon: None,
+                partner_uid: None,
+                partner_name: None,
+                pk_blocked_until_ms: 0,
             }
         })
     }
@@ -1796,6 +1967,529 @@ pub fn tm_out(state: &mut TuTienState, thread_id: &str, uid: &str) -> SectOutRes
 
 // ── Store bền qua restart (file JSON, mẫu MemTlmnWallet) ───────────────────
 
+// ── GĐ4: đạo lữ / túi đồ / shop / chợ đen / trade / PK / BXH ─────────────
+//
+// Cách tìm người chơi khác: router/adapter KHÔNG truyền mentions vào
+// `TuTienInput` (chỉ có args text), nên đích `@Tên` được khớp theo tên
+// hiển thị đã lưu trong hồ sơ (không dấu/hoa-thường/khoảng trắng), hoặc
+// theo uid số thẳng (`/tt soi 418669971689260834`). Không khớp → thẻ
+// báo không tìm thấy, không tự tạo hồ sơ cho người khác.
+
+/// Tìm người chơi trong nhóm theo tên hiển thị hoặc uid số.
+/// Trả (uid, tên hiển thị đã lưu). Không tạo hồ sơ mới.
+pub fn resolve_target(
+    state: &TuTienState,
+    thread_id: &str,
+    raw: &str,
+) -> Option<(String, String)> {
+    let q = raw.trim().trim_start_matches('@').trim();
+    if q.is_empty() {
+        return None;
+    }
+    if q.chars().all(|c| c.is_ascii_digit()) {
+        return state
+            .get(thread_id, q)
+            .map(|p| (p.uid.clone(), p.name.clone()));
+    }
+    let folded = fold_query(q);
+    let prefix = format!("{thread_id}:");
+    state
+        .players
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .find(|(_, p)| fold_query(&p.name) == folded)
+        .map(|(_, p)| (p.uid.clone(), p.name.clone()))
+}
+
+/// Tách (mã/tên vật phẩm, số lượng) khỏi đuôi args: số cuối (nếu có)
+///
+/// là số lượng, còn lại là tên/mã. `/tt ban kiem_sat 2` → ("kiem_sat", 2).
+pub fn split_item_qty(tokens: &[String]) -> (String, u32) {
+    if tokens.is_empty() {
+        return (String::new(), 1);
+    }
+    if let Some(last) = tokens.last() {
+        if let Ok(n) = last.parse::<u32>() {
+            if tokens.len() >= 2 {
+                return (tokens[..tokens.len() - 1].join(" "), n.max(1));
+            }
+            // Chỉ có 1 token mà là số → không phải tên vật phẩm.
+            return (String::new(), n.max(1));
+        }
+    }
+    (tokens.join(" "), 1)
+}
+
+// ── Đạo lữ (`/tt cp`) ─────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpResult {
+    Paired { partner_name: String },
+    AlreadyPaired { current: String },
+    TargetHasPartner { partner: String },
+    SelfPair,
+    TargetNotJoined,
+}
+
+/// Kết đôi đạo lữ 2 chiều: cả 2 hồ sơ cùng ghi nhau làm đạo lữ.
+/// Đã có đôi (mình hoặc người kia) thì không kết thêm — phải hủy trước.
+pub fn cp_pair(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    target_uid: &str,
+) -> CpResult {
+    if uid == target_uid {
+        return CpResult::SelfPair;
+    }
+    let Some(target) = state.get(thread_id, target_uid).cloned() else {
+        return CpResult::TargetNotJoined;
+    };
+    let me = state.get_or_create(thread_id, uid, name);
+    if let Some(cur) = &me.partner_name {
+        return CpResult::AlreadyPaired { current: cur.clone() };
+    }
+    if let Some(other) = &target.partner_name {
+        return CpResult::TargetHasPartner { partner: other.clone() };
+    }
+    let target_name = target.name.clone();
+    let my_name = me.name.clone();
+    let me = state.get_or_create(thread_id, uid, name);
+    me.partner_uid = Some(target_uid.to_string());
+    me.partner_name = Some(target_name.clone());
+    if let Some(t) = state.get_mut(thread_id, target_uid) {
+        t.partner_uid = Some(uid.to_string());
+        t.partner_name = Some(my_name);
+    }
+    CpResult::Paired { partner_name: target_name }
+}
+
+/// Hủy đạo lữ 2 chiều. Trả tên người cũ, None khi đang độc thân.
+pub fn cp_break(state: &mut TuTienState, thread_id: &str, uid: &str) -> Option<String> {
+    let old_uid = state.get(thread_id, uid)?.partner_uid.clone();
+    let old_name = state.get(thread_id, uid)?.partner_name.clone();
+    if let Some(p) = state.get_mut(thread_id, uid) {
+        p.partner_uid = None;
+        p.partner_name = None;
+    }
+    if let Some(other_uid) = old_uid {
+        if let Some(t) = state.get_mut(thread_id, &other_uid) {
+            t.partner_uid = None;
+            t.partner_name = None;
+        }
+    }
+    old_name
+}
+
+// ── Mặc trang bị (`/tt mac`) ──────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacResult {
+    Equipped { name: String, power: i64, old: Option<String> },
+    NotOwned,
+    NotEquippable { name: String },
+    NotFound,
+}
+
+/// Mặc vũ khí từ túi: món mới lên tay, món cũ (nếu có) về túi.
+/// Chỉ mặc đồ mình có; đan dược và đồ không phải vũ khí thì không mặc được.
+pub fn equip_item(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    query: &str,
+) -> MacResult {
+    let Some(def) = find_item(query) else {
+        return MacResult::NotFound;
+    };
+    if def.kind != ItemKind::Weapon {
+        return MacResult::NotEquippable { name: def.name.to_string() };
+    }
+    let p = state.get_or_create(thread_id, uid, name);
+    let owned = p.inventory.get(def.code).copied().unwrap_or(0);
+    if owned == 0 {
+        return MacResult::NotOwned;
+    }
+    // Lấy món mới ra khỏi túi.
+    let entry = p.inventory.entry(def.code.to_string()).or_insert(0);
+    *entry = entry.saturating_sub(1);
+    if *entry == 0 {
+        p.inventory.remove(def.code);
+    }
+    // Món cũ về túi.
+    let old = p.equipped_weapon.replace(def.code.to_string());
+    let old_name = old.as_deref().and_then(find_item).map(|d| d.name.to_string());
+    if let Some(old_code) = old {
+        *p.inventory.entry(old_code).or_insert(0) += 1;
+    }
+    let power = p.power();
+    MacResult::Equipped { name: def.name.to_string(), power, old: old_name }
+}
+
+// ── Bán đồ (`/tt ban`) ─────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BanResult {
+    Sold { name: String, qty: u32, gained: i64 },
+    NotOwned,
+    Equipped,
+    NotFound,
+    NotEnoughQty { have: u32 },
+    BadQty,
+}
+
+/// Bán vật phẩm trong túi lấy Linh Thạch (giá bán = 1/2 giá mua).
+/// Vật phẩm đang mặc không bán được — phải tháo ra (mặc món khác) trước.
+pub fn sell_item(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    query: &str,
+    qty: u32,
+) -> BanResult {
+    if qty == 0 {
+        return BanResult::BadQty;
+    }
+    let Some(def) = find_item(query) else {
+        return BanResult::NotFound;
+    };
+    let p = state.get_or_create(thread_id, uid, name);
+    if p.equipped_weapon.as_deref() == Some(def.code) {
+        return BanResult::Equipped;
+    }
+    let owned = p.inventory.get(def.code).copied().unwrap_or(0);
+    if owned == 0 {
+        return BanResult::NotOwned;
+    }
+    if qty > owned {
+        return BanResult::NotEnoughQty { have: owned };
+    }
+    let entry = p.inventory.entry(def.code.to_string()).or_insert(0);
+    *entry = entry.saturating_sub(qty);
+    if *entry == 0 {
+        p.inventory.remove(def.code);
+    }
+    let gained = sell_price(def) * qty as i64;
+    p.linh_thach += gained;
+    BanResult::Sold { name: def.name.to_string(), qty, gained }
+}
+
+// ── Mua đồ (`/tt shop mua` / `/tt choden mua`) ────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuyResult {
+    Bought { name: String, qty: u32, cost: i64, balance: i64 },
+    NotEnough { need: i64, have: i64 },
+    NotFound,
+    NotInChoden,
+    BadQty,
+}
+
+/// Mua vật phẩm: trừ Linh Thạch, cộng vào túi (đan → số viên đan trong
+/// hồ sơ, ăn bằng `/tt an`). `choden=true` chỉ bán món trong danh sách
+/// chợ đen hôm nay.
+pub fn buy_item(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    query: &str,
+    qty: u32,
+    choden: bool,
+    now_ms: u64,
+) -> BuyResult {
+    if qty == 0 {
+        return BuyResult::BadQty;
+    }
+    let Some(def) = find_item(query) else {
+        return BuyResult::NotFound;
+    };
+    if choden {
+        let today = choden_items_for_day(saigon_day_number(now_ms));
+        if !today.iter().any(|d| d.code == def.code) {
+            return BuyResult::NotInChoden;
+        }
+    } else if CHODEN_ITEMS.iter().any(|d| d.code == def.code) {
+        // Hàng hiếm chỉ bán ở chợ đen, không bán ở shop thường.
+        return BuyResult::NotFound;
+    }
+    let cost = def.price * qty as i64;
+    let p = state.get_or_create(thread_id, uid, name);
+    if p.linh_thach < cost {
+        return BuyResult::NotEnough { need: cost, have: p.linh_thach };
+    }
+    p.linh_thach -= cost;
+    match def.kind {
+        ItemKind::Pill => p.pills = p.pills.saturating_add(qty),
+        ItemKind::Weapon => *p.inventory.entry(def.code.to_string()).or_insert(0) += qty,
+    }
+    let balance = p.linh_thach;
+    BuyResult::Bought { name: def.name.to_string(), qty, cost, balance }
+}
+
+// ── Giao dịch (`/tt trade`) ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TradeResult {
+    Item { name: String, qty: u32 },
+    Lt { amount: i64 },
+    NotOwned,
+    NotEnoughQty { have: u32 },
+    NotEnoughLt { have: i64 },
+    Equipped,
+    SelfTrade,
+    TargetNotJoined,
+    BadAmount,
+    NotFound,
+}
+
+/// Chuyển vật phẩm hoặc Linh Thạch cho người chơi khác cùng nhóm.
+/// Vật phẩm đang mặc không trade được. Chuyển thẳng + thẻ xác nhận
+/// (không có bước xác nhận riêng — code hiện có chưa có chờ xác nhận).
+pub fn trade_give(
+    state: &mut TuTienState,
+    thread_id: &str,
+    from_uid: &str,
+    from_name: &str,
+    target_uid: &str,
+    query: &str,
+    qty: u32,
+) -> TradeResult {
+    if from_uid == target_uid {
+        return TradeResult::SelfTrade;
+    }
+    if state.get(thread_id, target_uid).is_none() {
+        return TradeResult::TargetNotJoined;
+    }
+    if qty == 0 {
+        return TradeResult::BadAmount;
+    }
+    // Tiền: `/tt trade @người lt 500` (lt / linhthach / linh_thach).
+    if matches!(fold_query(query).as_str(), "lt" | "linhthach") {
+        let amount = qty as i64;
+        let from = state.get_or_create(thread_id, from_uid, from_name);
+        if from.linh_thach < amount {
+            return TradeResult::NotEnoughLt { have: from.linh_thach };
+        }
+        from.linh_thach -= amount;
+        if let Some(t) = state.get_mut(thread_id, target_uid) {
+            t.linh_thach += amount;
+        }
+        return TradeResult::Lt { amount };
+    }
+    let Some(def) = find_item(query) else {
+        return TradeResult::NotFound;
+    };
+    // Đan mua ở shop nằm trong `pills`, không nằm trong `inventory`.
+    if def.kind == ItemKind::Pill {
+        let from = state.get_or_create(thread_id, from_uid, from_name);
+        if from.pills < qty {
+            return if from.pills == 0 {
+                TradeResult::NotOwned
+            } else {
+                TradeResult::NotEnoughQty { have: from.pills }
+            };
+        }
+        from.pills -= qty;
+        if let Some(t) = state.get_mut(thread_id, target_uid) {
+            t.pills += qty;
+        }
+        return TradeResult::Item { name: def.name.to_string(), qty };
+    }
+    let from = state.get_or_create(thread_id, from_uid, from_name);
+    if from.equipped_weapon.as_deref() == Some(def.code) {
+        return TradeResult::Equipped;
+    }
+    let owned = from.inventory.get(def.code).copied().unwrap_or(0);
+    if owned == 0 {
+        return TradeResult::NotOwned;
+    }
+    if qty > owned {
+        return TradeResult::NotEnoughQty { have: owned };
+    }
+    let entry = from.inventory.entry(def.code.to_string()).or_insert(0);
+    *entry = entry.saturating_sub(qty);
+    if *entry == 0 {
+        from.inventory.remove(def.code);
+    }
+    if let Some(t) = state.get_mut(thread_id, target_uid) {
+        *t.inventory.entry(def.code.to_string()).or_insert(0) += qty;
+    }
+    TradeResult::Item { name: def.name.to_string(), qty }
+}
+
+// ── PK (`/tt pk`) ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PkFight {
+    pub win: bool,
+    pub rounds: u32,
+    pub chance: f64,
+    /// EXP người thách đấu nhận (thắng 100, thua 5).
+    pub exp: u64,
+    /// Linh Thạch người thách đấu nhận thêm (thắng: cướp từ người thua).
+    pub lt_gained: i64,
+    /// Linh Thạch người thua bị mất.
+    pub lt_lost: i64,
+    pub my_power: i64,
+    pub foe_power: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PkResult {
+    Fought(PkFight),
+    Cooldown { remaining_ms: u64 },
+    SelfPk,
+    TargetNotJoined,
+}
+
+/// Đấu người chơi khác: thắng thua theo lực chiến 2 bên + ngẫu nhiên.
+/// Thắng +100 EXP và cướp tối đa 100 Linh Thạch từ người thua (người
+/// thua không mất đồ). Thua +5 EXP an ủi. Cooldown 5 phút cho người thách.
+pub fn pk_fight(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    target_uid: &str,
+    now_ms: u64,
+    roll: f64,
+) -> PkResult {
+    if uid == target_uid {
+        return PkResult::SelfPk;
+    }
+    let Some(foe) = state.get(thread_id, target_uid).cloned() else {
+        return PkResult::TargetNotJoined;
+    };
+    let me = state.get_or_create(thread_id, uid, name);
+    if now_ms < me.pk_blocked_until_ms {
+        return PkResult::Cooldown { remaining_ms: me.pk_blocked_until_ms - now_ms };
+    }
+    me.pk_blocked_until_ms = now_ms + PK_COOLDOWN_MS;
+    let my_power = me.power();
+    let foe_power = foe.power();
+    let chance = pk_win_chance(my_power, foe_power);
+    let win = roll < chance;
+    let rounds = stage_rounds(roll);
+    if win {
+        let steal = PK_WIN_LT.min(foe.linh_thach.max(0));
+        me.exp += PK_WIN_EXP;
+        me.linh_thach += steal;
+        if let Some(t) = state.get_mut(thread_id, target_uid) {
+            t.linh_thach -= steal;
+        }
+        PkResult::Fought(PkFight {
+            win: true,
+            rounds,
+            chance,
+            exp: PK_WIN_EXP,
+            lt_gained: steal,
+            lt_lost: steal,
+            my_power,
+            foe_power,
+        })
+    } else {
+        me.exp += PK_LOSE_EXP;
+        PkResult::Fought(PkFight {
+            win: false,
+            rounds,
+            chance,
+            exp: PK_LOSE_EXP,
+            lt_gained: 0,
+            lt_lost: 0,
+            my_power,
+            foe_power,
+        })
+    }
+}
+
+// ── BXH (`/tt bxh`) ────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BxhKind {
+    /// Lực chiến (mặc định).
+    Lc,
+    /// Linh Thạch.
+    Lt,
+    /// Đạo hạnh (cấp tu vi, hòa thì so EXP).
+    Vip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BxhEntry {
+    pub uid: String,
+    pub name: String,
+    pub value: i64,
+    pub display: String,
+}
+
+/// Top 10 nhóm theo 1 tiêu chí (giảm dần). Hòa: lc/lt so tên cho ổn định;
+/// vip (đạo hạnh) hòa cấp thì so tổng EXP.
+pub fn bxh_ranking(state: &TuTienState, thread_id: &str, kind: BxhKind) -> Vec<BxhEntry> {
+    let prefix = format!("{thread_id}:");
+    let mut players: Vec<&Player> = state
+        .players
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .map(|(_, p)| p)
+        .collect();
+    let key = |p: &Player| -> (i64, u64) {
+        match kind {
+            BxhKind::Lc => (p.power(), 0),
+            BxhKind::Lt => (p.linh_thach, 0),
+            BxhKind::Vip => (p.level() as i64, p.exp),
+        }
+    };
+    players.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.name.cmp(&b.name)));
+    players
+        .into_iter()
+        .take(10)
+        .map(|p| match kind {
+            BxhKind::Lc => BxhEntry {
+                uid: p.uid.clone(),
+                name: p.name.clone(),
+                value: p.power(),
+                display: crate::format_vi(p.power()),
+            },
+            BxhKind::Lt => BxhEntry {
+                uid: p.uid.clone(),
+                name: p.name.clone(),
+                value: p.linh_thach,
+                display: format!("{} LT", crate::format_vi(p.linh_thach)),
+            },
+            BxhKind::Vip => BxhEntry {
+                uid: p.uid.clone(),
+                name: p.name.clone(),
+                value: p.level() as i64,
+                display: format!("Cấp {} · {}", p.level(), p.realm()),
+            },
+        })
+        .collect()
+}
+
+/// Hạng 1-based của 1 người trong bảng (0 = chưa có hồ sơ trong nhóm).
+pub fn bxh_rank_of(state: &TuTienState, thread_id: &str, kind: BxhKind, uid: &str) -> u32 {
+    let prefix = format!("{thread_id}:");
+    let mut players: Vec<&Player> = state
+        .players
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .map(|(_, p)| p)
+        .collect();
+    let key = |p: &Player| -> (i64, u64) {
+        match kind {
+            BxhKind::Lc => (p.power(), 0),
+            BxhKind::Lt => (p.linh_thach, 0),
+            BxhKind::Vip => (p.level() as i64, p.exp),
+        }
+    };
+    players.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.name.cmp(&b.name)));
+    players.iter().position(|p| p.uid == uid).map(|i| i as u32 + 1).unwrap_or(0)
+}
+
 /// Store Tu Tiên: RAM + file JSON `data/tutien.json`.
 #[derive(Debug, Default)]
 pub struct TuTienStore {
@@ -1985,6 +2679,14 @@ fn menu_spec(game_on: bool, players: usize) -> serde_json::Value {
             "/tt thap — Vạn Ma Tháp: leo từng tầng, thưởng tăng dần".to_string(),
             "/tt sanboss — Săn boss chung cả nhóm".to_string(),
             "/tt tm — Tông môn (xem / tạo / vào / rời)".to_string(),
+            "/tt cp @người — Kết đôi đạo lữ · /tt cp huy — hủy đôi".to_string(),
+            "/tt tui — Túi đồ · /tt mac <mã> — mặc vũ khí · /tt ban <mã> [sl] — bán đồ".to_string(),
+            "/tt soi @người — Soi hồ sơ đạo hữu khác".to_string(),
+            "/tt shop — Cửa hàng · /tt shop mua <mã> [sl] — mua đồ".to_string(),
+            "/tt choden — Chợ đen (hàng hiếm đổi mỗi ngày)".to_string(),
+            "/tt trade @người <mã/lt> [sl] — giao dịch đồ / Linh Thạch".to_string(),
+            "/tt pk @người — Đấu PK (thắng +EXP + Linh Thạch)".to_string(),
+            "/tt bxh [lc|lt|vip] — Bảng xếp hạng nhóm (top 10)".to_string(),
             "tt join / tt out — Bật/tắt gõ lệnh ngắn".to_string(),
             "/tt on | off — Bật/tắt game (Admin bot hoặc QTV nhóm)".to_string(),
         ],
@@ -2020,6 +2722,14 @@ fn hd_spec(game_on: bool) -> serde_json::Value {
             "🏮 /tt pb — phụ bản: thắng +EXP + Linh Thạch, chờ 30 phút/lượt; /tt thap — leo Vạn Ma Tháp từng tầng, thưởng tăng theo tầng.".to_string(),
             "👹 /tt sanboss — boss chung cả nhóm, ai đánh cũng trừ HP; hạ boss thưởng lớn cho người kết liễu, boss mới sau 1 giờ.".to_string(),
             "🏯 /tt tm — tông môn: /tt tm create [tên] lập tông (1000 Linh Thạch), /tt tm join [tên] vào tông, /tt tm out rời tông.".to_string(),
+            "💞 /tt cp @người — kết đôi đạo lữ (cả 2 phải join game); /tt cp huy — hủy đôi.".to_string(),
+            "🎒 /tt tui — xem túi đồ; /tt mac <mã> — mặc vũ khí trong túi (+15 lực chiến/cấp, món cũ về túi); /tt ban <mã> [số lượng] — bán đồ lấy 1/2 giá mua (đồ đang mặc không bán được).".to_string(),
+            "🔍 /tt soi @người — xem hồ sơ rút gọn của đạo hữu khác (cảnh giới, lực chiến, vũ khí, tông môn, đạo lữ).".to_string(),
+            "🛒 /tt shop — cửa hàng: vũ khí + Tụ Khí Đan; /tt shop mua <mã> [số lượng] — mua bằng Linh Thạch.".to_string(),
+            "🌑 /tt choden — chợ đen: hàng hiếm xoay vòng mỗi ngày, giá cao hơn shop; /tt choden mua <mã>.".to_string(),
+            "🤝 /tt trade @người <mã vật phẩm/lt> [số lượng] — chuyển đồ hoặc Linh Thạch cho đạo hữu cùng nhóm.".to_string(),
+            "⚔️ /tt pk @người — đấu PK theo lực chiến: thắng +100 EXP + tối đa 100 Linh Thạch, thua +5 EXP, chờ 5 phút/lượt.".to_string(),
+            "🏆 /tt bxh [lc|lt|vip] — bảng xếp hạng nhóm top 10 theo lực chiến / Linh Thạch / đạo hạnh.".to_string(),
             "💎 Linh Thạch: tiền trong game, dùng cho tu luyện (mở ở GĐ sau).".to_string(),
             "⌨️ tt join rồi gõ hoso / diemdanh… không cần /tt; tt out để tắt.".to_string(),
             "🛡️ /tt on | off — bật/tắt game (Admin bot hoặc QTV nhóm).".to_string(),
@@ -2070,6 +2780,10 @@ fn hoso_spec(p: &Player, game_on: bool) -> serde_json::Value {
             "luc_chien": p.power(),
             // GĐ1 chưa có VIP → 0 (số thật, không bịa).
             "vip": 0,
+            // GĐ4: vũ khí đang mặc / tông môn / đạo lữ (soi cần).
+            "weapon": p.equipped_weapon_name().unwrap_or("Chưa mặc vũ khí"),
+            "sect": p.sect.clone().unwrap_or_else(|| "Chưa vào tông".to_string()),
+            "partner": p.partner_name.clone().unwrap_or_else(|| "Chưa có đạo lữ".to_string()),
         }),
         &format!("Hồ sơ đạo hữu {} — {}, lực chiến {}.", p.name, p.realm(), crate::format_vi(p.power())),
     )
@@ -2439,6 +3153,204 @@ fn tm_spec(sect: &Sect, game_on: bool) -> serde_json::Value {
             sect.level,
             sect.members.len(),
             sect.leader_name,
+        ),
+    )
+}
+
+/// Thẻ túi đồ (kind `"tui"`): vũ khí đang mặc + đan + kho đồ.
+/// Gọi khi túi không trống; túi trống → thẻ notice ở dispatcher.
+fn tui_spec(p: &Player, game_on: bool) -> serde_json::Value {
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    if let Some(def) = p.equipped_weapon.as_deref().and_then(find_item) {
+        items.push(serde_json::json!({
+            "name": format!("{} ★ đang mặc", def.name),
+            "qty": 1,
+            "tag": def.tag,
+            "rarity": def.rarity,
+        }));
+    }
+    if p.pills > 0 {
+        items.push(serde_json::json!({
+            "name": "Tụ Khí Đan",
+            "qty": p.pills,
+            "tag": "Đan",
+            "rarity": "Thượng phẩm",
+        }));
+    }
+    let mut inv: Vec<(&String, &u32)> = p.inventory.iter().collect();
+    inv.sort_by(|a, b| a.0.cmp(b.0));
+    for (code, qty) in inv {
+        match find_item(code) {
+            Some(def) => items.push(serde_json::json!({
+                "name": def.name,
+                "qty": qty,
+                "tag": def.tag,
+                "rarity": def.rarity,
+            })),
+            None => items.push(serde_json::json!({
+                "name": code,
+                "qty": qty,
+                "tag": "Đồ",
+                "rarity": "Thường",
+            })),
+        }
+    }
+    let used = items.len() as u32;
+    tutien_canvas_spec(
+        "tui",
+        "TÚI ĐỒ",
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![
+            ("Vũ khí đang mặc", p.equipped_weapon_name().unwrap_or("Chưa mặc").to_string()),
+            ("Linh Thạch", format!("{} 💎", crate::format_vi(p.linh_thach))),
+        ],
+        vec![],
+        serde_json::json!({
+            "items": items,
+            "used": used,
+            "cap": TUI_CAP,
+        }),
+        &format!(
+            "Túi đồ của {} — {} món ({} ô), Linh Thạch {}.",
+            p.name,
+            p.bag_count(),
+            used,
+            crate::format_vi(p.linh_thach),
+        ),
+    )
+}
+
+/// Thẻ cửa hàng / chợ đen (kind `"shop"` / `"choden"`).
+fn shop_spec(items: &[&ItemDef], balance: i64, choden: bool, date: &str, game_on: bool) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = items
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "name": d.name,
+                "price": d.price,
+                "desc": d.desc,
+                "tag": d.tag,
+            })
+        })
+        .collect();
+    let (kind, title, subtitle) = if choden {
+        ("choden", "CHỢ ĐEN", format!("Hàng hiếm xoay vòng • {date}"))
+    } else {
+        ("shop", "CỬA HÀNG", "Phi Thăng Tiên Giới".to_string())
+    };
+    let caption = if choden {
+        format!("Chợ đen hôm nay ({date}) — gõ /tt choden mua <mã> để mua hàng hiếm.")
+    } else {
+        "Cửa hàng Tu Tiên — gõ /tt shop mua <mã> [số lượng] để mua.".to_string()
+    };
+    tutien_canvas_spec(
+        kind,
+        title,
+        &subtitle,
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "items": list,
+            "balance": balance,
+            "date": date,
+        }),
+        &caption,
+    )
+}
+
+/// Thẻ kết quả PK (kind `"pk"`): 2 đấu thủ + người thắng + thưởng.
+fn pk_spec(f: &PkFight, me: &Player, foe: &Player, game_on: bool) -> serde_json::Value {
+    let (winner, reward) = if f.win {
+        (
+            1u32,
+            format!(
+                "{} thắng sau {} hiệp — +{} EXP · +{} Linh Thạch",
+                me.name,
+                f.rounds,
+                crate::format_vi(f.exp as i64),
+                crate::format_vi(f.lt_gained),
+            ),
+        )
+    } else {
+        (
+            2u32,
+            format!(
+                "{} thắng sau {} hiệp — bạn +{} EXP an ủi",
+                foe.name,
+                f.rounds,
+                crate::format_vi(f.exp as i64),
+            ),
+        )
+    };
+    tutien_canvas_spec(
+        "pk",
+        "ĐẤU TRƯỜNG PK",
+        "Kẻ thắng làm vua — kẻ thua mất Linh Thạch",
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "p1": { "name": me.name, "luc_chien": me.power() },
+            "p2": { "name": foe.name, "luc_chien": foe.power() },
+            "winner": winner,
+            "rounds": f.rounds,
+            "reward": reward,
+        }),
+        &format!(
+            "PK: {} (LC {}) vs {} (LC {}) — {}.",
+            me.name,
+            crate::format_vi(me.power()),
+            foe.name,
+            crate::format_vi(foe.power()),
+            if f.win {
+                format!("{} thắng!", me.name)
+            } else {
+                format!("{} thắng!", foe.name)
+            },
+        ),
+    )
+}
+
+/// Thẻ BXH nhóm (kind `"bxh"`): top 10 + hạng của người gọi.
+fn bxh_spec(kind: BxhKind, entries: &[BxhEntry], me_rank: u32, game_on: bool) -> serde_json::Value {
+    let (kind_str, title) = match kind {
+        BxhKind::Lc => ("lc", "BẢNG XẾP HẠNG — LỰC CHIẾN"),
+        BxhKind::Lt => ("lt", "BẢNG XẾP HẠNG — LINH THẠCH"),
+        BxhKind::Vip => ("vip", "BẢNG XẾP HẠNG — ĐẠO HẠNH"),
+    };
+    let list: Vec<serde_json::Value> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            serde_json::json!({
+                "rank": i as u32 + 1,
+                "name": e.name,
+                "value": e.display,
+            })
+        })
+        .collect();
+    tutien_canvas_spec(
+        "bxh",
+        title,
+        "Top 10 đạo hữu mạnh nhất tiên giới",
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "kind": kind_str,
+            "entries": list,
+            "me_rank": me_rank,
+        }),
+        &format!(
+            "Bảng xếp hạng {} — {} đạo hữu trong nhóm.",
+            match kind {
+                BxhKind::Lc => "lực chiến",
+                BxhKind::Lt => "Linh Thạch",
+                BxhKind::Vip => "đạo hạnh",
+            },
+            entries.len(),
         ),
     )
 }
@@ -3302,6 +4214,654 @@ pub fn handle_command(state: &mut TuTienState, input: TuTienInput<'_>) -> TuTien
                 }
             }
         }
+        // ── GĐ4: đạo lữ / túi đồ / mặc / bán / soi / shop / chợ đen /
+        //    giao dịch / PK / BXH ──
+        "cp" | "tui" | "mac" | "ban" | "soi" | "shop" | "choden" | "trade" | "pk" | "bxh" => {
+            if !game_on {
+                return TuTienOutput::none(false);
+            }
+            let roll: f64 = rand::thread_rng().gen();
+            // Đích @người: tên hiển thị (gõ cả tên có khoảng trắng) hoặc uid số.
+            let target_of = |state: &TuTienState, tokens: &[String]| -> Option<(String, String)> {
+                if tokens.is_empty() {
+                    return None;
+                }
+                resolve_target(state, thread_id, &tokens.join(" "))
+            };
+            match first.as_str() {
+                "cp" => {
+                    let sub = args.get(1).map(|a| a.to_lowercase()).unwrap_or_default();
+                    if sub == "huy" {
+                        return match cp_break(state, thread_id, uid) {
+                            Some(old) => TuTienOutput::card(
+                                notice_spec(
+                                    "💔 ĐÃ HỦY ĐẠO LỮ",
+                                    true,
+                                    vec![format!("Bạn và {old} đã hủy đạo lữ, đường ai nấy tu.")],
+                                ),
+                                true,
+                            ),
+                            None => TuTienOutput::card(
+                                notice_spec(
+                                    "💞 CHƯA CÓ ĐẠO LỮ",
+                                    true,
+                                    vec!["Bạn đang độc thân — kết đôi bằng /tt cp @người.".to_string()],
+                                ),
+                                false,
+                            ),
+                        };
+                    }
+                    let Some((target_uid, target_name)) = target_of(state, &args[1..]) else {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "💞 CHƯA GHI TÊN ĐẠO LỮ",
+                                true,
+                                vec![
+                                    "Gõ /tt cp @người để kết đôi (người đó phải đã join game).".to_string(),
+                                    "Hủy đôi: /tt cp huy.".to_string(),
+                                ],
+                            ),
+                            false,
+                        );
+                    };
+                    match cp_pair(state, thread_id, uid, name, &target_uid) {
+                        CpResult::Paired { partner_name } => TuTienOutput::card(
+                            notice_spec(
+                                "💞 KẾT ĐÔI THÀNH CÔNG",
+                                true,
+                                vec![
+                                    format!("{name} ❤️ {partner_name} — từ nay song tu cùng nhau!"),
+                                    "Xem đạo lữ của mình bằng /tt hoso.".to_string(),
+                                ],
+                            ),
+                            true,
+                        ),
+                        CpResult::AlreadyPaired { current } => TuTienOutput::card(
+                            notice_spec(
+                                "💞 ĐÃ CÓ ĐẠO LỮ",
+                                true,
+                                vec![
+                                    format!("Bạn đã có đạo lữ là {current} rồi."),
+                                    "Muốn đổi thì hủy trước bằng /tt cp huy.".to_string(),
+                                ],
+                            ),
+                            false,
+                        ),
+                        CpResult::TargetHasPartner { partner } => TuTienOutput::card(
+                            notice_spec(
+                                "💞 NGƯỜI ĐÓ ĐÃ CÓ ĐÔI",
+                                true,
+                                vec![format!("{target_name} đã có đạo lữ là {partner} rồi.")],
+                            ),
+                            false,
+                        ),
+                        CpResult::SelfPair => TuTienOutput::card(
+                            notice_spec(
+                                "💞 KHÔNG TỰ KẾT ĐÔI",
+                                true,
+                                vec!["Không tự kết đôi với chính mình được.".to_string()],
+                            ),
+                            false,
+                        ),
+                        CpResult::TargetNotJoined => TuTienOutput::card(
+                            notice_spec(
+                                "💞 NGƯỜI ĐÓ CHƯA TU TIÊN",
+                                true,
+                                vec![format!("{target_name} chưa join game — bảo họ gõ /tt hoso trước.")],
+                            ),
+                            false,
+                        ),
+                    }
+                }
+                "tui" => {
+                    let p = state.get_or_create(thread_id, uid, name).clone();
+                    let empty = p.inventory.is_empty() && p.pills == 0 && p.equipped_weapon.is_none();
+                    if empty {
+                        TuTienOutput::card(
+                            notice_spec(
+                                "🎒 TÚI TRỐNG",
+                                true,
+                                vec![
+                                    "Túi đồ của bạn đang trống.".to_string(),
+                                    "Mua đồ bằng /tt shop hoặc /tt choden.".to_string(),
+                                ],
+                            ),
+                            false,
+                        )
+                    } else {
+                        TuTienOutput::card(tui_spec(&p, true), false)
+                    }
+                }
+                "mac" => {
+                    if args.len() < 2 {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "⚔️ CHƯA GHI TÊN ĐỒ",
+                                true,
+                                vec!["Gõ /tt mac <tên/mã vật phẩm> — xem đồ trong túi bằng /tt tui.".to_string()],
+                            ),
+                            false,
+                        );
+                    }
+                    let query = args[1..].join(" ");
+                    match equip_item(state, thread_id, uid, name, &query) {
+                        MacResult::Equipped { name: item_name, power, old } => {
+                            let mut lines = vec![
+                                format!("Đã mặc {item_name} — lực chiến hiện tại {power}."),
+                            ];
+                            if let Some(old_name) = old {
+                                lines.push(format!("{old_name} đã về lại túi."));
+                            }
+                            TuTienOutput::card(notice_spec("⚔️ ĐÃ MẶC TRANG BỊ", true, lines), true)
+                        }
+                        MacResult::NotOwned => TuTienOutput::card(
+                            notice_spec(
+                                "⚔️ KHÔNG CÓ MÓN ĐÓ",
+                                true,
+                                vec![
+                                    "Bạn không có vật phẩm này trong túi.".to_string(),
+                                    "Mua ở /tt shop hoặc /tt choden rồi mặc.".to_string(),
+                                ],
+                            ),
+                            false,
+                        ),
+                        MacResult::NotEquippable { name: item_name } => TuTienOutput::card(
+                            notice_spec(
+                                "⚔️ KHÔNG MẶC ĐƯỢC",
+                                true,
+                                vec![format!("{item_name} không phải vũ khí nên không mặc được.")],
+                            ),
+                            false,
+                        ),
+                        MacResult::NotFound => TuTienOutput::card(
+                            notice_spec(
+                                "⚔️ KHÔNG TÌM THẤY ĐỒ",
+                                true,
+                                vec![
+                                    format!("Không có vật phẩm tên {query}."),
+                                    "Xem đồ trong túi bằng /tt tui.".to_string(),
+                                ],
+                            ),
+                            false,
+                        ),
+                    }
+                }
+                "ban" => {
+                    if args.len() < 2 {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "💰 CHƯA GHI TÊN ĐỒ",
+                                true,
+                                vec!["Gõ /tt ban <tên/mã vật phẩm> [số lượng] — giá bán = 1/2 giá mua.".to_string()],
+                            ),
+                            false,
+                        );
+                    }
+                    let (query, qty) = split_item_qty(&args[1..]);
+                    match sell_item(state, thread_id, uid, name, &query, qty) {
+                        BanResult::Sold { name: item_name, qty: sold, gained } => {
+                            TuTienOutput::card(
+                                notice_spec(
+                                    "💰 ĐÃ BÁN ĐỒ",
+                                    true,
+                                    vec![format!(
+                                        "Đã bán {item_name} ×{sold} — +{} Linh Thạch.",
+                                        crate::format_vi(gained),
+                                    )],
+                                ),
+                                true,
+                            )
+                        }
+                        BanResult::NotOwned => TuTienOutput::card(
+                            notice_spec(
+                                "💰 KHÔNG CÓ MÓN ĐÓ",
+                                true,
+                                vec!["Bạn không có vật phẩm này trong túi.".to_string()],
+                            ),
+                            false,
+                        ),
+                        BanResult::Equipped => TuTienOutput::card(
+                            notice_spec(
+                                "💰 ĐANG MẶC KHÔNG BÁN ĐƯỢC",
+                                true,
+                                vec!["Vật phẩm đang mặc không bán được — mặc món khác trước rồi bán.".to_string()],
+                            ),
+                            false,
+                        ),
+                        BanResult::NotFound => TuTienOutput::card(
+                            notice_spec(
+                                "💰 KHÔNG TÌM THẤY ĐỒ",
+                                true,
+                                vec![format!("Không có vật phẩm tên {query}.")],
+                            ),
+                            false,
+                        ),
+                        BanResult::NotEnoughQty { have } => TuTienOutput::card(
+                            notice_spec(
+                                "💰 KHÔNG ĐỦ SỐ LƯỢNG",
+                                true,
+                                vec![format!("Bạn chỉ có {have} món này trong túi.")],
+                            ),
+                            false,
+                        ),
+                        BanResult::BadQty => TuTienOutput::card(
+                            notice_spec(
+                                "💰 SỐ LƯỢNG KHÔNG HỢP LỆ",
+                                true,
+                                vec!["Số lượng bán phải từ 1 trở lên.".to_string()],
+                            ),
+                            false,
+                        ),
+                    }
+                }
+                "soi" => {
+                    let Some((target_uid, _)) = target_of(state, &args[1..]) else {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "🔍 CHƯA GHI TÊN NGƯỜI SOI",
+                                true,
+                                vec!["Gõ /tt soi @người để xem hồ sơ của họ.".to_string()],
+                            ),
+                            false,
+                        );
+                    };
+                    match state.get(thread_id, &target_uid).cloned() {
+                        Some(p) => TuTienOutput::card(hoso_spec(&p, true), false),
+                        None => TuTienOutput::card(
+                            notice_spec(
+                                "🔍 NGƯỜI ĐÓ CHƯA TU TIÊN",
+                                true,
+                                vec!["Người này chưa join game Tu Tiên.".to_string()],
+                            ),
+                            false,
+                        ),
+                    }
+                }
+                "shop" => {
+                    // /tt shop mua <mã> [sl] — mua; /tt shop trần — xem hàng.
+                    let rest = &args[1..];
+                    let buy_tokens: Option<&[String]> = if rest.first().map(|a| a.eq_ignore_ascii_case("mua")).unwrap_or(false) {
+                        Some(&rest[1..])
+                    } else if !rest.is_empty() {
+                        Some(rest)
+                    } else {
+                        None
+                    };
+                    match buy_tokens {
+                        Some(tokens) => {
+                            if tokens.is_empty() {
+                                return TuTienOutput::card(
+                                    notice_spec(
+                                        "🛒 CHƯA GHI TÊN ĐỒ",
+                                        true,
+                                        vec!["Gõ /tt shop mua <tên/mã> [số lượng].".to_string()],
+                                    ),
+                                    false,
+                                );
+                            }
+                            let (query, qty) = split_item_qty(tokens);
+                            match buy_item(state, thread_id, uid, name, &query, qty, false, now_ms) {
+                                BuyResult::Bought { name: item_name, qty: bought, cost, balance } => {
+                                    TuTienOutput::card(
+                                        notice_spec(
+                                            "🛒 ĐÃ MUA ĐỒ",
+                                            true,
+                                            vec![
+                                                format!(
+                                                    "Đã mua {item_name} ×{bought} — -{} Linh Thạch, còn {}.",
+                                                    crate::format_vi(cost),
+                                                    crate::format_vi(balance),
+                                                ),
+                                                "Xem túi bằng /tt tui, mặc vũ khí bằng /tt mac <mã>.".to_string(),
+                                            ],
+                                        ),
+                                        true,
+                                    )
+                                }
+                                BuyResult::NotEnough { need, have } => TuTienOutput::card(
+                                    notice_spec(
+                                        "💎 KHÔNG ĐỦ LINH THẠCH",
+                                        true,
+                                        vec![format!(
+                                            "Mua đồ cần {} Linh Thạch, bạn đang có {}.",
+                                            crate::format_vi(need),
+                                            crate::format_vi(have),
+                                        )],
+                                    ),
+                                    false,
+                                ),
+                                BuyResult::NotFound => TuTienOutput::card(
+                                    notice_spec(
+                                        "🛒 KHÔNG BÁN MÓN ĐÓ",
+                                        true,
+                                        vec![
+                                            format!("Cửa hàng không bán {query}."),
+                                            "Hàng hiếm chỉ có ở chợ đen /tt choden.".to_string(),
+                                        ],
+                                    ),
+                                    false,
+                                ),
+                                BuyResult::NotInChoden => TuTienOutput::card(
+                                    notice_spec("🛒 KHÔNG BÁN MÓN ĐÓ", true, vec!["Món này không bán ở cửa hàng.".to_string()]),
+                                    false,
+                                ),
+                                BuyResult::BadQty => TuTienOutput::card(
+                                    notice_spec(
+                                        "🛒 SỐ LƯỢNG KHÔNG HỢP LỆ",
+                                        true,
+                                        vec!["Số lượng mua phải từ 1 trở lên.".to_string()],
+                                    ),
+                                    false,
+                                ),
+                            }
+                        }
+                        None => {
+                            let balance =
+                                state.get(thread_id, uid).map(|p| p.linh_thach).unwrap_or(0);
+                            let items: Vec<&ItemDef> = SHOP_ITEMS.iter().collect();
+                            TuTienOutput::card(
+                                shop_spec(&items, balance, false, &saigon_date(now_ms), true),
+                                false,
+                            )
+                        }
+                    }
+                }
+                "choden" => {
+                    let today = choden_items_for_day(saigon_day_number(now_ms));
+                    let rest = &args[1..];
+                    let buy_tokens: Option<&[String]> = if rest.first().map(|a| a.eq_ignore_ascii_case("mua")).unwrap_or(false) {
+                        Some(&rest[1..])
+                    } else if !rest.is_empty() {
+                        Some(rest)
+                    } else {
+                        None
+                    };
+                    match buy_tokens {
+                        Some(tokens) => {
+                            if tokens.is_empty() {
+                                return TuTienOutput::card(
+                                    notice_spec(
+                                        "🌑 CHƯA GHI TÊN ĐỒ",
+                                        true,
+                                        vec!["Gõ /tt choden mua <mã> — hàng hôm nay xem bằng /tt choden.".to_string()],
+                                    ),
+                                    false,
+                                );
+                            }
+                            let (query, qty) = split_item_qty(tokens);
+                            match buy_item(state, thread_id, uid, name, &query, qty, true, now_ms) {
+                                BuyResult::Bought { name: item_name, qty: bought, cost, balance } => {
+                                    TuTienOutput::card(
+                                        notice_spec(
+                                            "🌑 ĐÃ MUA HÀNG HIẾM",
+                                            true,
+                                            vec![format!(
+                                                "Đã mua {item_name} ×{bought} ở chợ đen — -{} Linh Thạch, còn {}.",
+                                                crate::format_vi(cost),
+                                                crate::format_vi(balance),
+                                            )],
+                                        ),
+                                        true,
+                                    )
+                                }
+                                BuyResult::NotEnough { need, have } => TuTienOutput::card(
+                                    notice_spec(
+                                        "💎 KHÔNG ĐỦ LINH THẠCH",
+                                        true,
+                                        vec![format!(
+                                            "Mua đồ cần {} Linh Thạch, bạn đang có {}.",
+                                            crate::format_vi(need),
+                                            crate::format_vi(have),
+                                        )],
+                                    ),
+                                    false,
+                                ),
+                                BuyResult::NotInChoden => TuTienOutput::card(
+                                    notice_spec(
+                                        "🌑 KHÔNG CÓ HÀNG HÔM NAY",
+                                        true,
+                                        vec![
+                                            format!("Hôm nay chợ đen không bán {query}."),
+                                            "Hàng hiếm xoay vòng mỗi ngày — xem lại bằng /tt choden.".to_string(),
+                                        ],
+                                    ),
+                                    false,
+                                ),
+                                BuyResult::NotFound => TuTienOutput::card(
+                                    notice_spec(
+                                        "🌑 KHÔNG CÓ MÓN ĐÓ",
+                                        true,
+                                        vec![format!("Chợ đen không có vật phẩm tên {query}.")],
+                                    ),
+                                    false,
+                                ),
+                                BuyResult::BadQty => TuTienOutput::card(
+                                    notice_spec(
+                                        "🌑 SỐ LƯỢNG KHÔNG HỢP LỆ",
+                                        true,
+                                        vec!["Số lượng mua phải từ 1 trở lên.".to_string()],
+                                    ),
+                                    false,
+                                ),
+                            }
+                        }
+                        None => {
+                            let balance =
+                                state.get(thread_id, uid).map(|p| p.linh_thach).unwrap_or(0);
+                            TuTienOutput::card(
+                                shop_spec(&today, balance, true, &saigon_date(now_ms), true),
+                                false,
+                            )
+                        }
+                    }
+                }
+                "trade" => {
+                    let rest = &args[1..];
+                    if rest.len() < 2 {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "🤝 CHƯA ĐỦ THÔNG TIN",
+                                true,
+                                vec![
+                                    "Gõ /tt trade @người <mã vật phẩm/lt> [số lượng].".to_string(),
+                                    "Vd: /tt trade @An kiem_sat 1 · /tt trade @An lt 500.".to_string(),
+                                ],
+                            ),
+                            false,
+                        );
+                    }
+                    // Số cuối là số lượng, token trước đó là vật phẩm/tiền,
+                    // phần còn lại là tên người nhận.
+                    let (item_tokens, qty) = if rest
+                        .last()
+                        .map(|t| t.parse::<u32>().is_ok())
+                        .unwrap_or(false)
+                    {
+                        (&rest[..rest.len() - 1], rest.last().unwrap().parse::<u32>().unwrap_or(1))
+                    } else {
+                        (rest, 1u32)
+                    };
+                    if item_tokens.len() < 2 {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "🤝 CHƯA GHI VẬT PHẨM",
+                                true,
+                                vec!["Gõ /tt trade @người <mã vật phẩm/lt> [số lượng].".to_string()],
+                            ),
+                            false,
+                        );
+                    }
+                    let item_query = item_tokens.last().unwrap().clone();
+                    let target_tokens = &item_tokens[..item_tokens.len() - 1];
+                    let Some((target_uid, target_name)) = target_of(state, target_tokens) else {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "🤝 KHÔNG TÌM THẤY NGƯỜI NHẬN",
+                                true,
+                                vec!["Tag đúng tên đạo hữu trong nhóm (người đó phải đã join game).".to_string()],
+                            ),
+                            false,
+                        );
+                    };
+                    match trade_give(state, thread_id, uid, name, &target_uid, &item_query, qty) {
+                        TradeResult::Item { name: item_name, qty: sent } => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 ĐÃ GIAO DỊCH",
+                                true,
+                                vec![format!("Đã chuyển {item_name} ×{sent} cho {target_name}.")],
+                            ),
+                            true,
+                        ),
+                        TradeResult::Lt { amount } => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 ĐÃ GIAO DỊCH",
+                                true,
+                                vec![format!(
+                                    "Đã chuyển {} Linh Thạch cho {target_name}.",
+                                    crate::format_vi(amount),
+                                )],
+                            ),
+                            true,
+                        ),
+                        TradeResult::NotOwned => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 KHÔNG CÓ MÓN ĐÓ",
+                                true,
+                                vec!["Bạn không có vật phẩm này trong túi.".to_string()],
+                            ),
+                            false,
+                        ),
+                        TradeResult::NotEnoughQty { have } => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 KHÔNG ĐỦ SỐ LƯỢNG",
+                                true,
+                                vec![format!("Bạn chỉ có {have} món này.")],
+                            ),
+                            false,
+                        ),
+                        TradeResult::NotEnoughLt { have } => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 KHÔNG ĐỦ LINH THẠCH",
+                                true,
+                                vec![format!("Bạn đang có {} Linh Thạch.", crate::format_vi(have))],
+                            ),
+                            false,
+                        ),
+                        TradeResult::Equipped => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 ĐANG MẶC KHÔNG TRADE ĐƯỢC",
+                                true,
+                                vec!["Vật phẩm đang mặc không giao dịch được — mặc món khác trước.".to_string()],
+                            ),
+                            false,
+                        ),
+                        TradeResult::SelfTrade => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 KHÔNG TỰ GIAO DỊCH",
+                                true,
+                                vec!["Không giao dịch với chính mình được.".to_string()],
+                            ),
+                            false,
+                        ),
+                        TradeResult::TargetNotJoined => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 NGƯỜI ĐÓ CHƯA TU TIÊN",
+                                true,
+                                vec![format!("{target_name} chưa join game.")],
+                            ),
+                            false,
+                        ),
+                        TradeResult::BadAmount => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 SỐ LƯỢNG KHÔNG HỢP LỆ",
+                                true,
+                                vec!["Số lượng giao dịch phải từ 1 trở lên.".to_string()],
+                            ),
+                            false,
+                        ),
+                        TradeResult::NotFound => TuTienOutput::card(
+                            notice_spec(
+                                "🤝 KHÔNG TÌM THẤY ĐỒ",
+                                true,
+                                vec![format!("Không có vật phẩm tên {item_query}.")],
+                            ),
+                            false,
+                        ),
+                    }
+                }
+                "pk" => {
+                    let Some((target_uid, target_name)) = target_of(state, &args[1..]) else {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "⚔️ CHƯA GHI TÊN ĐỐI THỦ",
+                                true,
+                                vec!["Gõ /tt pk @người để thách đấu (người đó phải đã join game).".to_string()],
+                            ),
+                            false,
+                        );
+                    };
+                    match pk_fight(state, thread_id, uid, name, &target_uid, now_ms, roll) {
+                        PkResult::Fought(f) => {
+                            let me = state.get(thread_id, uid).expect("vừa PK phải có hồ sơ").clone();
+                            let foe = state.get(thread_id, &target_uid).expect("đối thủ PK phải có hồ sơ").clone();
+                            TuTienOutput::card(pk_spec(&f, &me, &foe, true), true)
+                        }
+                        PkResult::Cooldown { remaining_ms } => TuTienOutput::card(
+                            cooldown_notice("⚔️ ĐANG HỒI SỨC", "Vừa thách đấu xong, đang hồi sức", remaining_ms, true),
+                            false,
+                        ),
+                        PkResult::SelfPk => TuTienOutput::card(
+                            notice_spec(
+                                "⚔️ KHÔNG TỰ ĐÁNH MÌNH",
+                                true,
+                                vec!["Không PK với chính mình được.".to_string()],
+                            ),
+                            false,
+                        ),
+                        PkResult::TargetNotJoined => TuTienOutput::card(
+                            notice_spec(
+                                "⚔️ NGƯỜI ĐÓ CHƯA TU TIÊN",
+                                true,
+                                vec![format!("{target_name} chưa join game — bảo họ gõ /tt hoso trước.")],
+                            ),
+                            false,
+                        ),
+                    }
+                }
+                _ => {
+                    // "bxh" — bảng xếp hạng nhóm.
+                    let kind_arg = args.get(1).map(|a| a.to_lowercase()).unwrap_or_default();
+                    let kind = match kind_arg.as_str() {
+                        "" | "lc" => BxhKind::Lc,
+                        "lt" | "linhthach" => BxhKind::Lt,
+                        "vip" | "daohanh" => BxhKind::Vip,
+                        _ => {
+                            return TuTienOutput::card(
+                                notice_spec(
+                                    "🏆 BXH KHÔNG HỢP LỆ",
+                                    true,
+                                    vec!["Gõ /tt bxh [lc|lt|vip] — lc = lực chiến, lt = Linh Thạch, vip = đạo hạnh.".to_string()],
+                                ),
+                                false,
+                            );
+                        }
+                    };
+                    let entries = bxh_ranking(state, thread_id, kind);
+                    if entries.is_empty() {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "🏆 CHƯA CÓ ĐẠO HỮU",
+                                true,
+                                vec!["Trong nhóm chưa có ai tu tiên — gõ /tt hoso để bắt đầu.".to_string()],
+                            ),
+                            false,
+                        );
+                    }
+                    let me_rank = bxh_rank_of(state, thread_id, kind, uid);
+                    TuTienOutput::card(bxh_spec(kind, &entries, me_rank, true), false)
+                }
+            }
+        }
         "hoso" | "linhcan" | "daohieu" | "diemdanh" => {
             if !game_on {
                 // Game TẮT → im lặng hoàn toàn (live test: /tt off rồi
@@ -3490,8 +5050,9 @@ mod tests {
         assert!(is_tutien_short_message(&st, "g1", "u1", "diemdanh"));
         assert!(is_tutien_short_message(&st, "g1", "u1", "daohieu Tieu Dao"));
         assert!(!is_tutien_short_message(&st, "g1", "u1", "hello"));
-        assert!(!is_tutien_short_message(&st, "g1", "u1", "bxh"));
-        assert!(!is_tutien_short_message(&st, "g1", "u1", "shop"));
+        // GĐ4: bxh/shop giờ là từ khóa gõ ngắn (xem go_ngan_nhan_tu_khoa_gd4).
+        assert!(is_tutien_short_message(&st, "g1", "u1", "bxh"));
+        assert!(is_tutien_short_message(&st, "g1", "u1", "shop"));
         // Người khác chưa join thì không nhận.
         assert!(!is_tutien_short_message(&st, "g1", "u2", "hoso"));
         // tt out tắt gõ ngắn.
@@ -3874,8 +5435,9 @@ mod tests {
             assert!(is_tutien_short_message(&st, "g1", "u1", kw), "{kw} phai nhan");
             assert_eq!(parse_short_args(&st, "g1", "u1", kw).unwrap(), vec![kw.to_string()]);
         }
-        assert!(!is_tutien_short_message(&st, "g1", "u1", "bxh"));
-        assert!(!is_tutien_short_message(&st, "g1", "u1", "shop"));
+        // GĐ4: bxh/shop giờ là từ khóa gõ ngắn (xem go_ngan_nhan_tu_khoa_gd4).
+        assert!(is_tutien_short_message(&st, "g1", "u1", "bxh"));
+        assert!(is_tutien_short_message(&st, "g1", "u1", "shop"));
     }
 
     #[test]
@@ -4335,8 +5897,9 @@ mod tests {
             parse_short_args(&st, "g1", "u1", "tm create Thanh Van").unwrap(),
             vec!["tm".to_string(), "create".to_string(), "Thanh".to_string(), "Van".to_string()]
         );
-        assert!(!is_tutien_short_message(&st, "g1", "u1", "bxh"));
-        assert!(!is_tutien_short_message(&st, "g1", "u1", "shop"));
+        // GĐ4: bxh/shop giờ là từ khóa gõ ngắn (xem go_ngan_nhan_tu_khoa_gd4).
+        assert!(is_tutien_short_message(&st, "g1", "u1", "bxh"));
+        assert!(is_tutien_short_message(&st, "g1", "u1", "shop"));
     }
 
     #[test]
@@ -4436,5 +5999,390 @@ mod tests {
             let out = run(&mut st2, "g1", "u1", args, T0);
             assert!(matches!(out.reply, TuTienReply::None), "{args:?} phai im khi game TAT");
         }
+    }
+
+    // ── GĐ4 ──────────────────────────────────────────────────────────
+
+    fn card_kind(out: &TuTienOutput) -> String {
+        match &out.reply {
+            TuTienReply::Card(spec) => spec["kind"].as_str().unwrap_or("").to_string(),
+            TuTienReply::None => panic!("mong doi the Card, nhan None"),
+        }
+    }
+
+    fn two_players(st: &mut TuTienState) {
+        st.set_enabled("g1", true);
+        st.get_or_create("g1", "u1", "An").linh_thach = 10_000;
+        st.get_or_create("g1", "u2", "Binh").linh_thach = 500;
+    }
+
+    #[test]
+    fn catalog_tim_theo_ma_ten_khong_dau_gia_ban_nua_gia() {
+        assert_eq!(find_item("kiem_sat").unwrap().name, "Kiếm Sắt");
+        assert_eq!(find_item("Kiếm Sắt").unwrap().code, "kiem_sat");
+        assert_eq!(find_item("kiem sat").unwrap().code, "kiem_sat");
+        assert_eq!(find_item("KIEM_SAT").unwrap().code, "kiem_sat");
+        assert_eq!(find_item("dan_tu_khi").unwrap().kind, ItemKind::Pill);
+        assert_eq!(find_item("kiem_ma").unwrap().level, 12);
+        assert!(find_item("khong_co").is_none());
+        let sat = find_item("kiem_sat").unwrap();
+        assert_eq!(sell_price(sat), 250);
+        assert_eq!(weapon_power(sat), 45);
+        // Hàng hiếm không bán ở shop thường.
+        assert!(CHODEN_ITEMS.iter().any(|d| d.code == "kiem_ma"));
+        assert!(!SHOP_ITEMS.iter().any(|d| d.code == "kiem_ma"));
+    }
+
+    #[test]
+    fn choden_xoay_vong_theo_ngay_on_dinh_trong_ngay() {
+        let d0 = choden_items_for_day(100);
+        let d0b = choden_items_for_day(100);
+        assert_eq!(d0.len(), d0b.len());
+        assert!(d0.len() >= 3 && d0.len() <= 5);
+        assert!(d0.iter().zip(d0b.iter()).all(|(a, b)| a.code == b.code));
+        // Trong 30 ngày phải có ngày khác nhau (xoay vòng thật).
+        let mut seen = std::collections::HashSet::new();
+        for d in 100..130 {
+            let codes: Vec<&str> = choden_items_for_day(d).iter().map(|i| i.code).collect();
+            seen.insert(codes);
+        }
+        assert!(seen.len() > 1);
+    }
+
+    #[test]
+    fn cp_ket_doi_2_chieu_huy_doi_giai_phong_ca_2() {
+        let mut st = TuTienState::default();
+        two_players(&mut st);
+        assert_eq!(
+            cp_pair(&mut st, "g1", "u1", "An", "u2"),
+            CpResult::Paired { partner_name: "Binh".to_string() }
+        );
+        assert_eq!(st.get("g1", "u1").unwrap().partner_name.as_deref(), Some("Binh"));
+        assert_eq!(st.get("g1", "u2").unwrap().partner_name.as_deref(), Some("An"));
+        // Đã có đôi thì không kết thêm.
+        st.get_or_create("g1", "u3", "Chi");
+        assert!(matches!(
+            cp_pair(&mut st, "g1", "u1", "An", "u3"),
+            CpResult::AlreadyPaired { .. }
+        ));
+        assert!(matches!(
+            cp_pair(&mut st, "g1", "u3", "Chi", "u2"),
+            CpResult::TargetHasPartner { .. }
+        ));
+        assert_eq!(cp_pair(&mut st, "g1", "u1", "An", "u1"), CpResult::SelfPair);
+        assert_eq!(cp_pair(&mut st, "g1", "u1", "An", "u99"), CpResult::TargetNotJoined);
+        // Hủy đôi: cả 2 đều độc thân lại.
+        assert_eq!(cp_break(&mut st, "g1", "u1").as_deref(), Some("Binh"));
+        assert!(st.get("g1", "u1").unwrap().partner_name.is_none());
+        assert!(st.get("g1", "u2").unwrap().partner_name.is_none());
+        assert_eq!(cp_break(&mut st, "g1", "u1"), None);
+    }
+
+    #[test]
+    fn resolve_target_theo_ten_khong_dau_va_uid_so() {
+        let mut st = TuTienState::default();
+        two_players(&mut st);
+        st.get_or_create("g1", "u3", "Nguyễn Văn A");
+        assert_eq!(
+            resolve_target(&st, "g1", "@nguyen van a").unwrap(),
+            ("u3".to_string(), "Nguyễn Văn A".to_string())
+        );
+        assert_eq!(
+            resolve_target(&st, "g1", "Binh").unwrap(),
+            ("u2".to_string(), "Binh".to_string())
+        );
+        // Uid Zalo thật là số: khớp thẳng theo uid.
+        // ("u2" không phải số nên không khớp nhánh uid — tên cũng không
+        // phải "u2", đó là uid test, không phải uid Zalo thật.)
+        st.get_or_create("g1", "123456", "SoSau");
+        assert_eq!(
+            resolve_target(&st, "g1", "123456").unwrap(),
+            ("123456".to_string(), "SoSau".to_string())
+        );
+        assert!(resolve_target(&st, "g1", "Khong Co").is_none());
+        assert!(resolve_target(&st, "g1", "u99").is_none());
+    }
+
+    #[test]
+    fn shop_mua_mac_ban_tron_vong_luc_chien() {
+        let mut st = TuTienState::default();
+        two_players(&mut st);
+        let base_power = st.get("g1", "u1").unwrap().power();
+        // Mua Kiếm Sắt 500 LT.
+        assert_eq!(
+            buy_item(&mut st, "g1", "u1", "An", "kiem_sat", 1, false, T0),
+            BuyResult::Bought { name: "Kiếm Sắt".to_string(), qty: 1, cost: 500, balance: 9500 }
+        );
+        assert_eq!(st.get("g1", "u1").unwrap().linh_thach, 9_500);
+        // Hàng hiếm không mua được ở shop thường.
+        assert_eq!(
+            buy_item(&mut st, "g1", "u1", "An", "kiem_ma", 1, false, T0),
+            BuyResult::NotFound
+        );
+        // Không đủ tiền.
+        assert!(matches!(
+            buy_item(&mut st, "g1", "u2", "Binh", "thuong_long", 1, false, T0),
+            BuyResult::NotEnough { .. }
+        ));
+        // Mặc Kiếm Sắt: +45 lực chiến.
+        assert!(matches!(
+            equip_item(&mut st, "g1", "u1", "An", "kiem_sat"),
+            MacResult::Equipped { .. }
+        ));
+        assert_eq!(st.get("g1", "u1").unwrap().power(), base_power + 45);
+        assert_eq!(st.get("g1", "u1").unwrap().equipped_weapon.as_deref(), Some("kiem_sat"));
+        // Đang mặc thì không bán được.
+        assert_eq!(
+            sell_item(&mut st, "g1", "u1", "An", "kiem_sat", 1),
+            BanResult::Equipped
+        );
+        // Mua + mặc Kiếm Bạc: Kiếm Sắt cũ về túi.
+        assert!(matches!(
+            buy_item(&mut st, "g1", "u1", "An", "kiem_bac", 1, false, T0),
+            BuyResult::Bought { .. }
+        ));
+        let r = equip_item(&mut st, "g1", "u1", "An", "kiem_bac");
+        assert!(matches!(r, MacResult::Equipped { old: Some(_), .. }));
+        assert_eq!(st.get("g1", "u1").unwrap().power(), base_power + 75);
+        assert_eq!(st.get("g1", "u1").unwrap().inventory.get("kiem_sat").copied(), Some(1));
+        // Bán Kiếm Sắt cũ: +250 LT (1/2 giá mua).
+        assert_eq!(
+            sell_item(&mut st, "g1", "u1", "An", "kiem_sat", 1),
+            BanResult::Sold { name: "Kiếm Sắt".to_string(), qty: 1, gained: 250 }
+        );
+        // Đan không mặc được; mua đan cộng vào pills.
+        assert_eq!(
+            equip_item(&mut st, "g1", "u1", "An", "dan_tu_khi"),
+            MacResult::NotEquippable { name: "Tụ Khí Đan".to_string() }
+        );
+        assert!(matches!(
+            buy_item(&mut st, "g1", "u1", "An", "dan_tu_khi", 2, false, T0),
+            BuyResult::Bought { qty: 2, .. }
+        ));
+        assert_eq!(st.get("g1", "u1").unwrap().pills, 2);
+        // Bán nhiều hơn số có → báo thiếu.
+        assert_eq!(
+            sell_item(&mut st, "g1", "u1", "An", "kiem_bac", 5),
+            BanResult::Equipped
+        );
+        assert!(matches!(
+            sell_item(&mut st, "g1", "u1", "An", "kiem_go", 1),
+            BanResult::NotOwned
+        ));
+    }
+
+    #[test]
+    fn choden_chi_ban_hang_hom_nay() {
+        let mut st = TuTienState::default();
+        two_players(&mut st);
+        // Hàng hiếm rẻ nhất 12.000 LT — nạp thêm để mua được.
+        give_lt(&mut st, "g1", "u1", 20_000);
+        let today = choden_items_for_day(saigon_day_number(T0));
+        assert!(!today.is_empty());
+        let first = today[0];
+        // Món trong danh sách hôm nay mua được.
+        assert!(matches!(
+            buy_item(&mut st, "g1", "u1", "An", first.code, 1, true, T0),
+            BuyResult::Bought { .. }
+        ));
+        // Món hiếm khác ngày hôm nay không bán.
+        let other = CHODEN_ITEMS.iter().find(|d| !today.iter().any(|t| t.code == d.code));
+        if let Some(other) = other {
+            assert_eq!(
+                buy_item(&mut st, "g1", "u1", "An", other.code, 1, true, T0),
+                BuyResult::NotInChoden
+            );
+        }
+    }
+
+    #[test]
+    fn trade_do_va_linh_thach_2_chieu() {
+        let mut st = TuTienState::default();
+        two_players(&mut st);
+        buy_item(&mut st, "g1", "u1", "An", "kiem_sat", 2, false, T0);
+        // Trade 1 Kiếm Sắt cho Binh.
+        assert_eq!(
+            trade_give(&mut st, "g1", "u1", "An", "u2", "kiem_sat", 1),
+            TradeResult::Item { name: "Kiếm Sắt".to_string(), qty: 1 }
+        );
+        assert_eq!(st.get("g1", "u1").unwrap().inventory.get("kiem_sat").copied(), Some(1));
+        assert_eq!(st.get("g1", "u2").unwrap().inventory.get("kiem_sat").copied(), Some(1));
+        // Trade Linh Thạch 300.
+        assert_eq!(
+            trade_give(&mut st, "g1", "u1", "An", "u2", "lt", 300),
+            TradeResult::Lt { amount: 300 }
+        );
+        assert_eq!(st.get("g1", "u1").unwrap().linh_thach, 10_000 - 1_000 - 300);
+        assert_eq!(st.get("g1", "u2").unwrap().linh_thach, 500 + 300);
+        // Trade nhiều hơn số có / nhiều tiền hơn số có.
+        assert!(matches!(
+            trade_give(&mut st, "g1", "u1", "An", "u2", "kiem_sat", 5),
+            TradeResult::NotEnoughQty { .. }
+        ));
+        assert!(matches!(
+            trade_give(&mut st, "g1", "u1", "An", "u2", "lt", 999_999),
+            TradeResult::NotEnoughLt { .. }
+        ));
+        // Đồ đang mặc không trade được.
+        equip_item(&mut st, "g1", "u1", "An", "kiem_sat");
+        assert_eq!(
+            trade_give(&mut st, "g1", "u1", "An", "u2", "kiem_sat", 1),
+            TradeResult::Equipped
+        );
+        // Tự trade / người chưa join.
+        assert_eq!(
+            trade_give(&mut st, "g1", "u1", "An", "u1", "lt", 1),
+            TradeResult::SelfTrade
+        );
+        assert_eq!(
+            trade_give(&mut st, "g1", "u1", "An", "u99", "lt", 1),
+            TradeResult::TargetNotJoined
+        );
+        assert_eq!(
+            trade_give(&mut st, "g1", "u1", "An", "u2", "khong_co", 1),
+            TradeResult::NotFound
+        );
+    }
+
+    #[test]
+    fn pk_thang_thua_theo_luc_chien_cooldown_5_phut() {
+        let mut st = TuTienState::default();
+        two_players(&mut st);
+        // An mạnh hơn hẳn (mua + mặc Thương Long, +150 LC).
+        buy_item(&mut st, "g1", "u1", "An", "thuong_long", 1, false, T0);
+        equip_item(&mut st, "g1", "u1", "An", "thuong_long");
+        let foe_lt_before = st.get("g1", "u2").unwrap().linh_thach;
+        // Roll 0.0 → chắc thắng (chance > 5%).
+        match pk_fight(&mut st, "g1", "u1", "An", "u2", T0, 0.0) {
+            PkResult::Fought(f) => {
+                assert!(f.win);
+                assert_eq!(f.exp, PK_WIN_EXP);
+                assert_eq!(f.lt_gained, 100);
+                assert_eq!(st.get("g1", "u2").unwrap().linh_thach, foe_lt_before - 100);
+            }
+            other => panic!("mong doi Fought thang, nhan {other:?}"),
+        }
+        // Trong cooldown 5 phút → bị chặn.
+        assert!(matches!(
+            pk_fight(&mut st, "g1", "u1", "An", "u2", T0 + 60_000, 0.0),
+            PkResult::Cooldown { .. }
+        ));
+        // Hết cooldown, roll 0.99 → thua (chance < 95% vì chênh LC hữu hạn).
+        match pk_fight(&mut st, "g1", "u1", "An", "u2", T0 + PK_COOLDOWN_MS + 1, 0.99) {
+            PkResult::Fought(f) => {
+                assert!(!f.win);
+                assert_eq!(f.exp, PK_LOSE_EXP);
+                assert_eq!(f.lt_gained, 0);
+            }
+            other => panic!("mong doi Fought thua, nhan {other:?}"),
+        }
+        // Tự PK / người chưa join.
+        assert_eq!(
+            pk_fight(&mut st, "g1", "u1", "An", "u1", T0 + 2 * PK_COOLDOWN_MS, 0.0),
+            PkResult::SelfPk
+        );
+        assert_eq!(
+            pk_fight(&mut st, "g1", "u1", "An", "u99", T0 + 2 * PK_COOLDOWN_MS, 0.0),
+            PkResult::TargetNotJoined
+        );
+    }
+
+    #[test]
+    fn bxh_sap_xep_dung_top10_va_hang_cua_minh() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        for i in 0..12u32 {
+            let uid = format!("u{i:02}");
+            let p = st.get_or_create("g1", &uid, &format!("P{i:02}"));
+            p.linh_thach = (i as i64) * 100;
+            p.exp = (i as u64) * 1_000;
+            // Mở hết cảnh giới để cấp không kẹt tầng 9 (chốt độ kiếp GĐ2).
+            p.realms_unlocked = 10;
+        }
+        let lc = bxh_ranking(&st, "g1", BxhKind::Lc);
+        assert_eq!(lc.len(), 10);
+        assert_eq!(lc[0].name, "P11");
+        assert!(lc.windows(2).all(|w| w[0].value >= w[1].value));
+        let lt = bxh_ranking(&st, "g1", BxhKind::Lt);
+        assert_eq!(lt[0].name, "P11");
+        assert_eq!(lt[0].value, 1_100);
+        let vip = bxh_ranking(&st, "g1", BxhKind::Vip);
+        assert_eq!(vip[0].name, "P11");
+        assert_eq!(bxh_rank_of(&st, "g1", BxhKind::Lt, "u00"), 12);
+        assert_eq!(bxh_rank_of(&st, "g1", BxhKind::Lt, "u11"), 1);
+        assert_eq!(bxh_rank_of(&st, "g1", BxhKind::Lt, "u99"), 0);
+    }
+
+    #[test]
+    fn dispatch_gd4_ra_dung_kind_the_va_im_khi_game_tat() {
+        let mut st = TuTienState::default();
+        two_players(&mut st);
+        // /tt shop trần → thẻ shop; mua bằng lệnh → thẻ notice.
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["shop"], T0)), "shop");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["shop", "mua", "kiem_sat"], T0)), "notice");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["choden"], T0)), "choden");
+        // Túi trống → notice; có đồ → thẻ tui.
+        assert_eq!(card_kind(&run(&mut st, "g1", "u2", &["tui"], T0)), "notice");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["tui"], T0)), "tui");
+        // Mặc + bán qua dispatch.
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["mac", "kiem_sat"], T0)), "notice");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["ban", "kiem_sat"], T0)), "notice");
+        // Soi bằng uid số (tránh trùng tên "Tester" của helper run).
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["soi", "Binh"], T0)), "hoso");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["soi", "u99"], T0)), "notice");
+        // BXH 3 tiêu chí.
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["bxh"], T0)), "bxh");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["bxh", "lt"], T0)), "bxh");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["bxh", "vip"], T0)), "bxh");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["bxh", "sai"], T0)), "notice");
+        // cp/pk qua dispatch (đích = uid số).
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["cp", "Binh"], T0)), "notice");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["cp", "huy"], T0)), "notice");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["pk", "Binh"], T0)), "pk");
+        assert_eq!(card_kind(&run(&mut st, "g1", "u1", &["trade", "Binh", "lt", "50"], T0)), "notice");
+        // Menu + hd đã liệt kê lệnh GĐ4.
+        let menu = run(&mut st, "g1", "u1", &[], T0);
+        match menu.reply {
+            TuTienReply::Card(spec) => {
+                let lines: Vec<String> = spec["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+                assert!(lines.iter().any(|l| l.contains("/tt bxh")));
+                assert!(lines.iter().any(|l| l.contains("/tt shop")));
+            }
+            TuTienReply::None => panic!("menu phai ra the"),
+        }
+        // Game TẮT: toàn bộ lệnh GĐ4 im lặng.
+        let mut st2 = TuTienState::default();
+        for args in [
+            &["cp", "u2"][..],
+            &["tui"][..],
+            &["mac", "kiem_sat"][..],
+            &["ban", "kiem_sat"][..],
+            &["soi", "u2"][..],
+            &["shop"][..],
+            &["choden"][..],
+            &["trade", "u2", "lt", "1"][..],
+            &["pk", "u2"][..],
+            &["bxh"][..],
+        ] {
+            let out = run(&mut st2, "g1", "u1", args, T0);
+            assert!(matches!(out.reply, TuTienReply::None), "{args:?} phai im khi game TAT");
+        }
+    }
+
+    #[test]
+    fn go_ngan_nhan_tu_khoa_gd4() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        run(&mut st, "g1", "u1", &["join"], T0);
+        for kw in ["cp", "tui", "mac", "ban", "soi", "shop", "choden", "trade", "pk", "bxh"] {
+            assert!(is_tutien_short_message(&st, "g1", "u1", kw), "{kw} phai la tu khoa go ngan");
+        }
+        assert!(is_tutien_short_message(&st, "g1", "u1", "bxh lt"));
+        assert!(is_tutien_short_message(&st, "g1", "u1", "shop mua kiem_sat"));
     }
 }

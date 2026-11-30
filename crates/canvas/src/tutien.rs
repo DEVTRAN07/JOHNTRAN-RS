@@ -389,6 +389,10 @@ pub struct Player {
     pub linh_thach: u64,
     pub luc_chien: u64,
     pub vip: u32,
+    /// GĐ4: vũ khí đang mặc / tông môn / đạo lữ (hiện ở panel cuối hồ sơ).
+    pub weapon: String,
+    pub sect: String,
+    pub partner: String,
 }
 
 impl Player {
@@ -404,6 +408,9 @@ impl Player {
             linh_thach: 12_500,
             luc_chien: 8_640,
             vip: 3,
+            weapon: "Kiếm Sắt".to_string(),
+            sect: "Thanh Vân Tông".to_string(),
+            partner: "Tiểu Bạch".to_string(),
         }
     }
     pub fn sample2() -> Self {
@@ -418,6 +425,9 @@ impl Player {
             linh_thach: 48_200,
             luc_chien: 12_300,
             vip: 5,
+            weapon: "Chưa mặc vũ khí".to_string(),
+            sect: "Chưa vào tông".to_string(),
+            partner: "Chưa có đạo lữ".to_string(),
         }
     }
 }
@@ -589,8 +599,11 @@ pub fn render_menu(st: &MenuStatus) -> Result<Vec<u8>, String> {
 // (b) Hồ sơ
 // ---------------------------------------------------------------------------
 
-pub fn render_hoso(p: &Player) -> Result<Vec<u8>, String> {
-    let h = 1020u32;
+/// `show_extra`: true → vẽ thêm panel GĐ4 (vũ khí/tông/đạo lữ), thẻ cao
+/// 1180; false → layout cũ 1020 (spec cũ không có 3 field này — test
+/// render.rs assert đúng (750, 1020)).
+pub fn render_hoso(p: &Player, show_extra: bool) -> Result<Vec<u8>, String> {
+    let h = if show_extra { 1180 } else { 1020 };
     let (mut pm, ctx, mut y) = base(h, "TU TIÊN · HỒ SƠ", "HỒ SƠ ĐẠO HỮU", &format!("{} — {}", p.name, p.dao_hieu));
     // Avatar monogram + tên
     panel(&mut pm, MARGIN, y, CW, 150.0);
@@ -682,6 +695,29 @@ pub fn render_hoso(p: &Player) -> Result<Vec<u8>, String> {
             hline(&mut pm, MARGIN + 18.0, MARGIN + CW - 18.0, ry + 12.0);
         }
         ry += 34.0;
+    }
+    if show_extra {
+        y += 210.0;
+        // GĐ4: trang bị · tông môn · đạo lữ (dùng cho cả /tt hoso và /tt soi).
+        // Spec cũ không có 3 field này → hiện "Chưa…" thay vì để trống.
+        let weapon = if p.weapon.is_empty() { "Chưa mặc vũ khí" } else { p.weapon.as_str() };
+        let sect = if p.sect.is_empty() { "Chưa vào tông" } else { p.sect.as_str() };
+        let partner = if p.partner.is_empty() { "Chưa có đạo lữ" } else { p.partner.as_str() };
+        panel(&mut pm, MARGIN, y, CW, 156.0);
+        section_title(&mut pm, &ctx, MARGIN + 18.0, y + 26.0, "TRANG BỊ · TÔNG MÔN · ĐẠO LỮ");
+        let rows2 = [
+            ("Vũ khí đang mặc", weapon),
+            ("Tông môn", sect),
+            ("Đạo lữ", partner),
+        ];
+        let mut ry = y + 54.0;
+        for (i, (k, v)) in rows2.iter().enumerate() {
+            kv(&mut pm, &ctx, MARGIN + 18.0, MARGIN + CW - 18.0, ry, k, v);
+            if i < rows2.len() - 1 {
+                hline(&mut pm, MARGIN + 18.0, MARGIN + CW - 18.0, ry + 12.0);
+            }
+            ry += 34.0;
+        }
     }
     footer(&mut pm, &ctx, h, "/tt hoso");
     png(&pm)
@@ -900,10 +936,15 @@ pub fn render_bxh(kind: BxhKind, entries: &[RankEntry], me_rank: u32) -> Result<
         }
         ry += 48.0;
     }
+    let me_line = if me_rank == 0 {
+        "Bạn chưa có hạng trong bảng này — tu luyện rồi quay lại!".to_string()
+    } else {
+        format!("Hạng của bạn: #{} — cố lên, sắp lọt top 10!", me_rank)
+    };
     txt_c(
         &mut pm,
         &ctx,
-        &format!("Hạng của bạn: #{} — cố lên, sắp lọt top 10!", me_rank),
+        &me_line,
         MARGIN + CW / 2.0,
         y + 492.0,
         13.0,
@@ -1572,9 +1613,9 @@ pub fn sample_tui() -> Vec<Item> {
 // (t) Shop / Chợ đen
 // ---------------------------------------------------------------------------
 
-pub fn render_shop(items: &[ShopItem], balance: u64) -> Result<Vec<u8>, String> {
+pub fn render_shop(items: &[ShopItem], balance: u64, title: &str, foot: &str) -> Result<Vec<u8>, String> {
     let h = 1020u32;
-    let (mut pm, ctx, mut y) = base(h, "TU TIÊN · SHOP", "CHỢ ĐEN — SHOP", &format!("Số dư: {} Linh Thạch", fmt_vi(balance)));
+    let (mut pm, ctx, mut y) = base(h, "TU TIÊN · SHOP", title, &format!("Số dư: {} Linh Thạch", fmt_vi(balance)));
     panel(&mut pm, MARGIN, y, CW, 480.0);
     let mut ry = y + 30.0;
     for (i, it) in items.iter().enumerate() {
@@ -1591,7 +1632,7 @@ pub fn render_shop(items: &[ShopItem], balance: u64) -> Result<Vec<u8>, String> 
     }
     y += 500.0;
     panel(&mut pm, MARGIN, y, CW, 56.0);
-    txt_c(&mut pm, &ctx, "Gõ /tt shop <số> để mua — hàng chợ đen đổi mỗi 6 giờ", MARGIN + CW / 2.0, y + 35.0, 13.0, false, ctx.pal.ink2);
+    txt_c(&mut pm, &ctx, foot, MARGIN + CW / 2.0, y + 35.0, 13.0, false, ctx.pal.ink2);
     footer(&mut pm, &ctx, h, "/tt shop");
     png(&pm)
 }
@@ -1611,7 +1652,7 @@ pub fn sample_shop() -> Vec<ShopItem> {
 // (u) PK
 // ---------------------------------------------------------------------------
 
-pub fn render_pk(p1: &Player, p2: &Player, winner: u8, rounds: u32) -> Result<Vec<u8>, String> {
+pub fn render_pk(p1: &Player, p2: &Player, winner: u8, rounds: u32, reward: &str) -> Result<Vec<u8>, String> {
     let h = 960u32;
     let (mut pm, ctx, mut y) = base(h, "TU TIÊN · PK", "ĐẤU TRƯỜNG PK", "Kẻ thắng làm vua — kẻ thua mất Linh Thạch");
     // 2 đấu thủ đối đầu
@@ -1655,7 +1696,7 @@ pub fn render_pk(p1: &Player, p2: &Player, winner: u8, rounds: u32) -> Result<Ve
     txt_c(
         &mut pm,
         &ctx,
-        &format!("Kết quả: {} thắng sau {} hiệp — thưởng 500 Linh Thạch", if winner == 1 { &p1.name } else { &p2.name }, rounds),
+        &format!("Kết quả: {} thắng sau {} hiệp — {}", if winner == 1 { &p1.name } else { &p2.name }, rounds, reward),
         MARGIN + CW / 2.0,
         y + 48.0,
         14.0,
@@ -1807,18 +1848,31 @@ pub fn render_tutien_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
             daichien_auto: spec.get("daiChien").and_then(|v| v.as_bool()).unwrap_or(false),
             players: data_u(&data, "players") as u32,
         }),
-        "hoso" => render_hoso(&Player {
-            name: data_str(&data, "name"),
-            realm: data_str(&data, "realm"),
-            realm_tier: data_u(&data, "tier") as u32,
-            exp: data_u(&data, "exp"),
-            exp_max: data_u(&data, "exp_max"),
-            linh_can: data_str(&data, "linh_can"),
-            dao_hieu: data_str(&data, "dao_hieu"),
-            linh_thach: data_i(&data, "linh_thach").max(0) as u64,
-            luc_chien: data_i(&data, "luc_chien").max(0) as u64,
-            vip: data_u(&data, "vip") as u32,
-        }),
+        "hoso" => {
+            // Spec GĐ4 có 3 field weapon/sect/partner → thẻ dài có panel
+            // thêm; spec cũ không có → layout cũ 1020 (test render.rs).
+            let show_extra = !data_str(&data, "weapon").is_empty()
+                || !data_str(&data, "sect").is_empty()
+                || !data_str(&data, "partner").is_empty();
+            render_hoso(
+                &Player {
+                    name: data_str(&data, "name"),
+                    realm: data_str(&data, "realm"),
+                    realm_tier: data_u(&data, "tier") as u32,
+                    exp: data_u(&data, "exp"),
+                    exp_max: data_u(&data, "exp_max"),
+                    linh_can: data_str(&data, "linh_can"),
+                    dao_hieu: data_str(&data, "dao_hieu"),
+                    linh_thach: data_i(&data, "linh_thach").max(0) as u64,
+                    luc_chien: data_i(&data, "luc_chien").max(0) as u64,
+                    vip: data_u(&data, "vip") as u32,
+                    weapon: data_str(&data, "weapon"),
+                    sect: data_str(&data, "sect"),
+                    partner: data_str(&data, "partner"),
+                },
+                show_extra,
+            )
+        }
         "linhcan" => {
             // [(tên, %, màu hex)] cố định thứ tự Ngũ Hành; % lấy từ spec.
             let mut elements: [(&'static str, u32, &'static str); 5] = [
@@ -1955,6 +2009,93 @@ pub fn render_tutien_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
             contribution: data_u(&data, "contribution"),
             leader: data_str(&data, "leader"),
         }),
+        // GĐ4: túi đồ / cửa hàng / chợ đen / PK / BXH.
+        "tui" => {
+            let items: Vec<Item> = data
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|e| Item {
+                            name: e.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            qty: e.get("qty").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                            tag: e.get("tag").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            rarity: e.get("rarity").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            render_tui(&items, data_u(&data, "used") as u32, data_u(&data, "cap") as u32)
+        }
+        "shop" | "choden" => {
+            let items: Vec<ShopItem> = data
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|e| ShopItem {
+                            name: e.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            price: e.get("price").and_then(|x| x.as_u64()).unwrap_or(0),
+                            desc: e.get("desc").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            tag: e.get("tag").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let balance = data_i(&data, "balance").max(0) as u64;
+            if kind == "choden" {
+                render_shop(&items, balance, "CHỢ ĐEN", "Gõ /tt choden mua <mã> để mua — hàng hiếm đổi mỗi ngày")
+            } else {
+                render_shop(&items, balance, "CỬA HÀNG", "Gõ /tt shop mua <mã> [số lượng] để mua")
+            }
+        }
+        "pk" => {
+            let p1 = data.get("p1").cloned().unwrap_or(serde_json::Value::Null);
+            let p2 = data.get("p2").cloned().unwrap_or(serde_json::Value::Null);
+            let mk = |d: &serde_json::Value| Player {
+                name: data_str(d, "name"),
+                realm: String::new(),
+                realm_tier: 0,
+                exp: 0,
+                exp_max: 1,
+                linh_can: String::new(),
+                dao_hieu: String::new(),
+                linh_thach: 0,
+                luc_chien: data_i(d, "luc_chien").max(0) as u64,
+                vip: 0,
+                weapon: String::new(),
+                sect: String::new(),
+                partner: String::new(),
+            };
+            render_pk(
+                &mk(&p1),
+                &mk(&p2),
+                data_u(&data, "winner") as u8,
+                data_u(&data, "rounds") as u32,
+                &data_str(&data, "reward"),
+            )
+        }
+        "bxh" => {
+            let bkind = match data_str(&data, "kind").as_str() {
+                "lt" => BxhKind::LinhThach,
+                "vip" => BxhKind::Vip,
+                _ => BxhKind::LucChien,
+            };
+            let entries: Vec<RankEntry> = data
+                .get("entries")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|e| RankEntry {
+                            rank: e.get("rank").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                            name: e.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            value: e.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            render_bxh(bkind, &entries, data_u(&data, "me_rank") as u32)
+        }
         "notice" => render_lines_card(
             760,
             "TU TIÊN · THÔNG BÁO",
@@ -2004,4 +2145,156 @@ fn render_lines_card(
     }
     footer(&mut pm, &ctx, h, foot);
     png(&pm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::GenericImageView;
+
+    fn spec(kind: &str, data: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "type": "tutien",
+            "kind": kind,
+            "title": "TEST",
+            "subtitle": "Phi Thăng Tiên Giới",
+            "gameOn": true,
+            "bossAuto": false,
+            "daiChien": false,
+            "rows": [],
+            "lines": [],
+            "data": data,
+            "caption": "test",
+        })
+    }
+
+    fn renders(kind: &str, data: serde_json::Value) {
+        let png = render_tutien_spec(&spec(kind, data)).expect(kind);
+        // PNG thật, đủ lớn (không phải thẻ rỗng).
+        assert!(png.len() > 10_000, "{kind}: png qua nho {}", png.len());
+        assert_eq!(&png[1..4], b"PNG");
+    }
+
+    #[test]
+    fn gd4_tui_shop_choden_pk_bxh_hoso_du_kho() {
+        renders(
+            "tui",
+            serde_json::json!({
+                "items": [
+                    {"name": "Kiếm Sắt ★ đang mặc", "qty": 1, "tag": "Kiếm", "rarity": "Thượng phẩm"},
+                    {"name": "Tụ Khí Đan", "qty": 3, "tag": "Đan", "rarity": "Thượng phẩm"},
+                    {"name": "Kiếm Gỗ", "qty": 2, "tag": "Kiếm", "rarity": "Thường"},
+                ],
+                "used": 3,
+                "cap": 24,
+            }),
+        );
+        renders(
+            "shop",
+            serde_json::json!({
+                "items": [
+                    {"name": "Kiếm Sắt", "price": 500, "desc": "Vũ khí cấp 3 · +45 lực chiến", "tag": "Kiếm"},
+                    {"name": "Tụ Khí Đan", "price": 60, "desc": "Ăn bằng /tt an · +EXP theo cấp", "tag": "Đan"},
+                ],
+                "balance": 9500,
+            }),
+        );
+        renders(
+            "choden",
+            serde_json::json!({
+                "items": [
+                    {"name": "Kiếm Ma", "price": 15000, "desc": "Vũ khí cấp 12 · +180 lực chiến", "tag": "Kiếm"},
+                ],
+                "balance": 20000,
+                "date": "2026-11-30",
+            }),
+        );
+        renders(
+            "pk",
+            serde_json::json!({
+                "p1": {"name": "An", "luc_chien": 250},
+                "p2": {"name": "Binh", "luc_chien": 100},
+                "winner": 1,
+                "rounds": 4,
+                "reward": "thắng +100 EXP · +100 Linh Thạch",
+            }),
+        );
+        renders(
+            "bxh",
+            serde_json::json!({
+                "kind": "lc",
+                "entries": [
+                    {"rank": 1, "name": "An", "value": "800"},
+                    {"rank": 2, "name": "Binh", "value": "500"},
+                ],
+                "me_rank": 1,
+            }),
+        );
+        // BXH khi người gọi chưa có hạng (me_rank 0) cũng render được.
+        renders(
+            "bxh",
+            serde_json::json!({
+                "kind": "vip",
+                "entries": [{"rank": 1, "name": "An", "value": "Cấp 15 · Luyện Khí tầng 9"}],
+                "me_rank": 0,
+            }),
+        );
+        // Hồ sơ có panel GĐ4 (vũ khí / tông / đạo lữ) → cao 1180.
+        renders(
+            "hoso",
+            serde_json::json!({
+                "name": "An",
+                "realm": "Luyện Khí",
+                "tier": 7,
+                "exp": 100,
+                "exp_max": 700,
+                "linh_can": "Hỏa Linh Căn",
+                "dao_hieu": "Liệt Hỏa Tiên",
+                "linh_thach": 9500,
+                "luc_chien": 250,
+                "vip": 0,
+                "weapon": "Kiếm Sắt",
+                "sect": "Thanh Vân Tông",
+                "partner": "Binh",
+            }),
+        );
+        // Spec hoso cũ (không có 3 field GĐ4) giữ đúng kích thước cũ 750x1020.
+        let old = render_tutien_spec(&spec(
+            "hoso",
+            serde_json::json!({
+                "name": "Wuang",
+                "realm": "Luyện Khí",
+                "tier": 7,
+                "exp": 1820,
+                "exp_max": 2600,
+                "linh_can": "Hỏa Linh Căn",
+                "dao_hieu": "Liệt Hỏa Tiên",
+                "linh_thach": 12500,
+                "luc_chien": 8640,
+                "vip": 0,
+            }),
+        ))
+        .expect("hoso cu");
+        assert_eq!(image::load_from_memory(&old).unwrap().dimensions(), (750, 1020));
+        let full = render_tutien_spec(&spec(
+            "hoso",
+            serde_json::json!({
+                "name": "An",
+                "realm": "Luyện Khí",
+                "tier": 7,
+                "exp": 100,
+                "exp_max": 700,
+                "linh_can": "Hỏa Linh Căn",
+                "dao_hieu": "Liệt Hỏa Tiên",
+                "linh_thach": 9500,
+                "luc_chien": 250,
+                "vip": 0,
+                "weapon": "Kiếm Sắt",
+                "sect": "Thanh Vân Tông",
+                "partner": "Binh",
+            }),
+        ))
+        .expect("hoso gd4");
+        assert_eq!(image::load_from_memory(&full).unwrap().dimensions(), (750, 1180));
+    }
 }
