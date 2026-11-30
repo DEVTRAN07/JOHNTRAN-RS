@@ -6130,6 +6130,15 @@ fn render_jobs(spec: &Value) -> Pixmap {
     y += 58.0;
     let memory_y = y;
     y += 88.0;
+    // Pipeline timing: tối đa 8 chặng + 3 lệnh gần nhất (rỗng thì 1
+    // dòng "Chưa có dữ liệu"). Chiều cao tính trước để thẻ dài thêm
+    // đúng phần này, footer vẫn nằm cuối.
+    let pipeline = get_arr(spec, "pipeline");
+    let pipeline_recent = get_arr(spec, "pipelineRecent");
+    let pipe_rows = (pipeline.len().min(8) + pipeline_recent.len().min(3)).max(1);
+    let pipe_y = y;
+    let pipe_h = s(42.0 + pipe_rows as f32 * 20.0 + 13.0);
+    y += pipe_h + 12.0;
     let h = s(y) as u32;
 
     let mut pm = new_pixmap(w, h);
@@ -6252,6 +6261,59 @@ fn render_jobs(spec: &Value) -> Pixmap {
         false,
         &pal.mute,
     );
+    // Pipeline timing — số liệu thật từ Metrics (xem jobs_spec):
+    // TB/P95/gần nhất từng chặng + breakdown vài lệnh gần nhất.
+    panel_aurora(&mut pm, pad, s(pipe_y), full, pipe_h, s(12.0), None);
+    draw_text(&mut pm, &fonts, "PIPELINE — NHẬN → ROUTE → HANDLER → VẼ → GỬI", pad + s(15.0), s(pipe_y + 25.0), s(10.0), true, &tc.accent);
+    if pipeline.is_empty() {
+        let yy = pipe_y + 49.0;
+        draw_text(&mut pm, &fonts, "Chưa có dữ liệu timing — chạy vài lệnh rồi xem lại", pad + s(16.0), s(yy), s(9.5), true, &pal.ink);
+    } else {
+        let mut row = 0usize;
+        for item in pipeline.iter().take(8) {
+            let yy = pipe_y + 49.0 + row as f32 * 20.0;
+            if row > 0 {
+                hline(&mut pm, pad + s(14.0), w as f32 - pad - s(14.0), s(yy - 8.0));
+            }
+            let label = match get_str(item, "stage").unwrap_or("") {
+                "recv" => "Nhận tin",
+                "queue" => "Chờ queue",
+                "route" => "Route",
+                "handler" => "Handler",
+                "render" => "Vẽ Canvas",
+                "upload" => "Upload",
+                "send" => "Gửi",
+                "total" => "Tổng",
+                other => other,
+            };
+            draw_text_max(&mut pm, &fonts, label, pad + s(16.0), s(yy), full * 0.28, s(9.0), true, &pal.ink);
+            let nums = format!(
+                "TB {:.0} ms · P95 {:.0} ms · gần nhất {:.0} ms ({} mẫu)",
+                opt_f64(Some(item), "avgMs").unwrap_or(0.0),
+                opt_f64(Some(item), "p95Ms").unwrap_or(0.0),
+                opt_f64(Some(item), "lastMs").unwrap_or(0.0),
+                get_i64(item, "count", 0)
+            );
+            draw_text_right_max(&mut pm, &fonts, &nums, w as f32 - pad - s(16.0), s(yy), full * 0.68, s(9.0), false, &tc.accent);
+            row += 1;
+        }
+        for item in pipeline_recent.iter().take(3) {
+            let yy = pipe_y + 49.0 + row as f32 * 20.0;
+            if row > 0 {
+                hline(&mut pm, pad + s(14.0), w as f32 - pad - s(14.0), s(yy - 8.0));
+            }
+            let line = format!(
+                "/{}: tổng {} ms · vẽ {} · gửi {} · chờ {}",
+                get_str(item, "command").unwrap_or(""),
+                get_i64(item, "totalMs", 0),
+                get_i64(item, "renderMs", 0),
+                get_i64(item, "sendMs", 0),
+                get_i64(item, "queueMs", 0)
+            );
+            draw_text_max(&mut pm, &fonts, &line, pad + s(16.0), s(yy), full - s(32.0), s(9.0), false, &pal.mute);
+            row += 1;
+        }
+    }
     mon_footer(&mut pm, &fonts, s(y - 34.0), "JOHNTRAN  ·  SPEED ENGINE  ·  QUEUE SNAPSHOT");
     pm
 }
@@ -9182,7 +9244,7 @@ mod tests {
     }
 
     #[test]
-    fn jobs_empty_renders_750x663() {
+    fn jobs_empty_renders_750x750() {
         let spec = json!({
             "type": "jobs",
             "global": {"name": "global", "active": 0, "pending": 0, "concurrency": 4, "maxPending": 20},
@@ -9194,7 +9256,34 @@ mod tests {
             "uptime": "123 phút"
         });
         let png = dispatch(&spec).expect("jobs");
-        assert_eq!(png_size(&png), (750, 663));
+        // 663 cũ + panel pipeline rỗng (1 dòng "Chưa có dữ liệu"):
+        // 42 + 1*20 + 13 = 75, cộng khoảng cách 12 → 750.
+        assert_eq!(png_size(&png), (750, 750));
+    }
+
+    #[test]
+    fn jobs_with_pipeline_renders_taller() {
+        let spec = json!({
+            "type": "jobs",
+            "global": {"name": "global", "active": 0, "pending": 0, "concurrency": 4, "maxPending": 20},
+            "lanes": [],
+            "workers": [],
+            "caches": [],
+            "media": {"localFiles": 0, "hitRate": 0.0, "uploads": 0, "r2Configured": false},
+            "memory": {"rssMb": 120.5, "heapMb": 80.2},
+            "uptime": "123 phút",
+            "pipeline": [
+                {"stage": "recv", "avgMs": 12.0, "p95Ms": 40.0, "lastMs": 8.0, "count": 10},
+                {"stage": "total", "avgMs": 871.0, "p95Ms": 1500.0, "lastMs": 900.0, "count": 10}
+            ],
+            "pipelineRecent": [
+                {"command": "menu", "recvMs": 12, "queueMs": 1, "routeMs": 8, "handlerMs": 210, "renderMs": 180, "uploadMs": 0, "sendMs": 640, "totalMs": 871}
+            ]
+        });
+        let png = dispatch(&spec).expect("jobs pipeline");
+        // 663 cũ + panel pipeline 3 dòng (2 chặng + 1 lệnh gần nhất):
+        // 42 + 3*20 + 13 = 115, cộng khoảng cách 12 → 790.
+        assert_eq!(png_size(&png), (750, 790));
     }
 
     #[test]

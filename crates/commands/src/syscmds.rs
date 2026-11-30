@@ -153,7 +153,16 @@ pub(crate) async fn render_png_temp(
 ) -> Result<PathBuf, String> {
     let prefix = prefix.to_string();
     let thread_id = thread_id.to_string();
-    tokio::task::spawn_blocking(move || {
+    // Đo thời gian vẽ (xem `metrics::note_render_ms`): wall time để
+    // có file thẻ, gồm cả cache hit (≈ 0ms). Đường vẽ chính của các
+    // lệnh hệ thống (/menu, /jobs, /stats, /topchat, ...).
+    let kind = spec
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let render_started = std::time::Instant::now();
+    let out = tokio::task::spawn_blocking(move || {
         let kind = spec.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let cache_key = if is_cacheable_card_type(kind) {
             serde_json::to_string(&spec).ok()
@@ -185,7 +194,9 @@ pub(crate) async fn render_png_temp(
         write_png_temp(&prefix, &thread_id, &jpg)
     })
     .await
-    .map_err(|e| format!("render task lỗi: {e}"))?
+    .map_err(|e| format!("render task lỗi: {e}"))?;
+    crate::metrics::note_render_ms(&kind, render_started.elapsed().as_millis() as u64);
+    out
 }
 
 fn str_field(v: &Value, keys: &[&str]) -> String {
@@ -1424,6 +1435,23 @@ pub struct JobsSnapshot {
     pub memory_rss_mb: f64,
     pub memory_heap_mb: f64,
     pub uptime_minutes: u64,
+    /// Breakdown pipeline thật (TB/P95/gần nhất từng chặng) — số liệu
+    /// từ `Metrics::pipeline_stats`, rỗng khi chưa có lệnh nào chạy
+    /// xong (lúc đó `/jobs` in "Chưa có dữ liệu timing").
+    pub pipeline: Vec<crate::metrics::PipelineStageStat>,
+    /// Breakdown đầy đủ của vài lệnh gần nhất (mới nhất trước).
+    pub pipeline_recent: Vec<crate::metrics::PipelineSample>,
+}
+
+impl JobsSnapshot {
+    /// Gắn số liệu pipeline thật vào snapshot (router gọi sau
+    /// `build_jobs_snapshot_with` — không đổi chữ ký builder cũ để
+    /// các caller khác (test, đường gọi trực tiếp) không vỡ).
+    pub fn with_pipeline(mut self, stats: crate::metrics::PipelineStats) -> Self {
+        self.pipeline = stats.stages;
+        self.pipeline_recent = stats.recent;
+        self
+    }
 }
 
 /// Dựng `JobsSnapshot` khi gọi trực tiếp ngoài router.
@@ -1482,6 +1510,10 @@ pub fn build_jobs_snapshot_with(
         memory_rss_mb,
         memory_heap_mb,
         uptime_minutes,
+        // Số liệu pipeline gắn sau qua `with_pipeline` (router) —
+        // builder này giữ chữ ký cũ, mặc định rỗng.
+        pipeline: Vec::new(),
+        pipeline_recent: Vec::new(),
     }
 }
 
@@ -1588,6 +1620,46 @@ pub fn build_jobs_text(s: &JobsSnapshot) -> String {
         }
     ));
     lines.push(String::new());
+    // Breakdown pipeline thật (nhận → queue → route → handler → vẽ →
+    // gửi): TB/P95/gần nhất từng chặng + vài lệnh gần nhất. Rỗng thì
+    // in đúng dòng "Chưa có dữ liệu" như JS khi chưa có số liệu.
+    lines.push("⏱️ PIPELINE (NHẬN → ROUTE → HANDLER → VẼ → GỬI)".to_string());
+    if s.pipeline.is_empty() {
+        lines.push("• Chưa có dữ liệu timing — chạy vài lệnh rồi xem lại.".to_string());
+    } else {
+        for st in &s.pipeline {
+            let label = match st.stage {
+                "recv" => "Nhận tin",
+                "queue" => "Chờ queue",
+                "route" => "Route",
+                "handler" => "Handler",
+                "render" => "Vẽ Canvas",
+                "upload" => "Upload",
+                "send" => "Gửi",
+                "total" => "Tổng",
+                other => other,
+            };
+            lines.push(format!(
+                "• {}: TB {:.1} ms · P95 {:.1} ms · gần nhất {:.1} ms ({} mẫu)",
+                label, st.avg_ms, st.p95_ms, st.last_ms, st.count
+            ));
+        }
+        for r in &s.pipeline_recent {
+            let t = &r.timing;
+            lines.push(format!(
+                "  ↳ /{}: nhận {} · chờ {} · route {} · handler {} · vẽ {} · gửi {} · tổng {} ms",
+                r.command,
+                t.recv_ms,
+                t.queue_ms,
+                t.route_ms,
+                t.handler_ms,
+                t.render_ms,
+                t.send_ms,
+                t.total_ms
+            ));
+        }
+    }
+    lines.push(String::new());
     lines.push(format!(
         "🧠 RAM: {:.1} MB · Heap: {:.1} MB",
         s.memory_rss_mb, s.memory_heap_mb
@@ -1646,6 +1718,24 @@ pub fn jobs_spec(s: &JobsSnapshot) -> Value {
         },
         "memory": { "rssMb": s.memory_rss_mb, "heapMb": s.memory_heap_mb },
         "uptime": format!("{} phút", s.uptime_minutes),
+        "pipeline": s.pipeline.iter().map(|st| json!({
+            "stage": st.stage,
+            "avgMs": st.avg_ms,
+            "p95Ms": st.p95_ms,
+            "lastMs": st.last_ms,
+            "count": st.count,
+        })).collect::<Vec<_>>(),
+        "pipelineRecent": s.pipeline_recent.iter().map(|r| json!({
+            "command": r.command,
+            "recvMs": r.timing.recv_ms,
+            "queueMs": r.timing.queue_ms,
+            "routeMs": r.timing.route_ms,
+            "handlerMs": r.timing.handler_ms,
+            "renderMs": r.timing.render_ms,
+            "uploadMs": r.timing.upload_ms,
+            "sendMs": r.timing.send_ms,
+            "totalMs": r.timing.total_ms,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -2621,6 +2711,57 @@ mod tests {
         assert!(text.contains("Chưa có tác vụ nào được đưa vào queue."));
         assert!(text.contains("Worker chưa được khởi tạo."));
         assert!(text.contains("R2 local-only"));
+        // Chưa có lệnh nào chạy xong → pipeline rỗng, in đúng dòng
+        // "Chưa có dữ liệu" thay vì số 0 giả.
+        assert!(text.contains("Chưa có dữ liệu timing"));
+    }
+
+    #[test]
+    fn jobs_text_va_spec_hien_pipeline_that() {
+        let stats = crate::metrics::PipelineStats {
+            stages: vec![
+                crate::metrics::PipelineStageStat {
+                    stage: "handler",
+                    avg_ms: 210.0,
+                    p95_ms: 300.0,
+                    last_ms: 250.0,
+                    count: 2,
+                },
+                crate::metrics::PipelineStageStat {
+                    stage: "total",
+                    avg_ms: 871.0,
+                    p95_ms: 1000.0,
+                    last_ms: 900.0,
+                    count: 2,
+                },
+            ],
+            recent: vec![crate::metrics::PipelineSample {
+                command: "menu".to_string(),
+                timing: crate::metrics::PipelineTiming {
+                    recv_ms: 12,
+                    queue_ms: 1,
+                    route_ms: 8,
+                    handler_ms: 210,
+                    render_ms: 180,
+                    upload_ms: 0,
+                    send_ms: 640,
+                    total_ms: 871,
+                },
+            }],
+        };
+        let snap = JobsSnapshot::default().with_pipeline(stats);
+        let text = build_jobs_text(&snap);
+        assert!(text.contains("⏱️ PIPELINE"));
+        assert!(text.contains("Handler: TB 210.0 ms · P95 300.0 ms"));
+        assert!(text.contains("/menu: nhận 12 · chờ 1 · route 8 · handler 210 · vẽ 180 · gửi 640 · tổng 871 ms"));
+        let spec = jobs_spec(&snap);
+        let pipeline = spec.get("pipeline").expect("jobs_spec phải có pipeline");
+        assert_eq!(pipeline.as_array().unwrap().len(), 2);
+        assert_eq!(pipeline[0].get("stage").unwrap(), "handler");
+        let recent = spec.get("pipelineRecent").expect("jobs_spec phải có pipelineRecent");
+        assert_eq!(recent.as_array().unwrap().len(), 1);
+        assert_eq!(recent[0].get("command").unwrap(), "menu");
+        assert_eq!(recent[0].get("totalMs").unwrap(), 871);
     }
 
     #[test]

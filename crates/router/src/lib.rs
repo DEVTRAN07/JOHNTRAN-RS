@@ -283,6 +283,29 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
 /// giờ để worker nhóm được giải phóng.
 const PLAIN_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Breakdown thời gian 1 lần dispatch, router trả ra cho listen.rs
+/// qua slot `Arc<std::sync::Mutex<Option<DispatchTiming>>>` (xem
+/// `handle_command_timed`): listen cần route/handler/render để ghép
+/// với queue/gửi thành 1 dòng `[timing]` + 1 mẫu pipeline sau khi
+/// gửi xong. Điền bởi 2 guard drop theo đúng thứ tự ngược khai báo
+/// trong `handle_command_inner`: `HandlerTimer` (khai sau) drop
+/// trước, ghi `handler_ms`; `DispatchTimer` drop sau, đọc lại rồi
+/// ghi bản đầy đủ (route/total/render). Đường return sớm trước khi
+/// `HandlerTimer` được tạo (chốt bot/spam/cooldown) thì
+/// `handler_ms`/`render_ms` = 0 — đúng bản chất "handler chưa chạy".
+/// Đơn vị ms nguyên.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DispatchTiming {
+    /// Cổng vào: config + store + chốt bot + spam + cooldown.
+    pub route_ms: u64,
+    /// Chỉ phần chạy handler (từ `match cmd`).
+    pub handler_ms: u64,
+    /// Tổng thời gian vẽ Canvas trong lệnh (đã gồm trong handler_ms).
+    pub render_ms: u64,
+    /// Tổng dispatch (từ lúc vào router tới lúc có Reply).
+    pub total_ms: u64,
+}
+
 /// Đo thời gian dispatch theo khâu, chỉ in khi tổng > ngưỡng (text 1s,
 /// card 2s — xem SLOW_TEXT_MS/SLOW_CARD_MS). Dùng Drop nên mọi đường
 /// `return` sớm trong handle_command đều vẫn log được (ghi tên
@@ -306,6 +329,9 @@ struct DispatchTimer {
     /// true khi handler trả thẻ Canvas (đánh dấu qua `mark_card()`) —
     /// ngưỡng log chậm là `SLOW_CARD_MS` (2s) thay vì `SLOW_TEXT_MS` (1s).
     card: bool,
+    /// Slot trả breakdown về cho listen.rs (chỉ timer của
+    /// `handle_command_inner` mới gắn — các timer khác để None).
+    finish: Option<std::sync::Arc<std::sync::Mutex<Option<DispatchTiming>>>>,
 }
 
 impl DispatchTimer {
@@ -324,7 +350,19 @@ impl DispatchTimer {
             gate_ms: None,
             stages: Vec::new(),
             card: false,
+            finish: None,
         }
+    }
+
+    /// Gắn slot trả breakdown về cho listen.rs (chỉ timer của
+    /// `handle_command_inner` gọi — các timer khác không gắn nên
+    /// drop không làm gì thêm). Slot là `std::sync::Mutex` (sync)
+    /// vì `drop()` không await được.
+    fn set_finish_slot(
+        &mut self,
+        slot: std::sync::Arc<std::sync::Mutex<Option<DispatchTiming>>>,
+    ) {
+        self.finish = Some(slot);
     }
 
     /// Đánh dấu handler trả thẻ Canvas — ngưỡng log chậm là `SLOW_CARD_MS`
@@ -348,6 +386,21 @@ impl DispatchTimer {
 impl Drop for DispatchTimer {
     fn drop(&mut self) {
         let total = self.started.elapsed().as_millis();
+        // Trả breakdown về cho listen.rs (nếu có slot): `HandlerTimer`
+        // drop trước (khai sau) nên `handler_ms` đã nằm trong slot.
+        // `render_ms` đọc từ đồng hồ render task-local — drop chạy
+        // trong đúng task lệnh nên scope vẫn còn hiệu lực.
+        if let Some(slot) = &self.finish {
+            if let Ok(mut guard) = slot.lock() {
+                let handler_ms = guard.as_ref().map(|t| t.handler_ms).unwrap_or(0);
+                *guard = Some(DispatchTiming {
+                    route_ms: self.gate_ms.map(|v| v as u64).unwrap_or(0),
+                    handler_ms,
+                    render_ms: commands::metrics::render_clock_ms(),
+                    total_ms: total as u64,
+                });
+            }
+        }
         let slow_ms = if self.card { SLOW_CARD_MS } else { SLOW_TEXT_MS };
         if total > slow_ms {
             // Giữ nguyên token cũ (`/cmd`, `nhóm <id>`, `tổng Nms`,
@@ -395,6 +448,10 @@ impl Drop for DispatchTimer {
 struct HandlerTimer<'a> {
     name: &'a str,
     started: Instant,
+    /// Slot trả `handler_ms` về cho listen.rs qua `DispatchTimer`
+    /// (xem `DispatchTiming`): chỉ timer của `handle_command_inner`
+    /// mới gắn; không gắn thì drop chỉ ghi aggregate như cũ.
+    finish: Option<std::sync::Arc<std::sync::Mutex<Option<DispatchTiming>>>>,
 }
 
 impl<'a> HandlerTimer<'a> {
@@ -402,16 +459,30 @@ impl<'a> HandlerTimer<'a> {
         Self {
             name,
             started: Instant::now(),
+            finish: None,
         }
+    }
+
+    /// Gắn slot trả `handler_ms` (xem `DispatchTimer::set_finish_slot`).
+    fn set_finish_slot(
+        &mut self,
+        slot: std::sync::Arc<std::sync::Mutex<Option<DispatchTiming>>>,
+    ) {
+        self.finish = Some(slot);
     }
 }
 
 impl Drop for HandlerTimer<'_> {
     fn drop(&mut self) {
-        commands::metrics::shared_metrics().record_handler_latency(
-            self.name,
-            self.started.elapsed().as_secs_f64() * 1000.0,
-        );
+        let ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        commands::metrics::shared_metrics().record_handler_latency(self.name, ms);
+        if let Some(slot) = &self.finish {
+            if let Ok(mut guard) = slot.lock() {
+                let mut timing = guard.take().unwrap_or_default();
+                timing.handler_ms = ms as u64;
+                *guard = Some(timing);
+            }
+        }
     }
 }
 
@@ -937,12 +1008,48 @@ impl Router {
         text: &str,
         event_fields: &commands::EventFields,
     ) -> Reply {
-        let mut inner = Box::pin(self.handle_command_inner(
+        // Slot bỏ đi: caller không cần breakdown (vd test) — vẫn đo
+        // như thường nhưng không ai đọc.
+        self.handle_command_timed(
             thread_id,
             is_group,
             uid_from,
             text,
             event_fields,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+        )
+        .await
+    }
+
+    /// Như `handle_command` nhưng trả breakdown dispatch qua
+    /// `timing_out` (listen.rs tạo 1 slot mỗi lệnh, đọc sau khi task
+    /// handler xong để ghép dòng `[timing]` + mẫu pipeline).
+    /// Không đổi reply/behavior — chỉ thêm đo lường:
+    /// - Đồng hồ render task-local (`RENDER_CLOCK_MS`) bọc toàn bộ
+    ///   inner future (kể cả 2 lần timeout 2s/23s) để mọi helper
+    ///   render cộng dồn vào `render_ms` của đúng lệnh này.
+    /// - Slot `timing_out` được đưa xuống `handle_command_inner`
+    ///   để 2 guard `DispatchTimer`/`HandlerTimer` điền lúc drop.
+    pub async fn handle_command_timed(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        text: &str,
+        event_fields: &commands::EventFields,
+        timing_out: std::sync::Arc<std::sync::Mutex<Option<DispatchTiming>>>,
+    ) -> Reply {
+        let render_acc = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut inner = Box::pin(commands::metrics::RENDER_CLOCK_MS.scope(
+            render_acc,
+            self.handle_command_inner(
+                thread_id,
+                is_group,
+                uid_from,
+                text,
+                event_fields,
+                Some(timing_out),
+            ),
         ));
         match tokio::time::timeout(Duration::from_secs(2), inner.as_mut()).await {
             Ok(reply) => return reply,
@@ -969,6 +1076,7 @@ impl Router {
         uid_from: &str,
         text: &str,
         event_fields: &commands::EventFields,
+        timing_slot: Option<std::sync::Arc<std::sync::Mutex<Option<DispatchTiming>>>>,
     ) -> Reply {
         // Config đang có hiệu lực (bản /reloadconfig nếu có).
         let cfg = self.effective_config().await;
@@ -1006,6 +1114,11 @@ impl Router {
             slow_group,
             commands::syscmds::log_snippet(text),
         );
+        // Trả breakdown về cho listen.rs (dòng `[timing]` + mẫu
+        // pipeline): gắn slot để guard drop điền route/total/render.
+        if let Some(slot) = &timing_slot {
+            timer.set_finish_slot(slot.clone());
+        }
 
 
         // Chốt bật/tắt bot (JS: nhóm mặc định TẮT — bot_enabled=false).
@@ -1141,7 +1254,11 @@ impl Router {
 
         // Đo thời gian chỉ phần chạy lệnh (xem `HandlerTimer`): từ đây
         // trở đi mới là handler thật, các khâu cổng vào đã xong.
-        let _handler_timer = HandlerTimer::new(&cmd);
+        // Gắn slot như `DispatchTimer` để drop điền `handler_ms`.
+        let mut _handler_timer = HandlerTimer::new(&cmd);
+        if let Some(slot) = &timing_slot {
+            _handler_timer.set_finish_slot(slot.clone());
+        }
 
         match cmd.as_str() {
             "menu" | "help" => {
@@ -1957,7 +2074,11 @@ impl Router {
                     vec![handler_pool],
                     metrics.cache_stats(),
                     commands::syscmds::MediaCacheStat::default(),
-                );
+                )
+                // Breakdown pipeline thật (nhận/queue/route/handler/
+                // vẽ/gửi — TB/P95/gần nhất từng chặng + vài lệnh gần
+                // nhất), thay cho "chưa có số liệu" trước đây.
+                .with_pipeline(metrics.pipeline_stats());
                 cmd_reply_to_reply(commands::syscmds::run_jobs(&ctx, &snapshot).await)
             }
             // /admin quản lý danh sách admin/support (plugins/commands/admin.js).
@@ -2640,9 +2761,20 @@ impl Router {
         // Render thẻ now-playing trên thread blocking (decode ảnh nền +
         // resize + encode PNG là việc CPU nặng): render đồng bộ ở đây
         // sẽ chặn thread async, làm chậm mọi lệnh khác đang chờ.
+        // Đo thời gian vẽ (xem `note_render_ms`).
         let spec_for_render = spec.clone();
+        let render_kind = spec
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let render_started = Instant::now();
         let rendered =
             tokio::task::spawn_blocking(move || canvas::render_jpeg(&spec_for_render)).await;
+        commands::metrics::note_render_ms(
+            &render_kind,
+            render_started.elapsed().as_millis() as u64,
+        );
         match rendered {
             Ok(Ok(jpg)) => {
                 let path = std::env::temp_dir().join(format!(
@@ -2993,7 +3125,13 @@ impl Router {
         let caption = format!("{header}🎉 Chúc mừng bạn đã lên level {new_level}!");
         let mentions = vec![mention];
         let spec = Self::rank_levelup_spec(new_level, new_xp);
-        match canvas::render_png(&spec) {
+        // Thẻ level-up gửi ở task nền (không nằm trong task lệnh nên
+        // đồng hồ render không cộng vào lệnh nào — chỉ ghi aggregate
+        // theo loại thẻ, xem `note_render_ms`).
+        let render_started = Instant::now();
+        let rendered_png = canvas::render_png(&spec);
+        commands::metrics::note_render_ms("vip", render_started.elapsed().as_millis() as u64);
+        match rendered_png {
             Ok(png) => {
                 let path = std::env::temp_dir().join(format!(
                     "rank-levelup-{thread_id}-{}.png",
@@ -3380,6 +3518,9 @@ impl Router {
     /// đồng bộ (vài trăm ms với canvas 1280px), giữ trên executor sẽ làm
     /// chậm mọi task khác trên cùng worker thread. Trả đường dẫn file tạm;
     /// caller giữ nguyên câu fallback khi Err.
+    /// Đo thời gian vẽ (xem `note_render_ms`): wall time để có file
+    /// thẻ, gồm cả cache hit (≈ 0ms — đúng bản chất "lệnh không phải
+    /// trả chi phí vẽ"). Ghi cả khi lỗi (mẫu lỗi vẫn là thời gian thật).
     async fn render_jpeg_to_temp(
         file_name: String,
         spec: serde_json::Value,
@@ -3387,7 +3528,13 @@ impl Router {
         static CACHE: std::sync::OnceLock<
             std::sync::Mutex<HashMap<String, (Instant, Vec<u8>)>>,
         > = std::sync::OnceLock::new();
-        tokio::task::spawn_blocking(move || {
+        let kind = spec
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let render_started = Instant::now();
+        let out = tokio::task::spawn_blocking(move || {
             let kind = spec.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let cacheable = matches!(
                 kind,
@@ -3437,7 +3584,9 @@ impl Router {
             Ok(path)
         })
         .await
-        .map_err(|e| format!("render task lỗi: {e}"))?
+        .map_err(|e| format!("render task lỗi: {e}"))?;
+        commands::metrics::note_render_ms(&kind, render_started.elapsed().as_millis() as u64);
+        out
     }
 
     /// Render thẻ GIF động + ghi file tạm trên blocking pool (như
@@ -3445,19 +3594,28 @@ impl Router {
     /// vẽ khung Aurora lên từng frame + encode lại (đồng bộ, nặng) nên
     /// phải chạy trên blocking pool. Trả đường dẫn file tạm; caller giữ
     /// nguyên câu fallback khi Err.
+    /// Đo thời gian vẽ như `render_jpeg_to_temp` (xem `note_render_ms`).
     async fn render_gif_to_temp(
         file_name: String,
         spec: serde_json::Value,
         gif_path: PathBuf,
     ) -> Result<PathBuf, String> {
-        tokio::task::spawn_blocking(move || {
+        let kind = spec
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let render_started = Instant::now();
+        let out = tokio::task::spawn_blocking(move || {
             let gif = canvas::render_media_gif(&spec, &gif_path)?;
             let path = std::env::temp_dir().join(file_name);
             std::fs::write(&path, &gif).map_err(|e| e.to_string())?;
             Ok(path)
         })
         .await
-        .map_err(|e| format!("render task lỗi: {e}"))?
+        .map_err(|e| format!("render task lỗi: {e}"))?;
+        commands::metrics::note_render_ms(&kind, render_started.elapsed().as_millis() as u64);
+        out
     }
 
     /// Lấy `MusicEngine` ra khỏi Mutex để chạy await mạng mà KHÔNG giữ khóa.
@@ -3591,9 +3749,20 @@ impl Router {
         });
         // Render lưới trên thread blocking (như thẻ now-playing): render
         // đồng bộ ở đây chặn thread async, làm chậm mọi lệnh khác.
+        // Đo thời gian vẽ (xem `note_render_ms`).
         let spec_for_render = spec.clone();
+        let render_kind = spec
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let render_started = Instant::now();
         let rendered =
             tokio::task::spawn_blocking(move || canvas::render_jpeg(&spec_for_render)).await;
+        commands::metrics::note_render_ms(
+            &render_kind,
+            render_started.elapsed().as_millis() as u64,
+        );
         match rendered {
             Ok(Ok(jpg)) => {
                 let ts = SystemTime::now()
@@ -4096,7 +4265,19 @@ impl Router {
             &avatar_path,
             "goodbye",
         );
-        match canvas::render_jpeg(&spec) {
+        // Đo thời gian vẽ (xem `note_render_ms`).
+        let render_kind = spec
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let render_started = Instant::now();
+        let rendered_jpeg = canvas::render_jpeg(&spec);
+        commands::metrics::note_render_ms(
+            &render_kind,
+            render_started.elapsed().as_millis() as u64,
+        );
+        match rendered_jpeg {
             Ok(jpg) => {
                 let path = std::env::temp_dir().join(format!(
                     "welcome-goodbye-{thread_id}-{}.jpg",
@@ -6914,9 +7095,20 @@ async fn send_autosend_gif(
         // Render trên blocking pool (không chặn executor async). Giữ đúng
         // 2 nhánh fallback cũ: ghi file lỗi → câu lỗi; vẽ lỗi → bảng
         // text quyền QTV.
+        // Đo thời gian vẽ (xem `note_render_ms`).
+        let render_kind = spec
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let render_started = Instant::now();
         let rendered = tokio::task::spawn_blocking(move || canvas::render_jpeg(&spec))
             .await
             .map_err(|e| format!("render task lỗi: {e}"));
+        commands::metrics::note_render_ms(
+            &render_kind,
+            render_started.elapsed().as_millis() as u64,
+        );
         match rendered {
             Ok(Ok(jpg)) => {
                 let path = std::env::temp_dir().join(format!(
@@ -8643,6 +8835,34 @@ mod tests {
                 .handle_command("g1", true, "admin1", "/bot status", &fields)
                 .await
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handle_command_timed_dien_slot_timing() {
+        let dir = std::env::temp_dir().join(format!(
+            "router-timed-cmd-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        let router = Router::new(cfg, store);
+        let fields = commands::EventFields::default();
+        let slot: Arc<std::sync::Mutex<Option<DispatchTiming>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let r = router
+            .handle_command_timed("g1", true, "admin1", "/bot on", &fields, Arc::clone(&slot))
+            .await;
+        assert!(matches!(r, Reply::Text(_)));
+        let t = slot.lock().unwrap().take().expect("slot phải được điền");
+        // Bất biến cấu trúc: tổng >= handler >= render, route <= tổng.
+        // (ms nguyên nên lệnh text nhanh có thể về 0 — không assert > 0.)
+        assert!(t.total_ms >= t.handler_ms);
+        assert!(t.handler_ms >= t.render_ms);
+        assert!(t.route_ms <= t.total_ms);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

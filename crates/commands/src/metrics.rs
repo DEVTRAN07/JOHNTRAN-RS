@@ -103,6 +103,11 @@
 //!   dựng lane listener + pool handler-slots; queue counts được cập nhật
 //!   ngay lúc enqueue/dequeue, slot dùng RAII để tự giảm khi task kết thúc.
 //!   Cache đọc từ `cache_stats()`; media và thống kê từng job chưa có.
+//!   Breakdown pipeline từng lệnh (nhận/queue/route/handler/vẽ/gửi)
+//!   được đo riêng: router ghi route/handler/vẽ qua `DispatchTimer` +
+//!   `HandlerTimer` + `note_render_ms`, listen.rs ghép với queue/gửi
+//!   rồi ghi 1 mẫu qua `record_pipeline`; `/jobs` đọc tổng hợp qua
+//!   `pipeline_stats()` (xem `PipelineTiming`).
 //! - Các mục còn lại của `/stats` cũng đã có nguồn thật (không còn
 //!   hardcode rỗng trong `build_stats_snapshot`):
 //!   `record_handler_latency` — router (`HandlerTimer` trước
@@ -157,10 +162,111 @@ pub fn shared_metrics() -> &'static Metrics {
 const MAX_SAMPLES_PER_COMMAND: usize = 200;
 /// Số mẫu độ trễ giữ lại cho toàn bộ lệnh.
 const MAX_GLOBAL_SAMPLES: usize = 1000;
+/// Số breakdown pipeline đầy đủ giữ lại cho `/jobs` (lệnh gần nhất).
+const MAX_PIPELINE_RECENT: usize = 50;
 /// Số lệnh tối đa trong bảng top của `/stats`.
 const TOP_COMMANDS_LIMIT: usize = 10;
 /// Số mẫu độ trễ vòng lặp giữ lại (sampler 100ms -> ~60 giây gần nhất).
 const MAX_EVENT_LOOP_SAMPLES: usize = 600;
+
+/// Breakdown thời gian 1 lần chạy lệnh, theo 6 chặng pipeline
+/// (đơn vị ms nguyên — đủ chính xác cho log/aggregate, không cần
+/// float). Các chặng lồng nhau: `render_ms` đã gồm trong
+/// `handler_ms`; `route_ms + handler_ms + send_ms + queue_ms`
+/// ≈ `total_ms` (chênh lệch là thời gian chờ ACK/tag...).
+/// `upload_ms = 0` khi không đo tách được: upload file + POST send
+/// nằm chung trong 1 call upstream `send_message_options` (Zalo-RS)
+/// nên `send_ms` đã gồm cả upload (xem ghi chú ở
+/// `zalo::client::send_attachment_with_caption_track`); chỉ đường
+/// voice mới có upload tách riêng (`uploadVoice` rồi `sendVoice`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PipelineTiming {
+    /// Tuổi tin lúc bot nhận (`now - data.ts`, 0 = không rõ).
+    pub recv_ms: u64,
+    /// Chờ trong hàng đợi worker nhóm (dequeued - received).
+    pub queue_ms: u64,
+    /// Route/dispatch trong router: cổng vào (config + store +
+    /// chốt bot + spam + cooldown) — `DispatchTimer::gate_ms`.
+    pub route_ms: u64,
+    /// Chỉ phần chạy handler (`HandlerTimer`, từ `match cmd`).
+    pub handler_ms: u64,
+    /// Tổng thời gian vẽ Canvas trong lệnh (cộng dồn qua
+    /// `RENDER_CLOCK_MS` — đã gồm trong handler_ms). Là wall time
+    /// để có file thẻ (cache hit ≈ 0ms — đúng bản chất "lệnh không
+    /// phải trả chi phí vẽ").
+    pub render_ms: u64,
+    /// Upload file tách riêng (chỉ voice; 0 = không tách được).
+    pub upload_ms: u64,
+    /// Gửi qua API Zalo (text: 1 POST; card/voice: gồm cả upload
+    /// trong cùng call upstream — trừ voice đã tách ở trên).
+    pub send_ms: u64,
+    /// Nhận tin → gửi xong (tổng toàn pipeline).
+    pub total_ms: u64,
+}
+
+/// Tổng hợp 1 chặng pipeline cho `/jobs`: TB/P95/gần nhất/số mẫu.
+/// Chặng chưa có mẫu thì vắng mặt trong danh sách — `/jobs` in
+/// "Chưa có dữ liệu" thay vì số 0 giả.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PipelineStageStat {
+    pub stage: &'static str,
+    pub avg_ms: f64,
+    pub p95_ms: f64,
+    pub last_ms: f64,
+    pub count: u64,
+}
+
+/// 1 breakdown đầy đủ của 1 lệnh gần nhất (cho `/jobs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineSample {
+    pub command: String,
+    pub timing: PipelineTiming,
+}
+
+/// Toàn bộ số liệu pipeline cho `/jobs`: tổng hợp từng chặng +
+/// breakdown đầy đủ của vài lệnh gần nhất (mới nhất ở cuối).
+#[derive(Debug, Clone, Default)]
+pub struct PipelineStats {
+    pub stages: Vec<PipelineStageStat>,
+    pub recent: Vec<PipelineSample>,
+}
+
+// Đồng hồ vẽ (render) của lệnh đang chạy — xem `note_render_ms`.
+// Task-local để không phải luồn accumulator qua mọi helper render:
+// `Router::handle_command_timed` đặt scope quanh toàn bộ
+// `handle_command_inner`, các helper render cộng dồn vào đây.
+// Ngoài scope (test, đường render không qua lệnh, task con spawn
+// riêng — tokio không kế thừa task-local qua `spawn`) thì
+// `try_with` lỗi và hàm ghi chú là no-op cho đồng hồ (aggregate
+// toàn cục vẫn ghi) — render đó không cộng vào `render_ms` của
+// lệnh cha, đã ghi rõ ở `note_render_ms`.
+tokio::task_local! {
+    pub static RENDER_CLOCK_MS: Arc<AtomicU64>;
+}
+
+/// Cộng thời gian vẽ (ms) vào đồng hồ render của lệnh đang chạy
+/// (nếu có scope — xem `RENDER_CLOCK_MS`) + ghi mẫu aggregate
+/// theo loại thẻ (`render_latencies`). Helper render gọi sau mỗi
+/// lần vẽ thật (kể cả cache hit — lúc đó ms ≈ 0, phản ánh đúng
+/// wall time lệnh phải trả). Ngoài scope lệnh thì chỉ ghi
+/// aggregate, không panic.
+pub fn note_render_ms(kind: &str, ms: u64) {
+    if ms > 0 {
+        let _ = RENDER_CLOCK_MS.try_with(|acc| {
+            acc.fetch_add(ms, Ordering::Relaxed);
+        });
+    }
+    shared_metrics().record_render_latency(kind, ms as f64);
+}
+
+/// Đọc tổng ms vẽ đã cộng dồn trong scope lệnh hiện tại (0 khi
+/// ngoài scope). `DispatchTimer::drop` gọi để điền `render_ms`
+/// vào `DispatchTiming` trước khi trả ra cho listen.rs.
+pub fn render_clock_ms() -> u64 {
+    RENDER_CLOCK_MS
+        .try_with(|acc| acc.load(Ordering::Relaxed))
+        .unwrap_or(0)
+}
 
 /// Tổng hợp độ trễ lệnh: trung bình + gần nhất + số mẫu.
 /// (`command_latency_ms` mà task yêu cầu: trung bình/cuối.)
@@ -201,6 +307,16 @@ struct MetricsInner {
     /// Mẫu độ trễ chỉ phần chạy lệnh, theo từng lệnh (khớp JS
     /// `commandExecutionLatencies` — `trackCommandExecutionLatency`).
     handler_latencies: HashMap<String, VecDeque<f64>>,
+    /// Mẫu thời gian vẽ Canvas theo loại thẻ ("menu", "jobs",
+    /// "stk-category", ...) — helper render ghi qua
+    /// `record_render_latency` (xem `note_render_ms`).
+    render_latencies: HashMap<String, VecDeque<f64>>,
+    /// Breakdown pipeline đầy đủ theo từng lệnh (mới nhất ở cuối,
+    /// cắt ở giới hạn) — nguồn cho tổng hợp từng chặng của `/jobs`.
+    pipeline_by_command: HashMap<String, VecDeque<PipelineTiming>>,
+    /// Breakdown đầy đủ của N lệnh gần nhất (mọi lệnh chung 1 deque,
+    /// mới nhất ở cuối) — `/jobs` hiện vài dòng gần nhất.
+    pipeline_recent: VecDeque<PipelineSample>,
     /// Mẫu độ trễ từng call API Zalo, theo tên method (khớp JS
     /// `zaloApiLatencies` — `trackZaloApiLatency`).
     api_calls: HashMap<String, VecDeque<f64>>,
@@ -238,6 +354,9 @@ impl MetricsInner {
             final_response_by_command: HashMap::new(),
             listener_stages: HashMap::new(),
             handler_latencies: HashMap::new(),
+            render_latencies: HashMap::new(),
+            pipeline_by_command: HashMap::new(),
+            pipeline_recent: VecDeque::new(),
             api_calls: HashMap::new(),
             sdk_phases: HashMap::new(),
             message_delivery_ages: VecDeque::new(),
@@ -510,6 +629,117 @@ impl Metrics {
         }
         let mut inner = self.inner.lock().unwrap();
         MetricsInner::push_stage_sample(&mut inner.handler_latencies, name, latency_ms);
+    }
+
+    /// Ghi nhận 1 lần vẽ Canvas (loại thẻ + ms) — helper render gọi
+    /// sau mỗi lần vẽ thật qua `note_render_ms`. Dùng cho tổng hợp
+    /// "vẽ theo loại thẻ" (hiện chưa có mặt riêng trên `/jobs`;
+    /// `render_ms` của từng lệnh đã nằm trong pipeline).
+    pub fn record_render_latency(&self, kind: &str, latency_ms: f64) {
+        if kind.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        MetricsInner::push_stage_sample(&mut inner.render_latencies, kind, latency_ms);
+    }
+
+    /// Ghi nhận 1 breakdown pipeline đầy đủ của 1 lần chạy lệnh
+    /// (listen.rs gọi sau khi `send_reply` xong — lúc đó mới đủ cả
+    /// 6 chặng: nhận/queue/route/handler/vẽ/gửi). 1 lần khóa Mutex,
+    /// không `await` bên trong — không nghẽn đường trả lời.
+    pub fn record_pipeline(&self, name: &str, timing: PipelineTiming) {
+        let name = if name.is_empty() { "unknown" } else { name };
+        let mut inner = self.inner.lock().unwrap();
+        let per = inner
+            .pipeline_by_command
+            .entry(name.to_string())
+            .or_default();
+        per.push_back(timing);
+        if per.len() > MAX_SAMPLES_PER_COMMAND {
+            per.pop_front();
+        }
+        inner.pipeline_recent.push_back(PipelineSample {
+            command: name.to_string(),
+            timing,
+        });
+        if inner.pipeline_recent.len() > MAX_PIPELINE_RECENT {
+            inner.pipeline_recent.pop_front();
+        }
+    }
+
+    /// Tổng hợp từng chặng pipeline cho `/jobs`: TB/P95/gần nhất/
+    /// số mẫu, theo đúng 6 chặng nhận → queue → route → handler →
+    /// vẽ → gửi (+ tổng). Chặng chưa có mẫu thì vắng mặt (không bịa
+    /// 0). `recv`/`upload` bỏ mẫu 0 (0 = "không rõ/không tách được",
+    /// không phải 0ms thật); các chặng còn lại tính mọi mẫu.
+    pub fn pipeline_stats(&self) -> PipelineStats {
+        let inner = self.inner.lock().unwrap();
+        let stage_of = |f: fn(&PipelineTiming) -> u64, skip_zero: bool| -> Vec<f64> {
+            inner
+                .pipeline_by_command
+                .values()
+                .flat_map(|samples| samples.iter().map(move |t| f(t) as f64))
+                .filter(|v| !skip_zero || *v > 0.0)
+                .collect()
+        };
+        let stat = |stage: &'static str,
+                    values: Vec<f64>,
+                    last_ms: f64|
+         -> Option<PipelineStageStat> {
+            if values.is_empty() {
+                return None;
+            }
+            let mut sorted = values.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = sorted.len() as f64;
+            let sum: f64 = sorted.iter().sum();
+            Some(PipelineStageStat {
+                stage,
+                avg_ms: sum / n,
+                p95_ms: percentile_sorted(&sorted, 95.0),
+                last_ms,
+                count: sorted.len() as u64,
+            })
+        };
+        // `last_ms` lấy từ mẫu mới nhất toàn cục (`pipeline_recent`,
+        // có thứ tự ghi) — không lấy từ `pipeline_by_command` vì
+        // duyệt HashMap không giữ thứ tự thời gian.
+        let last_of = |f: fn(&PipelineTiming) -> u64| -> f64 {
+            inner
+                .pipeline_recent
+                .back()
+                .map(|s| f(&s.timing) as f64)
+                .unwrap_or(0.0)
+        };
+        let stages = [
+            stat("recv", stage_of(|t| t.recv_ms, true), last_of(|t| t.recv_ms)),
+            stat("queue", stage_of(|t| t.queue_ms, false), last_of(|t| t.queue_ms)),
+            stat("route", stage_of(|t| t.route_ms, false), last_of(|t| t.route_ms)),
+            stat(
+                "handler",
+                stage_of(|t| t.handler_ms, false),
+                last_of(|t| t.handler_ms),
+            ),
+            stat(
+                "render",
+                stage_of(|t| t.render_ms, false),
+                last_of(|t| t.render_ms),
+            ),
+            stat(
+                "upload",
+                stage_of(|t| t.upload_ms, true),
+                last_of(|t| t.upload_ms),
+            ),
+            stat("send", stage_of(|t| t.send_ms, false), last_of(|t| t.send_ms)),
+            stat("total", stage_of(|t| t.total_ms, false), last_of(|t| t.total_ms)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        PipelineStats {
+            stages,
+            recent: inner.pipeline_recent.iter().rev().take(5).cloned().collect(),
+        }
     }
 
     /// Ghi nhận độ trễ 1 call API Zalo (`method` như `"sendMessage"`,
@@ -2214,5 +2444,80 @@ mod metrics_tests {
         assert_eq!(drained2.len(), 1);
         assert!(drained2[0].counts.is_empty());
         assert_eq!(drained2[0].history.as_ref().unwrap().pages, 2);
+    }
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+
+    fn timing(total_ms: u64, handler_ms: u64, render_ms: u64) -> PipelineTiming {
+        PipelineTiming {
+            recv_ms: 12,
+            queue_ms: 1,
+            route_ms: 8,
+            handler_ms,
+            render_ms,
+            upload_ms: 0,
+            send_ms: 640,
+            total_ms,
+        }
+    }
+
+    #[test]
+    fn pipeline_stats_aggregates_stages() {
+        let m = Metrics::new();
+        m.record_pipeline("menu", timing(871, 210, 180));
+        m.record_pipeline("menu", timing(1000, 300, 250));
+        let stats = m.pipeline_stats();
+        let stage = |name: &str| stats.stages.iter().find(|s| s.stage == name).copied();
+        let total = stage("total").expect("total phải có mẫu");
+        assert_eq!(total.count, 2);
+        assert!((total.avg_ms - 935.5).abs() < 0.01);
+        assert_eq!(total.last_ms, 1000.0);
+        let render = stage("render").expect("render phải có mẫu");
+        assert_eq!(render.count, 2);
+        assert!((render.avg_ms - 215.0).abs() < 0.01);
+        // upload = 0 ở cả 2 mẫu (card không tách được) → chặng vắng mặt,
+        // không bịa TB 0.
+        assert!(stage("upload").is_none());
+        // recent: mới nhất trước.
+        assert_eq!(stats.recent.len(), 2);
+        assert_eq!(stats.recent[0].command, "menu");
+        assert_eq!(stats.recent[0].timing.total_ms, 1000);
+        assert_eq!(stats.recent[1].timing.total_ms, 871);
+    }
+
+    #[test]
+    fn pipeline_stats_upload_only_when_measured() {
+        let m = Metrics::new();
+        let mut voice = timing(2000, 100, 0);
+        voice.upload_ms = 1500;
+        m.record_pipeline("voice", voice);
+        let stats = m.pipeline_stats();
+        let upload = stats
+            .stages
+            .iter()
+            .find(|s| s.stage == "upload")
+            .expect("upload phải có mẫu khi đo tách được");
+        assert_eq!(upload.count, 1);
+        assert_eq!(upload.avg_ms, 1500.0);
+    }
+
+    #[test]
+    fn pipeline_stats_empty_has_no_stages() {
+        let m = Metrics::new();
+        let stats = m.pipeline_stats();
+        assert!(stats.stages.is_empty());
+        assert!(stats.recent.is_empty());
+    }
+
+    #[test]
+    fn render_clock_zero_and_note_noop_outside_scope() {
+        // Ngoài scope lệnh: đồng hồ đọc 0, ghi chú không panic (test
+        // chạy ngoài task-local scope của handle_command_timed).
+        assert_eq!(render_clock_ms(), 0);
+        note_render_ms("menu", 5);
+        assert_eq!(render_clock_ms(), 0);
     }
 }

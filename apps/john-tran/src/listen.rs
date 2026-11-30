@@ -271,6 +271,12 @@ struct Job {
     /// cho log latency để hiện giờ VN của TIN NHẮN (không phải giờ
     /// nhận/xử lý xong). Đặt lúc tạo Job trong ingest.
     msg_ts_ms: u64,
+    /// Tuổi tin lúc bot nhận (`now_ms - msg_ts_ms`, ms) — chặng
+    /// "recv" của pipeline timing (Zalo gửi chậm vs bot xử lý chậm).
+    /// Tính 1 lần lúc tạo Job (ingest đã có `now_ms` + `msg_ts_ms`
+    /// sẵn); 0 = không rõ. `record_message_delivery_age` vẫn ghi
+    /// aggregate riêng như cũ.
+    delivery_age_ms: u64,
     received: Instant,
     /// Lúc worker nhóm lấy job ra khỏi hàng đợi — để tách ms chờ hàng
     /// đợi (queue_ms) khỏi ms chạy lệnh + gửi trong log latency.
@@ -560,14 +566,36 @@ fn reply_kind(reply: &Reply) -> &'static str {
     }
 }
 
+/// Gửi 1 Reply của router về đúng nhóm (dùng chung cho đường lệnh chạy
+/// trong task con và đường tin thường chạy nối tiếp trong worker).
+/// Trả về (gửi_ok, id đã gửi): id để hẹn tự thu hồi tin bot (tính năng
+/// nhánh) — dùng bản `_track` để lấy (msg_id, cli_msg_id).
+/// Mỗi lần gửi qua API Zalo chặn 30s (file đính kèm chặn 150s —
+/// xem ATTACH_SEND_TIMEOUT): kết nối Zalo treo thì task này
+/// vẫn thoát (báo lỗi) thay vì kẹt worker nhóm vô hạn.
+/// Đo 1 call API Zalo rồi ghi vào `Metrics` (cho `/stats`: mục
+/// "THỜI GIAN API ZALO" — khớp JS `trackZaloApiLatency` trong
+/// `core/message.js`). Bọc future của call rồi mới đưa vào
+/// `tokio::time::timeout` ở ngoài: đo đúng thời gian call, kể cả
+/// khi timeout cắt (mẫu đó ghi ~30s/150s, đúng bản chất "call chậm").
+/// `dispatch`: breakdown route/handler/render của lệnh này (router trả
+/// qua slot của `handle_command_timed`); `None` cho đường tin thường/
+/// báo bận (không có dispatch). Khi có dispatch và reply thật sự được
+/// gửi (không phải `Reply::None`), hàm ghi 1 dòng `[timing]` + 1 mẫu
+/// pipeline đầy đủ vào `Metrics` (cho `/jobs`) — xem cuối hàm.
 async fn send_reply(
     bot: &ZaloBot,
     panel: &panel::PanelState,
     router: &Router,
     job: &Job,
     reply: Reply,
+    dispatch: Option<router::DispatchTiming>,
 ) -> (bool, Option<(i64, i64)>) {
     let send_started = Instant::now();
+    // Upload tách riêng (chỉ đường voice mới có: `send_voice_file`
+    // upload rồi mới send; card đi chung 1 call upstream nên giữ 0 —
+    // xem `PipelineTiming::upload_ms`).
+    let mut send_upload_ms: u64 = 0;
     // Chữ riêng random màu (user chốt 08:41: random ở ALL text riêng —
     // port tập trung kiểu wrapApi của JS): mọi text đứng riêng đều thử
     // gửi styled (màu Zalo ngẫu nhiên 1-4) trước; arm StyledText dưới
@@ -996,8 +1024,9 @@ async fn send_reply(
         Reply::Voice { text, file, mentions } => {
             // Voice note: text gửi trước kèm mention người gọi (đã gắn ở
             // tag_caller_reply), file .aac đi qua upload + send_voice
-            // (không gửi như file đính kèm).
-            let ok = send_voice_file(
+            // (không gửi như file đính kèm). Upload đo tách riêng cho
+            // pipeline timing (đường duy nhất tách được upload khỏi send).
+            let (ok, upload_ms) = send_voice_file(
                 bot,
                 panel,
                 &job.thread_id,
@@ -1007,6 +1036,7 @@ async fn send_reply(
                 &file.to_string_lossy(),
             )
             .await;
+            send_upload_ms = upload_ms;
             (ok, None)
         }
     };
@@ -1086,13 +1116,49 @@ async fn send_reply(
         );
         commands::daily_log::append_daily_log(&file_line(false));
     }
+    // Breakdown pipeline đầy đủ của 1 lệnh (1 dòng log + 1 mẫu cho
+    // `/jobs`): chỉ khi có dispatch từ router (đường lệnh) VÀ reply
+    // thật sự được gửi (không phải `Reply::None` — lúc đó không có
+    // "gửi xong" để đo). Các chặng:
+    // recv = tuổi tin lúc nhận (job.delivery_age_ms); queue = chờ
+    // hàng đợi worker; route/handler/render = router trả qua slot;
+    // send = gửi qua API Zalo (card: gồm cả upload trong cùng call
+    // upstream — xem `PipelineTiming::upload_ms`); upload tách riêng
+    // chỉ có ở đường voice (`send_upload_ms`), còn lại in "-".
+    // total = nhận tin → gửi xong. Không đổi reply/behavior — chỉ
+    // thêm đo lường (1 lock Mutex ngắn + 1 dòng log mỗi lệnh).
+    if let Some(d) = dispatch {
+        if log_reply_kind != "không" {
+            let timing = commands::metrics::PipelineTiming {
+                recv_ms: job.delivery_age_ms,
+                queue_ms,
+                route_ms: d.route_ms,
+                handler_ms: d.handler_ms,
+                render_ms: d.render_ms,
+                upload_ms: send_upload_ms,
+                send_ms,
+                total_ms: ms,
+            };
+            shared_metrics().record_pipeline(&cmd, timing);
+            let upload_part = if send_upload_ms > 0 {
+                send_upload_ms.to_string()
+            } else {
+                "-".to_string()
+            };
+            println!(
+                "[timing] cmd=/{cmd} recv={} queue={queue_ms} route={} handler={} render={} upload={upload_part} send={send_ms} total={ms}",
+                timing.recv_ms, d.route_ms, d.handler_ms, d.render_ms
+            );
+        }
+    }
     (send_ok, sent_ids)
 }
 
 /// Gửi voice note: upload file .aac rồi gửi bằng send_voice (wrapper đã
 /// có trong crates/zalo). Được gọi từ arm `Reply::Voice` của `send_reply`
-/// (router map `CmdReply::Voice` về `Reply::Voice`). Trả true khi voice
-/// đã gửi xong.
+/// (router map `CmdReply::Voice` về `Reply::Voice`). Trả (gửi_ok, ms
+/// upload riêng) — upload là chặng duy nhất tách được khỏi send (card
+/// đi chung 1 call upstream nên không tách).
 async fn send_voice_file(
     bot: &ZaloBot,
     panel: &panel::PanelState,
@@ -1101,7 +1167,7 @@ async fn send_voice_file(
     text: &str,
     mentions: &[SendMention],
     aac_path: &str,
-) -> bool {
+) -> (bool, u64) {
     if !text.is_empty() {
         // Text kèm voice note gửi dạng mention thật (tag người gọi đã
         // gắn ở tag_caller_reply); mentions rỗng thì gửi như thường.
@@ -1125,15 +1191,19 @@ async fn send_voice_file(
             }
         }
     }
-    match tokio::time::timeout(
+    // Upload đo tách riêng: `Instant` ở đây đo đúng call upload
+    // (gồm cả timeout 60s cắt — mẫu đó ghi ~60s, đúng bản chất).
+    let upload_started = Instant::now();
+    let upload_result = tokio::time::timeout(
         Duration::from_secs(60),
         api_timed(
             "uploadVoice",
             bot.upload_voice_url(aac_path, thread_id, is_group),
         ),
     )
-    .await
-    {
+    .await;
+    let upload_ms = upload_started.elapsed().as_millis() as u64;
+    match upload_result {
         Ok(Ok(voice_url)) => {
             let r = tokio::time::timeout(
                 Duration::from_secs(30),
@@ -1144,30 +1214,31 @@ async fn send_voice_file(
             )
             .await;
             match r {
-                Ok(Ok(_)) => true,
+                Ok(Ok(_)) => (true, upload_ms),
                 Ok(Err(e)) => {
                     println!("[send] gửi voice lỗi: {e}");
                     panel.note_send_error();
-                    false
+                    (false, upload_ms)
                 }
                 Err(_) => {
                     println!("[send] gửi voice lỗi: quá 30 giây");
                     panel.note_send_error();
-                    false
+                    (false, upload_ms)
                 }
             }
         }
         Ok(Err(e)) => {
             println!("[send] upload voice lỗi: {e}");
             panel.note_send_error();
-            false
+            (false, upload_ms)
         }
         Err(_) => {
             println!("[send] upload voice lỗi: quá 60 giây");
             panel.note_send_error();
-            false
+            (false, upload_ms)
         }
     }
+
 }
 
 /// Text có vẻ bắt đầu bằng prefix lệnh không (ký tự đầu là dấu, không phải
@@ -1575,7 +1646,7 @@ async fn process_plain_job(
             };
             let started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
             shared_metrics().record_first_response_start(&name, started_ms);
-            let (send_ok, _) = send_reply(bot, panel, router, &job, reply).await;
+            let (send_ok, _) = send_reply(bot, panel, router, &job, reply, None).await;
             if send_ok {
                 let elapsed_ms = job.received.elapsed().as_secs_f64() * 1000.0;
                 shared_metrics().record_first_response(&name, elapsed_ms);
@@ -1603,6 +1674,12 @@ async fn process_plain_job(
     let command_prefix = prefix.to_string();
     let handler_settings = settings.clone();
     let handler_panel = panel.clone();
+    // Slot nhận breakdown dispatch từ router (dòng `[timing]` + mẫu
+    // pipeline): chỉ đường fallback `/lệnh` mới điền (tin thường
+    // không qua `handle_command` nên slot ở None).
+    let timing_slot: std::sync::Arc<std::sync::Mutex<Option<router::DispatchTiming>>> =
+        Default::default();
+    let timing_slot_in = timing_slot.clone();
     let mut handler_task = tokio::spawn(async move {
         let reply = command_router
             .handle_plain_message(
@@ -1618,12 +1695,13 @@ async fn process_plain_job(
         if matches!(reply, Reply::None) && looks_like_prefixed(&command_text) {
             let started = Instant::now();
             let command_reply = command_router
-                .handle_command(
+                .handle_command_timed(
                     &command_thread_id,
                     command_is_group,
                     &command_uid,
                     &command_text,
                     &command_fields,
+                    timing_slot_in,
                 )
                 .await;
             if settings_changing_command(&command_text, &command_prefix) {
@@ -1691,7 +1769,10 @@ async fn process_plain_job(
     };
     let had_reply = !matches!(reply, Reply::None);
     let send_started_ms = job.received.elapsed().as_secs_f64() * 1000.0;
-    let mut send_future = Box::pin(send_reply(bot, panel, router, &job, reply));
+    // Breakdown dispatch (nếu đường fallback `/lệnh` đã chạy — tin
+    // thường thuần thì slot vẫn None, `send_reply` bỏ qua `[timing]`).
+    let dispatch = timing_slot.lock().ok().and_then(|g| *g);
+    let mut send_future = Box::pin(send_reply(bot, panel, router, &job, reply, dispatch));
     let (send_ok, _) = if !had_reply || ack_attempted {
         send_future.await
     } else {
@@ -1875,7 +1956,7 @@ fn spawn_thread_worker(
                                     first_response_started_ms,
                                 );
                                 let (send_ok, _) =
-                                    send_reply(&bot2, &panel2, &router2, &job, reply).await;
+                                    send_reply(&bot2, &panel2, &router2, &job, reply, None).await;
                                 if send_ok {
                                     let elapsed_ms =
                                         job.received.elapsed().as_secs_f64() * 1000.0;
@@ -1931,14 +2012,22 @@ fn spawn_thread_worker(
                     // Giữ slot tới khi cả handler + gửi reply/upload kết thúc,
                     // không nhả ngay khi handler vừa tạo xong Attachment.
                     let _command_permit = command_permit;
+                    // Slot nhận breakdown dispatch từ router (dòng `[timing]`
+                    // + mẫu pipeline): tạo ngoài task để đọc được sau khi
+                    // task xong mà không đổi kiểu trả của task/ACK race.
+                    let timing_slot: std::sync::Arc<
+                        std::sync::Mutex<Option<router::DispatchTiming>>,
+                    > = Default::default();
+                    let timing_slot_in = timing_slot.clone();
                     let mut command_task = tokio::spawn(async move {
                         command_router
-                            .handle_command(
+                            .handle_command_timed(
                                 &command_thread_id,
                                 command_is_group,
                                 &command_uid,
                                 &command_text,
                                 &command_fields,
+                                timing_slot_in,
                             )
                             .await
                     });
@@ -2030,8 +2119,11 @@ fn spawn_thread_worker(
                     // Reaction cuối chỉ khi bot THỰC SỰ gửi reply (xem
                     // `final_reaction`): Reply::None → không thả gì.
                     let had_reply = !matches!(reply, Reply::None);
+                    // Breakdown dispatch của lệnh này (task handler đã
+                    // xong ở mọi nhánh select trên nên slot đã điền).
+                    let dispatch = timing_slot.lock().ok().and_then(|g| *g);
                     let mut send_future =
-                        Box::pin(send_reply(&bot2, &panel2, &router2, &job, reply));
+                        Box::pin(send_reply(&bot2, &panel2, &router2, &job, reply, dispatch));
                     let send_started_ms =
                         job.received.elapsed().as_secs_f64() * 1000.0;
                     let (send_ok, sent_ids) = if !had_reply || ack_attempted {
@@ -2159,7 +2251,7 @@ fn spawn_thread_worker(
                             shared_metrics()
                                 .record_first_response_start(&name, started_ms);
                             let (send_ok, _) =
-                                send_reply(&bot2, &panel2, &router2, &job, reply).await;
+                                send_reply(&bot2, &panel2, &router2, &job, reply, None).await;
                             if send_ok {
                                 let elapsed_ms = job.received.elapsed().as_secs_f64() * 1000.0;
                                 shared_metrics().record_first_response(&name, elapsed_ms);
@@ -2247,7 +2339,7 @@ fn spawn_thread_worker(
                     let send_started_ms =
                         job.received.elapsed().as_secs_f64() * 1000.0;
                     let mut send_future = Box::pin(
-                        send_reply(&bot2, &panel2, &router2, &job, reply),
+                        send_reply(&bot2, &panel2, &router2, &job, reply, None),
                     );
                     let (send_ok, _) = if !had_reply || ack_attempted {
                         send_future.await
@@ -5943,6 +6035,12 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                     "ingest",
                                     received.elapsed().as_secs_f64() * 1000.0,
                                 );
+                                // Tuổi tin lúc nhận (chặng "recv" của
+                                // pipeline): `now_ms` lúc này ≈ lúc nhận
+                                // event (ingest đã xong ngay trước đó).
+                                let msg_ts_ms =
+                                    message_timestamp_ms(raw).unwrap_or_else(now_ms);
+                                let delivery_age_ms = now_ms().saturating_sub(msg_ts_ms);
                                 enqueue_job(
                                     &mut workers,
                                     &mut last_seen,
@@ -5959,8 +6057,8 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                         event_fields,
                                         msg_id: raw_msg_id,
                                         cli_msg_id,
-                                        msg_ts_ms: message_timestamp_ms(raw)
-                                            .unwrap_or_else(now_ms),
+                                        msg_ts_ms,
+                                        delivery_age_ms,
                                         received,
                                         dequeued_at: received,
                                         early_ack_attempted: false,
