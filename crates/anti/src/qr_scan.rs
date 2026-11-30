@@ -107,12 +107,12 @@ pub async fn download_image_bytes(
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(QrScanError::new("URL ảnh không hợp lệ"));
     }
-    let client = reqwest::Client::builder()
-        .timeout(config.timeout)
-        .build()
-        .map_err(|err| QrScanError::new(format!("Không tạo được HTTP client: {err}")))?;
+    // Client dùng chung cả bot (config::shared_client) — timeout
+    // trước đây đặt ở client, giờ đặt ở mức request cho tương đương.
+    let client = config::shared_client();
     let response = client
         .get(image_url)
+        .timeout(config.timeout)
         .send()
         .await
         .map_err(|err| QrScanError::new(format!("Không tải được ảnh: {err}")))?;

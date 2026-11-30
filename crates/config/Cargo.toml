@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+# reqwest chỉ để cấp client HTTP dùng chung (xem src/http.rs) — mọi crate
+# trong bot gọi HTTP qua 1 client này thay vì build mới mỗi lần.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

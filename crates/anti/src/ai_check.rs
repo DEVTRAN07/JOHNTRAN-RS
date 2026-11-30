@@ -284,12 +284,12 @@ async fn moderate_image_input(
     input_url: &str,
     config: &AiCheckConfig,
 ) -> Result<AiVerdict, AiCheckError> {
-    let client = reqwest::Client::builder()
-        .timeout(config.timeout)
-        .build()
-        .map_err(|err| AiCheckError::new(format!("Không tạo được HTTP client: {err}")))?;
+    // Client dùng chung cả bot (config::shared_client) — timeout
+    // trước đây đặt ở client, giờ đặt ở mức request cho tương đương.
+    let client = config::shared_client();
     let response = client
         .post(&config.endpoint)
+        .timeout(config.timeout)
         .header("Authorization", format!("Bearer {}", config.api_key))
         .json(&moderation_request_body(input_url))
         .send()

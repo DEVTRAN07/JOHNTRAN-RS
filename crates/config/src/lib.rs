@@ -13,6 +13,10 @@
 // giá trị trong file; file .env cạnh config.toml được đọc như JS loadDotEnv
 // (chỉ khi env thật chưa có key đó).
 
+pub mod http;
+
+pub use http::shared_client;
+
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]

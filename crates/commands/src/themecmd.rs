@@ -320,8 +320,10 @@ pub async fn download_background(id: &str, dir: &Path) -> Result<PathBuf, String
         ));
     }
 
-    let client = reqwest::Client::new();
-    let result = download_one(&client, &bg.url).await;
+    // Client dùng chung cả bot (không timeout ở client — download_one
+    // đã đặt timeout ở mức request như trước).
+    let client = config::shared_client();
+    let result = download_one(client, &bg.url).await;
     match result {
         Ok(bytes) => {
             if let Err(e) = std::fs::create_dir_all(dir) {
@@ -630,9 +632,10 @@ pub async fn run_add_theme(ctx: &CmdCtx<'_>) -> CmdReply {
     };
 
     // Tải ảnh (URL quote Zalo có hạn nên tải ngay lúc gọi lệnh).
-    let client = reqwest::Client::new();
+    // Client dùng chung cả bot.
+    let client = config::shared_client();
     let tmp = match crate::newcmds::download_to_temp(
-        &client,
+        client,
         &url,
         "addtheme",
         MAX_IMAGE_BYTES as u64,
