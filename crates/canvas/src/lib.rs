@@ -19,6 +19,8 @@ pub mod profile_card;
 pub mod render;
 pub mod style_picker;
 pub mod theme;
+pub mod tutien;
+pub mod tutien_assets;
 pub mod ui_core;
 
 /// Vẽ theo spec JSON, trả PNG bytes — đường gọi in-process cho phase sau.

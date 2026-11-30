@@ -32,6 +32,7 @@ pub mod ghepchu;
 pub mod noitu_cmd;
 pub mod sam_cmd;
 pub mod tlmn_cmd;
+pub mod tutien_cmd;
 pub mod escrow;
 pub mod room_persist;
 pub mod wallet_migrate;

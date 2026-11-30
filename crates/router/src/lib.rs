@@ -510,7 +510,8 @@ fn binary_path(name: &str) -> PathBuf {
 /// Bảng alias của JS (plugins/commands/*/config.aliases), đối chiếu trực tiếp
 /// từ file JS. Trả về tên lệnh gốc; lệnh không có alias thì trả lại chính nó.
 /// Áp dụng ngay sau khi tách lệnh, trước mọi kiểm tra (disabled/admin/spam),
-/// để /tt chạy y như /tiktok kể cả khi nhóm tắt "tiktok".
+/// để /tik chạy y như /tiktok kể cả khi nhóm tắt "tiktok" (alias "tt" đã
+/// nhường cho game Tu Tiên /tt từ GĐ1).
 fn resolve_alias(cmd: &str) -> &str {
     match cmd {
         "getcode" | "upcode" => "adc",
@@ -542,7 +543,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "thongke" | "metrics" => "stats",
         "tinhtrang" | "system" => "status",
         "menutheme" | "doimau" | "wallpaper" => "theme",
-        "tt" | "tik" => "tiktok",
+        "tik" => "tiktok",
         "tienlen" | "tienlenmiennam" => "tlmn",
         "topmsg" => "topchat",
         "up" | "capnhat" => "update",
@@ -580,7 +581,7 @@ fn format_plays_short(plays: i64) -> String {
 /// update 30, menu/caro/noitu/sam/tlmn/stk 0.
 fn command_cooldown_secs(cmd: &str) -> u64 {
     // Lưu ý: `resolve_alias` đã chuẩn hóa alias về tên gốc trước khi
-    // tới đây (vd "tt" → "tiktok", "wel" → "welcome") nên bảng chỉ cần
+    // tới đây (vd "tik" → "tiktok", "wel" → "welcome") nên bảng chỉ cần
     // tên gốc + 2 bí danh "music"/"nhac" mà resolve_alias không map
     // (arm "scl" | "music" | "nhac" trong dispatch).
     match cmd {
@@ -1099,7 +1100,7 @@ impl Router {
         }
         let mut parts = rest.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_lowercase();
-        // Alias JS → tên lệnh gốc (vd /tt chạy y như /tiktok, kể cả kiểm tra
+        // Alias JS → tên lệnh gốc (vd /tik chạy y như /tiktok, kể cả kiểm tra
         // lệnh bị tắt trong nhóm và quyền admin).
         let cmd = resolve_alias(&cmd).to_string();
         let args: Vec<String> = parts.map(|s| s.to_string()).collect();
@@ -1247,7 +1248,7 @@ impl Router {
         // (caro/noitu/sam/tlmn) để lệnh khác không phải trả thêm 1 lượt
         // `get_user_info` — `fun::*` chỉ dùng `sender_name` cho game.
         // Đường tin thường (`handle_plain_message`) điền tương tự.
-        if matches!(cmd.as_str(), "caro" | "noitu" | "sam" | "tlmn") {
+        if matches!(cmd.as_str(), "caro" | "noitu" | "sam" | "tlmn" | "tt") {
             let (name_opt, _, _) = self.requester_profile(uid_from).await;
             ctx = ctx.with_sender_name(name_opt.unwrap_or_default());
         }
@@ -2369,13 +2370,14 @@ impl Router {
                 );
                 self.apply_auto_step(thread_id, is_group, step, &cfg).await
             }
-            // 4 lệnh game — role 0, cooldown 0 theo JS. Adapter mỏng ở
+            // 5 lệnh game — role 0, cooldown 0 theo JS. Adapter mỏng ở
             // commands::fun tự định tuyến lệnh/tin nhắn thường bên trong
             // (nước đi bằng tin nhắn thường đi qua handle_plain_message).
             "caro" => cmd_reply_to_reply(commands::fun::caro(&ctx).await),
             "noitu" => cmd_reply_to_reply(commands::fun::noitu(&ctx).await),
             "sam" => cmd_reply_to_reply(commands::fun::sam(&ctx).await),
             "tlmn" => cmd_reply_to_reply(commands::fun::tlmn(&ctx).await),
+            "tt" => cmd_reply_to_reply(commands::fun::tutien(&ctx).await),
             "" => Reply::None,
             // Lệnh không tồn tại — đúng câu JS (`handleCommand.js`:
             // "⚠️ Lệnh không tồn tại!", không kèm hậu tố gợi ý).
@@ -3412,6 +3414,7 @@ impl Router {
             "caro" => cmd_reply_to_reply(commands::fun::caro(&ctx).await),
             "noitu" => cmd_reply_to_reply(commands::fun::noitu(&ctx).await),
             "sam" => cmd_reply_to_reply(commands::fun::sam(&ctx).await),
+            "tutien" => cmd_reply_to_reply(commands::fun::tutien(&ctx).await),
             _ => cmd_reply_to_reply(commands::fun::tlmn(&ctx).await),
         }
     }
@@ -3440,8 +3443,9 @@ impl Router {
     }
 
     /// Tin nhắn thường có phải nước đi của 1 ván game đang active không.
-    /// Trả tên game ("caro"/"noitu"/"sam"/"tlmn"), None nếu không.
-    /// Thứ tự cố định caro → noitu → sam → tlmn (1 tin chỉ đi 1 game;
+    /// Trả tên game ("caro"/"noitu"/"sam"/"tlmn"/"tutien"), None nếu không.
+    /// Thứ tự cố định caro → noitu → sam → tlmn → tutien (1 tin chỉ đi
+    /// 1 game;
     /// vd "pass"/"bo" vừa khớp Sâm vừa khớp Tiến Lên thì Sâm thắng
     /// khi người gửi đang ở cả 2 bàn — JS cấm mở 2 game cùng lúc nên
     /// thực tế không xảy ra khi cờ other_game_busy được nối).
@@ -3508,6 +3512,16 @@ impl Router {
             let g = games::games().lock().ok()?;
             if handler.is_tlmn_message(&g, thread_id, uid_from, text, true) {
                 return Some("tlmn");
+            }
+        }
+        // Tu Tiên gõ ngắn (GĐ1): game BẬT + đã `tt join` + khớp từ khóa
+        // GĐ1 (hoặc `tt join`/`tt out`). Đặt SAU 4 game kia để không
+        // nuốt nước đi game (vd "hoso" không trùng nước nào, nhưng thứ
+        // tự này giữ bất biến "1 tin chỉ đi 1 game").
+        {
+            let store = games::tutien_cmd::tutien_store().lock().ok()?;
+            if games::tutien_cmd::is_tutien_short_message(store.state(), thread_id, uid_from, text) {
+                return Some("tutien");
             }
         }
         None
@@ -7726,7 +7740,7 @@ fn render_music_page(p: &Pending) -> String {
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
 /// `c3e94d38^`), SPECIAL 8, BOT 8 (có /style + /add),
-/// tổng 72 = 73 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// tổng 73 = 74 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -8361,7 +8375,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_72_lenh_dung_thu_tu() {
+    fn menu_groups_du_73_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -8374,7 +8388,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 72);
+        assert_eq!(total, 73);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -8389,7 +8403,8 @@ mod tests {
                 .unwrap_or(0)
         };
         // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 8,
-        // UTILITY 8 (có /mybank), TOOLS 5 (có /get).
+        // UTILITY 8 (có /mybank), TOOLS 5 (có /get), GAME 5 (có /tt).
+        assert_eq!(by_slug("game"), 5);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
         assert_eq!(by_slug("hidden"), 8);
@@ -8688,7 +8703,7 @@ mod tests {
     #[test]
     fn alias_giong_js() {
         // Mỗi alias lấy trực tiếp từ plugins/commands/*/config.aliases.
-        assert_eq!(resolve_alias("tt"), "tiktok");
+        assert_eq!(resolve_alias("tt"), "tt"); // "tt" là game Tu Tiên, không còn là alias tiktok
         assert_eq!(resolve_alias("tik"), "tiktok");
         assert_eq!(resolve_alias("uid"), "id");
         assert_eq!(resolve_alias("lrc"), "lyric");

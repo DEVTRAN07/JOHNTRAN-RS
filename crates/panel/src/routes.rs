@@ -636,10 +636,10 @@ mod tests {
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&r.body).unwrap();
-        // 72 = 73 lệnh registry trừ "menu" (không thuộc nhóm nào).
-        assert_eq!(v["total"], 72);
+        // 73 = 74 lệnh registry trừ "menu" (không thuộc nhóm nào).
+        assert_eq!(v["total"], 73);
         let cmds = v["commands"].as_array().unwrap();
-        assert_eq!(cmds.len(), 72);
+        assert_eq!(cmds.len(), 73);
         // "menu" không thuộc nhóm nào nên không có trong danh sách.
         assert!(!cmds.iter().any(|c| c["name"] == "menu"));
         assert!(cmds.iter().any(|c| c["name"] == "gif"));
@@ -650,10 +650,10 @@ mod tests {
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&r.body).unwrap();
-        assert_eq!(v["total"], 72);
+        assert_eq!(v["total"], 73);
         assert_eq!(
             v["ready"].as_u64().unwrap() + v["blocked"].as_u64().unwrap(),
-            72
+            73
         );
     }
 

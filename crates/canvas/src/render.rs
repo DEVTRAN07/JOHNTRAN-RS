@@ -358,6 +358,16 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         "tlmn" => render_tlmn(spec),
         "noitu-guide" | "noitu_guide" => render_noitu_guide(spec),
         "ghepchu" | "ghep_chu" => render_ghepchu(spec),
+        // Tu Tiên GĐ1 (lệnh /tt) — layout đã duyệt của worker thiết kế
+        // (canvas/src/tutien.rs, renderer Canvas thật, banner phủ tên mới).
+        // Trả PNG trực tiếp, không qua Pixmap chung như các thẻ khác.
+        "tutien" => {
+            let png = crate::tutien::render_tutien_spec(spec)?;
+            return match jpeg_quality {
+                Some(q) => png_bytes_to_jpeg(png, q.max(92)),
+                None => Ok(png),
+            };
+        }
         other => return Err(format!("unknown canvas type: {other}")),
     };
     match jpeg_quality {
@@ -594,6 +604,7 @@ pub const ASK_ANSWER_MAX_LINES: usize = 26;
 /// Thẻ xác nhận /add word — từ cấm vừa thêm (chữ lớn, căn giữa) +
 /// tổng số từ cấm hiện có + ghi chú Anti-Word.
 /// Spec: { "type": "add-word-result", "word", "total" }.
+// ---------------------------------------------------------------------------
 fn render_add_word_card(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
@@ -9897,5 +9908,86 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn tutien_menu_render_du_kho_va_co_banner_that() {
+        let spec = json!({
+            "type": "tutien", "kind": "menu", "title": "PHI THĂNG TIÊN GIỚI",
+            "subtitle": "Bí tịch tu tiên • Lệnh /tt",
+            "gameOn": true, "bossAuto": false, "daiChien": false,
+            "data": { "players": 128 }, "rows": [], "lines": [],
+        });
+        let png = dispatch(&spec).expect("tutien menu");
+        assert!(!png.is_empty());
+        assert_eq!(png_size(&png), (750, 1180));
+        // Dải banner 750x300 phải là ảnh thật, không phải nền trơn:
+        // đếm số màu khác nhau (lấy mẫu thưa) trong vùng banner.
+        let img = image::load_from_memory(&png).expect("decode png").to_rgba8();
+        let mut distinct = std::collections::HashSet::new();
+        for y in (0..300).step_by(7) {
+            for x in (0..750).step_by(7) {
+                let px = img.get_pixel(x, y);
+                distinct.insert((px[0] / 16, px[1] / 16, px[2] / 16));
+            }
+        }
+        assert!(
+            distinct.len() > 40,
+            "banner phai co anh that, got {} mau",
+            distinct.len()
+        );
+    }
+
+    #[test]
+    fn tutien_hoso_linhcan_daohieu_diemdanh_hd_notice_du_kho() {
+        let hoso = json!({
+            "type": "tutien", "kind": "hoso",
+            "data": { "name": "Wuang", "realm": "Luyện Khí", "tier": 7,
+                      "exp": 1820, "exp_max": 2600, "linh_can": "Hỏa Linh Căn",
+                      "dao_hieu": "Liệt Hỏa Tiên", "linh_thach": 12500,
+                      "luc_chien": 8640, "vip": 0 },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&hoso).expect("tutien hoso");
+        assert_eq!(png_size(&png), (750, 1020));
+        let linhcan = json!({
+            "type": "tutien", "kind": "linhcan",
+            "data": { "main": "Hỏa Linh Căn",
+                      "elements": [
+                        {"name": "Kim", "pct": 12}, {"name": "Mộc", "pct": 18},
+                        {"name": "Thủy", "pct": 15}, {"name": "Hỏa", "pct": 42},
+                        {"name": "Thổ", "pct": 13}],
+                      "sinh": "Hỏa sinh Thổ", "khac": "Hỏa khắc Kim" },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&linhcan).expect("tutien linhcan");
+        assert_eq!(png_size(&png), (750, 980));
+        let daohieu = json!({
+            "type": "tutien", "kind": "daohieu",
+            "data": { "name": "Liệt Hỏa Tiên",
+                      "meaning": "Đạo hiệu của Wuang — danh xưng đạo hữu trong tiên giới.",
+                      "bonus": "Chưa có hiệu quả cộng thêm — mở ở giai đoạn sau." },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&daohieu).expect("tutien daohieu");
+        assert_eq!(png_size(&png), (750, 820));
+        let diemdanh = json!({
+            "type": "tutien", "kind": "diemdanh",
+            "data": { "streak": 12, "today_reward": 800,
+                      "week": [true, true, true, true, true, true, false],
+                      "claimed_today": true },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&diemdanh).expect("tutien diemdanh");
+        assert_eq!(png_size(&png), (750, 920));
+        // hd + notice: thẻ dòng chữ theo cùng khung design.
+        let hd = json!({ "type": "tutien", "kind": "hd", "rows": [],
+            "lines": ["🌱 /tt hoso — tạo hồ sơ.", "📅 /tt diemdanh — mỗi ngày +100 Linh Thạch."] });
+        let png = dispatch(&hd).expect("tutien hd");
+        assert_eq!(png_size(&png), (750, 1020));
+        let notice = json!({ "type": "tutien", "kind": "notice", "title": "✅ ĐÃ BẬT GAME",
+            "rows": [], "lines": ["Phi Thăng Tiên Giới đã mở trong nhóm này."] });
+        let png = dispatch(&notice).expect("tutien notice");
+        assert_eq!(png_size(&png), (750, 760));
     }
 }

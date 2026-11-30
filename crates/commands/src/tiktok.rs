@@ -45,7 +45,7 @@ use std::time::Duration;
 // ---------------------------------------------------------------------------
 
 pub const TIKTOK_NAME: &str = "tiktok";
-pub const TIKTOK_ALIASES: &[&str] = &["tt", "tik"];
+pub const TIKTOK_ALIASES: &[&str] = &["tik"]; // "tt" đã nhường cho game Tu Tiên (/tt, GĐ1).
 pub const TIKTOK_ROLE: u8 = 0;
 pub const TIKTOK_COOLDOWN_SECS: u64 = 10;
 

@@ -58,6 +58,7 @@ use games::tlmn::{
     LOBBY_TIMEOUT_MS as TLMN_LOBBY_TIMEOUT_MS, START_COUNTDOWN_MS as TLMN_START_COUNTDOWN_MS,
 };
 use games::tlmn_cmd;
+use games::tutien_cmd;
 use games::wallet_migrate::ensure_wallet_migrated_once;
 use games::{games, now_ms};
 
@@ -2460,6 +2461,102 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
         }
     }
     text(msg)
+}
+
+// ── Tu Tiên — Phi Thăng Tiên Giới (`/tt`), GĐ1 ─────────────────────────────
+//
+// Chủ sở hữu duy nhất của logic `/tt` là `games::tutien_cmd`
+// (model theo nhóm, on/off, hoso/linhcan/daohieu/diemdanh, gõ ngắn).
+// Hàm `tutien` dưới đây chỉ là adapter mỏng, đúng mẫu `caro`:
+// dựng `TuTienInput` từ `CmdCtx`, gọi `TuTienStore::handle` trên store
+// toàn cục (ghi file `data/tutien.json` khi state đổi), chuyển
+// `TuTienReply::Card` về `CmdReply::Attachment` (JPEG qua
+// `render_spec_to_temp`, caption để listen/router gắn tag + JOHNTRAN),
+// `TuTienReply::None` về `CmdReply::None` (im lặng khi game TẮT).
+//
+// Quyền bật/tắt (`can_toggle`): admin bot role 2 HOẶC QTV nhóm —
+// QTV xác minh qua `get_group_info` + `is_group_admin_from_info`
+// (cùng mẫu /mybank đổi mẫu nền ở router); chỉ gọi API khi args là
+// on/off để lệnh thường không tốn 1 lượt API (đường <1s).
+
+/// QTV nhóm? false khi chưa login / gọi API lỗi (fail-closed).
+async fn is_group_admin(ctx: &CmdCtx<'_>) -> bool {
+    let Some(bot) = ctx.bot else {
+        return false;
+    };
+    let Ok(info) = bot.get_group_info(vec![ctx.thread_id.to_string()]).await else {
+        return false;
+    };
+    crate::eventcmds::is_group_admin_from_info(&info, ctx.thread_id, ctx.uid_from)
+}
+
+pub async fn tutien(ctx: &CmdCtx<'_>) -> CmdReply {
+    let args: Vec<String> = ctx.args.clone();
+    let first = args.first().map(|s| s.to_lowercase());
+    // Chỉ xác minh quyền khi on/off (xem ghi chú trên).
+    let can_toggle = if matches!(first.as_deref(), Some("on") | Some("off")) {
+        is_admin(ctx) || is_group_admin(ctx).await
+    } else {
+        false
+    };
+    let input = tutien_cmd::TuTienInput {
+        thread_id: ctx.thread_id,
+        uid: ctx.uid_from,
+        name: ctx.sender_display_name(),
+        args,
+        can_toggle,
+        now_ms: now_ms(),
+    };
+    let out = {
+        let mut store = lock_recover(tutien_cmd::tutien_store());
+        store.handle(input)
+    };
+    let spec = match out.reply {
+        tutien_cmd::TuTienReply::None => return CmdReply::None,
+        tutien_cmd::TuTienReply::Card(spec) => spec,
+    };
+    // Câu kèm thẻ: spec["caption"] (số thật theo từng lệnh) — tag +
+    // JOHNTRAN do listen.rs gắn thêm, adapter chỉ trả nội dung.
+    let caption = spec
+        .get("caption")
+        .and_then(|v| v.as_str())
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| {
+            let title = spec.get("title").and_then(|v| v.as_str()).unwrap_or("PHI THĂNG TIÊN GIỚI");
+            let subtitle = spec.get("subtitle").and_then(|v| v.as_str()).unwrap_or("");
+            if subtitle.is_empty() {
+                title.to_string()
+            } else {
+                format!("{title} — {subtitle}")
+            }
+        });
+    // Render trên blocking pool (JPEG nhẹ, upload Zalo <1s như các thẻ khác).
+    // Clone spec cho closure: bản gốc còn dùng cho fallback text bên dưới.
+    let spec_for_render = spec.clone();
+    if let Ok(Some(path)) =
+        tokio::task::spawn_blocking(move || render_spec_to_temp(&spec_for_render, "tutien")).await
+    {
+        return CmdReply::Attachment { text: caption, file: path };
+    }
+    // Render lỗi: text fallback từ spec (chỉ khi render hỏng — như caro).
+    let mut fallback = caption;
+    if let Some(rows) = spec.get("rows").and_then(|v| v.as_array()) {
+        for r in rows {
+            let label = r.get("label").and_then(|x| x.as_str()).unwrap_or("");
+            let value = r.get("value").and_then(|x| x.as_str()).unwrap_or("");
+            if !label.is_empty() {
+                fallback.push_str(&format!("\n• {label}: {value}"));
+            }
+        }
+    }
+    if let Some(lines) = spec.get("lines").and_then(|v| v.as_array()) {
+        for l in lines {
+            if let Some(t) = l.as_str() {
+                fallback.push_str(&format!("\n{t}"));
+            }
+        }
+    }
+    text(with_pending_notices(ctx.thread_id, fallback))
 }
 
 #[cfg(test)]
