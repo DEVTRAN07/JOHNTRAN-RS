@@ -269,7 +269,7 @@ fn banner() {
     println!("{C_GRAY}═══════════════════════════════════════════════════════════════════{C_RESET}");
     println!("» {C_GREEN}Version: {C_RESET}{C_WHITE}{}{C_RESET}", env!("CARGO_PKG_VERSION"));
     println!("» {C_GREEN}Author : {C_RESET}{C_WHITE}John Tran{C_RESET}");
-    println!("» {C_GREEN}Github : {C_RESET}{C_UNDERLINE}https://github.com/DEVTRAN07/JOHNTRAN{C_RESET}");
+    println!("» {C_GREEN}Github : {C_RESET}{C_UNDERLINE}https://github.com/DEVTRAN07/JOHNTRAN-RS{C_RESET}");
     println!("{C_GRAY}═══════════════════════════════════════════════════════════════════{C_RESET}");
     println!();
 }
