@@ -5,6 +5,7 @@
 
 use crate::{MusicError, Track};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -64,6 +65,147 @@ fn set_negative() {
     let lock = NEGATIVE_UNTIL.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = lock.lock() {
         *g = Some(Instant::now() + Duration::from_secs(5 * 60));
+    }
+}
+
+// ------------------------------------------------------------ cache kết quả --
+// (a) Prefetch + cache media (mục 10): lần tìm /scl LẶP lại không phải gọi
+// lại SoundCloud, lần chọn bài ngay sau tìm không phải resolve lại.
+// - Cache kết quả tìm: RAM, key = query đã chuẩn hóa + limit, TTL 10 phút,
+//   tối đa 64 query (xóa entry cũ nhất khi đầy). Chỉ cache kết quả
+//   không rỗng — query không ra bài thì lần sau tìm lại bình thường.
+// - Cache resolve (link stream): RAM, key = track id, TTL 10 phút, tối đa
+//   128 bài. TTL ngắn vì link stream SoundCloud có ký (hết hạn sớm);
+//   hết hạn thì resolve lại, không dùng link cũ.
+// - Prefetch: sau 1 lần tìm MỚI (miss), làm ấm resolve cho 3 bài đầu
+//   trong task nền, best-effort — chọn bài ngay sau đó thường trúng
+//   cache resolve, khỏi chờ 1 vòng API. KHÔNG prefetch query mù:
+//   bot không có bảng xếp hạng query phổ biến nào lưu sẵn (metrics chỉ
+//   đếm số lần search), đoán query cứng để prefetch sẽ tốn quota API
+//   vô ích; làm ấm client_id ở boot (warmup_client_id) đã lo lần tìm
+//   ĐẦU không phải trả chi phí discovery (~10s).
+// - Cache tĩnh toàn cục (như CACHED_CLIENT_ID) để sống qua checkout
+//   MusicEngine của router — engine bị thay bằng engine mới rỗng mỗi
+//   lần checkout nên cache để trên engine sẽ mất.
+// - Mutex std chỉ giữ trong lúc chạm HashMap (không await bên trong).
+
+/// TTL cache kết quả tìm / resolve: 10 phút.
+pub const SEARCH_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Tối đa 64 query trong cache tìm.
+pub const SEARCH_CACHE_MAX: usize = 64;
+/// Tối đa 128 bài trong cache resolve.
+pub const RESOLVE_CACHE_MAX: usize = 128;
+
+struct SearchCacheEntry {
+    at: Instant,
+    tracks: Vec<Track>,
+}
+
+struct ResolveCacheEntry {
+    at: Instant,
+    url: String,
+}
+
+static SEARCH_CACHE: OnceLock<Mutex<HashMap<String, SearchCacheEntry>>> = OnceLock::new();
+static RESOLVE_CACHE: OnceLock<Mutex<HashMap<String, ResolveCacheEntry>>> = OnceLock::new();
+
+fn search_cache() -> &'static Mutex<HashMap<String, SearchCacheEntry>> {
+    SEARCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn resolve_cache() -> &'static Mutex<HashMap<String, ResolveCacheEntry>> {
+    RESOLVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Key cache tìm: query trim + lowercase ("/SCL  Sơn Tùng " và
+/// "sơn tùng" là 1) + limit — limit khác nhau có thể trả tập khác nhau.
+pub fn search_cache_key(query: &str, limit: Option<i64>) -> String {
+    format!("{}|{}", query.trim().to_lowercase(), limit.unwrap_or(20))
+}
+
+fn search_cache_lookup(key: &str) -> Option<Vec<Track>> {
+    let mut g = search_cache().lock().ok()?;
+    let entry = g.get(key)?;
+    if entry.at.elapsed() > SEARCH_CACHE_TTL {
+        g.remove(key);
+        return None;
+    }
+    Some(entry.tracks.clone())
+}
+
+fn search_cache_store(key: String, tracks: Vec<Track>) {
+    if let Ok(mut g) = search_cache().lock() {
+        if g.len() >= SEARCH_CACHE_MAX && !g.contains_key(&key) {
+            // Xóa entry cũ nhất (theo thời điểm lưu) cho vừa giới hạn.
+            if let Some(oldest) = g
+                .iter()
+                .min_by_key(|(_, e)| e.at)
+                .map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest);
+            }
+        }
+        g.insert(key, SearchCacheEntry { at: Instant::now(), tracks });
+    }
+}
+
+fn resolve_cache_lookup(track_id: &str) -> Option<String> {
+    let mut g = resolve_cache().lock().ok()?;
+    let entry = g.get(track_id)?;
+    if entry.at.elapsed() > SEARCH_CACHE_TTL {
+        g.remove(track_id);
+        return None;
+    }
+    Some(entry.url.clone())
+}
+
+fn resolve_cache_store(track_id: String, url: String) {
+    if track_id.trim().is_empty() || url.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut g) = resolve_cache().lock() {
+        if g.len() >= RESOLVE_CACHE_MAX && !g.contains_key(&track_id) {
+            if let Some(oldest) = g
+                .iter()
+                .min_by_key(|(_, e)| e.at)
+                .map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest);
+            }
+        }
+        g.insert(track_id, ResolveCacheEntry { at: Instant::now(), url });
+    }
+}
+
+/// Làm ấm cache resolve cho tối đa 3 bài đầu của 1 kết quả tìm mới —
+/// task nền, best-effort, không chặn đường trả kết quả tìm. Mỗi bài
+/// chỉ tốn 1 lần gọi api-v2 (không tải audio); bài đã có trong cache
+/// resolve thì bỏ qua.
+fn prefetch_top_resolves(client: reqwest::Client, tracks: &[Track]) {
+    let top: Vec<Track> = tracks.iter().take(3).cloned().collect();
+    if top.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for t in top {
+            if resolve_cache_lookup(&t.id).is_some() {
+                continue;
+            }
+            match resolve(&client, &t).await {
+                Ok(_) => println!("[scl] prefetch resolve xong id={}", t.id),
+                Err(_) => println!("[scl] prefetch resolve lỗi id={}", t.id),
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+fn clear_caches_for_test() {
+    if let Ok(mut g) = search_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = resolve_cache().lock() {
+        g.clear();
     }
 }
 
@@ -554,6 +696,14 @@ pub async fn search(
     query: &str,
     limit: Option<i64>,
 ) -> Result<Vec<Track>, MusicError> {
+    // Trúng cache tìm → trả ngay, không chạm SoundCloud (lần tìm lặp
+    // sau lần đầu: log live /scl search ~15s → <1ms).
+    let cache_key = search_cache_key(query, limit);
+    if let Some(tracks) = search_cache_lookup(&cache_key) {
+        println!("[scl] search cache hit q={query:?}");
+        return Ok(tracks);
+    }
+    println!("[scl] search cache miss q={query:?}");
     let wanted = limit.unwrap_or(20).max(20);
     let fetch_limit = wanted.max(40);
     let data = api_get(
@@ -580,7 +730,14 @@ pub async fn search(
     });
     collection.sort_by_key(|item| std::cmp::Reverse(popularity(item)));
     collection.truncate(wanted as usize);
-    Ok(collection.iter().map(to_track).collect())
+    let tracks: Vec<Track> = collection.iter().map(to_track).collect();
+    if !tracks.is_empty() {
+        search_cache_store(cache_key, tracks.clone());
+        // Làm ấm resolve cho 3 bài đầu để lần chọn ngay sau đó không
+        // phải chờ thêm 1 vòng API (task nền, không chặn kết quả tìm).
+        prefetch_top_resolves(client.clone(), &tracks);
+    }
+    Ok(tracks)
 }
 
 fn pick_transcoding(transcodings: &[Value]) -> Option<(Value, &'static str)> {
@@ -673,7 +830,24 @@ async fn resolve_transcoding_url(
     ))
 }
 
+/// Resolve link stream của 1 bài, có cache tĩnh (TTL 10 phút, tối đa
+/// 128 bài — sống qua checkout MusicEngine của router). Link hết hạn
+/// thì lần resolve sau tự lấy lại, không dùng link cũ.
 pub async fn resolve(
+    client: &reqwest::Client,
+    track: &Track,
+) -> Result<String, MusicError> {
+    if let Some(url) = resolve_cache_lookup(&track.id) {
+        println!("[scl] resolve cache hit id={}", track.id);
+        return Ok(url);
+    }
+    println!("[scl] resolve cache miss id={}", track.id);
+    let url = resolve_uncached(client, track).await?;
+    resolve_cache_store(track.id.clone(), url.clone());
+    Ok(url)
+}
+
+async fn resolve_uncached(
     client: &reqwest::Client,
     track: &Track,
 ) -> Result<String, MusicError> {
@@ -863,6 +1037,93 @@ pub async fn download_to_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Key cache tìm chuẩn hóa query: trim + lowercase + gắn limit.
+    #[test]
+    fn search_cache_key_chuan_hoa_query_va_limit() {
+        assert_eq!(
+            search_cache_key("  Sơn Tùng M-TP ", Some(16)),
+            search_cache_key("sơn tùng m-tp", Some(16))
+        );
+        assert_ne!(
+            search_cache_key("sơn tùng", Some(16)),
+            search_cache_key("sơn tùng", Some(5))
+        );
+    }
+
+    /// Cache tìm + resolve: hit trả đúng dữ liệu đã lưu, miss trả None,
+    /// đầy giới hạn thì xóa entry cũ nhất, và search trúng cache thì
+    /// trả về ngay không chạm mạng (đo: <100ms cho 1 lần tìm lặp, so
+    /// với ~15s gọi API SoundCloud trên log live).
+    #[tokio::test]
+    async fn search_va_resolve_cache_hit_miss_va_gioi_han() {
+        clear_caches_for_test();
+        // --- search: miss trước, hit sau khi lưu.
+        let key = search_cache_key("Bai Test Rieng Biet 10", Some(16));
+        assert!(search_cache_lookup(&key).is_none(), "chưa lưu thì miss");
+        let tracks = vec![Track {
+            id: "424242".to_string(),
+            title: "Bài Test".to_string(),
+            artist: "Ca Sĩ Test".to_string(),
+            duration: 180,
+            thumbnail: None,
+            source: "SoundCloud".to_string(),
+            source_url: Some("https://soundcloud.com/test/bai-test".to_string()),
+            plays: 100,
+            likes: 10,
+            preview_url: None,
+        }];
+        search_cache_store(key.clone(), tracks.clone());
+        // Track không derive PartialEq nên so sánh theo field.
+        let hit = search_cache_lookup(&key).expect("đã lưu thì lookup trúng");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].id, "424242");
+        assert_eq!(hit[0].title, "Bài Test");
+        // --- search() trúng cache: trả ngay, không cần mạng.
+        let client = reqwest::Client::new();
+        let started = std::time::Instant::now();
+        let got = search(&client, "Bai Test Rieng Biet 10", Some(16))
+            .await
+            .expect("trúng cache thì search không lỗi");
+        let elapsed = started.elapsed();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "424242");
+        assert!(
+            elapsed.as_millis() < 100,
+            "tìm lặp trúng cache phải <100ms, thực tế: {elapsed:?}"
+        );
+        // --- resolve: miss trước, hit sau khi lưu.
+        assert_eq!(resolve_cache_lookup("424242"), None);
+        resolve_cache_store(
+            "424242".to_string(),
+            "https://cf-media.sndcdn.com/stream.mp3".to_string(),
+        );
+        assert_eq!(
+            resolve_cache_lookup("424242"),
+            Some("https://cf-media.sndcdn.com/stream.mp3".to_string())
+        );
+        // --- đầy giới hạn search (64): lưu thêm 64 key khác nhau thì
+        // entry cũ nhất (key trên) phải bị xóa, key mới nhất còn lại.
+        for i in 0..SEARCH_CACHE_MAX {
+            search_cache_store(
+                search_cache_key(&format!("nhoi-gioi-han-{i}"), Some(16)),
+                tracks.clone(),
+            );
+        }
+        assert!(
+            search_cache_lookup(&key).is_none(),
+            "quá 64 query thì entry cũ nhất phải bị xóa"
+        );
+        assert!(
+            search_cache_lookup(&search_cache_key(
+                &format!("nhoi-gioi-han-{}", SEARCH_CACHE_MAX - 1),
+                Some(16)
+            ))
+            .is_some(),
+            "entry mới nhất phải còn lại"
+        );
+        clear_caches_for_test();
+    }
 
     /// ffmpeg_bin tôn trọng FFMPEG_PATH (như commands::media), mặc
     /// định là "ffmpeg" — HLS và mp3_to_aac dùng chung một đường dẫn.

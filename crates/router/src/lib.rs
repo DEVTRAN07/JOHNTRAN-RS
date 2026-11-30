@@ -2635,39 +2635,94 @@ impl Router {
         };
         Self::scl_progress(bot, ack_id, thread_id, is_group, "🔍").await;
         let link = track.source_url.clone().unwrap_or_default();
-        // Resolve stream URL: engine đã checkout sẵn bởi `run_scl_pick`
-        // (giữ khóa `music` xuyên suốt sẽ chặn mọi lệnh nhạc khác toàn
-        // bot trong lúc chờ mạng — checkout rồi checkin sau, không giữ
-        // lock khi await).
-        let stream_url = engine.resolve("scl", track).await;
-        if stream_url.is_ok() {
-            Self::scl_progress(bot, ack_id, thread_id, is_group, "⬇️").await;
-        }
-        let downloaded = match stream_url {
-            // Quality đã tách từ lệnh (128/320, mặc định 128k ở HLS
-            // nếu None) — trước đây luôn truyền None nên `/scl ... 320`
-            // không bao giờ có tác dụng.
-            Ok(url) => music::soundcloud::download_to_file(http, &url, "mp3", &link, quality)
-                .await
-                .map(PathBuf::from),
-            Err(e) => Err(e),
-        };
-        let mp3_path = match downloaded {
-            Ok(p) => {
-                // Ghi nhận 1 lần tải nhạc cho /stats (hàng NHẠC TẢI).
-                commands::metrics::shared_metrics().record_music_download();
+        // Cache audio trên đĩa (mục 10b): chọn lại cùng bài + cùng chất
+        // lượng thì khỏi resolve/tải/convert — xem `scl_audio_cache_key`.
+        // Trúng cache AAC thì đi thẳng tới bước upload voice.
+        let cache = media::cache::default_cache();
+        let aac_key = scl_audio_cache_key("aac", &track.id, quality);
+        let mp3_key = scl_audio_cache_key("mp3", &track.id, quality);
+        let mut mp3_to_clean: Option<PathBuf> = None;
+        let aac_path = match aac_key
+            .as_ref()
+            .and_then(|k| media_cache_copy_to_temp(cache, k, "aac"))
+        {
+            Some(p) => {
+                println!("[scl] audio cache hit aac id={}", track.id);
                 p
             }
-            Err(e) => {
-                Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
-                commands::metrics::shared_metrics().record_error();
-                return Reply::Text(format!(
-                    "❌ Không tải được bài \"{title}\": {e}\nLink: {link}",
-                    title = track.title,
-                ));
-            }
-        };
-        Self::scl_progress(bot, ack_id, thread_id, is_group, "🎵").await;
+            None => {
+                // Resolve stream URL: engine đã checkout sẵn bởi
+                // `run_scl_pick` (giữ khóa `music` xuyên suốt sẽ chặn
+                // mọi lệnh nhạc khác toàn bot trong lúc chờ mạng —
+                // checkout rồi checkin sau, không giữ lock khi await).
+                let stream_url = engine.resolve("scl", track).await;
+                if stream_url.is_ok() {
+                    Self::scl_progress(bot, ack_id, thread_id, is_group, "⬇️").await;
+                }
+                // Trúng cache MP3 thì khỏi tải/transcode HLS (tới 90s),
+                // chỉ còn convert sang AAC. Cache MP3 còn cứu được cả
+                // khi resolve lỗi (link stream xoay/hết hạn) — bài đã
+                // tải rồi thì phát lại không cần resolve mới.
+                let mut downloaded_fresh = false;
+                let downloaded: Result<PathBuf, music::MusicError> = match mp3_key
+                    .as_ref()
+                    .and_then(|k| media_cache_copy_to_temp(cache, k, "mp3"))
+                {
+                    Some(p) => {
+                        println!("[scl] audio cache hit mp3 id={}", track.id);
+                        Ok(p)
+                    }
+                    None => match stream_url {
+                        // Quality đã tách từ lệnh (128/320, mặc định
+                        // 128k ở HLS nếu None) — trước đây luôn truyền
+                        // None nên `/scl ... 320` không bao giờ có tác dụng.
+                        Ok(url) => {
+                            let r = music::soundcloud::download_to_file(
+                                http, &url, "mp3", &link, quality,
+                            )
+                            .await
+                            .map(PathBuf::from);
+                            if r.is_ok() {
+                                downloaded_fresh = true;
+                                // Ghi MP3 vừa tải vào cache để lần chọn
+                                // sau khỏi tải lại (lỗi ghi cache không
+                                // chặn đường phát — `store` nuốt lỗi).
+                                if let (Ok(p), Some(key)) = (&r, &mp3_key) {
+                                    if let Ok(bytes) = std::fs::read(p) {
+                                        cache.store(key, &bytes, "audio/mpeg");
+                                        println!(
+                                            "[scl] audio cache store mp3 id={} {}B",
+                                            track.id,
+                                            bytes.len()
+                                        );
+                                    }
+                                }
+                            }
+                            r
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                let mp3_path = match downloaded {
+                    Ok(p) => {
+                        // Chỉ ghi nhận 1 lần tải nhạc cho /stats (hàng
+                        // NHẠC TẢI) khi tải thật từ mạng; trúng cache
+                        // MP3 thì không đếm (không tốn băng thông).
+                        if downloaded_fresh {
+                            commands::metrics::shared_metrics().record_music_download();
+                        }
+                        p
+                    }
+                    Err(e) => {
+                        Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
+                        commands::metrics::shared_metrics().record_error();
+                        return Reply::Text(format!(
+                            "❌ Không tải được bài \"{title}\": {e}\nLink: {link}",
+                            title = track.title,
+                        ));
+                    }
+                };
+                Self::scl_progress(bot, ack_id, thread_id, is_group, "🎵").await;
         // Convert MP3 → AAC bằng ffmpeg (blocking, tối đa 180s như JS
         // `processAudio`).
         let mp3_for_convert = mp3_path.clone();
@@ -2678,8 +2733,20 @@ impl Router {
             }),
         )
         .await;
-        let aac_path = match converted {
-            Ok(Ok(Ok(p))) => p,
+        let converted_aac = match converted {
+            Ok(Ok(Ok(p))) => {
+                // Ghi AAC vừa convert vào cache: lần chọn sau trúng
+                // cache AAC thì khỏi cả resolve + tải + convert.
+                if let (Some(key), Ok(bytes)) = (&aac_key, std::fs::read(&p)) {
+                    cache.store(key, &bytes, "audio/aac");
+                    println!(
+                        "[scl] audio cache store aac id={} {}B",
+                        track.id,
+                        bytes.len()
+                    );
+                }
+                p
+            }
             Ok(Ok(Err(e))) => {
                 schedule_cleanup(mp3_path);
                 Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
@@ -2708,7 +2775,13 @@ impl Router {
                 ));
             }
         };
-        schedule_cleanup(mp3_path.clone());
+                mp3_to_clean = Some(mp3_path);
+                converted_aac
+            }
+        };
+        if let Some(m) = mp3_to_clean {
+            schedule_cleanup(m);
+        }
         schedule_cleanup(aac_path.clone());
         Self::scl_progress(bot, ack_id, thread_id, is_group, "📤").await;
         // Upload AAC rồi gửi voice (không gửi file mp3 đính kèm).
@@ -8101,6 +8174,51 @@ fn sticker_send_url(cdn_url: &str) -> String {
 /// timeout 10s, 1 retry, lỗi → null). Trả `None` khi tải lỗi/timeout/
 /// ảnh rỗng — caller bỏ qua, canvas tự vẽ cover fallback. Không bao
 /// giờ trả Err: lỗi ảnh không được làm hỏng voice đã gửi trước đó.
+/// Cache audio /scl + ảnh bìa trên đĩa (mục 10, phần b) — dùng chung
+/// `media::cache::MediaCache` với /tiktok + autodown: TTL 24h, tối đa
+/// 500MB, xóa file cũ nhất khi vượt (xem `media::cache::MediaCache`).
+/// Key là chuỗi bất kỳ (cache hash SHA-256 của key), KHÔNG nhất thiết
+/// là URL: link stream SoundCloud có ký và xoay theo lần resolve nên
+/// key theo URL sẽ trượt mãi — audio key theo track id + chất lượng
+/// (128/320) mới trúng khi chọn lại cùng bài; ảnh bìa key theo đúng
+/// URL ảnh (URL bìa ổn định theo track).
+/// Chỉ cache nhạc/ảnh công khai đã tải về; KHÔNG cache cookie/account
+/// (cache này không bao giờ nhận các file đó).
+/// - `scl-aac:{id}:{q}`: AAC đã convert xong (đường gửi voice).
+/// - `scl-mp3:{id}:{q}`: MP3 sau tải/transcode HLS (còn phải convert).
+/// `media_cache_copy_to_temp` trả về file TẠM MỚI copy từ cache (không
+/// bao giờ trả thẳng đường dẫn file cache): caller vẫn
+/// `schedule_cleanup` file tạm sau 180s như cũ, file cache gốc không
+/// bao giờ bị xóa nhầm.
+static SCL_CACHE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn scl_audio_cache_key(kind: &str, track_id: &str, quality: Option<i64>) -> Option<String> {
+    let id = track_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(format!("scl-{kind}:{id}:{}", quality.unwrap_or(128)))
+}
+
+fn media_cache_copy_to_temp(
+    cache: &media::cache::MediaCache,
+    key: &str,
+    ext: &str,
+) -> Option<PathBuf> {
+    let cached = cache.lookup(key)?;
+    let bytes = std::fs::read(&cached).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let sequence = SCL_CACHE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "scl-cache-{}-{sequence}.{ext}",
+        std::process::id()
+    ));
+    std::fs::write(&path, &bytes).ok()?;
+    Some(path)
+}
+
 async fn download_thumbnail(http: &reqwest::Client, url: &str) -> Option<PathBuf> {
     if url.trim().is_empty() {
         return None;
@@ -8116,6 +8234,15 @@ async fn download_thumbnail(http: &reqwest::Client, url: &str) -> Option<PathBuf
             "jpg"
         }
     };
+    // Cache ảnh bìa (mục 10b): cùng 1 ảnh bìa cho nhiều lần phát lại
+    // thì khỏi tải lại — file trả về vẫn là bản copy tạm (caller
+    // `schedule_cleanup` sau render nên không được trả thẳng file cache).
+    let cache = media::cache::default_cache();
+    if let Some(p) = media_cache_copy_to_temp(cache, url.trim(), &ext) {
+        println!("[scl] thumb cache hit {url}");
+        return Some(p);
+    }
+    println!("[scl] thumb cache miss {url}");
     for _ in 0..2 {
         let resp = http
             .get(url)
@@ -8125,6 +8252,7 @@ async fn download_thumbnail(http: &reqwest::Client, url: &str) -> Option<PathBuf
         match resp {
             Ok(r) if r.status().is_success() => match r.bytes().await {
                 Ok(bytes) if !bytes.is_empty() => {
+                    cache.store(url.trim(), &bytes, &format!("image/{ext}"));
                     let path = std::env::temp_dir().join(format!(
                         "scl-thumb-{}-{}.{}",
                         std::process::id(),
@@ -11094,5 +11222,92 @@ mod stk_cache_temp_path_tests {
         assert_ne!(first, second);
         assert!(first.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
         assert!(second.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
+    }
+}
+
+
+#[cfg(test)]
+mod scl_media_cache_tests {
+    use super::{media_cache_copy_to_temp, scl_audio_cache_key};
+    use media::cache::MediaCache;
+    use std::time::Duration;
+
+    fn test_cache(tag: &str) -> (MediaCache, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "scl_media_cache_test_{}_{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        (
+            MediaCache::with_config(root.clone(), Duration::from_secs(3600), 1024 * 1024),
+            root,
+        )
+    }
+
+    #[test]
+    fn audio_cache_key_theo_track_va_quality() {
+        // Quality None = 128k mặc định; 320 tách riêng khỏi 128.
+        assert_eq!(
+            scl_audio_cache_key("aac", "12345", None),
+            Some("scl-aac:12345:128".to_string())
+        );
+        assert_eq!(
+            scl_audio_cache_key("mp3", "12345", Some(320)),
+            Some("scl-mp3:12345:320".to_string())
+        );
+        assert_ne!(
+            scl_audio_cache_key("aac", "12345", Some(128)),
+            scl_audio_cache_key("aac", "12345", Some(320))
+        );
+        // Track id rỗng/trắng thì không cache (tránh key chung cho mọi
+        // bài không có id — phát nhầm bài).
+        assert_eq!(scl_audio_cache_key("aac", "", None), None);
+        assert_eq!(scl_audio_cache_key("aac", "   ", Some(128)), None);
+    }
+
+    #[test]
+    fn cache_copy_tra_file_tam_dung_bytes_va_khong_xoa_file_goc() {
+        let (cache, root) = test_cache("copy");
+        let key = scl_audio_cache_key("aac", "777", None).unwrap();
+        // Chưa lưu thì miss.
+        assert!(media_cache_copy_to_temp(&cache, &key, "aac").is_none());
+        // Lưu bytes rồi copy: file tạm khác đường dẫn cache, bytes bằng nhau.
+        let bytes = vec![b'A'; 4096];
+        cache.store(&key, &bytes, "audio/aac");
+        let tmp = media_cache_copy_to_temp(&cache, &key, "aac")
+            .expect("đã lưu thì copy phải trúng");
+        assert_eq!(std::fs::read(&tmp).unwrap(), bytes);
+        assert_ne!(tmp, cache.lookup(&key).unwrap(), "phải là file tạm, không phải file cache");
+        // Xóa file tạm (như schedule_cleanup) không ảnh hưởng cache gốc.
+        std::fs::remove_file(&tmp).unwrap();
+        assert!(cache.lookup(&key).is_some(), "file cache gốc phải còn sau khi xóa file tạm");
+        // 2 lần copy ra 2 file tạm khác nhau.
+        let a = media_cache_copy_to_temp(&cache, &key, "aac").unwrap();
+        let b = media_cache_copy_to_temp(&cache, &key, "aac").unwrap();
+        assert_ne!(a, b);
+        let _ = std::fs::remove_file(a);
+        let _ = std::fs::remove_file(b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_roundtrip_nhanh_hon_tai_lai() {
+        // Đo trước/sau ở mức unit: 1 vòng store + lookup + copy file
+        // ~4KB phải xong trong <100ms — so với tải + transcode HLS
+        // (tới 90s) + convert AAC (tới 180s) ở lần phát đầu.
+        let (cache, root) = test_cache("timing");
+        let key = scl_audio_cache_key("mp3", "888", Some(320)).unwrap();
+        let bytes = vec![b'M'; 1_000_000];
+        let started = std::time::Instant::now();
+        cache.store(&key, &bytes, "audio/mpeg");
+        let tmp = media_cache_copy_to_temp(&cache, &key, "mp3").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(std::fs::read(&tmp).unwrap().len(), 1_000_000);
+        assert!(
+            elapsed.as_millis() < 100,
+            "store+lookup+copy 1MB phải <100ms, thực tế: {elapsed:?}"
+        );
+        let _ = std::fs::remove_file(tmp);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
