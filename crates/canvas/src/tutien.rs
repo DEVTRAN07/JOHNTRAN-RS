@@ -2009,6 +2009,24 @@ pub fn render_tutien_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
             contribution: data_u(&data, "contribution"),
             leader: data_str(&data, "leader"),
         }),
+        // GĐ5: boss tự động xuất hiện / đại chiến tông môn (renderer đã
+        // có từ GĐ3, giờ mới nối dây theo spec của games::tutien_cmd).
+        "boss_spawn" => render_boss_spawn(&Boss {
+            name: data_str(&data, "name"),
+            hp_pct: data
+                .get("hp_pct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as f32,
+            reward: data_str(&data, "reward"),
+            time_left: data_str(&data, "time_left"),
+            location: data_str(&data, "location"),
+        }),
+        "daichien" => render_daichien(&DaiChien {
+            clan_a: data_str(&data, "clan_a"),
+            clan_b: data_str(&data, "clan_b"),
+            time: data_str(&data, "time"),
+            prize: data_str(&data, "prize"),
+        }),
         // GĐ4: túi đồ / cửa hàng / chợ đen / PK / BXH.
         "tui" => {
             let items: Vec<Item> = data
@@ -2173,6 +2191,29 @@ mod tests {
         // PNG thật, đủ lớn (không phải thẻ rỗng).
         assert!(png.len() > 10_000, "{kind}: png qua nho {}", png.len());
         assert_eq!(&png[1..4], b"PNG");
+    }
+
+    #[test]
+    fn gd5_boss_spawn_daichien_du_kho() {
+        renders(
+            "boss_spawn",
+            serde_json::json!({
+                "name": "Cửu Vĩ Thiên Hồ",
+                "hp_pct": 1.0,
+                "reward": "Kết liễu +300 EXP · +500 Linh Thạch.",
+                "time_left": "Boss tự động · 6 giờ/lần",
+                "location": "Tiên giới",
+            }),
+        );
+        renders(
+            "daichien",
+            serde_json::json!({
+                "clan_a": "Thanh Vân Tông",
+                "clan_b": "Hắc Long Hội",
+                "time": "20h00 Chủ Nhật",
+                "prize": "Thanh Vân Tông thắng 1000 — 500 · Thắng +200 EXP +300 LT",
+            }),
+        );
     }
 
     #[test]

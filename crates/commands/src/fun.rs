@@ -2525,11 +2525,30 @@ async fn is_group_admin(ctx: &CmdCtx<'_>) -> bool {
     crate::eventcmds::is_group_admin_from_info(&info, ctx.thread_id, ctx.uid_from)
 }
 
+/// Lệnh `/tt ...` nào cần xác minh quyền bật/tắt (admin bot role 2
+/// hoặc QTV nhóm): on/off, reset, boss on/off, tm auto on/off.
+/// Chỉ bật/tắt mới cần quyền — xem trạng thái (`/tt boss`, `/tt tm
+/// auto` trần) không tốn 1 lượt API `get_group_info` (đường <1s).
+fn needs_toggle_check(args: &[String]) -> bool {
+    let first = args.first().map(|s| s.to_lowercase());
+    let second = args.get(1).map(|s| s.to_lowercase());
+    let third = args.get(2).map(|s| s.to_lowercase());
+    match first.as_deref() {
+        Some("on") | Some("off") | Some("reset") => true,
+        Some("boss") => matches!(second.as_deref(), Some("on") | Some("off")),
+        Some("tm") => {
+            second.as_deref() == Some("auto")
+                && matches!(third.as_deref(), Some("on") | Some("off"))
+        }
+        _ => false,
+    }
+}
+
 pub async fn tutien(ctx: &CmdCtx<'_>) -> CmdReply {
     let args: Vec<String> = ctx.args.clone();
-    let first = args.first().map(|s| s.to_lowercase());
-    // Chỉ xác minh quyền khi on/off (xem ghi chú trên).
-    let can_toggle = if matches!(first.as_deref(), Some("on") | Some("off")) {
+    // Chỉ xác minh quyền khi on/off/reset/boss on|off/tm auto (xem ghi
+    // chú trên) — GĐ5 thêm reset + 2 cờ auto vào cùng mẫu.
+    let can_toggle = if needs_toggle_check(&args) {
         is_admin(ctx) || is_group_admin(ctx).await
     } else {
         false

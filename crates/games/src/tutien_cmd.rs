@@ -65,6 +65,7 @@ pub const SHORT_KEYWORDS: &[&str] = &[
     "hd", "hoso", "linhcan", "daohieu", "diemdanh", "on", "off", "va", "van", "tinhtoa", "dk",
     "luyen", "duc", "an", "ch", "pet", "pb", "thap", "sanboss", "tm",
     "cp", "tui", "mac", "ban", "soi", "shop", "choden", "trade", "pk", "bxh",
+    "boss",
 ];
 
 // ── Linh Căn Ngũ Hành ───────────────────────────────────────────────────────
@@ -769,6 +770,16 @@ impl Player {
     }
 }
 
+/// Yêu cầu reset đang chờ xác nhận (GĐ5 — `/tt reset`): chỉ người đã
+/// gõ `/tt reset` mới được xác nhận, trong cửa sổ
+/// `RESET_CONFIRM_WINDOW_MS`, quá hạn phải gõ lại.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResetPending {
+    pub uid: String,
+    pub expires_at_ms: u64,
+}
+
 /// Toàn bộ state Tu Tiên: key hồ sơ `"group_id:uid"`, cờ bật/tắt
 /// theo nhóm (vắng = TẮT — nhóm mới mặc định TẮT như bot OFF).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -780,6 +791,19 @@ pub struct TuTienState {
     pub bosses: HashMap<String, GroupBoss>,
     /// Tông môn theo nhóm (GĐ3): key = `"{thread}:{tên tông lowercase}"`.
     pub sects: HashMap<String, Sect>,
+    // ── GĐ5 ──────────────────────────────────────────────────────────
+    /// Boss tự động theo nhóm (GĐ5 — `/tt boss on|off`, vắng = TẮT).
+    pub boss_auto: HashMap<String, bool>,
+    /// Đại chiến Tông Môn tự động theo nhóm (GĐ5 — `/tt tm auto on|off`).
+    pub tm_auto: HashMap<String, bool>,
+    /// Mốc ms lần boss tự động xuất hiện gần nhất theo nhóm (để giữ
+    /// nhịp `BOSS_AUTO_INTERVAL_MS`; 0 = chưa từng spawn tự động).
+    pub boss_auto_last_ms: HashMap<String, u64>,
+    /// Ngày Saigon ("YYYY-MM-DD", Chủ nhật) đã đánh đại chiến gần nhất
+    /// theo nhóm — 1 tuần chỉ đánh 1 trận.
+    pub tm_war_last_date: HashMap<String, String>,
+    /// Yêu cầu reset đang chờ xác nhận theo nhóm (GĐ5).
+    pub reset_pending: HashMap<String, ResetPending>,
 }
 
 fn sect_key(thread_id: &str, name: &str) -> String {
@@ -809,6 +833,24 @@ impl TuTienState {
 
     pub fn set_enabled(&mut self, thread_id: &str, enabled: bool) {
         self.groups_enabled.insert(thread_id.to_string(), enabled);
+    }
+
+    /// Boss tự động có đang bật trong nhóm không (vắng = TẮT).
+    pub fn is_boss_auto(&self, thread_id: &str) -> bool {
+        self.boss_auto.get(thread_id).copied().unwrap_or(false)
+    }
+
+    pub fn set_boss_auto(&mut self, thread_id: &str, enabled: bool) {
+        self.boss_auto.insert(thread_id.to_string(), enabled);
+    }
+
+    /// Đại chiến Tông Môn tự động có đang bật trong nhóm không (vắng = TẮT).
+    pub fn is_tm_auto(&self, thread_id: &str) -> bool {
+        self.tm_auto.get(thread_id).copied().unwrap_or(false)
+    }
+
+    pub fn set_tm_auto(&mut self, thread_id: &str, enabled: bool) {
+        self.tm_auto.insert(thread_id.to_string(), enabled);
     }
 
     pub fn get(&self, thread_id: &str, uid: &str) -> Option<&Player> {
@@ -1818,6 +1860,215 @@ pub fn boss_attack(
     })
 }
 
+// ── GĐ5: boss tự động + đại chiến tông môn tự động + reset ────────────────
+//
+// Cơ chế hẹn giờ: bot KHÔNG có scheduler riêng — `listen.rs` dùng
+// `tokio::time::interval(60s)` (`autosend_tick`) trong vòng select
+// chính; mỗi tick spawn task nền gọi `router.run_autosend_tick()`.
+// GĐ5 dùng CÙNG cơ chế đó (`router.run_tutien_tick()`, cùng tick 60s,
+// `tutien_tick_lock` chống chồng) — không chế scheduler mới.
+// Mọi hàm dưới đây đều thuần (không I/O): tick thu thập event rồi
+// router vẽ thẻ + gửi; test được bằng `now_ms` cố định.
+
+/// Nhịp boss tự động: boss mới xuất hiện tối đa 6 giờ/lần/nhóm.
+pub const BOSS_AUTO_INTERVAL_MS: u64 = 6 * 60 * 60 * 1_000;
+/// Đại chiến Tông Môn tự động: Chủ nhật 20:00 giờ Sài Gòn.
+pub const TM_WAR_WEEKDAY_SUNDAY: u32 = 0;
+pub const TM_WAR_HOUR_SAIGON: u32 = 20;
+/// Tick 60s nên cửa sổ "đã tới giờ" rộng 5 phút đầu giờ (tick đầu
+/// tiên trong cửa sổ nổ trận; `tm_war_last_date` chặn nổ lần 2).
+pub const TM_WAR_WINDOW_MIN: u32 = 5;
+/// Thưởng đại chiến: mỗi thành viên tông thắng +200 EXP +300 LT,
+/// tông thua +50 EXP +100 LT.
+pub const TM_WAR_EXP_WIN: u64 = 200;
+pub const TM_WAR_LT_WIN: i64 = 300;
+pub const TM_WAR_EXP_LOSE: u64 = 50;
+pub const TM_WAR_LT_LOSE: i64 = 100;
+/// Cửa sổ xác nhận reset: gõ `/tt reset xacnhan` trong 5 phút.
+pub const RESET_CONFIRM_WINDOW_MS: u64 = 5 * 60 * 1_000;
+
+/// (thứ trong tuần, giờ, phút) theo giờ Sài Gòn (UTC+7) từ ms epoch.
+/// Thứ: 0 = Chủ nhật … 6 = Thứ bảy (epoch 1970-01-01 là Thứ 5).
+pub fn saigon_parts(now_ms: u64) -> (u32, u32, u32) {
+    let secs = (now_ms / 1000) as i64 + 7 * 3600;
+    let days = secs.div_euclid(86_400);
+    let weekday = (days + 4).rem_euclid(7) as u32;
+    let tod = secs.rem_euclid(86_400);
+    (weekday, (tod / 3600) as u32, ((tod % 3600) / 60) as u32)
+}
+
+/// Đã tới giờ đại chiến chưa: Chủ nhật 20:00–20:05 giờ Sài Gòn và
+/// tuần này (ngày Chủ nhật này) chưa đánh.
+pub fn tm_war_due(now_ms: u64, last_war_date: Option<&str>) -> bool {
+    let (weekday, hour, minute) = saigon_parts(now_ms);
+    if weekday != TM_WAR_WEEKDAY_SUNDAY || hour != TM_WAR_HOUR_SAIGON || minute >= TM_WAR_WINDOW_MIN
+    {
+        return false;
+    }
+    last_war_date.map(|d| d != saigon_date(now_ms)).unwrap_or(true)
+}
+
+/// Tổng lực chiến của 1 tông (cộng lực chiến mọi thành viên còn hồ sơ).
+pub fn sect_power(state: &TuTienState, thread_id: &str, sect: &Sect) -> i64 {
+    sect.members.iter().filter_map(|uid| state.get(thread_id, uid)).map(|p| p.power()).sum()
+}
+
+/// Boss tự động vừa xuất hiện (để tick gửi thẻ thông báo).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossAutoSpawn {
+    pub name: String,
+    pub spawn_index: u32,
+    pub hp_max: i64,
+}
+
+/// Spawn boss tự động khi tới lịch: game BẬT + boss auto BẬT + không
+/// có boss đang sống + không trong giờ chờ hồi sinh + đã đủ 6 giờ kể
+/// từ lần spawn tự động trước. Dùng chung `spawn_boss` GĐ3 nên tên/HP
+/// (1500 + 500×) và thưởng kết liễu (+300 EXP +500 LT) y hệt boss tay.
+pub fn boss_auto_spawn(state: &mut TuTienState, thread_id: &str, now_ms: u64) -> Option<BossAutoSpawn> {
+    if !state.is_enabled(thread_id) || !state.is_boss_auto(thread_id) {
+        return None;
+    }
+    if let Some(b) = state.bosses.get(thread_id) {
+        // Boss đang sống (respawn_at_ms = 0) → không spawn chồng.
+        if b.respawn_at_ms == 0 {
+            return None;
+        }
+        // Boss vừa bị hạ, chưa tới giờ hồi sinh → chờ.
+        if now_ms < b.respawn_at_ms {
+            return None;
+        }
+    }
+    let last = state.boss_auto_last_ms.get(thread_id).copied().unwrap_or(0);
+    if now_ms < last.saturating_add(BOSS_AUTO_INTERVAL_MS) {
+        return None;
+    }
+    spawn_boss(state, thread_id);
+    state.boss_auto_last_ms.insert(thread_id.to_string(), now_ms);
+    let b = state.bosses.get(thread_id)?;
+    Some(BossAutoSpawn { name: b.name.clone(), spawn_index: b.spawn_index, hp_max: b.hp_max })
+}
+
+/// Kết quả 1 trận đại chiến Tông Môn tự động.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TmWarResult {
+    pub sect_a: String,
+    pub sect_b: String,
+    pub score_a: i64,
+    pub score_b: i64,
+    pub winner: String,
+    pub winners_rewarded: u32,
+    pub losers_rewarded: u32,
+}
+
+/// Đại chiến Tông Môn tự động: tới Chủ nhật 20:00 giờ Sài Gòn, 2 tông
+/// mạnh nhất nhóm (tổng lực chiến thành viên) đối đầu; điểm = tổng
+/// lực chiến, cao hơn thắng (hòa điểm → đông thành viên hơn thắng →
+/// tên trước thắng, để kết quả ổn định). Thưởng mọi thành viên 2 tông:
+/// thắng +200 EXP +300 LT, thua +50 EXP +100 LT. 1 tuần chỉ 1 trận.
+pub fn tm_war_fight(state: &mut TuTienState, thread_id: &str, now_ms: u64) -> Option<TmWarResult> {
+    if !state.is_enabled(thread_id) || !state.is_tm_auto(thread_id) {
+        return None;
+    }
+    let today = saigon_date(now_ms);
+    if !tm_war_due(now_ms, state.tm_war_last_date.get(thread_id).map(|s| s.as_str())) {
+        return None;
+    }
+    let prefix = format!("{thread_id}:");
+    let mut sects: Vec<(String, i64, usize)> = state
+        .sects
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .map(|(_, s)| (s.name.clone(), sect_power(state, thread_id, s), s.members.len()))
+        .collect();
+    if sects.len() < 2 {
+        return None;
+    }
+    sects.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    let (sect_a, score_a, _) = sects[0].clone();
+    let (sect_b, score_b, _) = sects[1].clone();
+    let winner = sect_a.clone();
+    let mut winners_rewarded = 0u32;
+    let mut losers_rewarded = 0u32;
+    for (name, is_winner) in [(&sect_a, true), (&sect_b, false)] {
+        let Some(sect) = state.find_sect(thread_id, name).cloned() else {
+            continue;
+        };
+        for uid in &sect.members {
+            let Some(p) = state.get_mut(thread_id, uid) else {
+                continue;
+            };
+            if is_winner {
+                p.exp += TM_WAR_EXP_WIN;
+                p.linh_thach += TM_WAR_LT_WIN;
+                winners_rewarded += 1;
+            } else {
+                p.exp += TM_WAR_EXP_LOSE;
+                p.linh_thach += TM_WAR_LT_LOSE;
+                losers_rewarded += 1;
+            }
+        }
+    }
+    state.tm_war_last_date.insert(thread_id.to_string(), today);
+    Some(TmWarResult {
+        sect_a,
+        sect_b,
+        score_a,
+        score_b,
+        winner,
+        winners_rewarded,
+        losers_rewarded,
+    })
+}
+
+/// 1 sự kiện tick GĐ5: thẻ Canvas gửi về 1 nhóm.
+#[derive(Debug, Clone)]
+pub struct TuTienTickEvent {
+    pub thread_id: String,
+    pub spec: serde_json::Value,
+}
+
+/// Quét mọi nhóm đang bật game: boss tự động tới lịch → spawn + thẻ
+/// `boss_spawn`; đại chiến tới giờ → đánh + thẻ `daichien`. Trả
+/// (events, changed) để store ghi file khi state đổi.
+pub fn tutien_tick(state: &mut TuTienState, now_ms: u64) -> (Vec<TuTienTickEvent>, bool) {
+    let mut events = Vec::new();
+    let mut changed = false;
+    let groups: Vec<String> =
+        state.groups_enabled.iter().filter(|(_, on)| **on).map(|(g, _)| g.clone()).collect();
+    for g in groups {
+        if let Some(spawn) = boss_auto_spawn(state, &g, now_ms) {
+            changed = true;
+            events.push(TuTienTickEvent { thread_id: g.clone(), spec: boss_auto_spec(&spawn, true) });
+        }
+        if let Some(war) = tm_war_fight(state, &g, now_ms) {
+            changed = true;
+            events.push(TuTienTickEvent { thread_id: g.clone(), spec: tm_war_spec(&war, true) });
+        }
+    }
+    (events, changed)
+}
+
+/// Xóa TOÀN BỘ dữ liệu Tu Tiên của 1 nhóm (reset GĐ5): hồ sơ người
+/// chơi, boss, tông môn, cờ boss/tm auto, mốc spawn/war, yêu cầu reset
+/// đang chờ. KHÔNG đụng nhóm khác, KHÔNG đụng dữ liệu ngoài game
+/// (rank, topchat, config…) và KHÔNG đổi cờ bật/tắt game của nhóm.
+/// Trả số hồ sơ người chơi đã xóa.
+pub fn wipe_group(state: &mut TuTienState, thread_id: &str) -> usize {
+    let prefix = format!("{thread_id}:");
+    let before = state.players.len();
+    state.players.retain(|k, _| !k.starts_with(&prefix));
+    let removed = before - state.players.len();
+    state.bosses.remove(thread_id);
+    state.sects.retain(|k, _| !k.starts_with(&prefix));
+    state.boss_auto.remove(thread_id);
+    state.tm_auto.remove(thread_id);
+    state.boss_auto_last_ms.remove(thread_id);
+    state.tm_war_last_date.remove(thread_id);
+    state.reset_pending.remove(thread_id);
+    removed
+}
+
 // ── GĐ3: tông môn ──────────────────────────────────────────────────────────
 
 /// Chuẩn hóa tên tông: gọn khoảng trắng, 1–20 ký tự, chỉ chữ/số/khoảng trắng.
@@ -2545,6 +2796,17 @@ impl TuTienStore {
         }
         out
     }
+
+    /// Tick GĐ5 (boss tự động + đại chiến tự động): chạy
+    /// `tutien_tick` rồi ghi file khi state đổi. Trả các event để
+    /// router vẽ thẻ + gửi về từng nhóm.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<TuTienTickEvent> {
+        let (events, changed) = tutien_tick(&mut self.state, now_ms);
+        if changed {
+            self.persist();
+        }
+        events
+    }
 }
 
 fn load_state_file(path: &std::path::Path) -> TuTienState {
@@ -2649,16 +2911,16 @@ pub fn tutien_canvas_spec(
     })
 }
 
-fn menu_spec(game_on: bool, players: usize) -> serde_json::Value {
-    tutien_canvas_spec(
+fn menu_spec(game_on: bool, players: usize, boss_auto: bool, tm_auto: bool) -> serde_json::Value {
+    let mut spec = tutien_canvas_spec(
         "menu",
         "PHI THĂNG TIÊN GIỚI",
         "Bí tịch tu tiên • Lệnh /tt",
         game_on,
         vec![
             ("Trạng thái", if game_on { "ĐANG MỞ".to_string() } else { "ĐANG TẮT".to_string() }),
-            ("Boss tự động", "TẮT".to_string()),
-            ("Đại chiến 20h CN", "TẮT".to_string()),
+            ("Boss tự động", if boss_auto { "BẬT".to_string() } else { "TẮT".to_string() }),
+            ("Đại chiến 20h CN", if tm_auto { "BẬT".to_string() } else { "TẮT".to_string() }),
         ],
         vec![
             "/tt hd — Cẩm nang tu tiên A–Z".to_string(),
@@ -2687,6 +2949,9 @@ fn menu_spec(game_on: bool, players: usize) -> serde_json::Value {
             "/tt trade @người <mã/lt> [sl] — giao dịch đồ / Linh Thạch".to_string(),
             "/tt pk @người — Đấu PK (thắng +EXP + Linh Thạch)".to_string(),
             "/tt bxh [lc|lt|vip] — Bảng xếp hạng nhóm (top 10)".to_string(),
+            "/tt boss — Xem boss hiện tại · /tt boss on | off — bật/tắt boss tự động (Admin bot hoặc QTV nhóm, boss xuất hiện 6 giờ/lần)".to_string(),
+            "/tt tm auto on | off — Bật/tắt Đại chiến Tông Môn tự động (Chủ nhật 20:00 giờ Sài Gòn)".to_string(),
+            "/tt reset — Xóa toàn bộ dữ liệu Tu Tiên của nhóm (Admin bot hoặc QTV nhóm, cần xác nhận 2 bước)".to_string(),
             "tt join / tt out — Bật/tắt gõ lệnh ngắn".to_string(),
             "/tt on | off — Bật/tắt game (Admin bot hoặc QTV nhóm)".to_string(),
         ],
@@ -2696,7 +2961,12 @@ fn menu_spec(game_on: bool, players: usize) -> serde_json::Value {
         } else {
             "BÍ TỊCH TU TIÊN — Phi Thăng Tiên Giới đang tắt. Gõ /tt on để mở game."
         },
-    )
+    );
+    // GĐ5: trạng thái thật của boss auto / đại chiến (spec GĐ1 hardcode
+    // cả 2 là TẮT; renderer menu đọc 2 cờ này).
+    spec["bossAuto"] = serde_json::json!(boss_auto);
+    spec["daiChien"] = serde_json::json!(tm_auto);
+    spec
 }
 
 fn hd_spec(game_on: bool) -> serde_json::Value {
@@ -2721,7 +2991,9 @@ fn hd_spec(game_on: bool) -> serde_json::Value {
             "🦊 /tt pet — nhận linh thú theo Linh Căn, cho ăn bằng Linh Thạch để lên cấp (+lực chiến).".to_string(),
             "🏮 /tt pb — phụ bản: thắng +EXP + Linh Thạch, chờ 30 phút/lượt; /tt thap — leo Vạn Ma Tháp từng tầng, thưởng tăng theo tầng.".to_string(),
             "👹 /tt sanboss — boss chung cả nhóm, ai đánh cũng trừ HP; hạ boss thưởng lớn cho người kết liễu, boss mới sau 1 giờ.".to_string(),
+            "👹 /tt boss — xem boss hiện tại; /tt boss on | off — bật/tắt boss tự động (Admin bot hoặc QTV nhóm, boss xuất hiện 6 giờ/lần, HP 1500 + 500×mỗi boss trước).".to_string(),
             "🏯 /tt tm — tông môn: /tt tm create [tên] lập tông (1000 Linh Thạch), /tt tm join [tên] vào tông, /tt tm out rời tông.".to_string(),
+            "🏯 /tt tm auto on | off — bật/tắt Đại chiến Tông Môn tự động (Admin bot hoặc QTV nhóm): Chủ nhật 20:00 giờ Sài Gòn, 2 tông mạnh nhất đối đầu theo tổng lực chiến, thắng +200 EXP +300 Linh Thạch, thua +50 EXP +100 Linh Thạch.".to_string(),
             "💞 /tt cp @người — kết đôi đạo lữ (cả 2 phải join game); /tt cp huy — hủy đôi.".to_string(),
             "🎒 /tt tui — xem túi đồ; /tt mac <mã> — mặc vũ khí trong túi (+15 lực chiến/cấp, món cũ về túi); /tt ban <mã> [số lượng] — bán đồ lấy 1/2 giá mua (đồ đang mặc không bán được).".to_string(),
             "🔍 /tt soi @người — xem hồ sơ rút gọn của đạo hữu khác (cảnh giới, lực chiến, vũ khí, tông môn, đạo lữ).".to_string(),
@@ -2730,6 +3002,7 @@ fn hd_spec(game_on: bool) -> serde_json::Value {
             "🤝 /tt trade @người <mã vật phẩm/lt> [số lượng] — chuyển đồ hoặc Linh Thạch cho đạo hữu cùng nhóm.".to_string(),
             "⚔️ /tt pk @người — đấu PK theo lực chiến: thắng +100 EXP + tối đa 100 Linh Thạch, thua +5 EXP, chờ 5 phút/lượt.".to_string(),
             "🏆 /tt bxh [lc|lt|vip] — bảng xếp hạng nhóm top 10 theo lực chiến / Linh Thạch / đạo hạnh.".to_string(),
+            "🧹 /tt reset — xóa toàn bộ dữ liệu Tu Tiên của nhóm (Admin bot hoặc QTV nhóm): gõ 1 lần để xin reset, gõ /tt reset xacnhan trong 5 phút để xác nhận; chỉ xóa dữ liệu game của nhóm này.".to_string(),
             "💎 Linh Thạch: tiền trong game, dùng cho tu luyện (mở ở GĐ sau).".to_string(),
             "⌨️ tt join rồi gõ hoso / diemdanh… không cần /tt; tt out để tắt.".to_string(),
             "🛡️ /tt on | off — bật/tắt game (Admin bot hoặc QTV nhóm).".to_string(),
@@ -3128,6 +3401,80 @@ fn boss_spec(hit: &BossHit, game_on: bool) -> serde_json::Value {
 }
 
 /// Thẻ tông môn (kind `"tm"`): renderer `tutien.rs::render_tongmon`.
+/// Thẻ boss tự động xuất hiện (kind `"boss_spawn"`, GĐ5): renderer
+/// `tutien.rs::render_boss_spawn` đã có từ GĐ3, giờ mới nối dây.
+fn boss_auto_spec(spawn: &BossAutoSpawn, game_on: bool) -> serde_json::Value {
+    tutien_canvas_spec(
+        "boss_spawn",
+        "BOSS XUẤT HIỆN!",
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "name": &spawn.name,
+            "hp_pct": 1.0,
+            "reward": format!(
+                "Kết liễu +{} EXP · +{} Linh Thạch · tham gia +{} EXP +{} Linh Thạch.",
+                crate::format_vi(BOSS_KILL_EXP as i64),
+                crate::format_vi(BOSS_KILL_LT),
+                crate::format_vi(BOSS_PARTICIPANT_EXP as i64),
+                crate::format_vi(BOSS_PARTICIPANT_LT),
+            ),
+            "time_left": "Boss tự động · 6 giờ/lần".to_string(),
+            "location": "Tiên giới".to_string(),
+        }),
+        &format!(
+            "👹 BOSS XUẤT HIỆN! {} (HP {}) — gõ /tt sanboss để tham chiến! Kết liễu +{} EXP +{} Linh Thạch.",
+            spawn.name,
+            crate::format_vi(spawn.hp_max),
+            crate::format_vi(BOSS_KILL_EXP as i64),
+            crate::format_vi(BOSS_KILL_LT),
+        ),
+    )
+}
+
+/// Thẻ kết quả đại chiến Tông Môn tự động (kind `"daichien"`, GĐ5):
+/// renderer `tutien.rs::render_daichien` đã có từ GĐ3, giờ mới nối
+/// dây. Điểm + người thắng ghi vào `prize`/`caption` (renderer cũ
+/// không có ô điểm riêng — không vẽ lại mẫu thẻ, thiết kế lại sau GĐ5).
+fn tm_war_spec(war: &TmWarResult, game_on: bool) -> serde_json::Value {
+    tutien_canvas_spec(
+        "daichien",
+        "ĐẠI CHIẾN TÔNG MÔN",
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "clan_a": &war.sect_a,
+            "clan_b": &war.sect_b,
+            "time": "20h00 Chủ Nhật".to_string(),
+            "prize": format!(
+                "{} thắng {} — {} · Thắng +{} EXP +{} LT · Thua +{} EXP +{} LT",
+                war.winner,
+                crate::format_vi(war.score_a),
+                crate::format_vi(war.score_b),
+                crate::format_vi(TM_WAR_EXP_WIN as i64),
+                crate::format_vi(TM_WAR_LT_WIN),
+                crate::format_vi(TM_WAR_EXP_LOSE as i64),
+                crate::format_vi(TM_WAR_LT_LOSE),
+            ),
+        }),
+        &format!(
+            "🏯 ĐẠI CHIẾN TÔNG MÔN! {} thắng {} ({} — {})! Thắng +{} EXP +{} LT, thua +{} EXP +{} LT.",
+            war.winner,
+            if war.winner == war.sect_a { &war.sect_b } else { &war.sect_a },
+            crate::format_vi(war.score_a),
+            crate::format_vi(war.score_b),
+            crate::format_vi(TM_WAR_EXP_WIN as i64),
+            crate::format_vi(TM_WAR_LT_WIN),
+            crate::format_vi(TM_WAR_EXP_LOSE as i64),
+            crate::format_vi(TM_WAR_LT_LOSE),
+        ),
+    )
+}
+
 fn tm_spec(sect: &Sect, game_on: bool) -> serde_json::Value {
     tutien_canvas_spec(
         "tm",
@@ -3493,6 +3840,89 @@ fn diemdanh_spec(p: &Player, out: &CheckinOutcome, week: [bool; 7], game_on: boo
     )
 }
 
+/// `/tt tm auto [on|off]` (GĐ5): bật/tắt Đại chiến Tông Môn tự động
+/// theo nhóm. Chỉ admin bot role 2 hoặc QTV nhóm (`can_toggle`).
+fn tm_auto_command(
+    state: &mut TuTienState,
+    thread_id: &str,
+    can_toggle: bool,
+    game_on: bool,
+    args: &[String],
+) -> TuTienOutput {
+    let sub = args.get(2).map(|a| a.to_lowercase()).unwrap_or_default();
+    match sub.as_str() {
+        "on" | "off" => {
+            if !can_toggle {
+                return TuTienOutput::card(
+                    notice_spec(
+                        "⛔ KHÔNG CÓ QUYỀN",
+                        game_on,
+                        vec!["Chỉ Admin bot hoặc QTV nhóm mới bật/tắt được đại chiến tự động."
+                            .to_string()],
+                    ),
+                    false,
+                );
+            }
+            let want_on = sub == "on";
+            if want_on == state.is_tm_auto(thread_id) {
+                return TuTienOutput::card(
+                    notice_spec(
+                        if want_on { "🏯 ĐẠI CHIẾN ĐANG BẬT" } else { "🏯 ĐẠI CHIẾN ĐANG TẮT" },
+                        game_on,
+                        vec![if want_on {
+                            "Đại chiến Tông Môn tự động đã bật trong nhóm này rồi — Chủ nhật 20:00 giờ Sài Gòn."
+                                .to_string()
+                        } else {
+                            "Đại chiến Tông Môn tự động đã tắt trong nhóm này rồi.".to_string()
+                        }],
+                    ),
+                    false,
+                );
+            }
+            state.set_tm_auto(thread_id, want_on);
+            TuTienOutput::card(
+                notice_spec(
+                    if want_on { "✅ ĐÃ BẬT ĐẠI CHIẾN TỰ ĐỘNG" } else { "🚫 ĐÃ TẮT ĐẠI CHIẾN TỰ ĐỘNG" },
+                    game_on,
+                    vec![if want_on {
+                        "Đại chiến Tông Môn sẽ tự diễn ra Chủ nhật 20:00 giờ Sài Gòn — 2 tông mạnh nhất nhóm đối đầu."
+                            .to_string()
+                    } else {
+                        "Đại chiến Tông Môn không tự diễn ra nữa.".to_string()
+                    }],
+                ),
+                true,
+            )
+        }
+        "" => TuTienOutput::card(
+            notice_spec(
+                "🏯 ĐẠI CHIẾN TỰ ĐỘNG",
+                game_on,
+                vec![
+                    format!(
+                        "Trạng thái: {} (bật/tắt bằng /tt tm auto on | off).",
+                        if state.is_tm_auto(thread_id) { "BẬT" } else { "TẮT" }
+                    ),
+                    "Đại chiến diễn ra Chủ nhật 20:00 giờ Sài Gòn — 2 tông mạnh nhất nhóm đối đầu theo tổng lực chiến.".to_string(),
+                    "Thắng +200 EXP +300 Linh Thạch, thua +50 EXP +100 Linh Thạch cho mọi thành viên 2 tông.".to_string(),
+                ],
+            ),
+            false,
+        ),
+        _ => TuTienOutput::card(
+            notice_spec(
+                "🏯 ĐẠI CHIẾN TỰ ĐỘNG",
+                game_on,
+                vec![
+                    "/tt tm auto — xem trạng thái đại chiến tự động.".to_string(),
+                    "/tt tm auto on | off — bật/tắt (Admin bot hoặc QTV nhóm).".to_string(),
+                ],
+            ),
+            false,
+        ),
+    }
+}
+
 /// Xử lý `/tt ...` — GĐ1. Trả `TuTienReply::None` khi im lặng:
 /// game TẮT (trừ menu/hd/on), `/tt off` khi đã TẮT.
 pub fn handle_command(state: &mut TuTienState, input: TuTienInput<'_>) -> TuTienOutput {
@@ -3506,7 +3936,12 @@ pub fn handle_command(state: &mut TuTienState, input: TuTienInput<'_>) -> TuTien
     let first = args.first().map(|a| a.to_lowercase()).unwrap_or_default();
 
     match first.as_str() {
-        "" => TuTienOutput::card(menu_spec(game_on, state.player_count(thread_id)), false),
+        "" => TuTienOutput::card(menu_spec(
+                game_on,
+                state.player_count(thread_id),
+                state.is_boss_auto(thread_id),
+                state.is_tm_auto(thread_id),
+            ), false),
         "hd" => TuTienOutput::card(hd_spec(game_on), false),
         "on" | "off" => {
             if !can_toggle {
@@ -3567,6 +4002,211 @@ pub fn handle_command(state: &mut TuTienState, input: TuTienInput<'_>) -> TuTien
                 ),
                 true,
             )
+        }
+        // ── GĐ5: boss tự động (xem / bật / tắt) ──
+        "boss" => {
+            let sub = args.get(1).map(|a| a.to_lowercase()).unwrap_or_default();
+            match sub.as_str() {
+                "on" | "off" => {
+                    if !can_toggle {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                "⛔ KHÔNG CÓ QUYỀN",
+                                game_on,
+                                vec!["Chỉ Admin bot hoặc QTV nhóm mới bật/tắt được boss tự động."
+                                    .to_string()],
+                            ),
+                            false,
+                        );
+                    }
+                    let want_on = sub == "on";
+                    if want_on == state.is_boss_auto(thread_id) {
+                        return TuTienOutput::card(
+                            notice_spec(
+                                if want_on { "👹 BOSS TỰ ĐỘNG ĐANG BẬT" } else { "👹 BOSS TỰ ĐỘNG ĐANG TẮT" },
+                                game_on,
+                                vec![if want_on {
+                                    "Boss tự động đã bật trong nhóm này rồi — boss mới xuất hiện 6 giờ/lần."
+                                        .to_string()
+                                } else {
+                                    "Boss tự động đã tắt trong nhóm này rồi.".to_string()
+                                }],
+                            ),
+                            false,
+                        );
+                    }
+                    state.set_boss_auto(thread_id, want_on);
+                    TuTienOutput::card(
+                        notice_spec(
+                            if want_on { "✅ ĐÃ BẬT BOSS TỰ ĐỘNG" } else { "🚫 ĐÃ TẮT BOSS TỰ ĐỘNG" },
+                            game_on,
+                            vec![if want_on {
+                                "Boss sẽ tự xuất hiện 6 giờ/lần trong nhóm này — cả nhóm gõ /tt sanboss để đánh."
+                                    .to_string()
+                            } else {
+                                "Boss không tự xuất hiện nữa — muốn đánh boss thì gõ /tt sanboss để triệu hồi."
+                                    .to_string()
+                            }],
+                        ),
+                        true,
+                    )
+                }
+                "" => {
+                    if !game_on {
+                        return TuTienOutput::none(false);
+                    }
+                    let mut lines = vec![format!(
+                        "Boss tự động: {} (bật/tắt bằng /tt boss on | off).",
+                        if state.is_boss_auto(thread_id) { "BẬT — boss mới 6 giờ/lần" } else { "TẮT" }
+                    )];
+                    match state.bosses.get(thread_id) {
+                        Some(b) if b.respawn_at_ms == 0 => {
+                            let pct =
+                                if b.hp_max > 0 { (b.hp_now.max(0) * 100 / b.hp_max).max(0) } else { 0 };
+                            lines.push(format!(
+                                "👹 {} — HP {}/{} ({}%) — gõ /tt sanboss để đánh.",
+                                b.name,
+                                crate::format_vi(b.hp_now),
+                                crate::format_vi(b.hp_max),
+                                pct
+                            ));
+                        }
+                        Some(b) if now_ms < b.respawn_at_ms => {
+                            let secs = (b.respawn_at_ms - now_ms) / 1000;
+                            lines.push(if secs >= 60 {
+                                format!(
+                                    "Boss vừa bị hạ — boss mới xuất hiện sau {} phút {:02} giây.",
+                                    secs / 60,
+                                    secs % 60
+                                )
+                            } else {
+                                format!("Boss vừa bị hạ — boss mới xuất hiện sau {secs} giây.")
+                            });
+                        }
+                        Some(_) => {
+                            lines.push(
+                                "Boss mới sắp xuất hiện — gõ /tt sanboss để triệu hồi.".to_string(),
+                            );
+                        }
+                        None => lines.push(
+                            "Chưa có boss nào — gõ /tt sanboss để triệu hồi boss đầu tiên.".to_string(),
+                        ),
+                    }
+                    TuTienOutput::card(notice_spec("👹 BOSS", true, lines), false)
+                }
+                _ => TuTienOutput::card(
+                    notice_spec(
+                        "👹 BOSS TỰ ĐỘNG",
+                        game_on,
+                        vec![
+                            "/tt boss — xem boss hiện tại.".to_string(),
+                            "/tt boss on | off — bật/tắt boss tự động (Admin bot hoặc QTV nhóm)."
+                                .to_string(),
+                        ],
+                    ),
+                    false,
+                ),
+            }
+        }
+        // ── GĐ5: reset dữ liệu game theo nhóm (2 bước, chỉ admin/QTV) ──
+        "reset" => {
+            if !can_toggle {
+                return TuTienOutput::card(
+                    notice_spec(
+                        "⛔ KHÔNG CÓ QUYỀN",
+                        game_on,
+                        vec!["Chỉ Admin bot hoặc QTV nhóm mới reset được dữ liệu Tu Tiên của nhóm."
+                            .to_string()],
+                    ),
+                    false,
+                );
+            }
+            let sub = args.get(1).map(|a| a.to_lowercase()).unwrap_or_default();
+            match sub.as_str() {
+                "" => {
+                    state.reset_pending.insert(
+                        thread_id.to_string(),
+                        ResetPending {
+                            uid: uid.to_string(),
+                            expires_at_ms: now_ms + RESET_CONFIRM_WINDOW_MS,
+                        },
+                    );
+                    TuTienOutput::card(
+                        notice_spec(
+                            "⚠️ XÁC NHẬN RESET GAME",
+                            game_on,
+                            vec![
+                                "Reset sẽ XÓA HẾT dữ liệu Tu Tiên của nhóm này: toàn bộ hồ sơ người chơi, boss, tông môn, cờ boss/tm tự động."
+                                    .to_string(),
+                                "Dữ liệu nhóm khác và dữ liệu ngoài game (rank, topchat, config…) KHÔNG bị ảnh hưởng."
+                                    .to_string(),
+                                "Để xác nhận, chính bạn gõ: /tt reset xacnhan (trong 5 phút).".to_string(),
+                            ],
+                        ),
+                        true,
+                    )
+                }
+                "xacnhan" => {
+                    let pending = state.reset_pending.get(thread_id).cloned();
+                    match pending {
+                        None => TuTienOutput::card(
+                            notice_spec(
+                                "🧹 KHÔNG CÓ YÊU CẦU RESET",
+                                game_on,
+                                vec!["Chưa có yêu cầu reset nào đang chờ — gõ /tt reset trước để xin reset."
+                                    .to_string()],
+                            ),
+                            false,
+                        ),
+                        Some(p) if p.uid != uid => TuTienOutput::card(
+                            notice_spec(
+                                "🧹 KHÔNG PHẢI NGƯỜI XIN RESET",
+                                game_on,
+                                vec!["Chỉ người đã gõ /tt reset mới được xác nhận (gõ /tt reset để xin reset mới)."
+                                    .to_string()],
+                            ),
+                            false,
+                        ),
+                        Some(p) if now_ms > p.expires_at_ms => {
+                            state.reset_pending.remove(thread_id);
+                            TuTienOutput::card(
+                                notice_spec(
+                                    "🧹 YÊU CẦU RESET ĐÃ HẾT HẠN",
+                                    game_on,
+                                    vec!["Đã quá 5 phút kể từ lúc xin reset — gõ lại /tt reset để xin reset mới."
+                                        .to_string()],
+                                ),
+                                true,
+                            )
+                        }
+                        Some(_) => {
+                            let removed = wipe_group(state, thread_id);
+                            TuTienOutput::card(
+                                notice_spec(
+                                    "✅ ĐÃ RESET GAME",
+                                    game_on,
+                                    vec![format!(
+                                        "Đã xóa {removed} hồ sơ người chơi + boss + tông môn của nhóm này. Game bắt đầu lại từ đầu — gõ /tt hoso để tạo hồ sơ mới."
+                                    )],
+                                ),
+                                true,
+                            )
+                        }
+                    }
+                }
+                _ => TuTienOutput::card(
+                    notice_spec(
+                        "🧹 RESET GAME",
+                        game_on,
+                        vec![
+                            "/tt reset — xin reset dữ liệu Tu Tiên của nhóm này.".to_string(),
+                            "/tt reset xacnhan — xác nhận trong 5 phút (chỉ người xin reset)."
+                                .to_string(),
+                        ],
+                    ),
+                    false,
+                ),
+            }
         }
         "va" | "van" | "tinhtoa" | "dk" => {
             if !game_on {
@@ -3637,6 +4277,14 @@ pub fn handle_command(state: &mut TuTienState, input: TuTienInput<'_>) -> TuTien
         // ── GĐ3: luyện đan / ăn đan / đúc khí / cường hóa / pet /
         //    phụ bản / Vạn Ma Tháp / săn boss / tông môn ──
         "luyen" | "duc" | "an" | "ch" | "pet" | "pb" | "thap" | "sanboss" | "tm" => {
+            // GĐ5: `/tt tm auto on|off` — bật/tắt Đại chiến tự động.
+            // Chặn TRƯỚC cửa game TẮT: cờ auto là cài đặt nhóm, bật/tắt
+            // được cả khi game đang tắt (hiệu lực khi game bật lại).
+            if first == "tm"
+                && args.get(1).map(|a| a.eq_ignore_ascii_case("auto")).unwrap_or(false)
+            {
+                return tm_auto_command(state, thread_id, can_toggle, game_on, &args);
+            }
             if !game_on {
                 return TuTienOutput::none(false);
             }
@@ -4934,7 +5582,12 @@ pub fn handle_command(state: &mut TuTienState, input: TuTienInput<'_>) -> TuTien
             }
         }
         // Lệnh lạ → về menu (không im lặng, không báo lỗi text).
-        _ => TuTienOutput::card(menu_spec(game_on, state.player_count(thread_id)), false),
+        _ => TuTienOutput::card(menu_spec(
+                game_on,
+                state.player_count(thread_id),
+                state.is_boss_auto(thread_id),
+                state.is_tm_auto(thread_id),
+            ), false),
     }
 }
 
@@ -5832,6 +6485,239 @@ mod tests {
         assert_eq!(boss_max_hp(3), 2500);
         assert_eq!(boss_damage(100, 0.5), 120);
         assert!(boss_damage(0, 0.0) >= 10);
+    }
+
+    // ── GĐ5 ──────────────────────────────────────────────────────────────
+
+    /// Chủ nhật 2026-12-06 20:00 giờ Sài Gòn (đã verify bằng `date`).
+    const SUN_20H: u64 = 1_796_562_000_000;
+
+    /// 2 tông trong g1: Thanh Vân (u1 nhiều EXP → lực chiến cao) và
+    /// Hắc Long (u2 mới chơi) — để test đại chiến.
+    fn two_sects(st: &mut TuTienState) {
+        give_lt(st, "g1", "u1", 5_000);
+        give_lt(st, "g1", "u2", 5_000);
+        st.get_or_create("g1", "u1", "An").exp = 50_000;
+        assert!(matches!(
+            tm_create(st, "g1", "u1", "An", "Thanh Van"),
+            SectCreateResult::Created
+        ));
+        assert!(matches!(
+            tm_create(st, "g1", "u2", "Binh", "Hac Long"),
+            SectCreateResult::Created
+        ));
+    }
+
+    #[test]
+    fn boss_auto_lich_hp_khong_spawn_chong() {
+        // Game TẮT → không spawn.
+        let mut st = TuTienState::default();
+        st.set_boss_auto("g1", true);
+        assert!(boss_auto_spawn(&mut st, "g1", T0).is_none());
+        // Game BẬT nhưng auto TẮT → không spawn.
+        st.set_enabled("g1", true);
+        st.set_boss_auto("g1", false);
+        assert!(boss_auto_spawn(&mut st, "g1", T0).is_none());
+        // Bật auto → spawn ngay lần đầu (last = 0): boss 1, HP 1500.
+        st.set_boss_auto("g1", true);
+        let sp = boss_auto_spawn(&mut st, "g1", T0).expect("phai spawn");
+        assert_eq!((sp.name.as_str(), sp.spawn_index, sp.hp_max), ("Cửu Vĩ Thiên Hồ", 1, 1500));
+        assert_eq!(boss_max_hp(2), 2000);
+        // Tick ngay sau → boss đang sống, không spawn chồng.
+        assert!(boss_auto_spawn(&mut st, "g1", T0 + 60_000).is_none());
+        // Boss đã chết, giờ hồi sinh đã qua, nhưng chưa đủ 6 giờ kể từ
+        // lần spawn tự động trước → không spawn.
+        {
+            let b = st.bosses.get_mut("g1").unwrap();
+            b.respawn_at_ms = T0 + 1_000;
+        }
+        assert!(boss_auto_spawn(&mut st, "g1", T0 + 2_000).is_none());
+        // Đủ 6 giờ → spawn boss 2, HP 2000, tên xoay.
+        let sp = boss_auto_spawn(&mut st, "g1", T0 + BOSS_AUTO_INTERVAL_MS + 1)
+            .expect("phai spawn boss 2");
+        assert_eq!((sp.name.as_str(), sp.spawn_index, sp.hp_max), ("Huyết Ma Lão Tổ", 2, 2000));
+    }
+
+    #[test]
+    fn boss_on_off_phan_quyen_va_menu_hien_trang_thai_that() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Không quyền → thẻ báo không quyền, cờ không đổi.
+        let out = handle_command(&mut st, input("g1", "u1", &["boss", "on"], false, T0));
+        assert!(matches!(out.reply, TuTienReply::Card(_)));
+        assert!(!out.changed);
+        assert!(!st.is_boss_auto("g1"));
+        // Có quyền → bật, menu hiện BẬT + spec bossAuto=true.
+        let out = run(&mut st, "g1", "admin", &["boss", "on"], T0);
+        assert!(out.changed);
+        assert!(st.is_boss_auto("g1"));
+        let out = run(&mut st, "g1", "admin", &[], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => {
+                assert_eq!(spec["bossAuto"], true);
+                assert_eq!(spec["rows"][1]["value"], "BẬT");
+            }
+            _ => panic!("menu phai ra the"),
+        }
+        // Bật lại → không đổi.
+        let out = run(&mut st, "g1", "admin", &["boss", "on"], T0);
+        assert!(!out.changed);
+        // Tắt.
+        let out = run(&mut st, "g1", "admin", &["boss", "off"], T0);
+        assert!(out.changed && !st.is_boss_auto("g1"));
+        // Xem trạng thái boss khi chưa có boss → thẻ, không đổi state.
+        let out = run(&mut st, "g1", "admin", &["boss"], T0);
+        assert!(!out.changed);
+        assert!(matches!(out.reply, TuTienReply::Card(_)));
+    }
+
+    #[test]
+    fn tm_war_diem_theo_luc_chien_thuong_va_chi_1_tran_tuan() {
+        // Giờ: Chủ nhật 2026-12-06 20:00 Sài Gòn.
+        assert_eq!(saigon_parts(SUN_20H), (0, 20, 0));
+        assert_eq!(saigon_date(SUN_20H), "2026-12-06");
+        assert!(tm_war_due(SUN_20H, None));
+        assert!(!tm_war_due(SUN_20H + 5 * 60_000, None)); // 20:05 hết cửa sổ
+        assert!(!tm_war_due(SUN_20H - 60_000, None)); // 19:59 chưa tới
+        assert!(!tm_war_due(SUN_20H + DAY, None)); // Thứ 2 không đánh
+
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        st.set_tm_auto("g1", true);
+        // Chưa đủ 2 tông → không đánh.
+        assert!(tm_war_fight(&mut st, "g1", SUN_20H).is_none());
+        two_sects(&mut st);
+        let power_a = sect_power(&st, "g1", st.find_sect("g1", "Thanh Van").unwrap());
+        let power_b = sect_power(&st, "g1", st.find_sect("g1", "Hac Long").unwrap());
+        assert!(power_a > power_b);
+        let (exp1, lt1) = (st.get("g1", "u1").unwrap().exp, st.get("g1", "u1").unwrap().linh_thach);
+        let (exp2, lt2) = (st.get("g1", "u2").unwrap().exp, st.get("g1", "u2").unwrap().linh_thach);
+        let war = tm_war_fight(&mut st, "g1", SUN_20H).expect("phai danh");
+        assert_eq!(war.winner, "Thanh Van");
+        assert_eq!((war.score_a, war.score_b), (power_a, power_b));
+        assert_eq!((war.winners_rewarded, war.losers_rewarded), (1, 1));
+        // Thắng +200 EXP +300 LT; thua +50 EXP +100 LT.
+        assert_eq!(st.get("g1", "u1").unwrap().exp, exp1 + TM_WAR_EXP_WIN);
+        assert_eq!(st.get("g1", "u1").unwrap().linh_thach, lt1 + TM_WAR_LT_WIN);
+        assert_eq!(st.get("g1", "u2").unwrap().exp, exp2 + TM_WAR_EXP_LOSE);
+        assert_eq!(st.get("g1", "u2").unwrap().linh_thach, lt2 + TM_WAR_LT_LOSE);
+        // Cùng tuần đánh lại → không đánh nữa (tick 20:01 cũng không).
+        assert!(tm_war_fight(&mut st, "g1", SUN_20H + 60_000).is_none());
+        assert!(!tm_war_due(SUN_20H + 60_000, st.tm_war_last_date.get("g1").map(|s| s.as_str())));
+        // Tuần sau (Chủ nhật 2026-12-13 20:00) lại đánh được.
+        assert!(tm_war_due(SUN_20H + 7 * DAY, None));
+        let war2 = tm_war_fight(&mut st, "g1", SUN_20H + 7 * DAY).expect("tuan sau phai danh");
+        assert_eq!(war2.winner, "Thanh Van");
+        // Auto TẮT → không đánh dù tới giờ.
+        st.set_tm_auto("g1", false);
+        assert!(tm_war_fight(&mut st, "g1", SUN_20H + 14 * DAY).is_none());
+    }
+
+    #[test]
+    fn tm_auto_on_off_phan_quyen_va_menu() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Không quyền → chặn.
+        let out = handle_command(&mut st, input("g1", "u1", &["tm", "auto", "on"], false, T0));
+        assert!(!out.changed);
+        assert!(!st.is_tm_auto("g1"));
+        // Có quyền → bật; menu hiện BẬT.
+        let out = run(&mut st, "g1", "admin", &["tm", "auto", "on"], T0);
+        assert!(out.changed && st.is_tm_auto("g1"));
+        let out = run(&mut st, "g1", "admin", &[], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => {
+                assert_eq!(spec["daiChien"], true);
+                assert_eq!(spec["rows"][2]["value"], "BẬT");
+            }
+            _ => panic!("menu phai ra the"),
+        }
+        // Xem trạng thái không cần quyền.
+        let out = handle_command(&mut st, input("g1", "u1", &["tm", "auto"], false, T0));
+        assert!(matches!(out.reply, TuTienReply::Card(_)));
+        // Tắt.
+        let out = run(&mut st, "g1", "admin", &["tm", "auto", "off"], T0);
+        assert!(out.changed && !st.is_tm_auto("g1"));
+    }
+
+    #[test]
+    fn reset_2_buoc_phan_quyen_chi_xoa_dung_nhom() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        st.set_enabled("g2", true);
+        st.get_or_create("g1", "u1", "An").linh_thach = 100;
+        st.get_or_create("g2", "u2", "Binh").linh_thach = 200;
+        st.set_boss_auto("g1", true);
+        st.set_boss_auto("g2", true);
+        // Không quyền → bị chặn, không tạo pending, không xóa gì.
+        let out = handle_command(&mut st, input("g1", "u1", &["reset"], false, T0));
+        assert!(matches!(out.reply, TuTienReply::Card(_)));
+        assert!(!out.changed);
+        assert!(st.reset_pending.get("g1").is_none());
+        assert!(st.get("g1", "u1").is_some());
+        // Xác nhận khi chưa xin → không xóa.
+        let out = run(&mut st, "g1", "admin", &["reset", "xacnhan"], T0);
+        assert!(!out.changed);
+        assert!(st.get("g1", "u1").is_some());
+        // Xin reset → có pending.
+        let out = run(&mut st, "g1", "admin", &["reset"], T0);
+        assert!(out.changed);
+        assert_eq!(st.reset_pending.get("g1").unwrap().uid, "admin");
+        // Người khác xác nhận → không xóa.
+        let out = handle_command(&mut st, input("g1", "u1", &["reset", "xacnhan"], true, T0));
+        assert!(!out.changed);
+        assert!(st.get("g1", "u1").is_some());
+        // Quá hạn 5 phút → hết hạn, không xóa (pending bị dọn).
+        let out = run(&mut st, "g1", "admin", &["reset", "xacnhan"], T0 + RESET_CONFIRM_WINDOW_MS + 1);
+        assert!(out.changed);
+        assert!(st.get("g1", "u1").is_some());
+        assert!(st.reset_pending.get("g1").is_none());
+        // Xin lại + xác nhận đúng người trong hạn → chỉ xóa nhóm g1.
+        run(&mut st, "g1", "admin", &["reset"], T0);
+        let out = run(&mut st, "g1", "admin", &["reset", "xacnhan"], T0 + 60_000);
+        assert!(out.changed);
+        assert!(st.get("g1", "u1").is_none());
+        assert!(!st.is_boss_auto("g1"));
+        // Nhóm g2 nguyên vẹn + game g1 vẫn BẬT (reset không tắt game).
+        assert!(st.get("g2", "u2").is_some());
+        assert!(st.is_boss_auto("g2"));
+        assert!(st.is_enabled("g1"));
+        // Xác nhận lần nữa → không có pending, không xóa thêm.
+        let out = run(&mut st, "g1", "admin", &["reset", "xacnhan"], T0 + 120_000);
+        assert!(!out.changed);
+    }
+
+    #[test]
+    fn tick_boss_auto_va_tm_war_ra_the_dung_kind() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        st.set_boss_auto("g1", true);
+        let (events, changed) = tutien_tick(&mut st, T0);
+        assert!(changed);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].thread_id, "g1");
+        assert_eq!(events[0].spec["kind"], "boss_spawn");
+        assert_eq!(events[0].spec["data"]["name"], "Cửu Vĩ Thiên Hồ");
+        // Tick ngay sau → không event (boss đang sống).
+        let (events, changed) = tutien_tick(&mut st, T0 + 60_000);
+        assert!(!changed && events.is_empty());
+        // Nhóm không bật auto → không event.
+        let mut st2 = TuTienState::default();
+        st2.set_enabled("g2", true);
+        let (events, changed) = tutien_tick(&mut st2, T0);
+        assert!(!changed && events.is_empty());
+        // Đại chiến qua tick: Chủ nhật 20:00 → thẻ daichien, tick sau im.
+        let mut st3 = TuTienState::default();
+        st3.set_enabled("g1", true);
+        st3.set_tm_auto("g1", true);
+        two_sects(&mut st3);
+        let (events, changed) = tutien_tick(&mut st3, SUN_20H);
+        assert!(changed);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].spec["kind"], "daichien");
+        assert_eq!(events[0].spec["data"]["clan_a"], "Thanh Van");
+        let (events, changed) = tutien_tick(&mut st3, SUN_20H + 60_000);
+        assert!(!changed && events.is_empty());
     }
 
     #[test]

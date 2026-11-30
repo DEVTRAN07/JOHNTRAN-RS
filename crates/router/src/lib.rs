@@ -179,6 +179,9 @@ pub struct Router {
     /// bỏ qua — tick chạy trong task nền, `try_lock` không bao giờ
     /// chặn đường nhận event.
     autosend_tick_lock: Mutex<()>,
+    /// Khóa chống tick Tu Tiên GĐ5 chạy chồng nhau (cùng mẫu
+    /// autosend_tick_lock): tick trước chưa xong thì tick sau bỏ qua.
+    tutien_tick_lock: Mutex<()>,
     /// Cache hồ sơ + đường dẫn avatar local của người dùng (TTL 15 phút)
     /// để không gọi `get_user_info` + tải ảnh lặp lại mỗi lệnh (<1s).
     user_cache: Mutex<HashMap<String, CachedProfile>>,
@@ -840,6 +843,7 @@ impl Router {
             sticker_pool: Mutex::new(None),
             autosend_gifs: Mutex::new(None),
             autosend_tick_lock: Mutex::new(()),
+            tutien_tick_lock: Mutex::new(()),
             user_cache: Mutex::new(HashMap::new()),
             avatar_bytes_cache: Mutex::new(HashMap::new()),
             group_info_cache: Mutex::new(HashMap::new()),
@@ -6232,6 +6236,89 @@ async fn send_autosend_gif(
                 }
                 Err(e) => {
                     println!("[autosend] tick: không gửi được tới nhóm {gid}: {e}");
+                }
+            }
+        }
+        sent
+    }
+
+    /// Tick Tu Tiên GĐ5 — cùng nhịp 60s với autosend (listen.rs spawn
+    /// chung trong tick autosend, không chế scheduler mới): boss tự
+    /// động xuất hiện theo lịch + đại chiến Tông Môn Chủ nhật 20:00
+    /// giờ Sài Gòn. Chạy task nền, không chặn đường nhận event; tick
+    /// chồng nhau bỏ qua nhờ `tutien_tick_lock` (mẫu autosend).
+    /// Thẻ tick là thông báo chung của nhóm (không có người gọi lệnh
+    /// cụ thể) nên caption không gắn tag — tag + JOHNTRAN chỉ áp cho
+    /// reply lệnh `/tt` (listen.rs gắn khi có người gọi).
+    pub async fn run_tutien_tick(&self) {
+        let Ok(_guard) = self.tutien_tick_lock.try_lock() else {
+            return;
+        };
+        let sent = self.run_tutien_tick_inner().await;
+        if sent > 0 {
+            println!("[tutien] tick đã gửi {sent} thẻ");
+        }
+    }
+
+    async fn run_tutien_tick_inner(&self) -> usize {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return 0;
+        };
+        let now_ms = games::now_ms();
+        // Thu thập event từ store toàn cục (boss spawn / đại chiến) rồi
+        // ghi file khi state đổi — khóa store ngắn, không giữ qua I/O.
+        let events = {
+            let mut store = games::tutien_cmd::tutien_store()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.tick(now_ms)
+        };
+        if events.is_empty() {
+            return 0;
+        }
+        // Bot TẮT trong nhóm → im lặng hoàn toàn (cùng chốt như autosend).
+        let stored = self.thread_store.store.all().await.unwrap_or_default();
+        let mut sent = 0;
+        for ev in events {
+            let raw: serde_json::Value = stored
+                .get(&ev.thread_id)
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(serde_json::Value::Object(Default::default()));
+            if !commands::admin::is_group_bot_enabled(
+                raw.get("bot_enabled").and_then(|x| x.as_bool()),
+            ) {
+                continue;
+            }
+            let caption = ev
+                .spec
+                .get("caption")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Phi Thăng Tiên Giới")
+                .to_string();
+            let rendered = tokio::task::spawn_blocking({
+                let spec = ev.spec.clone();
+                move || canvas::render_jpeg(&spec)
+            })
+            .await;
+            let Ok(Ok(jpg)) = rendered else {
+                println!("[tutien] tick: vẽ thẻ lỗi cho nhóm {}", ev.thread_id);
+                continue;
+            };
+            let path = std::env::temp_dir().join(format!(
+                "tutien-tick-{}-{now_ms}.jpg",
+                ev.thread_id
+            ));
+            if std::fs::write(&path, &jpg).is_err() {
+                continue;
+            }
+            schedule_cleanup(path.clone());
+            match bot
+                .send_attachment_with_caption(&ev.thread_id, &path.to_string_lossy(), &caption, &[], true)
+                .await
+            {
+                Ok(_) => sent += 1,
+                Err(e) => {
+                    println!("[tutien] tick: không gửi được tới nhóm {}: {e}", ev.thread_id);
                 }
             }
         }

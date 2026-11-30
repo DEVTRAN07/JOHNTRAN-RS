@@ -5415,6 +5415,14 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                     tokio::spawn(async move {
                         router2.run_autosend_tick().await;
                     });
+                    // GĐ5 Tu Tiên: cùng nhịp 60s, cùng mẫu spawn task
+                    // nền + try_lock chống chồng trong router
+                    // (run_tutien_tick: boss tự động + đại chiến tông
+                    // môn) — không chế scheduler mới.
+                    let router3 = router.clone();
+                    tokio::spawn(async move {
+                        router3.run_tutien_tick().await;
+                    });
                 }
                 event = rx.recv() => {
                     let Some(event) = event else {
