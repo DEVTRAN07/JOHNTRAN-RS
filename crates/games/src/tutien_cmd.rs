@@ -23,10 +23,14 @@
 //!   dùng tên mới; banner nhúng đã sửa plaque thành tên mới.
 //!
 //! # Những gì KHÔNG làm ở GĐ1
-//! - BXH, luyen, pb/thap/sanboss/tm, cp/tui/mac/ban/soi, shop/choden/
-//!   trade/pk, boss auto, đại chiến, reset (GĐ3–GĐ5). Trạng thái Boss
+//! - BXH, cp/tui/mac/ban/soi, shop/choden/
+//!   trade/pk, boss auto, đại chiến, reset (GĐ4–GĐ5). Trạng thái Boss
 //!   tự động / Đại chiến trong menu GĐ1 luôn là TẮT (thật — chưa có
 //!   tính năng), không hardcode BẬT.
+//! - GĐ3 đã thêm: luyen/an/duc/ch/pet + pb/thap/sanboss/tm + công thức
+//!   lực chiến mở rộng (vũ khí/cường hóa/pet). KHÔNG gửi GIF luyen-dan/
+//!   boss mẫu w1/w2 (user chê xấu 2026-11-30 ~11:38 — bỏ hẳn, thiết kế
+//!   lại sau GĐ5 theo `~/workspace/jt-tt-redesign-refs.md`).
 //! - GĐ2 đã thêm: va/van/tinhtoa/dk + công thức EXP/lực chiến dùng
 //!   chung + chốt cảnh giới (cấp hiệu dụng kẹt tầng 9 tới khi độ kiếp
 //!   thành công) + gõ ngắn 4 từ khóa mới. Xem `level_and_exp_capped`.
@@ -48,7 +52,7 @@ pub const TUTIEN_NAME: &str = "tt";
 /// Mô tả (registry).
 pub const TUTIEN_DESCRIPTION: &str = "Phi Thăng Tiên Giới — tu tiên theo nhóm";
 /// Cách dùng (registry).
-pub const TUTIEN_USAGE: &str = "tt [hd|hoso|linhcan|daohieu|diemdanh|va|van|tinhtoa|dk|on|off|join|out]";
+pub const TUTIEN_USAGE: &str = "tt [hd|hoso|linhcan|daohieu|diemdanh|va|van|tinhtoa|dk|luyen|an|duc|ch|pet|pb|thap|sanboss|tm|on|off|join|out]";
 
 /// File lưu bền state Tu Tiên (cùng thư mục `data/` với
 /// `data/tlmn_wallet.json`; `.gitignore` đã chặn `data/*`).
@@ -56,9 +60,10 @@ pub const TUTIEN_FILE: &str = "data/tutien.json";
 /// Biến môi trường đổi đường dẫn file (vd test / chạy nhiều bot).
 pub const TUTIEN_FILE_ENV: &str = "TUTIEN_FILE";
 
-/// Từ khóa subcommand GĐ1+GĐ2 nhận ở chế độ gõ ngắn (không prefix).
+/// Từ khóa subcommand GĐ1+GĐ2+GĐ3 nhận ở chế độ gõ ngắn (không prefix).
 pub const SHORT_KEYWORDS: &[&str] = &[
     "hd", "hoso", "linhcan", "daohieu", "diemdanh", "on", "off", "va", "van", "tinhtoa", "dk",
+    "luyen", "duc", "an", "ch", "pet", "pb", "thap", "sanboss", "tm",
 ];
 
 // ── Linh Căn Ngũ Hành ───────────────────────────────────────────────────────
@@ -257,8 +262,41 @@ pub fn exp_to_breakthrough(exp: u64, realms_unlocked: u32) -> u64 {
 
 /// Lực chiến đầy đủ: `power_of` (cấp + chuỗi điểm danh) + 20/ải đã qua
 /// (ải 1 chưa cộng — `stage` là ải HIỆN TẠI, đã qua `stage − 1` ải).
+/// Đây là lực chiến KHÔNG tính đồ đạc/pet (GĐ2 giữ nguyên để test cũ
+/// + công thức gốc không đổi); lực chiến tổng xem `power_of_total`.
 pub fn power_of_full(level: u32, streak: u32, stage: u32) -> i64 {
     power_of(level, streak) + (stage.max(1).saturating_sub(1) as i64) * 20
+}
+
+// ── GĐ3: đồ đạc / pet cộng vào lực chiến dùng chung ────────────────────────
+//
+// Vũ khí (đúc khí): +15/cấp. Cường hóa trang bị: +10/cấp.
+// Pet: chưa có pet → +0; pet cấp L → 20 + 10×(L−1) (cấp 1 → +20).
+// `Player::power()` = `power_of_full` + `power_of_gear` — mọi lệnh sau
+// (va/van/pb/thap/sanboss/pk...) đều dùng lực chiến tổng này.
+
+/// Lực chiến cộng thêm từ vũ khí + cường hóa + pet.
+pub fn power_of_gear(weapon_level: u32, enhance_level: u32, pet_level: u32) -> i64 {
+    let weapon = weapon_level as i64 * 15;
+    let enhance = enhance_level as i64 * 10;
+    let pet = if pet_level == 0 {
+        0
+    } else {
+        20 + (pet_level.saturating_sub(1) as i64) * 10
+    };
+    weapon + enhance + pet
+}
+
+/// Lực chiến TỔNG: gốc (cấp + chuỗi + ải) + đồ đạc/pet (GĐ3).
+pub fn power_of_total(
+    level: u32,
+    streak: u32,
+    stage: u32,
+    weapon_level: u32,
+    enhance_level: u32,
+    pet_level: u32,
+) -> i64 {
+    power_of_full(level, streak, stage) + power_of_gear(weapon_level, enhance_level, pet_level)
 }
 
 /// Độ khó ải N (lực chiến quái): 70 + 45/ải (ải 1 = 70).
@@ -381,6 +419,50 @@ fn civil_from_days(z: u64) -> (i64, u32, u32) {
 
 // ── Model người chơi / state ───────────────────────────────────────────────
 
+/// Linh thú của 1 người chơi (GĐ3 — `/tt pet` nhận lần đầu, cho ăn lên cấp).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PetState {
+    pub name: String,
+    pub element: LinhCan,
+    pub level: u32,
+}
+
+impl Default for PetState {
+    fn default() -> Self {
+        PetState { name: String::new(), element: LinhCan::Kim, level: 1 }
+    }
+}
+
+/// Boss chung của 1 nhóm (GĐ3 — `/tt sanboss`): HP chung, ai đánh cũng
+/// trừ HP. `respawn_at_ms = 0` = boss đang sống; > 0 = đã bị hạ, boss
+/// mới xuất hiện lúc đó. `participants`: uid → tổng sát thương đã gây.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupBoss {
+    pub name: String,
+    pub hp_max: i64,
+    pub hp_now: i64,
+    pub spawn_index: u32,
+    pub respawn_at_ms: u64,
+    pub participants: HashMap<String, i64>,
+    pub killer_uid: String,
+}
+
+/// Tông môn trong 1 nhóm (GĐ3 — `/tt tm`): lưu theo nhóm, tông chủ là
+/// người lập tông. `members`: uid thành viên (gồm tông chủ).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sect {
+    pub name: String,
+    pub leader_uid: String,
+    pub leader_name: String,
+    pub level: u32,
+    pub members: Vec<String>,
+    pub member_names: HashMap<String, String>,
+    pub contribution: u64,
+}
+
 /// Hồ sơ 1 người chơi trong 1 nhóm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -416,6 +498,29 @@ pub struct Player {
     /// Số cảnh giới đã mở bằng độ kiếp (0 = hồ sơ cũ → coi như 1,
     /// chỉ Luyện Khí; độ kiếp thành công +1).
     pub realms_unlocked: u32,
+    // ── GĐ3 ──────────────────────────────────────────────────────────
+    /// Số viên đan đang có trong hồ sơ (`/tt luyen` luyện ra, `/tt an` ăn).
+    pub pills: u32,
+    /// Cấp vũ khí (`/tt duc` đúc lên, bắt đầu cấp 0; +15 lực chiến/cấp).
+    pub weapon_level: u32,
+    /// Cấp cường hóa trang bị (`/tt ch`, bắt đầu cấp 0; +10 lực chiến/cấp).
+    pub enhance_level: u32,
+    /// Linh thú (`/tt pet`): None = chưa nhận pet.
+    pub pet: Option<PetState>,
+    /// Số phụ bản đã qua (`/tt pb`): thắng +1, độ khó tăng theo số này.
+    pub pb_clears: u32,
+    /// Tầng tháp hiện tại (`/tt thap`, 0 = hồ sơ cũ → coi như tầng 1).
+    pub tower_floor: u32,
+    /// Mốc ms hết cooldown luyện đan (10 phút/lần thử).
+    pub luyen_blocked_until_ms: u64,
+    /// Mốc ms hết cooldown phụ bản (30 phút/lần thử).
+    pub pb_blocked_until_ms: u64,
+    /// Mốc ms hết cooldown thua leo tháp (5 phút).
+    pub thap_blocked_until_ms: u64,
+    /// Mốc ms hết cooldown cường hóa (5 phút/lần thử).
+    pub ch_blocked_until_ms: u64,
+    /// Tên tông môn của mình trong nhóm này (None = chưa vào tông).
+    pub sect: Option<String>,
 }
 
 impl Default for Player {
@@ -437,6 +542,17 @@ impl Default for Player {
             last_meditation_ms: 0,
             dk_blocked_until_ms: 0,
             realms_unlocked: 1,
+            pills: 0,
+            weapon_level: 0,
+            enhance_level: 0,
+            pet: None,
+            pb_clears: 0,
+            tower_floor: 1,
+            luyen_blocked_until_ms: 0,
+            pb_blocked_until_ms: 0,
+            thap_blocked_until_ms: 0,
+            ch_blocked_until_ms: 0,
+            sect: None,
         }
     }
 }
@@ -458,13 +574,28 @@ impl Player {
     pub fn realm(&self) -> String {
         realm_name(self.level())
     }
-    /// Lực chiến đầy đủ (cấp hiệu dụng + chuỗi + ải đã qua).
+    /// Lực chiến đầy đủ (cấp hiệu dụng + chuỗi + ải đã qua + đồ đạc/pet GĐ3).
     pub fn power(&self) -> i64 {
-        power_of_full(self.level(), self.streak, self.stage_no())
+        power_of_total(
+            self.level(),
+            self.streak,
+            self.stage_no(),
+            self.weapon_level,
+            self.enhance_level,
+            self.pet.as_ref().map(|p| p.level).unwrap_or(0),
+        )
     }
     /// Ải hiện tại (hồ sơ cũ stage = 0 → ải 1).
     pub fn stage_no(&self) -> u32 {
         self.stage.max(1)
+    }
+    /// Tầng tháp hiện tại (hồ sơ cũ tower_floor = 0 → tầng 1).
+    pub fn tower_floor_no(&self) -> u32 {
+        self.tower_floor.max(1)
+    }
+    /// Cấp pet (0 = chưa có pet).
+    pub fn pet_level(&self) -> u32 {
+        self.pet.as_ref().map(|p| p.level).unwrap_or(0)
     }
     /// true khi EXP đã đủ lên cấp vượt ngưỡng cảnh giới (cần `/tt dk`).
     pub fn needs_breakthrough(&self) -> bool {
@@ -483,6 +614,26 @@ impl Player {
 pub struct TuTienState {
     pub players: HashMap<String, Player>,
     pub groups_enabled: HashMap<String, bool>,
+    /// Boss chung theo nhóm (GĐ3): key = thread_id.
+    pub bosses: HashMap<String, GroupBoss>,
+    /// Tông môn theo nhóm (GĐ3): key = `"{thread}:{tên tông lowercase}"`.
+    pub sects: HashMap<String, Sect>,
+}
+
+fn sect_key(thread_id: &str, name: &str) -> String {
+    format!("{}:{}", thread_id, name.to_lowercase())
+}
+
+impl TuTienState {
+    /// Tìm tông theo tên trong nhóm (so tên không phân biệt hoa/thường).
+    pub fn find_sect(&self, thread_id: &str, name: &str) -> Option<&Sect> {
+        self.sects.get(&sect_key(thread_id, name))
+    }
+
+    /// Số boss đã xuất hiện trong nhóm (để xoay tên + tăng HP).
+    pub fn boss_spawn_count(&self, thread_id: &str) -> u32 {
+        self.bosses.get(thread_id).map(|b| b.spawn_index).unwrap_or(0)
+    }
 }
 
 fn player_key(thread_id: &str, uid: &str) -> String {
@@ -525,6 +676,17 @@ impl TuTienState {
                 last_meditation_ms: 0,
                 dk_blocked_until_ms: 0,
                 realms_unlocked: 1,
+                pills: 0,
+                weapon_level: 0,
+                enhance_level: 0,
+                pet: None,
+                pb_clears: 0,
+                tower_floor: 1,
+                luyen_blocked_until_ms: 0,
+                pb_blocked_until_ms: 0,
+                thap_blocked_until_ms: 0,
+                ch_blocked_until_ms: 0,
+                sect: None,
             }
         })
     }
@@ -900,6 +1062,738 @@ pub fn dk_attempt(
     }
 }
 
+// ── GĐ3: luyện đan / ăn đan / đúc khí / cường hóa / pet ──────────────────
+//
+// `roll` (0.0..1.0) truyền từ ngoài như GĐ2 để test quyết định được.
+
+/// Luyện đan: 50 Linh Thạch/lần, cooldown 10 phút/lần thử.
+pub const LUYEN_COST: i64 = 50;
+pub const LUYEN_COOLDOWN_MS: u64 = 10 * 60 * 1_000;
+/// Cường hóa: cooldown 5 phút/lần thử.
+pub const CH_COOLDOWN_MS: u64 = 5 * 60 * 1_000;
+/// Phụ bản: cooldown 30 phút/lần thử (thắng hay thua đều tốn lượt).
+pub const PB_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
+/// Leo tháp thua: cooldown 5 phút (thắng leo tiếp ngay được).
+pub const THAP_LOSE_COOLDOWN_MS: u64 = 5 * 60 * 1_000;
+/// Boss bị hạ: boss mới xuất hiện sau 1 giờ.
+pub const BOSS_RESPAWN_MS: u64 = 60 * 60 * 1_000;
+/// Lập tông: 1000 Linh Thạch.
+pub const TM_CREATE_COST: i64 = 1000;
+/// Tông tối đa 50 thành viên.
+pub const SECT_MAX_MEMBERS: usize = 50;
+
+/// Tỉ lệ luyện đan thành công theo cấp: 55% + 2%/cấp, kẹp [50%, 90%].
+pub fn luyen_success_chance(level: u32) -> f64 {
+    (0.55 + level.max(1) as f64 * 0.02).clamp(0.50, 0.90)
+}
+
+/// EXP khi ăn 1 viên đan: 100 + 10×cấp hiệu dụng.
+pub fn eat_pill_exp(level: u32) -> u64 {
+    100 + level.max(1) as u64 * 10
+}
+
+/// Giá đúc khí theo cấp vũ khí hiện tại: 100 + 50×cấp.
+pub fn duc_cost(weapon_level: u32) -> i64 {
+    100 + weapon_level as i64 * 50
+}
+
+/// Tỉ lệ đúc khí thành công: 90% − 8%/cấp vũ khí, kẹp [20%, 90%].
+pub fn duc_success_chance(weapon_level: u32) -> f64 {
+    (0.90 - weapon_level as f64 * 0.08).clamp(0.20, 0.90)
+}
+
+/// Giá cường hóa theo cấp hiện tại: 80 + 40×cấp.
+pub fn ch_cost(enhance_level: u32) -> i64 {
+    80 + enhance_level as i64 * 40
+}
+
+/// Tỉ lệ cường hóa thành công: 85% − 7%/cấp, kẹp [20%, 85%].
+pub fn ch_success_chance(enhance_level: u32) -> f64 {
+    (0.85 - enhance_level as f64 * 0.07).clamp(0.20, 0.85)
+}
+
+/// Giá cho pet ăn theo cấp pet hiện tại: 20×cấp.
+pub fn pet_feed_cost(pet_level: u32) -> i64 {
+    20 * pet_level.max(1) as i64
+}
+
+/// Tên pet theo hệ Linh Căn (xoay 3 tên/hệ — `idx` từ roll lúc nhận pet).
+pub fn pet_name_for(element: LinhCan, idx: usize) -> &'static str {
+    const KIM: [&str; 3] = ["Kim Linh Hổ", "Bạch Kim Lang", "Thiết Giáp Quy"];
+    const MOC: [&str; 3] = ["Thanh Mộc Lộc", "Lục Đằng Xà", "Mộc Linh Hồ"];
+    const THUY: [&str; 3] = ["Huyền Thủy Ngư", "Băng Tâm Hạc", "Thủy Linh Quy"];
+    const HOA: [&str; 3] = ["Tiểu Hỏa Hồ", "Liệt Diễm Sư", "Hỏa Vũ Phượng"];
+    const THO: [&str; 3] = ["Hậu Thổ Hùng", "Nham Thạch Quy", "Thổ Linh Thử"];
+    let arr = match element {
+        LinhCan::Kim => KIM,
+        LinhCan::Moc => MOC,
+        LinhCan::Thuy => THUY,
+        LinhCan::Hoa => HOA,
+        LinhCan::Tho => THO,
+    };
+    arr[idx % 3]
+}
+
+/// Kỹ năng pet theo hệ Linh Căn.
+pub fn pet_skill_for(element: LinhCan) -> &'static str {
+    match element {
+        LinhCan::Kim => "Kim Cương Trảo — xé rách phòng ngự",
+        LinhCan::Moc => "Hồi Xuân Thuật — hồi phục linh lực",
+        LinhCan::Thuy => "Huyền Băng Chưởng — đóng băng kẻ địch",
+        LinhCan::Hoa => "Hỏa Cầu Thuật — gây sát thương lửa lớn",
+        LinhCan::Tho => "Nham Thạch Giáp — tăng phòng ngự",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LuyenResult {
+    Success { pills: u32, cost: i64, chance: f64 },
+    Fail { cost: i64, chance: f64 },
+    NotEnough { need: i64, have: i64 },
+    Cooldown { remaining_ms: u64 },
+}
+
+/// Luyện đan: tốn 50 Linh Thạch + cooldown 10 phút/lần thử. Thành công
+/// → +1 viên đan trong hồ sơ; thất bại → mất Linh Thạch, không được đan.
+pub fn luyen_attempt(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    now_ms: u64,
+    roll: f64,
+) -> LuyenResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if now_ms < p.luyen_blocked_until_ms {
+        return LuyenResult::Cooldown { remaining_ms: p.luyen_blocked_until_ms - now_ms };
+    }
+    if p.linh_thach < LUYEN_COST {
+        return LuyenResult::NotEnough { need: LUYEN_COST, have: p.linh_thach };
+    }
+    let chance = luyen_success_chance(p.level());
+    p.linh_thach -= LUYEN_COST;
+    p.luyen_blocked_until_ms = now_ms + LUYEN_COOLDOWN_MS;
+    if roll < chance {
+        p.pills += 1;
+        LuyenResult::Success { pills: p.pills, cost: LUYEN_COST, chance }
+    } else {
+        LuyenResult::Fail { cost: LUYEN_COST, chance }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EatPillResult {
+    Ate { exp: u64, pills_left: u32, leveled_up: bool, new_level: u32 },
+    NoPills,
+}
+
+/// Ăn đan: ăn 1 viên trong hồ sơ → +EXP ngay (100 + 10×cấp).
+/// Hết đan → `NoPills` (thẻ báo + gợi ý `/tt luyen`).
+pub fn eat_pill(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+) -> EatPillResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if p.pills == 0 {
+        return EatPillResult::NoPills;
+    }
+    let old_level = p.level();
+    let exp = eat_pill_exp(old_level);
+    p.pills -= 1;
+    p.exp += exp;
+    let new_level = p.level();
+    EatPillResult::Ate {
+        exp,
+        pills_left: p.pills,
+        leveled_up: new_level > old_level,
+        new_level,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DucResult {
+    Success { old_level: u32, new_level: u32, cost: i64, chance: f64, power: i64 },
+    Fail { level: u32, cost: i64, chance: f64 },
+    NotEnough { need: i64, have: i64 },
+}
+
+/// Đúc khí: tốn Linh Thạch (100 + 50×cấp vũ khí), tỉ lệ giảm dần theo
+/// cấp. Thành công → vũ khí +1 cấp (+15 lực chiến/cấp); thất bại →
+/// mất Linh Thạch, cấp vũ khí giữ nguyên.
+pub fn duc_attempt(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    roll: f64,
+) -> DucResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    let level = p.weapon_level;
+    let cost = duc_cost(level);
+    if p.linh_thach < cost {
+        return DucResult::NotEnough { need: cost, have: p.linh_thach };
+    }
+    let chance = duc_success_chance(level);
+    p.linh_thach -= cost;
+    if roll < chance {
+        p.weapon_level += 1;
+        DucResult::Success { old_level: level, new_level: p.weapon_level, cost, chance, power: p.power() }
+    } else {
+        DucResult::Fail { level, cost, chance }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChResult {
+    Success { old_level: u32, new_level: u32, cost: i64, chance: f64, power: i64 },
+    Fail { old_level: u32, new_level: u32, dropped: bool, cost: i64, chance: f64 },
+    NotEnough { need: i64, have: i64 },
+    Cooldown { remaining_ms: u64 },
+}
+
+/// Cường hóa: tốn Linh Thạch (80 + 40×cấp), tỉ lệ giảm dần theo cấp,
+/// cooldown 5 phút/lần thử. Thành công → +1 cấp (+10 lực chiến/cấp);
+/// thất bại → từ cấp 3 trở lên RỚT 1 cấp, dưới cấp 3 giữ nguyên cấp.
+pub fn ch_attempt(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    now_ms: u64,
+    roll: f64,
+) -> ChResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if now_ms < p.ch_blocked_until_ms {
+        return ChResult::Cooldown { remaining_ms: p.ch_blocked_until_ms - now_ms };
+    }
+    let level = p.enhance_level;
+    let cost = ch_cost(level);
+    if p.linh_thach < cost {
+        return ChResult::NotEnough { need: cost, have: p.linh_thach };
+    }
+    let chance = ch_success_chance(level);
+    p.linh_thach -= cost;
+    p.ch_blocked_until_ms = now_ms + CH_COOLDOWN_MS;
+    if roll < chance {
+        p.enhance_level += 1;
+        ChResult::Success { old_level: level, new_level: p.enhance_level, cost, chance, power: p.power() }
+    } else {
+        let dropped = level >= 3;
+        if dropped {
+            p.enhance_level -= 1;
+        }
+        ChResult::Fail { old_level: level, new_level: p.enhance_level, dropped, cost, chance }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PetResult {
+    Adopted { name: String, element: LinhCan, level: u32 },
+    Fed { name: String, level: u32, cost: i64, power: i64 },
+    NotEnough { need: i64, have: i64 },
+}
+
+/// Nuôi pet: lần đầu → nhận pet ngẫu nhiên theo Linh Căn (tên + hệ,
+/// cấp 1, +20 lực chiến); các lần sau → cho pet ăn bằng Linh Thạch
+/// (20×cấp pet) để pet lên cấp (+10 lực chiến/cấp sau).
+pub fn pet_action(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    roll: f64,
+) -> PetResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if p.pet.is_none() {
+        let element = p.linh_can;
+        let idx = (roll.clamp(0.0, 0.999) * 3.0) as usize;
+        let pet_name = pet_name_for(element, idx).to_string();
+        p.pet = Some(PetState { name: pet_name.clone(), element, level: 1 });
+        return PetResult::Adopted { name: pet_name, element, level: 1 };
+    }
+    let level = p.pet.as_ref().unwrap().level;
+    let cost = pet_feed_cost(level);
+    if p.linh_thach < cost {
+        return PetResult::NotEnough { need: cost, have: p.linh_thach };
+    }
+    p.linh_thach -= cost;
+    let pet = p.pet.as_mut().unwrap();
+    pet.level += 1;
+    let fed = PetResult::Fed { name: pet.name.clone(), level: pet.level, cost, power: p.power() };
+    fed
+}
+
+// ── GĐ3: phụ bản / Vạn Ma Tháp ─────────────────────────────────────────────
+
+/// Độ khó phụ bản theo số lần đã qua: 100 + 60×số lần.
+pub fn pb_difficulty(clears: u32) -> i64 {
+    100 + clears as i64 * 60
+}
+
+/// Tỉ lệ thắng phụ bản: 50% khi ngang lực chiến, ±1% mỗi 6 lực chiến
+/// chênh, kẹp [5%, 95%] (cùng công thức vượt ải).
+pub fn pb_win_chance(power: i64, clears: u32) -> f64 {
+    let diff = power - pb_difficulty(clears);
+    (0.5 + diff as f64 / 600.0).clamp(0.05, 0.95)
+}
+
+/// Thưởng thắng phụ bản lần thứ `clears` (đã qua): EXP 80 + 20×, LT 50 + 15×.
+pub fn pb_reward(clears: u32) -> (u64, i64) {
+    let n = clears as u64;
+    (80 + n * 20, 50 + n as i64 * 15)
+}
+
+/// Độ khó tầng tháp N: 80 + 50×(N−1) (tầng 1 = 80).
+pub fn thap_difficulty(floor: u32) -> i64 {
+    80 + (floor.max(1).saturating_sub(1) as i64) * 50
+}
+
+/// Tỉ lệ thắng leo tháp (cùng công thức vượt ải).
+pub fn thap_win_chance(power: i64, floor: u32) -> f64 {
+    let diff = power - thap_difficulty(floor);
+    (0.5 + diff as f64 / 600.0).clamp(0.05, 0.95)
+}
+
+/// Thưởng thắng tầng N: EXP 60 + 10×N, Linh Thạch 40 + 10×N.
+pub fn thap_reward(floor: u32) -> (u64, i64) {
+    let n = floor.max(1) as u64;
+    (60 + n * 10, 40 + n as i64 * 10)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PbFight {
+    pub win: bool,
+    pub clears_fought: u32,
+    pub new_clears: u32,
+    pub chance: f64,
+    pub exp: u64,
+    pub lt: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PbResult {
+    Fought(PbFight),
+    Cooldown { remaining_ms: u64 },
+}
+
+/// Phụ bản: vào theo lực chiến, độ khó tăng theo số lần đã qua.
+/// Thắng → +1 lần qua, +EXP + Linh Thạch; thua → +5 EXP an ủi.
+/// Cooldown 30 phút/lần thử (thắng hay thua đều tốn lượt).
+pub fn pb_attempt(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    now_ms: u64,
+    roll: f64,
+) -> PbResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if now_ms < p.pb_blocked_until_ms {
+        return PbResult::Cooldown { remaining_ms: p.pb_blocked_until_ms - now_ms };
+    }
+    let clears = p.pb_clears;
+    let power = p.power();
+    let chance = pb_win_chance(power, clears);
+    let win = roll < chance;
+    p.pb_blocked_until_ms = now_ms + PB_COOLDOWN_MS;
+    if win {
+        let (exp, lt) = pb_reward(clears);
+        p.exp += exp;
+        p.linh_thach += lt;
+        p.pb_clears = clears + 1;
+        PbResult::Fought(PbFight {
+            win: true,
+            clears_fought: clears,
+            new_clears: clears + 1,
+            chance,
+            exp,
+            lt,
+        })
+    } else {
+        p.exp += VA_CONSOLATION_EXP;
+        PbResult::Fought(PbFight {
+            win: false,
+            clears_fought: clears,
+            new_clears: clears,
+            chance,
+            exp: VA_CONSOLATION_EXP,
+            lt: 0,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThapFight {
+    pub win: bool,
+    pub floor_fought: u32,
+    pub new_floor: u32,
+    pub chance: f64,
+    pub exp: u64,
+    pub lt: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ThapResult {
+    Fought(ThapFight),
+    Cooldown { remaining_ms: u64 },
+}
+
+/// Vạn Ma Tháp: leo từng tầng (lưu tầng hiện tại trong hồ sơ).
+/// Thắng tầng hiện tại → lên tầng, thưởng tăng theo tầng; thua → ở
+/// lại tầng, +5 EXP an ủi, cooldown 5 phút. Thắng leo tiếp ngay được.
+pub fn thap_attempt(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    now_ms: u64,
+    roll: f64,
+) -> ThapResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if now_ms < p.thap_blocked_until_ms {
+        return ThapResult::Cooldown { remaining_ms: p.thap_blocked_until_ms - now_ms };
+    }
+    let floor = p.tower_floor_no();
+    let power = p.power();
+    let chance = thap_win_chance(power, floor);
+    let win = roll < chance;
+    if win {
+        let (exp, lt) = thap_reward(floor);
+        p.exp += exp;
+        p.linh_thach += lt;
+        p.tower_floor = floor + 1;
+        ThapResult::Fought(ThapFight {
+            win: true,
+            floor_fought: floor,
+            new_floor: floor + 1,
+            chance,
+            exp,
+            lt,
+        })
+    } else {
+        p.exp += VA_CONSOLATION_EXP;
+        p.thap_blocked_until_ms = now_ms + THAP_LOSE_COOLDOWN_MS;
+        ThapResult::Fought(ThapFight {
+            win: false,
+            floor_fought: floor,
+            new_floor: floor,
+            chance,
+            exp: VA_CONSOLATION_EXP,
+            lt: 0,
+        })
+    }
+}
+
+// ── GĐ3: săn boss theo nhóm ────────────────────────────────────────────────
+
+/// Tên boss xoay vòng theo số thứ tự boss đã xuất hiện trong nhóm.
+pub fn boss_name_for(spawn_index: u32) -> &'static str {
+    const NAMES: [&str; 6] = [
+        "Cửu Vĩ Thiên Hồ",
+        "Huyết Ma Lão Tổ",
+        "U Minh Quỷ Vương",
+        "Lôi Kiếp Thiên Thú",
+        "Vạn Kiếm Ma Tôn",
+        "Hắc Phong Yêu Hoàng",
+    ];
+    NAMES[((spawn_index.max(1) - 1) % 6) as usize]
+}
+
+/// HP tối đa của boss thứ `spawn_index` trong nhóm: 1500 + 500×(số boss
+/// trước đó) — boss sau trâu hơn boss trước.
+pub fn boss_max_hp(spawn_index: u32) -> i64 {
+    1500 + 500 * (spawn_index.max(1).saturating_sub(1) as i64)
+}
+
+/// Sát thương 1 đòn theo lực chiến: lực chiến ×(0.8–1.2 theo roll) + 20,
+/// tối thiểu 10. Thưởng theo sát thương: EXP = dmg/20, LT = dmg/10.
+pub fn boss_damage(power: i64, roll: f64) -> i64 {
+    let dmg = (power.max(0) as f64 * (0.8 + roll.clamp(0.0, 1.0) * 0.4)) as i64 + 20;
+    dmg.max(10)
+}
+
+/// Thưởng người kết liễu boss: +300 EXP + 500 Linh Thạch.
+pub const BOSS_KILL_EXP: u64 = 300;
+pub const BOSS_KILL_LT: i64 = 500;
+/// Thưởng mỗi người tham gia khác khi boss bị hạ: +50 EXP + 100 Linh Thạch.
+pub const BOSS_PARTICIPANT_EXP: u64 = 50;
+pub const BOSS_PARTICIPANT_LT: i64 = 100;
+
+fn spawn_boss(state: &mut TuTienState, thread_id: &str) {
+    let idx = state.bosses.get(thread_id).map(|b| b.spawn_index).unwrap_or(0) + 1;
+    let name = boss_name_for(idx);
+    let hp_max = boss_max_hp(idx);
+    state.bosses.insert(
+        thread_id.to_string(),
+        GroupBoss {
+            name: name.to_string(),
+            hp_max,
+            hp_now: hp_max,
+            spawn_index: idx,
+            respawn_at_ms: 0,
+            participants: HashMap::new(),
+            killer_uid: String::new(),
+        },
+    );
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossHit {
+    /// true khi boss mới xuất hiện trong lượt này (gửi kèm GIF boss).
+    pub spawned: bool,
+    pub boss_name: String,
+    /// Số thứ tự boss trong nhóm (để xoay tên/vùng).
+    pub spawn_index: u32,
+    pub damage: i64,
+    pub hp_now: i64,
+    pub hp_max: i64,
+    pub exp: u64,
+    pub lt: i64,
+    pub killed: bool,
+    pub killer_reward: bool,
+    pub participants_rewarded: u32,
+    pub leveled_up: bool,
+    pub new_level: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BossResult {
+    Hit(BossHit),
+    Waiting { remaining_ms: u64 },
+}
+
+/// Săn boss: boss chung cả nhóm, HP chung — ai đánh cũng trừ HP.
+/// Chưa có boss / boss cũ đã bị hạ quá 1 giờ → boss mới xuất hiện
+/// (lượt này đánh luôn). Boss vừa bị hạ chưa tới giờ hồi sinh → chờ.
+/// Hạ boss → người kết liễu +300 EXP +500 LT, mỗi người tham gia
+/// khác +50 EXP +100 LT; boss mới xuất hiện sau 1 giờ.
+pub fn boss_attack(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    now_ms: u64,
+    roll: f64,
+) -> BossResult {
+    // Boss đã chết mà chưa tới giờ hồi sinh → chờ, không đánh được.
+    if let Some(b) = state.bosses.get(thread_id) {
+        if b.respawn_at_ms > 0 && now_ms < b.respawn_at_ms {
+            return BossResult::Waiting { remaining_ms: b.respawn_at_ms - now_ms };
+        }
+    }
+    let spawned = state.bosses.get(thread_id).map(|b| b.respawn_at_ms > 0).unwrap_or(true);
+    if spawned {
+        spawn_boss(state, thread_id);
+    }
+    let p = state.get_or_create(thread_id, uid, name);
+    let power = p.power();
+    let old_level = p.level();
+    let damage = boss_damage(power, roll);
+    // Ghi sát thương vào boss + cộng thưởng theo sát thương cho người đánh.
+    let (boss_name, spawn_index, hp_now, hp_max, killed) = {
+        let b = state.bosses.get_mut(thread_id).expect("vừa spawn phải có boss");
+        *b.participants.entry(uid.to_string()).or_insert(0) += damage;
+        b.hp_now -= damage;
+        let killed = b.hp_now <= 0;
+        if killed {
+            b.hp_now = 0;
+            b.respawn_at_ms = now_ms + BOSS_RESPAWN_MS;
+            b.killer_uid = uid.to_string();
+        }
+        (b.name.clone(), b.spawn_index, b.hp_now, b.hp_max, killed)
+    };
+    let hit_exp = (damage / 20).max(0) as u64;
+    let hit_lt = (damage / 10).max(0);
+    let mut exp_gain = hit_exp;
+    let mut lt_gain = hit_lt;
+    let mut participants_rewarded = 0u32;
+    if killed {
+        // Người kết liễu nhận thêm thưởng lớn; người tham gia khác
+        // (đã gây sát thương trước đó) nhận thưởng nhỏ.
+        exp_gain += BOSS_KILL_EXP;
+        lt_gain += BOSS_KILL_LT;
+        let others: Vec<String> = {
+            let b = state.bosses.get(thread_id).expect("boss vừa hạ vẫn còn");
+            b.participants.keys().filter(|k| k.as_str() != uid).cloned().collect()
+        };
+        for other in others {
+            if let Some(op) = state.players.get_mut(&player_key(thread_id, &other)) {
+                op.exp += BOSS_PARTICIPANT_EXP;
+                op.linh_thach += BOSS_PARTICIPANT_LT;
+                participants_rewarded += 1;
+            }
+        }
+    }
+    let p = state.get_or_create(thread_id, uid, name);
+    p.exp += exp_gain;
+    p.linh_thach += lt_gain;
+    let new_level = p.level();
+    BossResult::Hit(BossHit {
+        spawned,
+        boss_name,
+        spawn_index,
+        damage,
+        hp_now,
+        hp_max,
+        exp: exp_gain,
+        lt: lt_gain,
+        killed,
+        killer_reward: killed,
+        participants_rewarded,
+        leveled_up: new_level > old_level,
+        new_level,
+    })
+}
+
+// ── GĐ3: tông môn ──────────────────────────────────────────────────────────
+
+/// Chuẩn hóa tên tông: gọn khoảng trắng, 1–20 ký tự, chỉ chữ/số/khoảng trắng.
+pub fn sect_name_valid(raw: &str) -> Option<String> {
+    let cleaned: String = raw.trim().split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() || cleaned.chars().count() > 20 {
+        return None;
+    }
+    if !cleaned.chars().all(|c| c.is_alphanumeric() || c == ' ') {
+        return None;
+    }
+    Some(cleaned)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectCreateResult {
+    Created,
+    AlreadyInSect,
+    NameTaken,
+    NameInvalid,
+    NotEnough { need: i64, have: i64 },
+}
+
+/// Lập tông mới: tốn 1000 Linh Thạch, chỉ khi chưa có tông; tên tông
+/// duy nhất trong nhóm. Người lập làm tông chủ.
+pub fn tm_create(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    raw: &str,
+) -> SectCreateResult {
+    let Some(sect_name) = sect_name_valid(raw) else {
+        return SectCreateResult::NameInvalid;
+    };
+    if state.find_sect(thread_id, &sect_name).is_some() {
+        return SectCreateResult::NameTaken;
+    }
+    let p = state.get_or_create(thread_id, uid, name);
+    if p.sect.is_some() {
+        return SectCreateResult::AlreadyInSect;
+    }
+    if p.linh_thach < TM_CREATE_COST {
+        return SectCreateResult::NotEnough { need: TM_CREATE_COST, have: p.linh_thach };
+    }
+    p.linh_thach -= TM_CREATE_COST;
+    let display_name = crate::clean_name(name, "Đạo hữu");
+    let mut members = Vec::new();
+    members.push(uid.to_string());
+    let mut member_names = HashMap::new();
+    member_names.insert(uid.to_string(), display_name.clone());
+    state.sects.insert(
+        sect_key(thread_id, &sect_name),
+        Sect {
+            name: sect_name.clone(),
+            leader_uid: uid.to_string(),
+            leader_name: display_name,
+            level: 1,
+            members,
+            member_names,
+            contribution: 0,
+        },
+    );
+    state.get_or_create(thread_id, uid, name).sect = Some(sect_name);
+    SectCreateResult::Created
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectJoinResult {
+    Joined,
+    AlreadyInSect,
+    NotFound,
+    Full,
+}
+
+/// Xin vào tông có sẵn trong nhóm (tìm theo tên, không phân biệt hoa/thường).
+pub fn tm_join(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    raw: &str,
+) -> SectJoinResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if p.sect.is_some() {
+        return SectJoinResult::AlreadyInSect;
+    }
+    let cleaned: String = raw.trim().split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some(sect) = state.sects.get_mut(&sect_key(thread_id, &cleaned)) else {
+        return SectJoinResult::NotFound;
+    };
+    if sect.members.len() >= SECT_MAX_MEMBERS {
+        return SectJoinResult::Full;
+    }
+    let sect_name = sect.name.clone();
+    sect.members.push(uid.to_string());
+    sect.member_names.insert(uid.to_string(), crate::clean_name(name, "Đạo hữu"));
+    state.get_or_create(thread_id, uid, name).sect = Some(sect_name);
+    SectJoinResult::Joined
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectOutResult {
+    Left,
+    Disbanded,
+    NoSect,
+}
+
+/// Rời tông: thành viên thường chỉ rời khỏi tông; tông chủ rời →
+/// tông GIẢI TÁN (mọi thành viên mất tông).
+pub fn tm_out(state: &mut TuTienState, thread_id: &str, uid: &str) -> SectOutResult {
+    let Some(p) = state.get(thread_id, uid) else {
+        return SectOutResult::NoSect;
+    };
+    let Some(sect_name) = p.sect.clone() else {
+        return SectOutResult::NoSect;
+    };
+    let key = sect_key(thread_id, &sect_name);
+    let Some(sect) = state.sects.get(&key) else {
+        // Tông không còn trong map (đã giải tán trước đó) → dọn field.
+        if let Some(pm) = state.players.get_mut(&player_key(thread_id, uid)) {
+            pm.sect = None;
+        }
+        return SectOutResult::NoSect;
+    };
+    if sect.leader_uid == uid {
+        // Tông chủ rời → giải tán: xóa tông + dọn field tông mọi thành viên.
+        state.sects.remove(&key);
+        let prefix = format!("{thread_id}:");
+        for (k, pm) in state.players.iter_mut() {
+            if k.starts_with(&prefix) && pm.sect.as_deref() == Some(sect_name.as_str()) {
+                pm.sect = None;
+            }
+        }
+        SectOutResult::Disbanded
+    } else {
+        if let Some(sect) = state.sects.get_mut(&key) {
+            sect.members.retain(|m| m != uid);
+            sect.member_names.remove(uid);
+        }
+        if let Some(pm) = state.players.get_mut(&player_key(thread_id, uid)) {
+            pm.sect = None;
+        }
+        SectOutResult::Left
+    }
+}
+
 // ── Store bền qua restart (file JSON, mẫu MemTlmnWallet) ───────────────────
 
 /// Store Tu Tiên: RAM + file JSON `data/tutien.json`.
@@ -989,7 +1883,7 @@ pub fn tutien_store() -> &'static Mutex<TuTienStore> {
 
 /// Tin thường có phải lệnh Tu Tiên gõ ngắn không — CHỈ nhận khi đủ 3
 /// điều kiện: game đang BẬT trong nhóm + người đó đã `tt join` +
-/// tin khớp 1 từ khóa subcommand GĐ1 (hoặc `tt join`/`tt out`).
+/// tin khớp 1 từ khóa subcommand GĐ1–GĐ3 (hoặc `tt join`/`tt out`).
 /// Mọi trường hợp khác → false, tin rơi xuống xử lý thường.
 pub fn is_tutien_short_message(state: &TuTienState, thread_id: &str, uid: &str, text: &str) -> bool {
     if !state.is_enabled(thread_id) {
@@ -1082,6 +1976,15 @@ fn menu_spec(game_on: bool, players: usize) -> serde_json::Value {
             "/tt van — Quét nhanh ải (thưởng 70%, chờ 30 phút)".to_string(),
             "/tt tinhtoa — Tĩnh tọa nhận EXP theo giờ".to_string(),
             "/tt dk — Độ kiếp lên cảnh giới khi đủ EXP".to_string(),
+            "/tt luyen — Luyện đan (50 Linh Thạch, tỉ lệ theo cấp)".to_string(),
+            "/tt an — Ăn đan trong hồ sơ để +EXP ngay".to_string(),
+            "/tt duc — Đúc khí: rèn vũ khí +15 lực chiến/cấp".to_string(),
+            "/tt ch — Cường hóa trang bị +10 lực chiến/cấp".to_string(),
+            "/tt pet — Nhận linh thú rồi cho ăn để lên cấp".to_string(),
+            "/tt pb — Phụ bản (thắng +EXP + Linh Thạch, chờ 30 phút)".to_string(),
+            "/tt thap — Vạn Ma Tháp: leo từng tầng, thưởng tăng dần".to_string(),
+            "/tt sanboss — Săn boss chung cả nhóm".to_string(),
+            "/tt tm — Tông môn (xem / tạo / vào / rời)".to_string(),
             "tt join / tt out — Bật/tắt gõ lệnh ngắn".to_string(),
             "/tt on | off — Bật/tắt game (Admin bot hoặc QTV nhóm)".to_string(),
         ],
@@ -1111,6 +2014,12 @@ fn hd_spec(game_on: bool) -> serde_json::Value {
             "⚡ /tt van — quét nhanh ải bằng lực chiến, thưởng 70%, chờ 30 phút.".to_string(),
             "🧘 /tt tinhtoa — ngồi thiền nhận EXP theo giờ (tối thiểu 1 giờ, tối đa 8 giờ/lần).".to_string(),
             "🌩️ /tt dk — đủ EXP chạm ngưỡng cảnh giới thì độ kiếp: thành công lên cảnh giới, thất bại mất 15% EXP dư + 10% Linh Thạch.".to_string(),
+            "🔥 /tt luyen — luyện đan tốn 50 Linh Thạch, thành công được 1 viên đan; /tt an — ăn đan +100 EXP + 10×cấp.".to_string(),
+            "⚒️ /tt duc — đúc khí rèn vũ khí (+15 lực chiến/cấp); /tt ch — cường hóa trang bị (+10 lực chiến/cấp, thất bại từ cấp 3 rớt 1 cấp).".to_string(),
+            "🦊 /tt pet — nhận linh thú theo Linh Căn, cho ăn bằng Linh Thạch để lên cấp (+lực chiến).".to_string(),
+            "🏮 /tt pb — phụ bản: thắng +EXP + Linh Thạch, chờ 30 phút/lượt; /tt thap — leo Vạn Ma Tháp từng tầng, thưởng tăng theo tầng.".to_string(),
+            "👹 /tt sanboss — boss chung cả nhóm, ai đánh cũng trừ HP; hạ boss thưởng lớn cho người kết liễu, boss mới sau 1 giờ.".to_string(),
+            "🏯 /tt tm — tông môn: /tt tm create [tên] lập tông (1000 Linh Thạch), /tt tm join [tên] vào tông, /tt tm out rời tông.".to_string(),
             "💎 Linh Thạch: tiền trong game, dùng cho tu luyện (mở ở GĐ sau).".to_string(),
             "⌨️ tt join rồi gõ hoso / diemdanh… không cần /tt; tt out để tắt.".to_string(),
             "🛡️ /tt on | off — bật/tắt game (Admin bot hoặc QTV nhóm).".to_string(),
@@ -1323,6 +2232,215 @@ fn dk_spec(
         spec["gif"] = serde_json::json!("do-kiep");
     }
     spec
+}
+
+/// Thẻ luyện đan / đúc khí / cường hóa (kind `"luyen"` / `"duc"` / `"ch"`):
+/// renderer `tutien.rs::render_chetao`.
+// NOTE (user 2026-11-30 ~11:38, chê mẫu thiết kế xấu): KHÔNG gửi kèm
+// GIF luyện đan/boss mẫu w1/w2 — các GIF này đã bỏ hẳn, thiết kế lại
+// sau GĐ5 theo 4 nguồn thật (xem `~/workspace/jt-tt-redesign-refs.md`).
+fn chetao_spec(
+    kind: &str,
+    title: &str,
+    item: String,
+    from: String,
+    to: String,
+    materials: String,
+    success_rate: u32,
+    success: bool,
+    game_on: bool,
+    caption: String,
+) -> serde_json::Value {
+    tutien_canvas_spec(
+        kind,
+        title,
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "kind": title,
+            "item": item,
+            "from": from,
+            "to": to,
+            "materials": materials,
+            "success_rate": success_rate,
+            "success": success,
+        }),
+        &caption,
+    )
+}
+
+/// Thẻ pet (kind `"pet"`): renderer `tutien.rs::render_pet`.
+fn pet_spec(p: &Player, game_on: bool, note: &str) -> serde_json::Value {
+    let pet = p.pet.as_ref().expect("thẻ pet chỉ vẽ khi đã có pet");
+    let power = power_of_gear(0, 0, pet.level);
+    tutien_canvas_spec(
+        "pet",
+        "LINH THÚ",
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![
+            ("Linh thú", pet.name.clone()),
+            ("Cấp", format!("{}", pet.level)),
+            ("Lực chiến pet", format!("+{}", crate::format_vi(power))),
+        ],
+        vec![],
+        serde_json::json!({
+            "name": pet.name,
+            "kind": format!("{} Linh Thú", pet.element.name()),
+            "level": pet.level,
+            "element": pet.element.name(),
+            "skill": pet_skill_for(pet.element),
+            "power": power as u64,
+        }),
+        note,
+    )
+}
+
+/// Thẻ phụ bản / Vạn Ma Tháp (kind `"pb"` / `"thap"`): renderer
+/// `tutien.rs::render_cuaai`. Kết quả trận ghi trong `reward` để hiện
+/// NGAY trên thẻ (renderer cửa ải không có trường thắng/thua riêng).
+fn cuaai_spec(
+    kind: &str,
+    title: &str,
+    name: String,
+    floor: u32,
+    max_floor: u32,
+    monster: String,
+    reward: String,
+    game_on: bool,
+    caption: String,
+) -> serde_json::Value {
+    tutien_canvas_spec(
+        kind,
+        title,
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "kind": title,
+            "name": name,
+            "floor": floor,
+            "max_floor": max_floor,
+            "monster": monster,
+            "reward": reward,
+            "cmd": format!("/tt {kind}"),
+        }),
+        &caption,
+    )
+}
+
+/// Thẻ săn boss (kind `"boss"`): renderer `tutien.rs::render_boss`.
+/// KHÔNG gửi kèm GIF boss mẫu w1/w2 (user chê xấu, bỏ hẳn — xem NOTE
+/// ở `chetao_spec`).
+fn boss_spec(hit: &BossHit, game_on: bool) -> serde_json::Value {
+    let hp_pct = if hit.hp_max > 0 {
+        (hit.hp_now.max(0) as f64 / hit.hp_max as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let reward = if hit.killed {
+        format!(
+            "ĐÃ HẠ BOSS! Người kết liễu +{} EXP · +{} Linh Thạch · {} người tham gia khác cũng được thưởng.",
+            crate::format_vi(BOSS_KILL_EXP as i64),
+            crate::format_vi(BOSS_KILL_LT),
+            hit.participants_rewarded,
+        )
+    } else {
+        format!(
+            "Gây {} sát thương · +{} EXP · +{} Linh Thạch.",
+            crate::format_vi(hit.damage),
+            crate::format_vi(hit.exp as i64),
+            crate::format_vi(hit.lt),
+        )
+    };
+    let caption = if hit.killed {
+        let mut c = format!(
+            "HẠ BOSS {}! Đòn kết liễu gây {} sát thương — +{} EXP · +{} Linh Thạch.",
+            hit.boss_name,
+            crate::format_vi(hit.damage),
+            crate::format_vi(hit.exp as i64),
+            crate::format_vi(hit.lt),
+        );
+        if hit.leveled_up {
+            c.push_str(&format!(" Lên cấp {}!", hit.new_level));
+        }
+        c.push_str(" Boss mới xuất hiện sau 60 phút.");
+        c
+    } else if hit.spawned {
+        format!(
+            "BOSS {} XUẤT HIỆN! Đánh {} sát thương (HP còn {}/{}). +{} EXP · +{} Linh Thạch.",
+            hit.boss_name,
+            crate::format_vi(hit.damage),
+            crate::format_vi(hit.hp_now),
+            crate::format_vi(hit.hp_max),
+            crate::format_vi(hit.exp as i64),
+            crate::format_vi(hit.lt),
+        )
+    } else {
+        format!(
+            "Đánh boss {} — gây {} sát thương (HP còn {}/{}). +{} EXP · +{} Linh Thạch.",
+            hit.boss_name,
+            crate::format_vi(hit.damage),
+            crate::format_vi(hit.hp_now),
+            crate::format_vi(hit.hp_max),
+            crate::format_vi(hit.exp as i64),
+            crate::format_vi(hit.lt),
+        )
+    };
+    let spec = tutien_canvas_spec(
+        "boss",
+        "SĂN BOSS",
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "name": hit.boss_name,
+            "hp_pct": hp_pct,
+            "reward": reward,
+            "time_left": if hit.killed {
+                "Boss mới xuất hiện sau 60 phút".to_string()
+            } else {
+                "Boss đang hoành hành — cả nhóm cùng đánh".to_string()
+            },
+            "location": format!("{} — khu vực trung tâm", stage_zone_name(hit.spawn_index)),
+        }),
+        &caption,
+    );
+    spec
+}
+
+/// Thẻ tông môn (kind `"tm"`): renderer `tutien.rs::render_tongmon`.
+fn tm_spec(sect: &Sect, game_on: bool) -> serde_json::Value {
+    tutien_canvas_spec(
+        "tm",
+        "TÔNG MÔN",
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![
+            ("Tông chủ", sect.leader_name.clone()),
+            ("Thành viên", format!("{}/{}", sect.members.len(), SECT_MAX_MEMBERS)),
+        ],
+        vec![],
+        serde_json::json!({
+            "name": sect.name,
+            "level": sect.level,
+            "members": sect.members.len(),
+            "max_members": SECT_MAX_MEMBERS,
+            "contribution": sect.contribution,
+            "leader": sect.leader_name,
+        }),
+        &format!(
+            "Tông môn {} — cấp {}, {} thành viên, tông chủ {}.",
+            sect.name,
+            sect.level,
+            sect.members.len(),
+            sect.leader_name,
+        ),
+    )
 }
 
 fn cooldown_notice(title: &str, what: &str, remaining_ms: u64, game_on: bool) -> serde_json::Value {
@@ -1602,6 +2720,586 @@ pub fn handle_command(state: &mut TuTienState, input: TuTienInput<'_>) -> TuTien
                         false,
                     ),
                 },
+            }
+        }
+        // ── GĐ3: luyện đan / ăn đan / đúc khí / cường hóa / pet /
+        //    phụ bản / Vạn Ma Tháp / săn boss / tông môn ──
+        "luyen" | "duc" | "an" | "ch" | "pet" | "pb" | "thap" | "sanboss" | "tm" => {
+            if !game_on {
+                return TuTienOutput::none(false);
+            }
+            let roll: f64 = rand::thread_rng().gen();
+            match first.as_str() {
+                "luyen" => match luyen_attempt(state, thread_id, uid, name, now_ms, roll) {
+                    LuyenResult::Success { pills, cost, chance } => TuTienOutput::card(
+                        chetao_spec(
+                            "luyen",
+                            "LUYỆN ĐAN",
+                            "Tụ Khí Đan".to_string(),
+                            format!("{} Linh Thạch", crate::format_vi(cost)),
+                            "Tụ Khí Đan ×1".to_string(),
+                            format!("{} Linh Thạch · Lửa lò đan", crate::format_vi(cost)),
+                            (chance * 100.0) as u32,
+                            true,
+                            true,
+                            format!("Luyện đan thành công! +1 viên Tụ Khí Đan (đang có {pills} viên) — ăn bằng /tt an."),
+                        ),
+                        true,
+                    ),
+                    LuyenResult::Fail { cost, chance } => TuTienOutput::card(
+                        chetao_spec(
+                            "luyen",
+                            "LUYỆN ĐAN",
+                            "Tụ Khí Đan".to_string(),
+                            format!("{} Linh Thạch", crate::format_vi(cost)),
+                            "Không thành đan".to_string(),
+                            format!("{} Linh Thạch · Lửa lò đan", crate::format_vi(cost)),
+                            (chance * 100.0) as u32,
+                            false,
+                            true,
+                            format!(
+                                "Luyện đan thất bại — mất {} Linh Thạch, không được đan. Thử lại sau {} phút.",
+                                crate::format_vi(cost),
+                                LUYEN_COOLDOWN_MS / 60_000,
+                            ),
+                        ),
+                        true,
+                    ),
+                    LuyenResult::NotEnough { need, have } => TuTienOutput::card(
+                        notice_spec(
+                            "💎 KHÔNG ĐỦ LINH THẠCH",
+                            true,
+                            vec![
+                                format!(
+                                    "Luyện đan cần {} Linh Thạch, bạn đang có {}.",
+                                    crate::format_vi(need),
+                                    crate::format_vi(have),
+                                ),
+                                "Điểm danh /tt diemdanh hoặc vượt ải /tt va để kiếm thêm.".to_string(),
+                            ],
+                        ),
+                        false,
+                    ),
+                    LuyenResult::Cooldown { remaining_ms } => TuTienOutput::card(
+                        cooldown_notice("🔥 LÒ ĐAN CHƯA NGUỘI", "Lò đan đang nguội", remaining_ms, true),
+                        false,
+                    ),
+                },
+                "an" => match eat_pill(state, thread_id, uid, name) {
+                    EatPillResult::Ate { exp, pills_left, leveled_up, new_level } => {
+                        let mut lines = vec![
+                            format!("+{} EXP — đan dược đã ngấm vào kinh mạch.", crate::format_vi(exp as i64)),
+                            format!("Còn {pills_left} viên đan trong hồ sơ."),
+                        ];
+                        if leveled_up {
+                            let realm = state.get(thread_id, uid).map(|p| p.realm()).unwrap_or_default();
+                            lines.push(format!("🎉 LÊN CẤP {new_level} — {realm}!"));
+                        }
+                        TuTienOutput::card(
+                            notice_spec("🍵 ĂN ĐAN", true, lines),
+                            true,
+                        )
+                    }
+                    EatPillResult::NoPills => TuTienOutput::card(
+                        notice_spec(
+                            "🍵 KHÔNG CÓ ĐAN",
+                            true,
+                            vec![
+                                "Bạn chưa có viên đan nào trong hồ sơ.".to_string(),
+                                "Luyện đan bằng /tt luyen (50 Linh Thạch/lần) rồi quay lại.".to_string(),
+                            ],
+                        ),
+                        false,
+                    ),
+                },
+                "duc" => match duc_attempt(state, thread_id, uid, name, roll) {
+                    DucResult::Success { old_level, new_level, cost, chance, power } => TuTienOutput::card(
+                        chetao_spec(
+                            "duc",
+                            "ĐÚC KHÍ",
+                            format!("Vũ khí cấp {new_level}"),
+                            format!("Vũ khí cấp {old_level}"),
+                            format!("Vũ khí cấp {new_level}"),
+                            format!("{} Linh Thạch · Lửa rèn", crate::format_vi(cost)),
+                            (chance * 100.0) as u32,
+                            true,
+                            true,
+                            format!("Đúc khí thành công! Vũ khí lên cấp {new_level} — lực chiến {power} (+15)."),
+                        ),
+                        true,
+                    ),
+                    DucResult::Fail { level, cost, chance } => TuTienOutput::card(
+                        chetao_spec(
+                            "duc",
+                            "ĐÚC KHÍ",
+                            format!("Vũ khí cấp {level}"),
+                            format!("Vũ khí cấp {level}"),
+                            format!("Vũ khí cấp {level}"),
+                            format!("{} Linh Thạch · Lửa rèn", crate::format_vi(cost)),
+                            (chance * 100.0) as u32,
+                            false,
+                            true,
+                            format!(
+                                "Đúc khí thất bại — mất {} Linh Thạch, vũ khí giữ nguyên cấp {}.",
+                                crate::format_vi(cost),
+                                level,
+                            ),
+                        ),
+                        true,
+                    ),
+                    DucResult::NotEnough { need, have } => TuTienOutput::card(
+                        notice_spec(
+                            "💎 KHÔNG ĐỦ LINH THẠCH",
+                            true,
+                            vec![format!(
+                                "Đúc khí cần {} Linh Thạch, bạn đang có {}.",
+                                crate::format_vi(need),
+                                crate::format_vi(have),
+                            )],
+                        ),
+                        false,
+                    ),
+                },
+                "ch" => match ch_attempt(state, thread_id, uid, name, now_ms, roll) {
+                    ChResult::Success { old_level, new_level, cost, chance, power } => TuTienOutput::card(
+                        chetao_spec(
+                            "ch",
+                            "CƯỜNG HÓA",
+                            format!("Trang bị cấp {new_level}"),
+                            format!("Cấp {old_level}"),
+                            format!("Cấp {new_level}"),
+                            format!("{} Linh Thạch · Đá cường hóa", crate::format_vi(cost)),
+                            (chance * 100.0) as u32,
+                            true,
+                            true,
+                            format!("Cường hóa thành công! Trang bị lên cấp {new_level} — lực chiến {power} (+10)."),
+                        ),
+                        true,
+                    ),
+                    ChResult::Fail { old_level, new_level, dropped, cost, chance } => TuTienOutput::card(
+                        chetao_spec(
+                            "ch",
+                            "CƯỜNG HÓA",
+                            format!("Trang bị cấp {new_level}"),
+                            format!("Cấp {old_level}"),
+                            if dropped {
+                                format!("Cấp {new_level} (RỚT 1 CẤP)")
+                            } else {
+                                format!("Cấp {new_level} (giữ nguyên)")
+                            },
+                            format!("{} Linh Thạch · Đá cường hóa", crate::format_vi(cost)),
+                            (chance * 100.0) as u32,
+                            false,
+                            true,
+                            if dropped {
+                                format!(
+                                    "Cường hóa thất bại — RỚT 1 CẤP: trang bị từ cấp {old_level} xuống cấp {new_level}. Mất {} Linh Thạch.",
+                                    crate::format_vi(cost),
+                                )
+                            } else {
+                                format!(
+                                    "Cường hóa thất bại — mất {} Linh Thạch, trang bị giữ nguyên cấp {new_level}.",
+                                    crate::format_vi(cost),
+                                )
+                            },
+                        ),
+                        true,
+                    ),
+                    ChResult::NotEnough { need, have } => TuTienOutput::card(
+                        notice_spec(
+                            "💎 KHÔNG ĐỦ LINH THẠCH",
+                            true,
+                            vec![format!(
+                                "Cường hóa cần {} Linh Thạch, bạn đang có {}.",
+                                crate::format_vi(need),
+                                crate::format_vi(have),
+                            )],
+                        ),
+                        false,
+                    ),
+                    ChResult::Cooldown { remaining_ms } => TuTienOutput::card(
+                        cooldown_notice("⚒️ ĐANG RÈN LẠI", "Trang bị đang hồi phục sau lần rèn", remaining_ms, true),
+                        false,
+                    ),
+                },
+                "pet" => match pet_action(state, thread_id, uid, name, roll) {
+                    PetResult::Adopted { name: pet_name, element, .. } => {
+                        let p = state.get(thread_id, uid).expect("vừa nhận pet phải có hồ sơ").clone();
+                        TuTienOutput::card(
+                            pet_spec(
+                                &p,
+                                true,
+                                &format!(
+                                    "Nhận linh thú {} ({} Linh Căn) — cấp 1, +20 lực chiến! Cho ăn bằng /tt pet để lên cấp.",
+                                    pet_name,
+                                    element.name(),
+                                ),
+                            ),
+                            true,
+                        )
+                    }
+                    PetResult::Fed { name: pet_name, level, power, .. } => {
+                        let p = state.get(thread_id, uid).expect("vừa cho ăn phải có hồ sơ").clone();
+                        TuTienOutput::card(
+                            pet_spec(
+                                &p,
+                                true,
+                                &format!("Cho {pet_name} ăn — pet lên cấp {level}! Lực chiến {power}."),
+                            ),
+                            true,
+                        )
+                    }
+                    PetResult::NotEnough { need, have } => TuTienOutput::card(
+                        notice_spec(
+                            "💎 KHÔNG ĐỦ LINH THẠCH",
+                            true,
+                            vec![format!(
+                                "Cho pet ăn cần {} Linh Thạch, bạn đang có {}.",
+                                crate::format_vi(need),
+                                crate::format_vi(have),
+                            )],
+                        ),
+                        false,
+                    ),
+                },
+                "pb" => match pb_attempt(state, thread_id, uid, name, now_ms, roll) {
+                    PbResult::Fought(f) => {
+                        let pb_no = f.clears_fought + 1;
+                        let zone = stage_zone_name(pb_no);
+                        let monster = stage_monster_name(pb_no);
+                        if f.win {
+                            TuTienOutput::card(
+                                cuaai_spec(
+                                    "pb",
+                                    "PHỤ BẢN",
+                                    format!("Phụ Bản {pb_no} — {zone}"),
+                                    f.new_clears,
+                                    20,
+                                    monster.to_string(),
+                                    format!(
+                                        "THẮNG! +{} EXP · +{} Linh Thạch",
+                                        crate::format_vi(f.exp as i64),
+                                        crate::format_vi(f.lt),
+                                    ),
+                                    true,
+                                    format!(
+                                        "Phụ bản {pb_no} thắng! +{} EXP · +{} Linh Thạch. Đã qua {} phụ bản.",
+                                        crate::format_vi(f.exp as i64),
+                                        crate::format_vi(f.lt),
+                                        f.new_clears,
+                                    ),
+                                ),
+                                true,
+                            )
+                        } else {
+                            TuTienOutput::card(
+                                cuaai_spec(
+                                    "pb",
+                                    "PHỤ BẢN",
+                                    format!("Phụ Bản {pb_no} — {zone}"),
+                                    f.new_clears,
+                                    20,
+                                    monster.to_string(),
+                                    "THUA — +5 EXP an ủi".to_string(),
+                                    true,
+                                    format!(
+                                        "Phụ bản {pb_no} thua — quái {monster} quá mạnh. +5 EXP an ủi, thử lại sau {} phút.",
+                                        PB_COOLDOWN_MS / 60_000,
+                                    ),
+                                ),
+                                true,
+                            )
+                        }
+                    }
+                    PbResult::Cooldown { remaining_ms } => TuTienOutput::card(
+                        cooldown_notice("🏮 PHỤ BẢN ĐANG HỒI", "Phụ bản đang hồi chiêu", remaining_ms, true),
+                        false,
+                    ),
+                },
+                "thap" => match thap_attempt(state, thread_id, uid, name, now_ms, roll) {
+                    ThapResult::Fought(f) => {
+                        let monster = format!("Ma Tướng tầng {}", f.floor_fought);
+                        if f.win {
+                            TuTienOutput::card(
+                                cuaai_spec(
+                                    "thap",
+                                    "VẠN MA THÁP",
+                                    "Vạn Ma Tháp".to_string(),
+                                    f.new_floor,
+                                    100,
+                                    monster,
+                                    format!(
+                                        "THẮNG TẦNG {}! +{} EXP · +{} Linh Thạch",
+                                        f.floor_fought,
+                                        crate::format_vi(f.exp as i64),
+                                        crate::format_vi(f.lt),
+                                    ),
+                                    true,
+                                    format!(
+                                        "Leo tháp thắng tầng {}! Lên tầng {} — +{} EXP · +{} Linh Thạch.",
+                                        f.floor_fought,
+                                        f.new_floor,
+                                        crate::format_vi(f.exp as i64),
+                                        crate::format_vi(f.lt),
+                                    ),
+                                ),
+                                true,
+                            )
+                        } else {
+                            TuTienOutput::card(
+                                cuaai_spec(
+                                    "thap",
+                                    "VẠN MA THÁP",
+                                    "Vạn Ma Tháp".to_string(),
+                                    f.new_floor,
+                                    100,
+                                    monster,
+                                    format!("THUA TẦNG {} — +5 EXP an ủi", f.floor_fought),
+                                    true,
+                                    format!(
+                                        "Leo tháp thua tầng {} — ở lại tầng, thử lại sau {} phút.",
+                                        f.floor_fought,
+                                        THAP_LOSE_COOLDOWN_MS / 60_000,
+                                    ),
+                                ),
+                                true,
+                            )
+                        }
+                    }
+                    ThapResult::Cooldown { remaining_ms } => TuTienOutput::card(
+                        cooldown_notice("🗼 THÁP ĐANG HỒI", "Vừa thua ở tháp, đang hồi sức", remaining_ms, true),
+                        false,
+                    ),
+                },
+                "sanboss" => match boss_attack(state, thread_id, uid, name, now_ms, roll) {
+                    BossResult::Hit(hit) => TuTienOutput::card(boss_spec(&hit, true), true),
+                    BossResult::Waiting { remaining_ms } => TuTienOutput::card(
+                        cooldown_notice("👹 BOSS ĐÃ BỊ HẠ", "Boss vừa bị hạ, boss mới xuất hiện sau", remaining_ms, true),
+                        false,
+                    ),
+                },
+                _ => {
+                    // "tm" — xem / tạo / vào / rời tông.
+                    let sub = args.get(1).map(|a| a.to_lowercase()).unwrap_or_default();
+                    match sub.as_str() {
+                        "create" => {
+                            if args.len() < 3 {
+                                return TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 TÊN TÔNG TRỐNG",
+                                        true,
+                                        vec!["Gõ /tt tm create [tên tông] — tên 1–20 ký tự.".to_string()],
+                                    ),
+                                    false,
+                                );
+                            }
+                            let raw = args[2..].join(" ");
+                            match tm_create(state, thread_id, uid, name, &raw) {
+                                SectCreateResult::Created => {
+                                    let sect_name =
+                                        state.get(thread_id, uid).and_then(|p| p.sect.clone()).unwrap_or_default();
+                                    let sect = state
+                                        .find_sect(thread_id, &sect_name)
+                                        .expect("vừa lập tông phải có tông")
+                                        .clone();
+                                    TuTienOutput::card(tm_spec(&sect, true), true)
+                                }
+                                SectCreateResult::AlreadyInSect => {
+                                    let cur = state
+                                        .get(thread_id, uid)
+                                        .and_then(|p| p.sect.clone())
+                                        .unwrap_or_default();
+                                    TuTienOutput::card(
+                                        notice_spec(
+                                            "🏯 ĐÃ CÓ TÔNG",
+                                            true,
+                                            vec![
+                                                format!("Bạn đã ở trong tông {cur} rồi."),
+                                                "Rời tông trước bằng /tt tm out rồi mới lập tông mới.".to_string(),
+                                            ],
+                                        ),
+                                        false,
+                                    )
+                                }
+                                SectCreateResult::NameTaken => TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 TÊN TÔNG ĐÃ CÓ",
+                                        true,
+                                        vec![
+                                            format!("Trong nhóm đã có tông tên {raw} rồi, chọn tên khác."),
+                                            "Xem tông của mình bằng /tt tm.".to_string(),
+                                        ],
+                                    ),
+                                    false,
+                                ),
+                                SectCreateResult::NameInvalid => TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 TÊN TÔNG KHÔNG HỢP LỆ",
+                                        true,
+                                        vec!["Tên tông 1–20 ký tự, chỉ chữ, số và khoảng trắng.".to_string()],
+                                    ),
+                                    false,
+                                ),
+                                SectCreateResult::NotEnough { need, have } => TuTienOutput::card(
+                                    notice_spec(
+                                        "💎 KHÔNG ĐỦ LINH THẠCH",
+                                        true,
+                                        vec![format!(
+                                            "Lập tông cần {} Linh Thạch, bạn đang có {}.",
+                                            crate::format_vi(need),
+                                            crate::format_vi(have),
+                                        )],
+                                    ),
+                                    false,
+                                ),
+                            }
+                        }
+                        "join" => {
+                            if args.len() < 3 {
+                                return TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 CHƯA GHI TÊN TÔNG",
+                                        true,
+                                        vec!["Gõ /tt tm join [tên tông] để xin vào tông.".to_string()],
+                                    ),
+                                    false,
+                                );
+                            }
+                            let raw = args[2..].join(" ");
+                            match tm_join(state, thread_id, uid, name, &raw) {
+                                SectJoinResult::Joined => {
+                                    let sect_name =
+                                        state.get(thread_id, uid).and_then(|p| p.sect.clone()).unwrap_or_default();
+                                    let sect = state
+                                        .find_sect(thread_id, &sect_name)
+                                        .expect("vừa vào tông phải có tông")
+                                        .clone();
+                                    TuTienOutput::card(tm_spec(&sect, true), true)
+                                }
+                                SectJoinResult::AlreadyInSect => {
+                                    let cur = state
+                                        .get(thread_id, uid)
+                                        .and_then(|p| p.sect.clone())
+                                        .unwrap_or_default();
+                                    TuTienOutput::card(
+                                        notice_spec(
+                                            "🏯 ĐÃ CÓ TÔNG",
+                                            true,
+                                            vec![
+                                                format!("Bạn đã ở trong tông {cur} rồi."),
+                                                "Rời tông trước bằng /tt tm out rồi mới vào tông khác.".to_string(),
+                                            ],
+                                        ),
+                                        false,
+                                    )
+                                }
+                                SectJoinResult::NotFound => TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 KHÔNG TÌM THẤY TÔNG",
+                                        true,
+                                        vec![
+                                            format!("Trong nhóm chưa có tông tên {raw}."),
+                                            "Lập tông mới bằng /tt tm create [tên].".to_string(),
+                                        ],
+                                    ),
+                                    false,
+                                ),
+                                SectJoinResult::Full => TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 TÔNG ĐÃ ĐẦY",
+                                        true,
+                                        vec![format!("Tông {raw} đã đủ {SECT_MAX_MEMBERS} thành viên.")],
+                                    ),
+                                    false,
+                                ),
+                            }
+                        }
+                        "out" => {
+                            let cur = state.get(thread_id, uid).and_then(|p| p.sect.clone());
+                            match tm_out(state, thread_id, uid) {
+                                SectOutResult::Left => TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 ĐÃ RỜI TÔNG",
+                                        true,
+                                        vec![format!(
+                                            "Bạn đã rời tông {}.",
+                                            cur.unwrap_or_default()
+                                        )],
+                                    ),
+                                    true,
+                                ),
+                                SectOutResult::Disbanded => TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 TÔNG ĐÃ GIẢI TÁN",
+                                        true,
+                                        vec![
+                                            format!("Bạn là tông chủ — rời tông nên tông {} đã giải tán.", cur.unwrap_or_default()),
+                                            "Mọi thành viên đều mất tông.".to_string(),
+                                        ],
+                                    ),
+                                    true,
+                                ),
+                                SectOutResult::NoSect => TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 CHƯA CÓ TÔNG",
+                                        true,
+                                        vec!["Bạn chưa vào tông môn nào.".to_string()],
+                                    ),
+                                    false,
+                                ),
+                            }
+                        }
+                        "" => {
+                            // /tt tm trần → thẻ thông tin tông của mình.
+                            let cur = state.get(thread_id, uid).and_then(|p| p.sect.clone());
+                            match cur {
+                                Some(sect_name) => match state.find_sect(thread_id, &sect_name) {
+                                    Some(sect) => {
+                                        let sect = sect.clone();
+                                        TuTienOutput::card(tm_spec(&sect, true), false)
+                                    }
+                                    None => TuTienOutput::card(
+                                        notice_spec(
+                                            "🏯 CHƯA CÓ TÔNG MÔN",
+                                            true,
+                                            vec![
+                                                "Bạn chưa vào tông môn nào.".to_string(),
+                                                "Lập tông: /tt tm create [tên] (1000 Linh Thạch).".to_string(),
+                                                "Vào tông: /tt tm join [tên].".to_string(),
+                                            ],
+                                        ),
+                                        false,
+                                    ),
+                                },
+                                None => TuTienOutput::card(
+                                    notice_spec(
+                                        "🏯 CHƯA CÓ TÔNG MÔN",
+                                        true,
+                                        vec![
+                                            "Bạn chưa vào tông môn nào.".to_string(),
+                                            "Lập tông: /tt tm create [tên] (1000 Linh Thạch).".to_string(),
+                                            "Vào tông: /tt tm join [tên].".to_string(),
+                                        ],
+                                    ),
+                                    false,
+                                ),
+                            }
+                        }
+                        _ => TuTienOutput::card(
+                            notice_spec(
+                                "🏯 TÔNG MÔN",
+                                true,
+                                vec![
+                                    "/tt tm — xem tông môn của mình.".to_string(),
+                                    "/tt tm create [tên] — lập tông mới (1000 Linh Thạch).".to_string(),
+                                    "/tt tm join [tên] — xin vào tông có sẵn.".to_string(),
+                                    "/tt tm out — rời tông (tông chủ rời → tông giải tán).".to_string(),
+                                ],
+                            ),
+                            false,
+                        ),
+                    }
+                }
             }
         }
         "hoso" | "linhcan" | "daohieu" | "diemdanh" => {
@@ -2231,6 +3929,510 @@ mod tests {
         // Game TẮT: va/van/tinhtoa/dk im lặng.
         let mut st2 = TuTienState::default();
         for args in [&["va"][..], &["van"][..], &["tinhtoa"][..], &["dk"][..]] {
+            let out = run(&mut st2, "g1", "u1", args, T0);
+            assert!(matches!(out.reply, TuTienReply::None), "{args:?} phai im khi game TAT");
+        }
+    }
+
+    // ── GĐ3 ──────────────────────────────────────────────────────────────
+
+    fn give_lt(st: &mut TuTienState, thread: &str, uid: &str, lt: i64) {
+        st.get_or_create(thread, uid, "Tester").linh_thach += lt;
+    }
+
+    #[test]
+    fn luc_chien_mo_rong_vu_khi_cuong_hoa_pet() {
+        // Gốc GĐ2 không đổi; đồ đạc/pet cộng thêm vào tổng.
+        assert_eq!(power_of_full(1, 0, 1), 100);
+        assert_eq!(power_of_gear(0, 0, 0), 0);
+        assert_eq!(power_of_gear(1, 0, 0), 15);
+        assert_eq!(power_of_gear(0, 1, 0), 10);
+        assert_eq!(power_of_gear(0, 0, 1), 20);
+        assert_eq!(power_of_gear(0, 0, 2), 30);
+        assert_eq!(power_of_gear(2, 3, 4), 30 + 30 + 50);
+        assert_eq!(power_of_total(1, 0, 1, 2, 3, 4), 100 + 30 + 30 + 50);
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        let p = st.get_or_create("g1", "u1", "Tester");
+        assert_eq!(p.power(), 100);
+        p.weapon_level = 1;
+        p.enhance_level = 2;
+        p.pet = Some(PetState { name: "Tiểu Hỏa Hồ".to_string(), element: LinhCan::Hoa, level: 3 });
+        assert_eq!(p.power(), 100 + 15 + 20 + 40);
+    }
+
+    #[test]
+    fn luyen_thanh_duoc_dan_that_bai_mat_lt_va_cooldown() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Chưa đủ 50 LT → báo thiếu, không trừ.
+        let r = luyen_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        assert!(matches!(r, LuyenResult::NotEnough { need: 50, have: 0 }));
+        give_lt(&mut st, "g1", "u1", 200);
+        // roll 0.0 < 57% (cấp 1: 55% + 2%) → thành công, +1 đan, -50 LT.
+        let r = luyen_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        assert!(matches!(r, LuyenResult::Success { pills: 1, cost: 50, .. }));
+        assert_eq!(st.get("g1", "u1").unwrap().pills, 1);
+        assert_eq!(st.get("g1", "u1").unwrap().linh_thach, 150);
+        // Luyện lại ngay → cooldown 10 phút.
+        let r = luyen_attempt(&mut st, "g1", "u1", "Tester", T0 + 1_000, 0.0);
+        match r {
+            LuyenResult::Cooldown { remaining_ms } => {
+                assert!(remaining_ms > LUYEN_COOLDOWN_MS - 60_000);
+            }
+            _ => panic!("phai bi cooldown luyen"),
+        }
+        // Hết 10 phút, roll 0.999 → thất bại: mất 50 LT, đan vẫn 1.
+        let r = luyen_attempt(&mut st, "g1", "u1", "Tester", T0 + LUYEN_COOLDOWN_MS + 1, 0.999);
+        assert!(matches!(r, LuyenResult::Fail { cost: 50, .. }));
+        assert_eq!(st.get("g1", "u1").unwrap().pills, 1);
+        assert_eq!(st.get("g1", "u1").unwrap().linh_thach, 100);
+        assert!((luyen_success_chance(1) - 0.57).abs() < 1e-9);
+        assert!(luyen_success_chance(100) <= 0.90);
+    }
+
+    #[test]
+    fn an_het_dan_bao_loi_an_dan_cong_exp() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Chưa có đan → NoPills.
+        assert!(matches!(eat_pill(&mut st, "g1", "u1", "Tester"), EatPillResult::NoPills));
+        give_lt(&mut st, "g1", "u1", 50);
+        let r = luyen_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        assert!(matches!(r, LuyenResult::Success { .. }));
+        // Ăn 1 viên cấp 1 → +110 EXP (100 + 10×1), còn 0 viên.
+        let r = eat_pill(&mut st, "g1", "u1", "Tester");
+        match r {
+            EatPillResult::Ate { exp, pills_left, leveled_up, new_level } => {
+                assert_eq!((exp, pills_left), (110, 0));
+                assert!(leveled_up);
+                assert_eq!(new_level, 2);
+            }
+            _ => panic!("phai an duoc dan"),
+        }
+        assert_eq!(st.get("g1", "u1").unwrap().exp, 110);
+        // Hết đan → lại NoPills.
+        assert!(matches!(eat_pill(&mut st, "g1", "u1", "Tester"), EatPillResult::NoPills));
+        assert_eq!(eat_pill_exp(9), 190);
+    }
+
+    #[test]
+    fn duc_thanh_tang_cap_vu_khi_va_luc_chien_that_bai_giu_cap() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Chưa đủ 100 LT → thiếu.
+        let r = duc_attempt(&mut st, "g1", "u1", "Tester", 0.0);
+        assert!(matches!(r, DucResult::NotEnough { need: 100, have: 0 }));
+        give_lt(&mut st, "g1", "u1", 500);
+        // roll 0.0 < 90% → thành công: vũ khí 0→1, -100 LT, lực chiến 115.
+        let r = duc_attempt(&mut st, "g1", "u1", "Tester", 0.0);
+        match r {
+            DucResult::Success { old_level, new_level, cost, power, .. } => {
+                assert_eq!((old_level, new_level, cost, power), (0, 1, 100, 115));
+            }
+            _ => panic!("phai duc thanh cong"),
+        }
+        // Lần 2 giá 150 (100 + 50×1), roll 0.999 > 82% → thất bại, cấp giữ 1.
+        let r = duc_attempt(&mut st, "g1", "u1", "Tester", 0.999);
+        assert!(matches!(r, DucResult::Fail { level: 1, cost: 150, .. }));
+        assert_eq!(st.get("g1", "u1").unwrap().weapon_level, 1);
+        assert_eq!(st.get("g1", "u1").unwrap().power(), 115);
+        assert!((duc_success_chance(0) - 0.90).abs() < 1e-9);
+        assert!((duc_success_chance(1) - 0.82).abs() < 1e-9);
+        assert_eq!(duc_cost(3), 250);
+    }
+
+    #[test]
+    fn ch_thanh_tang_cap_that_bai_tu_cap_3_rot_1_cap_cooldown() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        give_lt(&mut st, "g1", "u1", 10_000);
+        // Lên cấp 3 bằng 3 lần thành công (giá 80/120/160) — mỗi lần
+        // cách nhau hơn cooldown 5 phút (ch thử nào cũng tốn lượt).
+        for (i, expect) in [1u32, 2, 3].iter().enumerate() {
+            let now = T0 + i as u64 * (CH_COOLDOWN_MS + 1);
+            let r = ch_attempt(&mut st, "g1", "u1", "Tester", now, 0.0);
+            match r {
+                ChResult::Success { new_level, power, .. } => {
+                    assert_eq!(new_level, *expect);
+                    assert_eq!(power, 100 + *expect as i64 * 10);
+                }
+                _ => panic!("phai cuong hoa thanh cong len cap {expect}"),
+            }
+        }
+        assert_eq!(st.get("g1", "u1").unwrap().enhance_level, 3);
+        // Thất bại ở cấp 3 (giá 200, tỉ lệ 64%) → RỚT xuống cấp 2.
+        let r = ch_attempt(&mut st, "g1", "u1", "Tester", T0 + 3 * (CH_COOLDOWN_MS + 1), 0.999);
+        match r {
+            ChResult::Fail { old_level, new_level, dropped, cost, .. } => {
+                assert_eq!((old_level, new_level, dropped, cost), (3, 2, true, 200));
+            }
+            _ => panic!("phai cuong hoa that bai rot cap"),
+        }
+        assert_eq!(st.get("g1", "u1").unwrap().power(), 120);
+        // Cường hóa lại ngay → cooldown 5 phút.
+        let r = ch_attempt(&mut st, "g1", "u1", "Tester", T0 + 3 * (CH_COOLDOWN_MS + 1) + 1, 0.0);
+        assert!(matches!(r, ChResult::Cooldown { .. }));
+        // Thất bại ở cấp 2 → KHÔNG rớt (dưới cấp 3 giữ nguyên).
+        let r = ch_attempt(&mut st, "g1", "u1", "Tester", T0 + 4 * (CH_COOLDOWN_MS + 1), 0.999);
+        match r {
+            ChResult::Fail { old_level, new_level, dropped, .. } => {
+                assert_eq!((old_level, new_level, dropped), (2, 2, false));
+            }
+            _ => panic!("phai that bai khong rot"),
+        }
+        assert!((ch_success_chance(0) - 0.85).abs() < 1e-9);
+        assert!((ch_success_chance(3) - 0.64).abs() < 1e-9);
+        assert_eq!(ch_cost(2), 160);
+    }
+
+    #[test]
+    fn pet_nhan_lan_dau_theo_linh_can_cho_an_len_cap() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Linh Căn Hỏa (đặt sẵn) → pet hệ Hỏa, tên xoay theo roll.
+        let p = st.get_or_create("g1", "u1", "Tester");
+        p.linh_can = LinhCan::Hoa;
+        p.dao_hieu = "Liệt Hỏa Tiên".to_string();
+        // roll 0.0 → idx 0 → "Tiểu Hỏa Hồ".
+        let r = pet_action(&mut st, "g1", "u1", "Tester", 0.0);
+        match r {
+            PetResult::Adopted { name, element, level } => {
+                assert_eq!(name, "Tiểu Hỏa Hồ");
+                assert_eq!(element, LinhCan::Hoa);
+                assert_eq!(level, 1);
+            }
+            _ => panic!("lan dau phai nhan pet"),
+        }
+        assert_eq!(st.get("g1", "u1").unwrap().power(), 120);
+        // Cho ăn lần 1: giá 20 LT (20×cấp 1) → pet cấp 2, lực chiến 130.
+        give_lt(&mut st, "g1", "u1", 100);
+        let r = pet_action(&mut st, "g1", "u1", "Tester", 0.0);
+        match r {
+            PetResult::Fed { name, level, cost, power } => {
+                assert_eq!(name, "Tiểu Hỏa Hồ");
+                assert_eq!((level, cost, power), (2, 20, 130));
+            }
+            _ => panic!("phai cho pet an duoc"),
+        }
+        // Cho ăn khi hết LT → thiếu (giá lần này 40 LT).
+        let p = st.get_or_create("g1", "u1", "Tester");
+        p.linh_thach = 10;
+        let r = pet_action(&mut st, "g1", "u1", "Tester", 0.0);
+        assert!(matches!(r, PetResult::NotEnough { need: 40, have: 10 }));
+        assert_eq!(pet_name_for(LinhCan::Kim, 1), "Bạch Kim Lang");
+        assert_eq!(pet_skill_for(LinhCan::Hoa), "Hỏa Cầu Thuật — gây sát thương lửa lớn");
+        assert_eq!(pet_feed_cost(3), 60);
+    }
+
+    #[test]
+    fn pb_thang_len_lan_qua_thua_cooldown_30_phut() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // roll 0.0 < 50% (lực chiến 100 = độ khó 100) → thắng lần 1:
+        // +80 EXP +50 LT, qua 1.
+        let r = pb_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        match r {
+            PbResult::Fought(f) => {
+                assert!(f.win);
+                assert_eq!((f.clears_fought, f.new_clears, f.exp, f.lt), (0, 1, 80, 50));
+            }
+            _ => panic!("phai vao pb duoc"),
+        }
+        // Vào lại ngay → cooldown 30 phút.
+        let r = pb_attempt(&mut st, "g1", "u1", "Tester", T0 + 1_000, 0.0);
+        assert!(matches!(r, PbResult::Cooldown { .. }));
+        // Hết 30 phút, roll 0.999 → thua lần 2: +5 EXP, số lần qua vẫn 1.
+        let r = pb_attempt(&mut st, "g1", "u1", "Tester", T0 + PB_COOLDOWN_MS + 1, 0.999);
+        match r {
+            PbResult::Fought(f) => {
+                assert!(!f.win);
+                assert_eq!((f.new_clears, f.exp, f.lt), (1, 5, 0));
+            }
+            _ => panic!("phai vao pb duoc"),
+        }
+        assert_eq!(pb_difficulty(0), 100);
+        assert_eq!(pb_difficulty(3), 280);
+        assert_eq!(pb_reward(2), (120, 80));
+        assert!((pb_win_chance(100, 0) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn thap_thang_len_tang_thua_o_lai_tang_cooldown_5_phut() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Tầng 1: lực chiến 100 vs khó 80 → tỉ lệ ~53%, roll 0.0 thắng:
+        // +70 EXP +50 LT, lên tầng 2.
+        let r = thap_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        match r {
+            ThapResult::Fought(f) => {
+                assert!(f.win);
+                assert_eq!((f.floor_fought, f.new_floor, f.exp, f.lt), (1, 2, 70, 50));
+            }
+            _ => panic!("phai leo thap duoc"),
+        }
+        // Thắng leo tiếp ngay được (không cooldown): tầng 2, roll 0.999 thua.
+        let r = thap_attempt(&mut st, "g1", "u1", "Tester", T0 + 1_000, 0.999);
+        match r {
+            ThapResult::Fought(f) => {
+                assert!(!f.win);
+                assert_eq!((f.floor_fought, f.new_floor, f.exp), (2, 2, 5));
+            }
+            _ => panic!("phai leo thap duoc"),
+        }
+        // Leo lại ngay → cooldown 5 phút.
+        let r = thap_attempt(&mut st, "g1", "u1", "Tester", T0 + 2_000, 0.0);
+        assert!(matches!(r, ThapResult::Cooldown { .. }));
+        // Hết 5 phút → leo lại được, thắng lên tầng 3 (+80 EXP +60 LT).
+        let r = thap_attempt(&mut st, "g1", "u1", "Tester", T0 + THAP_LOSE_COOLDOWN_MS + 2_000, 0.0);
+        match r {
+            ThapResult::Fought(f) => {
+                assert!(f.win);
+                assert_eq!((f.floor_fought, f.new_floor, f.exp, f.lt), (2, 3, 80, 60));
+            }
+            _ => panic!("phai leo thap duoc"),
+        }
+        assert_eq!(thap_difficulty(1), 80);
+        assert_eq!(thap_difficulty(5), 280);
+        assert_eq!(thap_reward(3), (90, 70));
+    }
+
+    #[test]
+    fn sanboss_hp_chung_theo_nhom_ket_lieu_thuong_lon_hoi_sinh_1_gio() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // u1 đánh đầu tiên: boss mới xuất hiện (spawned), HP 1500.
+        // Lực chiến 100, roll 0.5 → dmg = 100×1.0 + 20 = 120.
+        let r = boss_attack(&mut st, "g1", "u1", "Tester", T0, 0.5);
+        match r {
+            BossResult::Hit(h) => {
+                assert!(h.spawned);
+                assert!(!h.killed);
+                assert_eq!(h.boss_name, "Cửu Vĩ Thiên Hồ");
+                assert_eq!((h.damage, h.hp_now, h.hp_max), (120, 1380, 1500));
+                assert_eq!((h.exp, h.lt), (6, 12));
+            }
+            _ => panic!("phai danh boss duoc"),
+        }
+        // u2 đánh cùng boss: HP chung tiếp tục giảm (không phải boss mới).
+        let r = boss_attack(&mut st, "g1", "u2", "Tester2", T0 + 1_000, 0.5);
+        match r {
+            BossResult::Hit(h) => {
+                assert!(!h.spawned);
+                assert_eq!((h.damage, h.hp_now), (120, 1260));
+            }
+            _ => panic!("phai danh boss duoc"),
+        }
+        // Đánh tiếp tới khi hạ: mỗi đòn 120 dmg, cần 11 đòn nữa (1260/120).
+        // Cho u1 đánh 10 đòn → HP còn 60; đòn 11 kết liễu.
+        for _ in 0..10 {
+            let r = boss_attack(&mut st, "g1", "u1", "Tester", T0 + 2_000, 0.5);
+            assert!(matches!(r, BossResult::Hit(_)));
+        }
+        assert_eq!(st.bosses.get("g1").unwrap().hp_now, 60);
+        let r = boss_attack(&mut st, "g1", "u1", "Tester", T0 + 3_000, 0.5);
+        match r {
+            BossResult::Hit(h) => {
+                assert!(h.killed);
+                assert!(h.killer_reward);
+                assert_eq!(h.hp_now, 0);
+                // Kết liễu: thưởng đòn (6 EXP/12 LT) + thưởng kết liễu (300/500).
+                assert_eq!((h.exp, h.lt), (306, 512));
+                // u2 tham gia trước đó → được thưởng nhỏ.
+                assert_eq!(h.participants_rewarded, 1);
+            }
+            _ => panic!("phai ket lieu duoc boss"),
+        }
+        let u2 = st.get("g1", "u2").unwrap();
+        // u2: 1 đòn (6 EXP/12 LT) + thưởng tham gia (50/100).
+        assert_eq!((u2.exp, u2.linh_thach), (56, 112));
+        // Đánh ngay sau khi hạ → chờ hồi sinh 1 giờ.
+        let r = boss_attack(&mut st, "g1", "u1", "Tester", T0 + 4_000, 0.5);
+        match r {
+            BossResult::Waiting { remaining_ms } => {
+                assert!(remaining_ms > BOSS_RESPAWN_MS - 60_000);
+            }
+            _ => panic!("phai cho boss hoi sinh"),
+        }
+        // Sau 1 giờ: boss mới xuất hiện (boss 2, HP 2000, tên xoay).
+        // u1 lúc này đã lên cấp 3 nhờ EXP săn boss (lực chiến 200)
+        // nên đòn này gây 220 sát thương (200×1.0 + 20).
+        let r = boss_attack(&mut st, "g1", "u1", "Tester", T0 + BOSS_RESPAWN_MS + 4_000, 0.5);
+        match r {
+            BossResult::Hit(h) => {
+                assert!(h.spawned);
+                assert_eq!(h.boss_name, "Huyết Ma Lão Tổ");
+                assert_eq!((h.damage, h.hp_max, h.hp_now), (220, 2000, 1780));
+            }
+            _ => panic!("boss moi phai xuat hien"),
+        }
+        assert_eq!(boss_max_hp(1), 1500);
+        assert_eq!(boss_max_hp(3), 2500);
+        assert_eq!(boss_damage(100, 0.5), 120);
+        assert!(boss_damage(0, 0.0) >= 10);
+    }
+
+    #[test]
+    fn tm_create_join_out_giai_tan_khi_tong_chu_roi() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Chưa đủ 1000 LT → không lập được.
+        let r = tm_create(&mut st, "g1", "u1", "Tester", "Thanh Van Tong");
+        assert!(matches!(r, SectCreateResult::NotEnough { need: 1000, have: 0 }));
+        give_lt(&mut st, "g1", "u1", 1500);
+        // Lập tông: -1000 LT, u1 làm tông chủ, cấp 1, 1 thành viên.
+        assert_eq!(tm_create(&mut st, "g1", "u1", "Tester", "Thanh Van Tong"), SectCreateResult::Created);
+        assert_eq!(st.get("g1", "u1").unwrap().linh_thach, 500);
+        assert_eq!(st.get("g1", "u1").unwrap().sect.as_deref(), Some("Thanh Van Tong"));
+        let sect = st.find_sect("g1", "thanh van tong").unwrap();
+        assert_eq!(sect.leader_uid, "u1");
+        assert_eq!((sect.level, sect.members.len()), (1, 1));
+        // Trùng tên (không phân biệt hoa/thường) → NameTaken.
+        give_lt(&mut st, "g1", "u2", 2000);
+        assert_eq!(tm_create(&mut st, "g1", "u2", "Tester2", "THANH VAN TONG"), SectCreateResult::NameTaken);
+        // Đã có tông rồi → không lập tông khác được.
+        assert_eq!(tm_create(&mut st, "g1", "u1", "Tester", "Tong Khac"), SectCreateResult::AlreadyInSect);
+        // Tên không hợp lệ → NameInvalid.
+        assert_eq!(tm_create(&mut st, "g1", "u2", "Tester2", "Ten@@@"), SectCreateResult::NameInvalid);
+        // u2 vào tông: 2 thành viên.
+        assert_eq!(tm_join(&mut st, "g1", "u2", "Tester2", "Thanh Van Tong"), SectJoinResult::Joined);
+        assert_eq!(st.find_sect("g1", "Thanh Van Tong").unwrap().members.len(), 2);
+        assert_eq!(st.get("g1", "u2").unwrap().sect.as_deref(), Some("Thanh Van Tong"));
+        // Vào tông không có → NotFound.
+        assert_eq!(tm_join(&mut st, "g1", "u3", "Tester3", "Tong Ao"), SectJoinResult::NotFound);
+        // u2 đã có tông → không vào tông khác được.
+        assert_eq!(tm_join(&mut st, "g1", "u2", "Tester2", "Thanh Van Tong"), SectJoinResult::AlreadyInSect);
+        // u2 rời tông thường: tông còn, u1 vẫn là tông chủ.
+        assert_eq!(tm_out(&mut st, "g1", "u2"), SectOutResult::Left);
+        assert!(st.get("g1", "u2").unwrap().sect.is_none());
+        assert_eq!(st.find_sect("g1", "Thanh Van Tong").unwrap().members.len(), 1);
+        // u2 vào lại, rồi tông chủ u1 rời → tông GIẢI TÁN, u2 cũng mất tông.
+        assert_eq!(tm_join(&mut st, "g1", "u2", "Tester2", "Thanh Van Tong"), SectJoinResult::Joined);
+        assert_eq!(tm_out(&mut st, "g1", "u1"), SectOutResult::Disbanded);
+        assert!(st.find_sect("g1", "Thanh Van Tong").is_none());
+        assert!(st.get("g1", "u1").unwrap().sect.is_none());
+        assert!(st.get("g1", "u2").unwrap().sect.is_none());
+        // Rời khi không có tông → NoSect.
+        assert_eq!(tm_out(&mut st, "g1", "u1"), SectOutResult::NoSect);
+        assert!(sect_name_valid("Thanh Van Tong").is_some());
+        assert!(sect_name_valid("").is_none());
+        assert!(sect_name_valid("Mot Cai Ten Rat La Dai Qua Muc").is_none());
+    }
+
+    #[test]
+    fn go_ngan_nhan_du_9_tu_khoa_gd3() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        run(&mut st, "g1", "u1", &["join"], T0);
+        assert!(st.short_mode("g1", "u1"));
+        for kw in ["luyen", "duc", "an", "ch", "pet", "pb", "thap", "sanboss", "tm"] {
+            assert!(is_tutien_short_message(&st, "g1", "u1", kw), "{kw} phai nhan");
+            assert_eq!(parse_short_args(&st, "g1", "u1", kw).unwrap(), vec![kw.to_string()]);
+        }
+        // Gõ ngắn có args cũng nhận: "tm create ..." / "tm join ...".
+        assert!(is_tutien_short_message(&st, "g1", "u1", "tm create Thanh Van"));
+        assert_eq!(
+            parse_short_args(&st, "g1", "u1", "tm create Thanh Van").unwrap(),
+            vec!["tm".to_string(), "create".to_string(), "Thanh".to_string(), "Van".to_string()]
+        );
+        assert!(!is_tutien_short_message(&st, "g1", "u1", "bxh"));
+        assert!(!is_tutien_short_message(&st, "g1", "u1", "shop"));
+    }
+
+    #[test]
+    fn spec_the_gd3_dung_kind() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // /tt luyen qua handle: đủ LT, thẻ kind "luyen" (thắng/thua đều ra thẻ).
+        give_lt(&mut st, "g1", "u1", 1000);
+        let out = run(&mut st, "g1", "u1", &["luyen"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => {
+                assert_eq!(spec["kind"], "luyen");
+                assert_eq!(spec["data"]["item"], "Tụ Khí Đan");
+                // GĐ3 KHÔNG gửi GIF luyen-dan (mẫu w1/w2 đã bỏ hẳn).
+                assert!(spec.get("gif").is_none());
+            }
+            TuTienReply::None => panic!("luyen phai ra the"),
+        }
+        // /tt an → thẻ notice (ăn được đan hay chưa có đan đều là notice).
+        let out = run(&mut st, "g1", "u1", &["an"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "notice"),
+            TuTienReply::None => panic!("an phai ra the"),
+        }
+        // /tt duc / ch / pet qua handle → thẻ kind đúng.
+        let out = run(&mut st, "g1", "u1", &["duc"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "duc"),
+            TuTienReply::None => panic!("duc phai ra the"),
+        }
+        let out = run(&mut st, "g1", "u1", &["ch"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "ch"),
+            TuTienReply::None => panic!("ch phai ra the"),
+        }
+        let out = run(&mut st, "g1", "u1", &["pet"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "pet"),
+            TuTienReply::None => panic!("pet phai ra the"),
+        }
+        // /tt pb / thap / sanboss → thẻ kind đúng (GĐ3 KHÔNG gửi GIF boss).
+        let out = run(&mut st, "g1", "u1", &["pb"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "pb"),
+            TuTienReply::None => panic!("pb phai ra the"),
+        }
+        let out = run(&mut st, "g1", "u1", &["thap"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "thap"),
+            TuTienReply::None => panic!("thap phai ra the"),
+        }
+        let out = run(&mut st, "g1", "u1", &["sanboss"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => {
+                assert_eq!(spec["kind"], "boss");
+                assert!(spec.get("gif").is_none());
+                assert_eq!(spec["data"]["name"], "Cửu Vĩ Thiên Hồ");
+            }
+            TuTienReply::None => panic!("sanboss phai ra the"),
+        }
+        // /tt tm trần khi chưa có tông → notice; create → thẻ tm.
+        // (Nạp thêm LT vì luyen/duc/ch trước đó đã trừ một phần.)
+        give_lt(&mut st, "g1", "u1", 2000);
+        let out = run(&mut st, "g1", "u1", &["tm"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "notice"),
+            TuTienReply::None => panic!("tm phai ra the"),
+        }
+        let out = run(&mut st, "g1", "u1", &["tm", "create", "Thanh", "Van", "Tong"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => {
+                assert_eq!(spec["kind"], "tm");
+                assert_eq!(spec["data"]["name"], "Thanh Van Tong");
+                assert_eq!(spec["data"]["members"], 1);
+            }
+            TuTienReply::None => panic!("tm create phai ra the"),
+        }
+        // /tt tm trần khi đã có tông → thẻ tm.
+        let out = run(&mut st, "g1", "u1", &["tm"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "tm"),
+            TuTienReply::None => panic!("tm phai ra the"),
+        }
+        // Game TẮT: toàn bộ lệnh GĐ3 im lặng.
+        let mut st2 = TuTienState::default();
+        for args in [
+            &["luyen"][..],
+            &["an"][..],
+            &["duc"][..],
+            &["ch"][..],
+            &["pet"][..],
+            &["pb"][..],
+            &["thap"][..],
+            &["sanboss"][..],
+            &["tm"][..],
+        ] {
             let out = run(&mut st2, "g1", "u1", args, T0);
             assert!(matches!(out.reply, TuTienReply::None), "{args:?} phai im khi game TAT");
         }

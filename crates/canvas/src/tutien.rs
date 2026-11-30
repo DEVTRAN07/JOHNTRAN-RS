@@ -1770,8 +1770,9 @@ pub const CAPTIONS: &[(&str, &str)] = &[
 // Spec: { "type": "tutien", "kind", "title", "subtitle", "gameOn",
 //         "bossAuto", "daiChien", "data": {...}, "caption", "rows", "lines" }.
 // "data" mang dữ liệu THẬT (số người chơi, hồ sơ, tỉ lệ Linh Căn theo
-// nhóm, chuỗi điểm danh tuần này...); các kind GĐ2-5 (bxh, va, dk...)
-// chưa có spec nên chưa nối dây — renderer của chúng đã sẵn trong module.
+// nhóm, chuỗi điểm danh tuần này...); các kind GĐ4-5 (bxh, cp, tui,
+// shop, pk...) chưa có spec nên chưa nối dây — renderer của chúng đã
+// sẵn trong module. GĐ3 đã nối: luyen/duc/ch, pet, pb/thap, boss, tm.
 // ---------------------------------------------------------------------------
 
 fn data_str(data: &serde_json::Value, k: &str) -> String {
@@ -1890,6 +1891,69 @@ pub fn render_tutien_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
             new_realm: data_str(&data, "new_realm"),
             success: data_bool(&data, "success"),
             strikes: data_u(&data, "strikes") as u32,
+        }),
+        // GĐ3: luyện đan / đúc khí / cường hóa (chung 1 khung "lò / rèn").
+        "luyen" | "duc" | "ch" => {
+            let (kind, cmd): (&'static str, &'static str) = match kind {
+                "duc" => ("Đúc Khí", "/tt duc"),
+                "ch" => ("Cường Hóa", "/tt ch"),
+                _ => ("Luyện Đan", "/tt luyen"),
+            };
+            render_chetao(&CheTao {
+                kind,
+                item: data_str(&data, "item"),
+                from: data_str(&data, "from"),
+                to: data_str(&data, "to"),
+                materials: data_str(&data, "materials"),
+                success_rate: data_u(&data, "success_rate") as u32,
+                success: data_bool(&data, "success"),
+                cmd,
+            })
+        }
+        // GĐ3: linh thú.
+        "pet" => render_pet(&Pet {
+            name: data_str(&data, "name"),
+            kind: data_str(&data, "kind"),
+            level: data_u(&data, "level") as u32,
+            element: data_str(&data, "element"),
+            skill: data_str(&data, "skill"),
+            power: data_u(&data, "power"),
+        }),
+        // GĐ3: phụ bản / Vạn Ma Tháp (chung 1 khung "cửa ải").
+        "pb" | "thap" => {
+            let (kind, cmd): (&'static str, &'static str) = match kind {
+                "thap" => ("Vạn Ma Tháp", "/tt thap"),
+                _ => ("Phụ Bản", "/tt pb"),
+            };
+            render_cuaai(&CuaAi {
+                kind,
+                name: data_str(&data, "name"),
+                floor: data_u(&data, "floor") as u32,
+                max_floor: data_u(&data, "max_floor") as u32,
+                monster: data_str(&data, "monster"),
+                reward: data_str(&data, "reward"),
+                cmd,
+            })
+        }
+        // GĐ3: săn boss.
+        "boss" => render_boss(&Boss {
+            name: data_str(&data, "name"),
+            hp_pct: data
+                .get("hp_pct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32,
+            reward: data_str(&data, "reward"),
+            time_left: data_str(&data, "time_left"),
+            location: data_str(&data, "location"),
+        }),
+        // GĐ3: tông môn.
+        "tm" => render_tongmon(&TongMon {
+            name: data_str(&data, "name"),
+            level: data_u(&data, "level") as u32,
+            members: data_u(&data, "members") as u32,
+            max_members: data_u(&data, "max_members") as u32,
+            contribution: data_u(&data, "contribution"),
+            leader: data_str(&data, "leader"),
         }),
         "notice" => render_lines_card(
             760,

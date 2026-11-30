@@ -2500,7 +2500,8 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
 // ── Tu Tiên — Phi Thăng Tiên Giới (`/tt`), GĐ1 ─────────────────────────────
 //
 // Chủ sở hữu duy nhất của logic `/tt` là `games::tutien_cmd`
-// (model theo nhóm, on/off, hoso/linhcan/daohieu/diemdanh, gõ ngắn).
+// (model theo nhóm, on/off, hoso/linhcan/daohieu/diemdanh, gõ ngắn;
+// GĐ2: va/van/tinhtoa/dk; GĐ3: luyen/an/duc/ch/pet/pb/thap/sanboss/tm).
 // Hàm `tutien` dưới đây chỉ là adapter mỏng, đúng mẫu `caro`:
 // dựng `TuTienInput` từ `CmdCtx`, gọi `TuTienStore::handle` trên store
 // toàn cục (ghi file `data/tutien.json` khi state đổi), chuyển

@@ -10054,6 +10054,89 @@ mod tests {
         assert_eq!(png_size(&png), (750, 980));
     }
 
+    #[test]
+    fn tutien_luyen_duc_ch_pet_pb_thap_boss_tm_du_kho_gd3() {
+        // luyen thành + duc thành + ch thất bại rớt cấp (chung khung chế tạo 940).
+        let luyen = json!({
+            "type": "tutien", "kind": "luyen",
+            "data": { "item": "Tụ Khí Đan", "from": "50 Linh Thạch", "to": "Tụ Khí Đan ×1",
+                      "materials": "50 Linh Thạch · Lửa lò đan", "success_rate": 57, "success": true },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&luyen).expect("tutien luyen");
+        assert_eq!(png_size(&png), (750, 940));
+        let duc = json!({
+            "type": "tutien", "kind": "duc",
+            "data": { "item": "Vũ khí cấp 1", "from": "Vũ khí cấp 0", "to": "Vũ khí cấp 1",
+                      "materials": "100 Linh Thạch · Lửa rèn", "success_rate": 90, "success": true },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&duc).expect("tutien duc");
+        assert_eq!(png_size(&png), (750, 940));
+        let ch_fail = json!({
+            "type": "tutien", "kind": "ch",
+            "data": { "item": "Trang bị cấp 2", "from": "Cấp 3", "to": "Cấp 2 (RỚT 1 CẤP)",
+                      "materials": "200 Linh Thạch · Đá cường hóa", "success_rate": 64, "success": false },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&ch_fail).expect("tutien ch fail");
+        assert_eq!(png_size(&png), (750, 940));
+        // pet + pb + thap + boss + tm.
+        let pet = json!({
+            "type": "tutien", "kind": "pet",
+            "data": { "name": "Tiểu Hỏa Hồ", "kind": "Hỏa Linh Thú", "level": 2,
+                      "element": "Hỏa", "skill": "Hỏa Cầu Thuật — gây sát thương lửa lớn", "power": 30 },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&pet).expect("tutien pet");
+        assert_eq!(png_size(&png), (750, 940));
+        let pb = json!({
+            "type": "tutien", "kind": "pb",
+            "data": { "name": "Phụ Bản 1 — Rừng U Minh", "floor": 1, "max_floor": 20,
+                      "monster": "U Minh Lang Vương", "reward": "THẮNG! +80 EXP · +50 Linh Thạch" },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&pb).expect("tutien pb");
+        assert_eq!(png_size(&png), (750, 960));
+        let thap = json!({
+            "type": "tutien", "kind": "thap",
+            "data": { "name": "Vạn Ma Tháp", "floor": 27, "max_floor": 100,
+                      "monster": "Ma Tướng tầng 27", "reward": "THẮNG TẦNG 27! +330 EXP · +310 Linh Thạch" },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&thap).expect("tutien thap");
+        assert_eq!(png_size(&png), (750, 960));
+        let boss = json!({
+            "type": "tutien", "kind": "boss",
+            "data": { "name": "Cửu Vĩ Thiên Hồ", "hp_pct": 0.62,
+                      "reward": "Gây 120 sát thương · +6 EXP · +12 Linh Thạch",
+                      "time_left": "Boss đang hoành hành — cả nhóm cùng đánh",
+                      "location": "Rừng U Minh — khu vực trung tâm" },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&boss).expect("tutien boss");
+        assert_eq!(png_size(&png), (750, 1000));
+        let tm = json!({
+            "type": "tutien", "kind": "tm",
+            "data": { "name": "Thanh Van Tong", "level": 1, "members": 2,
+                      "max_members": 50, "contribution": 0, "leader": "Wuang" },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&tm).expect("tutien tm");
+        assert_eq!(png_size(&png), (750, 960));
+    }
+
+    #[test]
+    fn tutien_gif_asset_dokiep_giai_ma_duoc_gif89a() {
+        // GIF do-kiep GĐ2 nhúng base64 phải giải mã ra GIF89a thật để
+        // adapter gửi qua đường gif? được. GĐ3 KHÔNG thêm GIF luyen-dan/
+        // boss (mẫu w1/w2 đã bỏ hẳn theo quyết định của user 2026-11-30).
+        let b = crate::tutien_assets::do_kiep_gif_bytes()
+            .expect("GIF do-kiep phai giai ma duoc");
+        assert_eq!(&b[..6], b"GIF89a", "GIF do-kiep phai la GIF89a");
+        assert!(b.len() > 10_000, "GIF do-kiep phai co noi dung that");
+    }
+
     /// perf2 phương án C (a) — LRU ảnh đã decode: nạp 40 ảnh thì
     /// entries ≤ 32 (đuổi từng mục cũ nhất, không clear toàn bộ);
     /// nạp lại ảnh còn trong cache thì hit counter tăng.
