@@ -22,3 +22,46 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# perf7 (2026-11-30): opt-level 3 chỉ cho các crate trên đường vẽ/mã hóa
+# (canvas nội bộ + tiny-skia + image/png/jpeg + fontdue + QR). Phần còn
+# lại của workspace giữ opt-level 2 để không làm chậm build vô ích.
+# Đo baseline (opt-level 2, VM 1.5 CPU): xem jt-perf7-w2-bench.md.
+[profile.release.package.canvas]
+opt-level = 3
+[profile.release.package.tiny-skia]
+opt-level = 3
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.zune-core]
+opt-level = 3
+[profile.release.package.fontdue]
+opt-level = 3
+[profile.release.package.moxcms]
+opt-level = 3
+[profile.release.package.gif]
+opt-level = 3
+[profile.release.package.image-webp]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.adler2]
+opt-level = 3
+[profile.release.package.simd-adler32]
+opt-level = 3
+[profile.release.package.qrcode]
+opt-level = 3
+[profile.release.package.rqrr]
+opt-level = 3
+[profile.release.package.color_quant]
+opt-level = 3
