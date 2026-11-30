@@ -1990,6 +1990,7 @@ name = "router"
 version = "0.1.0"
 dependencies = [
  "anti",
+ "cache",
  "canvas",
  "commands",
  "config",

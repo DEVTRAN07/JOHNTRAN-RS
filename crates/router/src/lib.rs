@@ -214,6 +214,14 @@ pub struct Router {
     /// `core/runtime/middleware/cooldown.js`): key `(lệnh, uid)` →
     /// lần chạy gần nhất. Kiểm tra sau rate-limit, trước dispatch.
     cooldowns: Mutex<HashMap<(String, String), Instant>>,
+    /// Client cache tin nhắn thường trực dùng chung với listen.rs
+    /// (mục 4 tối ưu): worker `message-cache` đã giữ 50k tin trong RAM
+    /// (listen upsert vào đó). /delmsg tra qua client này thay vì
+    /// spawn process mới mỗi truy vấn — process mới phải nạp lại
+    /// snapshot `data/message_cache.json` (~1.1s với 50k tin, đo trên
+    /// VM) rồi mới trả. None khi Router chạy độc lập (test) — khi đó
+    /// /delmsg fallback đường spawn cũ (`query_message_cache`).
+    message_cache_client: Mutex<Option<Arc<std::sync::Mutex<cache::MessageCacheClient>>>>,
 }
 
 #[derive(Clone)]
@@ -841,6 +849,7 @@ impl Router {
             )),
             autodown_state,
             cooldowns: Mutex::new(HashMap::new()),
+            message_cache_client: Mutex::new(None),
         }
     }
 
@@ -873,6 +882,18 @@ impl Router {
         // (xem `commands::fun::register_game_bot`).
         commands::fun::register_game_bot(bot.clone());
         *self.bot.lock().await = Some(bot);
+    }
+
+    /// Nối client cache tin nhắn thường trực của listen.rs vào Router
+    /// (mục 4): /delmsg tra tin qua worker đã chạy sẵn thay vì spawn
+    /// process mới mỗi lần. Gọi 1 lần ở `listen::serve` sau khi tạo
+    /// client; Router không tự spawn worker riêng — worker riêng sẽ
+    /// không nhận upsert của listen nên dữ liệu trong RAM cũ dần.
+    pub async fn set_message_cache_client(
+        &self,
+        client: Arc<std::sync::Mutex<cache::MessageCacheClient>>,
+    ) {
+        *self.message_cache_client.lock().await = Some(client);
     }
 
     /// Đổi đường dẫn config.toml cho /reloadconfig (mặc định "config.toml";
@@ -6292,13 +6313,54 @@ async fn send_autosend_gif(
         }
     }
 
+    /// Tra tin gần đây cho /delmsg, ưu tiên client cache thường trực
+    /// của listen.rs (mục 4): worker đã giữ snapshot trong RAM nên
+    /// query chỉ tốn ~ms, không spawn process, không nạp lại file.
+    /// Client IPC là blocking (timeout 5s) nên chạy trong
+    /// `spawn_blocking` như listen làm với upsert/flush/stats — không
+    /// chặn vòng nhận event. Chưa nối client thì fallback đường spawn
+    /// cũ (`query_message_cache`) để Router chạy độc lập (test) vẫn
+    /// đúng. Trả kèm cờ `shared` để log `[delmsg]` phân biệt 2 đường.
+    async fn query_recent_cache_entries(
+        &self,
+        thread_id: &str,
+        target_uid: &str,
+        since_ms: i64,
+        count: i64,
+    ) -> Result<(Vec<serde_json::Value>, bool), String> {
+        let shared = self.message_cache_client.lock().await.clone();
+        if let Some(client) = shared {
+            let tid = thread_id.to_string();
+            let uid = target_uid.to_string();
+            let limit = count.max(0) as usize;
+            let found = tokio::task::spawn_blocking(move || {
+                let mut guard = client
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.query(&tid, Some(&uid), Some(since_ms), limit)
+            })
+            .await
+            .map_err(|e| format!("task query cache bị hủy: {e}"))?
+            .map_err(|e| e.to_string())?;
+            return Ok((shared_cache_entries_to_values(&found), true));
+        }
+        Ok((
+            query_message_cache(thread_id, target_uid, since_ms, count).await?,
+            false,
+        ))
+    }
+
     /// Xóa N tin gần nhất của 1 người trong nhóm (bước cuối của /delmsg):
     /// tra worker cache (op `query`, cửa sổ 24h), lọc đúng tin qua
     /// `get_recent_messages`, xóa từng tin — tin của chính bot thì
     /// `undo_message`, tin người khác thì `delete_message` (upstream
     /// chặn sai trường hợp nên router chọn đúng API trước khi gọi).
-    /// Cache rỗng → text "cache trống" đúng JS (chưa có tin nào được
-    /// ghi vào cache — listen chưa nối upsert vào cache, việc sau).
+    /// Tra qua client cache thường trực của listen.rs khi đã nối
+    /// (`set_message_cache_client`, mục 4 — worker giữ 50k tin trong
+    /// RAM, query ~ms); chưa nối thì fallback spawn process mỗi truy
+    /// vấn như trước. Cache rỗng → text "cache trống" đúng JS (chưa có
+    /// tin nào được ghi vào cache — listen chưa nối upsert vào cache,
+    /// việc sau).
     async fn delete_recent_messages(
         &self,
         thread_id: &str,
@@ -6310,17 +6372,27 @@ async fn send_autosend_gif(
         };
         let bot_uid = bot.uid.clone();
         let now_ms = _now_ms() as i64;
-        let entries = match query_message_cache(
-            thread_id,
-            target_uid,
-            now_ms - 24 * 3600 * 1000,
-            count,
-        )
-        .await
+        let query_started = Instant::now();
+        let entries = match self
+            .query_recent_cache_entries(
+                thread_id,
+                target_uid,
+                now_ms - 24 * 3600 * 1000,
+                count,
+            )
+            .await
         {
-            Ok(v) => v,
+            Ok((v, shared)) => {
+                println!(
+                    "[delmsg] cache query {} tin {}ms ({})",
+                    v.len(),
+                    query_started.elapsed().as_millis(),
+                    if shared { "shared" } else { "spawn" }
+                );
+                v
+            }
             Err(e) => {
-                return Reply::Text(format!("❌ Không tra được cache tin nhắn: {e}"))
+                return Reply::Text(format!("❌ Không tra được cache tin nhắn: {e}"));
             }
         };
         let messages = commands::eventcmds::get_recent_messages(
@@ -7797,12 +7869,40 @@ fn menu_total() -> usize {
         .sum()
 }
 
+/// Đổi kết quả `MessageCacheClient::query` thành Value cho
+/// `commands::eventcmds::get_recent_messages`. Worker trả object đã
+/// chuẩn hóa (`threadType`/`timestampMs`) mà `get_recent_messages`
+/// KHÔNG đọc (nó đọc `type`/`timestamp` — xem
+/// `cached_message_from_value`); đường spawn cũ đưa thẳng object
+/// chuẩn hóa vào nên mọi tin đều bị loại (thread_type None, timestamp
+/// 0) và /delmsg luôn báo cache trống. Đổi đúng key ở đây để /delmsg
+/// vừa nhanh (worker thường trực) vừa tìm được tin.
+fn shared_cache_entries_to_values(
+    messages: &[cache::CachedMessage],
+) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "key": m.key,
+                "msgId": m.msg_id,
+                "cliMsgId": m.cli_msg_id,
+                "uidFrom": m.uid_from,
+                "threadId": m.thread_id,
+                "timestamp": m.timestamp_ms,
+                "type": m.thread_type,
+            })
+        })
+        .collect()
+}
+
 /// Tra tin nhắn gần đây qua worker cache (binary `message-cache`,
 /// file snapshot `data/message_cache.json` — cùng đường dẫn JS dùng ở
-/// utils/messageCache.js). Spawn 1 lần/query: worker nạp snapshot lúc
-/// khởi động, đọc 1 dòng request rồi trả 1 dòng response; đóng stdin
-/// thì worker thoát. Trả danh sách entry (Value thô) để
-/// `get_recent_messages` lọc tiếp.
+/// utils/messageCache.js). Đường FALLBACK khi Router chưa nối client
+/// cache thường trực (`set_message_cache_client`): spawn 1 lần/query,
+/// worker nạp snapshot lúc khởi động, đọc 1 dòng request rồi trả 1
+/// dòng response; đóng stdin thì worker thoát. Trả danh sách entry
+/// (Value thô) để `get_recent_messages` lọc tiếp.
 async fn query_message_cache(
     thread_id: &str,
     uid_from: &str,
@@ -10270,6 +10370,40 @@ mod tests {
         assert_eq!(v.get("threadId").and_then(|x| x.as_str()), Some("g1"));
         assert_eq!(v.get("threadType").and_then(|x| x.as_i64()), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mục 4: object chuẩn hóa của worker (`threadType`/`timestampMs`)
+    /// đưa thẳng vào `get_recent_messages` thì bị loại hết (nó chỉ đọc
+    /// key `type`/`timestamp`) — đường đổi qua shared client phải ra
+    /// đúng key để /delmsg tìm được tin.
+    #[test]
+    fn delmsg_shared_cache_entries_giu_dung_tin_nhom() {
+        let now = 1_795_564_800_000i64;
+        let found = vec![cache::CachedMessage {
+            key: "k1".to_string(),
+            msg_id: "m1".to_string(),
+            cli_msg_id: "c1".to_string(),
+            uid_from: "u1".to_string(),
+            thread_id: "t1".to_string(),
+            timestamp_ms: now - 3_600_000,
+            thread_type: Some(1),
+        }];
+        let entries = shared_cache_entries_to_values(&found);
+        let out =
+            commands::eventcmds::get_recent_messages(&entries, "t1", "u1", 10, now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].msg_id, "m1");
+        assert_eq!(out[0].cli_msg_id, "c1");
+        // Đối chứng: object chuẩn hóa thô (như đường spawn cũ trả)
+        // thì get_recent_messages loại hết → /delmsg luôn cache trống.
+        let raw = vec![serde_json::json!({
+            "key": "k1", "msgId": "m1", "cliMsgId": "c1",
+            "uidFrom": "u1", "threadId": "t1",
+            "timestampMs": now - 3_600_000,
+            "threadType": 1,
+        })];
+        assert!(commands::eventcmds::get_recent_messages(&raw, "t1", "u1", 10, now)
+            .is_empty());
     }
 
     /// Panel ghi thẳng store.set_data: observer trong RAM không cập

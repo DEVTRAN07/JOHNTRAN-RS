@@ -5246,6 +5246,12 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
     let cache_client: Arc<Mutex<MessageCacheClient>> = Arc::new(Mutex::new(
         MessageCacheClient::new(resolve_message_cache_bin(), "data/message_cache.json"),
     ));
+    // Mục 4 tối ưu: nối client cache thường trực vào Router để /delmsg
+    // tra tin qua worker đã giữ 50k tin trong RAM, thay vì spawn
+    // process message-cache mới (nạp lại snapshot ~1.1s) mỗi truy vấn.
+    router
+        .set_message_cache_client(cache_client.clone())
+        .await;
     let mut cache_pending: Vec<(String, Value)> = Vec::new();
     let last_cache_error: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     // State autodown dùng chung với Router (một instance duy nhất —
