@@ -7,6 +7,7 @@
 
 use crate::theme::*;
 use serde_json::Value;
+use tiny_skia::Pixmap;
 
 /// Nội dung tối đa của /get qr (ký tự) — QR version 40 mức M chứa
 /// được 2331 byte; 500 ký tự UTF-8 tối đa 2000 byte nên luôn vừa.
@@ -38,6 +39,17 @@ pub fn make_qr(content: &str) -> Result<qrcode::QrCode, String> {
 /// Vẽ thẻ /get qr từ spec {"type":"get-qr","content":...}, trả PNG bytes.
 /// Lỗi tạo QR (nội dung rỗng/quá dài) -> Err để router trả text fallback.
 pub fn render_getqr_card(spec: &Value) -> Result<Vec<u8>, String> {
+    let pm = render_getqr_card_pixmap(spec)?;
+    encode_png(&pm)
+}
+
+/// Vẽ thẻ /get qr thành Pixmap (không encode) — để dispatch arm JPEG
+/// (`render.rs`) encode JPEG trực tiếp, khỏi vòng PNG Best -> decode ->
+/// JPEG: đo perf3 2026-11-30, thẻ 750x527 PNG Best 119ms + decode +
+/// JPEG 27ms, JPEG trực tiếp chỉ 18ms và ra byte-identical với đường
+/// cũ (đã verify). QR trong thẻ đã là JPEG khi gửi đi từ trước (qua
+/// `render_jpeg_to_temp`) nên đổi này không đổi chất lượng quét QR.
+pub fn render_getqr_card_pixmap(spec: &Value) -> Result<Pixmap, String> {
     let content = spec
         .get("content")
         .and_then(|v| v.as_str())
@@ -146,7 +158,7 @@ pub fn render_getqr_card(spec: &Value) -> Result<Vec<u8>, String> {
         "center",
     );
 
-    encode_png(&pm)
+    Ok(pm)
 }
 
 #[cfg(test)]

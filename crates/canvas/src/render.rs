@@ -278,13 +278,15 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // tự hủy 8s), 2 = Minimalist Capsule (1 dòng, mặc định).
         "tb" | "notification" | "tb-card" | "tb_card" => render_tb(spec),
         // Thẻ picker /style — 6 mẫu menu + 2 mẫu tb, ảnh mẫu thật live.
-        // (Lệnh /style gọi style_picker::render_style_picker_png trực
+        // (Lệnh /style gọi style_picker::render_style_picker_jpeg trực
         // tiếp; arm này để canvas-render bin và test vẽ được picker.)
+        // perf3: JPEG encode trực tiếp từ Pixmap — khỏi vòng PNG Best
+        // -> decode -> JPEG (ra byte-identical với đường cũ, đã verify
+        // 2026-11-30; picker 1280x1216: 342ms thay vì 2299+268ms).
         "style-picker" | "style_picker" => {
-            let png = crate::style_picker::render_style_picker_png(spec)?;
             return match jpeg_quality {
-                Some(q) => png_bytes_to_jpeg(png, q),
-                None => Ok(png),
+                Some(q) => encode_jpeg(&crate::style_picker::render_style_picker(spec), q),
+                None => crate::style_picker::render_style_picker_png(spec),
             };
         }
         // Thẻ Bảo vệ nhóm cho /anti trần (ảnh mẫu: lưới toggle 2 cột).
@@ -325,15 +327,17 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         "ask-card" | "ask_card" => render_ask_card(spec),
         // Thẻ QR ngân hàng (/mybank) — nền theo mẫu đã chọn + QR BIDV
         // ghép lên bảng trắng (mybank.rs render trực tiếp theo spec).
+        // perf3: JPEG encode trực tiếp từ Pixmap — khỏi vòng PNG Best
+        // -> decode -> JPEG (ra byte-identical, đã verify 2026-11-30;
+        // thẻ 1080x2160: 211ms thay vì 3869+271ms).
         "mybank" => {
             let t = spec
                 .get("template")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1) as u8;
-            let png = crate::mybank::render_mybank_card_template(t)?;
             return match jpeg_quality {
-                Some(q) => png_bytes_to_jpeg(png, q),
-                None => Ok(png),
+                Some(q) => encode_jpeg(&crate::mybank::render_mybank_card_pixmap(t)?, q),
+                None => crate::mybank::render_mybank_card_template(t),
             };
         }
         // Thẻ xác nhận /add word — từ cấm vừa thêm + tổng số từ cấm.
@@ -341,11 +345,15 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         "stk-get-result" | "stk_get_result" => render_stk_get_result(spec),
         // Thẻ mã QR (/get qr) — nền Aurora + QR đen trên nền trắng
         // vuông cân giữa + nội dung bên dưới (getqr.rs).
+        // perf3: JPEG encode trực tiếp từ Pixmap — khỏi vòng PNG Best
+        // -> decode -> JPEG (ra byte-identical, đã verify 2026-11-30).
         "get-qr" | "get_qr" => {
-            let png = crate::getqr::render_getqr_card(spec)?;
             return match jpeg_quality {
-                Some(q) => png_bytes_to_jpeg(png, q.max(92)),
-                None => Ok(png),
+                Some(q) => encode_jpeg(
+                    &crate::getqr::render_getqr_card_pixmap(spec)?,
+                    q.max(92),
+                ),
+                None => crate::getqr::render_getqr_card(spec),
             };
         }
         // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
@@ -361,6 +369,9 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // Tu Tiên GĐ1 (lệnh /tt) — layout đã duyệt của worker thiết kế
         // (canvas/src/tutien.rs, renderer Canvas thật, banner phủ tên mới).
         // Trả PNG trực tiếp, không qua Pixmap chung như các thẻ khác.
+        // perf3: PNG trung gian đã là Fast (`tutien.rs::png`) nên vòng
+        // PNG -> JPEG này rẻ (menu Tu Tiên 750x1180: Fast 74ms thay vì
+        // Best 1627ms) và JPEG cuối byte-identical với đường Best cũ.
         "tutien" => {
             let png = crate::tutien::render_tutien_spec(spec)?;
             return match jpeg_quality {
@@ -10120,4 +10131,42 @@ mod tests {
         assert!(m0 >= 1, "lần 1 phải miss bg-base ít nhất 1 (thực tế {m0})");
         assert!(h1 > h0, "lần 2 phải hit bg-base cache ({h0} -> {h1})");
     }
+
+    /// perf3 — dispatch JPEG trực tiếp từ Pixmap phải ra JPEG hợp lệ
+    /// và byte-identical với đường PNG -> decode -> JPEG cũ (PNG
+    /// lossless nên RGB đầu vào JPEG y hệt nhau). Ghim để refactor
+    /// sau không làm lệch output đã gửi cho user.
+    #[test]
+    fn dispatch_jpeg_truc_tiep_byte_identical_voi_duong_png_cu() {
+        let is_jpeg = |b: &[u8]| b.len() > 1000 && b[0] == 0xFF && b[1] == 0xD8;
+        // mybank: dispatch_jpeg q88 == png_bytes_to_jpeg(PNG, 88).
+        let spec_mb = json!({"type": "mybank", "template": 1});
+        let direct = dispatch_jpeg(&spec_mb).expect("mybank jpeg");
+        assert!(is_jpeg(&direct), "mybank phai ra JPEG");
+        let png = crate::mybank::render_mybank_card_template(1).expect("mybank png");
+        assert_eq!(direct, png_bytes_to_jpeg(png, 88).expect("mybank via png"));
+        // get-qr / style-picker: chỉ assert JPEG hợp lệ + kích thước
+        // (KHÔNG assert byte-identical như mybank — 2 thẻ này random
+        // màu chữ theo `render_seed()` thời gian nên 2 lần render liên
+        // tiếp đã khác nhau; tính byte-identical của JPEG trực tiếp so
+        // với đường PNG cũ đã verify trên cùng 1 pixmap ở bench perf3).
+        let spec_qr = json!({"type": "get-qr", "content": "https://zalo.me/0123456789"});
+        let direct = dispatch_jpeg(&spec_qr).expect("getqr jpeg");
+        assert!(is_jpeg(&direct), "getqr phai ra JPEG");
+        assert_eq!(png_size(&direct), (750, 527));
+        let spec_pk = json!({"type": "style-picker", "menuStyle": 3, "tbStyle": 1});
+        let direct = dispatch_jpeg(&spec_pk).expect("picker jpeg");
+        assert!(is_jpeg(&direct), "picker phai ra JPEG");
+        assert_eq!(png_size(&direct), (1280, 1216));
+        // tutien: JPEG hợp lệ, kích thước 750x1180 (menu).
+        let spec_tt = json!({
+            "type": "tutien", "kind": "menu", "title": "PHI THĂNG TIÊN GIỚI",
+            "gameOn": true, "bossAuto": false, "daiChien": false,
+            "data": {"players": 12}
+        });
+        let direct = dispatch_jpeg(&spec_tt).expect("tutien jpeg");
+        assert!(is_jpeg(&direct), "tutien phai ra JPEG");
+        assert_eq!(png_size(&direct), (750, 1180));
+    }
 }
+

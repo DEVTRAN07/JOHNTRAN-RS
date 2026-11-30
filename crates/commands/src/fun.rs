@@ -1667,15 +1667,18 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
     if let Some((spec, caption)) = board_reply {
         // Render bàn cờ trên thread blocking: render đồng bộ chặn
         // thread async, làm chậm mọi lệnh khác đang chờ.
-        if let Ok(Ok(png)) =
-            tokio::task::spawn_blocking(move || canvas::render_png(&spec)).await
+        // perf3: JPEG thay PNG Best — bàn cờ 750x972 tổng encode+upload
+        // thắng ở cả 2 mức upload đã đo (841ms vs 1459ms @4.7ms/KB,
+        // 2324ms vs 3540ms @13.3ms/KB), cùng q88 như mọi thẻ khác.
+        if let Ok(Ok(jpg)) =
+            tokio::task::spawn_blocking(move || canvas::render_jpeg(&spec)).await
         {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!("caro-{}-{ts}.png", ctx.thread_id));
-            if std::fs::write(&path, &png).is_ok() {
+            let path = std::env::temp_dir().join(format!("caro-{}-{ts}.jpg", ctx.thread_id));
+            if std::fs::write(&path, &jpg).is_ok() {
                 return CmdReply::Attachment {
                     text: caption,
                     file: path,

@@ -2046,12 +2046,9 @@ pub fn format_duration(secs: i64) -> String {
 /// Fast trong debug — cả hai đều vượt ngưỡng 10s của test khi VM tải
 /// nặng, nhưng Best làm tệ thêm 23s). Bot chạy thật dùng release nên
 /// hưởng Best; test/dev dùng debug giữ Fast như cũ.
-pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>, String> {
-    if cfg!(debug_assertions) {
-        return pm.encode_png().map_err(|e| e.to_string());
-    }
-    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    use image::ImageEncoder;
+/// Un-premultiply pixel của Pixmap (premultiplied) về RGBA8 thường —
+/// dùng chung cho `encode_png`/`encode_png_fast` (xem ghi chú ở đó).
+fn unpremultiply_rgba(pm: &Pixmap) -> Vec<u8> {
     let mut rgba = Vec::with_capacity((pm.width() * pm.height() * 4) as usize);
     for px in pm.pixels() {
         let a = px.alpha();
@@ -2062,8 +2059,41 @@ pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>, String> {
             rgba.extend_from_slice(&[f(px.red()), f(px.green()), f(px.blue()), a]);
         }
     }
+    rgba
+}
+
+pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>, String> {
+    if cfg!(debug_assertions) {
+        return pm.encode_png().map_err(|e| e.to_string());
+    }
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let rgba = unpremultiply_rgba(pm);
     let mut buf = Vec::new();
     let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Best, FilterType::Adaptive);
+    enc.write_image(&rgba, pm.width(), pm.height(), image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// Encode pixmap thành PNG với nén Fast — byte decode ra Y HỆT Best
+/// (cả hai đều lossless), chỉ file lớn hơn. Dùng cho PNG TRUNG GIAN
+/// trong các arm dispatch chuyển sang JPEG (`render.rs`: mybank/get-qr/
+/// tutien/style-picker khi gọi qua `render_jpeg`): PNG đó chỉ để
+/// decode lại rồi encode JPEG nên kích thước trung gian không ảnh
+/// hưởng output cuối — đo perf3 2026-11-30 (release, pixmap thật):
+/// Fast nhanh hơn Best 10-27x (vd mybank 1080x2160: 144ms vs
+/// 3869ms; menu 750x527: 9ms vs 146ms) trong khi JPEG cuối ra
+/// byte-identical (đã verify bằng test `perf3_verify_...`, đã xóa
+/// sau khi đo). KHÔNG dùng cho PNG gửi thẳng đi (caro/rank/picker
+/// đã chuyển sang JPEG; còn lại giữ Best theo slow3 vì upload Zalo
+/// ~4.7-13.3ms/KB vẫn đắt hơn encode).
+pub fn encode_png_fast(pm: &Pixmap) -> Result<Vec<u8>, String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let rgba = unpremultiply_rgba(pm);
+    let mut buf = Vec::new();
+    let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Adaptive);
     enc.write_image(&rgba, pm.width(), pm.height(), image::ExtendedColorType::Rgba8)
         .map_err(|e| e.to_string())?;
     Ok(buf)

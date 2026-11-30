@@ -23,7 +23,7 @@ use tiny_skia::Pixmap;
 use crate::render::{menu_pixmap, pixmap_to_rgba_image, tb_pixmap};
 use crate::theme::{
     Clip, Fonts, Rgba, aurora_palette, blend_image_clipped, draw_text, draw_text_max,
-    encode_png, fill_round_rect, new_pixmap, paint_aurora_background, render_seed,
+    encode_jpeg, encode_png, fill_round_rect, new_pixmap, paint_aurora_background, render_seed,
     stroke_round_rect,
 };
 
@@ -426,11 +426,20 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
     pm
 }
 
-/// Vẽ thẻ picker rồi encode PNG — đường gọi từ lệnh /style (không qua
-/// `canvas::render_png`/`render.rs`: render.rs do worker canvas giữ).
+/// Vẽ thẻ picker rồi encode PNG — đường gọi từ canvas-render bin và
+/// test (giữ nguyên cho đường PNG thẳng).
 pub fn render_style_picker_png(spec: &Value) -> Result<Vec<u8>, String> {
     let pm = render_style_picker(spec);
     encode_png(&pm)
+}
+
+/// Vẽ thẻ picker rồi encode JPEG q88 — đường gọi từ lệnh /style
+/// (perf3 2026-11-30: picker 1280x1216 JPEG tổng encode+upload thắng
+/// PNG Best ở cả 2 mức upload đã đo — 1886ms vs 4952ms @4.7ms/KB,
+/// 4890ms vs 9752ms @13.3ms/KB; cùng q88 như mọi thẻ JPEG khác).
+pub fn render_style_picker_jpeg(spec: &Value) -> Result<Vec<u8>, String> {
+    let pm = render_style_picker(spec);
+    encode_jpeg(&pm, 88)
 }
 
 #[cfg(test)]

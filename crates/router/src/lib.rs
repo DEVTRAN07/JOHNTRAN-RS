@@ -3131,18 +3131,22 @@ impl Router {
         // đồng hồ render không cộng vào lệnh nào — chỉ ghi aggregate
         // theo loại thẻ, xem `note_render_ms`).
         let render_started = Instant::now();
-        let rendered_png = canvas::render_png(&spec);
+        // perf3: JPEG thay PNG Best — thẻ VIP tổng encode+upload thắng
+        // ở cả 2 mức upload đã đo (như menu 750x527: 403ms vs 718ms
+        // @4.7ms/KB, 1110ms vs 1764ms @13.3ms/KB), cùng q88 như mọi
+        // thẻ JPEG khác (gửi ở task nền nên không chặn lệnh).
+        let rendered_jpg = canvas::render_jpeg(&spec);
         commands::metrics::note_render_ms("vip", render_started.elapsed().as_millis() as u64);
-        match rendered_png {
-            Ok(png) => {
+        match rendered_jpg {
+            Ok(jpg) => {
                 let path = std::env::temp_dir().join(format!(
-                    "rank-levelup-{thread_id}-{}.png",
+                    "rank-levelup-{thread_id}-{}.jpg",
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis())
                         .unwrap_or(0)
                 ));
-                match std::fs::write(&path, &png) {
+                match std::fs::write(&path, &jpg) {
                     Ok(()) => {
                         schedule_cleanup(path.clone());
                         if let Err(e) = bot

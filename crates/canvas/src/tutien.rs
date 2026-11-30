@@ -362,7 +362,15 @@ fn fmt_vi(n: u64) -> String {
 }
 
 fn png(pm: &Pixmap) -> Result<Vec<u8>, String> {
-    encode_png(pm)
+    // perf3 2026-11-30: dùng Fast thay vì Best — mọi thẻ /tt sản xuất
+    // đều đi qua `render_jpeg` (qua `render_spec_to_temp`), PNG này chỉ
+    // để decode lại rồi encode JPEG nên lossless Fast decode ra Y HỆT
+    // Best, JPEG cuối byte-identical, mà encode nhanh hơn 10-27x
+    // (menu Tu Tiên 750x1180: Best 1627ms vs Fast 74ms). Đường PNG
+    // thẳng (canvas-render/bridge legacy) cũng hưởng lợi: tổng
+    // encode+upload vẫn thắng Best ở cả 2 mức upload đã đo (4.7 và
+    // 13.3ms/KB) vì Best encode quá chậm trên thẻ lớn này.
+    encode_png_fast(pm)
 }
 
 // ---------------------------------------------------------------------------

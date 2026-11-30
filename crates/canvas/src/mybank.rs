@@ -39,6 +39,7 @@
 
 use crate::mybank_assets;
 use crate::theme::*;
+use tiny_skia::Pixmap;
 
 /// Kích thước thẻ.
 pub const MYBANK_W: u32 = 1080;
@@ -363,6 +364,18 @@ pub fn render_mybank_card() -> Result<Vec<u8>, String> {
 /// Vẽ thẻ /mybank với mẫu nền cho trước (1..=MYBANK_TEMPLATE_COUNT,
 /// số ngoài khoảng -> mẫu 1), trả PNG bytes.
 pub fn render_mybank_card_template(template: u8) -> Result<Vec<u8>, String> {
+    let pm = render_mybank_card_pixmap(template)?;
+    encode_png(&pm)
+}
+
+/// Vẽ thẻ /mybank thành Pixmap (không encode) — để dispatch arm JPEG
+/// (`render.rs`) encode JPEG trực tiếp, khỏi vòng PNG Best -> decode ->
+/// JPEG: đo perf3 2026-11-30, thẻ 1080x2160 encode PNG Best 3869ms +
+/// decode + JPEG 271ms, trong khi JPEG trực tiếp chỉ 211ms và ra
+/// byte-identical với đường cũ (đã verify). QR trong thẻ đã là JPEG
+/// khi gửi đi từ trước (qua `render_jpeg_to_temp`) nên đổi này không
+/// đổi chất lượng quét QR.
+pub fn render_mybank_card_pixmap(template: u8) -> Result<Pixmap, String> {
     let layout = template_layout(template);
     let fonts = Fonts::load();
     let mut pm = new_pixmap(MYBANK_W, MYBANK_H);
@@ -503,7 +516,7 @@ pub fn render_mybank_card_template(template: u8) -> Result<Vec<u8>, String> {
         5.0,
     );
 
-    encode_png(&pm)
+    Ok(pm)
 }
 
 /// Spec JSON cho dispatch `canvas::render_png` (`"type": "mybank"`,

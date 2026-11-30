@@ -36,7 +36,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use canvas::style_picker::{
-    clamp_menu_style, clamp_tb_style, menu_style_meta, render_style_picker_png, tb_style_meta,
+    clamp_menu_style, clamp_tb_style, menu_style_meta, render_style_picker_jpeg, tb_style_meta,
 };
 use canvas::theme::iso_from_unix;
 
@@ -304,17 +304,19 @@ fn now_millis() -> u128 {
         .unwrap_or(0)
 }
 
-/// Render thẻ picker ra file tạm (trên blocking pool — render đồng bộ).
+/// Render thẻ picker ra file tạm JPEG (trên blocking pool — render đồng bộ).
+/// perf3: JPEG thay PNG Best — tổng encode+upload thắng ở cả 2 mức upload
+/// đã đo (xem `render_style_picker_jpeg`).
 async fn render_picker_temp(
     thread_id: &str,
     spec: Value,
 ) -> Result<PathBuf, String> {
     let thread_id = thread_id.to_string();
-    let png = tokio::task::spawn_blocking(move || render_style_picker_png(&spec))
+    let jpg = tokio::task::spawn_blocking(move || render_style_picker_jpeg(&spec))
         .await
         .map_err(|e| format!("render task lỗi: {e}"))??;
-    let path = std::env::temp_dir().join(format!("jt-style-picker-{}-{}.png", thread_id, now_millis()));
-    std::fs::write(&path, png).map_err(|e| e.to_string())?;
+    let path = std::env::temp_dir().join(format!("jt-style-picker-{}-{}.jpg", thread_id, now_millis()));
+    std::fs::write(&path, jpg).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
@@ -685,8 +687,12 @@ mod tests {
         let file = match reply {
             CmdReply::Attachment { text, file } => {
                 assert_eq!(text, "");
-                assert!(file.exists(), "PNG picker phải được ghi ra file");
-                assert_eq!(file.extension().and_then(|e| e.to_str()), Some("png"));
+                assert!(file.exists(), "JPEG picker phải được ghi ra file");
+                assert_eq!(file.extension().and_then(|e| e.to_str()), Some("jpg"));
+                // perf3: picker gửi JPEG q88 thay PNG Best — file phải
+                // là JPEG thật (magic FF D8), không chỉ đổi đuôi.
+                let bytes = std::fs::read(&file).expect("đọc file picker");
+                assert!(bytes.len() > 1000 && bytes[0] == 0xFF && bytes[1] == 0xD8);
                 file
             }
             _ => panic!("admin xem picker phải trả Attachment"),
