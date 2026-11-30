@@ -429,6 +429,10 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
 /// Vẽ thẻ picker rồi encode PNG — đường gọi từ canvas-render bin và
 /// test (giữ nguyên cho đường PNG thẳng).
 pub fn render_style_picker_png(spec: &Value) -> Result<Vec<u8>, String> {
+    // Mục 6: đường /style gọi trực tiếp, không qua dispatch — chiếm
+    // permit ở đây; thumbnail mẫu bên trong gọi dispatch thì acquire
+    // lồng trên cùng thread được cho qua (xem render_semaphore).
+    let _render_permit = crate::render_semaphore::acquire();
     let pm = render_style_picker(spec);
     encode_png(&pm)
 }
@@ -438,6 +442,8 @@ pub fn render_style_picker_png(spec: &Value) -> Result<Vec<u8>, String> {
 /// PNG Best ở cả 2 mức upload đã đo — 1886ms vs 4952ms @4.7ms/KB,
 /// 4890ms vs 9752ms @13.3ms/KB; cùng q88 như mọi thẻ JPEG khác).
 pub fn render_style_picker_jpeg(spec: &Value) -> Result<Vec<u8>, String> {
+    // Mục 6: như render_style_picker_png (đường /style trực tiếp).
+    let _render_permit = crate::render_semaphore::acquire();
     let pm = render_style_picker(spec);
     encode_jpeg(&pm, 88)
 }

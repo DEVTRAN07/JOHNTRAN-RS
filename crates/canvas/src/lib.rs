@@ -17,6 +17,7 @@ pub mod mybank;
 pub mod mybank_assets;
 pub mod profile_card;
 pub mod render;
+pub mod render_semaphore;
 pub mod style_picker;
 pub mod theme;
 pub mod tutien;

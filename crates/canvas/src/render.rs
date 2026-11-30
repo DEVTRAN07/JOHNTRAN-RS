@@ -264,6 +264,9 @@ fn png_bytes_to_jpeg(png: Vec<u8>, quality: u8) -> Result<Vec<u8>, String> {
 }
 
 fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8>, String> {
+    // Mục 6: giới hạn render đồng thời theo số nhân CPU — permit giữ
+    // suốt lần vẽ (gồm cả encode JPEG/PNG cuối hàm).
+    let _render_permit = crate::render_semaphore::acquire();
     let kind = spec
         .get("type")
         .and_then(|v| v.as_str())
@@ -921,6 +924,8 @@ impl std::io::Write for SharedVec {
 /// từng frame, clamp 20–1000ms); GIF dài thì lấy mẫu đều tối đa
 /// MAX_GIF_FRAMES frame. Trả bytes GIF (không phải PNG).
 pub fn render_media_gif(spec: &Value, gif_path: &std::path::Path) -> Result<Vec<u8>, String> {
+    // Mục 6: GIF động vẽ tới 40 frame — cũng chiếm 1 permit render.
+    let _render_permit = crate::render_semaphore::acquire();
     use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
     use image::{AnimationDecoder, Delay, Frame as ImgFrame};
 
