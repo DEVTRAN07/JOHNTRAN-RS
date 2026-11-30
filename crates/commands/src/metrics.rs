@@ -1,9 +1,11 @@
 //! Số liệu trực tiếp cho bot: bộ đếm lệnh + bảng đếm topchat.
 //!
-//! Hai lệnh còn đang trả dữ liệu rỗng vì chưa có nguồn số liệu thật:
-//! - `/topchat`: đếm tin nhắn theo nhóm theo ngày (JS:
-//!   `plugins/events/topchatCounter.js` + `core/topchat/stats.js`).
-//! - `/stats`: bộ đếm lệnh + độ trễ (JS: `metrics` trong `core/`).
+//! Nguồn số liệu runtime:
+//! - `/topchat`: bộ đếm theo nhóm/ngày, flush gộp qua ThreadStore và
+//!   hợp nhất các trang `old_messages` mà Zalo gửi về.
+//! - `/stats`: bộ đếm lệnh, first/final response, handler/API/SDK latency,
+//!   event-loop lag và cache snapshot; các trường chưa có nguồn được nêu
+//!   riêng ở mục CHƯA CÓ bên dưới.
 //!
 //! Thiết kế (khớp JS, không chặn đường trả lời — tiêu chí <1s):
 //! - `Metrics` là bộ đếm sống trong bộ nhớ của tiến trình, khóa trong
@@ -21,9 +23,11 @@
 //!   `hydrateRankingAvatars`).
 //!
 //! CHƯA CÓ (ghi rõ, không giấu):
-//! - Snapshot `jobs`: Rust chưa có job-queue/worker-pool tương đương JS
-//!   (`core/jobQueue`, worker pool) nên lane/worker để trống — xem
-//!   `syscmds::build_jobs_snapshot` (RAM thật, còn lại chờ nguồn).
+//! - Snapshot `jobs`: listener đo slot đang chạy, pending riêng cho queue
+//!   lệnh có prefix và queue plain/game, cùng số group worker còn sống
+//!   (atomic counters). Chưa đo lịch sử từng job, nhãn job đang chạy/chờ,
+//!   wait/run trung bình, lỗi/retry/reject theo lane; media cache cũng chưa
+//!   có file/hit/upload telemetry. Các trường chưa có nguồn vẫn để 0/empty.
 //! - `slow_handlers`: router đo thời gian chỉ phần chạy lệnh
 //!   (`handle_command_inner`, từ lúc vào `match cmd` — đã qua chốt
 //!   bật/tắt/cooldown) qua `record_handler_latency`.
@@ -81,8 +85,9 @@
 //! - `Metrics` có MỘT instance dùng chung cả tiến trình:
 //!   `shared_metrics()` (xem cuối file). listen.rs đã ghi vào đó
 //!   (`record_message` mỗi tin qua dedup, `record_command` +
-//!   `record_first_response[_start]` + chặng `dispatch`/`ingest` ở
-//!   cuối xử lý lệnh trong worker). Router KHÔNG tạo `Metrics` riêng
+//!   `record_first_response[_start]` cho ACK/reply đầu +
+//!   `record_final_response` cho kết quả cuối đã gửi xong, cùng chặng
+//!   `dispatch`/`ingest`). Router KHÔNG tạo `Metrics` riêng
 //!   (sẽ tách số liệu làm đôi) — dùng chung instance này.
 //! - Arm `"stats"`: `run_stats(ctx, &build_stats_snapshot(shared_metrics()))`
 //!   (thay cho `StatsSnapshot { uptime_minutes, ..Default::default() }`).
@@ -94,9 +99,10 @@
 //!   `serve()` trong listen.rs lấy đúng handle đó thay vì tạo riêng;
 //!   arm đọc `snapshot_diagnostics()` thay cho
 //!   `TopchatDiagnostics::default()`.
-//! - Arm `"jobs"`: `run_jobs(ctx, &build_jobs_snapshot_with(...))` —
-//!   xem `syscmds::build_jobs_snapshot` để biết nguồn thật nào điền
-//!   được ngay (RAM) và nguồn nào chưa có (lane/worker).
+//! - Arm `"jobs"`: lấy `shared_metrics().runtime_queue_stats()` để
+//!   dựng lane listener + pool handler-slots; queue counts được cập nhật
+//!   ngay lúc enqueue/dequeue, slot dùng RAII để tự giảm khi task kết thúc.
+//!   Cache đọc từ `cache_stats()`; media và thống kê từng job chưa có.
 //! - Các mục còn lại của `/stats` cũng đã có nguồn thật (không còn
 //!   hardcode rỗng trong `build_stats_snapshot`):
 //!   `record_handler_latency` — router (`HandlerTimer` trước
@@ -126,8 +132,14 @@ use crate::syscmds::{
 };
 use store::{ThreadData, ThreadStore};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
+
+/// Listener bounded queue/handler limits shared with `/jobs` telemetry.
+pub const RUNTIME_COMMAND_SLOTS: usize = 64;
+pub const RUNTIME_THREAD_QUEUE_CAPACITY: usize = 128;
+pub const RUNTIME_PLAIN_QUEUE_CAPACITY: usize = 64;
 
 /// Instance `Metrics` dùng chung cả tiến trình (bot chỉ có 1 tiến trình):
 /// listen.rs ghi số liệu vào đây, arm `"stats"` của router đọc từ đây.
@@ -178,8 +190,11 @@ struct MetricsInner {
     first_response_start_by_command: HashMap<String, VecDeque<f64>>,
     /// Mẫu "lệnh → Zalo gửi xong" (first response) toàn bộ lệnh.
     first_response: VecDeque<f64>,
-    /// Mẫu "lệnh → Zalo gửi xong" theo từng lệnh.
+    /// Mẫu "lệnh → Zalo gửi xong" theo từng lệnh (ACK hoặc reply đầu).
     first_response_by_command: HashMap<String, VecDeque<f64>>,
+    /// Mẫu thời gian nhận event → gửi xong kết quả cuối cùng theo lệnh;
+    /// không bị thay thế bởi ACK sớm.
+    final_response_by_command: HashMap<String, VecDeque<f64>>,
     /// Mẫu độ trễ từng chặng listener ("ingest", "dispatch", ...) —
     /// chặng nào chưa từng đo thì vắng mặt (snapshot để trống).
     listener_stages: HashMap<String, VecDeque<f64>>,
@@ -220,6 +235,7 @@ impl MetricsInner {
             first_response_start_by_command: HashMap::new(),
             first_response: VecDeque::new(),
             first_response_by_command: HashMap::new(),
+            final_response_by_command: HashMap::new(),
             listener_stages: HashMap::new(),
             handler_latencies: HashMap::new(),
             api_calls: HashMap::new(),
@@ -282,6 +298,10 @@ impl MetricsInner {
 #[derive(Debug)]
 pub struct Metrics {
     inner: Mutex<MetricsInner>,
+    runtime_active_slots: AtomicU64,
+    runtime_command_pending_jobs: AtomicU64,
+    runtime_plain_pending_jobs: AtomicU64,
+    runtime_group_workers: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -294,6 +314,10 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(MetricsInner::new()),
+            runtime_active_slots: AtomicU64::new(0),
+            runtime_command_pending_jobs: AtomicU64::new(0),
+            runtime_plain_pending_jobs: AtomicU64::new(0),
+            runtime_group_workers: AtomicU64::new(0),
         }
     }
 
@@ -312,6 +336,68 @@ impl Metrics {
     pub fn record_command_error(&self, name: &str, latency_ms: f64) {
         self.record_command(name, latency_ms);
         self.record_error();
+    }
+
+    /// Queue/slot runtime của listener — các bộ đếm atomic, không khóa
+    /// Mutex số liệu chung nên ingest/dispatch không phải chờ /jobs.
+    pub fn runtime_command_job_enqueued(&self) {
+        self.runtime_command_pending_jobs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn runtime_command_job_dequeued(&self) {
+        let _ = self.runtime_command_pending_jobs.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| Some(value.saturating_sub(1)),
+        );
+    }
+
+    pub fn runtime_plain_job_enqueued(&self) {
+        self.runtime_plain_pending_jobs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn runtime_plain_job_dequeued(&self) {
+        let _ = self.runtime_plain_pending_jobs.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| Some(value.saturating_sub(1)),
+        );
+    }
+
+    pub fn runtime_slot_acquired(&self) {
+        self.runtime_active_slots.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn runtime_slot_released(&self) {
+        let _ = self.runtime_active_slots.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| Some(value.saturating_sub(1)),
+        );
+    }
+
+    pub fn runtime_group_worker_started(&self) {
+        self.runtime_group_workers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn runtime_group_worker_stopped(&self) {
+        let _ = self.runtime_group_workers.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| Some(value.saturating_sub(1)),
+        );
+    }
+
+    /// Read `(active_slots, command_pending, plain_pending, group_workers)`.
+    /// Command and FIFO plain/game queues are reported separately so /jobs
+    /// can identify which ingress path is building backlog.
+    pub fn runtime_queue_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.runtime_active_slots.load(Ordering::Relaxed),
+            self.runtime_command_pending_jobs.load(Ordering::Relaxed),
+            self.runtime_plain_pending_jobs.load(Ordering::Relaxed),
+            self.runtime_group_workers.load(Ordering::Relaxed),
+        )
     }
 
     /// Ghi nhận một lỗi (không gắn với lệnh cụ thể).
@@ -380,6 +466,21 @@ impl Metrics {
         MetricsInner::push_named_sample(
             first_response,
             first_response_by_command,
+            name,
+            latency_ms,
+        );
+    }
+
+    /// Ghi nhận độ trễ tới khi Zalo gửi xong KẾT QUẢ CUỐI của lệnh.
+    /// Khác first-response: ACK trung gian không kết thúc mẫu này.
+    pub fn record_final_response(&self, name: &str, latency_ms: f64) {
+        if !latency_ms.is_finite() || latency_ms < 0.0 {
+            return;
+        }
+        let name = if name.is_empty() { "unknown" } else { name };
+        let mut inner = self.inner.lock().unwrap();
+        MetricsInner::push_stage_sample(
+            &mut inner.final_response_by_command,
             name,
             latency_ms,
         );
@@ -640,6 +741,7 @@ pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
     let first_response_by_command = cmd_latency_list(&inner.first_response_by_command);
     let first_response_start_by_command =
         cmd_latency_list(&inner.first_response_start_by_command);
+    let final_response_by_command = cmd_latency_list(&inner.final_response_by_command);
     let listener_stages = cmd_latency_list(&inner.listener_stages);
     let slow_handlers = cmd_latency_list(&inner.handler_latencies);
     let api_calls = cmd_latency_list(&inner.api_calls);
@@ -668,6 +770,7 @@ pub fn build_stats_snapshot(metrics: &Metrics) -> StatsSnapshot {
         api_calls,
         first_response_start_by_command,
         first_response_by_command,
+        final_response_by_command,
         sdk_phases,
         event_loop,
         uptime_minutes: inner.started_at.elapsed().as_secs() / 60,
@@ -1404,6 +1507,31 @@ mod metrics_tests {
     }
 
     #[test]
+    fn runtime_queue_counters_separate_command_plain_and_saturate_at_zero() {
+        let m = Metrics::new();
+        assert_eq!(m.runtime_queue_stats(), (0, 0, 0, 0));
+
+        // Dequeue/Drop thừa không làm counter âm khi startup hoặc worker đóng.
+        m.runtime_command_job_dequeued();
+        m.runtime_plain_job_dequeued();
+        m.runtime_slot_released();
+        m.runtime_group_worker_stopped();
+        assert_eq!(m.runtime_queue_stats(), (0, 0, 0, 0));
+
+        m.runtime_command_job_enqueued();
+        m.runtime_command_job_enqueued();
+        m.runtime_plain_job_enqueued();
+        m.runtime_slot_acquired();
+        m.runtime_group_worker_started();
+        assert_eq!(m.runtime_queue_stats(), (1, 2, 1, 1));
+
+        m.runtime_command_job_dequeued();
+        m.runtime_slot_released();
+        m.runtime_group_worker_stopped();
+        assert_eq!(m.runtime_queue_stats(), (0, 1, 1, 0));
+    }
+
+    #[test]
     fn record_command_dem_dung_va_latency_tong_hop() {
         let m = Metrics::new();
         m.record_command("menu", 10.0);
@@ -1691,6 +1819,13 @@ mod metrics_tests {
         assert_eq!(snap.first_response_by_command.len(), 2);
         assert_eq!(snap.first_response_by_command[0].command, "menu");
         assert_eq!(snap.first_response_start_by_command.len(), 1);
+        assert!(snap.final_response_by_command.is_empty());
+        m.record_final_response("menu", 1_250.0);
+        m.record_final_response("menu", 700.0);
+        let completed = m.snapshot_stats();
+        assert_eq!(completed.final_response_by_command.len(), 1);
+        assert_eq!(completed.final_response_by_command[0].command, "menu");
+        assert!((completed.final_response_by_command[0].avg_ms - 975.0).abs() < 1e-6);
         assert_eq!(snap.listener_stages.len(), 2);
         // dispatch P95 (200) > ingest P95 (15) -> đứng đầu.
         assert_eq!(snap.listener_stages[0].command, "dispatch");

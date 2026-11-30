@@ -29,7 +29,8 @@
 
 use crate::{DashMap, StoreError};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub const TABLES: [&str; 4] = ["bot_threads", "bot_users", "bot_metrics", "bot_stats"];
@@ -62,6 +63,17 @@ pub fn decode_value(data: &Value) -> String {
         }
     }
     data.to_string()
+}
+
+/// Tổng số record trong PostgREST Content-Range, ví dụ "0-999/1234".
+/// Không có tổng số (dấu "*") thì không được xem snapshot là đầy đủ.
+fn parse_content_range_total(value: &str) -> Option<usize> {
+    let (_, total) = value.rsplit_once('/')?;
+    if total.trim() == "*" {
+        None
+    } else {
+        total.trim().parse().ok()
+    }
 }
 
 fn urlencode(s: &str) -> String {
@@ -125,6 +137,9 @@ pub struct SupabaseClient {
     key: String,
     client: reqwest::Client,
     mirror: DashMap<String, String>,
+    /// Bảng đã sync thành công (hoặc xác nhận không tồn tại). Key vắng mặt
+    /// ở bảng này là None từ mirror, không cần HTTP GET lặp lại mỗi lần.
+    loaded_tables: Mutex<HashSet<String>>,
 }
 
 impl SupabaseClient {
@@ -135,6 +150,7 @@ impl SupabaseClient {
             key: key.to_string(),
             client: reqwest::Client::new(),
             mirror: DashMap::new(),
+            loaded_tables: Mutex::new(HashSet::new()),
         }
     }
 
@@ -163,17 +179,29 @@ impl SupabaseClient {
         let mut first_error: Option<String> = None;
         for table in TABLES {
             match self.fetch_table(table).await {
-                Ok(rows) => {
+                Ok((rows, complete)) => {
                     any_success = true;
                     for (id, data) in rows {
-                        self.mirror
-                            .insert(id, decode_value(&data));
+                        self.mirror.insert(id, decode_value(&data));
+                    }
+                    // Negative lookup chỉ hợp lệ khi PostgREST xác nhận
+                    // đã tải đủ toàn bộ bảng, không phải trang đầu bị giới hạn.
+                    if complete {
+                        self.loaded_tables
+                            .lock()
+                            .unwrap()
+                            .insert(table.to_string());
                     }
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    // Bảng thiếu không phải lỗi sync — bỏ qua như bản JS.
+                    // Bảng thiếu là trạng thái đã biết: các key của bảng này
+                    // trả None từ cache, không gọi GET 404 lặp trên từng event.
                     if msg.contains("missing-table") {
+                        self.loaded_tables
+                            .lock()
+                            .unwrap()
+                            .insert(table.to_string());
                         continue;
                     }
                     if first_error.is_none() {
@@ -199,7 +227,7 @@ impl SupabaseClient {
     async fn fetch_table(
         &self,
         table: &str,
-    ) -> Result<Vec<(String, Value)>, StoreError> {
+    ) -> Result<(Vec<(String, Value)>, bool), StoreError> {
         let url = format!("{}?select=id,data", self.rest_url(table));
         let resp = self
             .auth_headers(self.client.get(&url))
@@ -208,6 +236,11 @@ impl SupabaseClient {
             .await
             .map_err(|e| StoreError::Other(format!("supabase {table}: {e}")))?;
         let status = resp.status().as_u16();
+        let reported_total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range_total);
         let body = resp.text().await.map_err(|e| {
             StoreError::Other(format!("supabase {table}: read body failed: {e}"))
         })?;
@@ -237,7 +270,8 @@ impl SupabaseClient {
             let data = row.get("data").cloned().unwrap_or(Value::Null);
             out.push((id, data));
         }
-        Ok(out)
+        let complete = reported_total.is_some_and(|total| out.len() >= total);
+        Ok((out, complete))
     }
 
     pub async fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -245,6 +279,12 @@ impl SupabaseClient {
             return Ok(Some(v));
         }
         let table = table_for_key(key);
+        // sync() đã tải trọn bảng này (hoặc xác nhận bảng không có):
+        // key không ở mirror là chưa tồn tại tại snapshot, trả None ngay.
+        // Bảng sync lỗi không được đánh dấu nên vẫn fallback HTTP GET.
+        if self.loaded_tables.lock().unwrap().contains(table) {
+            return Ok(None);
+        }
         let url = format!(
             "{}?id=eq.{}&select=id,data",
             self.rest_url(table),
@@ -366,12 +406,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn content_range_total_is_required_for_complete_snapshot() {
+        assert_eq!(parse_content_range_total("0-999/1000"), Some(1000));
+        assert_eq!(parse_content_range_total("0-999/1234"), Some(1234));
+        assert_eq!(parse_content_range_total("0-99/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
+        // Đủ 1000/1000 mới có thể cache negative lookup; 1000/1234 thì không.
+        assert!(1000 >= parse_content_range_total("0-999/1000").unwrap());
+        assert!(!(1000 >= parse_content_range_total("0-999/1234").unwrap()));
+    }
+
+    #[test]
     fn table_for_key_routing() {
         assert_eq!(table_for_key("metric:foo"), "bot_metrics");
         assert_eq!(table_for_key("admin:123"), "bot_users");
         assert_eq!(table_for_key("support:123"), "bot_users");
         assert_eq!(table_for_key("BotStats:foo"), "bot_stats");
         assert_eq!(table_for_key("123456789"), "bot_threads");
+    }
+
+    #[tokio::test]
+    async fn missing_key_in_synced_table_is_a_local_cache_miss() {
+        // Không cần Supabase server: bảng đã được sync nhưng key chưa có
+        // phải trả None ngay, không gọi HTTP GET tới host không tồn tại.
+        let client = SupabaseClient::new("http://127.0.0.1:1", "test-key");
+        client
+            .loaded_tables
+            .lock()
+            .unwrap()
+            .insert("bot_threads".to_string());
+        assert_eq!(client.get("new-group-id").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn unsynced_table_still_uses_remote_fallback() {
+        // Khi sync chưa xác nhận bảng, get vẫn thử remote và trả lỗi mạng
+        // thật thay vì giả định key không tồn tại.
+        let client = SupabaseClient::new("http://127.0.0.1:1", "test-key");
+        let result = client.get("new-group-id").await;
+        assert!(result.is_err());
     }
 
     #[test]

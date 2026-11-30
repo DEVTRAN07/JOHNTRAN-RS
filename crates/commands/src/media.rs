@@ -26,19 +26,14 @@
 //!     giới tính/sinh nhật/địa điểm luôn là "Không công khai" vì oEmbed
 //!     không trả các trường đó.
 //!
-//! Những gì router/listen cần bổ sung để các lệnh chạy đủ end-to-end
-//! (ngoài phạm vi file này):
-//!   - `QuotedMedia` (url video/ảnh/file của tin được reply) phải được rút
-//!     từ event thô (tương đương JS parseQuote) rồi truyền vào getlink /
-//!     getvd / getvoice. Khi chưa có, các lệnh đó trả đúng câu lỗi "hãy reply"
-//!     như JS.
-//!   - `MediaOutcome::Voice` (file AAC của getvoice) cần đường gửi voice
-//!     trong listen.rs (hiện Reply chỉ có Text/Attachment).
-//!   - `MediaOutcome::Card` (spec JSON của infofb) cần canvas render
-//!     thành ảnh rồi gửi (như status_spec).
-//!   - File tạm do các lệnh tạo ra: caller phải xóa sau khi gửi xong
-//!     (JS xóa trong finally sau khi send; ở đây file phải sống qua lúc
-//!     hàm trả về nên không tự xóa được).
+//! Tích hợp runtime hiện tại:
+//!   - listen.rs trích EventFields/QuotedMedia từ event Zalo; router truyền
+//!     quote vào getlink, getvd và getvoice.
+//!   - getvoice được map sang Reply::Voice; listener upload AAC và gửi
+//!     bằng API voice note thay vì gửi file đính kèm thông thường.
+//!   - infofb trả MediaOutcome::Card và router render bằng Canvas.
+//!   - File tạm được router hẹn dọn sau khi gửi; GIF nguồn được dọn sau
+//!     khi render xong thẻ động.
 
 use crate::QuotedMedia;
 use serde_json::{json, Value};
@@ -1391,6 +1386,11 @@ async fn adc_download_file(http: &reqwest::Client, url: &str, dest: &Path) -> Re
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
+    // plugins/commands không có sẵn trong repo Rust (chỉ bản JS cũ mới có) —
+    // tạo thư mục trước khi ghi, nếu không std::fs::write lỗi ENOENT.
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     std::fs::write(dest, &bytes).map_err(|e| e.to_string())
 }
 
@@ -1449,7 +1449,7 @@ pub async fn adc_run(
             let dl = format!("https://drive.google.com/u/0/uc?id={id}&export=download");
             return match adc_download_file(env.http, &dl, &file_path).await {
                 Ok(()) => MediaOutcome::text(format!(
-                    "Đã tải plugin \"{name}.js\". ⚠️ Cảnh báo: tính năng tải code từ link chỉ dành cho admin, có nguy cơ RCE - chỉ chạy code từ nguồn tin cậy. Hãy dùng cmd load {name} để sử dụng."
+                    "Đã tải plugin \"{name}.js\". ⚠️ Cảnh báo: tính năng tải code từ link chỉ dành cho admin, có nguy cơ RCE - chỉ chạy code từ nguồn tin cậy. File .js chỉ được lưu vào plugins/commands, bot Rust không nạp/chạy được lệnh .js lúc chạy."
                 )),
                 Err(e) => MediaOutcome::text(format!("Lỗi khi xử lý: {e}")),
             };
@@ -1468,11 +1468,19 @@ pub async fn adc_run(
 }
 
 fn adc_write_plugin(file_path: &Path, name: &str, code: &str) -> MediaOutcome {
+    // plugins/commands không có sẵn trong repo Rust (chỉ bản JS cũ mới có) —
+    // tạo thư mục trước khi ghi, nếu không std::fs::write lỗi ENOENT và
+    // /adc luôn trả "Không thể ghi file" khi chạy live.
+    if let Some(parent) = file_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return MediaOutcome::text(format!("Không thể ghi file \"{name}.js\" ({e})."));
+        }
+    }
     match std::fs::write(file_path, code) {
         Ok(()) => MediaOutcome::text(format!(
-            "Đã tải plugin \"{name}.js\". ⚠️ Cảnh báo: tính năng ghi code từ link chỉ dành cho admin, có nguy cơ RCE - chỉ áp dụng code bạn tin cậy. Hãy dùng cmd load {name} để sử dụng."
+            "Đã tải plugin \"{name}.js\". ⚠️ Cảnh báo: tính năng ghi code từ link chỉ dành cho admin, có nguy cơ RCE - chỉ áp dụng code bạn tin cậy. File .js chỉ được lưu vào plugins/commands, bot Rust không nạp/chạy được lệnh .js lúc chạy."
         )),
-        Err(_) => MediaOutcome::text(format!("Không thể ghi file \"{name}.js\".")),
+        Err(e) => MediaOutcome::text(format!("Không thể ghi file \"{name}.js\" ({e}).")),
     }
 }
 
@@ -1696,6 +1704,41 @@ mod tests {
         );
         assert_eq!(block, Some("const a = 1;".to_string()));
         assert_eq!(adc_extract_code_block("<p>không có code</p>"), None);
+    }
+
+    #[test]
+    fn adc_ghi_file_tao_thu_muc_plugins() {
+        // Hồi quy /adc live: repo Rust không có thư mục plugins/commands
+        // (chỉ bản JS cũ mới có) nên ghi file luôn lỗi ENOENT.
+        // adc_write_plugin phải tự tạo thư mục cha trước khi ghi.
+        let dir = std::env::temp_dir().join(format!(
+            "adc_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let file_path = dir.join("plugins").join("commands").join("hello.js");
+        let out = adc_write_plugin(&file_path, "hello", "module.exports = {};");
+        assert!(matches!(out, MediaOutcome::Text(ref t) if t.contains("Đã tải plugin")));
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "module.exports = {};"
+        );
+        // Thông báo thành công phải theo quyết định audit: nói rõ bot Rust
+        // không nạp được file .js — không được chỉ sang "cmd load" (lệnh
+        // này đã trỏ sang /update, không nạp plugin).
+        if let MediaOutcome::Text(t) = out {
+            assert!(!t.contains("cmd load"), "không được chỉ sang cmd load: {t}");
+            assert!(
+                t.contains("không nạp"),
+                "phải báo rõ không nạp được .js: {t}"
+            );
+        } else {
+            panic!("expected Text");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

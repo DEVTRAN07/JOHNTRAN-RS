@@ -8,13 +8,13 @@
 // - Lệnh admin (role 2, commands::admin): restart, adduser, bot,
 //   update, reloadconfig — map AdminStep sang Reply + hiệu ứng.
 // - Lệnh anti (anti): hub `anti` + 22 toggle ghi cờ vào ThreadData.
-// - Lệnh binary (spawn binary cùng thư mục như bridge làm): tiktok,
-//   infofb, getavt, getvd, getvoice, girl, hon, vdgirl, adc, getlink.
-//   Mỗi binary in JSON ra stdout, router parse JSON và trả text / file
-//   đính kèm.
-// - Lệnh in-process (commands): spam, spamsticker, stk, delmsg,
-//   autokick, autodown, autosend — chạy qua AutoStep/EventStep, job
-//   spam/sticker chạy nền 1 job/nhóm (port core/serialJob.js).
+// - Các lệnh media/tiện ích trước đây chạy bằng binary riêng đã được
+//   chuyển sang handler Rust in-process trong commands/media/music/game.
+// - Worker `message-cache` vẫn là dịch vụ Rust riêng (IPC qua stdin/stdout)
+//   để tách I/O cache khỏi listener; đây không phải đường chạy lệnh.
+// - Các lệnh in-process: spam, spamsticker, stk, delmsg, autokick,
+//   autodown, autosend — chạy qua AutoStep/EventStep; spam/sticker giữ
+//   một job nền cho mỗi nhóm (port core/serialJob.js).
 // - Lệnh tự có trong router: menu, id, upt, stats, help.
 // - Chống spam như JS: tối đa 12 lệnh / 10 giây / user / nhóm.
 // - Thoát process (restart exit 2, update exit 3): router KHÔNG exit ngay
@@ -33,7 +33,7 @@ use zalo::{SendMention, ZaloBot};
 use rand::seq::SliceRandom;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::{Store, ThreadData, ThreadStore};
@@ -182,6 +182,13 @@ pub struct Router {
     /// Cache hồ sơ + đường dẫn avatar local của người dùng (TTL 15 phút)
     /// để không gọi `get_user_info` + tải ảnh lặp lại mỗi lệnh (<1s).
     user_cache: Mutex<HashMap<String, CachedProfile>>,
+    /// Cache BYTES avatar theo uid (TTL 15 phút = USER_CACHE_TTL) cho /stk
+    /// (slow3): trước đây mỗi lần /stk đều tải lại avatar từ CDN — CDN
+    /// lỗi thì Zalo-RS retry 4 lần × connect-timeout 5s ≈ 18s rồi lệnh
+    /// timeout 25s (log live dis 260 fetch 18060ms). Key là uid vì URL
+    /// avatar có ký `key`+`time` hết hạn liên tục, không dùng làm key được.
+    /// Chỉ /stk dùng (đường render thẻ dùng cache file riêng).
+    avatar_bytes_cache: Mutex<HashMap<String, (Vec<u8>, Instant)>>,
     /// Cache thông tin nhóm (`gridInfoMap[gid]`, TTL 60 giây) để
     /// `/anti`, `/delmsg` không phải gọi `get_group_info` mỗi lần (<1s).
     group_info_cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
@@ -415,6 +422,8 @@ const MUSIC_PAGE_SIZE: usize = 7;
 /// (core/runtime/middleware/permissions.js: ROLE_DENIED_MESSAGE).
 const ROLE_DENIED: &str = "🚫 Bạn không có quyền sử dụng lệnh này.";
 
+/// Đường dẫn tới worker Rust cạnh binary bot (hiện chỉ `message-cache`).
+/// Không dùng để dispatch lệnh; các lệnh được xử lý in-process.
 fn binary_path(name: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -425,81 +434,6 @@ fn binary_path(name: &str) -> PathBuf {
         }
     }
     PathBuf::from(name)
-}
-
-async fn run_binary(name: &str, args: &[String]) -> Result<serde_json::Value, String> {
-    let path = binary_path(name);
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::process::Command::new(&path)
-            .args(args)
-            .output(),
-    )
-    .await
-    .map_err(|_| format!("{name} timeout sau 30s"))?
-    .map_err(|e| format!("không chạy được {name}: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
-        .map_err(|_| format!("{name} trả về không phải JSON: {}", stdout.trim().chars().take(200).collect::<String>()))?;
-    if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
-        if !err.is_empty() {
-            return Err(err.to_string());
-        }
-    }
-    // Một số binary trả {"error": null} — coi là ok.
-    if parsed.get("error").is_some_and(|v| !v.is_null()) {
-        if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
-            return Err(err.to_string());
-        }
-    }
-    Ok(parsed)
-}
-
-/// Từ JSON của binary, rút ra (text, file đính kèm nếu có).
-fn reply_from_json(cmd: &str, v: &serde_json::Value) -> Reply {
-    // Ưu tiên file đính kèm.
-    for key in ["audioPath", "imagePath", "gifPath", "pngPath", "canvasPath"] {
-        if let Some(p) = v.get(key).and_then(|x| x.as_str()) {
-            if !p.is_empty() {
-                let text = v
-                    .get("text")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                return Reply::Attachment {
-                    text,
-                    file: PathBuf::from(p),
-                };
-            }
-        }
-    }
-    // Media URL -> trả link dạng text.
-    for key in ["mediaUrl", "videoUrl", "play", "hdplay", "wmplay"] {
-        if let Some(u) = v.get(key).and_then(|x| x.as_str()) {
-            if !u.is_empty() {
-                let title = v
-                    .get("title")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                if title.is_empty() {
-                    return Reply::Text(u.to_string());
-                }
-                return Reply::Text(format!("{title}\n{u}"));
-            }
-        }
-    }
-    // Text trực tiếp.
-    for key in ["lyrics", "lyric", "text", "code", "link", "url", "result"] {
-        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-            if !s.is_empty() {
-                return Reply::Text(s.to_string());
-            }
-        }
-    }
-    // Còn lại: in JSON gọn, cắt 2000 ký tự.
-    let s = serde_json::to_string_pretty(v).unwrap_or_default();
-    let short: String = s.chars().take(2000).collect();
-    Reply::Text(format!("{cmd}: {short}"))
 }
 
 /// Bảng alias của JS (plugins/commands/*/config.aliases), đối chiếu trực tiếp
@@ -695,14 +629,26 @@ fn read_local_decor_frame(dir: &std::path::Path, file: &str) -> Option<Vec<u8>> 
 
 /// Lưu khung xuống ổ cứng (ghi file tạm rồi rename để không ai đọc
 /// phải file tải dở). Lỗi ghi chỉ bỏ qua, không chặn gửi sticker.
+/// Tên file tạm riêng cho từng writer STK. PID tránh trùng giữa process,
+/// sequence nguyên tử tránh trùng giữa task cùng key / cùng mili-giây.
+static STK_CACHE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn unique_stk_cache_temp_path(dir: &std::path::Path, key: &str) -> PathBuf {
+    let sequence = STK_CACHE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{key}-{}-{sequence}.tmp", std::process::id()))
+}
+
+/// Lưu khung xuống ổ cứng bằng file tạm riêng rồi rename atomically.
+/// Writer thua race chỉ xóa file tạm của chính nó.
 fn save_local_decor_frame(dir: &std::path::Path, file: &str, bytes: &[u8]) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let tmp = dir.join(format!(".{file}.tmp"));
+    let tmp = unique_stk_cache_temp_path(dir, file);
     if std::fs::write(&tmp, bytes).is_ok() {
         let _ = std::fs::rename(&tmp, dir.join(file));
     }
+    let _ = std::fs::remove_file(&tmp);
 }
 
 /// Lấy bytes khung Discord: có file local thì đọc từ ổ cứng luôn;
@@ -815,6 +761,7 @@ impl Router {
             autosend_gifs: Mutex::new(None),
             autosend_tick_lock: Mutex::new(()),
             user_cache: Mutex::new(HashMap::new()),
+            avatar_bytes_cache: Mutex::new(HashMap::new()),
             group_info_cache: Mutex::new(HashMap::new()),
             bot_status_cache: Mutex::new(None),
             topchat_pending: Arc::new(std::sync::Mutex::new(
@@ -979,9 +926,9 @@ impl Router {
     /// có mentions/quoted/quoted_uid thật (không parse lại từ text).
     /// Wrapper timeout chống treo cho toàn bộ dispatch (xem
     /// COMMAND_TIMEOUT): quá 25s thì trả câu báo quá giờ thay vì treo
-    /// mãi — task lệnh không bao giờ đọng lại vô hạn. Không gửi tin
-    /// ACK "đang xử lý" giữa chừng (đã xoá: mọi lệnh đều chạy quá 2s
-    /// nên ACK bắn ra ở gần như mọi lệnh, thành spam trong chat).
+    /// mãi — task lệnh không bao giờ đọng lại vô hạn. Router không tự
+    /// gửi ACK; listener có thể gửi ACK có điều kiện sau 450ms trong khi
+    /// handler tiếp tục chạy ở task riêng, tránh ACK với lệnh hoàn tất nhanh.
     pub async fn handle_command(
         &self,
         thread_id: &str,
@@ -1431,7 +1378,7 @@ impl Router {
                     spec["latencyMs"] = serde_json::json!(ms);
                 }
                 // Render trên blocking pool (không chặn executor async).
-                match Self::render_png_to_temp(
+                match Self::render_jpeg_to_temp(
                     format!(
                         "status-{thread_id}-{}.jpg",
                         SystemTime::now()
@@ -1958,27 +1905,59 @@ impl Router {
                 }
                 cmd_reply_to_reply(commands::syscmds::run_topchat(&ctx, &state).await)
             }
-            // /jobs — trạng thái hàng đợi tác vụ (role 1 = support trở
-            // lên, như JS `jobs.js` role 1). RAM thật qua
-            // `read_process_memory_mb`; cache thật qua
-            // `shared_metrics().cache_stats()` (listen.rs đẩy
-            // `MessageCacheClient::stats()` vào mỗi tick 30s — thẻ
-            // hiện "Tin nhắn: N/50000 entries" thay vì "Cache chưa có
-            // dữ liệu."). Lane/worker vẫn để trống: Rust chưa có
-            // job-queue/worker-pool tương đương JS nên thẻ/text in
-            // đúng các dòng "Chưa có tác vụ..." như JS khi queue trống.
+            // /jobs — role 1 (support trở lên). Snapshot dùng atomic
+            // counters của listener, tách hàng chờ lệnh có prefix khỏi
+            // FIFO tin thường/game; handler slots là pool concurrency chung.
             "jobs" => {
                 if !Self::is_support(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
-                let (rss_mb, data_mb) = commands::syscmds::read_process_memory_mb();
-                let snapshot = commands::syscmds::JobsSnapshot {
-                    memory_rss_mb: rss_mb,
-                    memory_heap_mb: data_mb,
-                    uptime_minutes: self.started_at.elapsed().as_secs() / 60,
-                    caches: commands::metrics::shared_metrics().cache_stats(),
+                let metrics = commands::metrics::shared_metrics();
+                let (active, command_pending, plain_pending, group_workers) =
+                    metrics.runtime_queue_stats();
+                let command_capacity = group_workers
+                    .saturating_mul(commands::metrics::RUNTIME_THREAD_QUEUE_CAPACITY as u64);
+                let plain_capacity = group_workers
+                    .saturating_mul(commands::metrics::RUNTIME_PLAIN_QUEUE_CAPACITY as u64);
+                let total_pending = command_pending.saturating_add(plain_pending);
+                let total_capacity = command_capacity.saturating_add(plain_capacity);
+
+                // Queue capacity được tính theo số group worker hiện sống:
+                // mỗi nhóm sở hữu đúng một command queue và một plain/game FIFO.
+                let command_lane = commands::syscmds::LaneStat {
+                    pending: command_pending,
+                    max_pending: command_capacity,
                     ..Default::default()
                 };
+                let plain_lane = commands::syscmds::LaneStat {
+                    pending: plain_pending,
+                    max_pending: plain_capacity,
+                    ..Default::default()
+                };
+                let handler_lane = commands::syscmds::LaneStat {
+                    active,
+                    concurrency: commands::metrics::RUNTIME_COMMAND_SLOTS as u64,
+                    ..Default::default()
+                };
+                let handler_pool = commands::syscmds::WorkerPoolStat {
+                    name: "handler-slots".to_string(),
+                    busy: active,
+                    workers: commands::metrics::RUNTIME_COMMAND_SLOTS as u64,
+                    pending: total_pending,
+                    max_pending: total_capacity,
+                    failed: 0,
+                };
+                let snapshot = commands::syscmds::build_jobs_snapshot_with(
+                    self.started_at.elapsed().as_secs() / 60,
+                    vec![
+                        ("command".to_string(), command_lane),
+                        ("plain/game".to_string(), plain_lane),
+                        ("handler-slots".to_string(), handler_lane),
+                    ],
+                    vec![handler_pool],
+                    metrics.cache_stats(),
+                    commands::syscmds::MediaCacheStat::default(),
+                );
                 cmd_reply_to_reply(commands::syscmds::run_jobs(&ctx, &snapshot).await)
             }
             // /admin quản lý danh sách admin/support (plugins/commands/admin.js).
@@ -2928,6 +2907,204 @@ impl Router {
         }
     }
 
+    // =======================================================================
+    // Rank/EXP — port plugins/events/rank.js (sự kiện tự động, không phải
+    // lệnh gõ). JS cộng EXP cho mỗi tin thường trong nhóm khi `event_rank`
+    // bật; toggle `/events rank on|off` đã có từ trước, nhưng Rust chưa
+    // hề cộng EXP — đây là phần còn sót duy nhất bên JS.
+    // =======================================================================
+
+    /// EXP cần để lên level tiếp theo — `expForLevel` của rank.js:
+    /// `round(100 * level^1.4)`.
+    fn exp_for_level(level: i64) -> i64 {
+        let level = level.max(1) as f64;
+        (100.0 * level.powf(1.4)).round() as i64
+    }
+
+    /// EXP cộng cho 1 tin — rank.js: `min(round(5 + len*0.5), 30)`,
+    /// `len` là độ dài UTF-16 của nội dung đã trim (như `String.length`).
+    fn rank_gain(len_utf16: usize) -> i64 {
+        ((5.0 + len_utf16 as f64 * 0.5).round() as i64).min(30)
+    }
+
+    /// Trạng thái sau khi cộng EXP — đúng 1 lần lên level mỗi tin như JS
+    /// (khối `if`, không vòng lặp): đủ ngưỡng thì level+1, EXP dư giữ lại.
+    /// Trả (level_mới, exp_mới, có_lên_level).
+    fn rank_next_state(level: i64, xp: i64, gained: i64) -> (i64, i64, bool) {
+        let exp = xp + gained;
+        let need = Self::exp_for_level(level);
+        if exp >= need {
+            (level + 1, exp - need, true)
+        } else {
+            (level, exp, false)
+        }
+    }
+
+    /// Đọc số từ JSON thô của thread — dữ liệu cũ do JS ghi là số JSON
+    /// (i64 hoặc f64 đều nhận); thiếu/không phải số → 0.
+    fn raw_i64(value: Option<&serde_json::Value>) -> i64 {
+        match value {
+            Some(serde_json::Value::Number(n)) => n
+                .as_i64()
+                .or_else(|| n.as_f64().map(|f| f as i64))
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// Spec thẻ VIP "Level up!" — đúng `renderVipCard` của rank.js
+    /// (theme success, icon 🎉, 2 rows: Level mới + Cách lên level).
+    fn rank_levelup_spec(new_level: i64, new_xp: i64) -> serde_json::Value {
+        serde_json::json!({
+            "type": "vip",
+            "theme": "success",
+            "icon": "🎉",
+            "title": "Level up!",
+            "subtitle": format!("Chúc mừng @. đã lên level {new_level}"),
+            "rows": [
+                {
+                    "label": "Level mới",
+                    "lines": [
+                        format!("🏆 Level {new_level}"),
+                        format!("✨ EXP: {new_xp}/{}", Self::exp_for_level(new_level)),
+                    ],
+                },
+                {
+                    "label": "Cách lên level",
+                    "lines": ["💬 Chat trong nhóm để nhận EXP (30s/lần)"],
+                },
+            ],
+            "footer": "ᴶᴼᴴᴺ ᵀᴿᴬᴺ",
+        })
+    }
+
+    /// Gửi thẻ level-up (chạy nền, không chặn đường tin thường).
+    /// Caption = tag @tên + JOHNTRAN như mọi câu bot gửi; lỗi render/ghi
+    /// file thì gửi text thay thế để người dùng vẫn biết mình lên level.
+    async fn send_rank_levelup(
+        bot: std::sync::Arc<ZaloBot>,
+        thread_id: String,
+        uid: String,
+        name: String,
+        new_level: i64,
+        new_xp: i64,
+    ) {
+        let (header, mention) = Self::direct_tag_header(&name, &uid);
+        let caption = format!("{header}🎉 Chúc mừng bạn đã lên level {new_level}!");
+        let mentions = vec![mention];
+        let spec = Self::rank_levelup_spec(new_level, new_xp);
+        match canvas::render_png(&spec) {
+            Ok(png) => {
+                let path = std::env::temp_dir().join(format!(
+                    "rank-levelup-{thread_id}-{}.png",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                ));
+                match std::fs::write(&path, &png) {
+                    Ok(()) => {
+                        schedule_cleanup(path.clone());
+                        if let Err(e) = bot
+                            .send_attachment_with_caption(
+                                &thread_id,
+                                &path.to_string_lossy(),
+                                &caption,
+                                &mentions,
+                                true,
+                            )
+                            .await
+                        {
+                            println!("[rank] gửi thẻ level-up lỗi: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        println!("[rank] ghi thẻ level-up lỗi: {e}");
+                        let _ = bot
+                            .send_message_with_mentions(&thread_id, &caption, &mentions, true)
+                            .await;
+                    }
+                }
+            }
+            Err(e) => {
+                println!("[rank] vẽ thẻ level-up lỗi: {e}");
+                let _ = bot
+                    .send_message_with_mentions(&thread_id, &caption, &mentions, true)
+                    .await;
+            }
+        }
+    }
+
+    /// Cộng EXP cho 1 tin thường — port `plugins/events/rank.js`.
+    /// Điều kiện y hệt JS: nhóm bật `event_rank`, nội dung đã trim ≥3
+    /// ký tự (độ dài UTF-16), không bắt đầu bằng prefix nhóm, không phải
+    /// tin của chính acc bot, mỗi người 30s mới được cộng 1 lần.
+    /// Lưu đúng key JS (`rankExp_<uid>` / `rankLv_<uid>` / `rankXp_<uid>`)
+    /// để dữ liệu rank cũ của nhóm dùng tiếp được.
+    /// Side effect — không đổi reply; lên level thì thẻ VIP gửi nền.
+    /// Mọi lỗi đều nuốt lặng để không bao giờ làm hỏng đường tin thường.
+    async fn rank_award(&self, thread_id: &str, uid_from: &str, text: &str, prefix: &str) {
+        let content = text.trim();
+        if content.is_empty() {
+            return;
+        }
+        let len_utf16 = content.encode_utf16().count();
+        if len_utf16 < 3 {
+            return;
+        }
+        if !prefix.is_empty() && content.starts_with(prefix) {
+            return;
+        }
+        if uid_from.is_empty() {
+            return;
+        }
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return;
+        };
+        if uid_from == bot.uid {
+            return;
+        }
+        let raw = self.raw_thread_json(thread_id).await;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let exp_key = format!("rankExp_{uid_from}");
+        let last = Self::raw_i64(raw.get(exp_key.as_str()));
+        if now_ms - last < 30_000 {
+            return;
+        }
+        let lv_key = format!("rankLv_{uid_from}");
+        let xp_key = format!("rankXp_{uid_from}");
+        let level = Self::raw_i64(raw.get(lv_key.as_str())).max(1);
+        let xp = Self::raw_i64(raw.get(xp_key.as_str())).max(0);
+        let gained = Self::rank_gain(len_utf16);
+        let (new_level, new_xp, leveled_up) = Self::rank_next_state(level, xp, gained);
+        let mut keys: Vec<(&str, serde_json::Value)> = vec![
+            (exp_key.as_str(), serde_json::json!(now_ms)),
+            (xp_key.as_str(), serde_json::json!(new_xp)),
+        ];
+        if leveled_up {
+            keys.push((lv_key.as_str(), serde_json::json!(new_level)));
+        }
+        if let Err(e) = self.set_raw_thread_keys(thread_id, &keys).await {
+            println!("[rank] ghi EXP lỗi: {e}");
+            return;
+        }
+        if leveled_up {
+            let (name_opt, _, _) = self.requester_profile(uid_from).await;
+            let mut name = name_opt.unwrap_or_default();
+            if !Self::usable_display_name(&name) {
+                name = self.requester_name(uid_from).await;
+            }
+            let thread_id = thread_id.to_string();
+            let uid = uid_from.to_string();
+            tokio::spawn(Self::send_rank_levelup(
+                bot, thread_id, uid, name, new_level, new_xp,
+            ));
+        }
+    }
+
     /// Tin nhắn thường (không prefix) cho game: số ô Caro, cụm Nối Từ,
     /// mã lá bài Sâm/Tiến Lên... — gọi SAU handle_nav (nhạc đang chờ
     /// ưu tiên số/next/prev/out) và CHỈ khi đang có ván game active
@@ -2989,6 +3166,26 @@ impl Router {
                 .unwrap_or(false);
             if !enabled {
                 return Reply::None;
+            }
+            // Rank/EXP (plugins/events/rank.js): tin thường đủ dài trong
+            // nhóm bật event_rank được cộng EXP; lên level thì thẻ VIP
+            // gửi nền. Side effect — không đổi reply; chạy trước AFK /
+            // game / nav để cả nước đi game cũng được cộng EXP như JS
+            // (chỉ lệnh mới bị trừ).
+            if data
+                .as_ref()
+                .and_then(|d| d.event_rank)
+                .unwrap_or(false)
+            {
+                let prefix = match data
+                    .as_ref()
+                    .and_then(|d| d.prefix.clone())
+                    .filter(|p| !p.is_empty())
+                {
+                    Some(p) => p,
+                    None => self.effective_config().await.prefix.clone(),
+                };
+                self.rank_award(thread_id, uid_from, text, &prefix).await;
             }
             // AFK (/afk): admin nhắn lại tin thường → gỡ AFK + thẻ "đã
             // quay lại"; ai tag admin đang AFK → thẻ báo AFK (tên + lý
@@ -3120,6 +3317,18 @@ impl Router {
     /// Chỉ khóa std Mutex để kiểm tra (không await khi đang giữ khóa);
     /// khóa theo thứ tự handler → games như adapter trong fun.rs.
     /// Mutex poisoned → None (fail-closed: tin thường bị bỏ qua).
+    /// Nước đi tin thường có khớp một ván đang hoạt động hay không.
+    /// Listener dùng để ACK sớm cho Job đã xếp sau một lượt game chậm;
+    /// trả false cho chat thường để tránh gửi ACK không cần thiết.
+    pub fn is_active_game_message(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+        text: &str,
+    ) -> bool {
+        Self::active_game_for_message(thread_id, uid_from, text).is_some()
+    }
+
     fn active_game_for_message(
         thread_id: &str,
         uid_from: &str,
@@ -3171,7 +3380,7 @@ impl Router {
     /// đồng bộ (vài trăm ms với canvas 1280px), giữ trên executor sẽ làm
     /// chậm mọi task khác trên cùng worker thread. Trả đường dẫn file tạm;
     /// caller giữ nguyên câu fallback khi Err.
-    async fn render_png_to_temp(
+    async fn render_jpeg_to_temp(
         file_name: String,
         spec: serde_json::Value,
     ) -> Result<PathBuf, String> {
@@ -3232,7 +3441,7 @@ impl Router {
     }
 
     /// Render thẻ GIF động + ghi file tạm trên blocking pool (như
-    /// render_png_to_temp): `canvas::render_media_gif` decode GIF gốc +
+    /// render_jpeg_to_temp): `canvas::render_media_gif` decode GIF gốc +
     /// vẽ khung Aurora lên từng frame + encode lại (đồng bộ, nặng) nên
     /// phải chạy trên blocking pool. Trả đường dẫn file tạm; caller giữ
     /// nguyên câu fallback khi Err.
@@ -3261,6 +3470,17 @@ impl Router {
     async fn checkout_music(&self) -> MusicEngine {
         let mut guard = self.music.lock().await;
         std::mem::replace(&mut *guard, MusicEngine::new(vec![]))
+    }
+    /// Làm ấm cache `client_id` SoundCloud ở nền (gọi 1 lần sau login
+    /// ở main): lần search /scl đầu tiên sau restart không phải trả
+    /// chi phí discovery (tải trang chủ + bundle JS, tới ~10s trên
+    /// log live 19:04). Best-effort, không chặn boot: warmup tự giới
+    /// hạn 30s và chỉ in 1 dòng log.
+    pub fn spawn_music_warmup(&self) {
+        let http = self.http.clone();
+        tokio::spawn(async move {
+            music::soundcloud::warmup_client_id(&http).await;
+        });
     }
 
     async fn checkin_music(&self, engine: MusicEngine) {
@@ -3442,9 +3662,9 @@ impl Router {
             "footer": "JOHNTRAN • MUSIC"
         });
         let fallback = music::command::usage_text("scl", "SoundCloud", prefix);
-        match Self::render_png_to_temp(
+        match Self::render_jpeg_to_temp(
             format!(
-                "music-usage-{}.png",
+                "music-usage-{}.jpg",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -3953,6 +4173,29 @@ impl Router {
             .map_err(|e| e.to_string())
     }
 
+    /// Ghi nhiều key vào JSON thô của thread trong 1 lần đọc + 1 lần ghi
+    /// (rank EXP cần ghi 2–3 key cùng lúc; ghi từng key riêng sẽ đọc+ghi
+    /// lại cả record mỗi lần).
+    async fn set_raw_thread_keys(
+        &self,
+        thread_id: &str,
+        keys: &[(&str, serde_json::Value)],
+    ) -> Result<(), String> {
+        let mut v = self.raw_thread_json(thread_id).await;
+        let Some(obj) = v.as_object_mut() else {
+            return Err("dữ liệu nhóm không phải object".to_string());
+        };
+        for (key, value) in keys {
+            obj.insert(key.to_string(), value.clone());
+        }
+        let text = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+        self.thread_store
+            .store
+            .set(thread_id, &text)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// Cờ bật autodown của nhóm — JS lưu `{enabled: bool}` hoặc `true`.
     async fn raw_autodown_enabled(&self, thread_id: &str) -> bool {
         let v = self.raw_thread_json(thread_id).await;
@@ -4168,6 +4411,80 @@ impl Router {
         }
     }
 
+    /// Đọc bytes avatar từ cache theo uid. `allow_stale=false` (đường
+    /// chính): chỉ hit khi còn TTL 15 phút. `allow_stale=true` (fallback
+    /// khi tải lỗi): lấy cả bản hết TTL để /stk ghép tiếp thay vì fail.
+    async fn avatar_cache_get(&self, uid: &str, allow_stale: bool) -> Option<Vec<u8>> {
+        let guard = self.avatar_bytes_cache.lock().await;
+        guard.get(uid).and_then(|(b, at)| {
+            if allow_stale || at.elapsed() < USER_CACHE_TTL {
+                Some(b.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Ghi bytes avatar vào cache, giới hạn 200 entry (~40MB tối đa,
+    /// avatar ~50-200KB): hết TTL thì dọn, vẫn đầy thì xóa hết (avatar
+    /// tải lại được).
+    async fn avatar_cache_put(&self, uid: &str, bytes: Vec<u8>) {
+        let mut guard = self.avatar_bytes_cache.lock().await;
+        if guard.len() >= 200 {
+            guard.retain(|_, (_, at)| at.elapsed() < USER_CACHE_TTL);
+            if guard.len() >= 200 {
+                guard.clear();
+            }
+        }
+        guard.insert(uid.to_string(), (bytes, Instant::now()));
+    }
+
+    /// Tải bytes avatar của uid, có cache + fail-fast (slow3).
+    /// - Cache hit (TTL 15 phút) → trả ngay, không chạm mạng (dis 99 live
+    ///   chỉ 37ms là nhờ avatar đã cache ở lớp khác; đường này trước đây
+    ///   KHÔNG cache bytes nên dis 260 phải tải lại rồi lỗi).
+    /// - Cache miss → tải qua `fetch_zalo_media` với deadline TỔNG 5s:
+    ///   Zalo-RS retry nội bộ 4 lần × connect-timeout 5s có thể đốt ~20s
+    ///   nếu để mặc định (log live dis 260 fetch 18060ms).
+    /// - Tải lỗi/timeout mà còn bản cache cũ (hết TTL) → dùng bản cũ, ghép
+    ///   tiếp thay vì fail; chỉ khi không có cache mới trả lỗi nhanh để
+    ///   /stk báo rõ thay vì treo tới timeout 25s của lệnh.
+    async fn download_avatar_bytes(
+        &self,
+        bot: &ZaloBot,
+        uid: &str,
+        avatar_url: &str,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = self.avatar_cache_get(uid, false).await {
+            return Ok(bytes);
+        }
+        let url = avatar_url.to_string();
+        let dl = async { bot.fetch_zalo_media(&url).await.map(|(b, _)| b) };
+        match tokio::time::timeout(Duration::from_secs(5), dl).await {
+            Ok(Ok(bytes)) => {
+                self.avatar_cache_put(uid, bytes.clone()).await;
+                Ok(bytes)
+            }
+            Ok(Err(e)) => match self.avatar_cache_get(uid, true).await {
+                Some(bytes) => {
+                    eprintln!("[stk] tải avatar lỗi ({e}), dùng cache cũ uid={uid}");
+                    Ok(bytes)
+                }
+                None => Err(format!("Không tải được avatar: {e}")),
+            },
+            Err(_) => match self.avatar_cache_get(uid, true).await {
+                Some(bytes) => {
+                    eprintln!("[stk] tải avatar timeout 5s, dùng cache cũ uid={uid}");
+                    Ok(bytes)
+                }
+                None => Err(
+                    "Không tải được avatar (hết 5s, mạng Zalo CDN chậm). Thử lại sau."
+                        .to_string(),
+                ),
+            },
+        }
+    }
+
     /// Tải ảnh nguồn cho /stk: URL media Zalo → `fetch_zalo_media`
     /// (phiên đăng nhập), URL khác → GET thường. Trả (bytes,
     /// content-type) để router đoán định dạng nguồn cho đường FFmpeg.
@@ -4225,28 +4542,8 @@ impl Router {
         let step = commands::autocmds::stk_plan(args, &cfg.prefix);
         match step {
             commands::autocmds::AutoStep::ProcessStk { decoration_id } => {
-                // Phản hồi <1s (user chốt 19:08): ack ngay như /scl pick
-                // rồi mới ghép+upload — server transcode WebP động mất
-                // 3-12s (log live 19:02-19:06), code phía bot không rút
-                // được; ack là phản hồi đầu tiên user thấy. Chỉ ack khi
-                // khung tồn tại (tránh ack rồi báo lỗi khung không có).
-                // Ack là 1 POST thường (~0.3-1s), không kèm tag như ack
-                // của /scl pick; sticker + SUCCESS tới sau như cũ.
-                if commands::autocmds::stk_decoration(decoration_id).is_some()
-                    && commands::autocmds::stk_frame_url(decoration_id).is_some()
-                {
-                    if let Some(bot) = self.bot.lock().await.clone() {
-                        let _ = bot
-                            .send_message(
-                                thread_id,
-                                &format!(
-                                    "⏳ Đang ghép khung #{decoration_id}, chờ chút..."
-                                ),
-                                is_group,
-                            )
-                            .await;
-                    }
-                }
+                // Ack "Đang ghép khung..." đã XÓA theo lệnh user 20:45 —
+                // không gửi tin ack riêng nữa.
                 self.process_stk(
                     thread_id,
                     is_group,
@@ -4543,7 +4840,7 @@ impl Router {
             "frames": frames_json,
             "newCategories": new_cats_json,
         });
-        let path = match Self::render_png_to_temp(
+        let path = match Self::render_jpeg_to_temp(
             format!("stk-get-{}.jpg", _now_ms()),
             spec,
         )
@@ -4655,7 +4952,16 @@ impl Router {
         // nên luôn tính ngưỡng card (2s) — xem mark_card.
         timer.mark_card();
         let source_fut = async {
-            match self.download_stk_source(&bot, &source_url).await {
+            // Avatar người gọi đi qua cache bytes + fail-fast 5s (slow3);
+            // ảnh reply giữ đường tải thường (không cache theo uid).
+            let first = if using_avatar {
+                self.download_avatar_bytes(&bot, uid_from, &source_url)
+                    .await
+                    .map(|b| (b, String::new()))
+            } else {
+                self.download_stk_source(&bot, &source_url).await
+            };
+            match first {
                 Ok(v) => Ok(v),
                 Err(e) => {
                     if quoted_url.is_some() && is_stk_not_found_error(&e) && !uid_from.is_empty() {
@@ -4664,7 +4970,11 @@ impl Router {
                             true => Err(format!(
                                 "Tải ảnh gốc lỗi: {e}. Không lấy được avatar để thay thế."
                             )),
-                            false => match self.download_stk_source(&bot, avatar.trim()).await {
+                            false => match self
+                                .download_avatar_bytes(&bot, uid_from, avatar.trim())
+                                .await
+                                .map(|b| (b, String::new()))
+                            {
                                 Ok(v) => Ok(v),
                                 Err(e2) => Err(format!(
                                     "Tải ảnh gốc lỗi: {e}. Avatar thay thế cũng lỗi: {e2}"
@@ -4764,69 +5074,47 @@ impl Router {
         let path_str = path.to_string_lossy().to_string();
         // Upload/gửi qua API Zalo trước đây không timeout — treo vô hạn
         // thì /stk treo theo. Chặn 30s mỗi bước.
-        // Upload động + tĩnh SONG SONG (join!): trước đây nối tiếp,
-        // upload tĩnh 0.1-4.4s cộng dồn vào tổng — log live 19:02-19:06:
-        // dis 200 upload 8.8s + upload-static 4.4s = 13.2s, vượt
-        // COMMAND_TIMEOUT 25s. Hai upload độc lập (file khác nhau) nên
-        // chạy cùng lúc, tổng = max(2 bên) thay vì tổng. Lỗi upload động
-        // vẫn trả lỗi như cũ; upload tĩnh lỗi thì fallback URL động.
-        // Lưu ý: join! chờ cả 2 xong nên lỗi upload động (hiếm, fail
-        // nhanh) có thể bị giữ lại tối đa bằng thời gian upload tĩnh.
-        // 2 stage cùng mốc thời gian sau join (cùng hoàn thành 1 lúc).
-        let (uploaded_res, static_url_opt) = tokio::join!(
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                bot.upload_sticker_image(&path_str, thread_id, is_group),
-            ),
-            async {
-                if composited.animated {
-                    upload_static_sticker_url(
-                        &bot,
-                        &composited,
-                        decoration_id,
-                        thread_id,
-                        is_group,
-                    )
-                    .await
-                } else {
-                    None
-                }
-            }
-        );
-        timer.stage("upload");
-        timer.stage("upload-static");
-        let uploaded = match uploaded_res {
+        // Upload/gửi qua API Zalo trước đây không timeout — treo vô hạn
+        // thì /stk treo theo. Chặn 30s mỗi bước. CHỈ 1 lần upload (đúng
+        // JS `processSticker`): lần upload tĩnh thứ 2 (c5321bdc, slow2
+        // song song hóa bằng join!) đã bỏ — cùng 1 URL cho cả 2 field.
+        let uploaded = match tokio::time::timeout(
+            Duration::from_secs(30),
+            bot.upload_sticker_image(&path_str, thread_id, is_group),
+        )
+        .await
+        {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return Reply::Text(format!("❌ Upload sticker lỗi: {e}")),
             Err(_) => return Reply::Text("❌ Upload sticker quá 30 giây.".to_string()),
         };
+        timer.stage("upload");
         // Server không trả fileUrl/oriUrl cho upload sticker (log live
         // [stk-upload-diag] 2026-11-28) nên `pick_*` lấy biến thể tốt
-        // nhất còn lại: hdUrl trước normalUrl (đúng `original_url()`
-        // của upstream cho ảnh). Log TÊN field đã chọn (không log giá
-        // trị URL) để lần test live sau chốt được hdUrl có giữ
-        // animation không. URL gửi đi dựng qua `build_sticker_url`
-        // (cắt query cũ + `?sticker.webp`) rồi gắn watermark đã
-        // percent-encode.
+        // nhất còn lại: normalUrl trước hdUrl (đúng JS `processSticker`;
+        // hdUrl CHẾT theo live 19:04 — tĩnh + nền trắng). Log TÊN field
+        // đã chọn (không log giá trị URL). URL gửi đi dựng qua
+        // `sticker_send_url` = `build_sticker_url(..., force_webp=true)`
+        // đúng JS (ép đuôi `.webp` + `?sticker.webp`, không watermark).
         let Some((pick_field, file_url)) =
             zalo::client::pick_sticker_original_url_field(&uploaded)
         else {
             return Reply::Text("❌ Server không trả về URL sticker sau khi upload.".to_string());
         };
         eprintln!("[stk-upload-diag] pick={pick_field}");
-        let animated_url = sticker_send_url(&file_url);
-        // URL TĨNH cho mobile: frame đầu encode lại thành WebP tĩnh
-        // rồi upload riêng — mobile decode `staticImgUrl` bằng bộ
-        // giải mã ảnh tĩnh nên WebP động ở đó rớt (chỉ PC xem được,
-        // PC dùng `webp.url`). Khung tĩnh thì output vốn đã tĩnh,
-        // dùng chung URL động. Upload tĩnh lỗi → fallback URL động
-        // (hành vi cũ), không làm hỏng lệnh.
-        let static_url = static_url_opt.unwrap_or_else(|| animated_url.clone());
+        // Đúng JS `processSticker`: CÙNG 1 URL cho cả `staticImgUrl`
+        // lẫn `animationImgUrl` — JS gửi normalUrl đã ép `.webp` cho
+        // cả 2 field và sticker động cả PC lẫn điện thoại. Tách URL
+        // tĩnh riêng (c5321bdc) tốn thêm 1 lần upload 3-12s (live
+        // 19:02-19:06: dis 200 vượt COMMAND_TIMEOUT 25s vì 2 lần
+        // upload) mà vẫn tĩnh cả 2 đầu — bỏ tách, chỉ 1 lần upload.
+        // Khung tĩnh thì output vốn đã tĩnh nên cùng URL vẫn đúng.
+        let sticker_url = sticker_send_url(&file_url);
         match tokio::time::timeout(
             Duration::from_secs(30),
             bot.send_custom_sticker_url(
-                &static_url,
-                Some(&animated_url),
+                &sticker_url,
+                Some(&sticker_url),
                 thread_id,
                 is_group,
                 None,
@@ -5289,7 +5577,7 @@ impl Router {
         // Thẻ bảng mục là card render — ngưỡng card (2s).
         timer.mark_card();
         let spec = Self::stk_categories_spec();
-        let path = match Self::render_png_to_temp(
+        let path = match Self::render_jpeg_to_temp(
             format!("stk-cats-{}.jpg", _now_ms()),
             spec,
         )
@@ -5363,10 +5651,32 @@ impl Router {
         );
         // Thẻ chi tiết mục là card render — ngưỡng card (2s).
         timer.mark_card();
-        // Tải song song các khung trong trang (cache local trước).
+        // Preview là cache bền theo ID khung: lần mở mục đầu decode
+        // APNG/PNG/GIF/WebP một lần; các lần sau đọc PNG đã tạo, không
+        // decode lại 20 ảnh mỗi lượt xem.
         let decor_dir = decor_cache_dir();
-        let mut set = tokio::task::JoinSet::new();
+        let preview_dir = decor_dir.join(".previews");
+        let _ = std::fs::create_dir_all(&preview_dir);
+        let mut preview_map: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
+        let mut missing_frames = Vec::new();
         for d in &page_frames {
+            let preview_path = preview_dir.join(format!("{}.png", d.id));
+            let cached_ok = std::fs::read(&preview_path)
+                .map(|bytes| {
+                    bytes.len() > 8
+                        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                })
+                .unwrap_or(false);
+            if cached_ok {
+                preview_map.insert(d.id, preview_path.to_string_lossy().to_string());
+            } else {
+                missing_frames.push(*d);
+            }
+        }
+
+        let mut set = tokio::task::JoinSet::new();
+        for d in &missing_frames {
             let http = self.http.clone();
             let dir = decor_dir.clone();
             let file = d.file.to_string();
@@ -5381,45 +5691,59 @@ impl Router {
         }
         let mut by_id: std::collections::HashMap<u32, Vec<u8>> =
             std::collections::HashMap::new();
-        while let Some(r) = set.join_next().await {
-            if let Ok((id, Ok(bytes))) = r {
+        while let Some(result) = set.join_next().await {
+            if let Ok((id, Ok(bytes))) = result {
                 by_id.insert(id, bytes);
             }
         }
         timer.stage("fetch");
-        // Decode frame đầu từng khung (spawn_blocking) → file PNG tạm.
+
+        // Chỉ decode những preview cache miss; ghi cache atomically để
+        // event đồng thời không đọc phải PNG đang ghi dở.
         let ts = _now_ms();
-        let previews: Vec<(u32, String)> =
+        let decoded: Vec<(u32, String)> =
             match tokio::task::spawn_blocking(move || {
+                let _ = std::fs::create_dir_all(&preview_dir);
                 let mut out: Vec<(u32, String)> = Vec::new();
                 for (id, bytes) in by_id {
                     let Ok(png) = media::sticker_composite::first_frame_png(&bytes) else {
                         continue;
                     };
-                    let path = std::env::temp_dir()
-                        .join(format!("stk-prev-{id}-{ts}.png"));
-                    if std::fs::write(&path, &png).is_ok() {
-                        schedule_cleanup(path.clone());
-                        out.push((id, path.to_string_lossy().to_string()));
+                    let path = preview_dir.join(format!("{id}.png"));
+                    let tmp =
+                        unique_stk_cache_temp_path(&preview_dir, &format!("{id}-{ts}"));
+                    if std::fs::write(&tmp, &png).is_ok() {
+                        let installed = std::fs::rename(&tmp, &path).is_ok()
+                            || std::fs::read(&path)
+                                .map(|bytes| {
+                                    bytes.len() > 8
+                                        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                                })
+                                .unwrap_or(false);
+                        if installed {
+                            out.push((id, path.to_string_lossy().to_string()));
+                        }
+                        let _ = std::fs::remove_file(&tmp);
                     }
                 }
                 out
             })
             .await
             {
-                Ok(v) => v,
-                Err(e) => {
-                    return Reply::Text(format!("❌ Lỗi xử lý ảnh xem trước: {e}"));
+                Ok(value) => value,
+                Err(error) => {
+                    return Reply::Text(format!("❌ Lỗi xử lý ảnh xem trước: {error}"));
                 }
             };
-        if previews.is_empty() {
+        for (id, path) in decoded {
+            preview_map.insert(id, path);
+        }
+        if preview_map.is_empty() {
             return Reply::Text(format!(
                 "❌ Không tải được ảnh khung nào của mục #{category_id} ({}). Thử lại sau ít phút.",
                 cat.name
             ));
         }
-        let preview_map: std::collections::HashMap<u32, String> =
-            previews.into_iter().collect();
         timer.stage("preview");
         let frames_json: Vec<serde_json::Value> = page_frames
             .iter()
@@ -5443,7 +5767,7 @@ impl Router {
             "footerLeft": "Ghép khung: stk dis <số> (Ví dụ: stk dis 1)",
             "footerRight": "Xem các mục khác: stk dis",
         });
-        let path = match Self::render_png_to_temp(
+        let path = match Self::render_jpeg_to_temp(
             format!("stk-muc{category_id}-{ts}.jpg",),
             spec,
         )
@@ -5899,7 +6223,7 @@ async fn send_autosend_gif(
             "footer": "JOHNTRAN • GROUP SECURITY"
         });
         // Render trên blocking pool (không chặn executor async).
-        match Self::render_png_to_temp(
+        match Self::render_jpeg_to_temp(
             format!(
                 "anti-{}.jpg",
                 SystemTime::now()
@@ -6693,7 +7017,7 @@ async fn render_card_with_caption(
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
-    match Router::render_png_to_temp(file_name, spec.clone()).await {
+    match Router::render_jpeg_to_temp(file_name, spec.clone()).await {
         Ok(path) => {
             schedule_cleanup(path.clone());
             Reply::Attachment { text: caption, file: path }
@@ -6833,7 +7157,7 @@ async fn render_folder_menu(
         len: tag.encode_utf16().count() as i64,
     }];
 
-    match Router::render_png_to_temp(
+    match Router::render_jpeg_to_temp(
         format!(
             "folder-{}-{}.jpg",
             found.group.slug,
@@ -6953,7 +7277,7 @@ impl Router {
             pos: 0,
             len: tag.encode_utf16().count() as i64,
         }];
-        match Self::render_png_to_temp(
+        match Self::render_jpeg_to_temp(
             format!(
                 "anti-{}.jpg",
                 SystemTime::now()
@@ -7446,54 +7770,14 @@ fn schedule_cleanup(path: PathBuf) {
 /// Watermark cũ nối UTF-8 thô `?Concubiếtbay...` ngay sau URL —
 /// nếu URL CDN vốn đã có query thì dấu `?` thứ hai làm hỏng tham
 /// số, mobile fetch mới có thể 403 (desktop dùng cache nên vẫn hiện).
+/// Dựng URL gửi sticker — đúng JS `buildStickerUrl(url, true)`
+/// (core/stickerService.js): cắt query cũ, ép đuôi thành `.webp`,
+/// thêm `?sticker.webp`, KHÔNG gắn watermark. Bản cũ dùng
+/// `force_webp=false` + watermark percent-encode sau `?sticker.webp`
+/// nên URL giữ đuôi `.jpg` của CDN và không kết thúc bằng
+/// `?sticker.webp` — client decode tĩnh + nền trắng (live 19:04).
 fn sticker_send_url(cdn_url: &str) -> String {
-    format!(
-        "{}&{}",
-        zalo::client::build_sticker_url(cdn_url, false),
-        urlencoding::encode(
-            media::sticker_composite::STK_WATERMARK.trim_start_matches('?')
-        )
-    )
-}
-
-/// Upload frame đầu (WebP tĩnh) của sticker đã ghép để lấy URL tĩnh
-/// cho `staticImgUrl`. Trả None khi bất kỳ bước nào lỗi — caller
-/// fallback sang URL động (hành vi cũ), không làm hỏng lệnh /stk.
-async fn upload_static_sticker_url(
-    bot: &ZaloBot,
-    composited: &media::sticker_composite::CompositedSticker,
-    decoration_id: u32,
-    thread_id: &str,
-    is_group: bool,
-) -> Option<String> {
-    let first = match media::sticker_composite::first_frame_webp(&composited.bytes) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("[stk] encode frame đầu tĩnh lỗi: {e}");
-            return None;
-        }
-    };
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("stk-static-{decoration_id}-{ts}.webp"));
-    if std::fs::write(&path, &first).is_err() {
-        return None;
-    }
-    schedule_cleanup(path.clone());
-    let path_str = path.to_string_lossy().to_string();
-    let uploaded = match tokio::time::timeout(
-        Duration::from_secs(30),
-        bot.upload_sticker_image(&path_str, thread_id, is_group),
-    )
-    .await
-    {
-        Ok(Ok(v)) => v,
-        _ => return None,
-    };
-    let file_url = zalo::client::pick_sticker_original_url(&uploaded)?;
-    Some(sticker_send_url(&file_url))
+    zalo::client::build_sticker_url(cdn_url, true)
 }
 
 /// Tải ảnh bìa SoundCloud (`Track.thumbnail`) về file temp để renderer
@@ -8075,6 +8359,140 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn avatar_bytes_cache_hit_ghi_de_va_gioi_han_entry() {
+        // slow3: cache bytes avatar theo uid — hit không chạm mạng, ghi đè
+        // được, đầy 200 entry thì dọn hết rồi ghi entry mới.
+        let dir = std::env::temp_dir().join(format!(
+            "router-avatar-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        assert_eq!(router.avatar_cache_get("u1", false).await, None);
+        router.avatar_cache_put("u1", vec![1, 2, 3]).await;
+        assert_eq!(
+            router.avatar_cache_get("u1", false).await,
+            Some(vec![1, 2, 3])
+        );
+        router.avatar_cache_put("u1", vec![9]).await;
+        assert_eq!(router.avatar_cache_get("u1", false).await, Some(vec![9]));
+        for i in 0..201 {
+            router.avatar_cache_put(&format!("u{i}"), vec![0]).await;
+        }
+        // Đã đầy 200 entry mới → put thứ 201 dọn hết rồi ghi entry mới
+        // (len về 1): u1 bị xóa khi dọn, chỉ còn entry mới nhất.
+        assert_eq!(router.avatar_cache_get("u1", true).await, None);
+        assert_eq!(
+            router.avatar_cache_get("u200", false).await,
+            Some(vec![0])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rank_exp_for_level_giong_js() {
+        // rank.js: expForLevel = round(100 * level^1.4).
+        assert_eq!(Router::exp_for_level(1), 100);
+        assert_eq!(Router::exp_for_level(2), 264);
+        assert_eq!(Router::exp_for_level(3), 466);
+        assert_eq!(Router::exp_for_level(5), 952);
+        assert_eq!(Router::exp_for_level(10), 2512);
+    }
+
+    #[test]
+    fn rank_gain_giong_js() {
+        // rank.js: gain = min(round(5 + len*0.5), 30) — len tính theo
+        // UTF-16 như String.length; Math.round(6.5) = 7 (làm tròn lên).
+        assert_eq!(Router::rank_gain(3), 7);
+        assert_eq!(Router::rank_gain(10), 10);
+        assert_eq!(Router::rank_gain(50), 30);
+        assert_eq!(Router::rank_gain(100), 30);
+    }
+
+    #[test]
+    fn rank_next_state_chi_len_1_level_moi_tin() {
+        // rank.js chỉ lên 1 level mỗi tin (khối if, không vòng lặp);
+        // EXP dư giữ lại sang level sau.
+        assert_eq!(Router::rank_next_state(1, 95, 6), (2, 1, true));
+        assert_eq!(Router::rank_next_state(1, 50, 6), (1, 56, false));
+        assert_eq!(Router::rank_next_state(2, 260, 6), (3, 2, true));
+        assert_eq!(Router::rank_next_state(1, 0, 30), (1, 30, false));
+    }
+
+    #[test]
+    fn rank_levelup_spec_dung_noi_dung_js() {
+        // rank.js renderVipCard: title "Level up!", subtitle chúc mừng,
+        // rows Level mới (🏆 + ✨ EXP x/y) và Cách lên level.
+        let spec = Router::rank_levelup_spec(2, 5);
+        assert_eq!(spec.get("type").and_then(|v| v.as_str()), Some("vip"));
+        assert_eq!(
+            spec.get("title").and_then(|v| v.as_str()),
+            Some("Level up!")
+        );
+        let subtitle = spec
+            .get("subtitle")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(subtitle.contains("level 2"), "subtitle: {subtitle}");
+        let rows = spec.get("rows").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows.len(), 2);
+        let first = rows[0].get("lines").and_then(|v| v.as_array()).unwrap();
+        let texts: Vec<&str> = first
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("🏆 Level 2")));
+        assert!(texts.iter().any(|t| t.contains("✨ EXP: 5/264")));
+    }
+
+    #[tokio::test]
+    async fn rank_set_raw_thread_keys_ghi_nhieu_key_1_lan() {
+        // Rank ghi rankExp/rankXp (+rankLv khi lên level) trong 1 lần
+        // đọc+ghi; các field ThreadData cũ vẫn còn nguyên.
+        let dir = std::env::temp_dir().join(format!(
+            "router-rank-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        data.event_rank = Some(true);
+        router
+            .thread_store
+            .set_data("t1", &data)
+            .await
+            .expect("ghi ThreadData");
+        router
+            .set_raw_thread_keys(
+                "t1",
+                &[
+                    ("rankExp_123", serde_json::json!(1700000000000i64)),
+                    ("rankLv_123", serde_json::json!(2)),
+                    ("rankXp_123", serde_json::json!(5)),
+                ],
+            )
+            .await
+            .expect("ghi key rank");
+        let raw = router.raw_thread_json("t1").await;
+        assert_eq!(
+            Router::raw_i64(raw.get("rankExp_123")),
+            1700000000000
+        );
+        assert_eq!(Router::raw_i64(raw.get("rankLv_123")), 2);
+        assert_eq!(Router::raw_i64(raw.get("rankXp_123")), 5);
+        assert_eq!(
+            raw.get("event_rank").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn alias_giong_js() {
         // Mỗi alias lấy trực tiếp từ plugins/commands/*/config.aliases.
@@ -8388,8 +8806,8 @@ mod tests {
                 );
                 let bytes = std::fs::read(&file).expect("đọc file thẻ");
                 assert!(
-                    bytes.starts_with(b"\x89PNG"),
-                    "thẻ /ask phải là PNG Canvas"
+                    bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+                    "thẻ /ask phải là JPEG Canvas"
                 );
                 assert!(!bytes.is_empty());
                 let _ = std::fs::remove_file(&file);
@@ -8488,15 +8906,15 @@ mod tests {
             },
         );
         // Một trang nhạc trả về thẻ lưới (Attachment, caption ghi số
-        // trang) — file PNG phải tồn tại và đúng là ảnh PNG.
+        // trang) — file JPEG phải tồn tại và đúng là ảnh JPEG.
         let caption_of = |r: Reply| match r {
             Reply::Attachment { text, file }
             | Reply::AttachmentWithMentions { text, file, .. } => {
                 assert!(file.exists(), "thẻ lưới nhạc chưa ghi file: {}", file.display());
                 let bytes = std::fs::read(&file).expect("đọc file thẻ lưới");
                 assert!(
-                    bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
-                    "thẻ lưới nhạc phải là file PNG, nhận {} byte",
+                    bytes.len() > 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+                    "thẻ lưới nhạc phải là file JPEG, nhận {} byte",
                     bytes.len()
                 );
                 text
@@ -8605,7 +9023,7 @@ mod tests {
     }
 
     /// `/scl` không args và `/scl 320` / `/scl 128` / `/scl -q 320`
-    /// đều trả THẺ usage Canvas (Attachment PNG), không trả text
+    /// đều trả THẺ usage Canvas (Attachment JPEG), không trả text
     /// thuần và không im lặng.
     #[tokio::test]
     async fn scl_khong_args_va_chi_quality_tra_the_usage_canvas() {
@@ -8626,8 +9044,8 @@ mod tests {
                     assert!(file.exists(), "thẻ usage chưa ghi file");
                     let bytes = std::fs::read(&file).expect("đọc file thẻ usage");
                     assert!(
-                        bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
-                        "thẻ usage phải là file PNG"
+                        bytes.len() > 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+                        "thẻ usage phải là file JPEG"
                     );
                     assert!(
                         text.contains("scl <từ khóa>"),
@@ -9731,12 +10149,50 @@ mod tests {
         assert!(!is_stk_not_found_error(""));
     }
 
-    /// Đọc kích thước PNG từ chunk IHDR (không cần crate image).
-    fn png_dims(bytes: &[u8]) -> (u32, u32) {
-        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']), "phải là PNG");
-        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-        (w, h)
+    /// Đọc kích thước JPEG từ marker SOF (không cần thêm crate image).
+    fn jpeg_dims(bytes: &[u8]) -> (u32, u32) {
+        assert!(bytes.starts_with(&[0xFF, 0xD8]), "phải là JPEG");
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD8 || marker == 0xD9 || marker == 0x01
+                || (0xD0..=0xD7).contains(&marker)
+            {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let segment_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if segment_len < 2 || i + segment_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7
+                    | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+            ) {
+                if segment_len < 7 {
+                    break;
+                }
+                let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return (width, height);
+            }
+            i += segment_len;
+        }
+        panic!("JPEG thiếu marker SOF hợp lệ");
     }
 
     fn router_bat_san(dir_name: &str) -> (Router, std::path::PathBuf) {
@@ -9786,7 +10242,7 @@ mod tests {
                 assert_eq!(mentions[0].uid, "u1");
                 assert_eq!(mentions[0].pos, 0);
                 let bytes = std::fs::read(&file).expect("đọc file thẻ");
-                assert_eq!(png_dims(&bytes), (750, 506));
+                assert_eq!(jpeg_dims(&bytes), (750, 506));
             }
             other => panic!("mong AttachmentWithMentions, got {other:?}"),
         }
@@ -9824,7 +10280,7 @@ mod tests {
                 assert!(text.contains("Mục 1: Anime & Biểu Cảm"), "got: {text}");
                 assert!(text.contains("khung #1–#20"));
                 let bytes = std::fs::read(&file).expect("đọc file thẻ");
-                assert_eq!(png_dims(&bytes), (750, 878));
+                assert_eq!(jpeg_dims(&bytes), (750, 878));
             }
             other => panic!("mong Attachment chi tiết mục, got {other:?}"),
         }
@@ -10242,5 +10698,22 @@ mod tests {
         assert!(!mentions_within_first_line("@An\nChào bạn!", &m2));
         // Không có mention nào → chèn được (không span nào để lệch).
         assert!(mentions_within_first_line("@An\nChào bạn!", &[]));
+    }
+}
+
+
+#[cfg(test)]
+mod stk_cache_temp_path_tests {
+    use super::unique_stk_cache_temp_path;
+    use std::path::Path;
+
+    #[test]
+    fn concurrent_stk_writers_get_distinct_temp_paths() {
+        let dir = Path::new("data/discord_decor");
+        let first = unique_stk_cache_temp_path(dir, "frame-42.png");
+        let second = unique_stk_cache_temp_path(dir, "frame-42.png");
+        assert_ne!(first, second);
+        assert!(first.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
+        assert!(second.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
     }
 }

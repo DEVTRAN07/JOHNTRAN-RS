@@ -1,66 +1,19 @@
-//! Lệnh sự kiện: delmsg + autokick — port từ plugins/commands/delmsg.js
-//! (190 dòng) và plugins/commands/autokick.js (203 dòng) sang hàm Rust
-//! in-process.
+//! Lệnh và policy sự kiện nhóm: delmsg + autokick.
 //!
-//! Chỉ phần LỆNH (run). Không port `autokick.handleEvent` (pipeline xử lý
-//! tin nhắn đến: cảnh cáo/kick khi vi phạm) và không port anti enforcement
-//! (handleAntiEvent) — phase sau, khi pipeline event xong. File này chỉ
-//! cung cấp helper thuần + bước ([`EventStep`]) để pipeline dùng sau.
+//! Tích hợp runtime hiện tại:
+//!   - /delmsg tra tin gần đây qua message-cache query, xác minh quyền quản
+//!     trị nhóm khi cần, sau đó dùng delete_message cho tin thành viên và
+//!     undo_message cho tin do bot gửi.
+//!   - /autokick lưu cấu hình trong record JSON của nhóm. Listener chạy
+//!     autokick_event_action trên tin đến, bỏ qua bot/admin/QTV hợp lệ,
+//!     cảnh cáo theo số lần vi phạm và kick khi đạt ngưỡng cấu hình.
+//!   - Cache, xóa tin, cảnh cáo và kick được thực thi ở router/listener;
+//!     các hàm trong module này giữ logic quyết định và nội dung phản hồi.
 //!
-//! Thiết kế (theo mẫu admin.rs `AdminStep` / autocmds.rs `AutoStep`):
-//! hàm thuần, KHÔNG gọi trực tiếp Zalo API / store / config. Trả về
-//! [`EventStep`] — bước tiếp theo router (router, nơi duy nhất chạm
-//! API/store) phải thực hiện rồi gửi trả lời. Mọi câu trả lời giữ nguyên
-//! từng chữ như bản JS. Lưu ý: JS delmsg dùng `reply.success/error/warn`
-//! (core/message.js) — các hàm đó chỉ bọc text trong khung style của Zalo
-//! (bold/màu), KHÔNG thêm/bớt chữ nào, nên text ở đây là đúng nội dung
-//! `msg` gốc; router áp style khi gửi.
-//!
-//! ── Tích hợp router (đọc kỹ, 5 việc) ──────────────────────────────────
-//! 1. Đăng ký lệnh: delmsg (role 0, cooldown 3s, usage "delmsg <N> [@tag]"),
-//!    autokick (alias kick/tucam, role 1, cooldown 2s, usage
-//!    "autokick [on|off|add|del|list]"). Router enforce role/cooldown
-//!    trước; delmsg tự kiểm tra quyền admin (bot admin HOẶC QTV nhóm)
-//!    trong lệnh như JS.
-//! 2. delmsg — bước [`EventStep::CheckDelmsgGroupAdmin`]: router gọi
-//!    `ZaloBot::get_group_info` (đã có) rồi gọi tiếp
-//!    [`delmsg_on_group_admin`] với `Some(&value)` (lỗi API → `None`).
-//!    Bước [`EventStep::DeleteRecentMessages`]: router tra cứu tin gần
-//!    đây rồi xóa từng tin, đếm, format bằng [`delmsg_result_text`]
-//!    (không tìm thấy tin → [`delmsg_cache_empty_text`]).
-//!    ⚠️ NGUỒN CACHE CHƯA CÓ SẴN: worker cache (stdin/stdout JSON) chỉ
-//!    có op batch/upsert/delete/flush/stats — KHÔNG có op truy vấn.
-//!    Router muốn tra tin phải (a) thêm op query cho worker, hoặc
-//!    (b) đọc file snapshot mà worker flush ra, hoặc (c) tự giữ mirror
-//!    tin gần đây trong listen loop (nó đã thấy mọi tin nhắn). Lọc tin
-//!    bằng [`get_recent_messages`] (nhận `&[Value]` từ nguồn nào cũng
-//!    được); thống kê cache-miss bằng [`get_cache_miss_summary`].
-//! 3. delmsg — XÓA TIN: zalo CHƯA có wrapper `delete_message`
-//!    (upstream zalo-rs đã có `ZaloApi::delete_message(dest, only_me)`
-//!    với `DeleteMessageDestination { data: { cli_msg_id, msg_id,
-//!    uid_from }, thread_id, thread_type }`; JS gọi với only_me=false
-//!    = xóa cho mọi người). Cần worker zalo thêm wrapper mỏng như
-//!    `add_user_to_group` đã làm.
-//! 4. autokick — bước [`EventStep::LoadAutoKickConfig`]: router đọc JSON
-//!    thô của thread, trích `auto_kick` bằng
-//!    [`AutoKickConfig::from_thread_json`], rồi gọi
-//!    [`autokick_on_config`]. Bước
-//!    [`EventStep::SetAutoKickConfigThenReply`]: router ghi config vào
-//!    record thread dưới key `"auto_kick"` (ghi ở mức JSON —
-//!    `ThreadData` trong store CHƯA có field `auto_kick`, giống
-//!    pattern `AutoStep::SetThreadFlag` của autocmds.rs) rồi gửi text.
-//! 5. autokick event (listen.rs): mỗi tin nhắn nhóm → khớp từ cấm trước
-//!    rồi mới bỏ qua tin của bot, admin/support bot, QTV nhóm (xác minh
-//!    qua getGroupInfo đã cache, chỉ gọi SAU khi tin khớp từ cấm như JS;
-//!    xem [`autokick_exempt`]) → [`autokick_event_action`] quyết định
-//!    Warn/Kick → listen.rs warn/kick trực tiếp. Kick dùng wrapper zalo
-//!    `remove_user_from_group` (response `error_members` giống
-//!    `add_user_to_group`). Vi phạm: cảnh cáo 1–3, lần thứ 4 kick; kick
-//!    thành công thì xóa vi phạm của uid, kick lỗi thì giữ 3 lần và gửi
-//!    [`autokick_kick_failed_text`]. Toàn bộ đoạn đổi violations + kick
-//!    chạy tuần tự theo thread (khóa riêng từng nhóm trong listen.rs,
-//!    tương đương `runThreadQueue` của JS).
-
+//! Các planner trả về EventStep để tầng tích hợp thực hiện API/store.
+//! Những key nhóm chưa có field typed trong ThreadData được giữ nhờ store
+//! merge JSON thô, vì vậy không mất khi cập nhật các field đã biết.
+//! Câu chữ phản hồi được giữ tương thích với bản JS gốc.
 use crate::{CmdCtx, Mention};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

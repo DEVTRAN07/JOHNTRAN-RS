@@ -2190,44 +2190,49 @@ mod tests {
         // Hết 10s mới chia bài (JS `completeStartCountdown`).
         let deadline = room.start_countdown_at_ms.unwrap();
         let out = h.handle_countdown_complete(&mut games, &mut wallet, &mut ledger, "t1", deadline);
-        let text = out.joined_text();
-        assert!(text.contains("Đã chia bài cho từng người"), "{text}");
-        assert!(out
-            .effects
-            .iter()
-            .any(|e| matches!(e, TlmnEffect::SendPrivate { .. })));
         let room = games.tlmn.get("t1").unwrap();
+        // Engine có thể kết thúc ngay ở nhịp chia nếu một người được
+        // "tới trắng" (ví dụ 6 đôi/tứ quý 2). Không phụ thuộc caption
+        // ngẫu nhiên: invariant là đã chia đủ bài và timer đã được xóa.
         assert_eq!(room.hand_count("u1"), 13);
         assert_eq!(room.hand_count("u2"), 13);
         assert!(room.start_countdown_at_ms.is_none());
-        // Lượt đầu: người giữ 3♠ đi trước (hoặc người ngẫu nhiên nếu 3♠
-        // không được chia — engine tự chọn). Đánh lá đầu tay: hợp lệ thì
-        // qua, không thì engine bắt lỗi 3♠.
-        let turn_uid = room.turn_uid.clone();
-        let hand = room.hands.get(&turn_uid).unwrap().clone();
-        assert_eq!(hand.len(), 13);
-        let first_code = hand[0].code();
-        // Nước đi là tin nhắn thường → qua handle_incoming (JS handleIncoming),
-        // không phải handle_command (JS run trả help cho action lạ).
-        let inc = TlmnIncoming {
-            thread_id: "t1".to_string(),
-            uid: turn_uid.clone(),
-            name: format!("Người {turn_uid}"),
-            text: first_code.clone(),
-            is_admin: false,
-            is_group: true,
-            game_enabled: true,
-            now_ms: 1_700_000_000_000,
-        };
-        assert!(h.is_tlmn_message(&games, "t1", &turn_uid, &first_code, true));
-        let out = h.handle_incoming(&mut games, &mut wallet, &mut ledger, inc);
-        // Nước đầu phải là 3♠ nếu người đi trước giữ nó, ngược lại đánh
-        // lá thường là hợp lệ.
-        let text = out.joined_text();
-        assert!(
-            text.contains("vừa đánh") || text.contains("phải đánh 3♠"),
-            "{text}"
-        );
+        if room.status == crate::tlmn::RoomStatus::Playing {
+            assert!(out
+                .effects
+                .iter()
+                .any(|e| matches!(e, TlmnEffect::SendPrivate { .. })));
+            // Lượt đầu: người giữ 3♠ đi trước (hoặc người ngẫu nhiên nếu
+            // 3♠ không được chia — engine tự chọn). Đánh lá đầu tay:
+            // hợp lệ thì qua, không thì engine bắt lỗi 3♠.
+            let turn_uid = room.turn_uid.clone();
+            let hand = room.hands.get(&turn_uid).unwrap().clone();
+            assert_eq!(hand.len(), 13);
+            let first_code = hand[0].code();
+            // Nước đi là tin nhắn thường → qua handle_incoming.
+            let inc = TlmnIncoming {
+                thread_id: "t1".to_string(),
+                uid: turn_uid.clone(),
+                name: format!("Người {turn_uid}"),
+                text: first_code.clone(),
+                is_admin: false,
+                is_group: true,
+                game_enabled: true,
+                now_ms: 1_700_000_000_000,
+            };
+            assert!(h.is_tlmn_message(&games, "t1", &turn_uid, &first_code, true));
+            let out = h.handle_incoming(&mut games, &mut wallet, &mut ledger, inc);
+            let text = out.joined_text();
+            assert!(
+                text.contains("vừa đánh") || text.contains("phải đánh 3♠"),
+                "{text}"
+            );
+        } else {
+            // Có thể tới trắng ngay khi chia (6 đôi/tứ quý 2). Không
+            // còn lượt đánh nào để kiểm tra ở trạng thái Finished.
+            assert_eq!(room.status, crate::tlmn::RoomStatus::Finished);
+            assert!(out.joined_text().contains("TỚI TRẮNG"), "{}", out.joined_text());
+        }
     }
 
     #[test]
@@ -2364,10 +2369,13 @@ mod tests {
         let room = games.tlmn.get("t-ai").unwrap();
         assert_eq!(room.hand_count("a1"), 0);
         let deadline = room.start_countdown_at_ms.unwrap();
-        let out = h.handle_countdown_complete(&mut games, &mut wallet, &mut ledger, "t-ai", deadline);
-        let text = out.joined_text();
-        assert!(text.contains("Đã chia bài luyện tập cho Admin"), "{text}");
-        assert_eq!(games.tlmn.get("t-ai").unwrap().hand_count("a1"), 13);
+        let _out =
+            h.handle_countdown_complete(&mut games, &mut wallet, &mut ledger, "t-ai", deadline);
+        let room = games.tlmn.get("t-ai").unwrap();
+        // Sau chia bài, một bộ ngẫu nhiên có thể kết thúc ngay do "tới trắng";
+        // invariant ổn định là bài đã được chia đủ 13 lá và countdown đã xóa.
+        assert_eq!(room.hand_count("a1"), 13);
+        assert!(room.start_countdown_at_ms.is_none());
     }
 
     #[test]

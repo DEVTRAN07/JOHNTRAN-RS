@@ -16,8 +16,10 @@
 //!     (core/mediaCache.js); bản Rust dùng `media::cache` — cache
 //!     trên đĩa theo SHA-256 của URL, TTL 24h, tối đa 500MB. Video lấy
 //!     từ cache thì caption là "(cache)" như JS, còn "(mới)" khi tải mới.
-//!   - Không qua jobQueue (`enqueue` download/media) — gọi HTTP trực tiếp;
-//!     giới hạn song song là việc của router/listen sau này.
+//!   - HTTP download chạy async trong handler; listener áp dụng queue
+//!     theo nhóm và giới hạn toàn cục 64 handler để không tạo vô hạn tác vụ.
+//!     Không có lane media riêng nên lệnh tải nặng vẫn chiếm một slot
+//!     handler tới khi hoàn tất hoặc timeout.
 //!   - JS `String.slice(0, 60)` / `.slice(0, 180)` cắt theo đơn vị UTF-16;
 //!     bản Rust cắt theo ký tự (char) — an toàn hơn với emoji, nội dung
 //!     gần như giống hệt.
@@ -26,12 +28,11 @@
 //!   - JS không giới hạn dung lượng tải về cho lệnh này (chỉ timeout) nên
 //!     bản Rust cũng không đặt giới hạn dung lượng.
 //!
-//! Router nối dây: `run_tiktok(&http, &args, &config.services.tiktok_api_url)`
-//! (chuỗi rỗng = dùng endpoint mặc định). Kết quả `Media` cần gửi NHIỀU
-//! file trong 1 tin (JS gửi video + nhạc chung 1 tin) — `Reply` hiện chỉ
-//! có 1 file, router cần thêm biến thể gửi nhiều file (xem báo cáo).
-//! File tạm sống trong `temp_dir` trả về — router xóa cả thư mục sau khi
-//! gửi xong (như khối `finally` của JS); lỗi giữa chừng thì hàm này tự dọn.
+//! Router nối dây trực tiếp qua `commands::tiktok::run_tiktok`.
+//! Kết quả `Media` được map sang `Reply::Attachments`; listener gửi
+//! lần lượt video và nhạc gốc vì API Zalo-RS nhận một file mỗi lần gửi.
+//! Các file được hẹn dọn sau khoảng upload an toàn; lỗi giữa chừng thì
+//! hàm tải tự dọn thư mục tạm.
 
 use media::cache::{default_cache, MediaCache};
 use serde_json::Value;

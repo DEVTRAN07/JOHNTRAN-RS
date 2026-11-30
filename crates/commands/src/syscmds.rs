@@ -861,6 +861,8 @@ pub struct StatsSnapshot {
     pub api_calls: Vec<CmdLatency>,
     pub first_response_start_by_command: Vec<CmdLatency>,
     pub first_response_by_command: Vec<CmdLatency>,
+    /// Thời gian nhận tin → gửi xong kết quả cuối (không tính ACK trung gian).
+    pub final_response_by_command: Vec<CmdLatency>,
     pub sdk_phases: Vec<CmdLatency>,
     pub event_loop: Option<EventLoopStat>,
     pub uptime_minutes: u64,
@@ -983,8 +985,10 @@ pub fn build_stats_text(s: &StatsSnapshot) -> String {
         &s.first_response_start_by_command,
         "Chưa đủ mẫu",
     ));
-    lines.push("📨 LỆNH → ZALO GỬI XONG (P95)".to_string());
+    lines.push("📨 PHẢN HỒI ĐẦU TIÊN (ACK HOẶC KẾT QUẢ) (P95)".to_string());
     lines.extend(latency_lines(&s.first_response_by_command, "Chưa đủ mẫu"));
+    lines.push("✅ KẾT QUẢ CUỐI ĐÃ GỬI XONG (P95)".to_string());
+    lines.extend(latency_lines(&s.final_response_by_command, "Chưa đủ mẫu"));
     lines.push("🔬 CÁC GIAI ĐOẠN SDK ZALO (P95)".to_string());
     lines.extend(latency_lines(&s.sdk_phases, "Chưa đủ mẫu"));
     lines.push("🧠 EVENT LOOP".to_string());
@@ -1050,6 +1054,7 @@ pub fn stats_spec(s: &StatsSnapshot) -> Value {
         "messageDeliveryAge": latency_json(&s.message_delivery_age),
         "firstResponseStartByCommand": cmd_latency_json(&s.first_response_start_by_command),
         "firstResponseByCommand": cmd_latency_json(&s.first_response_by_command),
+        "finalResponseByCommand": cmd_latency_json(&s.final_response_by_command),
         "sdkPhases": cmd_latency_json(&s.sdk_phases),
         "listenerStages": cmd_latency_json(&s.listener_stages),
         "apiCalls": cmd_latency_json(&s.api_calls),
@@ -1421,29 +1426,18 @@ pub struct JobsSnapshot {
     pub uptime_minutes: u64,
 }
 
-/// Dựng `JobsSnapshot` với số liệu thật hiện có trong Rust.
+/// Dựng `JobsSnapshot` khi gọi trực tiếp ngoài router.
 ///
-/// - RAM thật: `read_process_memory_mb` (`/proc/self/status` — RSS +
-///   VmData làm số gần nhất cho heap V8 của JS, xem hàm đó).
-/// - Lane/worker/cache/media: Rust CHƯA có job-queue/worker-pool tương
-///   đương JS (`core/jobQueue.stats()`, `workerPool.stats()`) nên để
-///   trống — thẻ/text in đúng các dòng "Chưa có tác vụ nào..." như JS
-///   khi queue trống. Dùng `build_jobs_snapshot_with` khi nguồn có.
-///
-/// Nguồn thật Wave 2 có thể điền qua `build_jobs_snapshot_with`:
-/// - Cache tin nhắn: `cache::MessageCacheClient::stats()` cho
-///   `CacheStat { name: "message-cache", size: entries, max: 0,
-///   hit_rate: "" }` (worker message-cache không có max/hit-rate —
-///   để `max` 0 và `hit_rate` "" thì text in "0 entries · hit 0%",
-///   ghi rõ ở đó nếu cần).
-/// - Media: `media::cache::MediaCache::total_bytes()` chỉ có tổng số
-///   byte, KHÔNG có số file — `media.local_files` vẫn 0 cho tới khi
-///   `MediaCache` có API đếm file; đừng bịa số file từ byte.
-/// - Lane "listen" (số worker nhóm đang chạy): `serve()` trong listen.rs
-///   giữ map worker theo nhóm — Wave 2 có thể đưa `workers.len()` làm
-///   `LaneStat { active, concurrency: active, ..Default::default() }`;
-///   hàng đợi của worker là `mpsc::unbounded_channel` nên không đọc
-///   được độ dài chờ từ phía sender — đừng bịa `pending`.
+/// - RAM: đọc từ `/proc/self/status` (RSS + VmData; VmData không phải
+///   heap allocator chính xác như V8, chỉ là số gần đúng).
+/// - Router cung cấp lane `listener` bằng atomic counters từ listen.rs:
+///   số handler đang giữ slot, số job đang chờ trong bounded queues và
+///   số worker nhóm còn sống. Queue capacity tối đa tính từ số worker
+///   nhóm hiện có × (128 command + 64 plain/game).
+/// - Các counters không lưu nhãn từng job, thời gian chờ/chạy trung bình,
+///   lỗi/retry theo lane; những trường đó giữ 0/empty, không suy diễn.
+/// - Cache message lấy từ Metrics snapshot. Worker cache không đo hit/miss;
+///   media cache chưa có số file/upload nên MediaCacheStat vẫn mặc định.
 pub fn build_jobs_snapshot(uptime_minutes: u64) -> JobsSnapshot {
     build_jobs_snapshot_with(
         uptime_minutes,
@@ -1493,10 +1487,17 @@ pub fn build_jobs_snapshot_with(
 
 /// Một lane dạng text — port y hệt `formatLane` trong `jobs.js`.
 pub fn format_lane(name: &str, lane: &LaneStat) -> String {
+    // Queue lane có max_pending riêng; worker/handler lane dùng concurrency.
+    // Ưu tiên capacity hàng chờ để /jobs không hiện "tối đa 0" cho queue.
+    let limit = if lane.max_pending > 0 {
+        lane.max_pending
+    } else {
+        lane.concurrency
+    };
     let mut lines = vec![
         format!(
             "• {}: {} chạy / {} chờ (tối đa {})",
-            name, lane.active, lane.pending, lane.concurrency
+            name, lane.active, lane.pending, limit
         ),
         format!(
             "  Hoàn tất {} · lỗi {} · retry {} · từ chối {}",
@@ -2570,6 +2571,11 @@ mod tests {
                 last_ms: Some(25.0),
                 count: Some(12),
             }),
+            final_response_by_command: vec![CmdLatency {
+                command: "scl".to_string(),
+                p95_ms: 1_800.0,
+                avg_ms: 1_200.0,
+            }],
             uptime_minutes: 42,
             ..Default::default()
         };
@@ -2582,10 +2588,16 @@ mod tests {
         assert_eq!(spec["topCommands"][0][0].as_str(), Some("menu"));
         assert_eq!(spec["topCommands"][0][1].as_u64(), Some(5));
         assert_eq!(spec["latency"]["p95Ms"].as_f64(), Some(90.0));
+        assert_eq!(
+            spec["finalResponseByCommand"][0]["p95Ms"].as_f64(),
+            Some(1_800.0)
+        );
         assert_eq!(spec["uptime"].as_str(), Some("42 phút"));
         let text = build_stats_text(&snap);
         assert!(text.contains("1. menu: 5 lần"));
         assert!(text.contains("Nhạc: 3 tìm kiếm / 2 tải"));
+        assert!(text.contains("KẾT QUẢ CUỐI ĐÃ GỬI XONG"));
+        assert!(text.contains("scl: P95 1800 ms"));
         assert!(!text.contains("Chưa có dữ liệu"));
     }
 
@@ -2652,6 +2664,25 @@ mod tests {
         assert_eq!(snap2.caches[0].name, "message-cache");
         let text = build_jobs_text(&snap2);
         assert!(text.contains("music: 2 chạy / 3 chờ (tối đa 5)"));
+    }
+
+    #[test]
+    fn jobs_lane_hien_dung_capacity_queue_thay_vi_concurrency() {
+        let lane = LaneStat {
+            pending: 4,
+            concurrency: 0,
+            max_pending: 192,
+            ..Default::default()
+        };
+        assert!(format_lane("command", &lane).contains("0 chạy / 4 chờ (tối đa 192)"));
+
+        let handler = LaneStat {
+            active: 3,
+            concurrency: 64,
+            max_pending: 0,
+            ..Default::default()
+        };
+        assert!(format_lane("handler-slots", &handler).contains("3 chạy / 0 chờ (tối đa 64)"));
     }
 
     #[test]

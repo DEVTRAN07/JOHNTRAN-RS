@@ -19,28 +19,19 @@
 //! trả lời. Mọi câu trả lời giữ nguyên từng chữ như bản JS (reply.error /
 //! info / success của JS chỉ bọc khung style, không đổi nội dung text).
 //!
-//! Role: cả 5 lệnh đều role 2 (admin bot) theo config JS. Router PHẢI kiểm
-//! tra admin trước khi gọi các hàm này (như JS handleCommand làm).
+//! Router kiểm tra quyền theo từng mục trong COMMAND_REGISTRY và các
+//! điều kiện riêng của lệnh; không áp một role chung cho toàn bộ AdminStep.
 //!
-//! Việc còn kẹt, cần worker khác làm (không bịa API):
-//!   1. zalo chưa có wrapper `add_user_to_group` / `get_all_groups` —
-//!      API gốc upstream ĐÃ CÓ và đã kiểm chứng trong cargo checkout:
-//!      `ZaloApi::add_user_to_group(member_ids, group_id)`
-//!      (zalo-rs src/api/add_user_to_group.rs, mod.rs:434) và
-//!      `ZaloApi::get_all_groups()` (mod.rs:609). Chỉ cần thêm wrapper
-//!      `ZaloBot::add_user_to_group` / `ZaloBot::get_all_groups`.
-//!   2. `ThreadData` (store) chưa có cờ `bot_enabled` — lệnh /bot on|off
-//!      không persist được cho đến khi store worker thêm field
-//!      `pub bot_enabled: Option<bool>` (mặc định OFF như JS).
-//!   3. `reloadconfig` muốn có tác dụng thật thì config trong Router phải
-//!      đổi được lúc chạy (hiện `Router.config` là field thường) —
-//!      router worker cần đường swap config (vd Arc<RwLock<Config>>).
-//!   4. `update` KHÔNG tự git pull trong bot như mô tả tóm tắt: JS thật gửi
-//!      yêu cầu qua tiến trình giám sát (file data/update-request.json
-//!      {id, botName, threadId, threadType, createdAt}) rồi thoát code 3,
-//!      giám sát mới git pull + restart + báo kết quả. Chưa có giám sát
-//!      Rust nên khi chạy trực tiếp, lệnh trả đúng lỗi JS
-//!      "Không tìm thấy tiến trình giám sát...".
+//! Tích hợp runtime hiện tại:
+//!   - adduser: router tra UID từ số điện thoại khi cần, rồi gọi wrapper
+//!     ZaloBot để thêm thành viên vào nhóm.
+//!   - bot: ThreadData.bot_enabled được lưu bền; nhóm mới mặc định OFF.
+//!     /bot status lấy danh sách nhóm và dựng thẻ trạng thái qua Canvas.
+//!   - reloadconfig: router đọc file, xác thực file đọc được rồi thay
+//!     config_override đang có hiệu lực cho dispatch.
+//!   - update: router ghi data/update-request.json và thoát mã 3 để
+//!     john-tran-supervisor cập nhật/restart. Chạy binary bot trực tiếp
+//!     không có supervisor thì /update trả hướng dẫn thay vì tự git pull.
 
 use store::ThreadData;
 use serde_json::{json, Value};

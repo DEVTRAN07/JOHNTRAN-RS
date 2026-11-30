@@ -51,8 +51,6 @@ pub const WEBP_QUALITY: u8 = 45;
 pub const MAX_DECOR_FRAMES: usize = 45;
 /// Số khung tối đa trong cache frame (Python `MAX_CACHE_ENTRIES`).
 pub const MAX_DECOR_CACHE: usize = 50;
-/// Hậu tố watermark Python gắn vào URL sticker sau upload.
-pub const STK_WATERMARK: &str = "?Concubiếtbay.concubằngsắt";
 
 /// Ảnh sticker đã ghép xong, sẵn sàng upload.
 #[derive(Debug, Clone)]

@@ -1,58 +1,22 @@
-//! Nhóm lệnh tự động / spam — port từ plugins/commands/*.js sang hàm Rust
-//! in-process (không spawn binary mỗi lệnh).
+//! Nhóm lệnh tự động / spam — planner Rust cho AutoStep, router thực thi
+//! các hiệu ứng Zalo, store và job nền.
 //!
-//! Đã port xong (logic thuần, chỉ dùng std + serde_json + reqwest + rand):
-//!   - spam        (alias sp, chui, tag)     — plugins/commands/spam.js
-//!   - spamsticker (alias sst, sticker)      — plugins/commands/spamsticker.js
-//!   - stk                                   — plugins/commands/stk.js
-//!                                              → core/stk/command.js
-//!   - autodown    (alias autodl)            — plugins/commands/autodown.js
-//!                                              (chỉ phần lệnh `run`)
-//!   - autosend                              — plugins/commands/autosend.js
-//!                                              (chỉ phần lệnh `run`)
+//! Tích hợp runtime hiện tại:
+//!   - spam / spamsticker: Router giữ một job cho mỗi nhóm, có thể dừng bằng
+//!     off; gửi tag qua send_message_with_mentions và sticker qua
+//!     ZaloBot::send_sticker. Kho sticker dùng TTL 30 phút.
+//!   - stk: Router tải nguồn, ghép avatar + decoration, cache preview/frame,
+//!     render bảng danh mục bằng Canvas và gửi custom sticker qua ZaloBot.
+//!   - autodown: cờ nhóm được lưu trong record JSON; listener gọi
+//!     autodown_handle_event_concurrent khi tin nhắn khớp pipeline tải media.
+//!   - autosend: trạng thái/giờ gửi được lưu trong record nhóm; listener có
+//!     ticker 60 giây gọi Router::run_autosend_tick.
+//!   - delmsg / autokick nằm ở eventcmds.rs và listener; game nằm ở fun.rs.
 //!
-//! Không port đợt này (ghi rõ trong báo cáo cho main chat):
-//!   - delmsg / autokick — cần pipeline event message/undo/group_event
-//!     (phase sau, như đã định).
-//!   - noitu / sam / tlmn — worker game đang làm.
-//!   - `autodown.handleEvent` (pipeline tự tải media khi có link) và
-//!     `autosend.onLoad` (tick gửi 1 tin/giờ) — cần pipeline event +
-//!     scheduler, phase sau. File này chỉ port phần LỆNH (on/off/status/
-//!     test) và giữ nguyên toàn bộ câu trả lời + bảng tin nhắn theo giờ.
-//!
-//! Thiết kế (theo mẫu đã có trong crate — admin.rs `AdminStep`,
-//! music.rs hàm thuần — chứ KHÔNG theo `CmdCtx`/`CmdReply` trong lib.rs,
-//! vì `CmdReply` chỉ có Text/Attachment/None, không biểu diễn được:
-//! job spam chạy nền theo thời gian, bước build kho sticker rồi mới chạy,
-//! bước ghi cờ vào ThreadData, hay bước xử lý stk qua service Discord).
-//! Các hàm ở đây là logic thuần, KHÔNG gọi trực tiếp Zalo API / store /
-//! config. Chúng trả về [`AutoStep`] — bước tiếp theo mà router (router,
-//! nơi duy nhất chạm API/store/config) phải thực hiện rồi gửi trả lời.
-//! Mọi câu trả lời giữ nguyên từng chữ như bản JS.
-//!
-//! Việc còn kẹt, cần worker khác làm (không bịa API):
-//!   1. zalo chưa có wrapper `send_sticker` (spamsticker gọi
-//!      `api.sendSticker({id, cateId, type})`) và chưa có cách gửi kèm
-//!      mention (spam build text kèm mentions pos/uid/len; hiện
-//!      `ZaloBot::send_message` chỉ nhận text thuần) — cần wrapper mới
-//!      (upstream `send_message_options` đã có `mention_info`).
-//!   2. zalo chưa có wrapper `get_sticker_category_detail` (kho
-//!      sticker của spamsticker gọi `api.getStickerCategoryDetail(cateId)`).
-//!   3. `ThreadData` (store) chưa có cờ `autodown` (JS lưu object
-//!      `{enabled: bool}` hoặc `true`), `auto_send: bool`,
-//!      `auto_send_hour: String` — lệnh autodown/autosend trả về bước
-//!      [`AutoStep::SetThreadFlag`] / [`AutoStep::SetAutosendThenReply`]
-//!      để router/store áp dụng khi field đã có.
-//!   4. Lệnh stk: bước [`AutoStep::ProcessStk`] cần service xử lý Discord
-//!      decoration (tải khung từ GitHub raw, ghép avatar + khung, gửi
-//!      custom sticker qua `api.sendCustomStickerUrl`) — tức là port
-//!      core/stkDiscordService.js (1135 dòng, dùng canvas) sang Rust,
-//!      chưa có worker nào làm.
-//!   5. Router cần bộ chạy serial job (tương đương core/serialJob.js:
-//!      1 job/thread, `times=0` = không giới hạn, dừng bằng off, đếm
-//!      `count`, gửi text hoàn thành/lỗi khi job kết thúc) + kho sticker
-//!      có TTL 30 phút cho spamsticker.
-
+//! Các planner trong file này không gọi trực tiếp Zalo API hoặc store.
+//! Chúng trả về AutoStep để router thực hiện side effect và tạo Reply.
+//! Những key nhóm chưa có field typed trong ThreadData được giữ qua cơ chế
+//! merge JSON của store, không bị xóa khi cập nhật các field đã biết.
 use crate::getdis;
 use crate::Mention;
 use rand::seq::SliceRandom;

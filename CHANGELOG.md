@@ -2,6 +2,23 @@
 
 ## [Chưa phát hành] — Dọn dẹp repo, bỏ tiền tố `jt-`, viết lại tài liệu
 
+### Runtime & performance — 2026-11-28
+- Làm ấm SoundCloud client_id sau khi đăng nhập để truy vấn đầu tiên không
+  phải chờ dò client_id (commit `f02a2b9`).
+- Cô lập file tạm khi nhiều tác vụ STK cùng tạo preview/khung bằng PID +
+  bộ đếm nguyên tử; bổ sung regression test cho đường dẫn file tạm trùng.
+- Xóa bộ dispatch binary cũ khỏi router: 10 lệnh media từng chạy riêng đã
+  được nối trực tiếp vào handler Rust; giữ các binary tiện ích độc lập.
+- Đồng bộ README và ghi chú crate theo trạng thái thật: 73 lệnh registry,
+  14 workspace members, queue/ACK listener, Anti, AutoSend, media và delmsg.
+- Nối `/jobs` với atomic telemetry của listener: slot đang bận, pending
+  tách riêng giữa command queue và plain/game FIFO, số worker nhóm; thẻ
+  hiển thị capacity đúng theo từng queue. Bổ sung regression tests cho
+  counter và cách định dạng capacity; nhãn/timing từng job vẫn chưa có.
+- Xóa task ACK phụ 550 ms không được hủy sau khi final reply đã gửi;
+  giữ một đường ACK race ở mốc 250 ms để tránh tin tiến độ trùng và API call thừa.
+- ACK sớm không đồng nghĩa tác vụ media/AI hoàn tất dưới 1 giây.
+
 ### Removed
 - Xóa 701 file không dùng nữa: `app/` (TypeScript), `core/` (catalog STK
   đã nhúng vào code), `plugins/`, `src/` (200 ảnh khung STK ~203 MB, tải

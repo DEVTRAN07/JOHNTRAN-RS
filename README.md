@@ -1,11 +1,11 @@
 # JOHNTRAN — Bot Zalo bằng Rust
 
-Bot chat cho Zalo. Viết hoàn toàn bằng Rust, không còn code JavaScript.
-Người dùng nhắn lệnh trong nhóm Zalo, bot trả lời ngay.
+Bot chat Zalo; runtime, listener, router và command handlers chạy bằng Rust, không cần Node.js.
+Người dùng nhắn lệnh trong nhóm Zalo; listener dùng hàng đợi có giới hạn và ACK sớm cho lệnh còn xử lý.
 
-- **69 lệnh**, chia 10 nhóm. Gõ `/menu` trong nhóm để xem đủ.
+- **73 lệnh** được đăng ký trong `COMMAND_REGISTRY`; gõ `/menu` trong nhóm để xem.
 - **Phiên bản bot: 4.0.0.** Tiền tố lệnh mặc định là `/`.
-- **Mục tiêu tốc độ:** mọi lệnh trả lời dưới 1 giây.
+- **Mục tiêu tốc độ:** lệnh nhẹ hướng đến phản hồi đầu tiên dưới 1 giây. Lệnh tải media, gọi AI hoặc chờ Zalo có thể mất lâu hơn; bot gửi ACK sớm khi handler chưa hoàn tất.
 
 ## Chạy bot trong 5 phút (máy Mac)
 
@@ -15,7 +15,7 @@ Cần có trước: Rust (cài bằng `rustup`), `ffmpeg`, Xcode Command Line To
 git clone https://github.com/DEVTRAN07/JOHNTRAN-RS.git
 cd JOHNTRAN-RS
 brew install ffmpeg
-cargo build --release -p john-tran -p cache
+cargo build --release -p john-tran -p john-tran-supervisor -p cache
 ../johntran-target/release/john-tran
 ```
 
@@ -49,29 +49,30 @@ Zalo gửi tin nhắn đến → Bot nhận tin → Hiểu lệnh → Chạy l�
 Quyền có 3 mức: `0` là mọi người, `1` là hỗ trợ bot, `2` là quản trị bot.
 Đổi quyền trong `config.toml` (`admin_bot`, `support_bot`).
 
-## 64 lệnh theo nhóm
+## 73 lệnh theo nhóm
 
-| Nhóm | Số lệnh | Làm gì |
-|---|---|---|
-| Info | 2 | `id`, `infofb` — xem ID người/nhóm, thông tin Facebook |
-| Utility | 6 | `card`, `getavt`, `getlink`, `getvd`, `getvoice`, `tiktok` — lấy ảnh, link, video |
-| Music | 2 | `scl`, `lyric` — tìm nhạc SoundCloud, xem lời bài hát |
-| Game | 4 | `caro`, `noitu`, `sam`, `tlmn` — cờ caro, nối từ, sâm lốc, tiến lên |
-| Tools | 4 | `autodown`, `autosend`, `stk`, `topchat` — tự tải media, gửi tin định kỳ, ghép khung sticker |
-| Anti | 24 | `anti` + 22 công tắc (`antilink`, `antispam`, `antirecall`...) — chặn link, spam, thu hồi tin |
-| Group | 3 | `adduser`, `delmsg`, `welcome` — thêm người, xóa tin, chào thành viên mới |
-| Admin | 9 | `adc`, `admin`, `reloadconfig`, `restart`, `spam`, `spamsticker`, `theme`, `update`... — chỉ quản trị bot |
-| Bot | 6 | `bot`, `command`, `events`, `jobs`, `stats`, `status` — bật/tắt bot, xem trạng thái |
-| Special | 4 | `girl`, `hon`, `noi`, `vdgirl` — ảnh, hôn, đọc giọng nói, video |
+| Nhóm trong registry | Số lệnh | Lệnh |
+|---|---:|---|
+| Hệ thống | 14 | `adc`, `admin`, `bot`, `events`, `jobs`, `add`, `reloadconfig`, `restart`, `spam`, `spamsticker`, `stats`, `style`, `theme`, `update` |
+| Nhóm | 3 | `adduser`, `autokick`, `delmsg` |
+| Tiện ích | 16 | `afk`, `autodown`, `autosend`, `card`, `get`, `getavt`, `getlink`, `getvd`, `getvoice`, `id`, `infofb`, `menu`, `mybank`, `stk`, `tiktok`, `topchat` |
+| Anti | 23 | `anti` + 22 công tắc (`antilink`, `antispam`, `antirecall`...) |
+| AI | 2 | `ask`, `noi` |
+| Game | 4 | `caro`, `noitu`, `sam`, `tlmn` |
+| MyBot | 2 | `command`, `status` |
+| Giải trí | 5 | `gif`, `girl`, `meme`, `pin`, `vdgirl` |
+| Hành động | 1 | `hon` |
+| Nhạc | 2 | `lyric`, `scl` |
+| Quản lý nhóm | 1 | `welcome` |
 
 Tên lệnh có thể có tên ngắn khác (gọi là *alias*). Ví dụ: `uid` là `id`,
 `tt` là `tiktok`, `rs` là `restart`, `lrc` là `lyric`.
-Đủ 64 lệnh đều có trong code, kiểm chứng ở `crates/commands/src/admin.rs`
-(bảng `COMMAND_REGISTRY`).
+Danh sách trên được lấy từ 73 mục trong `crates/commands/src/admin.rs`
+(bảng `COMMAND_REGISTRY`), là nguồn metadata dùng cho menu và /cmd.
 
 ### Vài lệnh hay dùng
 
-- `/menu` — xem đủ 64 lệnh dạng ảnh.
+- `/menu` — xem đủ 73 lệnh dạng ảnh.
 - `/scl Sơn Tùng` — tìm nhạc, trả số để chọn bài.
 - `/theme 1` — đổi ảnh nền cho các thẻ ảnh của bot (có 3 ảnh, gõ
   `1`, `2`, `3`, `random`, `next` hoặc `reset`).
@@ -90,14 +91,15 @@ Một workspace Cargo duy nhất. Mỗi phần là một crate riêng:
 | `apps/john-tran-supervisor/` | Người trông bot: bot tắt thì chạy lại; `/update` thì lấy code mới rồi chạy lại. |
 | `crates/zalo/` | Nói chuyện với Zalo: gửi tin, gửi ảnh, xóa tin, kick người. |
 | `crates/router/` | Hiểu lệnh: tách tên lệnh, kiểm tra quyền, chống spam. |
-| `crates/commands/` | 64 lệnh: mỗi lệnh là một hàm nhỏ. |
+| `crates/commands/` | 73 lệnh đã đăng ký; logic được dispatch qua các handler Rust. |
 | `crates/config/` | Đọc file `config.toml` và biến môi trường. |
 | `crates/store/` | Lưu dữ liệu: file JSON trên máy, hoặc Supabase nếu có cấu hình. |
 | `crates/cache/` | Nhớ tin nhắn vừa qua (để `/delmsg` và chống thu hồi tìm lại được). |
 | `crates/music/` | Tìm và tải nhạc SoundCloud; lời bài hát. |
 | `crates/media/` | Tải ảnh/video, ghép khung sticker, cache file media. |
 | `crates/canvas/` | Vẽ ảnh: menu, thẻ hồ sơ, bảng trạng thái, bảng nhạc. |
-| `crates/anti/` | 22 công tắc bảo vệ nhóm + kiểm tra tin nhắn vi phạm. |
+| `crates/panel/` | HTTP panel, API trạng thái và quản lý bot. |
+| `crates/anti/` | 22 công tắc bảo vệ nhóm + pipeline kiểm tra sự kiện vi phạm. |
 | `crates/games/` | Luật chơi caro, nối từ, sâm lốc, tiến lên. |
 
 ## Cấu hình
@@ -139,14 +141,17 @@ File `.env.example` có đủ ví dụ. **Không commit file `.env` thật.**
 
 ## Cập nhật bot
 
-Trong nhóm, quản trị bot gõ `/update`. Bot làm 3 việc:
+Lệnh `/update` chỉ hoạt động khi bot được khởi chạy dưới
+`john-tran-supervisor`. Khi có yêu cầu, bot ghi `data/update-request.json`
+rồi thoát mã 3; supervisor lấy code mới từ GitHub `main`, build lại khi
+cần, khởi động bot và gửi báo cáo về nhóm đã gọi.
 
-1. Ghi yêu cầu ra file rồi tự tắt.
-2. Supervisor lấy code mới trên GitHub (`git pull`), build lại nếu code đổi.
-3. Supervisor chạy lại bot, bot gửi tin báo kết quả về đúng nhóm đã gọi.
+Nếu chạy trực tiếp binary `john-tran` mà không có supervisor, `/update`
+sẽ trả hướng dẫn chạy dưới supervisor, không tự ý `git pull`.
 
-Muốn tự cập nhật tay: `git pull` rồi `cargo build --release -p john-tran -p cache`
-rồi chạy lại.
+Muốn cập nhật tay: `git pull`, sau đó
+`cargo build --release -p john-tran -p john-tran-supervisor -p cache`
+rồi khởi động lại bot.
 
 ## Lỗi thường gặp
 
@@ -164,19 +169,28 @@ rồi chạy lại.
 
 - `CHANGELOG.md` — thay đổi theo phiên bản.
 
-## Tham khảo (số liệu kỹ thuật)
+## Trạng thái kỹ thuật
 
-- Tổng: **85 file Rust, 58.968 dòng** (đếm bằng `find` + `wc -l` trên
-  `apps/` + `crates/`), **481 hàm test** (đếm `#[test]`).
-  Lần chạy test đầy đủ gần nhất (2026-11-25): pass toàn bộ, 0 lỗi.
-- Workspace: **13 thành viên** (2 app + 11 crate), xem `Cargo.toml` gốc.
-- Còn 10 lệnh vẫn chạy bằng chương trình con riêng (spawn binary) thay vì
-  chạy thẳng trong code: `tiktok`, `infofb`, `getavt`, `getvd`, `getvoice`,
-  `vdgirl`, `girl`, `hon`, `adc`, `getlink`. Đang nối dần sang chạy thẳng.
-- Anti đang ở **chế độ quan sát**: trong nhóm đã `/bot on`, bật `/antilink on`
-  để ghi log khi tin nhắn khớp quy tắc. Không xóa tin, gửi cảnh cáo hay kick.
-  Cache tin nhắn và lịch
-  tự gửi `autosend` chưa nối vào luồng nghe tin.
+- `Cargo.toml` khai báo **14 workspace members**: 2 ứng dụng và 12 crate.
+- Registry hiện có **73 lệnh**. Mười lệnh từng được chạy bằng binary riêng
+  (`tiktok`, `infofb`, `getavt`, `getvd`, `getvoice`, `vdgirl`,
+  `girl`, `hon`, `adc`, `getlink`) đều đã được nối trực tiếp vào
+  handler Rust. Router không còn bộ dispatch spawn binary cho từng lệnh;
+  các binary tiện ích cũ vẫn được giữ làm target độc lập.
+- Listener giới hạn tối đa 64 handler lệnh cùng lúc; queue lệnh mỗi nhóm
+  tối đa 128 job, queue tin thường/game tối đa 64 job. Nếu handler chưa xong
+  sau khoảng 250 ms, listener thử gửi ACK trung gian (timeout gửi ACK 500 ms).
+  Đây là cơ chế phản hồi sớm, không phải cam kết mọi tác vụ tải media/AI hoặc
+  mọi lần gửi qua Zalo hoàn tất dưới 1 giây.
+- `autosend` đã được nối vào ticker 60 giây và quét các nhóm được bật.
+  `/jobs` tách số chờ của queue lệnh có prefix và queue plain/game; đồng
+  thời hiển thị handler slots, số worker nhóm và cache tin nhắn. Chưa có
+  nhãn/timing từng job, thống kê wait/run, retry/failure hoặc media-cache
+  hit/file counts.
+- Anti event đã đi qua `anti::plan_anti_event`; tùy cờ nhóm, pipeline có thể
+  tiếp tục kiểm tra URL, AI hoặc QR. Hành động thực tế còn phụ thuộc cấu hình,
+  quyền bot trong nhóm và phản hồi API Zalo.
+- Các bước kiểm tra CI được khai báo tại `.github/workflows/ci.yml`.
 - Thư viện Zalo dùng là `zalo-rs` trên GitHub `DEVTRAN07/Zalo-rs`
   (pin `d2ba2818`), gói trong crate `crates/zalo/`.
 - Giấy phép: xem `LICENSE`.
