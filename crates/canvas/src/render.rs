@@ -9996,6 +9996,53 @@ mod tests {
         assert_eq!(png_size(&png), (750, 760));
     }
 
+    #[test]
+    fn tutien_va_van_tinhtoa_dk_du_kho_gd2() {
+        // va thắng ải 12 + van quét nhanh + tinhtoa 4 giờ + dk thành công.
+        let va = json!({
+            "type": "tutien", "kind": "va",
+            "data": { "zone": "Ải 12 — Rừng U Minh", "monster": "U Minh Lang Vương",
+                      "monster_power": 7900, "reward_exp": 1200, "reward_lt": 450,
+                      "win": true, "rounds": 5 },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&va).expect("tutien va");
+        assert_eq!(png_size(&png), (750, 960));
+        let van = json!({
+            "type": "tutien", "kind": "van",
+            "data": { "zone": "Ải 12 — Rừng U Minh · Quét nhanh", "monster": "U Minh Lang Vương",
+                      "monster_power": 7900, "reward_exp": 840, "reward_lt": 315,
+                      "win": true, "rounds": 1 },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&van).expect("tutien van");
+        assert_eq!(png_size(&png), (750, 960));
+        let tinhtoa = json!({
+            "type": "tutien", "kind": "tinhtoa",
+            "data": { "hours": 4, "exp_gained": 960, "rate_per_hour": 240 },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&tinhtoa).expect("tutien tinhtoa");
+        assert_eq!(png_size(&png), (750, 860));
+        let dk = json!({
+            "type": "tutien", "kind": "dk",
+            "data": { "old_realm": "Luyện Khí tầng 9", "new_realm": "Trúc Cơ tầng 1",
+                      "success": true, "strikes": 9 },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&dk).expect("tutien dk");
+        assert_eq!(png_size(&png), (750, 980));
+        // dk thất bại cũng render được (thẻ báo bại).
+        let dk_fail = json!({
+            "type": "tutien", "kind": "dk",
+            "data": { "old_realm": "Luyện Khí tầng 9", "new_realm": "Luyện Khí tầng 9",
+                      "success": false, "strikes": 5 },
+            "rows": [], "lines": [],
+        });
+        let png = dispatch(&dk_fail).expect("tutien dk fail");
+        assert_eq!(png_size(&png), (750, 980));
+    }
+
     /// perf2 phương án C (a) — LRU ảnh đã decode: nạp 40 ảnh thì
     /// entries ≤ 32 (đuổi từng mục cũ nhất, không clear toàn bộ);
     /// nạp lại ảnh còn trong cache thì hit counter tăng.

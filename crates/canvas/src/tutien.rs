@@ -1862,6 +1862,27 @@ pub fn render_tutien_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
             &lines,
             "/tt hd",
         ),
+        // GĐ2: vượt ải / quét nhanh (chung 1 khung kết quả), tĩnh tọa, độ kiếp.
+        "va" | "van" => render_vuotai(&VuotAi {
+            zone: data_str(&data, "zone"),
+            monster: data_str(&data, "monster"),
+            monster_power: data_u(&data, "monster_power"),
+            reward_exp: data_u(&data, "reward_exp"),
+            reward_lt: data_u(&data, "reward_lt"),
+            win: data_bool(&data, "win"),
+            rounds: data_u(&data, "rounds") as u32,
+        }),
+        "tinhtoa" => render_tinhtoa(&TinhToa {
+            hours: data_u(&data, "hours") as u32,
+            exp_gained: data_u(&data, "exp_gained"),
+            rate_per_hour: data_u(&data, "rate_per_hour"),
+        }),
+        "dk" => render_dokiep(&DoKiep {
+            old_realm: data_str(&data, "old_realm"),
+            new_realm: data_str(&data, "new_realm"),
+            success: data_bool(&data, "success"),
+            strikes: data_u(&data, "strikes") as u32,
+        }),
         "notice" => render_lines_card(
             760,
             "TU TIÊN · THÔNG BÁO",

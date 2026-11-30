@@ -23,10 +23,13 @@
 //!   dùng tên mới; banner nhúng đã sửa plaque thành tên mới.
 //!
 //! # Những gì KHÔNG làm ở GĐ1
-//! - BXH, va/van/tinhtoa/dk, luyen, pb/thap/sanboss/tm, cp/tui/mac/
-//!   ban/soi, shop/choden/trade/pk, boss auto, đại chiến, reset
-//!   (GĐ2–GĐ5). Trạng thái Boss tự động / Đại chiến trong menu GĐ1
-//!   luôn là TẮT (thật — chưa có tính năng), không hardcode BẬT.
+//! - BXH, luyen, pb/thap/sanboss/tm, cp/tui/mac/ban/soi, shop/choden/
+//!   trade/pk, boss auto, đại chiến, reset (GĐ3–GĐ5). Trạng thái Boss
+//!   tự động / Đại chiến trong menu GĐ1 luôn là TẮT (thật — chưa có
+//!   tính năng), không hardcode BẬT.
+//! - GĐ2 đã thêm: va/van/tinhtoa/dk + công thức EXP/lực chiến dùng
+//!   chung + chốt cảnh giới (cấp hiệu dụng kẹt tầng 9 tới khi độ kiếp
+//!   thành công) + gõ ngắn 4 từ khóa mới. Xem `level_and_exp_capped`.
 //! - Layout thẻ Canvas cuối cùng: GĐ1 dùng renderer tạm đơn giản
 //!   (nền Aurora + tiêu đề + hàng/l dòng từ spec); 2 worker thiết
 //!   kế đang render mẫu tất cả loại thẻ bằng renderer thật để user
@@ -45,7 +48,7 @@ pub const TUTIEN_NAME: &str = "tt";
 /// Mô tả (registry).
 pub const TUTIEN_DESCRIPTION: &str = "Phi Thăng Tiên Giới — tu tiên theo nhóm";
 /// Cách dùng (registry).
-pub const TUTIEN_USAGE: &str = "tt [hd|hoso|linhcan|daohieu|diemdanh|on|off|join|out]";
+pub const TUTIEN_USAGE: &str = "tt [hd|hoso|linhcan|daohieu|diemdanh|va|van|tinhtoa|dk|on|off|join|out]";
 
 /// File lưu bền state Tu Tiên (cùng thư mục `data/` với
 /// `data/tlmn_wallet.json`; `.gitignore` đã chặn `data/*`).
@@ -53,8 +56,10 @@ pub const TUTIEN_FILE: &str = "data/tutien.json";
 /// Biến môi trường đổi đường dẫn file (vd test / chạy nhiều bot).
 pub const TUTIEN_FILE_ENV: &str = "TUTIEN_FILE";
 
-/// Từ khóa subcommand GĐ1 nhận ở chế độ gõ ngắn (không prefix).
-pub const SHORT_KEYWORDS: &[&str] = &["hd", "hoso", "linhcan", "daohieu", "diemdanh", "on", "off"];
+/// Từ khóa subcommand GĐ1+GĐ2 nhận ở chế độ gõ ngắn (không prefix).
+pub const SHORT_KEYWORDS: &[&str] = &[
+    "hd", "hoso", "linhcan", "daohieu", "diemdanh", "on", "off", "va", "van", "tinhtoa", "dk",
+];
 
 // ── Linh Căn Ngũ Hành ───────────────────────────────────────────────────────
 
@@ -198,6 +203,151 @@ pub fn power_of(level: u32, streak: u32) -> i64 {
     100 + (level.saturating_sub(1) as i64) * 50 + (streak as i64) * 5
 }
 
+// ── GĐ2: công thức EXP / lực chiến dùng chung (GĐ3–GĐ5 dùng tiếp) ──────────
+//
+// Mọi công thức tập trung ở đây để các giai đoạn sau dùng chung 1 nguồn
+// thật, không mỗi lệnh tự tính 1 kiểu:
+// - EXP/cấp: `exp_to_next(level) = 100 × level` (GĐ1, giữ nguyên).
+// - Cảnh giới: 10 cấp/cảnh giới (GĐ1); lên cảnh giới PHẢI độ kiếp —
+//   EXP vượt ngưỡng vẫn tích lũy nhưng cấp hiệu dụng kẹt ở tầng 9 của
+//   cảnh giới hiện tại cho tới khi `/tt dk` thành công (xem
+//   `level_and_exp_capped` / `needs_breakthrough`).
+// - Lực chiến: `power_of` (cấp + chuỗi) + 20/ải đã qua.
+// - Vượt ải: độ khó ải tăng theo số ải; tỉ lệ thắng theo chênh lực chiến.
+// - Tĩnh tọa: EXP theo giờ trôi, có cap + cooldown.
+// - Độ kiếp: tỉ lệ theo tầng trong cảnh giới + lực chiến.
+
+/// Tổng EXP cần để đạt `level` (từ cấp 1): Σ 100×l (l = 1..level-1)
+/// = 50 × level × (level − 1).
+pub fn total_exp_to_level(level: u32) -> u64 {
+    let l = level.max(1) as u64;
+    50 * l * (l - 1)
+}
+
+/// Cấp tối đa khi đã mở `realms_unlocked` cảnh giới: 1 → tầng 9
+/// (Luyện Khí), 2 → 19 (Trúc Cơ), ... Giá trị 0 (hồ sơ cũ thiếu
+/// field) được coi như 1 — chưa mở thêm cảnh giới nào.
+pub fn breakthrough_cap(realms_unlocked: u32) -> u32 {
+    realms_unlocked.max(1) * 10 - 1
+}
+
+/// (Cấp hiệu dụng, EXP trong cấp) từ tổng EXP + số cảnh giới đã mở.
+/// Vượt ngưỡng cảnh giới mà chưa độ kiếp → kẹt ở tầng 9, EXP dư
+/// vẫn tích lũy (hiện đầy thanh EXP) chờ `/tt dk`.
+pub fn level_and_exp_capped(exp: u64, realms_unlocked: u32) -> (u32, u64) {
+    let (natural, in_level) = level_from_exp(exp);
+    let cap = breakthrough_cap(realms_unlocked);
+    if natural <= cap {
+        (natural, in_level)
+    } else {
+        (cap, exp.saturating_sub(total_exp_to_level(cap)))
+    }
+}
+
+/// true khi tổng EXP đã đủ lên cấp vượt ngưỡng cảnh giới (cần độ kiếp).
+pub fn needs_breakthrough(exp: u64, realms_unlocked: u32) -> bool {
+    level_from_exp(exp).0 > breakthrough_cap(realms_unlocked)
+}
+
+/// EXP còn thiếu để chạm ngưỡng độ kiếp (0 khi đã chạm).
+pub fn exp_to_breakthrough(exp: u64, realms_unlocked: u32) -> u64 {
+    let cap = breakthrough_cap(realms_unlocked);
+    total_exp_to_level(cap + 1).saturating_sub(exp)
+}
+
+/// Lực chiến đầy đủ: `power_of` (cấp + chuỗi điểm danh) + 20/ải đã qua
+/// (ải 1 chưa cộng — `stage` là ải HIỆN TẠI, đã qua `stage − 1` ải).
+pub fn power_of_full(level: u32, streak: u32, stage: u32) -> i64 {
+    power_of(level, streak) + (stage.max(1).saturating_sub(1) as i64) * 20
+}
+
+/// Độ khó ải N (lực chiến quái): 70 + 45/ải (ải 1 = 70).
+pub fn stage_difficulty(stage: u32) -> i64 {
+    70 + (stage.max(1).saturating_sub(1) as i64) * 45
+}
+
+/// Tỉ lệ thắng vượt ải: 50% khi ngang lực chiến, ±1% mỗi 6 lực chiến
+/// chênh, kẹp [5%, 95%] — không bao giờ chắc thắng/chắc thua.
+pub fn va_win_chance(power: i64, stage: u32) -> f64 {
+    let diff = power - stage_difficulty(stage);
+    (0.5 + diff as f64 / 600.0).clamp(0.05, 0.95)
+}
+
+/// Thưởng thắng ải N: EXP 50 + 15N, Linh Thạch 30 + 10N.
+pub fn va_reward(stage: u32) -> (u64, i64) {
+    let n = stage.max(1) as u64;
+    (50 + n * 15, 30 + n as i64 * 10)
+}
+
+/// Thưởng quét nhanh: 70% thưởng vượt ải (làm tròn xuống).
+pub fn van_reward(stage: u32) -> (u64, i64) {
+    let (exp, lt) = va_reward(stage);
+    (exp * 70 / 100, lt * 70 / 100)
+}
+
+/// EXP/giờ tĩnh tọa: 50 + 10/cấp hiệu dụng.
+pub fn meditation_rate_per_hour(level: u32) -> u64 {
+    50 + level.max(1) as u64 * 10
+}
+
+/// Tỉ lệ độ kiếp thành công: 45% + 2%/tầng trong cảnh giới
+/// (tầng 9 → +18%) + lực chiến/10000 (tối đa +15%) + 2% Linh Căn
+/// hộ thể, kẹp [30%, 90%].
+pub fn dk_success_chance(level: u32, power: i64) -> f64 {
+    let (_, tier) = realm_parts(level.max(1));
+    let chance = 0.45 + tier as f64 * 0.02 + (power.max(0).min(1500) as f64) / 10_000.0 + 0.02;
+    chance.clamp(0.30, 0.90)
+}
+
+/// Cooldown thua vượt ải: 5 phút mới đánh lại được.
+pub const VA_LOSE_COOLDOWN_MS: u64 = 5 * 60 * 1_000;
+/// Cooldown quét nhanh: 30 phút/lần (riêng với cooldown thua của va).
+pub const VAN_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
+/// Tĩnh tọa: nhận EXP tối thiểu sau 1 giờ, tối đa tính 8 giờ/lần.
+pub const MEDITATION_COOLDOWN_MS: u64 = 60 * 60 * 1_000;
+pub const MEDITATION_MAX_HOURS: u32 = 8;
+/// Cooldown sau khi độ kiếp thất bại: 5 phút.
+pub const DK_FAIL_COOLDOWN_MS: u64 = 5 * 60 * 1_000;
+/// EXP an ủi khi vượt ải / quét nhanh thua.
+pub const VA_CONSOLATION_EXP: u64 = 5;
+/// Độ kiếp thất bại: mất 15% EXP dư trên ngưỡng + 10% Linh Thạch.
+pub const DK_FAIL_EXP_LOSS_PCT: u64 = 15;
+pub const DK_FAIL_LT_LOSS_PCT: u64 = 10;
+
+/// Tên vùng theo số ải (xoay vòng 10 vùng).
+pub fn stage_zone_name(stage: u32) -> &'static str {
+    const ZONES: [&str; 10] = [
+        "Rừng U Minh",
+        "Động Hắc Phong",
+        "Hồ Băng Tâm",
+        "Núi Lôi Kiếp",
+        "Sa Mạc Liệt Hỏa",
+        "Đầm Độc Vụ",
+        "Cốc Vạn Kiếm",
+        "Tháp Trấn Yêu",
+        "Biển Huyết Ma",
+        "Đỉnh Thiên Môn",
+    ];
+    ZONES[((stage.max(1) - 1) % 10) as usize]
+}
+
+/// Tên quái thủ theo số ải (xoay vòng 10 quái).
+pub fn stage_monster_name(stage: u32) -> &'static str {
+    const MONSTERS: [&str; 10] = [
+        "U Minh Lang Vương",
+        "Hắc Phong Quỷ Vương",
+        "Băng Tâm Thủy Quái",
+        "Lôi Kiếp Thiên Thú",
+        "Liệt Hỏa Ma Quân",
+        "Độc Vụ Yêu Vương",
+        "Vạn Kiếm Lão Tổ",
+        "Trấn Yêu Ma Tướng",
+        "Huyết Ma Lão Quái",
+        "Thiên Môn Thủ Vệ",
+    ];
+    MONSTERS[((stage.max(1) - 1) % 10) as usize]
+}
+
 // ── Ngày Asia/Saigon (UTC+7) ───────────────────────────────────────────────
 
 /// Ngày hiện tại dạng "YYYY-MM-DD" (múi giờ +07 như JS).
@@ -253,6 +403,19 @@ pub struct Player {
     pub recent_checkins: Vec<String>,
     /// Chế độ gõ lệnh ngắn (tt join).
     pub short_mode: bool,
+    /// Ải hiện tại (vượt ải GĐ2). 0 = chưa từng đánh → coi như ải 1.
+    pub stage: u32,
+    /// Mốc ms (epoch) hết cooldown thua vượt ải (0 = không bị chặn).
+    pub va_blocked_until_ms: u64,
+    /// Mốc ms hết cooldown quét nhanh (riêng với cooldown thua của va).
+    pub van_blocked_until_ms: u64,
+    /// Mốc ms lần tĩnh tọa nhận EXP gần nhất (0 = chưa từng tĩnh tọa).
+    pub last_meditation_ms: u64,
+    /// Mốc ms hết cooldown sau khi độ kiếp thất bại.
+    pub dk_blocked_until_ms: u64,
+    /// Số cảnh giới đã mở bằng độ kiếp (0 = hồ sơ cũ → coi như 1,
+    /// chỉ Luyện Khí; độ kiếp thành công +1).
+    pub realms_unlocked: u32,
 }
 
 impl Default for Player {
@@ -268,22 +431,48 @@ impl Default for Player {
             last_checkin: String::new(),
             recent_checkins: Vec::new(),
             short_mode: false,
+            stage: 1,
+            va_blocked_until_ms: 0,
+            van_blocked_until_ms: 0,
+            last_meditation_ms: 0,
+            dk_blocked_until_ms: 0,
+            realms_unlocked: 1,
         }
     }
 }
 
 impl Player {
+    /// Cấp HIỆU DỤNG — kẹt ở tầng 9 cảnh giới hiện tại khi EXP đã
+    /// vượt ngưỡng mà chưa độ kiếp (GĐ2).
     pub fn level(&self) -> u32 {
+        level_and_exp_capped(self.exp, self.realms_unlocked).0
+    }
+    /// Cấp suy ra thẳng từ tổng EXP, bỏ qua chốt cảnh giới (độ kiếp
+    /// dùng để biết người chơi đã chạm ngưỡng chưa).
+    pub fn natural_level(&self) -> u32 {
         level_from_exp(self.exp).0
     }
     pub fn exp_in_level(&self) -> u64 {
-        level_from_exp(self.exp).1
+        level_and_exp_capped(self.exp, self.realms_unlocked).1
     }
     pub fn realm(&self) -> String {
         realm_name(self.level())
     }
+    /// Lực chiến đầy đủ (cấp hiệu dụng + chuỗi + ải đã qua).
     pub fn power(&self) -> i64 {
-        power_of(self.level(), self.streak)
+        power_of_full(self.level(), self.streak, self.stage_no())
+    }
+    /// Ải hiện tại (hồ sơ cũ stage = 0 → ải 1).
+    pub fn stage_no(&self) -> u32 {
+        self.stage.max(1)
+    }
+    /// true khi EXP đã đủ lên cấp vượt ngưỡng cảnh giới (cần `/tt dk`).
+    pub fn needs_breakthrough(&self) -> bool {
+        needs_breakthrough(self.exp, self.realms_unlocked)
+    }
+    /// EXP còn thiếu để chạm ngưỡng độ kiếp (0 khi đã chạm).
+    pub fn exp_to_breakthrough(&self) -> u64 {
+        exp_to_breakthrough(self.exp, self.realms_unlocked)
     }
 }
 
@@ -330,6 +519,12 @@ impl TuTienState {
                 last_checkin: String::new(),
                 recent_checkins: Vec::new(),
                 short_mode: false,
+                stage: 1,
+                va_blocked_until_ms: 0,
+                van_blocked_until_ms: 0,
+                last_meditation_ms: 0,
+                dk_blocked_until_ms: 0,
+                realms_unlocked: 1,
             }
         })
     }
@@ -470,6 +665,239 @@ pub fn set_dao_hieu(
     }
     p.dao_hieu = cleaned.clone();
     Ok(cleaned)
+}
+
+// ── GĐ2: vượt ải / quét nhanh / tĩnh tọa / độ kiếp ────────────────────────
+//
+// `roll` (0.0..1.0) được truyền vào từ ngoài để test quyết định được:
+// thắng khi `roll < tỉ lệ`. Handler thật truyền `rand` roll.
+
+/// Kết quả 1 lần đánh/quét ải.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageFight {
+    pub win: bool,
+    pub stage_fought: u32,
+    pub new_stage: u32,
+    pub chance: f64,
+    pub exp: u64,
+    pub lt: i64,
+    pub rounds: u32,
+    pub leveled_up: bool,
+    pub new_level: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StageResult {
+    Fought(StageFight),
+    Cooldown { remaining_ms: u64 },
+}
+
+fn stage_rounds(roll: f64) -> u32 {
+    3 + (roll.clamp(0.0, 0.999) * 4.0) as u32
+}
+
+/// Vượt ải: đánh ải hiện tại. Thắng → lên ải, +EXP + Linh Thạch.
+/// Thua → +5 EXP an ủi, cooldown 5 phút. Đang cooldown thua → chặn.
+pub fn va_attempt(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    now_ms: u64,
+    roll: f64,
+) -> StageResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if now_ms < p.va_blocked_until_ms {
+        return StageResult::Cooldown { remaining_ms: p.va_blocked_until_ms - now_ms };
+    }
+    let stage = p.stage_no();
+    let power = p.power();
+    let chance = va_win_chance(power, stage);
+    let win = roll < chance;
+    let rounds = stage_rounds(roll);
+    let old_level = p.level();
+    if win {
+        let (exp, lt) = va_reward(stage);
+        p.exp += exp;
+        p.linh_thach += lt;
+        p.stage = stage + 1;
+        let new_level = p.level();
+        StageResult::Fought(StageFight {
+            win: true,
+            stage_fought: stage,
+            new_stage: stage + 1,
+            chance,
+            exp,
+            lt,
+            rounds,
+            leveled_up: new_level > old_level,
+            new_level,
+        })
+    } else {
+        p.exp += VA_CONSOLATION_EXP;
+        p.va_blocked_until_ms = now_ms + VA_LOSE_COOLDOWN_MS;
+        let new_level = p.level();
+        StageResult::Fought(StageFight {
+            win: false,
+            stage_fought: stage,
+            new_stage: stage,
+            chance,
+            exp: VA_CONSOLATION_EXP,
+            lt: 0,
+            rounds,
+            leveled_up: new_level > old_level,
+            new_level,
+        })
+    }
+}
+
+/// Quét nhanh ải hiện tại bằng lực chiến (không đánh trận chi tiết):
+/// thưởng 70% vượt ải, cooldown riêng 30 phút/lần (kể cả thắng lẫn
+/// thua — khác cooldown thua 5 phút của `/tt va`). Không gửi WebP/
+/// sticker động — chỉ trả thẻ kết quả (xem spec kind `"van"`).
+pub fn van_attempt(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    now_ms: u64,
+    roll: f64,
+) -> StageResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if now_ms < p.van_blocked_until_ms {
+        return StageResult::Cooldown { remaining_ms: p.van_blocked_until_ms - now_ms };
+    }
+    let stage = p.stage_no();
+    let power = p.power();
+    let chance = va_win_chance(power, stage);
+    let win = roll < chance;
+    let rounds = 1;
+    let old_level = p.level();
+    // Quét nhanh luôn tốn lượt (cooldown 30 phút) dù thắng hay thua.
+    p.van_blocked_until_ms = now_ms + VAN_COOLDOWN_MS;
+    if win {
+        let (exp, lt) = van_reward(stage);
+        p.exp += exp;
+        p.linh_thach += lt;
+        p.stage = stage + 1;
+        let new_level = p.level();
+        StageResult::Fought(StageFight {
+            win: true,
+            stage_fought: stage,
+            new_stage: stage + 1,
+            chance,
+            exp,
+            lt,
+            rounds,
+            leveled_up: new_level > old_level,
+            new_level,
+        })
+    } else {
+        p.exp += VA_CONSOLATION_EXP;
+        let new_level = p.level();
+        StageResult::Fought(StageFight {
+            win: false,
+            stage_fought: stage,
+            new_stage: stage,
+            chance,
+            exp: VA_CONSOLATION_EXP,
+            lt: 0,
+            rounds,
+            leveled_up: new_level > old_level,
+            new_level,
+        })
+    }
+}
+
+/// Kết quả 1 lần tĩnh tọa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeditationResult {
+    Claimed { hours: u32, exp: u64, rate: u64, leveled_up: bool, new_level: u32 },
+    Cooldown { remaining_ms: u64 },
+}
+
+/// Tĩnh tọa: nhận EXP theo thời gian trôi từ lần tĩnh tọa trước.
+/// Lần đầu tính 1 giờ. Chưa đủ 1 giờ → cooldown. Tối đa tính 8 giờ/lần.
+pub fn meditation_claim(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    now_ms: u64,
+) -> MeditationResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    let rate = meditation_rate_per_hour(p.level());
+    let old_level = p.level();
+    if p.last_meditation_ms == 0 {
+        p.exp += rate;
+        p.last_meditation_ms = now_ms;
+        let new_level = p.level();
+        return MeditationResult::Claimed {
+            hours: 1,
+            exp: rate,
+            rate,
+            leveled_up: new_level > old_level,
+            new_level,
+        };
+    }
+    let elapsed = now_ms.saturating_sub(p.last_meditation_ms);
+    if elapsed < MEDITATION_COOLDOWN_MS {
+        return MeditationResult::Cooldown { remaining_ms: MEDITATION_COOLDOWN_MS - elapsed };
+    }
+    let hours = ((elapsed / MEDITATION_COOLDOWN_MS) as u32).min(MEDITATION_MAX_HOURS).max(1);
+    let exp = rate * hours as u64;
+    p.exp += exp;
+    p.last_meditation_ms = now_ms;
+    let new_level = p.level();
+    MeditationResult::Claimed { hours, exp, rate, leveled_up: new_level > old_level, new_level }
+}
+
+/// Kết quả 1 lần độ kiếp.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DkResult {
+    Success { old_realm: String, new_realm: String, chance: f64, strikes: u32, new_level: u32 },
+    Fail { old_realm: String, chance: f64, strikes: u32, lost_exp: u64, lost_lt: i64 },
+    NotReady { need_exp: u64 },
+    Cooldown { remaining_ms: u64 },
+}
+
+/// Độ kiếp: chỉ khi EXP đã chạm ngưỡng lên cảnh giới (cấp hiệu dụng
+/// kẹt tầng 9). Thành công → mở cảnh giới mới (+1 `realms_unlocked`),
+/// cấp nhảy lên theo EXP thật. Thất bại → mất 15% EXP dư trên ngưỡng
+/// + 10% Linh Thạch, cooldown 5 phút.
+pub fn dk_attempt(
+    state: &mut TuTienState,
+    thread_id: &str,
+    uid: &str,
+    name: &str,
+    now_ms: u64,
+    roll: f64,
+) -> DkResult {
+    let p = state.get_or_create(thread_id, uid, name);
+    if now_ms < p.dk_blocked_until_ms {
+        return DkResult::Cooldown { remaining_ms: p.dk_blocked_until_ms - now_ms };
+    }
+    if !p.needs_breakthrough() {
+        return DkResult::NotReady { need_exp: p.exp_to_breakthrough() };
+    }
+    let old_realm = p.realm();
+    let chance = dk_success_chance(p.level(), p.power());
+    if roll < chance {
+        p.realms_unlocked = p.realms_unlocked.max(1) + 1;
+        let new_realm = p.realm();
+        let new_level = p.level();
+        DkResult::Success { old_realm, new_realm, chance, strikes: 9, new_level }
+    } else {
+        let cap = breakthrough_cap(p.realms_unlocked);
+        let surplus = p.exp.saturating_sub(total_exp_to_level(cap));
+        let lost_exp = surplus * DK_FAIL_EXP_LOSS_PCT / 100;
+        let lost_lt = p.linh_thach.max(0) * DK_FAIL_LT_LOSS_PCT as i64 / 100;
+        p.exp = p.exp.saturating_sub(lost_exp);
+        p.linh_thach -= lost_lt;
+        p.dk_blocked_until_ms = now_ms + DK_FAIL_COOLDOWN_MS;
+        let strikes = 3 + (roll.clamp(0.0, 0.999) * 6.0) as u32;
+        DkResult::Fail { old_realm, chance, strikes, lost_exp, lost_lt }
+    }
 }
 
 // ── Store bền qua restart (file JSON, mẫu MemTlmnWallet) ───────────────────
@@ -650,6 +1078,10 @@ fn menu_spec(game_on: bool, players: usize) -> serde_json::Value {
             "/tt linhcan — Xem Linh Căn Ngũ Hành".to_string(),
             "/tt daohieu [tên] — Đổi đạo hiệu (tối đa 12 ký tự)".to_string(),
             "/tt diemdanh — Điểm danh nhận Linh Thạch".to_string(),
+            "/tt va — Vượt ải (thắng lên ải, +EXP + Linh Thạch)".to_string(),
+            "/tt van — Quét nhanh ải (thưởng 70%, chờ 30 phút)".to_string(),
+            "/tt tinhtoa — Tĩnh tọa nhận EXP theo giờ".to_string(),
+            "/tt dk — Độ kiếp lên cảnh giới khi đủ EXP".to_string(),
             "tt join / tt out — Bật/tắt gõ lệnh ngắn".to_string(),
             "/tt on | off — Bật/tắt game (Admin bot hoặc QTV nhóm)".to_string(),
         ],
@@ -675,6 +1107,10 @@ fn hd_spec(game_on: bool) -> serde_json::Value {
             "📿 /tt daohieu [tên] — đổi đạo hiệu, tối đa 12 ký tự.".to_string(),
             "📅 /tt diemdanh — mỗi ngày +100 Linh Thạch, chuỗi càng dài thưởng càng cao.".to_string(),
             "🏮 Cảnh giới: Luyện Khí → Trúc Cơ → Kim Đan → Nguyên Anh → Hóa Thần…".to_string(),
+            "⚔️ /tt va — vượt ải: thắng lên ải, +EXP + Linh Thạch; thua chờ 5 phút.".to_string(),
+            "⚡ /tt van — quét nhanh ải bằng lực chiến, thưởng 70%, chờ 30 phút.".to_string(),
+            "🧘 /tt tinhtoa — ngồi thiền nhận EXP theo giờ (tối thiểu 1 giờ, tối đa 8 giờ/lần).".to_string(),
+            "🌩️ /tt dk — đủ EXP chạm ngưỡng cảnh giới thì độ kiếp: thành công lên cảnh giới, thất bại mất 15% EXP dư + 10% Linh Thạch.".to_string(),
             "💎 Linh Thạch: tiền trong game, dùng cho tu luyện (mở ở GĐ sau).".to_string(),
             "⌨️ tt join rồi gõ hoso / diemdanh… không cần /tt; tt out để tắt.".to_string(),
             "🛡️ /tt on | off — bật/tắt game (Admin bot hoặc QTV nhóm).".to_string(),
@@ -685,7 +1121,10 @@ fn hd_spec(game_on: bool) -> serde_json::Value {
 }
 
 fn hoso_spec(p: &Player, game_on: bool) -> serde_json::Value {
-    let (level, exp_in) = level_from_exp(p.exp);
+    // Cấp hiệu dụng (kẹt tầng 9 khi chưa độ kiếp) — KHÔNG dùng
+    // level_from_exp thẳng (đó là cấp tự nhiên, bỏ qua chốt cảnh giới).
+    let level = p.level();
+    let exp_in = p.exp_in_level();
     let (realm, tier) = realm_parts(level);
     tutien_canvas_spec(
         "hoso",
@@ -763,6 +1202,138 @@ fn linhcan_spec(state: &TuTienState, thread_id: &str, p: &Player, game_on: bool)
             lc.khac().name()
         ),
     )
+}
+
+/// Thẻ vượt ải / quét nhanh (kind `"va"` / `"van"`): renderer
+/// `tutien.rs::render_vuotai`. `fast` → zone ghi "Quét nhanh".
+fn stage_spec(f: &StageFight, fast: bool, game_on: bool) -> serde_json::Value {
+    let stage = f.stage_fought;
+    let zone = if fast {
+        format!("Ải {} — {} · Quét nhanh", stage, stage_zone_name(stage))
+    } else {
+        format!("Ải {} — {}", stage, stage_zone_name(stage))
+    };
+    let caption = if f.win {
+        let mut c = format!(
+            "{} ải {} thành công! +{} EXP · +{} Linh Thạch.",
+            if fast { "Quét nhanh" } else { "Vượt" },
+            stage,
+            crate::format_vi(f.exp as i64),
+            crate::format_vi(f.lt),
+        );
+        if f.leveled_up {
+            c.push_str(&format!(" Lên cấp {}!", f.new_level));
+        }
+        c
+    } else {
+        format!(
+            "{} ải {} thất bại — quái {} quá mạnh. +{} EXP an ủi, thử lại sau {} phút nhé.",
+            if fast { "Quét nhanh" } else { "Vượt" },
+            stage,
+            stage_monster_name(stage),
+            f.exp,
+            VA_LOSE_COOLDOWN_MS / 60_000,
+        )
+    };
+    tutien_canvas_spec(
+        if fast { "van" } else { "va" },
+        if fast { "QUÉT NHANH" } else { "VƯỢT ẢI" },
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![
+            ("Quái thủ", stage_monster_name(stage).to_string()),
+            ("Lực chiến quái", crate::format_vi(stage_difficulty(stage))),
+        ],
+        vec![],
+        serde_json::json!({
+            "zone": zone,
+            "monster": stage_monster_name(stage),
+            "monster_power": stage_difficulty(stage),
+            "reward_exp": f.exp,
+            "reward_lt": f.lt,
+            "win": f.win,
+            "rounds": f.rounds,
+        }),
+        &caption,
+    )
+}
+
+/// Thẻ tĩnh tọa (kind `"tinhtoa"`): renderer `tutien.rs::render_tinhtoa`.
+fn tinhtoa_spec(hours: u32, exp: u64, rate: u64, leveled_up: bool, new_level: u32, game_on: bool) -> serde_json::Value {
+    let mut caption = format!("Tĩnh tọa {hours} giờ — +{exp} EXP ({rate} EXP/giờ).");
+    if leveled_up {
+        caption.push_str(&format!(" Lên cấp {new_level}!"));
+    }
+    tutien_canvas_spec(
+        "tinhtoa",
+        "TĨNH TỌA TU LUYỆN",
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "hours": hours,
+            "exp_gained": exp,
+            "rate_per_hour": rate,
+        }),
+        &caption,
+    )
+}
+
+/// Thẻ độ kiếp (kind `"dk"`): renderer `tutien.rs::render_dokiep`.
+/// Thành công → spec mang `"gif": "do-kiep"` để adapter gửi kèm GIF
+/// sét đánh qua đường GIF riêng (không chặn thẻ chính).
+fn dk_spec(
+    old_realm: &str,
+    new_realm: &str,
+    success: bool,
+    strikes: u32,
+    chance: f64,
+    lost_exp: u64,
+    lost_lt: i64,
+    game_on: bool,
+) -> serde_json::Value {
+    let caption = if success {
+        format!(
+            "Độ kiếp thành công! {old_realm} → {new_realm} — thiên đạo đã công nhận, lực chiến tăng vọt!"
+        )
+    } else {
+        format!(
+            "Độ kiếp thất bại (tỉ lệ {:.0}%) — mất {lost_exp} EXP · {lost_lt} Linh Thạch. Cày thêm EXP rồi thử lại sau {} phút.",
+            chance * 100.0,
+            DK_FAIL_COOLDOWN_MS / 60_000,
+        )
+    };
+    let mut spec = tutien_canvas_spec(
+        "dk",
+        "ĐỘ KIẾP",
+        "Phi Thăng Tiên Giới",
+        game_on,
+        vec![],
+        vec![],
+        serde_json::json!({
+            "old_realm": old_realm,
+            "new_realm": new_realm,
+            "success": success,
+            "strikes": strikes,
+        }),
+        &caption,
+    );
+    if success {
+        spec["gif"] = serde_json::json!("do-kiep");
+    }
+    spec
+}
+
+fn cooldown_notice(title: &str, what: &str, remaining_ms: u64, game_on: bool) -> serde_json::Value {
+    let secs = remaining_ms.div_ceil(1000);
+    let (mins, s) = (secs / 60, secs % 60);
+    let wait = if mins > 0 {
+        format!("{mins} phút {s:02} giây")
+    } else {
+        format!("{s} giây")
+    };
+    notice_spec(title, game_on, vec![format!("{what} — chờ thêm {wait} nữa nhé.")])
 }
 
 // ── Handler lệnh ────────────────────────────────────────────────────────────
@@ -966,6 +1537,72 @@ pub fn handle_command(state: &mut TuTienState, input: TuTienInput<'_>) -> TuTien
                 ),
                 true,
             )
+        }
+        "va" | "van" | "tinhtoa" | "dk" => {
+            if !game_on {
+                return TuTienOutput::none(false);
+            }
+            // Roll ngẫu nhiên cho va/van/dk (test dùng va_attempt /
+            // dk_attempt trực tiếp với roll cố định).
+            let roll: f64 = rand::thread_rng().gen();
+            match first.as_str() {
+                "va" => match va_attempt(state, thread_id, uid, name, now_ms, roll) {
+                    StageResult::Fought(f) => {
+                        TuTienOutput::card(stage_spec(&f, false, true), true)
+                    }
+                    StageResult::Cooldown { remaining_ms } => TuTienOutput::card(
+                        cooldown_notice("⏳ ĐANG HỒI SỨC", "Vừa thua trận, đạo hữu đang hồi sức", remaining_ms, true),
+                        false,
+                    ),
+                },
+                "van" => match van_attempt(state, thread_id, uid, name, now_ms, roll) {
+                    StageResult::Fought(f) => {
+                        TuTienOutput::card(stage_spec(&f, true, true), true)
+                    }
+                    StageResult::Cooldown { remaining_ms } => TuTienOutput::card(
+                        cooldown_notice("⏳ ĐANG QUÉT DỞ", "Quét nhanh đang hồi chiêu", remaining_ms, true),
+                        false,
+                    ),
+                },
+                "tinhtoa" => match meditation_claim(state, thread_id, uid, name, now_ms) {
+                    MeditationResult::Claimed { hours, exp, rate, leveled_up, new_level } => {
+                        TuTienOutput::card(tinhtoa_spec(hours, exp, rate, leveled_up, new_level, true), true)
+                    }
+                    MeditationResult::Cooldown { remaining_ms } => TuTienOutput::card(
+                        cooldown_notice("🧘 ĐANG NHẬP ĐỊNH", "Linh khí chưa tụ đủ, ngồi thiền thêm chút nữa", remaining_ms, true),
+                        false,
+                    ),
+                },
+                _ => match dk_attempt(state, thread_id, uid, name, now_ms, roll) {
+                    DkResult::Success { old_realm, new_realm, chance, strikes, .. } => {
+                        TuTienOutput::card(
+                            dk_spec(&old_realm, &new_realm, true, strikes, chance, 0, 0, true),
+                            true,
+                        )
+                    }
+                    DkResult::Fail { old_realm, chance, strikes, lost_exp, lost_lt } => {
+                        TuTienOutput::card(
+                            dk_spec(&old_realm, &old_realm, false, strikes, chance, lost_exp, lost_lt, true),
+                            true,
+                        )
+                    }
+                    DkResult::NotReady { need_exp } => TuTienOutput::card(
+                        notice_spec(
+                            "🌩️ CHƯA TỚI LÚC ĐỘ KIẾP",
+                            true,
+                            vec![
+                                format!("Cần thêm {} EXP nữa mới chạm ngưỡng lên cảnh giới.", crate::format_vi(need_exp as i64)),
+                                "Cày thêm bằng /tt va, /tt tinhtoa hoặc /tt diemdanh rồi quay lại.".to_string(),
+                            ],
+                        ),
+                        false,
+                    ),
+                    DkResult::Cooldown { remaining_ms } => TuTienOutput::card(
+                        cooldown_notice("🌩️ KIẾP LÔI CHƯA TAN", "Vừa độ kiếp thất bại, kinh mạch đang hồi phục", remaining_ms, true),
+                        false,
+                    ),
+                },
+            }
         }
         "hoso" | "linhcan" | "daohieu" | "diemdanh" => {
             if !game_on {
@@ -1299,5 +1936,303 @@ mod tests {
         assert_eq!(p.recent_checkins.len(), 14);
         assert_eq!(p.recent_checkins.first().unwrap(), "2026-12-01");
         assert_eq!(p.recent_checkins.last().unwrap(), "2026-12-14");
+    }
+
+    // ── GĐ2 ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cong_thuc_exp_luc_chien_dung_chung() {
+        assert_eq!(total_exp_to_level(1), 0);
+        assert_eq!(total_exp_to_level(2), 100);
+        assert_eq!(total_exp_to_level(10), 4500);
+        assert_eq!(breakthrough_cap(0), 9);
+        assert_eq!(breakthrough_cap(1), 9);
+        assert_eq!(breakthrough_cap(2), 19);
+        // 4500 EXP = vừa chạm ngưỡng lên cấp 10 nhưng chưa độ kiếp → kẹt 9.
+        assert_eq!(level_and_exp_capped(4500, 1), (9, 900));
+        assert_eq!(level_and_exp_capped(4499, 1), (9, 899));
+        assert!(!needs_breakthrough(4499, 1));
+        assert!(needs_breakthrough(4500, 1));
+        assert_eq!(exp_to_breakthrough(4400, 1), 100);
+        assert_eq!(exp_to_breakthrough(4500, 1), 0);
+        assert_eq!(power_of_full(1, 0, 1), 100);
+        assert_eq!(power_of_full(1, 0, 2), 120);
+        assert_eq!(power_of_full(2, 3, 1), 100 + 50 + 15);
+        assert_eq!(stage_difficulty(1), 70);
+        assert_eq!(stage_difficulty(2), 115);
+        assert!((va_win_chance(100, 1) - 0.55).abs() < 1e-9);
+        assert!((va_win_chance(70, 1) - 0.5).abs() < 1e-9);
+        assert!(va_win_chance(0, 1) >= 0.05);
+        assert!(va_win_chance(100_000, 1) <= 0.95);
+        assert_eq!(va_reward(1), (65, 40));
+        assert_eq!(va_reward(2), (80, 50));
+        assert_eq!(van_reward(1), (45, 28));
+        assert_eq!(meditation_rate_per_hour(1), 60);
+        assert_eq!(meditation_rate_per_hour(9), 140);
+        // Luyện Khí tầng 9, lực chiến 500 → 45% + 18% + 5% + 2% = 70%.
+        assert!((dk_success_chance(9, 500) - 0.70).abs() < 1e-9);
+        assert!(dk_success_chance(1, 100) >= 0.30);
+        assert!(dk_success_chance(9, 100_000) <= 0.90);
+    }
+
+    #[test]
+    fn cap_canh_gioi_ket_cap_o_tang_9() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        let p = st.get_or_create("g1", "u1", "Tester");
+        p.exp = 4500;
+        assert_eq!(p.natural_level(), 10);
+        assert_eq!(p.level(), 9);
+        assert_eq!(p.exp_in_level(), 900);
+        assert_eq!(p.realm(), "Luyện Khí tầng 9");
+        assert!(p.needs_breakthrough());
+    }
+
+    #[test]
+    fn va_thang_len_ai_thuong_day_du() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // roll 0.0 < tỉ lệ thắng 55% → thắng ải 1.
+        let r = va_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        let StageResult::Fought(f) = r else { panic!("phai danh duoc") };
+        assert!(f.win);
+        assert_eq!((f.stage_fought, f.new_stage), (1, 2));
+        assert_eq!((f.exp, f.lt), (65, 40));
+        assert!(!f.leveled_up);
+        let p = st.get("g1", "u1").unwrap();
+        assert_eq!(p.stage_no(), 2);
+        assert_eq!(p.exp, 65);
+        assert_eq!(p.linh_thach, 40);
+        // Thắng ải 2 (roll 0.0): +80 EXP → tổng 145, lên cấp 2.
+        let r = va_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        let StageResult::Fought(f) = r else { panic!("phai danh duoc") };
+        assert!(f.win);
+        assert!(f.leveled_up);
+        assert_eq!(f.new_level, 2);
+        assert_eq!(st.get("g1", "u1").unwrap().stage_no(), 3);
+    }
+
+    #[test]
+    fn va_thua_an_ui_va_cooldown_5_phut() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // roll 0.999 > 55% → thua: +5 EXP an ủi, ải không đổi.
+        let r = va_attempt(&mut st, "g1", "u1", "Tester", T0, 0.999);
+        let StageResult::Fought(f) = r else { panic!("phai danh duoc") };
+        assert!(!f.win);
+        assert_eq!((f.exp, f.lt), (VA_CONSOLATION_EXP, 0));
+        assert_eq!(st.get("g1", "u1").unwrap().stage_no(), 1);
+        assert_eq!(st.get("g1", "u1").unwrap().exp, 5);
+        // Đánh lại ngay → bị chặn, còn ~5 phút.
+        let r = va_attempt(&mut st, "g1", "u1", "Tester", T0 + 1_000, 0.0);
+        match r {
+            StageResult::Cooldown { remaining_ms } => {
+                assert!(remaining_ms > 290_000 && remaining_ms <= VA_LOSE_COOLDOWN_MS);
+            }
+            _ => panic!("phai bi cooldown"),
+        }
+        // Hết 5 phút → đánh lại được.
+        let r = va_attempt(&mut st, "g1", "u1", "Tester", T0 + VA_LOSE_COOLDOWN_MS + 1, 0.0);
+        assert!(matches!(r, StageResult::Fought(_)));
+    }
+
+    #[test]
+    fn van_thuong_70_va_cooldown_rieng_30_phut() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Quét nhanh thắng: thưởng 70% (45 EXP, 28 LT), lên ải 2.
+        let r = van_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        let StageResult::Fought(f) = r else { panic!("phai quet duoc") };
+        assert!(f.win);
+        assert_eq!((f.exp, f.lt), (45, 28));
+        assert_eq!(f.rounds, 1);
+        assert_eq!(st.get("g1", "u1").unwrap().stage_no(), 2);
+        // Quét lại ngay → cooldown 30 phút.
+        let r = van_attempt(&mut st, "g1", "u1", "Tester", T0 + 1_000, 0.0);
+        match r {
+            StageResult::Cooldown { remaining_ms } => {
+                assert!(remaining_ms > VAN_COOLDOWN_MS - 60_000);
+            }
+            _ => panic!("phai bi cooldown van"),
+        }
+        // Cooldown van RIÊNG: /tt va vẫn đánh được ngay.
+        let r = va_attempt(&mut st, "g1", "u1", "Tester", T0 + 1_000, 0.0);
+        assert!(matches!(r, StageResult::Fought(_)));
+    }
+
+    #[test]
+    fn tinhtoa_lan_dau_1_gio_lan_2_cooldown_cap_8_gio() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        let hour = 3_600_000u64;
+        // Lần đầu: tính 1 giờ, 60 EXP (cấp 1: 50 + 10).
+        let r = meditation_claim(&mut st, "g1", "u1", "Tester", T0);
+        match r {
+            MeditationResult::Claimed { hours, exp, rate, .. } => {
+                assert_eq!((hours, exp, rate), (1, 60, 60));
+            }
+            _ => panic!("lan dau phai nhan duoc"),
+        }
+        // 30 phút sau → cooldown, còn 30 phút.
+        let r = meditation_claim(&mut st, "g1", "u1", "Tester", T0 + 30 * 60_000);
+        match r {
+            MeditationResult::Cooldown { remaining_ms } => {
+                assert_eq!(remaining_ms, 30 * 60_000);
+            }
+            _ => panic!("phai bi cooldown"),
+        }
+        // 3 giờ sau lần đầu → 3 giờ, 180 EXP.
+        let r = meditation_claim(&mut st, "g1", "u1", "Tester", T0 + 3 * hour);
+        match r {
+            MeditationResult::Claimed { hours, exp, .. } => {
+                assert_eq!((hours, exp), (3, 180));
+            }
+            _ => panic!("phai nhan duoc"),
+        }
+        // 10 giờ sau lần trước → cap 8 giờ. Lúc này đã lên cấp 2
+        // (60 + 180 = 240 EXP) nên rate là 50 + 2×10 = 70 EXP/giờ.
+        let r = meditation_claim(&mut st, "g1", "u1", "Tester", T0 + 13 * hour);
+        match r {
+            MeditationResult::Claimed { hours, exp, .. } => {
+                assert_eq!((hours, exp), (8, 560));
+            }
+            _ => panic!("phai nhan duoc"),
+        }
+    }
+
+    #[test]
+    fn dk_chua_du_exp_bao_thieu() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        let r = dk_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        match r {
+            DkResult::NotReady { need_exp } => assert_eq!(need_exp, 4500),
+            _ => panic!("phai bao chua du EXP"),
+        }
+    }
+
+    #[test]
+    fn dk_thanh_cong_len_canh_gioi_dung_nguong() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        let p = st.get_or_create("g1", "u1", "Tester");
+        p.exp = 4500;
+        assert_eq!(p.realm(), "Luyện Khí tầng 9");
+        // roll 0.0 < 70% → thành công, 9 đạo thiên lôi.
+        let r = dk_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0);
+        match r {
+            DkResult::Success { old_realm, new_realm, strikes, new_level, .. } => {
+                assert_eq!(old_realm, "Luyện Khí tầng 9");
+                assert_eq!(new_realm, "Trúc Cơ tầng 1");
+                assert_eq!(strikes, 9);
+                assert_eq!(new_level, 10);
+            }
+            _ => panic!("phai do kiep thanh cong"),
+        }
+        let p = st.get("g1", "u1").unwrap();
+        assert_eq!(p.realms_unlocked, 2);
+        assert_eq!(p.level(), 10);
+        assert_eq!(p.realm(), "Trúc Cơ tầng 1");
+        assert!(!p.needs_breakthrough());
+    }
+
+    #[test]
+    fn dk_that_bai_mat_exp_lt_va_cooldown() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        let p = st.get_or_create("g1", "u1", "Tester");
+        p.exp = 4500;
+        p.linh_thach = 1000;
+        // roll 0.999 > 70% → thất bại: mất 15% EXP dư (900→135)
+        // + 10% Linh Thạch (1000→100), cooldown 5 phút.
+        let r = dk_attempt(&mut st, "g1", "u1", "Tester", T0, 0.999);
+        match r {
+            DkResult::Fail { lost_exp, lost_lt, .. } => {
+                assert_eq!(lost_exp, 135);
+                assert_eq!(lost_lt, 100);
+            }
+            _ => panic!("phai do kiep that bai"),
+        }
+        let p = st.get("g1", "u1").unwrap();
+        assert_eq!(p.exp, 4365);
+        assert_eq!(p.linh_thach, 900);
+        assert_eq!(p.realm(), "Luyện Khí tầng 9");
+        // Độ kiếp lại ngay → cooldown.
+        let r = dk_attempt(&mut st, "g1", "u1", "Tester", T0 + 1_000, 0.0);
+        assert!(matches!(r, DkResult::Cooldown { .. }));
+    }
+
+    #[test]
+    fn go_ngan_nhan_them_4_tu_khoa_gd2() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Chưa join: 4 từ khóa mới không nhận.
+        assert!(!is_tutien_short_message(&st, "g1", "u1", "va"));
+        assert!(!is_tutien_short_message(&st, "g1", "u1", "tinhtoa"));
+        run(&mut st, "g1", "u1", &["join"], T0);
+        assert!(st.short_mode("g1", "u1"));
+        // Đã join: đủ 4 từ khóa mới nhận, từ lạ vẫn không.
+        for kw in ["va", "van", "tinhtoa", "dk"] {
+            assert!(is_tutien_short_message(&st, "g1", "u1", kw), "{kw} phai nhan");
+            assert_eq!(parse_short_args(&st, "g1", "u1", kw).unwrap(), vec![kw.to_string()]);
+        }
+        assert!(!is_tutien_short_message(&st, "g1", "u1", "bxh"));
+        assert!(!is_tutien_short_message(&st, "g1", "u1", "shop"));
+    }
+
+    #[test]
+    fn spec_the_va_van_tinhtoa_dk_dung_kind_va_gif() {
+        let mut st = TuTienState::default();
+        st.set_enabled("g1", true);
+        // Thẻ va: kind "va", data đủ trường renderer cần, không có gif.
+        let StageResult::Fought(f) = va_attempt(&mut st, "g1", "u1", "Tester", T0, 0.0) else {
+            panic!("phai danh duoc")
+        };
+        let spec = stage_spec(&f, false, true);
+        assert_eq!(spec["kind"], "va");
+        assert_eq!(spec["data"]["zone"], "Ải 1 — Rừng U Minh");
+        assert_eq!(spec["data"]["monster"], "U Minh Lang Vương");
+        assert_eq!(spec["data"]["monster_power"], 70);
+        assert_eq!(spec["data"]["win"], true);
+        assert!(spec.get("gif").is_none());
+        // Thẻ van: kind "van", zone ghi quét nhanh, KHÔNG webp/gif.
+        let spec = stage_spec(&f, true, true);
+        assert_eq!(spec["kind"], "van");
+        assert!(spec["data"]["zone"].as_str().unwrap().contains("Quét nhanh"));
+        assert!(spec.get("gif").is_none());
+        assert!(spec.get("webp").is_none());
+        // Thẻ tinhtoa: kind "tinhtoa", data khớp renderer.
+        let spec = tinhtoa_spec(3, 180, 60, false, 1, true);
+        assert_eq!(spec["kind"], "tinhtoa");
+        assert_eq!(spec["data"]["hours"], 3);
+        assert_eq!(spec["data"]["exp_gained"], 180);
+        assert_eq!(spec["data"]["rate_per_hour"], 60);
+        // Thẻ dk thành công: kind "dk" + gif "do-kiep" cho adapter;
+        // thất bại: không có gif.
+        let ok = dk_spec("Luyện Khí tầng 9", "Trúc Cơ tầng 1", true, 9, 0.7, 0, 0, true);
+        assert_eq!(ok["kind"], "dk");
+        assert_eq!(ok["gif"], "do-kiep");
+        assert_eq!(ok["data"]["new_realm"], "Trúc Cơ tầng 1");
+        let fail = dk_spec("Luyện Khí tầng 9", "Luyện Khí tầng 9", false, 5, 0.7, 135, 100, true);
+        assert_eq!(fail["kind"], "dk");
+        assert!(fail.get("gif").is_none());
+        // /tt tinhtoa lần đầu qua handle_command → thẻ tinhtoa thật.
+        let out = run(&mut st, "g1", "u2", &["tinhtoa"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "tinhtoa"),
+            TuTienReply::None => panic!("tinhtoa phai ra the"),
+        }
+        // /tt dk khi chưa đủ EXP → thẻ notice, không phải dk.
+        let out = run(&mut st, "g1", "u2", &["dk"], T0);
+        match out.reply {
+            TuTienReply::Card(spec) => assert_eq!(spec["kind"], "notice"),
+            TuTienReply::None => panic!("dk chua du phai ra the bao"),
+        }
+        // Game TẮT: va/van/tinhtoa/dk im lặng.
+        let mut st2 = TuTienState::default();
+        for args in [&["va"][..], &["van"][..], &["tinhtoa"][..], &["dk"][..]] {
+            let out = run(&mut st2, "g1", "u1", args, T0);
+            assert!(matches!(out.reply, TuTienReply::None), "{args:?} phai im khi game TAT");
+        }
     }
 }

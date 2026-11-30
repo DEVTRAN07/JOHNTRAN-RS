@@ -851,6 +851,37 @@ fn fire_clock_reaction(thread_id: &str, msg_id: &str, cli_msg_id: &str, icon: &s
     });
 }
 
+/// Gửi kèm GIF độ kiếp sau thẻ `/tt dk` thành công — best-effort, KHÔNG
+/// chặn thẻ chính (thẻ trả về ngay, GIF gửi sau qua task nền riêng).
+/// GIF đi endpoint `gif?` riêng (`ZaloBot::send_gif`) mới động — gửi qua
+/// đường ảnh thường bị Zalo flatten thành tĩnh (như autosend GIF đã fix).
+/// Chưa đăng ký bot (vd test) thì bỏ qua im lặng. File tạm xóa sau khi gửi.
+fn fire_tutien_gif(thread_id: &str, is_group: bool) {
+    let Some(bytes) = canvas::tutien_assets::do_kiep_gif_bytes() else {
+        return;
+    };
+    let sender = game_sender();
+    let (Some(rt), Some(bot)) = (sender.rt, sender.bot) else {
+        return;
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("tutien-dokiep-{ts}.gif"));
+    if std::fs::write(&path, &bytes).is_err() {
+        return;
+    }
+    let thread_id = thread_id.to_string();
+    let path_str = path.to_string_lossy().to_string();
+    rt.spawn(async move {
+        if let Err(e) = bot.send_gif(&thread_id, &path_str, "", is_group).await {
+            eprintln!("[tutien] gui GIF do-kiep loi: {e}");
+        }
+        let _ = std::fs::remove_file(&path);
+    });
+}
+
 /// Thu hồi (undo) tin đếm ngược / card bàn — best-effort như trên.
 fn recall_clock_target(thread_id: &str, msg_id: &str, cli_msg_id: &str) {
     let sender = game_sender();
@@ -2536,6 +2567,11 @@ pub async fn tutien(ctx: &CmdCtx<'_>) -> CmdReply {
     if let Ok(Some(path)) =
         tokio::task::spawn_blocking(move || render_spec_to_temp(&spec_for_render, "tutien")).await
     {
+        // Độ kiếp thành công: gửi kèm GIF sét đánh qua đường GIF riêng
+        // (task nền trong fire_tutien_gif — không chặn thẻ chính).
+        if spec.get("gif").and_then(|v| v.as_str()) == Some("do-kiep") {
+            fire_tutien_gif(ctx.thread_id, ctx.is_group);
+        }
         return CmdReply::Attachment { text: caption, file: path };
     }
     // Render lỗi: text fallback từ spec (chỉ khi render hỏng — như caro).
