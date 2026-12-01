@@ -1031,12 +1031,12 @@ fn percent(used: u64, total: u64) -> f64 {
     }
 }
 
-/// "4.0.0" -> "v4.0.0"; "v4.0.0" giữ nguyên — JS luôn vẽ "v"+botVersion
+/// "1.0.0" -> "v1.0.0"; "v1.0.0" giữ nguyên — JS luôn vẽ "v"+botVersion
 /// (menu.js/status.js footer). Dùng cho menu, status, folder.
 fn version_display(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
-        "v4.0.0".to_string()
+        "v1.0.0".to_string()
     } else if t.starts_with('v') || t.starts_with('V') {
         t.to_string()
     } else {
@@ -1554,7 +1554,7 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
         &muted,
     );
     let prefix = get_str(spec, "prefix").unwrap_or("/");
-    let version = version_display(get_str(spec, "botVersion").unwrap_or("4.0.0"));
+    let version = version_display(get_str(spec, "botVersion").unwrap_or("1.0.0"));
     let right = format!("PREFIX {prefix} · {version}");
     let rw = measure_text(&fonts, &right, s(10.0), true);
     draw_text(
@@ -2289,7 +2289,7 @@ fn menu_header_pastel(
 }
 
 /// Header kiểu demo 1 (Classic Modern Grid): "JOHNTRAN-RS" trái,
-/// dòng "— BẢNG CHỌN 10 DANH MỤC CHỨC NĂNG —" giữa, "PREFIX / · v4.0.0" phải,
+/// dòng "— BẢNG CHỌN 10 DANH MỤC CHỨC NĂNG —" giữa, "PREFIX / · v1.0.0" phải,
 /// dải màu trên cùng như demo.
 fn menu_header_demo1(
     pm: &mut Pixmap,
@@ -2300,7 +2300,7 @@ fn menu_header_demo1(
 ) -> f32 {
     let mid = "— BẢNG CHỌN 10 DANH MỤC CHỨC NĂNG —";
     // Chỉ có 1 /menu duy nhất — không có "/menu [số]".
-    let hint = "PREFIX / · v4.0.0";
+    let hint = "PREFIX / · v1.0.0";
     let hint_w = measure_text(fonts, hint, s(10.0), false);
     draw_text(pm, fonts, "JOHNTRAN-RS", pad, y + s(14.0), s(11.0), true, &st.ink);
     draw_text_centered(
@@ -2770,7 +2770,7 @@ fn menu_layout_starry(
         draw_text(pm, fonts, &label, ax + s(12.0), ay + s(7.5), s(8.0), true, &st.mute);
     }
     // Version dưới sidebar.
-    let version = version_display(get_str(spec, "botVersion").unwrap_or("4.0.0"));
+    let version = version_display(get_str(spec, "botVersion").unwrap_or("1.0.0"));
     draw_text_centered(
         pm,
         fonts,
@@ -3322,7 +3322,7 @@ fn render_folder_card(spec: &Value) -> Pixmap {
         true,
         &tc.accent,
     );
-    let version = get_str(spec, "botVersion").unwrap_or("4.0.0");
+    let version = get_str(spec, "botVersion").unwrap_or("1.0.0");
     let right_footer = get_str(spec, "footer")
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
@@ -5675,7 +5675,7 @@ fn render_status(spec: &Value) -> Pixmap {
     );
     draw_info(&mut pm, &fonts, pad + s(16.0), y, w as f32 - 2.0 * pad - s(32.0), "HỆ ĐIỀU HÀNH", &os);
     y += row_gap;
-    let version = version_display(get_str(spec, "version").unwrap_or("4.0.0"));
+    let version = version_display(get_str(spec, "version").unwrap_or("1.0.0"));
     draw_info(
         &mut pm,
         &fonts,
@@ -8579,7 +8579,7 @@ mod tests {
         let spec = json!({
             "type": "menu",
             "requesterName": "Quang Tran",
-            "botVersion": "v4.0.0",
+            "botVersion": "v1.0.0",
             "prefix": "/",
             "totalCommands": 64,
             "commands": [
@@ -8760,7 +8760,7 @@ mod tests {
         let spec = json!({
             "type": "anti-panel",
             "requesterName": "Quang Tran",
-            "botVersion": "4.0.0",
+            "botVersion": "1.0.0",
             "enabledCount": 3,
             "items": items,
         });
@@ -9254,7 +9254,7 @@ mod tests {
             "type": "status",
             "botName": "JOHNTRAN",
             "botAvatar": "",
-            "version": "4.0.0",
+            "version": "1.0.0",
             "prefix": "/",
             "uptimeSecs": 98765,
             "cpuLoad1m": 0.42,
@@ -9281,7 +9281,7 @@ mod tests {
         assert_eq!(version_display("4.0.0"), "v4.0.0");
         assert_eq!(version_display("v4.0.0"), "v4.0.0");
         assert_eq!(version_display("  4.0.0 "), "v4.0.0");
-        assert_eq!(version_display(""), "v4.0.0");
+        assert_eq!(version_display(""), "v1.0.0");
     }
 
     #[test]
@@ -9476,7 +9476,7 @@ mod tests {
                 {"gid": "333", "name": "Nhóm Test 3", "avatar": "", "totalMember": 7}
             ],
             "enabledCount": 3,
-            "version": "4.0.0"
+            "version": "1.0.0"
         });
         let png = dispatch(&spec).expect("bot-groups");
         assert_eq!(png_size(&png), (750, 363));
@@ -9490,7 +9490,7 @@ mod tests {
             "botAvatar": "",
             "groups": [],
             "enabledCount": 0,
-            "version": "4.0.0"
+            "version": "1.0.0"
         });
         let png = dispatch(&spec).expect("bot-groups empty");
         assert_eq!(png_size(&png), (750, 360));
@@ -9850,7 +9850,7 @@ mod tests {
         let spec = json!({
             "type": "menu",
             "requesterName": "Quang Tran",
-            "botVersion": "v4.0.0",
+            "botVersion": "v1.0.0",
             "prefix": "/",
             "totalCommands": 64,
             "commands": [
@@ -10239,7 +10239,7 @@ mod tests {
         let spec = json!({
             "type": "menu",
             "requesterName": "Quang Tran",
-            "botVersion": "v4.0.0",
+            "botVersion": "v1.0.0",
             "prefix": "/",
             "totalCommands": 64,
             "commands": [

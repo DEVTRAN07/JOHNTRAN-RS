@@ -2782,14 +2782,14 @@ mod cmd_events_admin_tests {
 
     #[test]
     fn cmd_folders_text_dung_format_js() {
-        let text = cmd_folders_text("/", "JOHNTRAN", "4.0.0", true, false);
+        let text = cmd_folders_text("/", "JOHNTRAN", "1.0.0", true, false);
         assert!(text.contains("╭━━━〔 JOHNTRAN · TOÀN BỘ LỆNH 〕━━━╮"));
         assert!(text.contains("│ 11 thư mục · 73 lệnh"));
         assert!(text.contains("│ 〔🎵 Nhạc · 2〕"));
         assert!(text.contains(
             "│   • /scl <từ khóa | số thứ tự | next> — Tìm và tải nhạc từ SoundCloud"
         ));
-        assert!(text.ends_with("JOHNTRAN · v4.0.0"));
+        assert!(text.ends_with("JOHNTRAN · v1.0.0"));
     }
 
     #[test]
@@ -2814,15 +2814,15 @@ mod cmd_events_admin_tests {
     #[test]
     fn cmd_step_cac_nhanh() {
         // list / folders / info / help.
-        match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+        match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "1.0.0", true, false) {
             AdminStep::Reply(t) => assert!(t.contains("Tổng: 73 lệnh")),
             other => panic!("sai bước: {other:?}"),
         }
-        match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+        match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "1.0.0", true, false) {
             AdminStep::Reply(t) => assert!(t.contains("Tên: lyric")),
             other => panic!("sai bước: {other:?}"),
         }
-        match cmd_step(&[], "/", "JOHNTRAN", "4.0.0", true, false) {
+        match cmd_step(&[], "/", "JOHNTRAN", "1.0.0", true, false) {
             AdminStep::Reply(t) => assert!(t.contains("COMMAND CENTER")),
             other => panic!("sai bước: {other:?}"),
         }
@@ -2832,7 +2832,7 @@ mod cmd_events_admin_tests {
             &args(&["load", "status"]),
             "/",
             "JOHNTRAN",
-            "4.0.0",
+            "1.0.0",
             true,
             false,
         ) {
@@ -2846,7 +2846,7 @@ mod cmd_events_admin_tests {
             &args(&["load", "xyz-khong-co"]),
             "/",
             "JOHNTRAN",
-            "4.0.0",
+            "1.0.0",
             true,
             false,
         ) {
@@ -2860,7 +2860,7 @@ mod cmd_events_admin_tests {
             &args(&["load", "all"]),
             "/",
             "JOHNTRAN",
-            "4.0.0",
+            "1.0.0",
             true,
             false,
         ) {
@@ -2874,7 +2874,7 @@ mod cmd_events_admin_tests {
             &args(&["reload", "all"]),
             "/",
             "JOHNTRAN",
-            "4.0.0",
+            "1.0.0",
             true,
             false,
         ) {
@@ -2888,7 +2888,7 @@ mod cmd_events_admin_tests {
             &args(&["load", ""]),
             "/",
             "JOHNTRAN",
-            "4.0.0",
+            "1.0.0",
             true,
             false,
         ) {
@@ -2899,7 +2899,7 @@ mod cmd_events_admin_tests {
             &args(&["unload", "xyz-khong-co"]),
             "/",
             "JOHNTRAN",
-            "4.0.0",
+            "1.0.0",
             true,
             false,
         ) {
@@ -2913,7 +2913,7 @@ mod cmd_events_admin_tests {
             &args(&["unload", ""]),
             "/",
             "JOHNTRAN",
-            "4.0.0",
+            "1.0.0",
             true,
             false,
         ) {
@@ -2921,19 +2921,19 @@ mod cmd_events_admin_tests {
             other => panic!("sai bước: {other:?}"),
         }
         // /cmd info tìm được lệnh qua alias mới đăng ký.
-        match cmd_step(&args(&["info", "help"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+        match cmd_step(&args(&["info", "help"]), "/", "JOHNTRAN", "1.0.0", true, false) {
             AdminStep::Reply(t) => assert!(t.contains("Tên: menu")),
             other => panic!("sai bước: {other:?}"),
         }
-        match cmd_step(&args(&["info", "music"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+        match cmd_step(&args(&["info", "music"]), "/", "JOHNTRAN", "1.0.0", true, false) {
             AdminStep::Reply(t) => assert!(t.contains("Tên: scl")),
             other => panic!("sai bước: {other:?}"),
         }
-        match cmd_step(&args(&["info", "nhac"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+        match cmd_step(&args(&["info", "nhac"]), "/", "JOHNTRAN", "1.0.0", true, false) {
             AdminStep::Reply(t) => assert!(t.contains("Tên: scl")),
             other => panic!("sai bước: {other:?}"),
         }
-        match cmd_step(&args(&["info", "info"]), "/", "JOHNTRAN", "4.0.0", true, false) {
+        match cmd_step(&args(&["info", "info"]), "/", "JOHNTRAN", "1.0.0", true, false) {
             AdminStep::Reply(t) => assert!(t.contains("Tên: card")),
             other => panic!("sai bước: {other:?}"),
         }

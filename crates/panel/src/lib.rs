@@ -6,7 +6,7 @@
 //! route `/panel` và `/panel/api/*`. Không dùng framework web ngoài:
 //! health server (tokio TcpListener + HTTP thô) gọi `routes::handle_request`
 //! rồi tự ghi response. Bot Rust chỉ chạy 1 tài khoản (`main`).
-//! - Phiên bản bot hiển thị: 4.0.0 (khớp package.json JS cũ).
+//! - Phiên bản bot hiển thị: 1.0.0 (khớp package.json JS cũ).
 //! - Số liệu là thật, đo trong tiến trình: tin nhắn/lệnh/lỗi đếm ở
 //!   listen.rs; log là ring buffer trong bộ nhớ (300 dòng); tin gần đây
 //!   ghi từ listen.rs (100 tin, từ lúc bot chạy); tên nhóm tra qua
@@ -26,8 +26,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use store::{Store, ThreadData};
 
-/// Phiên bản bot hiển thị trên panel (khớp package.json JS cũ, v4.0.0).
-pub const BOT_VERSION: &str = "4.0.0";
+/// Phiên bản bot hiển thị trên panel (khớp package.json JS cũ, v1.0.0).
+pub const BOT_VERSION: &str = "1.0.0";
 /// Số dòng log tối đa giữ trong bộ nhớ.
 pub const MAX_LOG_LINES: usize = 300;
 /// Số tin nhắn gần đây tối đa giữ trong bộ nhớ.

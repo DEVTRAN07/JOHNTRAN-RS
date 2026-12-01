@@ -1405,7 +1405,7 @@ impl Router {
                 let m = (secs % 3600) / 60;
                 let s = secs % 60;
                 Reply::Text(format!(
-                    "⏱️ Bot đã chạy {h}h {m}m {s}s\n🤖 {} 4.0.0",
+                    "⏱️ Bot đã chạy {h}h {m}m {s}s\n🤖 {} 1.0.0",
                     cfg.name_bot
                 ))
             }
@@ -1503,7 +1503,7 @@ impl Router {
                 let mut spec = commands::system::status_spec(
                     &cfg.name_bot,
                     &bot_avatar_path,
-                    "4.0.0",
+                    "1.0.0",
                     self.started_at.elapsed().as_secs(),
                     &group_name,
                     group_enabled,
@@ -2257,7 +2257,7 @@ impl Router {
                     &args,
                     &cfg.prefix,
                     &cfg.name_bot,
-                    "4.0.0",
+                    "1.0.0",
                     Self::is_admin(&cfg, uid_from),
                     Self::is_support(&cfg, uid_from),
                 );
@@ -7368,7 +7368,7 @@ async fn send_autosend_gif(
         // monogram như trước.
         let (_, _, bot_avatar) = self.requester_profile(&bot.uid).await;
         let spec =
-            commands::admin::bot_status_spec(&cfg.name_bot, &bot_avatar, "4.0.0", &groups);
+            commands::admin::bot_status_spec(&cfg.name_bot, &bot_avatar, "1.0.0", &groups);
         // Render trên blocking pool (không chặn executor async). Giữ đúng
         // 2 nhánh fallback cũ: ghi file lỗi → câu lỗi; vẽ lỗi → bảng
         // text quyền QTV.
@@ -7613,7 +7613,7 @@ async fn render_folder_menu(
         "requesterName": display_name,
         "requesterAvatarUrl": requester_avatar_url,
         "requesterAvatarPath": avatar_path,
-        "botVersion": "4.0.0",
+        "botVersion": "1.0.0",
         "count": found.count,
         "totalCommands": found.count,
         "commands": cmd_items,

@@ -4,7 +4,7 @@ Bot chat Zalo; runtime, listener, router và command handlers chạy bằng Rust
 Người dùng nhắn lệnh trong nhóm Zalo; listener dùng hàng đợi có giới hạn và ACK sớm cho lệnh còn xử lý.
 
 - **73 lệnh** được đăng ký trong `COMMAND_REGISTRY`; gõ `/menu` trong nhóm để xem.
-- **Phiên bản bot: 4.0.0.** Tiền tố lệnh mặc định là `/`.
+- **Phiên bản bot: 1.0.0.** Tiền tố lệnh mặc định là `/`.
 - **Mục tiêu tốc độ:** lệnh nhẹ hướng đến phản hồi đầu tiên dưới 1 giây. Lệnh tải media, gọi AI hoặc chờ Zalo có thể mất lâu hơn; bot gửi ACK sớm khi handler chưa hoàn tất.
 
 ## Chạy bot trong 5 phút (máy Mac)

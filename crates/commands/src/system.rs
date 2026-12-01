@@ -342,7 +342,7 @@ pub fn format_uptime(seconds: u64) -> String {
 /// Các key "prefix", "threads", "users", "latencyMs" renderer có đọc
 /// nhưng status_spec không có dữ liệu đầu vào nên KHÔNG đưa — router
 /// (Wave 2) sẽ điền khi có; thiếu key thì renderer vẽ mặc định ("/"/"—").
-/// "version" giữ nguyên "4.0.0" (không tự thêm "v") — renderer tự thêm
+/// "version" giữ nguyên "1.0.0" (không tự thêm "v") — renderer tự thêm
 /// "v" khi vẽ, theo JS luôn vẽ "v"+botVersion.
 pub fn status_spec(
     bot_name: &str,
@@ -439,7 +439,7 @@ mod tests {
         let spec = status_spec(
             "JOHN TRAN",
             "",
-            "4.0.0",
+            "1.0.0",
             90061,
             "Nhóm hiện tại",
             true,
@@ -458,7 +458,7 @@ mod tests {
         assert_eq!(spec["os"], "darwin");
         assert_eq!(spec["kernel"], "24.6.0");
         assert_eq!(spec["arch"], "arm64");
-        assert_eq!(spec["version"], "4.0.0");
+        assert_eq!(spec["version"], "1.0.0");
         assert_eq!(spec["group"]["name"], "Nhóm hiện tại");
         assert_eq!(spec["group"]["enabled"], true);
     }

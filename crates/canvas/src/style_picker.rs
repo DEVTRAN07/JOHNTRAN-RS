@@ -121,7 +121,7 @@ fn menu_thumb_spec(style_id: u8) -> Value {
         "theme": "Aurora Cyber",
         "requesterName": "JOHNTRAN",
         "requesterAvatarPath": "",
-        "botVersion": "4.0.0",
+        "botVersion": "1.0.0",
         "prefix": "/",
         "page": 1,
         "commands": menu_groups_json(),

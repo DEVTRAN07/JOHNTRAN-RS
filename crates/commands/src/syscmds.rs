@@ -780,7 +780,7 @@ pub async fn run_menu(
         requester_name,
         requester_avatar_url,
         requester_avatar_path,
-        "4.0.0",
+        "1.0.0",
         &ctx.config.prefix,
         groups,
         total_commands,
@@ -2561,7 +2561,7 @@ mod tests {
             category: "Âm nhạc trực tuyến".to_string(),
             slug: "nhac".to_string(),
         }];
-        let spec = menu_spec("JOHNTRAN", "", "", "4.0.0", "/", &groups, 3);
+        let spec = menu_spec("JOHNTRAN", "", "", "1.0.0", "/", &groups, 3);
         assert_eq!(spec["type"], "menu");
         assert_eq!(spec["prefix"], "/");
         assert_eq!(spec["totalCommands"], 3);
@@ -2575,7 +2575,7 @@ mod tests {
     #[test]
     fn with_menu_style_nhét_menu_style_vao_spec() {
         let groups: Vec<MenuGroup> = vec![];
-        let spec = menu_spec("JOHNTRAN", "", "", "4.0.0", "/", &groups, 0);
+        let spec = menu_spec("JOHNTRAN", "", "", "1.0.0", "/", &groups, 0);
         // menu_spec gốc KHÔNG có menuStyle (chữ ký đã chốt trên main).
         assert!(spec.get("menuStyle").is_none());
         // run_menu nhét qua with_menu_style: giữ nguyên các field khác.
@@ -2583,9 +2583,9 @@ mod tests {
         assert_eq!(spec["menuStyle"], 5);
         assert_eq!(spec["type"], "menu");
         // Số ngoài khoảng → clamp về 1 (Aurora hiện tại).
-        let spec = with_menu_style(menu_spec("JOHNTRAN", "", "", "4.0.0", "/", &groups, 0), 9);
+        let spec = with_menu_style(menu_spec("JOHNTRAN", "", "", "1.0.0", "/", &groups, 0), 9);
         assert_eq!(spec["menuStyle"], 1);
-        let spec = with_menu_style(menu_spec("JOHNTRAN", "", "", "4.0.0", "/", &groups, 0), 0);
+        let spec = with_menu_style(menu_spec("JOHNTRAN", "", "", "1.0.0", "/", &groups, 0), 0);
         assert_eq!(spec["menuStyle"], 1);
     }
 
