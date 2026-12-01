@@ -2592,6 +2592,21 @@ impl Router {
     /// và event `file_done` cũng không về trong 120s. Mỗi lần upload
     /// là độc lập nên thử lại 1 lần thường qua được; các lỗi upload
     /// khác (mạng rớt, file lỗi, hết dung lượng...) thì KHÔNG retry.
+    ///
+    /// GIỮ retry này (quyết 2026-11-30, soát lại sau commit `be4afe5b`):
+    /// các fix sau đó chỉ sửa phía CLIENT — zalo-rs `f9d0f71a` (đăng ký
+    /// callback `file_done` trước khi POST chunk cuối + stash event về
+    /// sớm) và `9039b52c` (upload chunk song song + đăng ký ngay khi
+    /// chunk đầu về) — còn lỗi này vẫn xảy ra khi phía SERVER không
+    /// phát `file_done` trong 120s VÀ chunk response cũng không có
+    /// `fileUrl`; `resolve_file_url` ở zalo-rs pin `9039b52c` vẫn trả
+    /// đúng câu lỗi này trong trường hợp đó, và không có code nào
+    /// phía bot sửa được server. Prefetch + cache media (mục 10,
+    /// head `d097ad3d`) chỉ cache search/resolve/audio/thumb, KHÔNG
+    /// chạm bước upload nên không làm retry này thừa. Retry chỉ
+    /// chạy đúng 1 lần, đúng 1 câu lỗi này, nên chi phí ~0 khi
+    /// upload bình thường; bỏ nó sẽ biến lỗi server thỉnh thoảng
+    /// thành lỗi user thấy được sau 120s chờ.
     fn scl_upload_thieu_file_url(e: &str) -> bool {
         e.contains("without a fileUrl") || e.contains("file_done event never arrived")
     }
@@ -2793,6 +2808,12 @@ impl Router {
         // event `file_done` không về trong 120s) — lỗi này thử lại
         // 1 lần sau 3s, mỗi lần upload là độc lập nên thường qua
         // được; các lỗi khác báo luôn, không retry.
+        // GIỮ retry (soát 2026-11-30): đây là BƯỚC UPLOAD voice,
+        // không phải search/resolve/tải/transcode (mấy bước đó đã
+        // có cache ở mục 10) — lỗi còn lại là server không phát
+        // `file_done` + chunk không có `fileUrl`, upstream pin
+        // `9039b52c` vẫn trả câu lỗi này; chỉ 1 lần retry nên
+        // không che lỗi khác, không lặp vô hạn.
         let mut lan_thu = 0;
         let voice_url = loop {
             match bot
