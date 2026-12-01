@@ -2496,13 +2496,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lenh_du_72_theo_nhom_menu() {
+    async fn lenh_du_theo_nhom_menu() {
         let (st, path) = state_for_test("commands");
         let v = st.commands_json();
-        // 73 = 74 lệnh registry trừ "menu" (không thuộc nhóm nào).
-        assert_eq!(v["total"], 73);
-        assert_eq!(commands::admin::COMMAND_REGISTRY.len(), 74);
-        // Tổng các nhóm cũng phải bằng 73 ("menu" không có trong danh
+        // Kỳ vọng suy ra từ registry thật: mọi lệnh trừ "menu" (không
+        // thuộc nhóm nào) đều có trong panel. Không hardcode tổng — test
+        // cũ assert 69 đã lệch khi registry thêm lệnh (add/get/mybank/tt).
+        let expected = commands::admin::COMMAND_REGISTRY
+            .iter()
+            .filter(|m| m.name != "menu")
+            .count();
+        assert_eq!(v["total"], expected as u64);
+        // Tổng các nhóm cũng phải bằng kỳ vọng ("menu" không có trong danh
         // sách lệnh của panel, giống /menu).
         let sum: usize = v["groups"]
             .as_array()
@@ -2510,7 +2515,7 @@ mod tests {
             .iter()
             .map(|g| g["count"].as_u64().unwrap_or(0) as usize)
             .sum();
-        assert_eq!(sum, 73);
+        assert_eq!(sum, expected);
         // "menu" không bị gom vào Tools như trước.
         assert!(!v["groups"]
             .as_array()

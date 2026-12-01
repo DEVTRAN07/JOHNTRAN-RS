@@ -630,30 +630,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_lenh_cu_tra_du_72() {
+    async fn api_lenh_cu_tra_du() {
         let st = state_for_test("");
         let r = handle_request("GET", "/panel/api/commands", "", None, &[], &st)
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&r.body).unwrap();
-        // 73 = 74 lệnh registry trừ "menu" (không thuộc nhóm nào).
-        assert_eq!(v["total"], 73);
+        // Kỳ vọng suy ra từ registry thật: panel liệt kê mọi lệnh trừ
+        // "menu" (không thuộc nhóm nào). Không hardcode tổng — test cũ
+        // assert 69 đã lệch khi registry thêm lệnh (add/get/mybank/tt).
+        let expected = commands::admin::COMMAND_REGISTRY
+            .iter()
+            .filter(|m| m.name != "menu")
+            .count() as u64;
+        assert_eq!(v["total"], expected);
         let cmds = v["commands"].as_array().unwrap();
-        assert_eq!(cmds.len(), 73);
+        assert_eq!(cmds.len(), expected as usize);
         // "menu" không thuộc nhóm nào nên không có trong danh sách.
         assert!(!cmds.iter().any(|c| c["name"] == "menu"));
         assert!(cmds.iter().any(|c| c["name"] == "gif"));
         assert!(!cmds[0]["category"].as_str().unwrap_or("").is_empty());
         assert!(v["folderCount"].as_u64().unwrap() > 0);
+        // Mọi lệnh registry (trừ "menu") đều phải có mặt trong panel.
+        for m in commands::admin::COMMAND_REGISTRY {
+            if m.name == "menu" {
+                continue;
+            }
+            assert!(
+                cmds.iter().any(|c| c["name"] == m.name),
+                "panel thieu lenh {}",
+                m.name
+            );
+        }
         // Audit lệnh.
         let r = handle_request("GET", "/panel/api/commands/status", "", None, &[], &st)
             .await
             .unwrap();
         let v: Value = serde_json::from_slice(&r.body).unwrap();
-        assert_eq!(v["total"], 73);
+        assert_eq!(v["total"], expected);
         assert_eq!(
             v["ready"].as_u64().unwrap() + v["blocked"].as_u64().unwrap(),
-            73
+            expected
         );
     }
 
