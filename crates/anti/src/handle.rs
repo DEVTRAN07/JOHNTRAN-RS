@@ -2053,6 +2053,18 @@ impl<'a> Plan<'a> {
         let qr_blocked = self.flags.anti_qr && kind == Some("qr");
         let photo_blocked = self.flags.anti_photo && matches!(kind, Some("photo") | Some("qr"));
         if let Some((flag, _, label)) = media_block {
+            // GIF do chính acc bot gửi (vd GIF autosend theo giờ): miễn
+            // trừ khỏi anti_gif — so sender uid với uid bot lúc login
+            // (`is_bot_authored`, helper dùng chung với enforce()/nude).
+            // Live 2026-11-28: echo Zalo trả về với uidFrom = uid thật
+            // của bot, isSelf không bật (expand chỉ bật isSelf khi
+            // uidFrom == "0") nên `should_skip_self` không chặn được,
+            // anti_gif xóa mất GIF autosend. Chỉ miễn anti_gif: các
+            // anti khác vẫn kiểm tra tin bot như cũ khi
+            // `allow_self_anti=true` (tự kiểm thử anti).
+            if *flag == "anti_gif" && self.is_bot_authored() {
+                return MediaStage::Pass;
+            }
             return MediaStage::Violate(self.violation(
                 &format!("{flag}_warnings"),
                 &format!("nhóm không cho phép gửi {label}."),
@@ -2977,6 +2989,43 @@ mod tests {
             let out2 = h.plan(AntiEventType::Message, &ev_text("chao"));
             assert!(is_ignore(&out2), "co {flag} khong chan tin chu: {out2:?}");
         }
+    }
+
+    #[test]
+    fn anti_gif_khong_xoa_gif_do_bot_gui() {
+        // Hồi quy live 2026-11-28 19:02 + 20:44: GIF autosend của chính
+        // bot bị anti_gif xóa. Echo Zalo trả về với uidFrom = uid thật
+        // của bot, isSelf không bật (expand chỉ bật isSelf khi
+        // uidFrom == "0") nên `should_skip_self` không chặn được.
+        // allow_self_anti=true = mặc định config: tin bot vẫn qua anti.
+        let gif = |uid: &str, is_self: bool| {
+            json!({"threadId": "G1", "isSelf": is_self, "data": {"uidFrom": uid, "dName": "Bot", "msgType": "chat.gif", "content": {"href": "https://x/g.gif"}, "cliMsgId": "c1", "msgId": "m1"}})
+        };
+        let mut h = Harness::new();
+        h.flags.anti_gif = true;
+        h.allow_self_anti = true;
+        // GIF do bot gửi, uid thật, isSelf=false (dạng echo autosend).
+        let out = h.plan(AntiEventType::Message, &gif("BOT1", false));
+        assert!(is_ignore(&out), "gif do bot gui (uid that) khong bi xoa: {out:?}");
+        // GIF do bot gửi, dạng isSelf=true.
+        let out = h.plan(AntiEventType::Message, &gif("BOT1", true));
+        assert!(is_ignore(&out), "gif do bot gui (isSelf) khong bi xoa: {out:?}");
+        // GIF do người khác gửi vẫn bị xóa theo luật cũ.
+        let out = h.plan(AntiEventType::Message, &gif("U1", false));
+        assert!(
+            has_delete(actions_of(&out).expect("gif nguoi khac phai bi xoa")),
+            "gif nguoi khac phai bi xoa: {out:?}"
+        );
+        // Miễn trừ chỉ cho gif: ảnh do bot gửi vẫn bị anti_photo xóa.
+        let mut h2 = Harness::new();
+        h2.flags.anti_photo = true;
+        h2.allow_self_anti = true;
+        let photo = json!({"threadId": "G1", "isSelf": false, "data": {"uidFrom": "BOT1", "dName": "Bot", "msgType": "chat.photo", "content": {"href": "https://x/p.jpg"}, "cliMsgId": "c1", "msgId": "m1"}});
+        let out = h2.plan(AntiEventType::Message, &photo);
+        assert!(
+            has_delete(actions_of(&out).expect("anh do bot gui van bi anti_photo xoa")),
+            "anh do bot gui van bi anti_photo xoa: {out:?}"
+        );
     }
 
     #[test]
