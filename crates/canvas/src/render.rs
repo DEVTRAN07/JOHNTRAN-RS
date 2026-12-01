@@ -1676,6 +1676,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "getlink", desc: "Lấy link từ tin nhắn reply", role: 0 },
             MenuCmd { name: "getvd", desc: "Gửi lại bản gốc video reply", role: 0 },
             MenuCmd { name: "getvoice", desc: "Trích audio từ video reply", role: 0 },
+            MenuCmd { name: "mybank", desc: "Hiện mã QR ngân hàng để chuyển khoản", role: 0 },
             MenuCmd { name: "tiktok", desc: "Tải video/nhạc TikTok theo link", role: 0 },
         ],
         "music" => &[
@@ -1687,6 +1688,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "noitu", desc: "Game nối từ theo lượt trong nhóm", role: 0 },
             MenuCmd { name: "sam", desc: "Sâm Lốc 2–4 người, 10 lá mỗi người", role: 0 },
             MenuCmd { name: "tlmn", desc: "Tiến Lên Miền Nam 2–4 người", role: 0 },
+            MenuCmd { name: "tt", desc: "Phi Thăng Tiên Giới — tu tiên theo nhóm", role: 0 },
         ],
         "tools" => &[
             MenuCmd { name: "autodown", desc: "Tự động tải media từ link", role: 0 },
@@ -8595,6 +8597,55 @@ mod tests {
         });
         let png = dispatch(&spec).expect("menu");
         assert_eq!(png_size(&png), (750, 527));
+    }
+
+    #[test]
+    fn menu_cmds_for_khop_registry_73_lenh() {
+        // Bảng chip/badge phải khớp registry thật (74 lệnh trừ "menu" = 73):
+        // UTILITY 8 (có /mybank), GAME 5 (có /tt), BOT 8 (có /style),
+        // HIDDEN 8 (có ask/gif/meme/pin), ADMIN 8 (không có "menu" ảo).
+        // Đổi registry thì sửa cả bảng này (xem menu_cmds_for).
+        let slugs = [
+            ("info", 2),
+            ("public", 8),
+            ("music", 2),
+            ("game", 5),
+            ("tools", 5),
+            ("anti", 24),
+            ("manager", 3),
+            ("admin", 8),
+            ("bot", 8),
+            ("hidden", 8),
+        ];
+        let mut total = 0usize;
+        for (slug, want) in slugs {
+            let cmds = menu_cmds_for(slug);
+            assert_eq!(cmds.len(), want, "nhóm {slug} lệch");
+            total += cmds.len();
+            // Sắp theo tên như collect_menu_groups, không trùng tên.
+            let names: Vec<&str> = cmds.iter().map(|c| c.name).collect();
+            let mut sorted = names.clone();
+            sorted.sort();
+            assert_eq!(names, sorted, "nhóm {slug} chưa sắp theo tên");
+            let mut dedup = names.clone();
+            dedup.sort();
+            dedup.dedup();
+            assert_eq!(names.len(), dedup.len(), "nhóm {slug} trùng tên");
+        }
+        assert_eq!(total, 73);
+        assert_eq!(menu_cmds_for("test").len(), 0);
+        let has = |slug: &str, name: &str| {
+            menu_cmds_for(slug).iter().any(|c| c.name == name)
+        };
+        assert!(has("public", "mybank"), "thiếu /mybank ở Utility");
+        assert!(has("game", "tt"), "thiếu /tt ở Game");
+        assert!(has("bot", "style"), "thiếu /style ở Bot");
+        assert!(has("hidden", "ask") && has("hidden", "gif"));
+        assert!(has("hidden", "meme") && has("hidden", "pin"));
+        assert!(!has("admin", "menu"), "nhóm admin không được có lệnh menu ảo");
+        // Badge folder: public bắt đầu bằng afk (role 2) nên badge QTV BOT.
+        assert_eq!(folder_role("public"), 2);
+        assert_eq!(folder_role("game"), 0);
     }
 
     #[test]
