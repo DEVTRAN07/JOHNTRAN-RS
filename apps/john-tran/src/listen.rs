@@ -3791,6 +3791,20 @@ async fn remember_echo(rt: &AntiRuntime, thread_id: &str, text: &str, now_ms: u6
         .remember(thread_id, &serde_json::json!({"content": text}), now_ms);
 }
 
+/// Đuôi file cho file tạm khôi phục: GIF thật (magic GIF87a/GIF89a)
+/// phải giữ đuôi `.gif` để upstream `send_message_options` tách sang
+/// đường `gif?` riêng — file tạm khôi phục GIF đã thu hồi trước đây
+/// tên `...anti_undo_<ts>.dat` (không đuôi) nên GIF bị gửi qua đường
+/// ảnh và flatten thành tĩnh. Chỉ sniff magic bytes, không tin
+/// URL/header (tránh gắn nhầm `.gif` cho file khác).
+fn restore_temp_gif_suffix(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ".gif"
+    } else {
+        ""
+    }
+}
+
 /// Tải 1 URL về file tạm (cho khôi phục ảnh/file đã thu hồi). Trả đường
 /// dẫn file tạm; caller gửi xong thì xóa.
 async fn download_to_temp(url: &str, hint: &str) -> Result<PathBuf, String> {
@@ -3819,10 +3833,11 @@ async fn download_to_temp(url: &str, hint: &str) -> Result<PathBuf, String> {
         .take(40)
         .collect();
     let path = std::env::temp_dir().join(format!(
-        "restore-{}-{}-{}",
+        "restore-{}-{}-{}{}",
         std::process::id(),
         now_ms(),
-        if safe_hint.is_empty() { "file" } else { &safe_hint }
+        if safe_hint.is_empty() { "file" } else { &safe_hint },
+        restore_temp_gif_suffix(&bytes)
     ));
     tokio::fs::write(&path, &bytes)
         .await
@@ -6171,6 +6186,15 @@ mod tests {
         assert!(key(42, "text") != key(43, "photo"));
         assert!(key(43, "photo") == key(43, "photo"));
         assert!(key(0, "text") != key(0, "photo"));
+    }
+
+    #[test]
+    fn restore_temp_gif_suffix_chi_gif_that_moi_co_duoi() {
+        assert_eq!(restore_temp_gif_suffix(b"GIF89a\x01\x02"), ".gif");
+        assert_eq!(restore_temp_gif_suffix(b"GIF87a\x01\x02"), ".gif");
+        assert_eq!(restore_temp_gif_suffix(b"\x89PNG\r\n\x1a\n"), "");
+        assert_eq!(restore_temp_gif_suffix(b""), "");
+        assert_eq!(restore_temp_gif_suffix(b"GIF89"), "");
     }
 
     #[test]
