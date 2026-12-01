@@ -9212,6 +9212,7 @@ mod tests {
         assert_eq!(command_cooldown_secs("ask"), 5);
     }
 
+    #[test]
     fn mybank_cooldown_2_giay_va_spec_dung() {
         // /mybank render local (không gọi mạng) nên cooldown 2s như
         // gif/pin/meme/afk.
