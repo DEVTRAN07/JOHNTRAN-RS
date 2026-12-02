@@ -1654,6 +1654,23 @@ fn find_font(cands: &[&str]) -> Option<Font> {
     None
 }
 
+/// Font mono nhúng trong binary: JetBrains Mono (OFL 1.1, đủ glyph tiếng
+/// Việt). DejaVu Sans Mono trên VM thiếu ~60 glyph hỏi/ngã (Ả Ắ Ấ Ế Ố Ổ
+/// Ở Ử Ỷ …) nên text mono tiếng Việt bị rụng chữ (vd "QUẢN" → "QUN").
+/// Style "Aurora Flat" (menu_style 7) vẽ label/số/chip bằng mono nên cần
+/// font này để chữ Việt đúng trên mọi máy (kể cả máy không có Menlo).
+/// Font nhúng base64 trong `crate::mono_fonts` (push-files chỉ nhận file
+/// text UTF-8 nên không đẩy được file `.ttf` nhị phân); giấy phép OFL ở
+/// `crates/canvas/assets/fonts/OFL.txt`.
+fn load_embedded_mono(bold: bool) -> Option<Font> {
+    let data = if bold {
+        crate::mono_fonts::jetbrains_mono_bold_bytes()
+    } else {
+        crate::mono_fonts::jetbrains_mono_regular_bytes()
+    };
+    Font::from_bytes(data, FontSettings::default()).ok()
+}
+
 /// Cache font đã parse (OnceLock): font hệ thống không đổi trong vòng
 /// đời process — đọc + parse lại 8 font mỗi lần render tốn hàng trăm ms
 /// (probe ~5s trên VM throttle, 1.5 CPU chia sẻ). Muốn nhận font mới
@@ -1704,18 +1721,26 @@ impl Fonts {
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         ])
         .unwrap_or_else(|| bold.clone());
-        let mono = find_font(&[
-            "/System/Library/Fonts/Menlo.ttc",
-            "/System/Library/Fonts/Supplemental/Courier New.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        ])
-        .unwrap_or_else(|| regular.clone());
-        let mono_bold = find_font(&[
-            "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
-            "C:\\Windows\\Fonts\\consolab.ttf",
-        ])
-        .unwrap_or_else(|| bold.clone());
+        // Mono: ưu tiên JetBrains Mono nhúng sẵn (đủ glyph tiếng Việt),
+        // fallback font hệ thống như trước nếu file nhúng lỗi.
+        let mono = load_embedded_mono(false)
+            .or_else(|| {
+                find_font(&[
+                    "/System/Library/Fonts/Menlo.ttc",
+                    "/System/Library/Fonts/Supplemental/Courier New.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                ])
+            })
+            .unwrap_or_else(|| regular.clone());
+        let mono_bold = load_embedded_mono(true)
+            .or_else(|| {
+                find_font(&[
+                    "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                    "C:\\Windows\\Fonts\\consolab.ttf",
+                ])
+            })
+            .unwrap_or_else(|| bold.clone());
         Self {
             regular,
             bold,

@@ -1,9 +1,9 @@
-//! /style — chọn mẫu menu (6 mẫu) + mẫu thông báo (2 mẫu) THEO NHÓM.
+//! /style — chọn mẫu menu (7 mẫu) + mẫu thông báo (2 mẫu) THEO NHÓM.
 //!
 //! User chốt 2026-11-27 ~16:27–16:41 (xem style-spec.md):
-//! - `/style` (không args) → thẻ CARD Canvas picker: 6 mẫu menu + 2 mẫu tb
+//! - `/style` (không args) → thẻ CARD Canvas picker: 7 mẫu menu + 2 mẫu tb
 //!   nằm trong card để chọn, KHÔNG trả text trơn.
-//! - `/style menu [1-6]` (+ `random|next|reset`; reset = về 1 Aurora),
+//! - `/style menu [1-7]` (+ `random|next|reset`; reset = về 1 Aurora),
 //!   `/style tb [1|2]`. Args sai → 1 dòng hướng dẫn ngắn.
 //! - Chọn THEO NHÓM, lưu bền. Chỉ QTV Bot và Admin đổi được; người
 //!   thường gõ thì báo không có quyền (dùng mẫu tb đang chọn của nhóm).
@@ -11,7 +11,8 @@
 //! Mẫu menu (hợp đồng với worker canvas):
 //! 1 = Aurora hiện tại (mặc định), 2 = Classic Modern Grid,
 //! 3 = Aurora Cyber HUD V2, 4 = Frosted Glass Welcome,
-//! 5 = Pastel Neumorphic, 6 = Starry Night Cyber Glass.
+//! 5 = Pastel Neumorphic, 6 = Starry Night Cyber Glass,
+//! 7 = Aurora Flat (nâng cấp từ Aurora: nền phẳng + chữ cố định).
 //! Mẫu tb: 1 = Thẻ RTF Hiện Đại, 2 = Minimalist Capsule 1 dòng (mặc định).
 //!
 //! Lưu trữ: file riêng theo nhóm `style/<thread_id>.json`
@@ -49,7 +50,7 @@ pub const DEFAULT_TB_STYLE: u8 = 2;
 
 /// Hướng dẫn ngắn 1 dòng khi gõ sai cú pháp.
 pub const STYLE_USAGE: &str =
-    "Dùng /style để xem bảng mẫu. Đổi menu: /style menu 1-6|random|next|reset. Đổi thông báo: /style tb 1|2.";
+    "Dùng /style để xem bảng mẫu. Đổi menu: /style menu 1-7|random|next|reset. Đổi thông báo: /style tb 1|2.";
 
 /// Lựa chọn style của 1 nhóm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,9 +180,9 @@ pub fn write_group_style(dir: &Path, thread_id: &str, style: GroupStyle) -> Resu
 // ── Chuẩn hóa args ────────────────────────────────────────────────────────
 
 /// Port mẫu `normalize_selection` của /theme cho menu:
-/// `"1".."6"` → số đó; `random|rand|ngau-nhien|ngẫu nhiên` → số ngẫu
-/// nhiên 1..=6; `next|tiep|tiếp|ke-tiep|kế-tiếp` → mẫu kế tiếp, quay
-/// vòng 6 → 1; `reset|default` → 1 (Aurora). `None` = không hợp lệ.
+/// `"1".."7"` → số đó; `random|rand|ngau-nhien|ngẫu nhiên` → số ngẫu
+/// nhiên 1..=7; `next|tiep|tiếp|ke-tiep|kế-tiếp` → mẫu kế tiếp, quay
+/// vòng 7 → 1; `reset|default` → 1 (Aurora). `None` = không hợp lệ.
 pub fn normalize_menu_selection(input: &str, current: u8) -> Option<u8> {
     let value = input.trim().to_lowercase();
     if ["random", "rand", "ngau-nhien", "ngẫu nhiên"].contains(&value.as_str()) {
@@ -189,18 +190,18 @@ pub fn normalize_menu_selection(input: &str, current: u8) -> Option<u8> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        return Some((n % 6) as u8 + 1);
+        return Some((n % 7) as u8 + 1);
     }
     if ["next", "tiep", "tiếp", "ke-tiep", "kế-tiếp"].contains(&value.as_str()) {
         let cur = clamp_menu_style(current);
-        return Some(if cur >= 6 { 1 } else { cur + 1 });
+        return Some(if cur >= 7 { 1 } else { cur + 1 });
     }
     if ["reset", "default"].contains(&value.as_str()) {
         return Some(DEFAULT_MENU_STYLE);
     }
     if value.len() == 1 {
         if let Some(n) = value.chars().next().and_then(|c| c.to_digit(10)) {
-            if (1..=6).contains(&n) {
+            if (1..=7).contains(&n) {
                 return Some(n as u8);
             }
         }
@@ -252,15 +253,36 @@ pub fn style_picker_spec(style: GroupStyle, notice: &str) -> Value {
     })
 }
 
-/// Text dự phòng khi vẽ thẻ picker lỗi — liệt kê 6 mẫu + 2 mẫu tb.
+/// Nhét cờ Flat vào spec khi nhóm đã chọn mẫu 7 "Aurora Flat" — cùng
+/// đường với `run_menu`/`with_menu_style` (đọc style nhóm đã lưu rồi
+/// nhét vào spec trước khi render), chỉ khác token: các họ card ngoài
+/// menu (media-card, mybank, tutien hoso) bật Flat qua `"flat": true`
+/// (xem `canvas::menu_style::flat_enabled`), không qua `"menuStyle"`.
+/// Nhóm chọn mẫu 1..=6 (hoặc chưa chọn gì) → spec giữ nguyên.
+/// Không đổi hành vi style 1..=6.
+pub fn with_flat_for_group(spec: Value, thread_id: &str) -> Value {
+    with_flat_for_group_in_dir(spec, &style_dir(), thread_id)
+}
+
+/// Như `with_flat_for_group` nhưng đọc/ghi trong `dir` cho trước — để
+/// test không phải đổi biến môi trường `JT_STYLE_DIR` chung của cả
+/// tiến trình test (như `run_style_in_dir`).
+pub fn with_flat_for_group_in_dir(mut spec: Value, dir: &Path, thread_id: &str) -> Value {
+    if read_group_style(dir, thread_id).menu_style == canvas::menu_style::MENU_STYLE_FLAT {
+        spec["flat"] = json!(true);
+    }
+    spec
+}
+
+/// Text dự phòng khi vẽ thẻ picker lỗi — liệt kê 7 mẫu + 2 mẫu tb.
 pub fn fallback_text(style: GroupStyle, notice: &str) -> String {
     let mut lines: Vec<String> = vec!["🎨 JOHNTRAN · CHỌN STYLE".to_string()];
     if !notice.is_empty() {
         lines.push(notice.to_string());
     }
     lines.push(String::new());
-    lines.push("MENU — 6 MẪU:".to_string());
-    for id in 1u8..=6 {
+    lines.push("MENU — 7 MẪU:".to_string());
+    for id in 1u8..=7 {
         let (name, _) = menu_style_meta(id).unwrap_or(("?", "?"));
         lines.push(format!(
             "{}{}. {} — /style menu {}",
@@ -326,7 +348,7 @@ async fn render_picker_temp(
 ///   (Router KHÔNG chặn trước như /theme — chặn trước sẽ trả
 ///   `ROLE_DENIED` trơn, mất format tb của nhóm.)
 /// - Không args / `help|list|show` → thẻ picker.
-/// - `menu <1-6|random|next|reset>` / `tb <1|2>` → lưu theo nhóm rồi gửi
+/// - `menu <1-7|random|next|reset>` / `tb <1|2>` → lưu theo nhóm rồi gửi
 ///   lại thẻ picker kèm notice xác nhận.
 /// - Args sai → 1 dòng hướng dẫn ngắn (không hiện thẻ).
 pub async fn run_style(ctx: &CmdCtx<'_>) -> CmdReply {
@@ -488,8 +510,8 @@ mod tests {
     // ── normalize_menu_selection ──
 
     #[test]
-    fn menu_chon_so_1_den_6() {
-        for n in 1u8..=6 {
+    fn menu_chon_so_1_den_7() {
+        for n in 1u8..=7 {
             assert_eq!(
                 normalize_menu_selection(&n.to_string(), 1),
                 Some(n),
@@ -502,7 +524,8 @@ mod tests {
     #[test]
     fn menu_next_quay_vong_va_tu_dong_nghia() {
         assert_eq!(normalize_menu_selection("next", 1), Some(2));
-        assert_eq!(normalize_menu_selection("next", 6), Some(1));
+        assert_eq!(normalize_menu_selection("next", 6), Some(7));
+        assert_eq!(normalize_menu_selection("next", 7), Some(1));
         for w in ["tiep", "tiếp", "ke-tiep", "kế-tiếp", "NEXT"] {
             assert_eq!(normalize_menu_selection(w, 2), Some(3), "từ {w} phải ra next");
         }
@@ -515,13 +538,13 @@ mod tests {
         }
         for w in ["random", "rand", "ngau-nhien", "ngẫu nhiên", "RANDOM"] {
             let got = normalize_menu_selection(w, 1).expect("random phải ra số");
-            assert!((1..=6).contains(&got), "random ra ngoài 1-6: {got}");
+            assert!((1..=7).contains(&got), "random ra ngoài 1-7: {got}");
         }
     }
 
     #[test]
     fn menu_sai_tra_none() {
-        for w in ["", "0", "7", "9", "xyz", "mau-do", "2.5"] {
+        for w in ["", "0", "8", "9", "xyz", "mau-do", "2.5"] {
             assert_eq!(normalize_menu_selection(w, 1), None, "từ {w:?} phải sai");
         }
     }
@@ -620,9 +643,47 @@ mod tests {
             "",
         );
         assert!(text.contains("✓ 6. Starry Night Cyber Glass"));
+        assert!(text.contains("7. Aurora Flat"));
         assert!(text.contains("✓ 2. Minimalist Capsule"));
-        assert!(text.contains("MENU — 6 MẪU:"));
+        assert!(text.contains("MENU — 7 MẪU:"));
         assert!(text.contains("THÔNG BÁO — 2 MẪU:"));
+    }
+
+    // ── with_flat_for_group ──
+
+    #[test]
+    fn with_flat_chi_nhan_khi_nhom_chon_7() {
+        let dir = fresh_style_dir();
+        // Nhóm chưa chọn gì (mặc định 1) → spec giữ nguyên, không có "flat".
+        let spec = with_flat_for_group_in_dir(json!({"type": "mybank"}), &dir, "111");
+        assert!(spec.get("flat").is_none());
+        // Nhóm chọn 3 → vẫn không có "flat" (style 1..=6 không đổi).
+        write_group_style(
+            &dir,
+            "111",
+            GroupStyle {
+                menu_style: 3,
+                tb_style: 2,
+            },
+        )
+        .unwrap();
+        let spec = with_flat_for_group_in_dir(json!({"type": "mybank"}), &dir, "111");
+        assert!(spec.get("flat").is_none());
+        // Nhóm chọn 7 → nhét "flat": true; nhóm khác vẫn không.
+        write_group_style(
+            &dir,
+            "111",
+            GroupStyle {
+                menu_style: 7,
+                tb_style: 2,
+            },
+        )
+        .unwrap();
+        let spec = with_flat_for_group_in_dir(json!({"type": "mybank"}), &dir, "111");
+        assert_eq!(spec["flat"], true);
+        let spec = with_flat_for_group_in_dir(json!({"type": "mybank"}), &dir, "222");
+        assert!(spec.get("flat").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── run_style ──

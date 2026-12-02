@@ -1,4 +1,4 @@
-//! Thẻ picker của lệnh /style — card Canvas liệt kê 6 mẫu menu + 2 mẫu tb
+//! Thẻ picker của lệnh /style — card Canvas liệt kê 7 mẫu menu + 2 mẫu tb
 //! để chọn (user chốt 2026-11-27 ~16:40: "/style sẽ ra card ... mẫu đó vào
 //! trong card").
 //!
@@ -12,7 +12,8 @@
 //! Mapping mẫu (xem style-spec.md):
 //! 1 = Aurora hiện tại (mặc định), 2 = Classic Modern Grid (demo 1),
 //! 3 = Aurora Cyber HUD V2 (demo 2), 4 = Frosted Glass Welcome (demo 3),
-//! 5 = Pastel Neumorphic (demo 4), 6 = Starry Night Cyber Glass (demo 5).
+//! 5 = Pastel Neumorphic (demo 4), 6 = Starry Night Cyber Glass (demo 5),
+//! 7 = Aurora Flat (nâng cấp từ Aurora: nền phẳng + chữ cố định theo vai trò).
 //! 2 mẫu tb: 1 = Thẻ RTF Hiện Đại, 2 = Minimalist Capsule 1 dòng (mặc định).
 //! Thumbnail dùng chung renderer menu hiện tại để số liệu lấy từ registry
 //! thay vì đóng đinh số lệnh cũ; tb dùng ví dụ đã chốt 21:47 (Anti-Link).
@@ -27,10 +28,10 @@ use crate::theme::{
     stroke_round_rect,
 };
 
-/// Kích thước thẻ picker (1280 rộng; cao 1216 để đủ chỗ cho thumbnail
-/// thật 6 mẫu menu + 2 mẫu tb — ô xem trước cao hơn bản placeholder cũ).
+/// Kích thước thẻ picker (1280 rộng; cao 1566 để đủ chỗ cho thumbnail
+/// thật 7 mẫu menu (3 hàng) + 2 mẫu tb — ô xem trước cao hơn bản placeholder cũ).
 pub const PICKER_WIDTH: u32 = 1280;
-pub const PICKER_HEIGHT: u32 = 1216;
+pub const PICKER_HEIGHT: u32 = 1566;
 
 /// Tên + mô tả ngắn của 1 mẫu menu (dùng chung cho thẻ picker và text
 /// fallback khi render lỗi). `None` = số mẫu không hợp lệ.
@@ -42,6 +43,7 @@ pub fn menu_style_meta(id: u8) -> Option<(&'static str, &'static str)> {
         4 => ("Frosted Glass Welcome", "Kính mờ · chào mừng"),
         5 => ("Pastel Neumorphic", "Pastel mềm · 10 mục"),
         6 => ("Starry Night Cyber Glass", "Đêm sao · kính cyber"),
+        7 => ("Aurora Flat", "Nền phẳng · chữ cố định"),
         _ => return None,
     })
 }
@@ -55,9 +57,9 @@ pub fn tb_style_meta(id: u8) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// Số mẫu menu hợp lệ (1..=6), sai → mặc định 1 (Aurora hiện tại).
+/// Số mẫu menu hợp lệ (1..=7), sai → mặc định 1 (Aurora hiện tại).
 pub fn clamp_menu_style(v: u8) -> u8 {
-    if (1..=6).contains(&v) {
+    if (1..=7).contains(&v) {
         v
     } else {
         1
@@ -302,7 +304,7 @@ fn draw_tb_tile(pm: &mut Pixmap, fonts: &Fonts, id: u8, x: f32, y: f32, selected
 }
 
 /// Vẽ thẻ picker /style từ spec JSON:
-/// `{ "type": "style-picker", "menuStyle": 1-6, "tbStyle": 1-2,
+/// `{ "type": "style-picker", "menuStyle": 1-7, "tbStyle": 1-2,
 ///    "notice": "..." }` — số ngoài khoảng → về mặc định (1 / 2).
 pub fn render_style_picker(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
@@ -333,7 +335,7 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         &mut pm,
         &fonts,
         "JT-Regular",
-        "6 mẫu menu + 2 mẫu thông báo · chọn theo nhóm · chỉ QTV Bot và Admin đổi được",
+        "7 mẫu menu + 2 mẫu thông báo · chọn theo nhóm · chỉ QTV Bot và Admin đổi được",
         40.0,
         100.0,
         19.0,
@@ -341,12 +343,12 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         "left",
     );
 
-    // Mục MENU: lưới 3 cột x 2 hàng (ô 384x330).
+    // Mục MENU: lưới 3 cột x 3 hàng (ô 384x330) — 7 mẫu.
     draw_text(
         &mut pm,
         &fonts,
         "JT-Bold",
-        "MENU — 6 MẪU",
+        "MENU — 7 MẪU",
         40.0,
         150.0,
         22.0,
@@ -357,14 +359,14 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         &mut pm,
         &fonts,
         "JT-Regular",
-        "/style menu [1-6 | random | next | reset]",
+        "/style menu [1-7 | random | next | reset]",
         1240.0,
         150.0,
         17.0,
         pal.mute,
         "right",
     );
-    for (i, id) in (1u8..=6).enumerate() {
+    for (i, id) in (1u8..=7).enumerate() {
         let col = (i % 3) as f32;
         let row = (i / 3) as f32;
         draw_menu_tile(
@@ -377,14 +379,15 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         );
     }
 
-    // Mục THÔNG BÁO: 2 ô cạnh nhau (ô 592x270).
+    // Mục THÔNG BÁO: 2 ô cạnh nhau (ô 592x270) — dời xuống sau hàng
+    // menu thứ 3 (hàng 3 kết thúc y=1200).
     draw_text(
         &mut pm,
         &fonts,
         "JT-Bold",
         "THÔNG BÁO — 2 MẪU",
         40.0,
-        880.0,
+        1230.0,
         22.0,
         pal.accent,
         "left",
@@ -395,7 +398,7 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         "JT-Regular",
         "/style tb [1 | 2]",
         1240.0,
-        880.0,
+        1230.0,
         17.0,
         pal.mute,
         "right",
@@ -406,7 +409,7 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
             &fonts,
             id,
             40.0 + i as f32 * (592.0 + 16.0),
-            900.0,
+            1250.0,
             id == tb_style,
         );
     }
@@ -423,7 +426,7 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         "JT-Bold",
         &footer,
         640.0,
-        1196.0,
+        1546.0,
         18.0,
         if notice.is_empty() { pal.mute } else { pal.green },
         "center",
@@ -444,7 +447,7 @@ pub fn render_style_picker_png(spec: &Value) -> Result<Vec<u8>, String> {
 }
 
 /// Vẽ thẻ picker rồi encode JPEG q88 — đường gọi từ lệnh /style
-/// (perf3 2026-11-30: picker 1280x1216 JPEG tổng encode+upload thắng
+/// (perf3 2026-11-30: picker 1280x1566 JPEG tổng encode+upload thắng
 /// PNG Best ở cả 2 mức upload đã đo — 1886ms vs 4952ms @4.7ms/KB,
 /// 4890ms vs 9752ms @13.3ms/KB; cùng q88 như mọi thẻ JPEG khác).
 pub fn render_style_picker_jpeg(spec: &Value) -> Result<Vec<u8>, String> {
@@ -460,15 +463,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn meta_du_6_menu_2_tb() {
-        for id in 1u8..=6 {
+    fn meta_du_7_menu_2_tb() {
+        for id in 1u8..=7 {
             assert!(menu_style_meta(id).is_some(), "thiếu meta menu {id}");
         }
         assert!(menu_style_meta(0).is_none());
-        assert!(menu_style_meta(7).is_none());
+        assert!(menu_style_meta(8).is_none());
         assert_eq!(menu_style_meta(1).unwrap().0, "Aurora Cyber");
         assert_eq!(menu_style_meta(5).unwrap().1, "Pastel mềm · 10 mục");
         assert_eq!(menu_style_meta(6).unwrap().0, "Starry Night Cyber Glass");
+        assert_eq!(menu_style_meta(7).unwrap().0, "Aurora Flat");
+        assert_eq!(menu_style_meta(7).unwrap().1, "Nền phẳng · chữ cố định");
         assert_eq!(tb_style_meta(1).unwrap().0, "Thẻ RTF Hiện Đại");
         assert_eq!(tb_style_meta(2).unwrap().0, "Minimalist Capsule");
         assert!(tb_style_meta(3).is_none());
@@ -521,7 +526,9 @@ mod tests {
     #[test]
     fn clamp_ve_mac_dinh_khi_sai() {
         assert_eq!(clamp_menu_style(3), 3);
+        assert_eq!(clamp_menu_style(7), 7);
         assert_eq!(clamp_menu_style(0), 1);
+        assert_eq!(clamp_menu_style(8), 1);
         assert_eq!(clamp_menu_style(9), 1);
         assert_eq!(clamp_tb_style(1), 1);
         assert_eq!(clamp_tb_style(0), 2);
@@ -529,10 +536,10 @@ mod tests {
     }
 
     #[test]
-    fn live_thumbs_render_du_6_menu_2_tb() {
+    fn live_thumbs_render_du_7_menu_2_tb() {
         // Đường thumbnail live: mỗi mẫu menu + tb đều render được qua
         // dispatch (đúng renderer thật, không phải ảnh placeholder).
-        for id in 1u8..=6 {
+        for id in 1u8..=7 {
             let png = crate::render::dispatch(&menu_thumb_spec(id))
                 .unwrap_or_else(|e| panic!("menu thumb {id} render lỗi: {e}"));
             assert_eq!(&png[0..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);

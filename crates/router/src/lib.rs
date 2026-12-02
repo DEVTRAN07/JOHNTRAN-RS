@@ -1948,7 +1948,7 @@ impl Router {
                 commands::tiktok::run_tiktok(&self.http, &args, &cfg.services.tiktok_api_url)
                     .await,
             ),
-            "infofb" => media_outcome_to_reply(
+            "infofb" => media_outcome_to_reply(thread_id, 
                 commands::media::infofb_run(&self.http, &cfg.prefix, &args).await,
             )
             .await,
@@ -2028,22 +2028,22 @@ impl Router {
                     },
                 )
                 .await;
-                media_outcome_to_reply(out).await
+                media_outcome_to_reply(thread_id, out).await
             }
             "getvd" => {
-                media_outcome_to_reply(
+                media_outcome_to_reply(thread_id, 
                     commands::media::getvd_run(&self.http, ctx.quoted.as_ref()).await,
                 )
                 .await
             }
             "getvoice" => {
-                media_outcome_to_reply(
+                media_outcome_to_reply(thread_id, 
                     commands::media::getvoice_run(&self.http, ctx.quoted.as_ref()).await,
                 )
                 .await
             }
             "vdgirl" => {
-                media_outcome_to_reply(
+                media_outcome_to_reply(thread_id, 
                     commands::media::vdgirl_run(
                         &self.http,
                         &commands::media::MediaAssets::embedded(),
@@ -2053,7 +2053,7 @@ impl Router {
                 .await
             }
             "girl" => {
-                media_outcome_to_reply(
+                media_outcome_to_reply(thread_id, 
                     commands::media::girl_run(
                         &self.http,
                         &commands::media::MediaAssets::embedded(),
@@ -2066,15 +2066,15 @@ impl Router {
             // (media-card). /gif trả thẻ GIF động (giữ animation);
             // /afk chỉ admin bot (role 2) như /theme, /adc.
             "gif" => {
-                media_outcome_to_reply(commands::newcmds::gif_run(&self.http, &args, &cfg.ai.klipy_api_key).await)
+                media_outcome_to_reply(thread_id, commands::newcmds::gif_run(&self.http, &args, &cfg.ai.klipy_api_key).await)
                     .await
             }
             "pin" => {
-                media_outcome_to_reply(commands::newcmds::pin_run(&self.http, &args).await)
+                media_outcome_to_reply(thread_id, commands::newcmds::pin_run(&self.http, &args).await)
                     .await
             }
             "meme" => {
-                media_outcome_to_reply(commands::newcmds::meme_run(&self.http).await).await
+                media_outcome_to_reply(thread_id, commands::newcmds::meme_run(&self.http).await).await
             }
             "afk" => {
                 if !Self::is_admin(&cfg, uid_from) {
@@ -2096,6 +2096,9 @@ impl Router {
                         ));
                     }
                 }
+                // /style: nhóm chọn mẫu 7 "Aurora Flat" → thẻ AFK
+                // (media-card) vẽ bản phẳng.
+                let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
                 render_card_or_fallback(&spec, "Không thể tạo thẻ AFK.".to_string()).await
             }
             "giagiaitan" => {
@@ -2219,6 +2222,9 @@ impl Router {
                         ));
                     }
                 }
+                // /style: nhóm chọn mẫu 7 "Aurora Flat" → thẻ giả admin
+                // (media-card) vẽ bản phẳng.
+                let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
                 render_card_with_caption(
                     &spec,
                     caption,
@@ -2453,7 +2459,10 @@ impl Router {
                     }
                 };
                 render_card_with_caption(
-                    &commands::mybank::mybank_spec_for(template),
+                    &commands::stylecmd::with_flat_for_group(
+                        commands::mybank::mybank_spec_for(template),
+                        thread_id,
+                    ),
                     caption,
                     commands::mybank::MYBANK_RENDER_FALLBACK.to_string(),
                 )
@@ -2506,7 +2515,7 @@ impl Router {
                 // dòng text ngắn. Dùng shared_client() trong bithuat
                 // (không tạo client mới); tag + JOHNTRAN do listen.rs
                 // gắn lên caption.
-                media_outcome_to_reply(commands::bithuat::xemtrom_run(&args).await).await
+                media_outcome_to_reply(thread_id, commands::bithuat::xemtrom_run(&args).await).await
             }
             "tuhuy" => {
                 // /tựhủy — thẻ tb tự hủy sau N giây (5–300), TTL native
@@ -2537,7 +2546,7 @@ impl Router {
                     },
                 )
                 .await;
-                media_outcome_to_reply(out).await
+                media_outcome_to_reply(thread_id, out).await
             }
             "kickảo" => {
                 // /kickảo — kick ĐÙA rồi mời lại (KHÔNG kick thật, không
@@ -2627,8 +2636,13 @@ impl Router {
                         }
                     });
                 }
+                // /style: nhóm chọn mẫu 7 "Aurora Flat" → thẻ kick ảo
+                // (media-card) vẽ bản phẳng.
                 render_card_or_fallback(
-                    &commands::newcmds::kickao_card_spec(true, &target_name),
+                    &commands::stylecmd::with_flat_for_group(
+                        commands::newcmds::kickao_card_spec(true, &target_name),
+                        thread_id,
+                    ),
                     "Không thể tạo thẻ kick ảo.".to_string(),
                 )
                 .await
@@ -2651,13 +2665,13 @@ impl Router {
                     dpaste_url: &cfg.services.dpaste_url,
                     plugin_dir: std::path::Path::new("plugins/commands"),
                 };
-                media_outcome_to_reply(
+                media_outcome_to_reply(thread_id, 
                     commands::media::adc_run(&env, &args, quoted_text).await,
                 )
                 .await
             }
             "getlink" => {
-                media_outcome_to_reply(
+                media_outcome_to_reply(thread_id, 
                     commands::media::getlink_run(&self.http, ctx.quoted.as_ref()).await,
                 )
                 .await
@@ -3681,12 +3695,19 @@ impl Router {
             idx,
             total
         );
-        let mut spec = serde_json::json!({
-            "type": "music-nowplaying",
-            "title": track.title,
-            "artist": track.artist,
-            "duration": music::models::format_duration(track.duration),
-        });
+        // /style: như lưới nhạc ở trên — nhét "flat": true khi nhóm chọn
+        // mẫu 7; cây Flat hiện chưa có renderer flat cho "music-nowplaying"
+        // (render_now_playing không đọc flat_enabled) nên token này hôm
+        // nay chưa đổi hình.
+        let mut spec = commands::stylecmd::with_flat_for_group(
+            serde_json::json!({
+                "type": "music-nowplaying",
+                "title": track.title,
+                "artist": track.artist,
+                "duration": music::models::format_duration(track.duration),
+            }),
+            thread_id,
+        );
         if let Some(thumb) = &thumb_path {
             spec["thumbnailPath"] = serde_json::json!(thumb.to_string_lossy());
         }
@@ -4792,16 +4813,24 @@ impl Router {
             })
             .collect();
 
-        let spec = serde_json::json!({
-            "type": "music-grid",
-            "theme": "Aurora Cyber",
-            "query": query,
-            "source": "SoundCloud",
-            "page": page,
-            "totalPages": total_pages,
-            "prefix": prefix,
-            "tracks": items,
-        });
+        // /style: nhóm chọn mẫu 7 "Aurora Flat" → nhét "flat": true vào
+        // spec lưới nhạc. LƯU Ý: cây Flat hiện chưa có renderer flat cho
+        // "music-grid" (render_search_grid không đọc flat_enabled) nên
+        // token này hôm nay chưa đổi hình — nó có sẵn để worker renderer
+        // sau bật flat cho lưới nhạc mà không phải sửa lại đường nối.
+        let spec = commands::stylecmd::with_flat_for_group(
+            serde_json::json!({
+                "type": "music-grid",
+                "theme": "Aurora Cyber",
+                "query": query,
+                "source": "SoundCloud",
+                "page": page,
+                "totalPages": total_pages,
+                "prefix": prefix,
+                "tracks": items,
+            }),
+            thread_id,
+        );
         // Render lưới trên thread blocking (như thẻ now-playing): render
         // đồng bộ ở đây chặn thread async, làm chậm mọi lệnh khác.
         // Đo thời gian vẽ (xem `note_render_ms`).
@@ -8983,7 +9012,12 @@ fn tag_reply_with_sender(reply: Reply, uid: &str, name: &str) -> Reply {
 
 /// Chuyển `MediaOutcome` của commands::media sang `Reply` của router.
 /// Async vì nhánh Card render Canvas trên blocking pool.
-async fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
+/// Chuyển `MediaOutcome` của commands::media thành `Reply` — `thread_id`
+/// chỉ dùng để nhét cờ Flat khi nhóm đã chọn mẫu 7 (xem
+/// `stylecmd::with_flat_for_group`): Card/AnimatedCard là spec
+/// "media-card" nên bật `render_media_card_flat`; Text/File/Voice
+/// không phải Canvas nên không chạm.
+async fn media_outcome_to_reply(thread_id: &str, out: commands::media::MediaOutcome) -> Reply {
     match out {
         commands::media::MediaOutcome::Text(t) => Reply::Text(t),
         commands::media::MediaOutcome::File {
@@ -9033,9 +9067,11 @@ async fn media_outcome_to_reply(out: commands::media::MediaOutcome) -> Reply {
             }
         }
         commands::media::MediaOutcome::Card { spec } => {
+            let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
             render_card_or_fallback(&spec, "Không thể tạo thẻ Canvas.".to_string()).await
         }
         commands::media::MediaOutcome::AnimatedCard { spec, gif_path } => {
+            let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
             let file_name = format!(
                 "jt-card-{}.gif",
                 SystemTime::now()
@@ -11484,7 +11520,7 @@ mod tests {
     /// còn gửi voice note thành file AAC đính kèm).
     #[tokio::test]
     async fn media_outcome_voice_map_sang_reply_voice() {
-        let r = media_outcome_to_reply(commands::media::MediaOutcome::Voice {
+        let r = media_outcome_to_reply("123", commands::media::MediaOutcome::Voice {
             path: PathBuf::from("/tmp/gvo.aac"),
         })
         .await;
@@ -11500,7 +11536,7 @@ mod tests {
     /// mention_uid thì vẫn Attachment thường.
     #[tokio::test]
     async fn media_outcome_file_mention_map_sang_attachment_with_mentions() {
-        let r = media_outcome_to_reply(commands::media::MediaOutcome::File {
+        let r = media_outcome_to_reply("123", commands::media::MediaOutcome::File {
             text: "Nguyễn Văn A 𝗕𝗮𝗲 𝗰𝗵𝗼 𝗮𝗻𝗵 𝘁𝗵𝗼̛𝗺 𝗺𝗼̣̂𝘁 𝗰𝗮́𝗶 𝗻𝗲̀ 💞".to_string(),
             path: PathBuf::from("/tmp/hon.gif"),
             mention_uid: Some("123".to_string()),
@@ -11519,7 +11555,7 @@ mod tests {
             }
             _ => panic!("File có mention_uid phải map sang AttachmentWithMentions"),
         }
-        let r = media_outcome_to_reply(commands::media::MediaOutcome::File {
+        let r = media_outcome_to_reply("123", commands::media::MediaOutcome::File {
             text: "x".to_string(),
             path: PathBuf::from("/tmp/hon.gif"),
             mention_uid: None,

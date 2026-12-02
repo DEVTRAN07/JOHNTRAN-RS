@@ -1432,7 +1432,7 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         role: 2,
         category: "Hệ thống",
         description: "Đổi giao diện menu và thông báo của bot",
-        usage: "style [menu <1-6|random|next|reset>|tb <1|2>]",
+        usage: "style [menu <1-7|random|next|reset>|tb <1|2>]",
     },
     CommandMeta {
         name: "theme",

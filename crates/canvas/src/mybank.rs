@@ -364,7 +364,17 @@ pub fn render_mybank_card() -> Result<Vec<u8>, String> {
 /// Vẽ thẻ /mybank với mẫu nền cho trước (1..=MYBANK_TEMPLATE_COUNT,
 /// số ngoài khoảng -> mẫu 1), trả PNG bytes.
 pub fn render_mybank_card_template(template: u8) -> Result<Vec<u8>, String> {
-    let pm = render_mybank_card_pixmap(template)?;
+    render_mybank_card_template_styled(template, false)
+}
+
+/// Như `render_mybank_card_template` nhưng `flat = true` vẽ style
+/// "Aurora Flat" (menuStyle 7 / "flat": true): viền hairline + mono.
+/// Mặc định (flat = false) là Aurora cũ.
+pub fn render_mybank_card_template_styled(
+    template: u8,
+    flat: bool,
+) -> Result<Vec<u8>, String> {
+    let pm = render_mybank_card_pixmap_styled(template, flat)?;
     encode_png(&pm)
 }
 
@@ -376,6 +386,17 @@ pub fn render_mybank_card_template(template: u8) -> Result<Vec<u8>, String> {
 /// khi gửi đi từ trước (qua `render_jpeg_to_temp`) nên đổi này không
 /// đổi chất lượng quét QR.
 pub fn render_mybank_card_pixmap(template: u8) -> Result<Pixmap, String> {
+    render_mybank_card_pixmap_styled(template, false)
+}
+
+/// Như `render_mybank_card_pixmap` nhưng `flat = true` vẽ style
+/// "Aurora Flat": ảnh nền + QR thật giữ nguyên 100%, chỉ đổi dòng phụ
+/// đề sang mono đậm accent, STK sang mono đậm, viền accent 5px thành
+/// hairline trắng 0.30 dày 1.5px. (xem DESIGN.md vòng nâng cấp.)
+pub fn render_mybank_card_pixmap_styled(
+    template: u8,
+    flat: bool,
+) -> Result<Pixmap, String> {
     let layout = template_layout(template);
     let fonts = Fonts::load();
     let mut pm = new_pixmap(MYBANK_W, MYBANK_H);
@@ -420,7 +441,9 @@ pub fn render_mybank_card_pixmap(template: u8) -> Result<Pixmap, String> {
     draw_text(
         &mut pm,
         &fonts,
-        "display_bold",
+        // Flat: tiêu đề sans đậm như mẫu duyệt; Aurora cũ giữ
+        // "display_bold" như trước (pick() map về regular).
+        if flat { "JT-Bold" } else { "display_bold" },
         "MYBANK",
         (MYBANK_W / 2) as f32,
         88.0,
@@ -431,7 +454,9 @@ pub fn render_mybank_card_pixmap(template: u8) -> Result<Pixmap, String> {
     draw_text(
         &mut pm,
         &fonts,
-        "regular",
+        // Flat: dòng phụ đề mono đậm accent (nhịp 2 font); Aurora cũ
+        // giữ "regular" như trước.
+        if flat { "JT-Mono-Bold" } else { "regular" },
         "VIETQR • NAPAS 247",
         (MYBANK_W / 2) as f32,
         126.0,
@@ -466,7 +491,7 @@ pub fn render_mybank_card_pixmap(template: u8) -> Result<Pixmap, String> {
             draw_text_fit(
                 &mut pm,
                 &fonts,
-                "bold",
+                if flat { "JT-Bold" } else { "bold" },
                 &format!("Ngân hàng: {}", info.bank),
                 cx,
                 qr_bottom + 34.0,
@@ -487,10 +512,11 @@ pub fn render_mybank_card_pixmap(template: u8) -> Result<Pixmap, String> {
                 "center",
                 520.0,
             );
+            // Flat: STK là mã → mono đậm (nhịp 2 font).
             draw_text_fit(
                 &mut pm,
                 &fonts,
-                "bold",
+                if flat { "JT-Mono-Bold" } else { "bold" },
                 &display_code_line(),
                 cx,
                 qr_bottom + 110.0,
@@ -504,17 +530,31 @@ pub fn render_mybank_card_pixmap(template: u8) -> Result<Pixmap, String> {
         return Err("Không decode được ảnh mã QR nhúng".to_string());
     }
 
-    // Viền accent Aurora quanh thẻ.
-    stroke_round_rect(
-        &mut pm,
-        10.0,
-        10.0,
-        (MYBANK_W - 20) as f32,
-        (MYBANK_H - 20) as f32,
-        36.0,
-        Rgba::from_hex(ACCENT, 1.0),
-        5.0,
-    );
+    // Viền quanh thẻ — Flat: hairline trắng 0.30, 1.5px (gốc: viền
+    // accent 5px).
+    if flat {
+        stroke_round_rect(
+            &mut pm,
+            10.0,
+            10.0,
+            (MYBANK_W - 20) as f32,
+            (MYBANK_H - 20) as f32,
+            36.0,
+            Rgba(255, 255, 255, 0.30),
+            1.5,
+        );
+    } else {
+        stroke_round_rect(
+            &mut pm,
+            10.0,
+            10.0,
+            (MYBANK_W - 20) as f32,
+            (MYBANK_H - 20) as f32,
+            36.0,
+            Rgba::from_hex(ACCENT, 1.0),
+            5.0,
+        );
+    }
 
     Ok(pm)
 }

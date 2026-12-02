@@ -1,16 +1,56 @@
-//! Menu styles — lớp 1: token theme cho 6 mẫu menu của /style (xem style-spec.md).
+//! Menu styles — lớp 1: token theme cho 7 mẫu menu của /style (xem style-spec.md).
 //! Style 1 = Aurora hiện tại (mặc định; renderer cũ trong render.rs giữ nguyên).
 //! Style 2–6 = 5 mẫu theo ảnh demo user gửi (~/workspace/menu-ideas/demo/thumb_menu_1..5.jpg):
 //!   2 Classic Modern Grid · 3 Aurora Cyber HUD V2 · 4 Frosted Glass Welcome
 //!   5 Pastel Neumorphic · 6 Starry Night Cyber Glass.
+//! Style 7 = "Aurora Flat" — nâng cấp tại chỗ từ card Aurora hiện tại
+//! (user chốt 2026-12-02 19:38, xem ~/workspace/jt-uxui-upgrade/DESIGN.md):
+//! giữ nguyên cấu trúc/bố cục card, bỏ glow/ribbon/gradient nền, màu chữ
+//! cố định theo vai trò, nhịp 2 font (sans đậm + JetBrains Mono nhúng sẵn).
+//! Token Flat dùng chung cho cả 4 họ card đã duyệt (menu, media /scl,
+//! /mybank, /tt hoso) qua các hằng FLAT_* + `flat_enabled(spec)` bên dưới.
 //! Lớp 2 (renderer) ở crates/canvas/src/render.rs đọc token qua `menu_style()`;
 //! thêm mẫu mới chỉ cần thêm 1 nhánh ở đây + 1 hàm vẽ ở render.rs.
 
 use crate::theme::Rgba;
 use serde_json::Value;
 
-pub const MENU_STYLE_COUNT: u8 = 6;
+pub const MENU_STYLE_COUNT: u8 = 7;
 pub const MENU_STYLE_DEFAULT: u8 = 1;
+/// Id style "Aurora Flat" — nâng cấp tại chỗ từ Aurora (mặc định vẫn là 1).
+pub const MENU_STYLE_FLAT: u8 = 7;
+
+// --- Token cố định "Aurora Flat" (dùng chung 4 họ card) -------------------
+// Nền/panel phẳng, viền hairline trắng, màu chữ cố định theo vai trò
+// (không gọi `randomize_text`); nhịp 2 font: sans đậm (tiêu đề/tên/giá
+// trị) + JetBrains Mono nhúng sẵn (label/số/chip/mã/đồng hồ).
+pub const FLAT_BG: &str = "#0a0f1a";
+pub const FLAT_SURFACE: &str = "#101c2e";
+pub const FLAT_SURFACE2: &str = "#16273f";
+pub const FLAT_INK: &str = "#f4f9ff";
+pub const FLAT_INK2: &str = "#c7d6e8";
+/// Màu chữ mờ/meta — MỚI: Aurora cũ dùng chung 1 màu cho ink2 + mute.
+pub const FLAT_MUTE: &str = "#8fa3b8";
+pub const FLAT_ACCENT: &str = "#62dcff";
+pub const FLAT_GOLD: &str = "#f3c46b";
+pub const FLAT_GREEN: &str = "#3ddc97";
+
+/// Viền hairline trắng 0.08 — thay viền cyan 0.20–0.54 của Aurora cũ.
+pub fn flat_hairline() -> Rgba {
+    Rgba(255, 255, 255, 0.08)
+}
+
+/// true khi spec yêu cầu vẽ style "Aurora Flat": `"menuStyle": 7` (cùng
+/// cơ chế chọn mẫu menu của /style) hoặc `"flat": true` (cho các họ card
+/// không mang menuStyle như media /scl, /mybank, /tt hoso). Thiếu cả hai
+/// → false = Aurora cũ (mặc định, giữ nguyên hành vi cũ).
+pub fn flat_enabled(spec: &Value) -> bool {
+    menu_style_id(spec) == MENU_STYLE_FLAT
+        || spec
+            .get("flat")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+}
 
 /// Nền của mẫu menu.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,6 +73,10 @@ pub enum MenuBg {
     /// theme làm nền nếu có, phủ gradient tím mờ; không có ảnh thì
     /// gradient đục.
     Starry,
+    /// Nền phẳng "Aurora Flat" (style 7): màu đặc #0a0f1a + khung
+    /// hairline trắng 0.08 — không photo, không glow, không ribbon,
+    /// không sao, không vignette, không gradient.
+    Flat,
 }
 
 /// Kiểu header của mẫu menu.
@@ -79,7 +123,7 @@ pub struct MenuStyle {
     pub dark: bool,
 }
 
-/// Token của mẫu menu theo id (1–6); id lạ → Aurora (1).
+/// Token của mẫu menu theo id (1–7); id lạ → Aurora (1).
 pub fn menu_style(id: u8) -> MenuStyle {
     match id {
         // 1 — Aurora hiện tại (mặc định). Token khớp render_menu_grid cũ.
@@ -184,6 +228,28 @@ pub fn menu_style(id: u8) -> MenuStyle {
             ],
             dark: false,
         },
+        // 7 — "Aurora Flat" (nâng cấp tại chỗ từ Aurora, user chốt
+        // 2026-12-02 19:38): CÙNG hình học với Aurora (3 cột, thẻ 74px,
+        // header Standard, footer kính mờ) nhưng nền/panel phẳng, viền
+        // hairline, màu chữ cố định theo vai trò, KHÔNG randomize_text.
+        // Renderer riêng `render_menu_flat` trong render.rs (không qua
+        // `render_menu_styled` vì hàm đó random màu chữ ở mọi style).
+        7 => MenuStyle {
+            id: 7,
+            name: "Aurora Flat",
+            cols: 3,
+            card_h: 74.0,
+            gap: 12.0,
+            radius: 10.0,
+            bg: MenuBg::Flat,
+            header: MenuHeader::Standard,
+            tile: Rgba::from_hex(FLAT_SURFACE, 1.0),
+            tile_stroke: flat_hairline(),
+            ink: Rgba::from_hex(FLAT_INK, 1.0),
+            mute: Rgba::from_hex(FLAT_MUTE, 1.0),
+            accent_cycle: &[FLAT_ACCENT],
+            dark: true,
+        },
         // 6 — Starry Night Cyber Glass (demo 5): sidebar trái + danh sách
         // 10 folder phải (10 hàng × (42 + 5.5) + header ≈ 527).
         _ => MenuStyle {
@@ -205,7 +271,7 @@ pub fn menu_style(id: u8) -> MenuStyle {
     }
 }
 
-/// Đọc id mẫu menu từ spec JSON (`"menuStyle": 1–6`); thiếu/sai → mặc định 1.
+/// Đọc id mẫu menu từ spec JSON (`"menuStyle": 1–7`); thiếu/sai → mặc định 1.
 pub fn menu_style_id(spec: &Value) -> u8 {
     spec.get("menuStyle")
         .and_then(|v| v.as_u64())
@@ -214,8 +280,8 @@ pub fn menu_style_id(spec: &Value) -> u8 {
         .unwrap_or(MENU_STYLE_DEFAULT)
 }
 
-/// (id, tên hiển thị) của cả 6 mẫu menu — dùng cho thẻ picker /style.
-pub fn menu_style_list() -> [(u8, &'static str); 6] {
+/// (id, tên hiển thị) của cả 7 mẫu menu — dùng cho thẻ picker /style.
+pub fn menu_style_list() -> [(u8, &'static str); 7] {
     [
         (1, "Aurora"),
         (2, "Classic Modern Grid"),
@@ -223,6 +289,7 @@ pub fn menu_style_list() -> [(u8, &'static str); 6] {
         (4, "Frosted Glass Welcome"),
         (5, "Pastel Neumorphic"),
         (6, "Starry Night Cyber Glass"),
+        (7, "Aurora Flat"),
     ]
 }
 

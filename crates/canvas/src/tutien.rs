@@ -171,23 +171,27 @@ fn draw_banner_band(pm: &mut Pixmap, ctx: &Ctx) {
             "center",
         );
     }
-    // Viền vàng mỏng dưới dải banner + fade tối ở đáy dải cho chữ dễ đọc.
-    linear_gradient_rect(
-        pm,
-        0.0,
-        BAND_H - 46.0,
-        w,
-        46.0,
-        0.0,
-        0.0,
-        BAND_H - 46.0,
-        0.0,
-        BAND_H,
-        &[
-            (0.0, Rgba::from_hex("#030914", 0.0)),
-            (1.0, Rgba::from_hex("#030914", 0.85)),
-        ],
-    );
+    // Viền vàng mỏng dưới dải banner. Gốc có thêm gradient fade 46px ở
+    // đáy dải cho chữ dễ đọc — Flat bỏ hẳn (không có chữ nào đè lên vùng
+    // đó), chỉ giữ vạch vàng 2px.
+    if !ctx.flat {
+        linear_gradient_rect(
+            pm,
+            0.0,
+            BAND_H - 46.0,
+            w,
+            46.0,
+            0.0,
+            0.0,
+            BAND_H - 46.0,
+            0.0,
+            BAND_H,
+            &[
+                (0.0, Rgba::from_hex("#030914", 0.0)),
+                (1.0, Rgba::from_hex("#030914", 0.85)),
+            ],
+        );
+    }
     fill_rect(pm, 0.0, BAND_H - 2.0, w, 2.0, Rgba::from_hex("#f3c46b", 0.85));
 }
 
@@ -200,14 +204,35 @@ pub struct Ctx {
     pub fonts: Fonts,
     pub pal: Palette,
     pub tc: RandomTextColors,
+    /// true = style "Aurora Flat": nền/panel phẳng, màu chữ cố định
+    /// theo vai trò, label/số mono (JetBrains Mono nhúng sẵn).
+    pub flat: bool,
 }
 
 impl Ctx {
     pub fn new() -> Self {
+        Self::new_flat(false)
+    }
+
+    /// `flat = true`: màu chữ CỐ ĐỊNH theo vai trò — KHÔNG gọi
+    /// `randomize_text` (render 2 lần giống hệt nhau). `flat = false`
+    /// là Aurora cũ, giữ nguyên hành vi random.
+    pub fn new_flat(flat: bool) -> Self {
         let fonts = Fonts::load();
         let mut pal = aurora_palette();
-        let tc = pal.randomize_text(render_seed());
-        Ctx { fonts, pal, tc }
+        if flat {
+            pal.ink2 = Rgba::from_hex(crate::menu_style::FLAT_INK2, 1.0);
+            pal.mute = Rgba::from_hex(crate::menu_style::FLAT_MUTE, 1.0);
+            let tc = RandomTextColors {
+                primary: pal.ink,
+                secondary: pal.ink2,
+                accent: Rgba::from_hex(crate::menu_style::FLAT_ACCENT, 1.0),
+            };
+            Ctx { fonts, pal, tc, flat }
+        } else {
+            let tc = pal.randomize_text(render_seed());
+            Ctx { fonts, pal, tc, flat }
+        }
     }
 }
 
@@ -253,6 +278,46 @@ fn txt_r(pm: &mut Pixmap, ctx: &Ctx, text: &str, rx: f32, y: f32, size: f32, bol
     );
 }
 
+/// Text mono (JetBrains Mono nhúng sẵn) — nhịp 2 font của Aurora Flat.
+fn txt_mono(pm: &mut Pixmap, ctx: &Ctx, text: &str, x: f32, y: f32, size: f32, bold: bool, color: Rgba) {
+    draw_text(
+        pm,
+        &ctx.fonts,
+        if bold { "JT-Mono-Bold" } else { "JT-Mono" },
+        text,
+        x,
+        y,
+        size,
+        color,
+        "left",
+    );
+}
+
+fn txt_r_mono(pm: &mut Pixmap, ctx: &Ctx, text: &str, rx: f32, y: f32, size: f32, bold: bool, color: Rgba) {
+    draw_text(
+        pm,
+        &ctx.fonts,
+        if bold { "JT-Mono-Bold" } else { "JT-Mono" },
+        text,
+        rx,
+        y,
+        size,
+        color,
+        "right",
+    );
+}
+
+/// Chip label mono đậm, chữ cách nhau bằng hair-space như `theme::label`.
+fn label_mono(pm: &mut Pixmap, fonts: &Fonts, text: &str, x: f32, y: f32, size: f32, color: Rgba, align: &str) {
+    let upper = sanitize_glyphs(text).to_uppercase();
+    let spaced: String = upper
+        .chars()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join("\u{200a}");
+    draw_text(pm, fonts, "JT-Mono-Bold", &spaced, x, y, size, color, align);
+}
+
 fn title_shadow(pm: &mut Pixmap, ctx: &Ctx, text: &str, x: f32, y: f32, size: f32, color: Rgba) {
     draw_text_shadowed(pm, &ctx.fonts, "JT-Bold", text, x, y, size, color, "left", None);
 }
@@ -295,18 +360,93 @@ fn base(h: u32, chip: &str, title: &str, subtitle: &str) -> (Pixmap, Ctx, f32) {
     (pm, ctx, 448.0)
 }
 
+/// Như `base` nhưng style "Aurora Flat": nền phẳng #0a0f1a (không
+/// paint_aurora_background), chip mono, tiêu đề không bóng đổ. Banner
+/// art thật + vạch vàng giữ nguyên (xem DESIGN.md vòng nâng cấp).
+fn base_flat(h: u32, chip: &str, title: &str, subtitle: &str) -> (Pixmap, Ctx, f32) {
+    let ctx = Ctx::new_flat(true);
+    let mut pm = new_pixmap(TT_W, h);
+    fill_rect(
+        &mut pm,
+        0.0,
+        0.0,
+        TT_W as f32,
+        h as f32,
+        Rgba::from_hex(crate::menu_style::FLAT_BG, 1.0),
+    );
+    draw_banner_band(&mut pm, &ctx);
+    label_mono(
+        &mut pm,
+        &ctx.fonts,
+        chip,
+        MARGIN,
+        338.0,
+        10.0,
+        ctx.tc.accent,
+        "left",
+    );
+    txt(&mut pm, &ctx, title, MARGIN, 380.0, 33.0, true, ctx.pal.ink);
+    txt(
+        &mut pm,
+        &ctx,
+        subtitle,
+        MARGIN,
+        408.0,
+        14.0,
+        false,
+        ctx.pal.ink2,
+    );
+    fill_rect(
+        &mut pm,
+        MARGIN,
+        424.0,
+        120.0,
+        3.0,
+        Rgba::from_hex("#f3c46b", 0.9),
+    );
+    (pm, ctx, 448.0)
+}
+
 fn footer(pm: &mut Pixmap, ctx: &Ctx, h: u32, text: &str) {
     let y = h as f32 - 30.0;
-    txt(pm, ctx, text, MARGIN, y, 12.0, false, ctx.pal.mute);
-    txt_r(pm, ctx, "JOHNTRAN-RS", TT_W as f32 - MARGIN, y, 12.0, true, ctx.tc.accent);
+    if ctx.flat {
+        txt_mono(pm, ctx, text, MARGIN, y, 12.0, false, ctx.pal.mute);
+        txt_r_mono(pm, ctx, "JOHNTRAN-RS", TT_W as f32 - MARGIN, y, 12.0, true, ctx.tc.accent);
+    } else {
+        txt(pm, ctx, text, MARGIN, y, 12.0, false, ctx.pal.mute);
+        txt_r(pm, ctx, "JOHNTRAN-RS", TT_W as f32 - MARGIN, y, 12.0, true, ctx.tc.accent);
+    }
 }
 
 fn panel(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32) {
     panel_aurora(pm, x, y, w, h, 14.0, None);
 }
 
+/// Panel theo ctx: Flat → phẳng #101c2e + hairline trắng 0.08 (thay
+/// panel_aurora gradient + ray); Aurora → panel_aurora như cũ.
+fn panel2(pm: &mut Pixmap, ctx: &Ctx, x: f32, y: f32, w: f32, h: f32) {
+    if ctx.flat {
+        fill_round_rect(
+            pm,
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            Rgba::from_hex(crate::menu_style::FLAT_SURFACE, 1.0),
+        );
+        stroke_round_rect(pm, x, y, w, h, 14.0, crate::menu_style::flat_hairline(), 1.0);
+    } else {
+        panel(pm, x, y, w, h);
+    }
+}
+
 fn section_title(pm: &mut Pixmap, ctx: &Ctx, x: f32, y: f32, title: &str) {
-    txt(pm, ctx, title, x, y, 13.0, true, ctx.tc.accent);
+    if ctx.flat {
+        txt_mono(pm, ctx, title, x, y, 13.0, true, ctx.tc.accent);
+    } else {
+        txt(pm, ctx, title, x, y, 13.0, true, ctx.tc.accent);
+    }
     fill_rect(pm, x, y + 8.0, 46.0, 2.0, Rgba::from_hex("#62dcff", 0.7));
 }
 
@@ -322,8 +462,14 @@ fn bar(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, frac: f32, fill: Rgba) {
 
 /// 1 hàng "nhãn .... giá trị" trong panel, giá trị căn phải tại `right`.
 fn kv(pm: &mut Pixmap, ctx: &Ctx, x: f32, right: f32, y: f32, k: &str, v: &str) {
-    txt(pm, ctx, k, x, y, 15.0, false, ctx.pal.ink2);
-    txt_r(pm, ctx, v, right, y, 15.0, true, ctx.pal.ink);
+    if ctx.flat {
+        // Flat: label mono 13 mờ UPPERCASE, giá trị mono đậm 15.
+        txt_mono(pm, ctx, &k.to_uppercase(), x, y, 13.0, false, ctx.pal.mute);
+        txt_r_mono(pm, ctx, v, right, y, 15.0, true, ctx.pal.ink);
+    } else {
+        txt(pm, ctx, k, x, y, 15.0, false, ctx.pal.ink2);
+        txt_r(pm, ctx, v, right, y, 15.0, true, ctx.pal.ink);
+    }
 }
 
 fn hline(pm: &mut Pixmap, x1: f32, x2: f32, y: f32) {
@@ -603,10 +749,23 @@ pub fn render_menu(st: &MenuStatus) -> Result<Vec<u8>, String> {
 /// 1180; false → layout cũ 1020 (spec cũ không có 3 field này — test
 /// render.rs assert đúng (750, 1020)).
 pub fn render_hoso(p: &Player, show_extra: bool) -> Result<Vec<u8>, String> {
+    render_hoso_styled(p, show_extra, false)
+}
+
+/// Như `render_hoso` nhưng `flat = true` vẽ style "Aurora Flat"
+/// (menuStyle 7 / "flat": true): nền phẳng, banner thật giữ nguyên
+/// nhưng bỏ gradient fade dưới banner, panel phẳng + hairline, chip /
+/// section title / footer mono, "Lực chiến" + EXP mono, kv label mono
+/// mờ + value mono đậm. Bố cục/vị trí/kích thước giữ nguyên.
+pub fn render_hoso_styled(p: &Player, show_extra: bool, flat: bool) -> Result<Vec<u8>, String> {
     let h = if show_extra { 1180 } else { 1020 };
-    let (mut pm, ctx, mut y) = base(h, "TU TIÊN · HỒ SƠ", "HỒ SƠ ĐẠO HỮU", &format!("{} — {}", p.name, p.dao_hieu));
+    let (mut pm, ctx, mut y) = if flat {
+        base_flat(h, "TU TIÊN · HỒ SƠ", "HỒ SƠ ĐẠO HỮU", &format!("{} — {}", p.name, p.dao_hieu))
+    } else {
+        base(h, "TU TIÊN · HỒ SƠ", "HỒ SƠ ĐẠO HỮU", &format!("{} — {}", p.name, p.dao_hieu))
+    };
     // Avatar monogram + tên
-    panel(&mut pm, MARGIN, y, CW, 150.0);
+    panel2(&mut pm, &ctx, MARGIN, y, CW, 150.0);
     let cx = MARGIN + 62.0;
     let cy = y + 75.0;
     circle(&mut pm, cx, cy, 46.0, ctx.pal.accent.a(0.25));
@@ -625,16 +784,30 @@ pub fn render_hoso(p: &Player, show_extra: bool) -> Result<Vec<u8>, String> {
         true,
         ctx.pal.gold,
     );
-    txt_r(
-        &mut pm,
-        &ctx,
-        &format!("Lực chiến {}", fmt_vi(p.luc_chien)),
-        MARGIN + CW - 18.0,
-        y + 44.0,
-        15.0,
-        true,
-        ctx.pal.gold,
-    );
+    if flat {
+        // Flat: "Lực chiến" mono đậm vàng.
+        txt_r_mono(
+            &mut pm,
+            &ctx,
+            &format!("Lực chiến {}", fmt_vi(p.luc_chien)),
+            MARGIN + CW - 18.0,
+            y + 44.0,
+            15.0,
+            true,
+            ctx.pal.gold,
+        );
+    } else {
+        txt_r(
+            &mut pm,
+            &ctx,
+            &format!("Lực chiến {}", fmt_vi(p.luc_chien)),
+            MARGIN + CW - 18.0,
+            y + 44.0,
+            15.0,
+            true,
+            ctx.pal.gold,
+        );
+    }
     txt_r(
         &mut pm,
         &ctx,
@@ -647,7 +820,7 @@ pub fn render_hoso(p: &Player, show_extra: bool) -> Result<Vec<u8>, String> {
     );
     y += 170.0;
     // Cảnh giới + EXP
-    panel(&mut pm, MARGIN, y, CW, 132.0);
+    panel2(&mut pm, &ctx, MARGIN, y, CW, 132.0);
     section_title(&mut pm, &ctx, MARGIN + 18.0, y + 26.0, "CẢNH GIỚI");
     txt(
         &mut pm,
@@ -659,16 +832,29 @@ pub fn render_hoso(p: &Player, show_extra: bool) -> Result<Vec<u8>, String> {
         true,
         ctx.pal.ink,
     );
-    txt_r(
-        &mut pm,
-        &ctx,
-        &format!("EXP {}/{}", fmt_vi(p.exp), fmt_vi(p.exp_max)),
-        MARGIN + CW - 18.0,
-        y + 62.0,
-        14.0,
-        false,
-        ctx.pal.ink2,
-    );
+    if flat {
+        txt_r_mono(
+            &mut pm,
+            &ctx,
+            &format!("EXP {}/{}", fmt_vi(p.exp), fmt_vi(p.exp_max)),
+            MARGIN + CW - 18.0,
+            y + 62.0,
+            14.0,
+            false,
+            ctx.pal.ink2,
+        );
+    } else {
+        txt_r(
+            &mut pm,
+            &ctx,
+            &format!("EXP {}/{}", fmt_vi(p.exp), fmt_vi(p.exp_max)),
+            MARGIN + CW - 18.0,
+            y + 62.0,
+            14.0,
+            false,
+            ctx.pal.ink2,
+        );
+    }
     bar(
         &mut pm,
         MARGIN + 18.0,
@@ -680,7 +866,7 @@ pub fn render_hoso(p: &Player, show_extra: bool) -> Result<Vec<u8>, String> {
     );
     y += 152.0;
     // Chỉ số
-    panel(&mut pm, MARGIN, y, CW, 190.0);
+    panel2(&mut pm, &ctx, MARGIN, y, CW, 190.0);
     section_title(&mut pm, &ctx, MARGIN + 18.0, y + 26.0, "CHỈ SỐ");
     let rows = [
         ("Linh Căn", p.linh_can.as_str()),
@@ -703,7 +889,7 @@ pub fn render_hoso(p: &Player, show_extra: bool) -> Result<Vec<u8>, String> {
         let weapon = if p.weapon.is_empty() { "Chưa mặc vũ khí" } else { p.weapon.as_str() };
         let sect = if p.sect.is_empty() { "Chưa vào tông" } else { p.sect.as_str() };
         let partner = if p.partner.is_empty() { "Chưa có đạo lữ" } else { p.partner.as_str() };
-        panel(&mut pm, MARGIN, y, CW, 156.0);
+        panel2(&mut pm, &ctx, MARGIN, y, CW, 156.0);
         section_title(&mut pm, &ctx, MARGIN + 18.0, y + 26.0, "TRANG BỊ · TÔNG MÔN · ĐẠO LỮ");
         let rows2 = [
             ("Vũ khí đang mặc", weapon),
@@ -1854,7 +2040,7 @@ pub fn render_tutien_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
             let show_extra = !data_str(&data, "weapon").is_empty()
                 || !data_str(&data, "sect").is_empty()
                 || !data_str(&data, "partner").is_empty();
-            render_hoso(
+            render_hoso_styled(
                 &Player {
                     name: data_str(&data, "name"),
                     realm: data_str(&data, "realm"),
@@ -1871,6 +2057,7 @@ pub fn render_tutien_spec(spec: &serde_json::Value) -> Result<Vec<u8>, String> {
                     partner: data_str(&data, "partner"),
                 },
                 show_extra,
+                crate::menu_style::flat_enabled(spec),
             )
         }
         "linhcan" => {

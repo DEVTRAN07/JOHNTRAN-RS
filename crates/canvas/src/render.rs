@@ -181,6 +181,255 @@ fn measure_text(fonts: &Fonts, text: &str, size: f32, bold: bool) -> f32 {
     crate::theme::measure_text(fonts, fam(bold), text, size)
 }
 
+// --- "Aurora Flat" (style 7, menu_style::MENU_STYLE_FLAT) -----------------
+// Nâng cấp tại chỗ từ card Aurora (user chốt 2026-12-02 19:38, xem
+// ~/workspace/jt-uxui-upgrade/DESIGN.md): nền/panel phẳng, viền hairline
+// trắng 0.08, màu chữ CỐ ĐỊNH theo vai trò (không randomize_text), nhịp
+// 2 font sans đậm + JetBrains Mono nhúng sẵn. Aurora cũ (style 1) giữ
+// nguyên bên dưới — các helper này chỉ dùng trong nhánh Flat.
+fn measure_text_mono(fonts: &Fonts, text: &str, size: f32, bold: bool) -> f32 {
+    crate::theme::measure_text(
+        fonts,
+        if bold { "JT-Mono-Bold" } else { "JT-Mono" },
+        text,
+        size,
+    )
+}
+
+fn draw_text_mono(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    text: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    bold: bool,
+    color: &Rgba,
+) {
+    crate::theme::draw_text(
+        pm,
+        fonts,
+        if bold { "JT-Mono-Bold" } else { "JT-Mono" },
+        text,
+        x,
+        y,
+        size,
+        *color,
+        "left",
+    );
+}
+
+fn draw_text_mono_right(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    text: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    bold: bool,
+    color: &Rgba,
+) {
+    crate::theme::draw_text(
+        pm,
+        fonts,
+        if bold { "JT-Mono-Bold" } else { "JT-Mono" },
+        text,
+        x,
+        y,
+        size,
+        *color,
+        "right",
+    );
+}
+
+fn draw_text_mono_right_max(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    size: f32,
+    bold: bool,
+    color: &Rgba,
+) {
+    crate::theme::draw_text_max(
+        pm,
+        fonts,
+        if bold { "JT-Mono-Bold" } else { "JT-Mono" },
+        text,
+        x,
+        y,
+        size,
+        *color,
+        "right",
+        Some(max_w),
+    );
+}
+
+fn draw_text_mono_max(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    size: f32,
+    bold: bool,
+    color: &Rgba,
+) {
+    crate::theme::draw_text_max(
+        pm,
+        fonts,
+        if bold { "JT-Mono-Bold" } else { "JT-Mono" },
+        text,
+        x,
+        y,
+        size,
+        *color,
+        "left",
+        Some(max_w),
+    );
+}
+
+fn draw_text_mono_centered(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    text: &str,
+    cx: f32,
+    baseline: f32,
+    size: f32,
+    bold: bool,
+    color: &Rgba,
+) {
+    crate::theme::draw_text(
+        pm,
+        fonts,
+        if bold { "JT-Mono-Bold" } else { "JT-Mono" },
+        text,
+        cx,
+        baseline,
+        size,
+        *color,
+        "center",
+    );
+}
+
+/// Nền phẳng Flat + khung hairline — thay `paint_aurora_background_opts`
+/// (photo + 4 glow + 3 ribbon + sao + vignette + khung cyan).
+fn flat_bg(pm: &mut Pixmap, w: u32, h: u32) {
+    use crate::menu_style::FLAT_BG;
+    fill_rect(
+        pm,
+        0.0,
+        0.0,
+        w as f32,
+        h as f32,
+        Rgba::from_hex(FLAT_BG, 1.0),
+    );
+    stroke_rounded_rect(
+        pm,
+        s(5.0),
+        s(5.0),
+        w as f32 - s(10.0),
+        h as f32 - s(10.0),
+        s(16.0),
+        &crate::menu_style::flat_hairline(),
+        s(1.0),
+    );
+}
+
+/// Panel phẳng Flat — thay `panel_aurora` (gradient + ray sáng dọc).
+fn flat_panel(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    use crate::menu_style::FLAT_SURFACE;
+    fill_rounded_rect(pm, x, y, w, h, r, &Rgba::from_hex(FLAT_SURFACE, 1.0));
+    stroke_rounded_rect(pm, x, y, w, h, r, &crate::menu_style::flat_hairline(), s(1.0));
+}
+
+/// Icon bot "J": vòng tròn phẳng — gốc dùng gradient tròn
+/// (`fill_circle_gradient`), nay phẳng #16273f + viền cyan 0.65.
+fn flat_bot_icon(pm: &mut Pixmap, fonts: &Fonts, cx: f32, cy: f32, r: f32) {
+    use crate::menu_style::{FLAT_ACCENT, FLAT_INK, FLAT_SURFACE2};
+    fill_circle(pm, cx, cy, r, &Rgba::from_hex(FLAT_SURFACE2, 1.0));
+    stroke_circle(
+        pm,
+        cx,
+        cy,
+        r - s(1.0),
+        &Rgba::from_hex(FLAT_ACCENT, 0.65),
+        s(1.2),
+    );
+    draw_text_centered(
+        pm,
+        fonts,
+        "J",
+        cx,
+        cy + r * 0.32,
+        r * 0.95,
+        true,
+        &Rgba::from_hex(FLAT_INK, 1.0),
+    );
+}
+
+/// Avatar Flat: ảnh thật nếu có path (nội dung thật giữ nguyên), không có
+/// thì monogram trên vòng tròn phẳng — thay fallback gradient của
+/// `draw_avatar` (chỉ dùng trong nhánh Flat).
+fn draw_avatar_flat(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    cx: f32,
+    cy: f32,
+    d: f32,
+    name: &str,
+    path: Option<&str>,
+) {
+    use crate::menu_style::{FLAT_ACCENT, FLAT_INK, FLAT_SURFACE2};
+    let mut drew = false;
+    if let Some(p) = path {
+        if let Ok(img) = load_local_image(p) {
+            let r = d / 2.0;
+            let resized = image::imageops::resize(
+                &img,
+                d.max(1.0) as u32,
+                d.max(1.0) as u32,
+                image::imageops::FilterType::Triangle,
+            );
+            blend_image_clipped(
+                pm,
+                &resized,
+                (cx - r) as i32,
+                (cy - r) as i32,
+                1.0,
+                Clip::Circle { cx, cy, r },
+            );
+            drew = true;
+        }
+    }
+    if !drew {
+        let r = d / 2.0;
+        fill_circle(pm, cx, cy, r, &Rgba::from_hex(FLAT_SURFACE2, 1.0));
+        stroke_circle(
+            pm,
+            cx,
+            cy,
+            r - 1.0,
+            &Rgba::from_hex(FLAT_ACCENT, 0.65),
+            1.5,
+        );
+        let ini = initials(name);
+        draw_text_centered(
+            pm,
+            fonts,
+            &ini,
+            cx,
+            cy + d * 0.16,
+            d * 0.42,
+            true,
+            &Rgba::from_hex(FLAT_INK, 1.0),
+        );
+    }
+}
+
 fn wrap_text_lines(fonts: &Fonts, text: &str, size: f32, bold: bool, max_w: f32) -> Vec<String> {
     crate::theme::wrap_text_lines(fonts, fam(bold), size, text, max_w)
 }
@@ -280,12 +529,12 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // Thẻ thông báo (tb) của /style: 1 = Thẻ RTF Hiện Đại (đa tầng,
         // tự hủy 8s), 2 = Minimalist Capsule (1 dòng, mặc định).
         "tb" | "notification" | "tb-card" | "tb_card" => render_tb(spec),
-        // Thẻ picker /style — 6 mẫu menu + 2 mẫu tb, ảnh mẫu thật live.
+        // Thẻ picker /style — 7 mẫu menu + 2 mẫu tb, ảnh mẫu thật live.
         // (Lệnh /style gọi style_picker::render_style_picker_jpeg trực
         // tiếp; arm này để canvas-render bin và test vẽ được picker.)
         // perf3: JPEG encode trực tiếp từ Pixmap — khỏi vòng PNG Best
         // -> decode -> JPEG (ra byte-identical với đường cũ, đã verify
-        // 2026-11-30; picker 1280x1216: 342ms thay vì 2299+268ms).
+        // 2026-11-30; picker 1280x1566 (7 mẫu): 342ms thay vì 2299+268ms).
         "style-picker" | "style_picker" => {
             return match jpeg_quality {
                 Some(q) => encode_jpeg(&crate::style_picker::render_style_picker(spec), q),
@@ -345,9 +594,15 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
                 .get("template")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1) as u8;
+            // "Aurora Flat" (menuStyle 7 / "flat": true) — viền hairline +
+            // mono; mặc định Aurora cũ.
+            let flat = crate::menu_style::flat_enabled(spec);
             return match jpeg_quality {
-                Some(q) => encode_jpeg(&crate::mybank::render_mybank_card_pixmap(t)?, q),
-                None => crate::mybank::render_mybank_card_template(t),
+                Some(q) => encode_jpeg(
+                    &crate::mybank::render_mybank_card_pixmap_styled(t, flat)?,
+                    q,
+                ),
+                None => crate::mybank::render_mybank_card_template_styled(t, flat),
             };
         }
         // Thẻ xác nhận /add word — từ cấm vừa thêm + tổng số từ cấm.
@@ -439,6 +694,10 @@ fn cover_resize(img: &image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
 /// Thẻ media-card: nền Aurora + header (icon bot + tiêu đề + nguồn) +
 /// ảnh cover (hoặc huy hiệu AFK) + phụ đề + chân trang.
 fn render_media_card(spec: &Value) -> Pixmap {
+    // "Aurora Flat" (menuStyle 7 / "flat": true) — nền phẳng, màu cố định.
+    if crate::menu_style::flat_enabled(spec) {
+        return render_media_card_flat(spec);
+    }
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
     let _tc = pal.randomize_text(render_seed());
@@ -608,6 +867,177 @@ fn render_media_card(spec: &Value) -> Pixmap {
         s(15.0),
         true,
         &pal.mute,
+    );
+    pm
+}
+
+// ---------------------------------------------------------------------------
+// MEDIA-CARD "Aurora Flat" — cùng bố cục/vị trí/kích thước với
+// render_media_card (khung ảnh 702x360 lấp bằng ảnh bìa thật như code
+// gốc), chỉ đổi: nền phẳng + hairline, panel phẳng + hairline, nguồn +
+// chân trang mono, màu chữ cố định (không randomize_text).
+// ---------------------------------------------------------------------------
+fn render_media_card_flat(spec: &Value) -> Pixmap {
+    use crate::menu_style::{FLAT_ACCENT, FLAT_INK, FLAT_INK2, FLAT_MUTE, FLAT_SURFACE2};
+    let fonts = Fonts::load();
+    let w = WIDTH;
+    let h = (w as f32 * 900.0 / 1280.0).round() as u32;
+    let mut pm = new_pixmap(w, h);
+    flat_bg(&mut pm, w, h);
+
+    let pad = s(24.0);
+    let title = sanitize_glyphs(get_str(spec, "title").unwrap_or("JOHNTRAN"));
+    let subtitle = sanitize_glyphs(get_str(spec, "subtitle").unwrap_or(""));
+    let source = sanitize_glyphs(get_str(spec, "source").unwrap_or(""));
+    let footer = sanitize_glyphs(get_str(spec, "footer").unwrap_or(""));
+
+    // Header: icon bot phẳng + tiêu đề; nguồn (badge) canh phải, mono.
+    flat_bot_icon(&mut pm, &fonts, pad + s(20.0), s(38.0), s(20.0));
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        &title,
+        pad + s(48.0),
+        s(46.0),
+        w as f32 - pad * 2.0 - s(48.0) - s(110.0),
+        s(25.0),
+        true,
+        &Rgba::from_hex(FLAT_INK, 1.0),
+    );
+    if !source.is_empty() {
+        draw_text_mono_right_max(
+            &mut pm,
+            &fonts,
+            &source,
+            w as f32 - pad,
+            s(45.0),
+            s(110.0),
+            s(15.0),
+            true,
+            &Rgba::from_hex(FLAT_ACCENT, 1.0),
+        );
+    }
+
+    // Vùng ảnh: panel phẳng + ảnh cover bo góc (hoặc huy hiệu AFK).
+    flat_panel(
+        &mut pm,
+        MEDIA_IMG_X,
+        MEDIA_IMG_Y,
+        MEDIA_IMG_W,
+        MEDIA_IMG_H,
+        s(14.0),
+    );
+    let has_image = match get_str(spec, "imagePath") {
+        Some(path) => {
+            if let Ok(img) = load_local_image(path) {
+                let cov = cover_resize(&img, MEDIA_IMG_W as u32, MEDIA_IMG_H as u32);
+                blend_image_clipped(
+                    &mut pm,
+                    &cov,
+                    MEDIA_IMG_X as i32,
+                    MEDIA_IMG_Y as i32,
+                    1.0,
+                    Clip::RoundRect {
+                        x: MEDIA_IMG_X,
+                        y: MEDIA_IMG_Y,
+                        w: MEDIA_IMG_W,
+                        h: MEDIA_IMG_H,
+                        r: s(14.0),
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+    if !has_image {
+        if get_str(spec, "imagePath").is_some() {
+            // Có imagePath nhưng đọc lỗi → báo ngay trên thẻ (không im).
+            draw_text_centered(
+                &mut pm,
+                &fonts,
+                "Không tải được ảnh",
+                w as f32 / 2.0,
+                MEDIA_IMG_Y + MEDIA_IMG_H / 2.0,
+                s(22.0),
+                true,
+                &Rgba::from_hex(FLAT_MUTE, 1.0),
+            );
+        } else {
+            // Thẻ không ảnh (/afk): huy hiệu lớn + lý do wrap giữa.
+            // Vòng tròn phẳng #16273f thay #122c4b; màu chữ cố định.
+            let emblem = sanitize_glyphs(get_str(spec, "emblem").unwrap_or("AFK"));
+            let cx = w as f32 / 2.0;
+            let cy = MEDIA_IMG_Y + MEDIA_IMG_H / 2.0;
+            fill_circle(&mut pm, cx, cy - s(52.0), s(58.0), &Rgba::from_hex(FLAT_SURFACE2, 1.0));
+            stroke_circle(
+                &mut pm,
+                cx,
+                cy - s(52.0),
+                s(58.0),
+                &Rgba::from_hex(FLAT_ACCENT, 0.8),
+                s(2.0),
+            );
+            draw_text_centered(
+                &mut pm,
+                &fonts,
+                &emblem,
+                cx,
+                cy - s(34.0),
+                s(40.0),
+                true,
+                &Rgba::from_hex(FLAT_ACCENT, 1.0),
+            );
+            if !subtitle.is_empty() {
+                let lines = wrap_text_lines(&fonts, &subtitle, s(20.0), false, MEDIA_IMG_W - s(80.0));
+                let mut y = cy + s(38.0);
+                for line in lines.iter().take(3) {
+                    draw_text_centered(&mut pm, &fonts, line, cx, y, s(20.0), false, &Rgba::from_hex(FLAT_INK2, 1.0));
+                    y += s(28.0);
+                }
+            }
+        }
+    }
+
+    // Dòng phụ đề (chỉ khi có ảnh — thẻ AFK đã vẽ lý do trong panel).
+    if has_image && !subtitle.is_empty() {
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            &subtitle,
+            pad,
+            MEDIA_IMG_Y + MEDIA_IMG_H + s(32.0),
+            w as f32 - pad * 2.0,
+            s(19.0),
+            false,
+            &Rgba::from_hex(FLAT_INK2, 1.0),
+        );
+    }
+    // Chân trang: hint trái + "JOHNTRAN" phải — cả hai mono.
+    if !footer.is_empty() {
+        draw_text_mono_max(
+            &mut pm,
+            &fonts,
+            &footer,
+            pad,
+            h as f32 - s(16.0),
+            w as f32 - pad * 2.0 - s(120.0),
+            s(15.0),
+            false,
+            &Rgba::from_hex(FLAT_MUTE, 1.0),
+        );
+    }
+    draw_text_mono_right(
+        &mut pm,
+        &fonts,
+        "JOHNTRAN",
+        w as f32 - pad,
+        h as f32 - s(16.0),
+        s(15.0),
+        true,
+        &Rgba::from_hex(FLAT_MUTE, 1.0),
     );
     pm
 }
@@ -1834,6 +2264,13 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
     // /style: mẫu khác Aurora (menuStyle 2–6) thì vẽ theo style đó;
     // code Aurora bên dưới giữ nguyên 100%.
     let sid = crate::menu_style::menu_style_id(spec);
+    // "Aurora Flat" (menuStyle 7 / "flat": true): renderer riêng — KHÔNG
+    // qua render_menu_styled vì hàm đó random màu chữ ở mọi style.
+    // (Phải dùng flat_enabled, không chỉ sid == 7: "flat": true cũng
+    // phải bật Flat cho menu như các họ card khác.)
+    if crate::menu_style::flat_enabled(spec) {
+        return render_menu_flat(spec);
+    }
     if sid != 1 {
         return render_menu_styled(spec, sid);
     }
@@ -2090,6 +2527,247 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
         s(10.0),
         true,
         &tc.accent,
+    );
+    let _ = y;
+    pm
+}
+
+// ---------------------------------------------------------------------------
+// MENU "Aurora Flat" (menuStyle 7) — CÙNG hình học với render_menu_grid
+// (header/footer, lưới 3 cột, thẻ 74px, pill số lệnh, chevron), chỉ đổi:
+// nền phẳng #0a0f1a + khung hairline, tile phẳng + hairline, màu chữ cố
+// định theo vai trò (không randomize_text), subtitle/đồng hồ/đếm/pill/
+// footer mono (JetBrains Mono nhúng sẵn), icon bot + avatar phẳng.
+// Số đếm lấy từ registry/spec như code gốc, không hardcode.
+// ---------------------------------------------------------------------------
+fn render_menu_flat(spec: &Value) -> Pixmap {
+    use crate::menu_style::{FLAT_ACCENT, FLAT_GREEN, FLAT_INK, FLAT_INK2, FLAT_MUTE, FLAT_SURFACE2};
+    let fonts = Fonts::load();
+    let w = WIDTH;
+    let h = (w as f32 * 900.0 / 1280.0).round() as u32;
+    let mut pm = new_pixmap(w, h);
+    flat_bg(&mut pm, w, h);
+
+    let pad = s(24.0);
+    let mut y = s(22.0);
+    let text = Rgba::from_hex(FLAT_INK, 1.0);
+    let muted = Rgba::from_hex(FLAT_MUTE, 1.0);
+    let ink2 = Rgba::from_hex(FLAT_INK2, 1.0);
+    let accent = Rgba::from_hex(FLAT_ACCENT, 1.0);
+
+    // Header: icon bot phẳng + JOHNTRAN-RS / DANH SÁCH TÍNH NĂNG; đồng hồ phải.
+    let icon_r = s(22.0);
+    flat_bot_icon(&mut pm, &fonts, pad + icon_r, y + icon_r, icon_r);
+    draw_text(
+        &mut pm,
+        &fonts,
+        "JOHNTRAN-RS",
+        pad + s(54.0),
+        y + s(15.0),
+        s(22.0),
+        true,
+        &text,
+    );
+    draw_text_mono(
+        &mut pm,
+        &fonts,
+        "DANH SÁCH TÍNH NĂNG",
+        pad + s(54.0),
+        y + s(34.0),
+        s(10.5),
+        false,
+        &muted,
+    );
+    let clock = hcm_clock();
+    let cw = measure_text_mono(&fonts, &clock, s(13.0), false);
+    draw_text_mono(
+        &mut pm,
+        &fonts,
+        &clock,
+        (w as f32 - pad) - cw,
+        y + s(20.0),
+        s(13.0),
+        false,
+        &text,
+    );
+    y += s(58.0);
+
+    // Dòng đếm: "N DANH MỤC" + "M LỆNH KHẢ DỤNG" (lấy từ spec như gốc).
+    let groups = get_arr(spec, "commands");
+    let total: i64 = {
+        let t = get_i64(spec, "totalCommands", -1);
+        if t >= 0 {
+            t
+        } else {
+            groups
+                .iter()
+                .map(|g| {
+                    get_str(g, "usage")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<i64>().ok())
+                        .unwrap_or(0)
+                })
+                .sum()
+        }
+    };
+    let counts = format!("{} DANH MỤC", groups.len());
+    draw_text_mono(
+        &mut pm,
+        &fonts,
+        &counts,
+        pad,
+        y + s(7.0),
+        s(10.0),
+        true,
+        &accent,
+    );
+    let avail = format!("{total} LỆNH KHẢ DỤNG");
+    let aw = measure_text_mono(&fonts, &avail, s(10.0), true);
+    draw_text_mono(
+        &mut pm,
+        &fonts,
+        &avail,
+        w as f32 - pad - aw,
+        y + s(7.0),
+        s(10.0),
+        true,
+        &muted,
+    );
+    y += s(26.0);
+
+    // Lưới 3 cột.
+    let cols = 3usize;
+    let gap = s(12.0);
+    let card_w = (w as f32 - 2.0 * pad - (cols as f32 - 1.0) * gap) / cols as f32;
+    let card_h = s(74.0);
+    let mut row = 0usize;
+    let mut col = 0usize;
+    for g in groups {
+        let x = pad + col as f32 * (card_w + gap);
+        let gy = y + row as f32 * (card_h + gap);
+        let slug = get_str(g, "slug").unwrap_or("info");
+        let name = get_str(g, "name").unwrap_or("Info");
+        let usage = get_str(g, "usage").unwrap_or("");
+        let category = get_str(g, "category").unwrap_or_else(|| menu_subtitle(slug));
+        flat_panel(&mut pm, x, gy, card_w, card_h, s(10.0));
+        // Icon danh mục thật giữ nguyên (màu riêng từng nhóm là bản sắc).
+        draw_category_icon(&mut pm, menu_icon_slug(slug), x + s(28.0), gy + card_h / 2.0, s(40.0));
+        // Tên + mô tả.
+        let tx = x + s(54.0);
+        draw_text(
+            &mut pm,
+            &fonts,
+            &name.to_uppercase(),
+            tx,
+            gy + s(27.0),
+            s(13.0),
+            true,
+            &text,
+        );
+        let sub = if category.is_empty() {
+            menu_subtitle(slug).to_string()
+        } else {
+            category.to_string()
+        };
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            &sub,
+            tx,
+            gy + s(47.0),
+            card_w - s(64.0),
+            s(11.0),
+            false,
+            &ink2,
+        );
+        // Pill số lệnh: nền phẳng #16273f + mono đậm accent — gốc: nền
+        // cyan 0.16 + chữ accent random.
+        let pill = usage.to_string();
+        let pw = measure_text_mono(&fonts, &pill, s(9.0), true) + s(12.0);
+        let px = x + card_w - s(28.0) - pw;
+        fill_rounded_rect(
+            &mut pm,
+            px,
+            gy + s(14.0),
+            pw,
+            s(16.0),
+            s(8.0),
+            &Rgba::from_hex(FLAT_SURFACE2, 1.0),
+        );
+        draw_text_mono_centered(
+            &mut pm,
+            &fonts,
+            &pill,
+            px + pw / 2.0,
+            gy + s(25.0),
+            s(9.0),
+            true,
+            &accent,
+        );
+        draw_chevron(&mut pm, x + card_w - s(16.0), gy + card_h / 2.0, s(6.0), &muted);
+        col += 1;
+        if col >= cols {
+            col = 0;
+            row += 1;
+        }
+    }
+    let rows = if groups.is_empty() {
+        0
+    } else {
+        (groups.len() + cols - 1) / cols
+    };
+    y += rows as f32 * (card_h + gap);
+
+    // Footer: thanh phẳng + hairline — avatar + tên, số đếm, PREFIX, version.
+    let fy = h as f32 - s(66.0);
+    flat_panel(&mut pm, pad, fy, w as f32 - 2.0 * pad, s(46.0), s(12.0));
+    let name = get_str(spec, "requesterName").unwrap_or("Người dùng");
+    let avatar = get_str(spec, "requesterAvatarPath");
+    draw_avatar_flat(&mut pm, &fonts, pad + s(30.0), fy + s(23.0), s(32.0), name, avatar);
+    // Chấm presence xanh.
+    fill_circle(
+        &mut pm,
+        pad + s(44.0),
+        fy + s(38.0),
+        s(4.0),
+        &Rgba::from_hex(FLAT_GREEN, 1.0),
+    );
+    draw_text(
+        &mut pm,
+        &fonts,
+        name,
+        pad + s(56.0),
+        fy + s(20.0),
+        s(12.0),
+        true,
+        &text,
+    );
+    let counts = format!("{} DANH MỤC · {} LỆNH", groups.len(), total);
+    draw_text_mono(
+        &mut pm,
+        &fonts,
+        &counts,
+        pad + s(56.0),
+        fy + s(36.0),
+        s(9.0),
+        false,
+        &muted,
+    );
+    let prefix = get_str(spec, "prefix").unwrap_or("/");
+    let version = version_display(get_str(spec, "botVersion").unwrap_or("4.0.0"));
+    let right = format!("PREFIX {prefix} · {version}");
+    let rw = measure_text_mono(&fonts, &right, s(10.0), true);
+    draw_text_mono(
+        &mut pm,
+        &fonts,
+        &right,
+        w as f32 - pad - s(12.0) - rw,
+        fy + s(28.0),
+        s(10.0),
+        true,
+        &accent,
     );
     let _ = y;
     pm
@@ -2580,6 +3258,30 @@ fn menu_paint_bg(pm: &mut Pixmap, st: &MenuStyle, w: u32, h: u32) {
             radial_glow(pm, wf * 0.15, hf * 0.10, wf * 0.50, Rgba::from_hex("#7a5cff", 0.30));
             radial_glow(pm, wf * 0.85, hf * 0.90, wf * 0.45, Rgba::from_hex("#2b6cff", 0.25));
             menu_stars(pm, wf, hf, 130, 0x9e3779b9);
+        }
+        MenuBg::Flat => {
+            // "Aurora Flat": nền phẳng + khung hairline — không photo,
+            // không glow/ribbon/sao/vignette/gradient. (Menu Flat vẽ qua
+            // render_menu_flat riêng; nhánh này để match exhaustive +
+            // để mọi đường qua menu_paint_bg đều vẽ đúng nền Flat.)
+            fill_rect(
+                pm,
+                0.0,
+                0.0,
+                wf,
+                hf,
+                Rgba::from_hex(crate::menu_style::FLAT_BG, 1.0),
+            );
+            stroke_round_rect(
+                pm,
+                5.0,
+                5.0,
+                wf - 10.0,
+                hf - 10.0,
+                16.0,
+                crate::menu_style::flat_hairline(),
+                1.0,
+            );
         }
     }
 }
@@ -9138,6 +9840,161 @@ mod tests {
         assert_eq!(png_size(&png), (750, 527));
     }
 
+    /// So sánh 2 ảnh PNG pixel-by-pixel, bỏ qua vùng đồng hồ (góc phải
+    /// trên, x 600..750, y 15..60) vì đồng hồ đổi theo phút — dùng cho
+    /// test ổn định màu của Flat (render 2 lần phải giống hệt nhau
+    /// ngoài vùng đồng hồ).
+    fn assert_same_pixels_except_clock(a: &[u8], b: &[u8]) {
+        let ia = image::load_from_memory(a).expect("decode a").to_rgba8();
+        let ib = image::load_from_memory(b).expect("decode b").to_rgba8();
+        assert_eq!(ia.dimensions(), ib.dimensions());
+        for (x, y, pa) in ia.enumerate_pixels() {
+            if (600..750).contains(&x) && (15..60).contains(&y) {
+                continue;
+            }
+            assert_eq!(
+                pa,
+                ib.get_pixel(x, y),
+                "pixel khác nhau tại ({x},{y})"
+            );
+        }
+    }
+
+    /// "Aurora Flat" (menuStyle 7): menu 10 nhóm/81 lệnh render đúng khổ
+    /// 750x527, nền phẳng #0a0f1a, và render 2 lần giống hệt nhau ngoài
+    /// vùng đồng hồ (màu cố định — khác Aurora cũ đổi màu mỗi lần render,
+    /// xem test menu_render_nhieu_lan_doi_mau_chu).
+    #[test]
+    fn menu_flat_style7_render_750x527_va_on_dinh() {
+        let spec = json!({
+            "type": "menu",
+            "menuStyle": 7,
+            "requesterName": "Wuang",
+            "botVersion": "v1.0.0",
+            "prefix": "/",
+            "totalCommands": 81,
+            "commands": [
+                {"name": "Info", "usage": "2 lệnh", "category": "Thông tin tài khoản & hướng dẫn", "slug": "info"},
+                {"name": "Utility", "usage": "10 lệnh", "category": "Tiện ích dùng chung cho mọi người", "slug": "public"},
+                {"name": "Music", "usage": "2 lệnh", "category": "Tìm kiếm và nghe nhạc", "slug": "music"},
+                {"name": "Game", "usage": "5 lệnh", "category": "Trò chơi giải trí", "slug": "game"},
+                {"name": "Tools", "usage": "7 lệnh", "category": "Tự động hóa tác vụ", "slug": "tools"},
+                {"name": "Anti", "usage": "24 lệnh", "category": "Bảo vệ nhóm và chống spam", "slug": "anti"},
+                {"name": "Group", "usage": "3 lệnh", "category": "Quản lý thành viên và tin nhắn", "slug": "manager"},
+                {"name": "Admin", "usage": "8 lệnh", "category": "Lệnh dành cho quản trị viên", "slug": "admin"},
+                {"name": "Bot", "usage": "8 lệnh", "category": "Theo dõi và điều khiển hoạt động bot", "slug": "mybot"},
+                {"name": "Special", "usage": "12 lệnh", "category": "Các lệnh đặc biệt, không hiển thị", "slug": "hidden"}
+            ]
+        });
+        let png1 = dispatch(&spec).expect("menu flat");
+        assert_eq!(png_size(&png1), (750, 527));
+        // Góc (0,0) phải là nền phẳng #0a0f1a (Aurora cũ có ảnh/glow nên
+        // góc không phải màu đặc này).
+        let img = image::load_from_memory(&png1).expect("decode png").to_rgba8();
+        let px = img.get_pixel(0, 0);
+        assert_eq!(
+            (px[0], px[1], px[2]),
+            (0x0a, 0x0f, 0x1a),
+            "goc (0,0) phai la nen phang #0a0f1a, got {:?}",
+            px
+        );
+        let png2 = dispatch(&spec).expect("menu flat lan 2");
+        assert_same_pixels_except_clock(&png1, &png2);
+        // "flat": true cũng bật Flat (đường dùng cho media/mybank/tutien).
+        let mut spec_flat = spec.clone();
+        let obj = spec_flat.as_object_mut().unwrap();
+        obj.remove("menuStyle");
+        obj.insert("flat".into(), json!(true));
+        let png3 = dispatch(&spec_flat).expect("menu flat=true");
+        assert_same_pixels_except_clock(&png1, &png3);
+    }
+
+    /// Token style 7 + cờ bật Flat (menuStyle 7 / "flat": true); thiếu
+    /// cả hai → Aurora cũ (mặc định 1).
+    #[test]
+    fn menu_style_7_aurora_flat_tokens_va_co_bat() {
+        let st = crate::menu_style::menu_style(7);
+        assert_eq!(st.name, "Aurora Flat");
+        assert_eq!(st.cols, 3);
+        assert_eq!(st.card_h, 74.0);
+        assert_eq!(crate::menu_style::MENU_STYLE_COUNT, 7);
+        assert!(crate::menu_style::flat_enabled(&json!({"menuStyle": 7})));
+        assert!(crate::menu_style::flat_enabled(&json!({"flat": true})));
+        assert!(!crate::menu_style::flat_enabled(&json!({})));
+        assert!(!crate::menu_style::flat_enabled(&json!({"menuStyle": 1})));
+        assert_eq!(crate::menu_style::menu_style_id(&json!({})), 1);
+        assert_eq!(crate::menu_style::menu_style_id(&json!({"menuStyle": 7})), 7);
+    }
+
+    /// Media-card Flat (như /scl): có ảnh bìa thật + AFK không ảnh đều
+    /// render đúng khổ, render 2 lần byte-identical (không có đồng hồ).
+    #[test]
+    fn media_card_flat_render_750x527_va_on_dinh() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("media-card-flat-test.png");
+        let img = image::RgbaImage::from_pixel(100, 80, image::Rgba([200, 40, 60, 255]));
+        img.save(&path).expect("ghi png test");
+        let spec = json!({
+            "type": "media-card", "flat": true,
+            "title": "Hi Roller", "subtitle": "Maaly Raw · 3:24",
+            "imagePath": path.to_string_lossy(),
+            "source": "SOUNDCLOUD", "footer": "Gõ 1/2/3 để chọn bài"
+        });
+        let png1 = dispatch(&spec).expect("media flat");
+        assert_eq!(png_size(&png1), (750, 527));
+        let png2 = dispatch(&spec).expect("media flat lan 2");
+        assert_eq!(png1, png2, "media Flat render 2 lần phải giống hệt nhau");
+        let _ = std::fs::remove_file(&path);
+        // AFK không ảnh, bật bằng menuStyle 7.
+        let spec = json!({
+            "type": "media-card", "menuStyle": 7,
+            "title": "Quang đã bật AFK", "subtitle": "Lý do: đang bận họp",
+            "source": "AFK", "footer": "AFK từ 07:00"
+        });
+        let png = dispatch(&spec).expect("media flat afk");
+        assert_eq!(png_size(&png), (750, 527));
+    }
+
+    /// Mybank Flat: đúng khổ 1080x2160 và khác bản Aurora (viền hairline
+    /// + mono thay viền accent 5px + sans).
+    #[test]
+    fn mybank_flat_render_dung_kich_thuoc_va_khac_aurora() {
+        let spec = json!({"type": "mybank", "template": 1, "flat": true});
+        let png = dispatch(&spec).expect("mybank flat");
+        assert_eq!(png_size(&png), (1080, 2160));
+        let spec2 = json!({"type": "mybank", "template": 1});
+        let png2 = dispatch(&spec2).expect("mybank aurora");
+        assert_ne!(png, png2, "mybank Flat phải khác Aurora");
+    }
+
+    /// TT hoso Flat: đúng khổ 750x1020, nền phẳng #0a0f1a dưới banner,
+    /// render 2 lần byte-identical (màu cố định, không randomize_text).
+    #[test]
+    fn tutien_hoso_flat_render_750x1020_va_on_dinh() {
+        let hoso = json!({
+            "type": "tutien", "kind": "hoso", "flat": true,
+            "data": { "name": "Wuang", "realm": "Kim Đan", "tier": 3,
+                      "exp": 1240, "exp_max": 1800, "linh_can": "Hỏa Linh Căn",
+                      "dao_hieu": "Huyền Nguyệt", "linh_thach": 1250,
+                      "luc_chien": 12450, "vip": 12 },
+            "rows": [], "lines": [],
+        });
+        let png1 = dispatch(&hoso).expect("tutien hoso flat");
+        assert_eq!(png_size(&png1), (750, 1020));
+        let png2 = dispatch(&hoso).expect("tutien hoso flat lan 2");
+        assert_eq!(png1, png2, "hoso Flat render 2 lần phải giống hệt nhau");
+        // Điểm giữa vùng nền dưới banner (y=440, giữa gạch vàng 427 và
+        // panel đầu 448) phải là nền phẳng #0a0f1a.
+        let img = image::load_from_memory(&png1).expect("decode png").to_rgba8();
+        let px = img.get_pixel(375, 440);
+        assert_eq!(
+            (px[0], px[1], px[2]),
+            (0x0a, 0x0f, 0x1a),
+            "nen duoi banner phai la #0a0f1a, got {:?}",
+            px
+        );
+    }
+
     #[test]
     fn menu_cmds_for_khop_registry_82_lenh() {
         // Bảng chip/badge phải khớp registry thật (83 lệnh trừ "menu" = 82):
@@ -10916,7 +11773,8 @@ mod tests {
         let spec_pk = json!({"type": "style-picker", "menuStyle": 3, "tbStyle": 1});
         let direct = dispatch_jpeg(&spec_pk).expect("picker jpeg");
         assert!(is_jpeg(&direct), "picker phai ra JPEG");
-        assert_eq!(png_size(&direct), (1280, 1216));
+        // Picker cao 1566 (7 mẫu menu = 3 hàng tile) thay vì 1216 (6 mẫu).
+        assert_eq!(png_size(&direct), (1280, 1566));
         // tutien: JPEG hợp lệ, kích thước 750x1180 (menu).
         let spec_tt = json!({
             "type": "tutien", "kind": "menu", "title": "PHI THĂNG TIÊN GIỚI",
