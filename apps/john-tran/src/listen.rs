@@ -317,6 +317,30 @@ async fn report_attach_failure(
     }
 }
 
+/// Tên hiển thị của người gọi sau khi áp dụng hoán đổi đoạt xá của nhóm
+/// (/đoạtxá — xem commands::doatxa): uid đang trong vụ đoạt xá còn hiệu
+/// lực thì bot gọi người đó bằng tên đối tác (tên đã lưu lúc đoạt, không
+/// tra lại API). Đọc ThreadData qua cache 30s nên rẻ; đọc lỗi thì giữ
+/// tên gốc. Nối vào cả 3 điểm tag chính (đường lệnh, music-nav, tin
+/// thường) — các điểm báo lỗi hệ thống (queue overload...) giữ tên gốc.
+async fn swapped_display_name(
+    router: &Router,
+    thread_id: &str,
+    uid_from: &str,
+    own_name: &str,
+) -> String {
+    let data = match router.thread_store.get_data(thread_id).await {
+        Ok(d) => d,
+        Err(_) => return own_name.to_string(),
+    };
+    commands::doatxa::swapped_display_name(
+        &data,
+        uid_from,
+        own_name,
+        commands::doatxa::now_ms(),
+    )
+}
+
 /// Gắn tag @tên người gọi cho 1 Reply (quy tắc tag 2026-11-27: mọi câu
 /// trả lời của mọi lệnh đều @mention người gọi bằng mention thật qua API,
 /// không chỉ gõ chữ @Tên) + chữ JOHNTRAN đứng ngay dưới tag (quyết định
@@ -1758,11 +1782,13 @@ async fn process_plain_job(
     };
     let reply = reply;
     let reply = if job.is_group && !matches!(reply, Reply::None) {
-        let display_name = if let Some(ref name) = job.sender_name {
+        let own_name = if let Some(ref name) = job.sender_name {
             name.clone()
         } else {
             router.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
         };
+        let display_name =
+            swapped_display_name(router, &job.thread_id, &job.uid_from, &own_name).await;
         tag_caller_reply(reply, &job.uid_from, &display_name)
     } else {
         reply
@@ -2095,11 +2121,18 @@ fn spawn_thread_worker(
                     // Gắn tag @tên người gọi cho mọi phản hồi lệnh trong
                     // nhóm (quy tắc tag 2026-11-27).
                     let reply = if job.is_group && !matches!(reply, Reply::None) {
-                        let display_name = if let Some(ref name) = job.sender_name {
+                        let own_name = if let Some(ref name) = job.sender_name {
                             name.clone()
                         } else {
                             router2.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
                         };
+                        let display_name = swapped_display_name(
+                            &router2,
+                            &job.thread_id,
+                            &job.uid_from,
+                            &own_name,
+                        )
+                        .await;
                         tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
                         reply
@@ -2323,7 +2356,7 @@ fn spawn_thread_worker(
                         }
                     };
                     let reply = if job.is_group && !matches!(reply, Reply::None) {
-                        let display_name = if let Some(ref name) = job.sender_name {
+                        let own_name = if let Some(ref name) = job.sender_name {
                             name.clone()
                         } else {
                             router2
@@ -2331,6 +2364,13 @@ fn spawn_thread_worker(
                                 .await
                                 .unwrap_or_else(|| job.uid_from.clone())
                         };
+                        let display_name = swapped_display_name(
+                            &router2,
+                            &job.thread_id,
+                            &job.uid_from,
+                            &own_name,
+                        )
+                        .await;
                         tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
                         reply

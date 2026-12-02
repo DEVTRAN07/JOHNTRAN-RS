@@ -722,7 +722,7 @@ pub struct CommandMeta {
     pub usage: &'static str,
 }
 
-/// Toàn bộ 74 lệnh của bot, sắp theo tên (a→z).
+/// Toàn bộ 75 lệnh của bot, sắp theo tên (a→z).
 pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     CommandMeta {
         name: "adc",
@@ -1047,6 +1047,15 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         category: "Nhóm",
         description: "Xóa các tin nhắn gần nhất của một thành viên trong nhóm",
         usage: "delmsg <N> [@tag]",
+    },
+    CommandMeta {
+        name: "doatxa",
+        aliases: &["đoạtxá"],
+        version: "1.0.0",
+        role: 0,
+        category: "Hành động",
+        description: "Đoạt xá người được tag — hoán đổi xưng hô trong 1 giờ",
+        usage: "đoạtxá [@tag]",
     },
     CommandMeta {
         name: "events",
@@ -2617,8 +2626,8 @@ mod cmd_events_admin_tests {
     // --- registry ---
 
     #[test]
-    fn registry_du_74_lenh_va_tim_dung() {
-        assert_eq!(COMMAND_REGISTRY.len(), 74);
+    fn registry_du_75_lenh_va_tim_dung() {
+        assert_eq!(COMMAND_REGISTRY.len(), 75);
         let names: Vec<&str> = COMMAND_REGISTRY.iter().map(|c| c.name).collect();
         let mut sorted = names.clone();
         sorted.sort();
@@ -2629,6 +2638,15 @@ mod cmd_events_admin_tests {
         assert_eq!(find_command("command").unwrap().name, "command");
         assert_eq!(find_command("tinhtrang").unwrap().name, "status");
         assert_eq!(find_command("RS").unwrap().name, "restart");
+        // /đoạtxá: tên ASCII + alias có dấu, role 0, nhóm Special.
+        assert_eq!(find_command("doatxa").unwrap().name, "doatxa");
+        assert_eq!(find_command("đoạtxá").unwrap().name, "doatxa");
+        assert_eq!(find_command("doatxa").unwrap().role, 0);
+        assert_eq!(find_command("doatxa").unwrap().category, "Hành động");
+        assert_eq!(
+            menu_group_for_command(find_command("doatxa").unwrap()),
+            Some("hidden")
+        );
         assert_eq!(find_command("hôn").unwrap().name, "hon");
         assert!(find_command("khong-co-lenh-nay").is_none());
         assert!(find_command("").is_none());
@@ -2738,11 +2756,11 @@ mod cmd_events_admin_tests {
     }
 
     #[test]
-    fn collect_menu_groups_admin_thay_du_73_lenh() {
-        // 74 lệnh trừ "menu" (menuGroupForCommand trả null) = 73.
+    fn collect_menu_groups_admin_thay_du_74_lenh() {
+        // 75 lệnh trừ "menu" (menuGroupForCommand trả null) = 74.
         let groups = collect_menu_groups(true, false);
         let total: usize = groups.iter().map(|g| g.count).sum();
-        assert_eq!(total, 73);
+        assert_eq!(total, 74);
         let count = |slug: &str| {
             groups
                 .iter()
@@ -2759,12 +2777,12 @@ mod cmd_events_admin_tests {
         assert_eq!(count("manager"), 3);
         assert_eq!(count("admin"), 8);
         assert_eq!(count("bot"), 8);
-        assert_eq!(count("hidden"), 8);
+        assert_eq!(count("hidden"), 9);
         assert_eq!(count("test"), 0);
         // Người thường chỉ thấy lệnh role 0.
         let pub_groups = collect_menu_groups(false, false);
         let pub_total: usize = pub_groups.iter().map(|g| g.count).sum();
-        assert!(pub_total < 73);
+        assert!(pub_total < 74);
         assert!(pub_groups.iter().all(|g| g
             .commands
             .iter()
@@ -2777,14 +2795,14 @@ mod cmd_events_admin_tests {
         assert!(text.starts_with("JOHNTRAN · COMMAND CENTER\n"));
         assert!(text.contains("📂 Anti · 24 lệnh · /anti"));
         assert!(text.contains("📂 Bot · 8 lệnh · /bot"));
-        assert!(text.ends_with("Tổng: 73 lệnh"));
+        assert!(text.ends_with("Tổng: 74 lệnh"));
     }
 
     #[test]
     fn cmd_folders_text_dung_format_js() {
         let text = cmd_folders_text("/", "JOHNTRAN", "1.0.0", true, false);
         assert!(text.contains("╭━━━〔 JOHNTRAN · TOÀN BỘ LỆNH 〕━━━╮"));
-        assert!(text.contains("│ 11 thư mục · 73 lệnh"));
+        assert!(text.contains("│ 11 thư mục · 74 lệnh"));
         assert!(text.contains("│ 〔🎵 Nhạc · 2〕"));
         assert!(text.contains(
             "│   • /scl <từ khóa | số thứ tự | next> — Tìm và tải nhạc từ SoundCloud"
@@ -2815,7 +2833,7 @@ mod cmd_events_admin_tests {
     fn cmd_step_cac_nhanh() {
         // list / folders / info / help.
         match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "1.0.0", true, false) {
-            AdminStep::Reply(t) => assert!(t.contains("Tổng: 73 lệnh")),
+            AdminStep::Reply(t) => assert!(t.contains("Tổng: 74 lệnh")),
             other => panic!("sai bước: {other:?}"),
         }
         match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "1.0.0", true, false) {

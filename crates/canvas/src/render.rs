@@ -326,6 +326,9 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         "topchat" | "top_chat" => render_topchat(spec),
         // Thẻ media (gif/pin/meme/afk) — ảnh + tiêu đề + nguồn.
         "media-card" | "media_card" => render_media_card(spec),
+        // Thẻ đoạt xá (/đoạtxá) — 2 người hoán đổi (avatar + tên) hoặc
+        // thẻ từ chối/hướng dẫn (cùng theme Aurora).
+        "doatxa" => render_doatxa_card(spec),
         // Thẻ hỏi AI (/ask) — câu hỏi + lời chào + câu trả lời AI.
         "ask-card" | "ask_card" => render_ask_card(spec),
         // Thẻ QR ngân hàng (/mybank) — nền theo mẫu đã chọn + QR BIDV
@@ -575,6 +578,243 @@ fn render_media_card(spec: &Value) -> Pixmap {
         );
     }
     // Chân trang: hint trái, "JOHNTRAN" phải.
+    if !footer.is_empty() {
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            &footer,
+            pad,
+            h as f32 - s(16.0),
+            w as f32 - pad * 2.0 - s(120.0),
+            s(15.0),
+            false,
+            &pal.mute,
+        );
+    }
+    draw_text_right(
+        &mut pm,
+        &fonts,
+        "JOHNTRAN",
+        w as f32 - pad,
+        h as f32 - s(16.0),
+        s(15.0),
+        true,
+        &pal.mute,
+    );
+    pm
+}
+
+// ---------------------------------------------------------------------------
+// DOATXA-CARD — thẻ /đoạtxá: 2 người hoán đổi thân xác (avatar tròn +
+// tên + mũi tên ⇄) hoặc thẻ từ chối/hướng dẫn/trạng thái (cùng theme
+// Aurora, không ảnh). Spec: { "type": "doatxa", "mode": "success" |
+// "reject" | "status" | "usage", "title", "subtitle", "possessorName",
+// "victimName", "possessorAvatarPath", "victimAvatarPath", "lines": [],
+// "footer" }. Avatar path rỗng → draw_avatar vẽ monogram.
+// ---------------------------------------------------------------------------
+fn render_doatxa_card(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
+    let w = WIDTH;
+    let h = (w as f32 * 900.0 / 1280.0).round() as u32;
+    let mut pm = new_pixmap(w, h);
+    let opts = BgOptions {
+        veil_alpha: [0.025, 0.04, 0.055],
+        vignette_alpha: 0.055,
+        aurora_strength: 0.22,
+        ..Default::default()
+    };
+    paint_aurora_background_opts(&mut pm, w, h, &opts);
+
+    let pad = s(24.0);
+    let title = sanitize_glyphs(get_str(spec, "title").unwrap_or("ĐOẠT XÁ"));
+    let subtitle = sanitize_glyphs(get_str(spec, "subtitle").unwrap_or(""));
+    let footer = sanitize_glyphs(get_str(spec, "footer").unwrap_or(""));
+    let mode = get_str(spec, "mode").unwrap_or("success");
+    let possessor = sanitize_glyphs(get_str(spec, "possessorName").unwrap_or(""));
+    let victim = sanitize_glyphs(get_str(spec, "victimName").unwrap_or(""));
+    let possessor_path = get_str(spec, "possessorAvatarPath").unwrap_or("");
+    let victim_path = get_str(spec, "victimAvatarPath").unwrap_or("");
+    let lines: Vec<String> = spec
+        .get("lines")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| sanitize_glyphs(s)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Header: icon bot + tiêu đề; badge "ĐOẠT XÁ" canh phải.
+    draw_bot_icon(&mut pm, &fonts, pad + s(20.0), s(38.0), s(20.0));
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        &title,
+        pad + s(48.0),
+        s(46.0),
+        w as f32 - pad * 2.0 - s(48.0) - s(110.0),
+        s(25.0),
+        true,
+        &pal.ink,
+    );
+    draw_text_right_max(
+        &mut pm,
+        &fonts,
+        "ĐOẠT XÁ",
+        w as f32 - pad,
+        s(45.0),
+        s(110.0),
+        s(15.0),
+        true,
+        &pal.accent,
+    );
+
+    let show_pair = matches!(mode, "success" | "status") && !possessor.is_empty() && !victim.is_empty();
+    if show_pair {
+        // Hai avatar tròn + mũi tên hoán đổi ở giữa.
+        let cy = s(215.0);
+        let d = s(150.0);
+        let left_cx = w as f32 * 0.28;
+        let right_cx = w as f32 * 0.72;
+        panel_aurora(
+            &mut pm,
+            pad,
+            s(120.0),
+            w as f32 - pad * 2.0,
+            s(230.0),
+            s(14.0),
+            None,
+        );
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            "LINH HỒN",
+            left_cx,
+            s(150.0),
+            s(13.0),
+            true,
+            &pal.mute,
+        );
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            "THÂN XÁC",
+            right_cx,
+            s(150.0),
+            s(13.0),
+            true,
+            &pal.mute,
+        );
+        draw_avatar(
+            &mut pm,
+            &fonts,
+            left_cx,
+            cy,
+            d,
+            &possessor,
+            if possessor_path.is_empty() {
+                None
+            } else {
+                Some(possessor_path)
+            },
+        );
+        draw_avatar(
+            &mut pm,
+            &fonts,
+            right_cx,
+            cy,
+            d,
+            &victim,
+            if victim_path.is_empty() {
+                None
+            } else {
+                Some(victim_path)
+            },
+        );
+        // Mũi tên hoán đổi giữa 2 avatar (sau khi hoán đổi, tên hiển
+        // thị dưới mỗi avatar là tên MỚI của người đó).
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            "⇄",
+            w as f32 / 2.0,
+            cy + s(8.0),
+            s(44.0),
+            true,
+            &pal.accent,
+        );
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            &format!("{possessor}  ⇄  {victim}"),
+            w as f32 / 2.0,
+            cy + s(108.0),
+            s(20.0),
+            true,
+            &pal.ink,
+        );
+    } else {
+        // Thẻ từ chối / hướng dẫn: huy hiệu tròn + phụ đề wrap giữa.
+        let cx = w as f32 / 2.0;
+        let cy = s(215.0);
+        panel_aurora(
+            &mut pm,
+            pad,
+            s(120.0),
+            w as f32 - pad * 2.0,
+            s(230.0),
+            s(14.0),
+            None,
+        );
+        let badge = if mode == "reject" { "✕" } else { "ĐX" };
+        fill_circle(&mut pm, cx, cy - s(52.0), s(58.0), &Rgba::from_hex("#122c4b", 1.0));
+        stroke_circle(
+            &mut pm,
+            cx,
+            cy - s(52.0),
+            s(58.0),
+            &Rgba::from_hex("#62dcff", 0.8),
+            s(2.0),
+        );
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            badge,
+            cx,
+            cy - s(34.0),
+            s(40.0),
+            true,
+            &pal.accent,
+        );
+        if !subtitle.is_empty() {
+            let sub_lines =
+                wrap_text_lines(&fonts, &subtitle, s(20.0), false, w as f32 - pad * 2.0 - s(80.0));
+            let mut y = cy + s(38.0);
+            for line in sub_lines.iter().take(3) {
+                draw_text_centered(&mut pm, &fonts, line, cx, y, s(20.0), false, &pal.ink2);
+                y += s(28.0);
+            }
+        }
+    }
+
+    // Các dòng chi tiết (tối đa 3) + chân trang.
+    let mut y = s(385.0);
+    for line in lines.iter().take(3) {
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            line,
+            pad,
+            y,
+            w as f32 - pad * 2.0,
+            s(18.0),
+            false,
+            &pal.ink2,
+        );
+        y += s(26.0);
+    }
     if !footer.is_empty() {
         draw_text_max(
             &mut pm,
@@ -1757,6 +1997,9 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "noi", desc: "Đọc văn bản thành giọng nói", role: 0 },
             MenuCmd { name: "pin", desc: "Tìm ảnh trên Pinterest theo từ khóa, trả thẻ Canvas", role: 0 },
             MenuCmd { name: "vdgirl", desc: "Xem video ngẫu nhiên", role: 0 },
+            // "đoạtxá" để cuối: tên có dấu (byte 0xC4...) sắp sau mọi tên
+            // ASCII khi sort byte — test sắp xếp vẫn xanh, menu giữ dấu.
+            MenuCmd { name: "đoạtxá", desc: "Đoạt xá người được tag — hoán đổi xưng hô trong 1 giờ", role: 0 },
         ],
         _ => &[],
     }
@@ -8600,10 +8843,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_cmds_for_khop_registry_73_lenh() {
-        // Bảng chip/badge phải khớp registry thật (74 lệnh trừ "menu" = 73):
+    fn menu_cmds_for_khop_registry_74_lenh() {
+        // Bảng chip/badge phải khớp registry thật (75 lệnh trừ "menu" = 74):
         // UTILITY 8 (có /mybank), GAME 5 (có /tt), BOT 8 (có /style),
-        // HIDDEN 8 (có ask/gif/meme/pin), ADMIN 8 (không có "menu" ảo).
+        // HIDDEN 9 (có ask/gif/meme/pin/doatxa), ADMIN 8 (không có "menu" ảo).
         // Đổi registry thì sửa cả bảng này (xem menu_cmds_for).
         let slugs = [
             ("info", 2),
@@ -8615,7 +8858,7 @@ mod tests {
             ("manager", 3),
             ("admin", 8),
             ("bot", 8),
-            ("hidden", 8),
+            ("hidden", 9),
         ];
         let mut total = 0usize;
         for (slug, want) in slugs {
@@ -8632,7 +8875,7 @@ mod tests {
             dedup.dedup();
             assert_eq!(names.len(), dedup.len(), "nhóm {slug} trùng tên");
         }
-        assert_eq!(total, 73);
+        assert_eq!(total, 74);
         assert_eq!(menu_cmds_for("test").len(), 0);
         let has = |slug: &str, name: &str| {
             menu_cmds_for(slug).iter().any(|c| c.name == name)
@@ -8642,10 +8885,33 @@ mod tests {
         assert!(has("bot", "style"), "thiếu /style ở Bot");
         assert!(has("hidden", "ask") && has("hidden", "gif"));
         assert!(has("hidden", "meme") && has("hidden", "pin"));
+        assert!(has("hidden", "đoạtxá"), "thiếu /đoạtxá ở Special");
         assert!(!has("admin", "menu"), "nhóm admin không được có lệnh menu ảo");
         // Badge folder: public bắt đầu bằng afk (role 2) nên badge QTV BOT.
         assert_eq!(folder_role("public"), 2);
         assert_eq!(folder_role("game"), 0);
+    }
+
+    #[test]
+    fn doatxa_card_renders_750x527_moi_mode() {
+        // Thẻ đoạt xá (success/status/reject/usage) đều render đúng khổ
+        // 750x527 như thẻ media; avatar path rỗng → monogram, không lỗi.
+        for mode in ["success", "status", "reject", "usage"] {
+            let spec = json!({
+                "type": "doatxa",
+                "mode": mode,
+                "title": "ĐOẠT XÁ THÀNH CÔNG",
+                "subtitle": "An đã đoạt xá Bình",
+                "possessorName": "An",
+                "victimName": "Bình",
+                "possessorAvatarPath": "",
+                "victimAvatarPath": "",
+                "lines": ["Linh hồn: An → nhập vào thân xác Bình"],
+                "footer": "Hết hạn lúc 19:00 01/12",
+            });
+            let png = dispatch(&spec).expect("doatxa");
+            assert_eq!(png_size(&png), (750, 527), "mode {mode} sai khổ");
+        }
     }
 
     #[test]

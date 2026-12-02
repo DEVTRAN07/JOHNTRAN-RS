@@ -539,6 +539,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "gai" => "girl",
         "getdis" => "get",
         "kiss" | "hôn" => "hon",
+        "đoạtxá" => "doatxa",
         "uid" => "id",
         "fbinfo" | "fb" => "infofb",
         "pinterest" => "pin",
@@ -602,7 +603,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
-        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get" => 2,
+        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get" | "doatxa" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -1743,6 +1744,130 @@ impl Router {
                     }
                 }
                 render_card_or_fallback(&spec, "Không thể tạo thẻ AFK.".to_string()).await
+            }
+            // /đoạtxá — đoạt xá trong-bot (standalone, KHÔNG gắn /tt).
+            // Role 0: mọi người trong nhóm đã bật bot đều dùng được.
+            // Mục tiêu: /đoạtxá @người (hoặc reply tin người đó).
+            // Mọi kết quả đều ra THẺ CANVAS (spec "doatxa"); tag +
+            // JOHNTRAN do listen.rs gắn thêm. Avatar lấy qua
+            // requester_profile (có cache 15 phút + đường local sẵn).
+            "doatxa" => {
+                let now = commands::doatxa::now_ms();
+                let mut data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                // Hết giờ tự trả lại: dọn vụ hết hạn ngay khi đọc.
+                let mut changed = commands::doatxa::prune_expired(&mut data, now);
+                // Không có mục tiêu → thẻ trạng thái (đang có vụ) hoặc
+                // thẻ hướng dẫn (chưa có vụ).
+                let target_uid: Option<String> = ctx
+                    .mentions
+                    .first()
+                    .map(|m| m.uid.clone())
+                    .or_else(|| ctx.quoted_uid.clone())
+                    .or_else(|| {
+                        args.first().filter(|a| {
+                            !a.is_empty() && a.chars().all(|c| c.is_ascii_digit())
+                        }).cloned()
+                    });
+                let Some(target_uid) = target_uid else {
+                    if let Some(st) = commands::doatxa::active_state(&data, now) {
+                        let spec = commands::doatxa::status_spec(st, now);
+                        if changed {
+                            let _ = self.thread_store.set_data(thread_id, &data).await;
+                        }
+                        return render_card_or_fallback(
+                            &spec,
+                            "Không thể tạo thẻ đoạt xá.".to_string(),
+                        )
+                        .await;
+                    }
+                    if changed {
+                        let _ = self.thread_store.set_data(thread_id, &data).await;
+                    }
+                    return render_card_or_fallback(
+                        &commands::doatxa::usage_spec(),
+                        "Không thể tạo thẻ đoạt xá.".to_string(),
+                    )
+                    .await;
+                };
+                // Tên + avatar người đoạt (cache) và người bị đoạt.
+                let (name_opt, _, possessor_avatar) =
+                    self.requester_profile(uid_from).await;
+                let possessor_name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                let (victim_name_opt, _, victim_avatar) =
+                    self.requester_profile(&target_uid).await;
+                // Không đọc được hồ sơ → coi như không có trong nhóm.
+                let Some(victim_name) = victim_name_opt else {
+                    let spec = commands::doatxa::reject_spec(
+                        &commands::doatxa::DoatxaReject::NotInGroup,
+                    );
+                    if changed {
+                        let _ = self.thread_store.set_data(thread_id, &data).await;
+                    }
+                    return render_card_or_fallback(
+                        &spec,
+                        "Không tìm thấy người này trong nhóm.".to_string(),
+                    )
+                    .await;
+                };
+                // Kiểm tra tư cách thành viên nhóm khi group info có
+                // danh sách thành viên (mention/reply vốn đã ngầm chứng
+                // minh là thành viên; chỉ chặn khi danh sách có mà thiếu).
+                if !self.is_group_member(thread_id, &target_uid).await {
+                    let spec = commands::doatxa::reject_spec(
+                        &commands::doatxa::DoatxaReject::NotInGroup,
+                    );
+                    if changed {
+                        let _ = self.thread_store.set_data(thread_id, &data).await;
+                    }
+                    return render_card_or_fallback(
+                        &spec,
+                        "Người này không có trong nhóm.".to_string(),
+                    )
+                    .await;
+                }
+                match commands::doatxa::try_possess(
+                    &mut data,
+                    uid_from,
+                    &possessor_name,
+                    &target_uid,
+                    &victim_name,
+                    now,
+                ) {
+                    Ok(state) => {
+                        if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
+                            // Lỗi hạ tầng (như /afk) — không phải từ chối
+                            // lệnh nên giữ text lỗi như tiền lệ.
+                            return Reply::Text(format!(
+                                "❌ Không lưu được trạng thái đoạt xá: {e}"
+                            ));
+                        }
+                        let spec = commands::doatxa::success_spec(
+                            &state,
+                            &possessor_avatar,
+                            &victim_avatar,
+                        );
+                        render_card_or_fallback(
+                            &spec,
+                            "Không thể tạo thẻ đoạt xá.".to_string(),
+                        )
+                        .await
+                    }
+                    Err(reason) => {
+                        if changed {
+                            let _ = self.thread_store.set_data(thread_id, &data).await;
+                        }
+                        let spec = commands::doatxa::reject_spec(&reason);
+                        render_card_or_fallback(
+                            &spec,
+                            "Không thể tạo thẻ đoạt xá.".to_string(),
+                        )
+                        .await
+                    }
+                }
             }
             "ask" => {
                 // /ask — chat với AI (GPT + Gemini đua song song, bên
@@ -6624,6 +6749,38 @@ async fn send_autosend_gif(
         ))
     }
 
+    /// Kiểm tra 1 uid có trong nhóm không — dùng group info (cache 60s
+    /// qua `bot_and_group_info`). Chỉ chặn khi group info CÓ danh sách
+    /// thành viên mà uid vắng mặt; không có danh sách thì cho qua (tag /
+    /// reply trong nhóm vốn đã ngầm chứng minh là thành viên; chặn oan
+    /// còn tệ hơn bỏ lọt). Dùng cho /đoạtxá.
+    async fn is_group_member(&self, thread_id: &str, uid: &str) -> bool {
+        let Some((_, info)) = self.bot_and_group_info(thread_id).await else {
+            return true;
+        };
+        let Some(info) = info else {
+            return true;
+        };
+        // Các dạng danh sách thành viên có thể gặp trong gridInfo.
+        for key in ["members", "memberIds", "memVerList"] {
+            if let Some(list) = info.get(key).and_then(|v| v.as_array()) {
+                if list.is_empty() {
+                    continue;
+                }
+                return list.iter().any(|x| {
+                    anti::json_id_matches(x, uid)
+                        || x
+                            .get("id")
+                            .is_some_and(|id| anti::json_id_matches(id, uid))
+                        || x
+                            .get("uid")
+                            .is_some_and(|id| anti::json_id_matches(id, uid))
+                });
+            }
+        }
+        true
+    }
+
     /// Lấy bot đã login + group info của nhóm (None nếu chưa login hoặc
     /// gọi API lỗi). Có cache 60s để tránh nghẽn API khi dùng /anti liên tục.
     async fn bot_and_group_info(
@@ -8003,7 +8160,7 @@ fn render_music_page(p: &Pending) -> String {
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
 /// `c3e94d38^`), SPECIAL 8, BOT 8 (có /style + /add),
-/// tổng 73 = 74 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// tổng 74 = 75 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -8721,7 +8878,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_73_lenh_dung_thu_tu() {
+    fn menu_groups_du_74_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -8734,7 +8891,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 73);
+        assert_eq!(total, 74);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -8748,12 +8905,12 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 8,
-        // UTILITY 8 (có /mybank), TOOLS 5 (có /get), GAME 5 (có /tt).
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 9
+        // (có /doatxa), UTILITY 8 (có /mybank), TOOLS 5 (có /get), GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
-        assert_eq!(by_slug("hidden"), 8);
+        assert_eq!(by_slug("hidden"), 9);
         assert_eq!(by_slug("public"), 8);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(

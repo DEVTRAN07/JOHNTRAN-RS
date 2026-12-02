@@ -192,6 +192,35 @@ pub struct ThreadData {
     // chính acc bot — user tự gõ lệnh bằng acc đó). Option: dữ liệu cũ
     // thiếu field → None = không ai AFK, không lỗi deserialize.
     pub afk: Option<AfkState>,
+    // Trạng thái đoạt xá (/đoạtxá, crates/commands doatxa): 1 nhóm chỉ có
+    // 1 cặp hoán đổi tại 1 thời điểm. Hết `expires_ms` thì tự trả lại
+    // (kiểm tra expiry mỗi khi tra cứu, không cần scheduler).
+    // Option: dữ liệu cũ thiếu field → None = không ai bị đoạt.
+    pub doatxa: Option<DoatxaState>,
+    // Cooldown đoạt xá theo nhóm: uid người đoạt → thời điểm đoạt gần
+    // nhất (mili-giây epoch). Mỗi người chỉ đoạt 1 lần/ngày (24h).
+    // Option: dữ liệu cũ thiếu field → None = chưa ai đoạt.
+    pub doatxa_cooldowns: Option<HashMap<String, i64>>,
+}
+
+/// Trạng thái đoạt xá (/đoạtxá) của 1 nhóm: linh hồn người đoạt đã nhập
+/// vào người bị đoạt — bot xưng hô/tag 2 người như đã hoán đổi cho tới
+/// `expires_ms` (lúc đoạt + 1 giờ), rồi tự trả lại.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+pub struct DoatxaState {
+    /// UID người đoạt (linh hồn).
+    pub possessor_uid: String,
+    /// Tên hiển thị của người đoạt lúc đoạt (để tag/hoán đổi không phải
+    /// tra lại; rỗng thì fallback về UID).
+    pub possessor_name: String,
+    /// UID người bị đoạt (thân xác).
+    pub victim_uid: String,
+    /// Tên hiển thị của người bị đoạt lúc đoạt.
+    pub victim_name: String,
+    /// Thời điểm đoạt, mili-giây epoch.
+    pub started_ms: i64,
+    /// Thời điểm hết hạn (= started + 1 giờ), mili-giây epoch.
+    pub expires_ms: i64,
 }
 
 /// Trạng thái báo vắng mặt (/afk) của 1 admin trong 1 nhóm.
