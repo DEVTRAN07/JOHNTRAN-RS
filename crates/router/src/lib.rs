@@ -567,6 +567,8 @@ fn resolve_alias(cmd: &str) -> &str {
         "gai" => "girl",
         "getdis" => "get",
         "kiss" | "hôn" => "hon",
+        "chữmờ" => "chumo",
+        "mở" => "mo",
         "đoạtxá" => "doatxa",
         "uid" => "id",
         "fbinfo" | "fb" => "infofb",
@@ -634,7 +636,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
         | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get"
-        | "doatxa" | "xemtrom" | "tuhuy" => 2,
+        | "doatxa" | "xemtrom" | "tuhuy" | "chumo" | "mo" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -2072,6 +2074,47 @@ impl Router {
                     commands::mybank::MYBANK_RENDER_FALLBACK.to_string(),
                 )
                 .await
+            }
+            "chumo" => {
+                // /chữmờ — tin chữ mờ (thẻ Canvas che nội dung + mã xem).
+                // Role 0: mọi người trong nhóm đã bật bot đều dùng được.
+                // Caption do listen.rs gắn tag + JOHNTRAN lên đầu.
+                match commands::chumo::chumo_create(&ctx).await {
+                    commands::chumo::ChumoOutcome::Text(t) => Reply::Text(t),
+                    commands::chumo::ChumoOutcome::Card { spec, caption } => {
+                        render_card_with_caption(
+                            &spec,
+                            caption,
+                            commands::chumo::CHUMO_RENDER_FALLBACK.to_string(),
+                        )
+                        .await
+                    }
+                    // /chữmờ không bao giờ trả Reveal.
+                    commands::chumo::ChumoOutcome::Reveal { .. } => {
+                        Reply::Text(commands::chumo::CHUMO_USAGE.to_string())
+                    }
+                }
+            }
+            "mo" => {
+                // /mở — mở tin chữ mờ (gõ mã, hoặc reply tin chữ mờ).
+                // Role 0. Thẻ mở rõ tự thu hồi sau 30 giây (AttachmentRecall
+                // — listen.rs hẹn undo_message; tag + JOHNTRAN gắn ở đó).
+                match commands::chumo::chumo_open(&ctx).await {
+                    commands::chumo::ChumoOutcome::Text(t) => Reply::Text(t),
+                    commands::chumo::ChumoOutcome::Reveal { spec, caption } => {
+                        render_card_with_caption_recall(
+                            &spec,
+                            caption,
+                            commands::chumo::CHUMO_RENDER_FALLBACK.to_string(),
+                            commands::chumo::CHUMO_RECALL_SECS,
+                        )
+                        .await
+                    }
+                    // /mở không bao giờ trả Card mờ.
+                    commands::chumo::ChumoOutcome::Card { .. } => {
+                        Reply::Text(commands::chumo::MO_USAGE.to_string())
+                    }
+                }
             }
             "xemtrom" => {
                 // /xemtrộm — xem trước link phía server (OG + <title>),
@@ -7914,6 +7957,31 @@ async fn render_card_with_caption(
     }
 }
 
+/// Như `render_card_with_caption` nhưng thẻ tự thu hồi sau
+/// `recall_secs` giây (thẻ mở rõ của /mở: 30 giây — listen.rs hẹn
+/// `undo_message` sau khi gửi xong, dùng id tin đã gửi).
+async fn render_card_with_caption_recall(
+    spec: &serde_json::Value,
+    caption: String,
+    fallback: String,
+    recall_secs: u64,
+) -> Reply {
+    let file_name = format!(
+        "card-{}.jpg",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    match Router::render_jpeg_to_temp(file_name, spec.clone()).await {
+        Ok(path) => {
+            schedule_cleanup(path.clone());
+            Reply::AttachmentRecall { text: caption, file: path, recall_secs }
+        }
+        Err(_) => Reply::Text(fallback),
+    }
+}
+
 /// Vẽ thẻ thư mục (`menu-folder`) kèm danh sách text các lệnh trong nhóm
 /// và tag người gọi ở đầu caption (dùng cho `/game`, `/info`, ... hoặc `/menu <nhóm>`).
 /// Vẽ thẻ thư mục (`menu-folder`) kèm danh sách text các lệnh trong nhóm
@@ -8428,7 +8496,7 @@ fn render_music_page(p: &Pending) -> String {
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
 /// `c3e94d38^`), SPECIAL 9 (có /doatxa), BOT 8 (có /style + /add), TOOLS 7 (có
 /// /xemtrom + /tuhuy),
-/// tổng 76 = 77 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// tổng 78 = 79 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -9195,7 +9263,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_76_lenh_dung_thu_tu() {
+    fn menu_groups_du_78_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -9208,7 +9276,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 76);
+        assert_eq!(total, 78);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -9223,13 +9291,13 @@ mod tests {
                 .unwrap_or(0)
         };
         // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 9
-        // (có /doatxa), UTILITY 8 (có /mybank), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
+        // (có /doatxa), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
         assert_eq!(by_slug("tools"), 7);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
         assert_eq!(by_slug("hidden"), 9);
-        assert_eq!(by_slug("public"), 8);
+        assert_eq!(by_slug("public"), 10);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(
             slugs,
@@ -9560,6 +9628,10 @@ mod tests {
         assert_eq!(resolve_alias("gai"), "girl");
         assert_eq!(resolve_alias("kiss"), "hon");
         assert_eq!(resolve_alias("hôn"), "hon");
+        assert_eq!(resolve_alias("chữmờ"), "chumo");
+        assert_eq!(resolve_alias("chumo"), "chumo");
+        assert_eq!(resolve_alias("mở"), "mo");
+        assert_eq!(resolve_alias("mo"), "mo");
         assert_eq!(resolve_alias("nt"), "noitu");
         assert_eq!(resolve_alias("rs"), "restart");
         assert_eq!(resolve_alias("up"), "update");
@@ -9740,6 +9812,22 @@ mod tests {
         // gif/pin/meme/afk.
         assert_eq!(command_cooldown_secs("mybank"), 2);
         assert_eq!(commands::mybank::mybank_spec()["type"], "mybank");
+    }
+
+    #[test]
+    fn chumo_mo_cooldown_2_giay_va_spec_dung() {
+        // /chữmờ + /mở render local (không gọi mạng) nên cooldown 2s
+        // như gif/pin/meme/afk/mybank.
+        assert_eq!(command_cooldown_secs("chumo"), 2);
+        assert_eq!(command_cooldown_secs("mo"), 2);
+        assert_eq!(
+            commands::chumo::chumo_card_spec("CM-AB12CD", "bí mật")["type"],
+            "chumo-card"
+        );
+        assert_eq!(
+            commands::chumo::chumo_reveal_spec("CM-AB12CD", "bí mật")["type"],
+            "chumo-reveal"
+        );
     }
 
     #[test]

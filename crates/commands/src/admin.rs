@@ -722,7 +722,7 @@ pub struct CommandMeta {
     pub usage: &'static str,
 }
 
-/// Toàn bộ 77 lệnh của bot, sắp theo tên (a→z).
+/// Toàn bộ 79 lệnh của bot, sắp theo tên (a→z).
 pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     CommandMeta {
         name: "adc",
@@ -1031,6 +1031,15 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         usage: "caro [solo|pvp|join|bxh|reset|on|off|help]",
     },
     CommandMeta {
+        name: "chumo",
+        aliases: &["chữmờ"],
+        version: "1.0.0",
+        role: 0,
+        category: "Tiện ích",
+        description: "Gửi tin chữ mờ (thẻ che nội dung, xem bằng /mở)",
+        usage: "chữmờ <nội dung>",
+    },
+    CommandMeta {
         name: "command",
         aliases: &["cmd"],
         version: "2.0.0",
@@ -1191,6 +1200,15 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         category: "Tiện ích",
         description: "Hiển thị danh mục chức năng dạng Card",
         usage: "",
+    },
+    CommandMeta {
+        name: "mo",
+        aliases: &["mở"],
+        version: "1.0.0",
+        role: 0,
+        category: "Tiện ích",
+        description: "Mở tin chữ mờ (gõ mã hoặc reply tin chữ mờ)",
+        usage: "mở <mã> | mở (reply tin chữ mờ)",
     },
     CommandMeta {
         name: "mybank",
@@ -1514,9 +1532,8 @@ pub static MENU_GROUPS: &[MenuGroup] = &[
 pub fn menu_group_by_name(name: &str) -> Option<&'static str> {
     match name {
         "id" | "infofb" => Some("info"),
-        "card" | "getavt" | "getlink" | "getvd" | "getvoice" | "tiktok" | "afk" | "mybank" => {
-            Some("public")
-        }
+        "card" | "getavt" | "getlink" | "getvd" | "getvoice" | "tiktok" | "afk" | "mybank"
+        | "chumo" | "mo" => Some("public"),
         "scl" | "lyric" => Some("music"),
         "noitu" => Some("game"),
         "autodown" | "autosend" | "stk" => Some("tools"),
@@ -2644,8 +2661,8 @@ mod cmd_events_admin_tests {
     // --- registry ---
 
     #[test]
-    fn registry_du_77_lenh_va_tim_dung() {
-        assert_eq!(COMMAND_REGISTRY.len(), 77);
+    fn registry_du_79_lenh_va_tim_dung() {
+        assert_eq!(COMMAND_REGISTRY.len(), 79);
         let names: Vec<&str> = COMMAND_REGISTRY.iter().map(|c| c.name).collect();
         let mut sorted = names.clone();
         sorted.sort();
@@ -2690,6 +2707,22 @@ mod cmd_events_admin_tests {
         assert_eq!(find_command("add").unwrap().role, 2);
         assert_eq!(find_command("add").unwrap().category, "Hệ thống");
         assert_eq!(find_command("add").unwrap().usage, "add theme <tên> | add word <từ> | add gif <url>");
+        // /chumo + /mo: tìm được, role 0, category "Tiện ích", nhóm
+        // menu "public"; alias có dấu "chữmờ"/"mở" tra được như "hôn".
+        assert_eq!(find_command("chumo").unwrap().role, 0);
+        assert_eq!(find_command("chumo").unwrap().category, "Tiện ích");
+        assert_eq!(find_command("chữmờ").unwrap().name, "chumo");
+        assert_eq!(find_command("mo").unwrap().role, 0);
+        assert_eq!(find_command("mo").unwrap().category, "Tiện ích");
+        assert_eq!(find_command("mở").unwrap().name, "mo");
+        assert_eq!(
+            menu_group_for_command(find_command("chumo").unwrap()),
+            Some("public")
+        );
+        assert_eq!(
+            menu_group_for_command(find_command("mo").unwrap()),
+            Some("public")
+        );
         // /get: tìm được, role 0 (subcommand qr cho mọi người; subcommand
         // dis role 2 kiểm tra quyền trong handler), category "Tiện ích".
         assert_eq!(find_command("get").unwrap().role, 0);
@@ -2792,11 +2825,11 @@ mod cmd_events_admin_tests {
     }
 
     #[test]
-    fn collect_menu_groups_admin_thay_du_76_lenh() {
-        // 77 lệnh trừ "menu" (menuGroupForCommand trả null) = 76.
+    fn collect_menu_groups_admin_thay_du_78_lenh() {
+        // 79 lệnh trừ "menu" (menuGroupForCommand trả null) = 78.
         let groups = collect_menu_groups(true, false);
         let total: usize = groups.iter().map(|g| g.count).sum();
-        assert_eq!(total, 76);
+        assert_eq!(total, 78);
         let count = |slug: &str| {
             groups
                 .iter()
@@ -2805,7 +2838,7 @@ mod cmd_events_admin_tests {
                 .unwrap_or(0)
         };
         assert_eq!(count("info"), 2);
-        assert_eq!(count("public"), 8);
+        assert_eq!(count("public"), 10);
         assert_eq!(count("music"), 2);
         assert_eq!(count("game"), 5);
         assert_eq!(count("tools"), 7);
@@ -2818,7 +2851,7 @@ mod cmd_events_admin_tests {
         // Người thường chỉ thấy lệnh role 0.
         let pub_groups = collect_menu_groups(false, false);
         let pub_total: usize = pub_groups.iter().map(|g| g.count).sum();
-        assert!(pub_total < 76);
+        assert!(pub_total < 78);
         assert!(pub_groups.iter().all(|g| g
             .commands
             .iter()
@@ -2832,14 +2865,14 @@ mod cmd_events_admin_tests {
         assert!(text.contains("📂 Anti · 24 lệnh · /anti"));
         assert!(text.contains("📂 Bot · 8 lệnh · /bot"));
         assert!(text.contains("📂 Tools · 7 lệnh · /tools"));
-        assert!(text.ends_with("Tổng: 76 lệnh"));
+        assert!(text.ends_with("Tổng: 78 lệnh"));
     }
 
     #[test]
     fn cmd_folders_text_dung_format_js() {
         let text = cmd_folders_text("/", "JOHNTRAN", "1.0.0", true, false);
         assert!(text.contains("╭━━━〔 JOHNTRAN · TOÀN BỘ LỆNH 〕━━━╮"));
-        assert!(text.contains("│ 11 thư mục · 76 lệnh"));
+        assert!(text.contains("│ 11 thư mục · 78 lệnh"));
         assert!(text.contains("│ 〔🎵 Nhạc · 2〕"));
         assert!(text.contains(
             "│   • /scl <từ khóa | số thứ tự | next> — Tìm và tải nhạc từ SoundCloud"
@@ -2870,7 +2903,7 @@ mod cmd_events_admin_tests {
     fn cmd_step_cac_nhanh() {
         // list / folders / info / help.
         match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "1.0.0", true, false) {
-            AdminStep::Reply(t) => assert!(t.contains("Tổng: 76 lệnh")),
+            AdminStep::Reply(t) => assert!(t.contains("Tổng: 78 lệnh")),
             other => panic!("sai bước: {other:?}"),
         }
         match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "1.0.0", true, false) {
