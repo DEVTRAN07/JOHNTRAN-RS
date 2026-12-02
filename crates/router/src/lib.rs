@@ -6723,7 +6723,7 @@ async fn send_autosend_gif(
             EventStep::Reply(text) => Reply::Text(text),
             EventStep::CheckDelmsgGroupAdmin {
                 thread_id: tid,
-                target_uid,
+                target,
                 count,
                 caller_uid,
             } => {
@@ -6734,13 +6734,13 @@ async fn send_autosend_gif(
                 match commands::eventcmds::delmsg_on_group_admin(
                     info.as_ref(),
                     &tid,
-                    &target_uid,
+                    &target,
                     count,
                     &caller_uid,
                 ) {
                     EventStep::DeleteRecentMessages {
                         thread_id: t2,
-                        target_uid: u2,
+                        target: u2,
                         count: c2,
                     } => self.delete_recent_messages(&t2, &u2, c2).await,
                     EventStep::Reply(text) => Reply::Text(text),
@@ -6751,9 +6751,9 @@ async fn send_autosend_gif(
             }
             EventStep::DeleteRecentMessages {
                 thread_id: tid,
-                target_uid,
+                target,
                 count,
-            } => self.delete_recent_messages(&tid, &target_uid, count).await,
+            } => self.delete_recent_messages(&tid, &target, count).await,
             EventStep::LoadAutoKickConfig {
                 thread_id: tid,
                 action,
@@ -6849,20 +6849,20 @@ async fn send_autosend_gif(
     async fn query_recent_cache_entries(
         &self,
         thread_id: &str,
-        target_uid: &str,
+        target_uid: Option<&str>,
         since_ms: i64,
         count: i64,
     ) -> Result<(Vec<serde_json::Value>, bool), String> {
         let shared = self.message_cache_client.lock().await.clone();
         if let Some(client) = shared {
             let tid = thread_id.to_string();
-            let uid = target_uid.to_string();
+            let uid = target_uid.map(|u| u.to_string());
             let limit = count.max(0) as usize;
             let found = tokio::task::spawn_blocking(move || {
                 let mut guard = client
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.query(&tid, Some(&uid), Some(since_ms), limit)
+                guard.query(&tid, uid.as_deref(), Some(since_ms), limit)
             })
             .await
             .map_err(|e| format!("task query cache bị hủy: {e}"))?
@@ -6870,16 +6870,19 @@ async fn send_autosend_gif(
             return Ok((shared_cache_entries_to_values(&found), true));
         }
         Ok((
-            query_message_cache(thread_id, target_uid, since_ms, count).await?,
+            query_message_cache(thread_id, target_uid.unwrap_or(""), since_ms, count)
+                .await?,
             false,
         ))
     }
 
-    /// Xóa N tin gần nhất của 1 người trong nhóm (bước cuối của /delmsg):
-    /// tra worker cache (op `query`, cửa sổ 24h), lọc đúng tin qua
-    /// `get_recent_messages`, xóa từng tin — tin của chính bot thì
-    /// `undo_message`, tin người khác thì `delete_message` (upstream
+    /// Xóa N tin gần nhất trong nhóm (bước cuối của /delmsg): tra worker
+    /// cache (op `query`, cửa sổ 24h), lọc đúng tin qua
+    /// `get_recent_messages_filtered`, xóa từng tin — tin của chính bot
+    /// thì `undo_message`, tin người khác thì `delete_message` (upstream
     /// chặn sai trường hợp nên router chọn đúng API trước khi gọi).
+    /// Mục tiêu: `User(uid)` → chỉ tin người đó; `Bot` → chỉ tin do bot
+    /// gửi (uid bot lúc chạy); `Any` → N tin gần nhất mọi người gửi.
     /// Tra qua client cache thường trực của listen.rs khi đã nối
     /// (`set_message_cache_client`, mục 4 — worker giữ 50k tin trong
     /// RAM, query ~ms); chưa nối thì fallback spawn process mỗi truy
@@ -6889,19 +6892,25 @@ async fn send_autosend_gif(
     async fn delete_recent_messages(
         &self,
         thread_id: &str,
-        target_uid: &str,
+        target: &commands::eventcmds::DelmsgTarget,
         count: i64,
     ) -> Reply {
+        use commands::eventcmds::DelmsgTarget;
         let Some(bot) = self.bot.lock().await.clone() else {
             return Reply::Text("⚠️ Lệnh delmsg cần bot đã đăng nhập Zalo.".to_string());
         };
         let bot_uid = bot.uid.clone();
+        let query_uid: Option<String> = match target {
+            DelmsgTarget::User(uid) => Some(uid.clone()),
+            DelmsgTarget::Bot => Some(bot_uid.clone()),
+            DelmsgTarget::Any => None,
+        };
         let now_ms = _now_ms() as i64;
         let query_started = Instant::now();
         let entries = match self
             .query_recent_cache_entries(
                 thread_id,
-                target_uid,
+                query_uid.as_deref(),
                 now_ms - 24 * 3600 * 1000,
                 count,
             )
@@ -6920,18 +6929,18 @@ async fn send_autosend_gif(
                 return Reply::Text(format!("❌ Không tra được cache tin nhắn: {e}"));
             }
         };
-        let messages = commands::eventcmds::get_recent_messages(
+        let messages = commands::eventcmds::get_recent_messages_filtered(
             &entries,
             thread_id,
-            target_uid,
+            query_uid.as_deref(),
             count.max(0) as usize,
             now_ms,
         );
         if messages.is_empty() {
             println!(
                 "[delmsg] cache miss: {}",
-                commands::eventcmds::get_cache_miss_summary(
-                    &entries, thread_id, target_uid, now_ms
+                commands::eventcmds::get_cache_miss_summary_filtered(
+                    &entries, thread_id, query_uid.as_deref(), now_ms
                 )
             );
             return Reply::Text(commands::eventcmds::delmsg_cache_empty_text());
@@ -6957,9 +6966,17 @@ async fn send_autosend_gif(
                 }
             }
         }
-        Reply::Text(commands::eventcmds::delmsg_result_text(
-            deleted, total, failed,
-        ))
+        Reply::Text(match target {
+            DelmsgTarget::User(_) => {
+                commands::eventcmds::delmsg_result_text(deleted, total, failed)
+            }
+            DelmsgTarget::Any => {
+                commands::eventcmds::delmsg_bulk_result_text(deleted, total, failed)
+            }
+            DelmsgTarget::Bot => {
+                commands::eventcmds::delmsg_bot_result_text(deleted, total, failed)
+            }
+        })
     }
 
     /// Kiểm tra 1 uid có trong nhóm không — dùng group info (cache 60s

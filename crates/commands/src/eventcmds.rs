@@ -19,12 +19,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-/// Số tin tối đa delmsg xóa 1 lần (JS `MAX_DELETE_COUNT`).
+/// Số tin tối đa delmsg xóa 1 lần (JS `MAX_DELETE_COUNT`) — chế độ xóa
+/// tin của 1 người cụ thể (`/delmsg <N> @tag`).
 pub const MAX_DELETE_COUNT: i64 = 100;
+/// Số tin tối đa delmsg xóa 1 lần ở chế độ hàng loạt: `/delmsg <N>` trần
+/// (N tin gần nhất trong nhóm, mọi người gửi) và `/delmsg bot` (tin do
+/// chính bot gửi). Gộp ý tưởng /dọn vào /delmsg, không tạo lệnh mới.
+pub const MAX_BULK_DELETE_COUNT: i64 = 20;
 /// Cửa sổ cache delmsg xử lý: 24 giờ (JS `MESSAGE_CACHE_WINDOW_MS`).
 pub const MESSAGE_CACHE_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 /// ThreadType.Group của Zalo = 1 (zalo-rs `models::enum::ThreadType`).
 pub const GROUP_THREAD_TYPE: i64 = 1;
+
+/// Mục tiêu xóa của /delmsg.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelmsgTarget {
+    /// Tin của 1 người cụ thể (uid).
+    User(String),
+    /// N tin gần nhất trong nhóm, mọi người gửi.
+    Any,
+    /// Tin do chính bot gửi (router điền uid bot lúc thực thi).
+    Bot,
+}
 
 /// Bước tiếp theo router phải thực hiện cho delmsg / autokick.
 #[derive(Debug, Clone)]
@@ -35,16 +51,18 @@ pub enum EventStep {
     /// tiếp [`delmsg_on_group_admin`] (`None` khi gọi API lỗi).
     CheckDelmsgGroupAdmin {
         thread_id: String,
-        target_uid: String,
+        target: DelmsgTarget,
         count: i64,
         caller_uid: String,
     },
-    /// delmsg: tra cache tin gần đây của `target_uid` trong nhóm rồi xóa
-    /// từng tin (xem mục 2–3 ở header). Router đếm deleted/failed rồi
-    /// format bằng [`delmsg_result_text`] (rỗng → [`delmsg_cache_empty_text`]).
+    /// delmsg: tra cache tin gần đây rồi xóa từng tin (xem mục 2–3 ở
+    /// header). Router đếm deleted/failed rồi format bằng
+    /// [`delmsg_result_text`] / [`delmsg_bulk_result_text`] /
+    /// [`delmsg_bot_result_text`] theo mục tiêu (rỗng →
+    /// [`delmsg_cache_empty_text`]).
     DeleteRecentMessages {
         thread_id: String,
-        target_uid: String,
+        target: DelmsgTarget,
         count: i64,
     },
     /// autokick: đọc config `auto_kick` hiện tại của thread rồi gọi tiếp
@@ -172,13 +190,19 @@ pub fn delmsg_group_only_text() -> String {
 /// Cách dùng khi số lượng tham số số không đúng 1 (JS `reply.error`).
 pub fn delmsg_usage_text(prefix: &str) -> String {
     format!(
-        "Cách dùng: {prefix}delmsg <N> để xóa tin của bạn, hoặc {prefix}delmsg <N> @tag để xóa tin của người được tag."
+        "Cách dùng: {prefix}delmsg <N> để xóa N tin gần nhất trong nhóm, {prefix}delmsg <N> @tag để xóa tin của người được tag, hoặc {prefix}delmsg bot để xóa tin do bot gửi."
     )
 }
 
 /// "N phải từ 1 đến 100."
 pub fn delmsg_range_text() -> String {
     format!("N phải từ 1 đến {MAX_DELETE_COUNT}.")
+}
+
+/// "N phải từ 1 đến 20." — chế độ hàng loạt (`/delmsg <N>` trần,
+/// `/delmsg bot [N]`).
+pub fn delmsg_bulk_range_text() -> String {
+    format!("N phải từ 1 đến {MAX_BULK_DELETE_COUNT}.")
 }
 
 /// Tag > 1 người, hoặc không tag mà cũng không rõ người gọi.
@@ -209,6 +233,28 @@ pub fn delmsg_result_text(deleted: usize, total: usize, failed: usize) -> String
     } else {
         format!(
             "Đã xóa {deleted}/{total} tin; {failed} tin không xóa được. Có thể tài khoản bot chưa đủ quyền quản trị nhóm hoặc tin không còn khả dụng."
+        )
+    }
+}
+
+/// Kết quả chế độ hàng loạt (`/delmsg <N>` trần): phạm vi là cả nhóm.
+pub fn delmsg_bulk_result_text(deleted: usize, total: usize, failed: usize) -> String {
+    if failed == 0 {
+        format!("Đã xóa {deleted}/{total} tin nhắn gần nhất trong nhóm.")
+    } else {
+        format!(
+            "Đã xóa {deleted}/{total} tin trong nhóm; {failed} tin không xóa được. Có thể tài khoản bot chưa đủ quyền quản trị nhóm hoặc tin không còn khả dụng."
+        )
+    }
+}
+
+/// Kết quả chế độ xóa tin bot (`/delmsg bot`).
+pub fn delmsg_bot_result_text(deleted: usize, total: usize, failed: usize) -> String {
+    if failed == 0 {
+        format!("Đã xóa {deleted}/{total} tin nhắn gần nhất do bot gửi.")
+    } else {
+        format!(
+            "Đã xóa {deleted}/{total} tin do bot gửi; {failed} tin không xóa được. Có thể tài khoản bot chưa đủ quyền quản trị nhóm hoặc tin không còn khả dụng."
         )
     }
 }
@@ -244,6 +290,28 @@ pub fn delmsg_count_arg(args: &[String]) -> Result<i64, DelmsgCountError> {
     Ok(n)
 }
 
+/// Trích N cho chế độ hàng loạt (`/delmsg bot [N]`): không có số →
+/// mặc định [`MAX_BULK_DELETE_COUNT`]; đúng 1 số → 1..=20; nhiều số →
+/// Usage; ngoài khoảng → Range. (Tham số không phải số được bỏ qua
+/// như JS chỉ filter `/^\d+$/`.)
+pub fn delmsg_bulk_count_arg(args: &[String]) -> Result<i64, DelmsgCountError> {
+    let nums: Vec<&String> = args
+        .iter()
+        .filter(|a| !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    if nums.is_empty() {
+        return Ok(MAX_BULK_DELETE_COUNT);
+    }
+    if nums.len() != 1 {
+        return Err(DelmsgCountError::Usage);
+    }
+    let n: i64 = nums[0].parse().map_err(|_| DelmsgCountError::Range)?;
+    if !(1..=MAX_BULK_DELETE_COUNT).contains(&n) {
+        return Err(DelmsgCountError::Range);
+    }
+    Ok(n)
+}
+
 /// Xác định mục tiêu xóa như JS `getTargetUid`: 1 mention → uid đó;
 /// > 1 mention → None (lỗi); không mention → chính người gọi (rỗng → None).
 /// `mentions` đã dedup + lọc sẵn bởi `parse_mentions` (lib.rs).
@@ -262,11 +330,32 @@ pub fn resolve_delmsg_target(mentions: &[Mention], caller_uid: &str) -> Option<S
     }
 }
 
-/// Lệnh delmsg: nhóm-only → N → mục tiêu → quyền.
+/// Lệnh delmsg: nhóm-only → chế độ + N → mục tiêu → quyền.
 /// Admin bot (config `admin_bot`) bỏ qua bước xác minh QTV nhóm như JS.
+///   - `/delmsg bot [N]` → xóa tin do chính bot gửi (mặc định 20, tối đa 20).
+///   - `/delmsg <N> @tag` → xóa tin của người được tag (tối đa 100 như trước).
+///   - `/delmsg <N>` trần → xóa N tin gần nhất trong nhóm, mọi người gửi
+///     (tối đa 20/lần — gộp ý tưởng /dọn, không tạo lệnh mới).
+/// Cả 3 chế độ đều chỉ admin bot hoặc QTV nhóm mới dùng được; người
+/// thường đi qua bước CheckDelmsgGroupAdmin rồi nhận text không quyền.
 pub fn delmsg_plan(ctx: &CmdCtx<'_>) -> EventStep {
     if !ctx.is_group {
         return EventStep::Reply(delmsg_group_only_text());
+    }
+    if ctx
+        .args
+        .first()
+        .map(|a| a.eq_ignore_ascii_case("bot"))
+        .unwrap_or(false)
+    {
+        let count = match delmsg_bulk_count_arg(&ctx.args[1..]) {
+            Ok(n) => n,
+            Err(DelmsgCountError::Usage) => {
+                return EventStep::Reply(delmsg_usage_text(&ctx.config.prefix))
+            }
+            Err(DelmsgCountError::Range) => return EventStep::Reply(delmsg_bulk_range_text()),
+        };
+        return delmsg_plan_with_target(ctx, DelmsgTarget::Bot, count);
     }
     let count = match delmsg_count_arg(&ctx.args) {
         Ok(n) => n,
@@ -275,20 +364,37 @@ pub fn delmsg_plan(ctx: &CmdCtx<'_>) -> EventStep {
         }
         Err(DelmsgCountError::Range) => return EventStep::Reply(delmsg_range_text()),
     };
-    let Some(target_uid) = resolve_delmsg_target(&ctx.mentions, ctx.uid_from) else {
-        return EventStep::Reply(delmsg_multi_mention_text());
-    };
+    if !ctx.mentions.is_empty() {
+        let Some(target_uid) = resolve_delmsg_target(&ctx.mentions, ctx.uid_from) else {
+            return EventStep::Reply(delmsg_multi_mention_text());
+        };
+        return delmsg_plan_with_target(ctx, DelmsgTarget::User(target_uid), count);
+    }
+    if count > MAX_BULK_DELETE_COUNT {
+        return EventStep::Reply(delmsg_bulk_range_text());
+    }
+    delmsg_plan_with_target(ctx, DelmsgTarget::Any, count)
+}
+
+/// Chia nhánh quyền chung cho cả 3 chế độ: admin bot đi thẳng xóa,
+/// còn lại xác minh QTV nhóm.
+fn delmsg_plan_with_target(ctx: &CmdCtx<'_>, target: DelmsgTarget, count: i64) -> EventStep {
     let thread_id = ctx.thread_id.to_string();
-    if ctx.config.admin_bot.iter().any(|a| a.as_str() == ctx.uid_from) {
+    if ctx
+        .config
+        .admin_bot
+        .iter()
+        .any(|a| a.as_str() == ctx.uid_from)
+    {
         EventStep::DeleteRecentMessages {
             thread_id,
-            target_uid,
+            target,
             count,
         }
     } else {
         EventStep::CheckDelmsgGroupAdmin {
             thread_id,
-            target_uid,
+            target,
             count,
             caller_uid: ctx.uid_from.to_string(),
         }
@@ -350,7 +456,7 @@ pub fn is_group_admin_from_info(info: &Value, thread_id: &str, uid: &str) -> boo
 pub fn delmsg_on_group_admin(
     info: Option<&Value>,
     thread_id: &str,
-    target_uid: &str,
+    target: &DelmsgTarget,
     count: i64,
     caller_uid: &str,
 ) -> EventStep {
@@ -360,7 +466,7 @@ pub fn delmsg_on_group_admin(
     if is_group_admin_from_info(info, thread_id, caller_uid) {
         EventStep::DeleteRecentMessages {
             thread_id: thread_id.to_string(),
-            target_uid: target_uid.to_string(),
+            target: target.clone(),
             count,
         }
     } else {
@@ -594,6 +700,19 @@ pub fn get_recent_messages(
     count: usize,
     now_ms: i64,
 ) -> Vec<CachedMessage> {
+    get_recent_messages_filtered(entries, thread_id, Some(target_uid), count, now_ms)
+}
+
+/// Như [`get_recent_messages`] nhưng `target_uid = None` nghĩa là mọi
+/// người gửi (chế độ hàng loạt `/delmsg <N>` trần): lọc đúng thread +
+/// type nhóm + trong 24h qua, không lọc người gửi.
+pub fn get_recent_messages_filtered(
+    entries: &[Value],
+    thread_id: &str,
+    target_uid: Option<&str>,
+    count: usize,
+    now_ms: i64,
+) -> Vec<CachedMessage> {
     let mut by_client: HashMap<String, CachedMessage> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for entry in entries {
@@ -606,8 +725,10 @@ pub fn get_recent_messages(
         if m.thread_type != Some(GROUP_THREAD_TYPE) {
             continue;
         }
-        if m.uid_from != target_uid {
-            continue;
+        if let Some(uid) = target_uid {
+            if m.uid_from != uid {
+                continue;
+            }
         }
         if m.timestamp_ms < now_ms - MESSAGE_CACHE_WINDOW_MS || m.timestamp_ms > now_ms {
             continue;
@@ -632,6 +753,17 @@ pub fn get_cache_miss_summary(
     entries: &[Value],
     thread_id: &str,
     target_uid: &str,
+    now_ms: i64,
+) -> String {
+    get_cache_miss_summary_filtered(entries, thread_id, Some(target_uid), now_ms)
+}
+
+/// Như [`get_cache_miss_summary`] nhưng `target_uid = None` nghĩa là mọi
+/// người gửi: `sender` lúc đó đếm mọi tin trong nhóm (bằng `group`).
+pub fn get_cache_miss_summary_filtered(
+    entries: &[Value],
+    thread_id: &str,
+    target_uid: Option<&str>,
     now_ms: i64,
 ) -> String {
     let total = entries.len();
@@ -659,8 +791,10 @@ pub fn get_cache_miss_summary(
             .get("uidFrom")
             .and_then(value_to_string)
             .unwrap_or_default();
-        if uid_from != target_uid {
-            continue;
+        if let Some(uid) = target_uid {
+            if uid_from != uid {
+                continue;
+            }
         }
         sender += 1;
         let ts = normalize_timestamp_ms(
@@ -1145,26 +1279,166 @@ mod tests {
 
     #[test]
     fn delmsg_plan_admin_bot_bo_qua_qtv_nhom() {
+        // `/delmsg 5` trần (không tag) → xóa N tin gần nhất trong nhóm.
         let ctx = ctx_for_test(vec!["5"], true, "100", vec![], vec!["100".to_string()]);
         assert!(matches!(
             delmsg_plan(&ctx),
             EventStep::DeleteRecentMessages {
-                target_uid,
+                target: DelmsgTarget::Any,
                 count: 5,
                 ..
-            } if target_uid == "100"
+            }
+        ));
+        // `/delmsg 3 @tag` → xóa tin của người được tag (tối đa 100).
+        let ctx = ctx_for_test(vec!["3"], true, "100", vec![mention("300")], vec!["100".to_string()]);
+        assert!(matches!(
+            delmsg_plan(&ctx),
+            EventStep::DeleteRecentMessages {
+                target: DelmsgTarget::User(target_uid),
+                count: 3,
+                ..
+            } if target_uid == "300"
         ));
         // Không phải admin bot → phải xác minh QTV nhóm.
         let ctx = ctx_for_test(vec!["3"], true, "200", vec![mention("300")], vec![]);
         assert!(matches!(
             delmsg_plan(&ctx),
             EventStep::CheckDelmsgGroupAdmin {
-                target_uid,
+                target: DelmsgTarget::User(target_uid),
                 count: 3,
                 caller_uid,
                 ..
             } if target_uid == "300" && caller_uid == "200"
         ));
+        // `/delmsg 5` trần, không phải admin bot → cũng phải xác minh QTV.
+        let ctx = ctx_for_test(vec!["5"], true, "200", vec![], vec![]);
+        assert!(matches!(
+            delmsg_plan(&ctx),
+            EventStep::CheckDelmsgGroupAdmin {
+                target: DelmsgTarget::Any,
+                count: 5,
+                caller_uid,
+                ..
+            } if caller_uid == "200"
+        ));
+    }
+
+    #[test]
+    fn delmsg_plan_bare_n_gioi_han_20() {
+        // Trần tối đa 20/lần (gộp /dọn): 20 qua, 21 báo khoảng 1..20.
+        let ctx = ctx_for_test(vec!["20"], true, "100", vec![], vec!["100".to_string()]);
+        assert!(matches!(
+            delmsg_plan(&ctx),
+            EventStep::DeleteRecentMessages {
+                target: DelmsgTarget::Any,
+                count: 20,
+                ..
+            }
+        ));
+        let ctx = ctx_for_test(vec!["21"], true, "100", vec![], vec!["100".to_string()]);
+        assert_eq!(step_text(&delmsg_plan(&ctx)), Some("N phải từ 1 đến 20."));
+        let ctx = ctx_for_test(vec!["100"], true, "100", vec![], vec!["100".to_string()]);
+        assert_eq!(step_text(&delmsg_plan(&ctx)), Some("N phải từ 1 đến 20."));
+        // Có tag thì vẫn tối đa 100 như trước.
+        let ctx = ctx_for_test(
+            vec!["100"],
+            true,
+            "100",
+            vec![mention("300")],
+            vec!["100".to_string()],
+        );
+        assert!(matches!(
+            delmsg_plan(&ctx),
+            EventStep::DeleteRecentMessages {
+                target: DelmsgTarget::User(target_uid),
+                count: 100,
+                ..
+            } if target_uid == "300"
+        ));
+    }
+
+    #[test]
+    fn delmsg_plan_bot_mode() {
+        // `/delmsg bot` → xóa tin do bot gửi, mặc định 20.
+        let ctx = ctx_for_test(vec!["bot"], true, "100", vec![], vec!["100".to_string()]);
+        assert!(matches!(
+            delmsg_plan(&ctx),
+            EventStep::DeleteRecentMessages {
+                target: DelmsgTarget::Bot,
+                count: 20,
+                ..
+            }
+        ));
+        // `/delmsg bot 5` → 5; viết hoa vẫn nhận.
+        let ctx = ctx_for_test(vec!["bot", "5"], true, "100", vec![], vec!["100".to_string()]);
+        assert!(matches!(
+            delmsg_plan(&ctx),
+            EventStep::DeleteRecentMessages {
+                target: DelmsgTarget::Bot,
+                count: 5,
+                ..
+            }
+        ));
+        let ctx = ctx_for_test(vec!["BOT"], true, "100", vec![], vec!["100".to_string()]);
+        assert!(matches!(
+            delmsg_plan(&ctx),
+            EventStep::DeleteRecentMessages {
+                target: DelmsgTarget::Bot,
+                count: 20,
+                ..
+            }
+        ));
+        // Quá 20 / bằng 0 → báo khoảng hàng loạt.
+        for args in [vec!["bot", "21"], vec!["bot", "0"], vec!["bot", "100"]] {
+            let ctx = ctx_for_test(args, true, "100", vec![], vec!["100".to_string()]);
+            assert_eq!(step_text(&delmsg_plan(&ctx)), Some("N phải từ 1 đến 20."));
+        }
+        // 2 số → cách dùng; tham số rác không phải số thì bỏ qua như JS.
+        let ctx = ctx_for_test(vec!["bot", "5", "6"], true, "100", vec![], vec!["100".to_string()]);
+        assert!(step_text(&delmsg_plan(&ctx))
+            .unwrap()
+            .starts_with("Cách dùng: /delmsg <N>"));
+        let ctx = ctx_for_test(vec!["bot", "abc"], true, "100", vec![], vec!["100".to_string()]);
+        assert!(matches!(
+            delmsg_plan(&ctx),
+            EventStep::DeleteRecentMessages {
+                target: DelmsgTarget::Bot,
+                count: 20,
+                ..
+            }
+        ));
+        // Không phải admin bot → xác minh QTV nhóm rồi mới xóa tin bot.
+        let ctx = ctx_for_test(vec!["bot"], true, "200", vec![], vec![]);
+        assert!(matches!(
+            delmsg_plan(&ctx),
+            EventStep::CheckDelmsgGroupAdmin {
+                target: DelmsgTarget::Bot,
+                count: 20,
+                caller_uid,
+                ..
+            } if caller_uid == "200"
+        ));
+    }
+
+    #[test]
+    fn delmsg_bulk_count_arg_cac_nhanh() {
+        assert_eq!(delmsg_bulk_count_arg(&[]), Ok(20));
+        assert_eq!(delmsg_bulk_count_arg(&["5".to_string()]), Ok(5));
+        assert_eq!(delmsg_bulk_count_arg(&["20".to_string()]), Ok(20));
+        assert_eq!(
+            delmsg_bulk_count_arg(&["21".to_string()]),
+            Err(DelmsgCountError::Range)
+        );
+        assert_eq!(
+            delmsg_bulk_count_arg(&["0".to_string()]),
+            Err(DelmsgCountError::Range)
+        );
+        assert_eq!(
+            delmsg_bulk_count_arg(&["5".to_string(), "6".to_string()]),
+            Err(DelmsgCountError::Usage)
+        );
+        // Tham số rác không phải số → mặc định 20.
+        assert_eq!(delmsg_bulk_count_arg(&["abc".to_string()]), Ok(20));
     }
 
     #[test]
@@ -1185,22 +1459,44 @@ mod tests {
         assert!(!is_group_admin_from_info(&json!({}), "123", "111"));
 
         // on_group_admin: None (lỗi API) → lỗi xác minh.
-        let step = delmsg_on_group_admin(None, "123", "300", 5, "200");
+        let target = DelmsgTarget::User("300".to_string());
+        let step = delmsg_on_group_admin(None, "123", &target, 5, "200");
         assert_eq!(
             step_text(&step),
             Some("Không xác minh được quyền admin nhóm. Vui lòng thử lại.")
         );
         // Là QTV → xóa; không phải QTV → lỗi quyền.
-        let step = delmsg_on_group_admin(Some(&info), "123", "300", 5, "444");
+        let step = delmsg_on_group_admin(Some(&info), "123", &target, 5, "444");
         assert!(matches!(
             step,
             EventStep::DeleteRecentMessages { count: 5, .. }
         ));
-        let step = delmsg_on_group_admin(Some(&info), "123", "300", 5, "999");
+        let step = delmsg_on_group_admin(Some(&info), "123", &target, 5, "999");
         assert_eq!(
             step_text(&step),
             Some("Chỉ admin bot hoặc admin nhóm mới được dùng lệnh này.")
         );
+        // Mục tiêu Any/Bot đi qua cùng nhánh quyền, giữ nguyên target.
+        let step =
+            delmsg_on_group_admin(Some(&info), "123", &DelmsgTarget::Any, 5, "444");
+        assert!(matches!(
+            step,
+            EventStep::DeleteRecentMessages {
+                target: DelmsgTarget::Any,
+                count: 5,
+                ..
+            }
+        ));
+        let step =
+            delmsg_on_group_admin(Some(&info), "123", &DelmsgTarget::Bot, 5, "444");
+        assert!(matches!(
+            step,
+            EventStep::DeleteRecentMessages {
+                target: DelmsgTarget::Bot,
+                count: 5,
+                ..
+            }
+        ));
     }
 
     // ── delmsg: timestamp + ISO ──
@@ -1337,6 +1633,64 @@ mod tests {
         assert_eq!(
             delmsg_result_text(3, 5, 2),
             "Đã xóa 3/5 tin; 2 tin không xóa được. Có thể tài khoản bot chưa đủ quyền quản trị nhóm hoặc tin không còn khả dụng."
+        );
+    }
+
+    #[test]
+    fn delmsg_bulk_va_bot_result_text() {
+        assert_eq!(
+            delmsg_bulk_result_text(5, 5, 0),
+            "Đã xóa 5/5 tin nhắn gần nhất trong nhóm."
+        );
+        assert_eq!(
+            delmsg_bulk_result_text(3, 5, 2),
+            "Đã xóa 3/5 tin trong nhóm; 2 tin không xóa được. Có thể tài khoản bot chưa đủ quyền quản trị nhóm hoặc tin không còn khả dụng."
+        );
+        assert_eq!(
+            delmsg_bot_result_text(4, 4, 0),
+            "Đã xóa 4/4 tin nhắn gần nhất do bot gửi."
+        );
+        assert_eq!(
+            delmsg_bot_result_text(2, 4, 2),
+            "Đã xóa 2/4 tin do bot gửi; 2 tin không xóa được. Có thể tài khoản bot chưa đủ quyền quản trị nhóm hoặc tin không còn khả dụng."
+        );
+    }
+
+    #[test]
+    fn get_recent_messages_filtered_moi_nguoi_gui() {
+        let now = 1_795_564_800_000i64; // 2026-11-25 00:00 UTC
+        let hour = 3_600_000i64;
+        let entries = vec![
+            cache_entry("c1", "m1", "u1", "t1", now - hour, 1),
+            cache_entry("c2", "m2", "u2", "t1", now - 2 * hour, 1),
+            cache_entry("c3", "m3", "bot", "t1", now - 30 * 60_000, 1),
+            cache_entry("c4", "m4", "u1", "t2", now - hour, 1),
+        ];
+        // None = mọi người gửi, mới nhất trước: bot (30p), u1 (1h), u2 (2h).
+        let out = get_recent_messages_filtered(&entries, "t1", None, 10, now);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].cli_msg_id, "c3");
+        assert_eq!(out[1].cli_msg_id, "c1");
+        assert_eq!(out[2].cli_msg_id, "c2");
+        // Truncate ở chế độ hàng loạt.
+        let out = get_recent_messages_filtered(&entries, "t1", None, 2, now);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].cli_msg_id, "c3");
+        // Some(uid) = chỉ người đó (đường /delmsg bot sau khi router điền uid).
+        let out = get_recent_messages_filtered(&entries, "t1", Some("bot"), 10, now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].cli_msg_id, "c3");
+        let out = get_recent_messages_filtered(&entries, "t1", Some("u1"), 10, now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].cli_msg_id, "c1");
+        // Wrapper cũ giữ nguyên: chỉ đúng người gửi.
+        let out = get_recent_messages(&entries, "t1", "u2", 10, now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].cli_msg_id, "c2");
+        // Summary ở chế độ hàng loạt: sender = mọi tin trong nhóm.
+        assert_eq!(
+            get_cache_miss_summary_filtered(&entries, "t1", None, now),
+            "total=4, group=3, sender=3, recent=3, withIds=3"
         );
     }
 

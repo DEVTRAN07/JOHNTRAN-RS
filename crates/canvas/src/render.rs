@@ -2249,7 +2249,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
         ],
         "manager" => &[
             MenuCmd { name: "adduser", desc: "Thêm người vào nhóm bằng ID/SĐT", role: 2 },
-            MenuCmd { name: "delmsg", desc: "Xóa tin nhắn gần nhất của thành viên", role: 0 },
+            MenuCmd { name: "delmsg", desc: "Xóa tin nhắn gần nhất trong nhóm", role: 0 },
             MenuCmd { name: "welcome", desc: "Quản lý lời chào thành viên mới", role: 2 },
         ],
         "admin" => &[

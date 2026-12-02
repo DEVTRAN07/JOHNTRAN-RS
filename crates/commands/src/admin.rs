@@ -1054,8 +1054,8 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         version: "1.0.0",
         role: 0,
         category: "Nhóm",
-        description: "Xóa các tin nhắn gần nhất của một thành viên trong nhóm",
-        usage: "delmsg <N> [@tag]",
+        description: "Xóa các tin nhắn gần nhất trong nhóm (của một thành viên, hoặc tin do bot gửi)",
+        usage: "delmsg <N> [@tag] | delmsg bot [N]",
     },
     CommandMeta {
         name: "doatxa",
