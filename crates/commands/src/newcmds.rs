@@ -1,13 +1,14 @@
-//! Lệnh mới: gif, pin, meme, afk.
+//! Lệnh mới: gif, pin, meme, afk, kickảo.
 //!
-//! | Lệnh | Alias       | Role | Cooldown | Nguồn |
-//! |------|-------------|------|----------|--------------------------------|
-//! | gif  | —           | 0    | 2s       | KLIPY (key trong .env `KLIPY_API_KEY`) → fallback DuckDuckGo Images |
-//! | pin  | pinterest   | 0    | 2s       | Trang tìm kiếm Pinterest (ảnh i.pinimg.com) → fallback DuckDuckGo `site:pinterest.com` |
-//! | meme | —           | 0    | 2s       | Imgflip `get_memes` → fallback meme-api.com |
-//! | afk  | —           | 2    | 2s       | Trạng thái lưu trong `ThreadData.afk` của nhóm |
+//! | Lệnh   | Alias       | Role | Cooldown | Nguồn |
+//! |--------|-------------|------|----------|--------------------------------|
+//! | gif    | —           | 0    | 2s       | KLIPY (key trong .env `KLIPY_API_KEY`) → fallback DuckDuckGo Images |
+//! | pin    | pinterest   | 0    | 2s       | Trang tìm kiếm Pinterest (ảnh i.pinimg.com) → fallback DuckDuckGo `site:pinterest.com` |
+//! | meme   | —           | 0    | 2s       | Imgflip `get_memes` → fallback meme-api.com |
+//! | afk    | —           | 2    | 2s       | Trạng thái lưu trong `ThreadData.afk` của nhóm |
+//! | kickảo | kickao      | 0    | 2s       | Không nguồn ngoài — 2 thẻ Canvas đùa, không gọi API kick |
 //!
-//! Quy tắc bot THUẦN CARD CANVAS: cả 4 lệnh đều trả thẻ Canvas
+//! Quy tắc bot THUẦN CARD CANVAS: cả 5 lệnh đều trả thẻ Canvas
 //! (`media-card`, theme Aurora) — kết quả tìm ảnh KHÔNG trả text trơn +
 //! ảnh rời; chỉ câu lỗi/hướng dẫn dùng (vd thiếu từ khóa, không tìm thấy)
 //! mới là text ngắn. Ảnh gửi dạng ORIGINAL: luôn ưu tiên URL gốc đầy đủ
@@ -48,10 +49,13 @@ pub const MEME_ALIASES: &[&str] = &[];
 pub const MEME_ROLE: u8 = 0;
 pub const AFK_ALIASES: &[&str] = &[];
 pub const AFK_ROLE: u8 = 2;
+pub const KICKAO_ALIASES: &[&str] = &["kickao"];
+pub const KICKAO_ROLE: u8 = 0;
 
 pub const GIF_USAGE: &str = "Dùng: /gif <từ khóa> — vd: /gif mèo cute";
 pub const PIN_USAGE: &str = "Dùng: /pin <từ khóa> — vd: /pin phong cảnh anime";
 pub const AFK_USAGE: &str = "Dùng: /afk [lý do] — vd: /afk đang bận họp\nGỡ AFK: /afk off";
+pub const KICKAO_USAGE: &str = "Dùng: /kickảo @người — vd: /kickảo @Quang";
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -871,6 +875,41 @@ pub fn afk_handle(data: &mut ThreadData, uid: &str, name: &str, args: &[String])
     (afk_card_spec(Some(&st), "set"), true)
 }
 
+// ---------------------------------------------------------------------------
+// /kickảo — kick đùa 1 thành viên rồi mời lại (KHÔNG kick thật).
+// RÀNG BUỘC CỨNG: không xóa ai khỏi nhóm, không gọi bất kỳ API
+// kick/xóa thành viên nào — chỉ 2 thẻ Canvas đùa: thẻ 1 "đã kick",
+// thẻ 2 "đã mời quay lại" (router gửi sau KICKAO_DELAY_SECS bằng
+// task nền, không chặn lệnh khác). Cả 2 thẻ đều ghi rõ là ĐÙA.
+// ---------------------------------------------------------------------------
+
+/// Độ trễ giữa thẻ "đã kick" và thẻ "đã mời quay lại" (giây).
+pub const KICKAO_DELAY_SECS: u64 = 5;
+
+/// Spec thẻ Canvas cho /kickảo, dùng sẵn `media_card_spec` (type
+/// `"media-card"`, không `imagePath` → renderer vẽ thẻ không ảnh,
+/// nền Aurora 750x527). `kicked = true` → thẻ 1 "đã kick khỏi nhóm";
+/// `false` → thẻ 2 "đã mời quay lại". Cả 2 thẻ đều ghi rõ ĐÙA.
+pub fn kickao_card_spec(kicked: bool, target_name: &str) -> Value {
+    if kicked {
+        media_card_spec(
+            "ĐÃ KICK KHỎI NHÓM (ĐÙA)",
+            &format!("{target_name} vừa bị kick khỏi nhóm — chỉ là đùa thôi, đừng hoảng 😂"),
+            None,
+            "KICK ẢO",
+            "Không ai bị kick thật • JOHNTRAN",
+        )
+    } else {
+        media_card_spec(
+            "ĐÃ MỜI QUAY LẠI (ĐÙA)",
+            &format!("{target_name} đã được mời quay lại nhóm — đùa thôi mà 🤝"),
+            None,
+            "KICK ẢO",
+            "Không ai bị kick thật • JOHNTRAN",
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,5 +1100,26 @@ mod tests {
         assert!(spec["title"].as_str().unwrap().contains("Quang"));
         assert!(spec["subtitle"].as_str().unwrap().contains("họp"));
         assert!(spec["footer"].as_str().unwrap().contains("07:00 27/11/2026"));
+    }
+
+    #[test]
+    fn kickao_card_spec_ghi_ro_dua_va_ten_muc_tieu() {
+        let kick = kickao_card_spec(true, "Quang");
+        assert_eq!(kick["type"], "media-card");
+        assert_eq!(kick["title"], "ĐÃ KICK KHỎI NHÓM (ĐÙA)");
+        assert!(kick["subtitle"].as_str().unwrap().contains("Quang"));
+        assert!(kick["subtitle"].as_str().unwrap().contains("đùa"));
+        assert!(kick["source"].as_str().unwrap().contains("KICK ẢO"));
+        assert!(kick["footer"]
+            .as_str()
+            .unwrap()
+            .contains("Không ai bị kick thật"));
+        assert!(kick.get("imagePath").is_none());
+        let back = kickao_card_spec(false, "Quang");
+        assert_eq!(back["type"], "media-card");
+        assert_eq!(back["title"], "ĐÃ MỜI QUAY LẠI (ĐÙA)");
+        assert!(back["subtitle"].as_str().unwrap().contains("Quang"));
+        assert!(back["subtitle"].as_str().unwrap().contains("đùa"));
+        assert!(back.get("imagePath").is_none());
     }
 }

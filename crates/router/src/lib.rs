@@ -571,6 +571,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "chữmờ" => "chumo",
         "mở" => "mo",
         "đoạtxá" => "doatxa",
+        "kickao" => "kickảo",
         "uid" => "id",
         "fbinfo" | "fb" => "infofb",
         "pinterest" => "pin",
@@ -637,7 +638,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
         | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get"
-        | "doatxa" | "xemtrom" | "tuhuy" | "chumo" | "mo" | "giảadmin" => 2,
+        | "doatxa" | "xemtrom" | "tuhuy" | "chumo" | "mo" | "giảadmin" | "kickảo" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -2424,6 +2425,100 @@ impl Router {
                 )
                 .await;
                 media_outcome_to_reply(out).await
+            }
+            "kickảo" => {
+                // /kickảo — kick ĐÙA rồi mời lại (KHÔNG kick thật, không
+                // gọi API kick/xóa thành viên nào). Thẻ 1 trả ngay qua
+                // Reply (listen gắn tag người gọi + JOHNTRAN lên caption);
+                // thẻ 2 "mời lại" gửi sau 5s bằng task nền (mẫu
+                // send_rank_levelup), không chặn lệnh khác. Phân giải
+                // mục tiêu chỉ dùng mention có sẵn (không gọi API) nên
+                // thẻ 1 về ngay dưới 1s; chỉ khi tên mention rỗng mới
+                // tra tên qua requester_name (cache-first).
+                let Some(mention) = ctx.mentions.first() else {
+                    return Reply::Text(commands::newcmds::KICKAO_USAGE.to_string());
+                };
+                let target_uid = mention.uid.clone();
+                if target_uid == uid_from {
+                    return Reply::Text(
+                        "❌ Bạn không thể tự kick chính mình (dù chỉ là đùa)!".to_string(),
+                    );
+                }
+                let mut target_name = mention.name.trim().to_string();
+                if target_name.is_empty() {
+                    target_name = self.requester_name(&target_uid).await;
+                }
+                let caller_name = self.requester_name(uid_from).await;
+                let caller_uid = uid_from.to_string();
+                let thread_id_owned = thread_id.to_string();
+                let spec2 = commands::newcmds::kickao_card_spec(false, &target_name);
+                let (header, caller_mention) = Self::direct_tag_header(&caller_name, &caller_uid);
+                let caption2 = format!("{header}Đã mời @{target_name} quay lại nhóm rồi nhé 🎉");
+                let mentions2 = vec![caller_mention];
+                if let Some(bot) = self.bot.lock().await.clone() {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(
+                            commands::newcmds::KICKAO_DELAY_SECS,
+                        ))
+                        .await;
+                        let render_started = Instant::now();
+                        let rendered_jpg = canvas::render_jpeg(&spec2);
+                        commands::metrics::note_render_ms(
+                            "kickao",
+                            render_started.elapsed().as_millis() as u64,
+                        );
+                        match rendered_jpg {
+                            Ok(jpg) => {
+                                let path = std::env::temp_dir().join(format!(
+                                    "card-kickao-{}.jpg",
+                                    SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_millis())
+                                        .unwrap_or(0)
+                                ));
+                                match std::fs::write(&path, &jpg) {
+                                    Ok(()) => {
+                                        schedule_cleanup(path.clone());
+                                        let _ = bot
+                                            .send_attachment_with_caption(
+                                                &thread_id_owned,
+                                                &path.to_string_lossy(),
+                                                &caption2,
+                                                &mentions2,
+                                                is_group,
+                                            )
+                                            .await;
+                                    }
+                                    Err(_) => {
+                                        let _ = bot
+                                            .send_message_with_mentions(
+                                                &thread_id_owned,
+                                                &caption2,
+                                                &mentions2,
+                                                is_group,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let _ = bot
+                                    .send_message_with_mentions(
+                                        &thread_id_owned,
+                                        &caption2,
+                                        &mentions2,
+                                        is_group,
+                                    )
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                render_card_or_fallback(
+                    &commands::newcmds::kickao_card_spec(true, &target_name),
+                    "Không thể tạo thẻ kick ảo.".to_string(),
+                )
+                .await
             }
             "adc" => {
                 // Role 2 như JS `adc.js` (registry role 2) — trước đây
@@ -8785,9 +8880,9 @@ fn render_music_page(p: &Pending) -> String {
 /// 10 nhóm menu + số lệnh mỗi nhóm — đếm từ `collect_menu_groups`
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
-/// `c3e94d38^`), SPECIAL 10 (có /doatxa + /giảadmin), BOT 8 (có /style + /add), TOOLS 7 (có
+/// `c3e94d38^`), SPECIAL 11 (có /doatxa + /giảadmin + /kickảo), BOT 8 (có /style + /add), TOOLS 7 (có
 /// /xemtrom + /tuhuy),
-/// tổng 79 = 80 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// tổng 80 = 81 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -9554,7 +9649,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_79_lenh_dung_thu_tu() {
+    fn menu_groups_du_80_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -9567,7 +9662,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 79);
+        assert_eq!(total, 80);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -9581,13 +9676,13 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 10
-        // (có /doatxa + /giảadmin), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 11
+        // (có /doatxa + /giảadmin + /kickảo), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
         assert_eq!(by_slug("tools"), 7);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
-        assert_eq!(by_slug("hidden"), 10);
+        assert_eq!(by_slug("hidden"), 11);
         assert_eq!(by_slug("public"), 10);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(
@@ -9924,6 +10019,8 @@ mod tests {
         assert_eq!(command_cooldown_secs("giảadmin"), 2);
         assert_eq!(resolve_alias("kiss"), "hon");
         assert_eq!(resolve_alias("hôn"), "hon");
+        assert_eq!(resolve_alias("kickao"), "kickảo");
+        assert_eq!(resolve_alias("kickảo"), "kickảo");
         assert_eq!(resolve_alias("chữmờ"), "chumo");
         assert_eq!(resolve_alias("chumo"), "chumo");
         assert_eq!(resolve_alias("mở"), "mo");

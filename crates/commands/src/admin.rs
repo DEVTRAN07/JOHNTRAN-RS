@@ -722,7 +722,7 @@ pub struct CommandMeta {
     pub usage: &'static str,
 }
 
-/// Toàn bộ 80 lệnh của bot, sắp theo tên (a→z).
+/// Toàn bộ 81 lệnh của bot, sắp theo tên (a→z).
 pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     CommandMeta {
         name: "adc",
@@ -1184,6 +1184,15 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         usage: "jobs",
     },
     CommandMeta {
+        name: "kickảo",
+        aliases: &["kickao"],
+        version: "1.0.0",
+        role: 0,
+        category: "Hành động",
+        description: "Kick đùa thành viên khỏi nhóm rồi tự mời lại (chỉ là đùa, không kick thật)",
+        usage: "kickảo @người",
+    },
+    CommandMeta {
         name: "lyric",
         aliases: &["loibaihat", "lrc"],
         version: "2.1.0",
@@ -1550,7 +1559,7 @@ pub fn menu_group_by_name(name: &str) -> Option<&'static str> {
         "adduser" | "delmsg" => Some("manager"),
         "adc" | "admin" | "reloadconfig" | "restart" | "spam" | "spamsticker" | "theme" => Some("admin"),
         "bot" | "cmd" | "command" | "events" | "jobs" | "stats" | "status" | "mybot" | "style" | "add" => Some("bot"),
-        "girl" | "hon" | "noi" | "vdgirl" | "gif" | "meme" | "pin" | "giảadmin" => Some("hidden"),
+        "girl" | "hon" | "noi" | "vdgirl" | "gif" | "meme" | "pin" | "giảadmin" | "kickảo" => Some("hidden"),
         _ => None,
     }
 }
@@ -2670,8 +2679,8 @@ mod cmd_events_admin_tests {
     // --- registry ---
 
     #[test]
-    fn registry_du_80_lenh_va_tim_dung() {
-        assert_eq!(COMMAND_REGISTRY.len(), 80);
+    fn registry_du_81_lenh_va_tim_dung() {
+        assert_eq!(COMMAND_REGISTRY.len(), 81);
         let names: Vec<&str> = COMMAND_REGISTRY.iter().map(|c| c.name).collect();
         let mut sorted = names.clone();
         sorted.sort();
@@ -2726,6 +2735,17 @@ mod cmd_events_admin_tests {
         assert_eq!(find_command("add").unwrap().role, 2);
         assert_eq!(find_command("add").unwrap().category, "Hệ thống");
         assert_eq!(find_command("add").unwrap().usage, "add theme <tên> | add word <từ> | add gif <url>");
+        // /kickảo: tìm được qua tên + alias không dấu, role 0,
+        // category "Giải trí", nhóm menu "hidden" (như gif/meme/pin).
+        assert_eq!(find_command("kickảo").unwrap().name, "kickảo");
+        assert_eq!(find_command("kickao").unwrap().name, "kickảo");
+        assert_eq!(find_command("kickảo").unwrap().role, 0);
+        assert_eq!(find_command("kickảo").unwrap().category, "Hành động");
+        assert_eq!(find_command("kickảo").unwrap().usage, "kickảo @người");
+        assert_eq!(
+            menu_group_for_command(find_command("kickảo").unwrap()),
+            Some("hidden")
+        );
         // /chumo + /mo: tìm được, role 0, category "Tiện ích", nhóm
         // menu "public"; alias có dấu "chữmờ"/"mở" tra được như "hôn".
         assert_eq!(find_command("chumo").unwrap().role, 0);
@@ -2797,6 +2817,10 @@ mod cmd_events_admin_tests {
             Some("hidden")
         );
         assert_eq!(
+            menu_group_for_command(find_command("kickảo").unwrap()),
+            Some("hidden")
+        );
+        assert_eq!(
             menu_group_for_command(find_command("ask").unwrap()),
             Some("hidden")
         );
@@ -2844,11 +2868,11 @@ mod cmd_events_admin_tests {
     }
 
     #[test]
-    fn collect_menu_groups_admin_thay_du_79_lenh() {
-        // 80 lệnh trừ "menu" (menuGroupForCommand trả null) = 79.
+    fn collect_menu_groups_admin_thay_du_80_lenh() {
+        // 81 lệnh trừ "menu" (menuGroupForCommand trả null) = 80.
         let groups = collect_menu_groups(true, false);
         let total: usize = groups.iter().map(|g| g.count).sum();
-        assert_eq!(total, 79);
+        assert_eq!(total, 80);
         let count = |slug: &str| {
             groups
                 .iter()
@@ -2865,12 +2889,12 @@ mod cmd_events_admin_tests {
         assert_eq!(count("manager"), 3);
         assert_eq!(count("admin"), 8);
         assert_eq!(count("bot"), 8);
-        assert_eq!(count("hidden"), 10);
+        assert_eq!(count("hidden"), 11);
         assert_eq!(count("test"), 0);
         // Người thường chỉ thấy lệnh role 0.
         let pub_groups = collect_menu_groups(false, false);
         let pub_total: usize = pub_groups.iter().map(|g| g.count).sum();
-        assert!(pub_total < 79);
+        assert!(pub_total < 80);
         assert!(pub_groups.iter().all(|g| g
             .commands
             .iter()
@@ -2884,14 +2908,14 @@ mod cmd_events_admin_tests {
         assert!(text.contains("📂 Anti · 24 lệnh · /anti"));
         assert!(text.contains("📂 Bot · 8 lệnh · /bot"));
         assert!(text.contains("📂 Tools · 7 lệnh · /tools"));
-        assert!(text.ends_with("Tổng: 79 lệnh"));
+        assert!(text.ends_with("Tổng: 80 lệnh"));
     }
 
     #[test]
     fn cmd_folders_text_dung_format_js() {
         let text = cmd_folders_text("/", "JOHNTRAN", "1.0.0", true, false);
         assert!(text.contains("╭━━━〔 JOHNTRAN · TOÀN BỘ LỆNH 〕━━━╮"));
-        assert!(text.contains("│ 11 thư mục · 79 lệnh"));
+        assert!(text.contains("│ 11 thư mục · 80 lệnh"));
         assert!(text.contains("│ 〔🎵 Nhạc · 2〕"));
         assert!(text.contains(
             "│   • /scl <từ khóa | số thứ tự | next> — Tìm và tải nhạc từ SoundCloud"
@@ -2922,7 +2946,7 @@ mod cmd_events_admin_tests {
     fn cmd_step_cac_nhanh() {
         // list / folders / info / help.
         match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "1.0.0", true, false) {
-            AdminStep::Reply(t) => assert!(t.contains("Tổng: 79 lệnh")),
+            AdminStep::Reply(t) => assert!(t.contains("Tổng: 80 lệnh")),
             other => panic!("sai bước: {other:?}"),
         }
         match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "1.0.0", true, false) {

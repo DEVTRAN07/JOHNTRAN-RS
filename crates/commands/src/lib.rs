@@ -1,4 +1,4 @@
-//! commands — thư viện handler Rust in-process và metadata cho 79 lệnh.
+//! commands — thư viện handler Rust in-process và metadata cho 80 lệnh.
 //!
 //! Các module bên dưới chứa logic theo nhóm (media, music, game, admin,
 //! anti, hệ thống và tiện ích). Router dựng CmdCtx từ event Zalo, gọi
