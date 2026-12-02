@@ -572,6 +572,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "mở" => "mo",
         "đoạtxá" => "doatxa",
         "kickao" => "kickảo",
+        "giảgiảitán" => "giagiaitan",
         "uid" => "id",
         "fbinfo" | "fb" => "infofb",
         "pinterest" => "pin",
@@ -638,7 +639,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
         | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get"
-        | "doatxa" | "xemtrom" | "tuhuy" | "chumo" | "mo" | "giảadmin" | "kickảo" => 2,
+        | "doatxa" | "xemtrom" | "tuhuy" | "chumo" | "mo" | "giảadmin" | "kickảo" | "giagiaitan" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -2094,6 +2095,71 @@ impl Router {
                     }
                 }
                 render_card_or_fallback(&spec, "Không thể tạo thẻ AFK.".to_string()).await
+            }
+            "giagiaitan" => {
+                // /giảgiảitán — GIẢ giải tán nhóm (đùa), role 0: mọi người
+                // dùng được. Thẻ 1 "Nhóm đã được giải tán" (ghi rõ ĐÙA
+                // trong thẻ) trả ngay qua Reply (<1s); thẻ 2 "Đùa thôi,
+                // nhóm vẫn còn đây" hẹn gửi sau 5s bằng tokio::spawn +
+                // sleep rồi gửi trực tiếp (tiền lệ /bot status gửi bảng
+                // QTV sau 2s) — không chặn lệnh khác. KHÔNG gọi bất kỳ
+                // API giải tán/xóa nhóm/xóa thành viên nào: chỉ 2 thẻ
+                // Canvas đùa. Tag + JOHNTRAN của thẻ 1 do listen.rs gắn
+                // (tag_caller_reply); thẻ 2 tự gắn caption
+                // "@Tên\nJOHNTRAN\n..." + mention thật (pos 0).
+                let (name_opt, _, _) = self.requester_profile(uid_from).await;
+                let name = name_opt.unwrap_or_else(|| uid_from.to_string());
+                let spec1 = commands::newcmds::giagiaitan_card_spec(&name, "dissolved");
+                if let Some(bot) = bot.clone() {
+                    let spec2 = commands::newcmds::giagiaitan_card_spec(&name, "joke");
+                    let tid = thread_id.to_string();
+                    let uid = uid_from.to_string();
+                    let name2 = name.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let file_name = format!(
+                            "card-ggt-{}.jpg",
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0)
+                        );
+                        match Router::render_jpeg_to_temp(file_name, spec2).await {
+                            Ok(path) => {
+                                schedule_cleanup(path.clone());
+                                let tag = format!("@{name2}");
+                                let caption = format!(
+                                    "{tag}\nJOHNTRAN\nĐùa thôi, nhóm vẫn còn đây 😂"
+                                );
+                                let mention_len = tag.encode_utf16().count() as i64;
+                                if let Err(e) = bot
+                                    .send_attachment_with_caption(
+                                        &tid,
+                                        path.to_str().unwrap_or(""),
+                                        &caption,
+                                        &[SendMention {
+                                            uid,
+                                            pos: 0,
+                                            len: mention_len,
+                                        }],
+                                        is_group,
+                                    )
+                                    .await
+                                {
+                                    eprintln!("[giagiaitan] gửi thẻ đùa thôi lỗi: {e}");
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[giagiaitan] render thẻ đùa thôi lỗi: {e}");
+                            }
+                        }
+                    });
+                }
+                render_card_or_fallback(
+                    &spec1,
+                    "💥 Nhóm đã được giải tán (ĐÙA thôi 😂 — nhóm vẫn còn đây).".to_string(),
+                )
+                .await
             }
             "giảadmin" => {
                 // /giảadmin — huy hiệu "Quản trị viên" GIẢ (chỉ hiển thị).
@@ -8880,9 +8946,9 @@ fn render_music_page(p: &Pending) -> String {
 /// 10 nhóm menu + số lệnh mỗi nhóm — đếm từ `collect_menu_groups`
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
-/// `c3e94d38^`), SPECIAL 11 (có /doatxa + /giảadmin + /kickảo), BOT 8 (có /style + /add), TOOLS 7 (có
-/// /xemtrom + /tuhuy),
-/// tổng 80 = 81 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// `c3e94d38^`), SPECIAL 12 (có /doatxa + /giảadmin + /kickảo + /giagiaitan), BOT 8 (có /style + /add),
+/// TOOLS 7 (có /xemtrom + /tuhuy),
+/// tổng 81 = 82 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -9649,7 +9715,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_80_lenh_dung_thu_tu() {
+    fn menu_groups_du_81_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -9662,7 +9728,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 80);
+        assert_eq!(total, 81);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -9676,13 +9742,13 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 11
-        // (có /doatxa + /giảadmin + /kickảo), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 12
+        // (có /doatxa + /giảadmin + /kickảo + /giagiaitan), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
         assert_eq!(by_slug("tools"), 7);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
-        assert_eq!(by_slug("hidden"), 11);
+        assert_eq!(by_slug("hidden"), 12);
         assert_eq!(by_slug("public"), 10);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(

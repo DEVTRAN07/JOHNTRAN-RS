@@ -2281,6 +2281,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "gif", desc: "Tìm ảnh động GIF theo từ khóa, trả thẻ Canvas GIF động", role: 0 },
             MenuCmd { name: "girl", desc: "Xem ảnh ngẫu nhiên", role: 0 },
             MenuCmd { name: "giảadmin", desc: "Gắn huy hiệu Quản trị viên GIẢ (chỉ hiển thị, không có quyền thật) cho người được tag, trong 1 giờ", role: 0 },
+            MenuCmd { name: "giảgiảitán", desc: "Giả giải tán nhóm (đùa) — gửi thẻ giải tán rồi thẻ đùa thôi, không giải tán thật", role: 0 },
             MenuCmd { name: "hon", desc: "Hôn người bạn tag", role: 0 },
             MenuCmd { name: "kickảo", desc: "Kick đùa 1 thành viên rồi mời lại (không kick thật)", role: 0 },
             MenuCmd { name: "meme", desc: "Xem ảnh meme ngẫu nhiên, trả thẻ Canvas", role: 0 },
@@ -9137,10 +9138,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_cmds_for_khop_registry_80_lenh() {
-        // Bảng chip/badge phải khớp registry thật (81 lệnh trừ "menu" = 80):
+    fn menu_cmds_for_khop_registry_81_lenh() {
+        // Bảng chip/badge phải khớp registry thật (82 lệnh trừ "menu" = 81):
         // UTILITY 10 (có /mybank + /chumo + /mo), GAME 5 (có /tt),
-        // BOT 8 (có /style), TOOLS 7 (có /xemtrom + /tuhuy), HIDDEN 11 (có ask/gif/meme/pin/doatxa/giảadmin/kickảo),
+        // BOT 8 (có /style), TOOLS 7 (có /xemtrom + /tuhuy), HIDDEN 12 (có ask/gif/meme/pin/doatxa/giảadmin/kickảo/giảgiảitán),
         // ADMIN 8 (không có "menu" ảo).
         // Đổi registry thì sửa cả bảng này (xem menu_cmds_for).
         let slugs = [
@@ -9153,7 +9154,7 @@ mod tests {
             ("manager", 3),
             ("admin", 8),
             ("bot", 8),
-            ("hidden", 11),
+            ("hidden", 12),
         ];
         let mut total = 0usize;
         for (slug, want) in slugs {
@@ -9170,7 +9171,7 @@ mod tests {
             dedup.dedup();
             assert_eq!(names.len(), dedup.len(), "nhóm {slug} trùng tên");
         }
-        assert_eq!(total, 80);
+        assert_eq!(total, 81);
         assert_eq!(menu_cmds_for("test").len(), 0);
         let has = |slug: &str, name: &str| {
             menu_cmds_for(slug).iter().any(|c| c.name == name)
@@ -9186,6 +9187,7 @@ mod tests {
         assert!(has("hidden", "giảadmin"), "thiếu /giảadmin ở Special");
         assert!(has("hidden", "đoạtxá"), "thiếu /đoạtxá ở Special");
         assert!(has("hidden", "kickảo"), "thiếu /kickảo ở Special");
+        assert!(has("hidden", "giảgiảitán"), "thiếu /giảgiảitán ở Special");
         assert!(!has("admin", "menu"), "nhóm admin không được có lệnh menu ảo");
         // Badge folder: public bắt đầu bằng afk (role 2) nên badge QTV BOT.
         assert_eq!(folder_role("public"), 2);
