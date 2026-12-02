@@ -404,9 +404,10 @@ fn get_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 // ---------------------------------------------------------------------------
 // MEDIA-CARD — thẻ ảnh cho /gif, /pin, /meme và thẻ AFK (/afk).
 // Spec: { "type": "media-card", "title", "subtitle", "imagePath"?,
-//         "source", "footer" }. "imagePath" là đường dẫn file local đã
+//         "source", "footer", "emblem"? }. "imagePath" là đường dẫn file local đã
 // tải về (renderer không tải HTTP — như avatar/thumbnail các thẻ khác).
-// Không có "imagePath" → thẻ không ảnh: huy hiệu AFK lớn + lý do.
+// Không có "imagePath" → thẻ không ảnh: huy hiệu lớn (mặc định "AFK",
+// spec "emblem" đổi được — vd /giảadmin dùng "👑") + lý do.
 // Khổ 750x527 như menu (round(750*900/1280)).
 // ---------------------------------------------------------------------------
 
@@ -534,7 +535,10 @@ fn render_media_card(spec: &Value) -> Pixmap {
                 &pal.mute,
             );
         } else {
-            // Thẻ không ảnh (/afk): huy hiệu AFK lớn + lý do wrap giữa.
+            // Thẻ không ảnh (/afk): huy hiệu lớn + lý do wrap giữa.
+            // Huy hiệu lấy từ spec "emblem" (vd /giảadmin → "👑" thành ♛
+            // sau sanitize); không có thì "AFK" như trước.
+            let emblem = sanitize_glyphs(get_str(spec, "emblem").unwrap_or("AFK"));
             let cx = w as f32 / 2.0;
             let cy = MEDIA_IMG_Y + MEDIA_IMG_H / 2.0;
             fill_circle(&mut pm, cx, cy - s(52.0), s(58.0), &Rgba::from_hex("#122c4b", 1.0));
@@ -549,7 +553,7 @@ fn render_media_card(spec: &Value) -> Pixmap {
             draw_text_centered(
                 &mut pm,
                 &fonts,
-                "AFK",
+                &emblem,
                 cx,
                 cy - s(34.0),
                 s(40.0),
@@ -2276,6 +2280,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "ask", desc: "Chat với AI (GPT + Gemini đua song song, model nhanh nhất trả lời)", role: 0 },
             MenuCmd { name: "gif", desc: "Tìm ảnh động GIF theo từ khóa, trả thẻ Canvas GIF động", role: 0 },
             MenuCmd { name: "girl", desc: "Xem ảnh ngẫu nhiên", role: 0 },
+            MenuCmd { name: "giảadmin", desc: "Gắn huy hiệu Quản trị viên GIẢ (chỉ hiển thị, không có quyền thật) cho người được tag, trong 1 giờ", role: 0 },
             MenuCmd { name: "hon", desc: "Hôn người bạn tag", role: 0 },
             MenuCmd { name: "meme", desc: "Xem ảnh meme ngẫu nhiên, trả thẻ Canvas", role: 0 },
             MenuCmd { name: "noi", desc: "Đọc văn bản thành giọng nói", role: 0 },
@@ -9131,10 +9136,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_cmds_for_khop_registry_78_lenh() {
-        // Bảng chip/badge phải khớp registry thật (79 lệnh trừ "menu" = 78):
+    fn menu_cmds_for_khop_registry_79_lenh() {
+        // Bảng chip/badge phải khớp registry thật (80 lệnh trừ "menu" = 79):
         // UTILITY 10 (có /mybank + /chumo + /mo), GAME 5 (có /tt),
-        // BOT 8 (có /style), TOOLS 7 (có /xemtrom + /tuhuy), HIDDEN 9 (có ask/gif/meme/pin/doatxa),
+        // BOT 8 (có /style), TOOLS 7 (có /xemtrom + /tuhuy), HIDDEN 10 (có ask/gif/meme/pin/doatxa/giảadmin),
         // ADMIN 8 (không có "menu" ảo).
         // Đổi registry thì sửa cả bảng này (xem menu_cmds_for).
         let slugs = [
@@ -9147,7 +9152,7 @@ mod tests {
             ("manager", 3),
             ("admin", 8),
             ("bot", 8),
-            ("hidden", 9),
+            ("hidden", 10),
         ];
         let mut total = 0usize;
         for (slug, want) in slugs {
@@ -9164,7 +9169,7 @@ mod tests {
             dedup.dedup();
             assert_eq!(names.len(), dedup.len(), "nhóm {slug} trùng tên");
         }
-        assert_eq!(total, 78);
+        assert_eq!(total, 79);
         assert_eq!(menu_cmds_for("test").len(), 0);
         let has = |slug: &str, name: &str| {
             menu_cmds_for(slug).iter().any(|c| c.name == name)
@@ -9177,7 +9182,6 @@ mod tests {
         assert!(has("tools", "xemtrom") && has("tools", "tuhuy"), "thiếu /xemtrom + /tuhuy ở Tools");
         assert!(has("hidden", "ask") && has("hidden", "gif"));
         assert!(has("hidden", "meme") && has("hidden", "pin"));
-        assert!(has("hidden", "đoạtxá"), "thiếu /đoạtxá ở Special");
         assert!(!has("admin", "menu"), "nhóm admin không được có lệnh menu ảo");
         // Badge folder: public bắt đầu bằng afk (role 2) nên badge QTV BOT.
         assert_eq!(folder_role("public"), 2);

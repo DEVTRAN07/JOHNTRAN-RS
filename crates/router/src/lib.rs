@@ -565,6 +565,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "vd" | "getvideo" => "getvd",
         "gvo" | "voice" => "getvoice",
         "gai" => "girl",
+        "giaadmin" => "giảadmin",
         "getdis" => "get",
         "kiss" | "hôn" => "hon",
         "chữmờ" => "chumo",
@@ -636,7 +637,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
         | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get"
-        | "doatxa" | "xemtrom" | "tuhuy" | "chumo" | "mo" => 2,
+        | "doatxa" | "xemtrom" | "tuhuy" | "chumo" | "mo" | "giảadmin" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -1153,6 +1154,208 @@ impl Router {
         ))
     }
 
+    /// Chèn dòng huy hiệu "Quản trị viên (GIẢ)" lên đầu text/caption của
+    /// Reply khi người gọi đang mang huy hiệu giả còn hạn trong nhóm
+    /// (lệnh /giảadmin — CHỈ HIỂN THỊ, không phải quyền thật).
+    /// - Chỉ áp dụng trong nhóm (`is_group`); chat riêng không có huy hiệu.
+    /// - Text rỗng thì giữ nguyên (không tạo tin chỉ có huy hiệu).
+    /// - Các mention cũ dời theo độ dài UTF-16 của dòng chèn (như
+    ///   `tag_caller_reply` dời mention khi prepend tag + JOHNTRAN) để
+    ///   span mention không lệch.
+    /// - Reply::None giữ nguyên.
+    /// Gọi ở `handle_command_timed` + `handle_plain_message` (2 điểm thoát
+    /// của router) nên mọi câu trả lời của bot cho người đang mang huy hiệu
+    /// đều hiện dòng này, sau dòng JOHNTRAN mà listen.rs gắn. `ThreadData`
+    /// đọc qua cache 30s nên chi phí ~0 (không thêm lượt API).
+    async fn with_fake_admin_badge(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        reply: Reply,
+    ) -> Reply {
+        if !is_group {
+            return reply;
+        }
+        // Chỉ gắn cho đúng người đang mang huy hiệu còn hạn (không gắn
+        // nhầm cho người khác trong nhóm).
+        let holder = self
+            .thread_store
+            .get_data(thread_id)
+            .await
+            .ok()
+            .and_then(|d| d.fake_admin)
+            .filter(|st| commands::giaadmin::fake_admin_active(st));
+        let Some(st) = holder else {
+            return reply;
+        };
+        if st.uid != uid_from {
+            return reply;
+        }
+        let line = commands::giaadmin::FAKE_ADMIN_BADGE_LINE;
+        let shift = line.encode_utf16().count() as i64 + 1; // + "\n"
+        let prepend = |text: String| -> String {
+            if text.is_empty() {
+                text
+            } else {
+                format!("{line}\n{text}")
+            }
+        };
+        let shift_mentions = |mut mentions: Vec<SendMention>| -> Vec<SendMention> {
+            for m in mentions.iter_mut() {
+                m.pos += shift;
+            }
+            mentions
+        };
+        match reply {
+            Reply::Text(t) => Reply::Text(prepend(t)),
+            Reply::TextWithMentions { text, mentions } => {
+                if text.is_empty() {
+                    Reply::TextWithMentions { text, mentions }
+                } else {
+                    Reply::TextWithMentions {
+                        text: prepend(text),
+                        mentions: shift_mentions(mentions),
+                    }
+                }
+            }
+            Reply::Attachment { text, file } => Reply::Attachment {
+                text: prepend(text),
+                file,
+            },
+            Reply::AttachmentWithMentions {
+                text,
+                file,
+                mentions,
+            } => {
+                if text.is_empty() {
+                    Reply::AttachmentWithMentions {
+                        text,
+                        file,
+                        mentions,
+                    }
+                } else {
+                    Reply::AttachmentWithMentions {
+                        text: prepend(text),
+                        file,
+                        mentions: shift_mentions(mentions),
+                    }
+                }
+            }
+            Reply::Attachments {
+                text,
+                files,
+                mentions,
+            } => {
+                if text.is_empty() {
+                    Reply::Attachments {
+                        text,
+                        files,
+                        mentions,
+                    }
+                } else {
+                    Reply::Attachments {
+                        text: prepend(text),
+                        files,
+                        mentions: shift_mentions(mentions),
+                    }
+                }
+            }
+            Reply::AttachmentRecall {
+                text,
+                file,
+                recall_secs,
+            } => Reply::AttachmentRecall {
+                text: prepend(text),
+                file,
+                recall_secs,
+            },
+            Reply::AttachmentWithMentionsRecall {
+                text,
+                file,
+                mentions,
+                recall_secs,
+            } => {
+                if text.is_empty() {
+                    Reply::AttachmentWithMentionsRecall {
+                        text,
+                        file,
+                        mentions,
+                        recall_secs,
+                    }
+                } else {
+                    Reply::AttachmentWithMentionsRecall {
+                        text: prepend(text),
+                        file,
+                        mentions: shift_mentions(mentions),
+                        recall_secs,
+                    }
+                }
+            }
+            Reply::AttachmentTtl {
+                text,
+                file,
+                ttl_ms,
+            } => Reply::AttachmentTtl {
+                text: prepend(text),
+                file,
+                ttl_ms,
+            },
+            Reply::AttachmentWithMentionsTtl {
+                text,
+                file,
+                mentions,
+                ttl_ms,
+            } => {
+                if text.is_empty() {
+                    Reply::AttachmentWithMentionsTtl {
+                        text,
+                        file,
+                        mentions,
+                        ttl_ms,
+                    }
+                } else {
+                    Reply::AttachmentWithMentionsTtl {
+                        text: prepend(text),
+                        file,
+                        mentions: shift_mentions(mentions),
+                        ttl_ms,
+                    }
+                }
+            }
+            Reply::Voice {
+                text,
+                file,
+                mentions,
+            } => {
+                if text.is_empty() {
+                    Reply::Voice {
+                        text,
+                        file,
+                        mentions,
+                    }
+                } else {
+                    Reply::Voice {
+                        text: prepend(text),
+                        file,
+                        mentions: shift_mentions(mentions),
+                    }
+                }
+            }
+            Reply::StyledText { text, mentions } => {
+                if text.is_empty() {
+                    Reply::StyledText { text, mentions }
+                } else {
+                    Reply::StyledText {
+                        text: prepend(text),
+                        mentions: shift_mentions(mentions),
+                    }
+                }
+            }
+            Reply::None => Reply::None,
+        }
+    }
+
     /// Xử lý tin nhắn đã có prefix. Trả Reply để main gửi đi.
     /// `event_fields` là mentions/quote đã rút sẵn ở listen.rs — router
     /// dựng CmdCtx từ đó để các lệnh id/card/admin/spam/delmsg/autokick
@@ -1213,8 +1416,8 @@ impl Router {
                 Some(timing_out),
             ),
         ));
-        match tokio::time::timeout(Duration::from_secs(2), inner.as_mut()).await {
-            Ok(reply) => return reply,
+        let reply = match tokio::time::timeout(Duration::from_secs(2), inner.as_mut()).await {
+            Ok(reply) => reply,
             Err(_) => {
                 match tokio::time::timeout(
                     COMMAND_TIMEOUT.saturating_sub(Duration::from_secs(2)),
@@ -1228,7 +1431,11 @@ impl Router {
                     ),
                 }
             }
-        }
+        };
+        // Huy hiệu giả: người gọi đang mang thì dòng "👑 Quản trị viên
+        // (GIẢ)" lên đầu mọi câu trả lời của bot cho người đó.
+        self.with_fake_admin_badge(thread_id, is_group, uid_from, reply)
+            .await
     }
 
     async fn handle_command_inner(
@@ -1886,6 +2093,69 @@ impl Router {
                     }
                 }
                 render_card_or_fallback(&spec, "Không thể tạo thẻ AFK.".to_string()).await
+            }
+            "giảadmin" => {
+                // /giảadmin — huy hiệu "Quản trị viên" GIẢ (chỉ hiển thị).
+                // Role 0: mọi người trong nhóm đều dùng được. Chỉ dùng
+                // trong nhóm (chat riêng bot không phản hồi lệnh).
+                // KHÔNG kiểm tra quyền admin thật ở đây — huy hiệu giả
+                // không cấp quyền, và không một check quyền nào đọc
+                // `ThreadData.fake_admin` (xem giaadmin.rs).
+                if !is_group {
+                    return Reply::Text(
+                        "Lệnh này chỉ dùng trong nhóm.".to_string(),
+                    );
+                }
+                // Mục tiêu: mention đầu tiên → tên trong mention (trống
+                // thì tra qua get_user_info); không có mention thì UID số
+                // gõ tay (vd /giảadmin 123456789). "off" / không args thì
+                // không cần mục tiêu.
+                let first_arg = args.first().map(|s| s.as_str()).unwrap_or("");
+                let target: Option<(String, String)> =
+                    if let Some(m) = ctx.mentions.first() {
+                        let name = if m.name.trim().is_empty() {
+                            self.requester_name(&m.uid).await
+                        } else {
+                            m.name.clone()
+                        };
+                        Some((m.uid.clone(), name))
+                    } else if !first_arg.is_empty()
+                        && first_arg.chars().all(|c| c.is_ascii_digit())
+                    {
+                        let uid = first_arg.to_string();
+                        let name = self.requester_name(&uid).await;
+                        Some((uid, name))
+                    } else if first_arg.eq_ignore_ascii_case("off") || first_arg.is_empty() {
+                        None
+                    } else {
+                        return Reply::Text(
+                            "Không tìm thấy người cần gắn — tag @tên hoặc gõ UID số, vd: /giảadmin @Lan"
+                                .to_string(),
+                        );
+                    };
+                let mut data = self
+                    .thread_store
+                    .get_data(thread_id)
+                    .await
+                    .unwrap_or_default();
+                let (spec, caption, changed) = commands::giaadmin::giaadmin_handle(
+                    &mut data,
+                    target.as_ref().map(|(u, n)| (u.as_str(), n.as_str())),
+                    &args,
+                );
+                if changed {
+                    if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
+                        return Reply::Text(format!(
+                            "❌ Không lưu được huy hiệu giả: {e}"
+                        ));
+                    }
+                }
+                render_card_with_caption(
+                    &spec,
+                    caption,
+                    "Không thể tạo thẻ giả admin.".to_string(),
+                )
+                .await
             }
             // /đoạtxá — đoạt xá trong-bot (standalone, KHÔNG gắn /tt).
             // Role 0: mọi người trong nhóm đã bật bot đều dùng được.
@@ -3731,7 +4001,7 @@ impl Router {
         text: &str,
         event_fields: &commands::EventFields,
     ) -> Reply {
-        match tokio::time::timeout(
+        let reply = match tokio::time::timeout(
             PLAIN_TIMEOUT,
             self.handle_plain_message_inner(thread_id, is_group, uid_from, text, event_fields),
         )
@@ -3741,7 +4011,11 @@ impl Router {
             Err(_) => Reply::Text(
                 "⏱️ Tin này xử lý quá 90 giây nên bot đã dừng chờ để không nghẽn các tin khác. Thử lại sau ít phút.".to_string(),
             ),
-        }
+        };
+        // Huy hiệu giả: như đường lệnh — người gửi đang mang thì dòng
+        // "👑 Quản trị viên (GIẢ)" lên đầu câu trả lời của bot.
+        self.with_fake_admin_badge(thread_id, is_group, uid_from, reply)
+            .await
     }
 
     async fn handle_plain_message_inner(
@@ -8511,9 +8785,9 @@ fn render_music_page(p: &Pending) -> String {
 /// 10 nhóm menu + số lệnh mỗi nhóm — đếm từ `collect_menu_groups`
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
-/// `c3e94d38^`), SPECIAL 9 (có /doatxa), BOT 8 (có /style + /add), TOOLS 7 (có
+/// `c3e94d38^`), SPECIAL 10 (có /doatxa + /giảadmin), BOT 8 (có /style + /add), TOOLS 7 (có
 /// /xemtrom + /tuhuy),
-/// tổng 78 = 79 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// tổng 79 = 80 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -9280,7 +9554,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_78_lenh_dung_thu_tu() {
+    fn menu_groups_du_79_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -9293,7 +9567,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 78);
+        assert_eq!(total, 79);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -9307,13 +9581,13 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 9
-        // (có /doatxa), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 10
+        // (có /doatxa + /giảadmin), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
         assert_eq!(by_slug("tools"), 7);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
-        assert_eq!(by_slug("hidden"), 9);
+        assert_eq!(by_slug("hidden"), 10);
         assert_eq!(by_slug("public"), 10);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(
@@ -9643,6 +9917,11 @@ mod tests {
         assert_eq!(resolve_alias("xemtrộm"), "xemtrom");
         assert_eq!(resolve_alias("tựhủy"), "tuhuy");
         assert_eq!(resolve_alias("gai"), "girl");
+        assert_eq!(resolve_alias("giaadmin"), "giảadmin");
+        assert_eq!(resolve_alias("giảadmin"), "giảadmin");
+        assert_eq!(command_role("giảadmin"), 0);
+        assert_eq!(command_role("giaadmin"), 0);
+        assert_eq!(command_cooldown_secs("giảadmin"), 2);
         assert_eq!(resolve_alias("kiss"), "hon");
         assert_eq!(resolve_alias("hôn"), "hon");
         assert_eq!(resolve_alias("chữmờ"), "chumo");

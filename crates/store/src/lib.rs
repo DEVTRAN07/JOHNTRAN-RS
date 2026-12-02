@@ -192,6 +192,15 @@ pub struct ThreadData {
     // chính acc bot — user tự gõ lệnh bằng acc đó). Option: dữ liệu cũ
     // thiếu field → None = không ai AFK, không lỗi deserialize.
     pub afk: Option<AfkState>,
+    // Huy hiệu "Quản trị viên" GIẢ của 1 người trong nhóm (lệnh
+    // /giảadmin, crates/commands/giaadmin). CHỈ ĐỂ HIỂN THỊ CHO VUI:
+    // không phải quyền admin thật — KHÔNG một check quyền nào
+    // (is_admin/is_support/requester_role/group_admin_state, role
+    // trong COMMAND_REGISTRY) được đọc field này. 1 nhóm chỉ có 1
+    // người mang huy hiệu tại 1 thời điểm; hết hạn 1 giờ thì tự mất
+    // (hết hạn tính lười lúc đọc: now_ms >= until_ms → coi như không
+    // có). Option: dữ liệu cũ thiếu field → None, không lỗi.
+    pub fake_admin: Option<FakeAdminState>,
     // Trạng thái đoạt xá (/đoạtxá, crates/commands doatxa): 1 nhóm chỉ có
     // 1 cặp hoán đổi tại 1 thời điểm. Hết `expires_ms` thì tự trả lại
     // (kiểm tra expiry mỗi khi tra cứu, không cần scheduler).
@@ -202,6 +211,22 @@ pub struct ThreadData {
     // Option: dữ liệu cũ thiếu field → None = chưa ai đoạt.
     pub doatxa_cooldowns: Option<HashMap<String, i64>>,
 }
+
+
+/// Huy hiệu "Quản trị viên" GIẢ (/giảadmin) của 1 người trong 1 nhóm.
+/// Xem ghi chú ở [`ThreadData::fake_admin`]: đây KHÔNG phải quyền thật.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+pub struct FakeAdminState {
+    /// UID người đang mang huy hiệu giả.
+    pub uid: String,
+    /// Tên hiển thị lúc gắn huy hiệu (để thẻ/caption không phải tra lại).
+    pub name: String,
+    /// Thời điểm gắn huy hiệu, mili-giây epoch.
+    pub since_ms: i64,
+    /// Thời điểm huy hiệu hết hạn, mili-giây epoch (= since_ms + 1 giờ).
+    pub until_ms: i64,
+}
+
 
 /// Trạng thái đoạt xá (/đoạtxá) của 1 nhóm: linh hồn người đoạt đã nhập
 /// vào người bị đoạt — bot xưng hô/tag 2 người như đã hoán đổi cho tới
