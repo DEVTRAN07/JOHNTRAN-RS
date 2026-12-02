@@ -2,6 +2,9 @@
 
 ## [Chưa phát hành] — Dọn dẹp repo, bỏ tiền tố `jt-`, viết lại tài liệu
 
+### Lệnh mới — 2026-12-01
+- Thêm `/ve <mô tả>` (alias `vẽ`, hiển thị menu `vẽ`, role 0): vẽ tranh bằng AI (OpenAI Images, dall-e-3, key `OPENAI_API_KEY` trong .env), trả thẻ Canvas `media-card` chứa ảnh đã vẽ; tạo ảnh chạy task nền (vượt timeout 25s của đường lệnh), reaction ⏳ lúc chờ, ✅/❌ khi xong; registry 75 lệnh, menu 74 lệnh.
+
 ### Runtime & performance — 2026-11-28
 - Làm ấm SoundCloud client_id sau khi đăng nhập để truy vấn đầu tiên không
   phải chờ dò client_id (commit `f02a2b9`).

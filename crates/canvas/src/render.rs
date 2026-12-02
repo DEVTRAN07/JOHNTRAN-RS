@@ -7,7 +7,7 @@
 //   index.js      — thẻ card generic (sections).
 //   music.js      — lưới tìm nhạc + đang phát.
 //   welcome.js    — thẻ chào mừng / rời nhóm / cài đặt welcome.
-//   settings.js   — gallery /theme (3 ảnh + random/next/reset) + events +
+//   settings.js   — gallery /theme (6 ảnh + random/next/reset) + events +
 //                   admin (renderEventSettings / renderAdminCard).
 //   monitoring.js — stats + jobs (renderStatsCard / renderJobsCard).
 //   topchat.js    — bảng xếp hạng chat (renderTopChat).
@@ -19,7 +19,7 @@
 //   ghepchu.js    — thẻ Ghép Chữ (renderGhepChuCard).
 //   media-card — thẻ ảnh/gif/meme/afk (lệnh mới gif/pin/meme/afk:
 //                render_media_card + render_media_gif).
-//   themeBackgrounds.js — 3 ảnh nền Aurora Muse 01/02/03, chọn qua /theme.
+//   themeBackgrounds.js — 6 ảnh nền Aurora Muse 01–06, chọn qua /theme.
 // KHÔNG port core/canvas/menuPalette.js — code cũ chết, không file nào dùng
 // (user xác nhận 2026-11-25): /theme chọn ẢNH NỀN, không chọn màu.
 //
@@ -2220,7 +2220,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "autodown", desc: "Tự động tải media từ link", role: 0 },
             MenuCmd { name: "autosend", desc: "Tự động gửi tin 1 tiếng/lần", role: 1 },
             MenuCmd { name: "get", desc: "Lấy khung Discord mới từ web Dis / tạo mã QR", role: 0 },
-            MenuCmd { name: "stk", desc: "Tạo sticker từ 200 khung Discord", role: 0 },
+            MenuCmd { name: "stk", desc: "Tạo sticker từ 220 khung Discord", role: 0 },
             MenuCmd { name: "topchat", desc: "Top thành viên nhắn nhiều nhất", role: 0 },
             MenuCmd { name: "tuhuy", desc: "Gửi tin nhắn tự hủy sau N giây (thẻ Canvas)", role: 0 },
             MenuCmd { name: "xemtrom", desc: "Xem trước nội dung link mà không cần mở link", role: 0 },
@@ -2288,6 +2288,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "noi", desc: "Đọc văn bản thành giọng nói", role: 0 },
             MenuCmd { name: "pin", desc: "Tìm ảnh trên Pinterest theo từ khóa, trả thẻ Canvas", role: 0 },
             MenuCmd { name: "vdgirl", desc: "Xem video ngẫu nhiên", role: 0 },
+            MenuCmd { name: "vẽ", desc: "Vẽ tranh theo mô tả bằng AI", role: 0 },
             // "đoạtxá" để cuối: tên có dấu (byte 0xC4...) sắp sau mọi tên
             // ASCII khi sort byte — test sắp xếp vẫn xanh, menu giữ dấu.
             MenuCmd { name: "đoạtxá", desc: "Đoạt xá người được tag — hoán đổi xưng hô trong 1 giờ", role: 0 },
@@ -3483,7 +3484,7 @@ fn render_menu_styled(spec: &Value, sid: u8) -> Pixmap {
 /// Capsule Terminal (gọn tối đa, đúng 1 dòng).
 /// Kính mờ (user 2026-11-27 ~21:42): nền thẻ BÁN TRONG SUỐT để thấy rõ
 /// theme (ảnh nền Aurora) xuyên qua thẻ. Lưu ý: máy render không có
-/// 3 ảnh theme JPG nên nền hiện là gradient dự phòng — trên máy user có
+/// 6 ảnh theme JPG nên nền hiện là gradient dự phòng — trên máy user có
 /// ảnh thật thì hiệu ứng mờ mới thấy rõ.
 fn render_tb(spec: &Value) -> Pixmap {
     match crate::menu_style::tb_style_id(spec) {
@@ -5784,12 +5785,12 @@ fn render_welcome_card(spec: &Value) -> Pixmap {
 
 // ---------------------------------------------------------------------------
 // THEME — core/canvas/settings.js (renderThemeSettings) + themeBackgrounds.js
-// Gallery chọn ẢNH NỀN (không phải màu): 3 ảnh Aurora Muse + random/next/reset.
+// Gallery chọn ẢNH NỀN (không phải màu): 6 ảnh Aurora Muse + random/next/reset.
 // ---------------------------------------------------------------------------
 
-/// Gallery /theme — JS renderThemeSettings (H = S(594)).
-/// Chiều cao thẻ gallery theme theo số nền (lưới 3 cột): 3 nền → 594px
-/// (test `theme_gallery_renders_750x594` khóa); mỗi hàng thêm +373px.
+/// Gallery /theme — JS renderThemeSettings (H = S(594) với 1 hàng).
+/// Chiều cao thẻ gallery theme theo số nền (lưới 3 cột): 6 nền → 967px
+/// (test `theme_gallery_renders_750x967` khóa); mỗi hàng thêm +373px.
 fn theme_gallery_height(bg_count: usize) -> u32 {
     let rows = bg_count.div_ceil(3).max(1);
     let card_h = s(360.0);
@@ -9138,10 +9139,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_cmds_for_khop_registry_81_lenh() {
-        // Bảng chip/badge phải khớp registry thật (82 lệnh trừ "menu" = 81):
+    fn menu_cmds_for_khop_registry_82_lenh() {
+        // Bảng chip/badge phải khớp registry thật (83 lệnh trừ "menu" = 82):
         // UTILITY 10 (có /mybank + /chumo + /mo), GAME 5 (có /tt),
-        // BOT 8 (có /style), TOOLS 7 (có /xemtrom + /tuhuy), HIDDEN 12 (có ask/gif/meme/pin/doatxa/giảadmin/kickảo/giảgiảitán),
+        // BOT 8 (có /style), TOOLS 7 (có /xemtrom + /tuhuy), HIDDEN 13 (có ask/gif/meme/pin/vẽ/doatxa/giảadmin/kickảo/giảgiảitán),
         // ADMIN 8 (không có "menu" ảo).
         // Đổi registry thì sửa cả bảng này (xem menu_cmds_for).
         let slugs = [
@@ -9154,7 +9155,7 @@ mod tests {
             ("manager", 3),
             ("admin", 8),
             ("bot", 8),
-            ("hidden", 12),
+            ("hidden", 13),
         ];
         let mut total = 0usize;
         for (slug, want) in slugs {
@@ -9171,7 +9172,7 @@ mod tests {
             dedup.dedup();
             assert_eq!(names.len(), dedup.len(), "nhóm {slug} trùng tên");
         }
-        assert_eq!(total, 81);
+        assert_eq!(total, 82);
         assert_eq!(menu_cmds_for("test").len(), 0);
         let has = |slug: &str, name: &str| {
             menu_cmds_for(slug).iter().any(|c| c.name == name)
@@ -9184,6 +9185,7 @@ mod tests {
         assert!(has("tools", "xemtrom") && has("tools", "tuhuy"), "thiếu /xemtrom + /tuhuy ở Tools");
         assert!(has("hidden", "ask") && has("hidden", "gif"));
         assert!(has("hidden", "meme") && has("hidden", "pin"));
+        assert!(has("hidden", "vẽ"), "thiếu /vẽ ở Special");
         assert!(has("hidden", "giảadmin"), "thiếu /giảadmin ở Special");
         assert!(has("hidden", "đoạtxá"), "thiếu /đoạtxá ở Special");
         assert!(has("hidden", "kickảo"), "thiếu /kickảo ở Special");
@@ -9821,13 +9823,13 @@ mod tests {
     }
 
     #[test]
-    fn theme_gallery_renders_750x594() {
+    fn theme_gallery_renders_750x967() {
         let spec = json!({
             "type": "theme",
             "current": 2
         });
         let png = dispatch(&spec).expect("theme");
-        assert_eq!(png_size(&png), (750, 594));
+        assert_eq!(png_size(&png), (750, 967));
     }
 
     #[test]

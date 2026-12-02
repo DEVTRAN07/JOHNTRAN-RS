@@ -951,7 +951,7 @@ pub fn spamsticker_start_with_pool(
 
 // ===========================================================================
 // stk — plugins/commands/stk.js → core/stk/command.js
-// (Discord avatar decoration — 200 khung)
+// (Discord avatar decoration — 200 khung + 20 khung Premium miễn phí)
 // ===========================================================================
 
 pub const STK_NAME: &str = "stk";
@@ -974,34 +974,55 @@ pub struct StkDecoration {
 }
 
 /// Tra khung theo số thứ tự (port `getDecoration` trong
-/// core/stkDiscordService.js). 1–200 → catalog tĩnh; 201+ → khung mới
-/// /get dis đã thêm vào overlay (xem `stk_overlay_add_new`).
+/// core/stkDiscordService.js). 1–200 → catalog tĩnh; 201–220 → khung
+/// Premium tĩnh (Discord Shop, ghép miễn phí); 221+ → khung mới /get
+/// dis đã thêm vào overlay (xem `stk_overlay_add_new`).
 /// Ngoài khoảng hoặc chưa có → None.
 pub fn stk_decoration(id: u32) -> Option<&'static StkDecoration> {
     if (1..=200).contains(&id) {
         return STK_CATALOG.get((id - 1) as usize);
     }
+    if (STK_PREMIUM_FIRST_ID..=STK_PREMIUM_LAST_ID).contains(&id) {
+        return STK_PREMIUM_CATALOG.get((id - STK_PREMIUM_FIRST_ID) as usize);
+    }
     stk_overlay_leaked_decoration(id)
 }
 
-/// URL ảnh khung: 1–200 → GitHub raw; 201+ → URL đã lưu trong overlay
+/// URL ảnh khung: 1–200 → GitHub raw; 201–220 (Premium) → CDN Discord
+/// gốc theo hash trong tên file; 221+ → URL đã lưu trong overlay
 /// (CDN Discord, fallback elwey khi tải).
 pub fn stk_frame_url(id: u32) -> Option<String> {
     if (1..=200).contains(&id) {
         return stk_decoration(id).map(|d| format!("{}/{}", STK_RAW_BASE_URL, d.file));
     }
+    if (STK_PREMIUM_FIRST_ID..=STK_PREMIUM_LAST_ID).contains(&id) {
+        return stk_decoration(id)
+            .and_then(|d| getdis::frame_hash_of_file(d.file))
+            .map(|h| getdis::elwey_frame_url_cdn(&h));
+    }
     stk_overlay_url(id)
 }
 
 /// Số khung TĨNH trong catalog gốc (200) — KHÔNG phải tổng số khung
-/// đang có. Tổng động (tĩnh + overlay /get dis) xem `stk_total_frames()`.
+/// đang có. Tổng động (tĩnh + Premium + overlay /get dis) xem
+/// `stk_total_frames()`.
 pub const STK_TOTAL_FRAMES: usize = 200;
 
-/// Tổng số khung thật đang có (catalog tĩnh 200 + khung overlay /get
-/// dis đã thêm). Thêm khung thì số tự tăng, bớt khung khỏi overlay
-/// thì số tự giảm — không hardcode 200 ở bất kỳ chỗ hiển thị nào.
+/// Id đầu/cuối của catalog khung Premium tĩnh (20 khung Discord Shop
+/// lấy từ elwey.fr, ghép miễn phí — xem `STK_PREMIUM_CATALOG` ở cuối
+/// file). Overlay /get dis gán id mới từ `STK_PREMIUM_LAST_ID + 1`.
+pub const STK_PREMIUM_FIRST_ID: u32 = 201;
+pub const STK_PREMIUM_LAST_ID: u32 = 220;
+/// Số khung Premium tĩnh.
+pub const STK_PREMIUM_TOTAL_FRAMES: usize = 20;
+
+/// Tổng số khung thật đang có (catalog tĩnh 200 + Premium 20 + khung
+/// overlay /get dis đã thêm). Thêm khung thì số tự tăng, bớt khung
+/// khỏi overlay thì số tự giảm — không hardcode 200 ở bất kỳ chỗ hiển
+/// thị nào.
 pub fn stk_total_frames() -> usize {
     STK_CATALOG.len()
+        + STK_PREMIUM_CATALOG.len()
         + stk_overlay_state()
             .read()
             .map(|s| s.raw.frames.len())
@@ -1021,7 +1042,8 @@ pub struct StkCategory {
     pub last_frame: u32,
 }
 
-/// Bảng mục thật (10 mục × 20 khung = 200 khung).
+/// Bảng mục thật (10 mục × 20 khung = 200 khung + mục Premium 20 khung
+/// = 220 khung).
 pub const STK_CATEGORIES: &[StkCategory] = &[
     StkCategory { id: 1, name: "Anime & Biểu Cảm", icon: "🌸", first_frame: 1, last_frame: 20 },
     StkCategory { id: 2, name: "Ma Thuật & Nguyên Tố", icon: "🔮", first_frame: 21, last_frame: 40 },
@@ -1033,14 +1055,15 @@ pub const STK_CATEGORIES: &[StkCategory] = &[
     StkCategory { id: 8, name: "Chiến Binh & Cổ Tích", icon: "⚔️", first_frame: 141, last_frame: 160 },
     StkCategory { id: 9, name: "Thiên Nhiên & Ánh Trăng", icon: "🌙", first_frame: 161, last_frame: 180 },
     StkCategory { id: 10, name: "Động Vật & Mùa Hè", icon: "🍩", first_frame: 181, last_frame: 200 },
+    StkCategory { id: 11, name: "Premium", icon: "👑", first_frame: 201, last_frame: 220 },
 ];
 
-/// Tra mục theo số thứ tự 1–10. Ngoài khoảng → None.
+/// Tra mục theo số thứ tự 1–11. Ngoài khoảng → None.
 pub fn stk_category(id: u32) -> Option<&'static StkCategory> {
     STK_CATEGORIES.iter().find(|c| c.id == id)
 }
 
-/// Tra mục TĨNH chứa khung `frame_id` (1–200). Khung overlay (201+)
+/// Tra mục TĨNH chứa khung `frame_id` (1–220). Khung overlay (221+)
 /// tra bằng `stk_category_view` (mục gộp). Ngoài khoảng → None.
 pub fn stk_category_of(frame_id: u32) -> Option<&'static StkCategory> {
     STK_CATEGORIES
@@ -1175,6 +1198,27 @@ fn build_stk_overlay_leaked(
     (Box::leak(decors.into_boxed_slice()), urls)
 }
 
+/// Đổi tên file overlay cũ `a_<hash>.png` (thiếu id, do /get dis
+/// trước đây ghi) về mẫu chuẩn `{id}_a_<hash>.png`. File đã đúng
+/// mẫu thì giữ nguyên. Trả true nếu đổi tên khung nào.
+/// Thuần, không IO — test được; `load_stk_overlay_state` gọi rồi
+/// ghi lại đĩa khi có đổi tên, để lần sau không phải đổi nữa.
+fn migrate_stk_overlay_filenames(frames: &mut [StkOverlayFrame]) -> bool {
+    let mut changed = false;
+    for f in frames.iter_mut() {
+        if f.file.starts_with("a_") {
+            if let Some(h) = getdis::frame_hash_of_file(&f.file) {
+                let want = getdis::stk_overlay_file_name(f.id, &h);
+                if f.file != want {
+                    f.file = want;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Đọc overlay từ đĩa (thiếu/hỏng → rỗng, không làm sập bot).
 /// Chỉ giữ khung hợp lệ (id > 200, đủ file/url/tên).
 fn load_stk_overlay_state() -> StkOverlayState {
@@ -1186,6 +1230,9 @@ fn load_stk_overlay_state() -> StkOverlayState {
         .retain(|f| f.id > 200 && !f.file.is_empty() && !f.url.is_empty() && !f.name.is_empty());
     raw.frames.sort_by_key(|f| f.id);
     raw.frames.dedup_by_key(|f| f.id);
+    if migrate_stk_overlay_filenames(&mut raw.frames) {
+        let _ = save_stk_overlay_state(&raw);
+    }
     let (leaked, urls) = build_stk_overlay_leaked(&raw.frames);
     StkOverlayState { raw, leaked, urls }
 }
@@ -1248,6 +1295,13 @@ pub fn stk_known_frame_keys_for(
         names.insert(getdis::normalize_frame_key(d.name));
         names.insert(getdis::normalize_frame_key(d.vi));
     }
+    for d in STK_PREMIUM_CATALOG.iter() {
+        if let Some(h) = getdis::frame_hash_of_file(d.file) {
+            hashes.insert(h);
+        }
+        names.insert(getdis::normalize_frame_key(d.name));
+        names.insert(getdis::normalize_frame_key(d.vi));
+    }
     for f in &base.frames {
         if let Some(h) = getdis::frame_hash_of_file(&f.file) {
             hashes.insert(h);
@@ -1265,10 +1319,14 @@ pub fn stk_known_frame_keys() -> (HashSet<String>, HashSet<String>) {
 }
 
 /// Gộp khung mới vào overlay (thuần, không IO — test được): lọc trùng
-/// catalog tĩnh + overlay cũ (theo hash và tên chuẩn hoá), gán id mới
-/// liên tiếp từ 201 trở đi, tạo mục mới khi `category_id == 0`
+/// catalog tĩnh + Premium + overlay cũ (theo hash và tên chuẩn hoá),
+/// gán id mới liên tiếp từ 221 trở đi, tạo mục mới khi `category_id == 0`
 /// (gom chung 1 mục mới cho các khung cùng tên collection; mục mới
 /// cùng tên đã có từ lần trước thì dùng lại, không tạo trùng).
+/// Tên file khung mới LUÔN về mẫu chuẩn `{id}_a_{hash}.png`
+/// (xem `getdis::stk_overlay_file_name`) — router chỉ truyền tên tạm
+/// `a_{hash}.png` vì lúc tải chưa biết id; id gán ở đây mới là
+/// thứ tự thật nên tên file phải theo id này.
 pub fn merge_stk_overlay_frames(
     base: &StkOverlay,
     frames: Vec<NewStkFrame>,
@@ -1277,14 +1335,21 @@ pub fn merge_stk_overlay_frames(
     // hàm này chạy cả khi đang giữ khóa ghi overlay).
     let (mut known_hashes, mut known_names) = stk_known_frame_keys_for(base);
     let mut out = base.clone();
-    let mut next_id = out.frames.iter().map(|f| f.id).max().unwrap_or(200).max(200) + 1;
+    let mut next_id = out
+        .frames
+        .iter()
+        .map(|f| f.id)
+        .max()
+        .unwrap_or(STK_PREMIUM_LAST_ID)
+        .max(STK_PREMIUM_LAST_ID)
+        + 1;
     let mut next_cat = out
         .categories
         .iter()
         .map(|c| c.id)
         .max()
-        .unwrap_or(10)
-        .max(10)
+        .unwrap_or(11)
+        .max(11)
         + 1;
     let mut result = StkOverlayAddResult::default();
     for nf in frames {
@@ -1294,7 +1359,7 @@ pub fn merge_stk_overlay_frames(
             result.skipped += 1;
             continue;
         }
-        let category_id = if (1..=10).contains(&nf.category_id) {
+        let category_id = if (1..=11).contains(&nf.category_id) {
             nf.category_id
         } else {
             let name = if nf.new_category_name.trim().is_empty() {
@@ -1328,7 +1393,7 @@ pub fn merge_stk_overlay_frames(
             id,
             name: nf.name.clone(),
             vi: nf.vi.clone(),
-            file: nf.file.clone(),
+            file: getdis::stk_overlay_file_name(id, &nf.hash),
             icon: nf.icon.clone(),
             url: nf.url.clone(),
             category_id,
@@ -1373,7 +1438,7 @@ pub struct StkCategoryView {
     pub frame_ids: Vec<u32>,
 }
 
-/// Toàn bộ mục đã gộp (10 mục tĩnh + mục mới từ overlay), theo id.
+/// Toàn bộ mục đã gộp (11 mục tĩnh + mục mới từ overlay), theo id.
 pub fn stk_categories_merged() -> Vec<StkCategoryView> {
     let overlay = stk_overlay_snapshot();
     let mut views: Vec<StkCategoryView> = STK_CATEGORIES
@@ -1425,7 +1490,7 @@ pub fn stk_categories_merged() -> Vec<StkCategoryView> {
     views
 }
 
-/// Tra mục đã gộp theo số (1–10 tĩnh, 11+ mục mới). Ngoài khoảng → None.
+/// Tra mục đã gộp theo số (1–11 tĩnh, 12+ mục mới). Ngoài khoảng → None.
 pub fn stk_category_view(id: u32) -> Option<StkCategoryView> {
     stk_categories_merged().into_iter().find(|c| c.id == id)
 }
@@ -1447,8 +1512,16 @@ pub fn stk_frames_in_category_static(category_id: u32) -> Vec<&'static StkDecora
     let Some(c) = stk_category(category_id) else {
         return Vec::new();
     };
+    // Mục 11 (Premium) lấy từ catalog Premium tĩnh, các mục 1–10 lấy
+    // từ catalog gốc.
     (c.first_frame..=c.last_frame)
-        .filter_map(|id| STK_CATALOG.get((id - 1) as usize))
+        .filter_map(|id| {
+            if id <= 200 {
+                STK_CATALOG.get((id - 1) as usize)
+            } else {
+                STK_PREMIUM_CATALOG.get((id - STK_PREMIUM_FIRST_ID) as usize)
+            }
+        })
         .collect()
 }
 
@@ -1497,8 +1570,9 @@ impl StkArgs {
 }
 
 /// Tách tham số /stk (giới hạn số khung/mục ĐỘNG theo catalog đã gộp —
-/// /get dis thêm khung thì giới hạn tự tăng, không hardcode 200/10):
+/// /get dis thêm khung thì giới hạn tự tăng, không hardcode 220/11):
 /// - không tham số / menu / help / list / `dis` → bảng mục.
+/// - `premium [trang]` → chi tiết mục Premium (mục 11).
 /// - `dis muc <1-N> [trang]` → chi tiết mục.
 /// - `dis <1-T>` hoặc `<1-T>` → ghép khung số đó.
 /// - còn lại → lỗi cú pháp.
@@ -1517,6 +1591,30 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
         return StkArgs {
             menu: true,
             category_page: 1,
+            ..Default::default()
+        };
+    }
+
+    if tokens[0].to_lowercase() == "premium" {
+        // `/stk premium [trang]` → chi tiết mục Premium (mục 11).
+        let mut page = 1u32;
+        if tokens.len() == 2 {
+            match tokens[1].parse::<u32>() {
+                Ok(p) if p >= 1 => page = p,
+                _ => {
+                    return StkArgs::err(
+                        "Cú pháp: /stk premium [trang] (ví dụ: /stk premium).".to_string(),
+                    );
+                }
+            }
+        } else if tokens.len() > 2 {
+            return StkArgs::err(
+                "Cú pháp: /stk premium [trang] (ví dụ: /stk premium).".to_string(),
+            );
+        }
+        return StkArgs {
+            category_id: Some(11),
+            category_page: page,
             ..Default::default()
         };
     }
@@ -1613,6 +1711,7 @@ pub fn stk_help_text(prefix: &str) -> String {
          \n\
          Xem bảng mục: {prefix}stk\n\
          Xem chi tiết mục: {prefix}stk dis muc <1-{ncats}>\n\
+         Xem khung Premium (miễn phí): {prefix}stk premium\n\
          1. Reply vào ảnh, sticker, GIF hoặc video.\n\
          2. Gõ: {prefix}stk dis <1-{total}>\n\
          \n\
@@ -1624,7 +1723,8 @@ pub fn stk_help_text(prefix: &str) -> String {
 /// Chạy lệnh /stk: trả về bước tiếp theo cho router.
 /// - Không tham số / menu / help / list / `dis` trần → bảng mục
 ///   (thẻ Canvas Aurora + text mẫu kèm @mention).
-/// - `dis muc <1-10> [trang]` → chi tiết mục (thẻ Canvas Aurora).
+/// - `dis muc <1-N> [trang]` → chi tiết mục (thẻ Canvas Aurora).
+/// - `premium [trang]` → chi tiết mục Premium (mục 11).
 /// - Lỗi cú pháp → text "⚠️ ..." y hệt JS.
 /// - Khung hợp lệ → [`AutoStep::ProcessStk`] (router resolve media rồi
 ///   xử lý qua service Discord — xem mục 4 đầu file).
@@ -2495,7 +2595,7 @@ mod tests {
         let a = parse_stk_args(&args(&["dis", "muc", "3", "2"]));
         assert_eq!(a.category_id, Some(3));
         assert_eq!(a.category_page, 2);
-        let a = parse_stk_args(&args(&["dis", "muc", "11"]));
+        let a = parse_stk_args(&args(&["dis", "muc", "12"]));
         assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
         let a = parse_stk_args(&args(&["dis", "muc"]));
         assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
@@ -2508,10 +2608,11 @@ mod tests {
     }
 
     #[test]
-    fn stk_categories_du_10_muc_bao_tron_200_khung() {
-        assert_eq!(STK_CATEGORIES.len(), 10);
+    fn stk_categories_du_11_muc_bao_tron_220_khung() {
+        assert_eq!(STK_CATEGORIES.len(), 11);
         assert_eq!(STK_TOTAL_FRAMES, 200);
-        // Các mục liên tiếp, không chồng, không hở: 1-20, 21-40, …, 181-200.
+        assert_eq!(STK_PREMIUM_TOTAL_FRAMES, 20);
+        // Các mục liên tiếp, không chồng, không hở: 1-20, 21-40, …, 181-200, 201-220.
         let mut next = 1u32;
         for c in STK_CATEGORIES {
             assert_eq!(c.first_frame, next);
@@ -2519,28 +2620,32 @@ mod tests {
             assert!(!c.name.is_empty() && !c.icon.is_empty());
             next = c.last_frame + 1;
         }
-        assert_eq!(next, 201);
+        assert_eq!(next, 221);
         // Mỗi khung thuộc đúng 1 mục; tên mục 1 + mục 10 đúng mẫu user.
-        for id in 1..=200u32 {
+        for id in 1..=220u32 {
             assert!(stk_category_of(id).is_some(), "khung #{id} thiếu mục");
         }
         assert!(stk_category_of(0).is_none());
-        assert!(stk_category_of(201).is_none());
+        assert!(stk_category_of(221).is_none());
         assert_eq!(stk_category(1).unwrap().name, "Anime & Biểu Cảm");
         assert_eq!(stk_category(10).unwrap().name, "Động Vật & Mùa Hè");
-        assert_eq!(stk_category(11), None);
+        assert_eq!(stk_category(11).unwrap().name, "Premium");
+        assert_eq!(stk_category(12), None);
         assert_eq!(stk_frames_in_category(1).len(), 20);
         assert_eq!(stk_frames_in_category(1).first().unwrap().id, 1);
         assert_eq!(stk_frames_in_category(1).last().unwrap().id, 20);
         assert_eq!(stk_frames_in_category(10).first().unwrap().id, 181);
+        assert_eq!(stk_frames_in_category(11).len(), 20);
+        assert_eq!(stk_frames_in_category(11).first().unwrap().id, 201);
+        assert_eq!(stk_frames_in_category(11).last().unwrap().id, 220);
         assert!(stk_frames_in_category(99).is_empty());
         // Ví dụ tên khung lấy từ tên Việt thật trong catalog.
         let ex = stk_category_examples(1);
         assert!(ex.contains("Tai mèo") && ex.contains("Tức giận"));
         // Text bảng mục đúng mẫu user chốt, số theo thực tế.
         let t = stk_category_table_text("@Quang");
-        assert!(t.starts_with("@Quang ✨ BẢNG MỤC KHUNG AVATAR DISCORD (200 KHUNG) ✨"));
-        assert!(t.contains("stk dis muc <1-10>"));
+        assert!(t.starts_with("@Quang ✨ BẢNG MỤC KHUNG AVATAR DISCORD (220 KHUNG) ✨"));
+        assert!(t.contains("stk dis muc <1-11>"));
         assert!(t.contains("stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)"));
         assert!(t.contains("stk dis <số_khung> (Ví dụ: stk dis 1)"));
         assert!(!t.contains("708") && !t.contains("1-36"));
@@ -2553,9 +2658,127 @@ mod tests {
         assert_eq!(d.name, "Angry");
         assert_eq!(d.file, "1_a_3c97a2d37f433a7913a1c7b7a735d000.png");
         assert!(stk_decoration(200).is_some());
-        assert!(stk_decoration(201).is_none());
+        // 201–220: khung Premium tĩnh (CDN Discord).
+        assert_eq!(stk_decoration(201).map(|d| d.name), Some("Starlight Bundle"));
+        assert!(stk_decoration(220).is_some());
+        assert!(stk_decoration(221).is_none());
         assert!(stk_decoration(0).is_none());
         assert_eq!(STK_CATALOG.len(), 200);
+    }
+
+    #[test]
+    fn stk_catalog_ten_file_theo_mau_va_ten_chuan_discord() {
+        // Mẫu tên file: `{id}_...png`; khung hash thì `{id}_a_{hash32}.png`;
+        // id = vị trí trong catalog (không lệch, không trùng tên/file).
+        let mut names = std::collections::HashSet::new();
+        let mut files = std::collections::HashSet::new();
+        for d in STK_CATALOG.iter() {
+            assert!(
+                d.file.starts_with(&format!("{}_", d.id)),
+                "khung #{} file sai mẫu: {}",
+                d.id,
+                d.file
+            );
+            assert!(names.insert(d.name), "trùng tên: {}", d.name);
+            assert!(files.insert(d.file), "trùng file: {}", d.file);
+            if let Some(rest) = d.file.strip_prefix(&format!("{}_a_", d.id)) {
+                let seg = rest.strip_suffix(".png").unwrap();
+                if seg.len() == 32 && seg.chars().all(|c| c.is_ascii_hexdigit()) {
+                    // Dạng hash Discord: `{id}_a_{hash32}.png` — đúng mẫu.
+                } else {
+                    // Dạng slug mà tên gốc bắt đầu bằng mạo từ "A":
+                    // #118 "A Real Fungi" -> `118_a_real_fungi.png`,
+                    // #185 "A Duck" -> `185_a_duck.png` — `a_` ở đây là
+                    // mạo từ, KHÔNG phải tiền tố hash; slug phải snake_case.
+                    assert!(
+                        seg.chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                        "khung #{} slug sau `a_` không snake_case: {}",
+                        d.id,
+                        d.file
+                    );
+                }
+            }
+            assert_eq!(
+                STK_CATALOG[(d.id - 1) as usize].id,
+                d.id,
+                "thứ tự catalog lệch ở id {}",
+                d.id
+            );
+        }
+        // Tên đã sửa theo tên gốc Discord trên elwey.fr (kiểm chứng 2026-12-02).
+        assert_eq!(stk_decoration(32).unwrap().name, "Viper Poison Cloud");
+        assert_eq!(stk_decoration(34).unwrap().name, "Purple Magic Portal");
+        assert_eq!(stk_decoration(41).unwrap().name, "Lovestruck");
+        assert_eq!(stk_decoration(42).unwrap().name, "Crimson Candlelight");
+        assert_eq!(stk_decoration(43).unwrap().name, "Bloodthirsty");
+        assert_eq!(stk_decoration(32).unwrap().vi, "Mây độc Viper");
+        assert_eq!(stk_decoration(43).unwrap().vi, "Khát máu");
+    }
+
+    #[test]
+    fn migrate_stk_overlay_filenames_doi_ten_file_cu() {
+        let mut frames = vec![
+            StkOverlayFrame {
+                id: 201,
+                name: "Jack Skellington (Base)".to_string(),
+                vi: "Jack Skellington (Base)".to_string(),
+                file: "a_e81e1e612b7f8e117aab78bd93a7b13f.png".to_string(),
+                icon: "✨".to_string(),
+                url: "https://cdn.discordapp.com/avatar-decoration-presets/a_e81e1e612b7f8e117aab78bd93a7b13f.png"
+                    .to_string(),
+                category_id: 1,
+            },
+            StkOverlayFrame {
+                id: 202,
+                name: "Arcane Rune".to_string(),
+                vi: "Arcane Rune".to_string(),
+                file: "202_a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png".to_string(),
+                icon: "✨".to_string(),
+                url: "https://example.invalid/x.png".to_string(),
+                category_id: 11,
+            },
+        ];
+        assert!(migrate_stk_overlay_filenames(&mut frames));
+        assert_eq!(
+            frames[0].file,
+            "201_a_e81e1e612b7f8e117aab78bd93a7b13f.png"
+        );
+        assert_eq!(
+            frames[1].file,
+            "202_a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
+        );
+        // Chạy lại: không còn gì để đổi.
+        assert!(!migrate_stk_overlay_filenames(&mut frames));
+    }
+
+    #[test]
+    fn stk_premium_catalog_20_khung_cdn_discord() {
+        assert_eq!(STK_PREMIUM_CATALOG.len(), 20);
+        assert_eq!(STK_PREMIUM_FIRST_ID, 201);
+        assert_eq!(STK_PREMIUM_LAST_ID, 220);
+        // URL khung Premium đi CDN Discord gốc theo hash trong tên file.
+        assert_eq!(
+            stk_frame_url(201).as_deref(),
+            Some("https://cdn.discordapp.com/avatar-decoration-presets/a_07a06a98a40f22c7f717fbb063eec0e3.png")
+        );
+        assert_eq!(
+            stk_frame_url(220).as_deref(),
+            Some("https://cdn.discordapp.com/avatar-decoration-presets/a_fff53c484a7da03e67af8ea73b777654.png")
+        );
+        // Không trùng catalog 200 (hash + tên chuẩn hoá) — /get dis sẽ
+        // không tải lại các khung này.
+        let (hashes, names) = stk_known_frame_keys();
+        for d in STK_PREMIUM_CATALOG {
+            let h = getdis::frame_hash_of_file(d.file).expect("khung Premium phải có hash");
+            assert!(hashes.contains(&h), "thiếu hash {}", d.name);
+            assert!(names.contains(&getdis::normalize_frame_key(d.name)));
+        }
+        // Ví dụ tên khung mục Premium lấy từ tên Việt thật.
+        assert_eq!(
+            stk_category_examples(11),
+            "Gói Ánh Sao, Oogie Boogie, Jack Xương Khô, Thuốc của Sally, …"
+        );
     }
 
     fn new_stk_frame(hash: &str, name: &str, category_id: u32, new_cat: &str) -> NewStkFrame {
@@ -2598,18 +2821,28 @@ mod tests {
         );
         assert_eq!(result.skipped, 2);
         assert_eq!(result.added.len(), 2);
-        // Id gán liên tiếp từ 201; khung vào mục cũ 1, khung kia tạo mục 11.
-        assert_eq!(result.added[0].id, 201);
+        // Id gán liên tiếp từ 221 (sau catalog Premium 201–220); khung
+        // vào mục cũ 1, khung kia tạo mục mới 12 (11 là mục Premium tĩnh).
+        assert_eq!(result.added[0].id, 221);
         assert_eq!(result.added[0].category_id, 1);
-        assert_eq!(result.added[1].id, 202);
-        assert_eq!(result.added[1].category_id, 11);
+        assert_eq!(result.added[1].id, 222);
+        assert_eq!(result.added[1].category_id, 12);
+        // Tên file về mẫu chuẩn `{id}_a_{hash}.png` (không giữ `a_{hash}.png`).
+        assert_eq!(
+            result.added[0].file,
+            "221_a_e81e1e612b7f8e117aab78bd93a7b13f.png"
+        );
+        assert_eq!(
+            result.added[1].file,
+            "222_a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
+        );
         assert_eq!(result.new_categories.len(), 1);
-        assert_eq!(result.new_categories[0].id, 11);
+        assert_eq!(result.new_categories[0].id, 12);
         assert_eq!(result.new_categories[0].name, "Arcane");
         assert_eq!(merged.frames.len(), 2);
         assert_eq!(merged.categories.len(), 1);
         // Gộp tiếp: khung đã có trong overlay → bỏ; khung cùng collection
-        // "Arcane" dùng lại mục 11, không tạo mục mới.
+        // "Arcane" dùng lại mục 12, không tạo mục mới.
         let (merged2, result2) = merge_stk_overlay_frames(
             &merged,
             vec![
@@ -2629,8 +2862,8 @@ mod tests {
         );
         assert_eq!(result2.skipped, 1);
         assert_eq!(result2.added.len(), 1);
-        assert_eq!(result2.added[0].id, 203);
-        assert_eq!(result2.added[0].category_id, 11);
+        assert_eq!(result2.added[0].id, 223);
+        assert_eq!(result2.added[0].category_id, 12);
         assert!(result2.new_categories.is_empty());
         assert_eq!(merged2.frames.len(), 3);
         // Serialize/deserialize round-trip (định dạng file overlay).
@@ -2643,9 +2876,10 @@ mod tests {
     #[test]
     fn stk_total_frames_dong_theo_overlay_trong() {
         // Môi trường test không có file overlay (CWD = crate dir) →
-        // tổng động = 200. Mẹo: merge thuần không chạm global nên test
-        // này chỉ khẳng định tổng = tĩnh + số khung overlay đã gộp.
-        assert_eq!(stk_total_frames(), 200);
+        // tổng động = 220 (200 tĩnh + 20 Premium). Mẹo: merge thuần
+        // không chạm global nên test này chỉ khẳng định tổng = tĩnh +
+        // Premium + số khung overlay đã gộp.
+        assert_eq!(stk_total_frames(), 220);
         let (merged, _) = merge_stk_overlay_frames(
             &StkOverlay::default(),
             vec![
@@ -2653,13 +2887,16 @@ mod tests {
                 new_stk_frame("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "New Two", 0, "Fresh"),
             ],
         );
-        assert_eq!(STK_CATALOG.len() + merged.frames.len(), 202);
+        assert_eq!(
+            STK_CATALOG.len() + STK_PREMIUM_CATALOG.len() + merged.frames.len(),
+            222
+        );
     }
 
     /// Hồi quy deadlock: `stk_overlay_add_new` giữ khóa GHI rồi merge —
     /// merge cũ đọc lại overlay global (khóa ĐỌC) → `RwLock` không tái
     /// nhập nên treo vĩnh viễn, /get dis không bao giờ xong.
-    /// Test này THAY ĐỔI global overlay (tổng 200→201) nên KHÔNG chạy
+    /// Test này THAY ĐỔI global overlay (tổng 220→221) nên KHÔNG chạy
     /// trong suite chung — chỉ chạy riêng:
     /// `cargo test -p commands --lib -- --ignored stk_overlay_add_new_ghi_file`
     /// (chạy dưới `timeout 60`: nếu deadlock quay lại thì test treo).
@@ -2679,9 +2916,9 @@ mod tests {
         )])
         .expect("ghi overlay");
         assert_eq!(added.added.len(), 1);
-        assert_eq!(added.added[0].id, 201);
-        assert_eq!(stk_total_frames(), 201);
-        assert_eq!(stk_decoration(201).map(|d| d.name), Some("Fire"));
+        assert_eq!(added.added[0].id, 221);
+        assert_eq!(stk_total_frames(), 221);
+        assert_eq!(stk_decoration(221).map(|d| d.name), Some("Fire"));
         let raw = std::fs::read_to_string(&path).expect("file overlay");
         assert!(raw.contains("\"Fire\""));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2714,9 +2951,19 @@ mod tests {
             AutoStep::Reply(t) => assert!(t.contains("Cú pháp:"), "got: {t}"),
             _ => panic!("mong Reply lỗi, got {step:?}"),
         }
-        let step = stk_plan(&args(&["dis", "muc", "11"]), "/");
+        // `/stk premium` → chi tiết mục Premium (mục 11).
+        let step = stk_plan(&args(&["premium"]), "/");
+        assert!(matches!(
+            step,
+            AutoStep::SendStkCategoryDetail {
+                category_id: 11,
+                page: 1
+            }
+        ));
+        // Mục 11 đã tồn tại (Premium) nên lỗi mục phải dùng số khác.
+        let step = stk_plan(&args(&["dis", "muc", "12"]), "/");
         match step {
-            AutoStep::Reply(t) => assert!(t.contains("Mục #11 không tồn tại")),
+            AutoStep::Reply(t) => assert!(t.contains("Mục #12 không tồn tại")),
             _ => panic!("mong Reply lỗi mục, got {step:?}"),
         }
     }
@@ -3052,18 +3299,18 @@ pub static STK_CATALOG: &[StkDecoration; 200] = &[
     StkDecoration { id: 29, name: "Cybernetic Visor", vi: "Kính Cybernetic", file: "29_cybernetic.png", icon: "🕶️" },
     StkDecoration { id: 30, name: "Blade Storm", vi: "Bão phi tiêu Jett", file: "30_blade_storm.png", icon: "🗡️" },
     StkDecoration { id: 31, name: "Omen's Cowl", vi: "Mũ trùm Omen", file: "31_omens_cowl.png", icon: "👤" },
-    StkDecoration { id: 32, name: "Viper Poison", vi: "Độc dược Viper", file: "32_viper_poison_cloud.png", icon: "🧪" },
+    StkDecoration { id: 32, name: "Viper Poison Cloud", vi: "Mây độc Viper", file: "32_viper_poison_cloud.png", icon: "🧪" },
     StkDecoration { id: 33, name: "Flaming Sword", vi: "Kiếm lửa hừng hực", file: "33_flaming_sword.png", icon: "⚔️" },
-    StkDecoration { id: 34, name: "Magic Portal", vi: "Cổng không gian tím", file: "34_magic_portal_purple.png", icon: "🌀" },
+    StkDecoration { id: 34, name: "Purple Magic Portal", vi: "Cổng ma thuật tím", file: "34_magic_portal_purple.png", icon: "🌀" },
     StkDecoration { id: 35, name: "Fairy Sprites", vi: "Tiên nữ lấp lánh", file: "35_fairy_sprites.png", icon: "✨" },
     StkDecoration { id: 36, name: "Phoenix Aura", vi: "Phượng hoàng lửa", file: "36_phoenix.png", icon: "🦅" },
     StkDecoration { id: 37, name: "Aurora Borealis", vi: "Cực quang phương bắc", file: "37_aurora.png", icon: "🌌" },
     StkDecoration { id: 38, name: "Water Bubbles", vi: "Bong bóng nước", file: "38_bubble.png", icon: "🫧" },
     StkDecoration { id: 39, name: "Summer Fireflies", vi: "Đom đóm mùa hè", file: "39_fireflies.png", icon: "✨" },
     StkDecoration { id: 40, name: "Aim For Love", vi: "Mũi tên tình yêu", file: "40_aim_for_love.png", icon: "💘" },
-    StkDecoration { id: 41, name: "Lovestruck Hearts", vi: "Trái tim si tình", file: "41_lovestruck.png", icon: "💕" },
-    StkDecoration { id: 42, name: "Crimson Candle", vi: "Nến đỏ huyền bí", file: "42_candlelight_crimson.png", icon: "🕯️" },
-    StkDecoration { id: 43, name: "Bloodthirsty Fangs", vi: "Răng nanh Ma Cà Rồng", file: "43_bloodthirsty.png", icon: "🩸" },
+    StkDecoration { id: 41, name: "Lovestruck", vi: "Si tình", file: "41_lovestruck.png", icon: "💕" },
+    StkDecoration { id: 42, name: "Crimson Candlelight", vi: "Ánh nến đỏ thắm", file: "42_candlelight_crimson.png", icon: "🕯️" },
+    StkDecoration { id: 43, name: "Bloodthirsty", vi: "Khát máu", file: "43_bloodthirsty.png", icon: "🩸" },
     StkDecoration { id: 44, name: "Midnight Witch Hat", vi: "Mũ phù thủy bóng đêm", file: "44_witch_hat_midnight.png", icon: "🧙‍♀️" },
     StkDecoration { id: 45, name: "Ramen Bowl", vi: "Tô mì Ramen bốc khói", file: "45_ramen_bowl.png", icon: "🍜" },
     StkDecoration { id: 46, name: "Starry Eyed", vi: "Mắt sao lung linh", file: "46_starry_eyed.png", icon: "🤩" },
@@ -3221,4 +3468,40 @@ pub static STK_CATALOG: &[StkDecoration; 200] = &[
     StkDecoration { id: 198, name: "Bowler Hat", vi: "Bowler Hat", file: "198_bowler_hat.png", icon: "✨" },
     StkDecoration { id: 199, name: "Brass Beats", vi: "Brass Beats", file: "199_brass_beats.png", icon: "🎧" },
     StkDecoration { id: 200, name: "Timekeeper's Clock", vi: "Timekeeper's Clock", file: "200_timekeepers_clock.png", icon: "✨" },
+];
+
+/// Catalog khung Premium tĩnh (20 khung Discord Shop — trả phí trên
+/// Discord, bot ghép MIỄN PHÍ cho mọi người dùng).
+///
+/// Nguồn: https://elwey.fr/decorations/ (trang liệt kê 708 khung
+/// Discord Shop, đọc ngày 2026-12-01) — hash + tên + collection lấy
+/// nguyên từ trang đó; ảnh tải từ CDN gốc của Discord
+/// (`cdn.discordapp.com/avatar-decoration-presets/a_<hash>.png`,
+/// xem `stk_frame_url`), byte giống hệt ảnh elwey. KHÔNG khung nào
+/// trùng catalog 200 khung (đã kiểm tra hash + tên chuẩn hoá) và
+/// không trùng dữ liệu test của /get dis ("Jack Skellington (Base)"
+/// cố tình KHÔNG lấy để test overlay còn dùng được). Muốn thêm khung
+/// Premium mới thì phải dời `STK_PREMIUM_LAST_ID` và mốc id overlay
+/// theo (không nối tiếp id 221+ vì đó là vùng của overlay).
+pub static STK_PREMIUM_CATALOG: &[StkDecoration; 20] = &[
+    StkDecoration { id: 201, name: "Starlight Bundle", vi: "Gói Ánh Sao", file: "201_a_07a06a98a40f22c7f717fbb063eec0e3.png", icon: "✨" },
+    StkDecoration { id: 202, name: "Ooogie Boogie (Base)", vi: "Oogie Boogie", file: "202_a_f8677689e87f66cdad68b9696fbd3ece.png", icon: "👻" },
+    StkDecoration { id: 203, name: "Jack Skellington (Bones)", vi: "Jack Xương Khô", file: "203_a_bd4f2ec24aef14f147779f1490340ffc.png", icon: "💀" },
+    StkDecoration { id: 204, name: "Sally's Potion", vi: "Thuốc của Sally", file: "204_a_7e81fa0417592ce61ca12ec98d085da4.png", icon: "🧪" },
+    StkDecoration { id: 205, name: "Zero", vi: "Chú chó ma Zero", file: "205_a_7a21b35a01e3474c922f4055d8a32727.png", icon: "🐶" },
+    StkDecoration { id: 206, name: "Ooogie Boogie (Bats)", vi: "Oogie Dơi Đêm", file: "206_a_716898b73bcc334d0df92eafe1b84f40.png", icon: "🦇" },
+    StkDecoration { id: 207, name: "Bloodweb Bundle", vi: "Mạng Nhện Máu", file: "207_a_bb1e17c1e14d8bd73cbe06d948bbf9bd.png", icon: "🕸️" },
+    StkDecoration { id: 208, name: "Dark Moon (Base)", vi: "Trăng Tối", file: "208_a_ad38a7dd006e5700ba9595e5e463a2a9.png", icon: "🌙" },
+    StkDecoration { id: 209, name: "Dark Moon (Blood Moon)", vi: "Trăng Máu", file: "209_a_6cc06011b9ef1ffe3b39517ae00a0100.png", icon: "🩸" },
+    StkDecoration { id: 210, name: "Void Pumpkins", vi: "Bí Ngô Hư Không", file: "210_a_8680dc0edb6204316cc50141ba60fb7b.png", icon: "🎃" },
+    StkDecoration { id: 211, name: "Witching Hour Bundle", vi: "Giờ Phù Thủy", file: "211_a_2e3ef537ad942007c7582f18cd17220b.png", icon: "🧙" },
+    StkDecoration { id: 212, name: "Hex's Hat", vi: "Mũ Phù Thủy Hex", file: "212_a_ea9e485919a47373eb2f05cc4a1d0c0c.png", icon: "🎩" },
+    StkDecoration { id: 213, name: "Witch Dust", vi: "Bụi Phù Thủy", file: "213_a_39d94e0acd47c12e98b4f0bccf5694f4.png", icon: "✨" },
+    StkDecoration { id: 214, name: "Grinning Gourds", vi: "Bầu Bí Cười", file: "214_a_f2cea6597b77a277ff458099d051ba62.png", icon: "🎃" },
+    StkDecoration { id: 215, name: "Alt Raccoon", vi: "Gấu Trúc Mỹ", file: "215_a_628b1b338d3216a2a971083b2b2efffc.png", icon: "🦝" },
+    StkDecoration { id: 216, name: "Snow Leopard", vi: "Báo Tuyết", file: "216_a_48ea85305bdf65404273af1efa467dc3.png", icon: "🐆" },
+    StkDecoration { id: 217, name: "Ribbon Kitten", vi: "Mèo Ruy Băng", file: "217_a_940cc58c4d1a1789c7d0ee55ce581278.png", icon: "🐱" },
+    StkDecoration { id: 218, name: "Bunny Babe", vi: "Thỏ Bunny", file: "218_a_2440982ce3fe9978fcf29cdac7cb4018.png", icon: "🐰" },
+    StkDecoration { id: 219, name: "Lunar Wolf", vi: "Sói Mặt Trăng", file: "219_a_389fc7b1f648159a29b4d3fa7cade94c.png", icon: "🐺" },
+    StkDecoration { id: 220, name: "Grogu Bundle", vi: "Grogu", file: "220_a_fff53c484a7da03e67af8ea73b777654.png", icon: "👽" },
 ];

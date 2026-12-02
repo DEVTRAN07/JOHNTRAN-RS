@@ -1,4 +1,4 @@
-//! commands — thư viện handler Rust in-process và metadata cho 81 lệnh.
+//! commands — thư viện handler Rust in-process và metadata cho 83 lệnh.
 //!
 //! Các module bên dưới chứa logic theo nhóm (media, music, game, admin,
 //! anti, hệ thống và tiện ích). Router dựng CmdCtx từ event Zalo, gọi
@@ -38,6 +38,7 @@ pub mod syscmds;
 pub mod system;
 pub mod themecmd;
 pub mod tiktok;
+pub mod ve;
 
 // ── Quy ước gọi lệnh in-process (coordinator chốt — mọi module lệnh tuân theo) ──
 // - Mỗi lệnh là `pub async fn <tên>(ctx: &CmdCtx<'_>) -> CmdReply`.

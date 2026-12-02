@@ -29,9 +29,13 @@
 //!     /bot status lấy danh sách nhóm và dựng thẻ trạng thái qua Canvas.
 //!   - reloadconfig: router đọc file, xác thực file đọc được rồi thay
 //!     config_override đang có hiệu lực cho dispatch.
-//!   - update: router ghi data/update-request.json và thoát mã 3 để
+//!   - update: router ghi data/update-request.json rồi thoát mã 3 để
 //!     john-tran-supervisor cập nhật/restart. Chạy binary bot trực tiếp
-//!     không có supervisor thì /update trả hướng dẫn thay vì tự git pull.
+//!     (không supervisor) thì bot tự spawn updater tách riêng
+//!     (`john-tran --jt-self-update`, xem apps/john-tran/src/self_update.rs):
+//!     updater sống sau khi bot thoát, git pull + cargo build --release
+//!     rồi chạy lại binary mới; kết quả ghi data/update-result.json để
+//!     bot mới đọc và báo về đúng nhóm khi khởi động (như đường supervisor).
 
 use store::ThreadData;
 use serde_json::{json, Value};
@@ -68,6 +72,13 @@ pub enum AdminStep {
     /// Gửi text ack, ghi file data/update-request.json rồi thoát code 3
     /// để tiến trình giám sát git pull + restart.
     RequestUpdateThenExit { ack_text: String, code: i32 },
+    /// Gửi text ack, ghi file data/update-request.json, spawn updater
+    /// tách riêng rồi thoát code 0 — đường chạy trực tiếp (không có
+    /// tiến trình giám sát): updater (`john-tran --jt-self-update`)
+    /// sống sau khi bot thoát, tự git pull + cargo build --release +
+    /// chạy lại binary mới, ghi kết quả vào data/update-result.json
+    /// để bot mới báo về nhóm khi khởi động.
+    RequestDirectUpdateThenExit { ack_text: String, code: i32 },
     /// Ghi cờ sự kiện (event_welcome / event_bye / event_rank /
     /// event_guard) vào ThreadData của nhóm rồi gửi text.
     SetEventFlagThenReply {
@@ -440,8 +451,21 @@ pub const UPDATE_ROLE: u8 = 2;
 /// (Khác restart: exit 2. Mô tả tóm tắt "git pull rồi exit 2" là SAI
 /// so với JS thật — JS không tự git pull trong bot.)
 pub const UPDATE_EXIT_CODE: i32 = 3;
+/// Mã thoát của bot khi chạy /update trực tiếp (không supervisor):
+/// 0 — bot thoát sạch, updater tách riêng là bên duy nhất chạy lại
+/// binary mới (không để wrapper nào hiểu nhầm là crash mà restart
+/// trùng binary cũ trong lúc updater đang build).
+pub const UPDATE_DIRECT_EXIT_CODE: i32 = 0;
+/// Text ack của /update — dùng chung cho cả đường supervisor lẫn
+/// đường trực tiếp (giữ nguyên từng chữ như trước).
+pub const UPDATE_ACK_TEXT: &str = "🔄 Đã nhận yêu cầu cập nhật JOHNTRAN-RS từ GitHub main. Bot sẽ dừng an toàn, lấy code mới và tự khởi động lại. Dữ liệu đăng nhập và thư mục data được giữ nguyên.";
 /// Tên file yêu cầu cập nhật mà giám sát đọc (JS core/runtime/updateReport).
 pub const UPDATE_REQUEST_FILE: &str = "data/update-request.json";
+/// Cờ dòng lệnh chạy bot ở chế độ updater tách riêng (đường /update
+/// trực tiếp, không supervisor): `john-tran --jt-self-update <repo_dir>
+/// [-- <argv gốc của bot>]`. Router spawn updater bằng cờ này;
+/// main.rs nhận ra cờ thì chạy self_update thay vì login bình thường.
+pub const SELF_UPDATE_ARG: &str = "--jt-self-update";
 
 /// Điểm vào duy nhất của /update.
 /// - `already_requested`: đã có yêu cầu cập nhật đang xử lý (cờ `requested`
@@ -450,8 +474,14 @@ pub const UPDATE_REQUEST_FILE: &str = "data/update-request.json";
 ///   `UPDATE_SUPERVISOR=1` hoặc `PANEL_CHILD=1` (kèm process.send).
 /// - `git_dir_exists`: thư mục bot có `.git` không.
 ///
-/// Trả về bước tiếp theo; trường hợp đủ điều kiện thì gửi ack rồi thoát
-/// code 3 để giám sát git pull + restart + báo kết quả về nhóm.
+/// Trả về bước tiếp theo:
+/// - Có supervisor → gửi ack rồi thoát code 3 để giám sát git pull +
+///   restart + báo kết quả về nhóm.
+/// - Không supervisor nhưng là git clone → gửi ack (cùng text), ghi
+///   request rồi spawn updater tách riêng và thoát code 0; updater tự
+///   git pull + build + chạy lại bot, kết quả vẫn về đúng nhóm qua
+///   data/update-result.json.
+/// - Không phải git clone → trả lỗi, không thoát.
 pub fn update_start(
     already_requested: bool,
     supervisor_managed: bool,
@@ -462,22 +492,21 @@ pub fn update_start(
             "Đang có một yêu cầu cập nhật được xử lý.".to_string(),
         );
     }
-    if !supervisor_managed {
-        return AdminStep::Reply(
-            "Không tìm thấy tiến trình giám sát để cập nhật an toàn. Hãy chạy bot dưới supervisor rồi gõ /update lại (trên Mac: JT_BOT_BIN=/Users/devtran/johntran-target/release/john-tran ../johntran-target/release/john-tran-supervisor ~/JOHNTRAN-RS)."
-                .to_string(),
-        );
-    }
     if !git_dir_exists {
         return AdminStep::Reply(
             "Thư mục bot chưa phải Git clone. Cần clone JOHNTRAN-RS một lần trước khi dùng /update."
                 .to_string(),
         );
     }
-    AdminStep::RequestUpdateThenExit {
-        ack_text: "🔄 Đã nhận yêu cầu cập nhật JOHNTRAN-RS từ GitHub main. Bot sẽ dừng an toàn, lấy code mới và tự khởi động lại. Dữ liệu đăng nhập và thư mục data được giữ nguyên."
-            .to_string(),
-        code: UPDATE_EXIT_CODE,
+    if supervisor_managed {
+        return AdminStep::RequestUpdateThenExit {
+            ack_text: UPDATE_ACK_TEXT.to_string(),
+            code: UPDATE_EXIT_CODE,
+        };
+    }
+    AdminStep::RequestDirectUpdateThenExit {
+        ack_text: UPDATE_ACK_TEXT.to_string(),
+        code: UPDATE_DIRECT_EXIT_CODE,
     }
 }
 
@@ -496,6 +525,13 @@ pub fn update_write_error_text(err: &str) -> String {
 /// (JS: callback lỗi của process.send).
 pub fn update_send_error_text(err: &str) -> String {
     format!("❌ Không thể gửi yêu cầu cập nhật tới tiến trình giám sát: {err}")
+}
+
+/// Lỗi khi không spawn được updater tách riêng ở đường chạy trực tiếp
+/// (không supervisor): bot KHÔNG thoát, user gõ /update lại sau khi
+/// kiểm tra binary/permissions.
+pub fn update_direct_spawn_error_text(err: &str) -> String {
+    format!("❌ Không khởi động được updater để cập nhật: {err}. Bot vẫn đang chạy, hãy gõ /update lại sau.")
 }
 
 // ===========================================================================
@@ -669,15 +705,20 @@ mod tests {
             }
             other => panic!("sai bước: {other:?}"),
         }
-        // Không có giám sát → lỗi giám sát, hướng dẫn chạy dưới
-        // supervisor (không còn chữ thời JS: npm start / JohnTran.js).
+        // Không có giám sát nhưng là git clone → đường trực tiếp:
+        // ack cùng text, spawn updater tách riêng rồi thoát code 0
+        // (không còn trả lỗi "Không tìm thấy tiến trình giám sát").
         match update_start(false, false, true) {
-            AdminStep::Reply(t) => {
-                assert!(t.contains("Không tìm thấy tiến trình giám sát"));
-                assert!(t.contains("supervisor"));
-                assert!(!t.contains("npm start"));
-                assert!(!t.contains("JohnTran.js"));
+            AdminStep::RequestDirectUpdateThenExit { ack_text, code } => {
+                assert!(ack_text.starts_with('🔄'));
+                assert_eq!(code, 0);
+                assert_eq!(code, UPDATE_DIRECT_EXIT_CODE);
             }
+            other => panic!("sai bước: {other:?}"),
+        }
+        // Không có giám sát và không phải git clone → lỗi git.
+        match update_start(false, false, false) {
+            AdminStep::Reply(t) => assert!(t.contains("chưa phải Git clone")),
             other => panic!("sai bước: {other:?}"),
         }
         // Có giám sát nhưng không phải git clone → lỗi git.
@@ -693,6 +734,27 @@ mod tests {
             }
             other => panic!("sai bước: {other:?}"),
         }
+    }
+
+    #[test]
+    fn update_ack_giong_nhau_ca_hai_duong() {
+        // Supervisor (exit 3) và trực tiếp (exit 0) dùng chung 1 text ack.
+        let sup = match update_start(false, true, true) {
+            AdminStep::RequestUpdateThenExit { ack_text, code } => {
+                assert_eq!(code, UPDATE_EXIT_CODE);
+                ack_text
+            }
+            other => panic!("sai bước: {other:?}"),
+        };
+        let direct = match update_start(false, false, true) {
+            AdminStep::RequestDirectUpdateThenExit { ack_text, code } => {
+                assert_eq!(code, UPDATE_DIRECT_EXIT_CODE);
+                ack_text
+            }
+            other => panic!("sai bước: {other:?}"),
+        };
+        assert_eq!(sup, direct);
+        assert_eq!(sup, UPDATE_ACK_TEXT);
     }
 
     #[test]
@@ -722,7 +784,7 @@ pub struct CommandMeta {
     pub usage: &'static str,
 }
 
-/// Toàn bộ 82 lệnh của bot, sắp theo tên (a→z).
+/// Toàn bộ 83 lệnh của bot, sắp theo tên (a→z).
 pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     CommandMeta {
         name: "adc",
@@ -1452,6 +1514,15 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         category: "Quản lý nhóm",
         description: "Quản lý lời chào thành viên mới bằng Canvas",
         usage: "welcome | welcome on|off | welcome test",
+    },
+    CommandMeta {
+        name: "ve",
+        aliases: &["vẽ"],
+        version: "1.0.0",
+        role: 0,
+        category: "AI",
+        description: "Vẽ tranh theo mô tả bằng AI (OpenAI Images)",
+        usage: "vẽ <mô tả>",
     },
     CommandMeta {
         name: "xemtrom",
@@ -2688,8 +2759,8 @@ mod cmd_events_admin_tests {
     // --- registry ---
 
     #[test]
-    fn registry_du_82_lenh_va_tim_dung() {
-        assert_eq!(COMMAND_REGISTRY.len(), 82);
+    fn registry_du_83_lenh_va_tim_dung() {
+        assert_eq!(COMMAND_REGISTRY.len(), 83);
         let names: Vec<&str> = COMMAND_REGISTRY.iter().map(|c| c.name).collect();
         let mut sorted = names.clone();
         sorted.sort();
@@ -2746,6 +2817,15 @@ mod cmd_events_admin_tests {
         assert_eq!(find_command("mybank").unwrap().role, 0);
         assert_eq!(find_command("mybank").unwrap().category, "Tiện ích");
         assert_eq!(find_command("mybank").unwrap().usage, "mybank");
+        // /ve: tên chính "ve" (ASCII, quy ước repo), alias "vẽ" (hiển
+        // thị menu vẫn "vẽ"); tìm được cả 2 dạng, role 0, nhóm menu
+        // "hidden" (category AI như /ask).
+        assert_eq!(find_command("ve").unwrap().name, "ve");
+        assert_eq!(find_command("vẽ").unwrap().name, "ve");
+        assert_eq!(find_command("VẼ").unwrap().name, "ve");
+        assert_eq!(find_command("ve").unwrap().role, 0);
+        assert_eq!(find_command("ve").unwrap().category, "AI");
+        assert_eq!(find_command("ve").unwrap().usage, "vẽ <mô tả>");
         // /tt: lệnh game mới (GĐ1 Tu Tiên), alias "tt" của tiktok đã gỡ
         // để /tt không còn trỏ sang tiktok.
         assert_eq!(find_command("tt").unwrap().name, "tt");
@@ -2845,6 +2925,10 @@ mod cmd_events_admin_tests {
             Some("hidden")
         );
         assert_eq!(
+            menu_group_for_command(find_command("vẽ").unwrap()),
+            Some("hidden")
+        );
+        assert_eq!(
             menu_group_for_command(find_command("giagiaitan").unwrap()),
             Some("hidden")
         );
@@ -2892,11 +2976,11 @@ mod cmd_events_admin_tests {
     }
 
     #[test]
-    fn collect_menu_groups_admin_thay_du_81_lenh() {
-        // 82 lệnh trừ "menu" (menuGroupForCommand trả null) = 81.
+    fn collect_menu_groups_admin_thay_du_82_lenh() {
+        // 83 lệnh trừ "menu" (menuGroupForCommand trả null) = 82.
         let groups = collect_menu_groups(true, false);
         let total: usize = groups.iter().map(|g| g.count).sum();
-        assert_eq!(total, 81);
+        assert_eq!(total, 82);
         let count = |slug: &str| {
             groups
                 .iter()
@@ -2913,12 +2997,12 @@ mod cmd_events_admin_tests {
         assert_eq!(count("manager"), 3);
         assert_eq!(count("admin"), 8);
         assert_eq!(count("bot"), 8);
-        assert_eq!(count("hidden"), 12);
+        assert_eq!(count("hidden"), 13);
         assert_eq!(count("test"), 0);
         // Người thường chỉ thấy lệnh role 0.
         let pub_groups = collect_menu_groups(false, false);
         let pub_total: usize = pub_groups.iter().map(|g| g.count).sum();
-        assert!(pub_total < 81);
+        assert!(pub_total < 82);
         assert!(pub_groups.iter().all(|g| g
             .commands
             .iter()
@@ -2932,14 +3016,14 @@ mod cmd_events_admin_tests {
         assert!(text.contains("📂 Anti · 24 lệnh · /anti"));
         assert!(text.contains("📂 Bot · 8 lệnh · /bot"));
         assert!(text.contains("📂 Tools · 7 lệnh · /tools"));
-        assert!(text.ends_with("Tổng: 81 lệnh"));
+        assert!(text.ends_with("Tổng: 82 lệnh"));
     }
 
     #[test]
     fn cmd_folders_text_dung_format_js() {
         let text = cmd_folders_text("/", "JOHNTRAN", "1.0.0", true, false);
         assert!(text.contains("╭━━━〔 JOHNTRAN · TOÀN BỘ LỆNH 〕━━━╮"));
-        assert!(text.contains("│ 11 thư mục · 81 lệnh"));
+        assert!(text.contains("│ 11 thư mục · 82 lệnh"));
         assert!(text.contains("│ 〔🎵 Nhạc · 2〕"));
         assert!(text.contains(
             "│   • /scl <từ khóa | số thứ tự | next> — Tìm và tải nhạc từ SoundCloud"
@@ -2970,7 +3054,7 @@ mod cmd_events_admin_tests {
     fn cmd_step_cac_nhanh() {
         // list / folders / info / help.
         match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "1.0.0", true, false) {
-            AdminStep::Reply(t) => assert!(t.contains("Tổng: 81 lệnh")),
+            AdminStep::Reply(t) => assert!(t.contains("Tổng: 82 lệnh")),
             other => panic!("sai bước: {other:?}"),
         }
         match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "1.0.0", true, false) {

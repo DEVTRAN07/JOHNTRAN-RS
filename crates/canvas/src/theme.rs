@@ -6,7 +6,7 @@
 //! - Màu thương hiệu cố định (brandTheme BRAND): accent #62dcff, nền
 //!   #030914/#07182d/#102b4b, text #f4f9ff. Lệnh /theme chỉ đổi ẢNH NỀN,
 //!   không đổi màu thương hiệu.
-//! - Ảnh nền photo: 3 ảnh "Aurora Muse 01/02/03" trong thư mục theme/
+//! - Ảnh nền photo: 6 ảnh "Aurora Muse 01–06" trong thư mục theme/
 //!   (hinh-nen-gai-xinh-sexy-*.jpg), tải khi cần, thiếu ảnh thì dùng
 //!   gradient Aurora fallback như JS (không crash, không để trống).
 //! - Đây là nơi DUY NHẤT định nghĩa thư viện ảnh nền + selection:
@@ -640,6 +640,16 @@ pub struct ThemeBackground {
 /// Tên file lưu lựa chọn trong thư mục theme/ (JS `SELECTION_FILE`).
 pub const SELECTION_FILE_NAME: &str = "selection.json";
 
+/// Nguồn ảnh 04–06 (ảnh thật, KHÔNG dùng ảnh AI):
+/// - 04: "Colorful aurora borealis", Alan Labisch, Unsplash (CC0) —
+///   https://commons.wikimedia.org/wiki/File:Colorful_aurora_borealis_(Unsplash).jpg
+/// - 05: Cực quang trên hồ Bear, căn cứ Eielson, Alaska — ảnh Không quân
+///   Mỹ, SrA Joshua Strang (Public Domain) —
+///   https://commons.wikimedia.org/wiki/File:Aurora_borealis_over_Eielson_Air_Force_Base,_Alaska.jpg
+/// - 06: Cực quang phản chiếu trên mặt nước, Aleks Dahlberg, Unsplash (CC0) —
+///   https://commons.wikimedia.org/wiki/File:Aleks_Dahlberg_2017_(Unsplash).jpg
+/// URL tải là bản thumb 960px của Wikimedia (JPEG, nhỏ hơn nhiều so với
+/// giới hạn 8MB của /theme); bản gốc nằm cùng trang file trên.
 pub const BACKGROUNDS: &[ThemeBackground] = &[
     ThemeBackground {
         id: "1",
@@ -661,6 +671,27 @@ pub const BACKGROUNDS: &[ThemeBackground] = &[
         name: "Aurora Muse 03",
         file: "hinh-nen-gai-xinh-sexy-16.jpg",
         url: "https://thoitietmiennam.edu.vn/wp-content/uploads/2026/08/hinh-nen-gai-xinh-sexy-16.jpg",
+    },
+    ThemeBackground {
+        id: "4",
+        key: "04",
+        name: "Aurora Muse 04",
+        file: "aurora-muse-04.jpg",
+        url: "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/bf/Colorful_aurora_borealis_%28Unsplash%29.jpg/960px-Colorful_aurora_borealis_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=thumbnail&_=20170901131144",
+    },
+    ThemeBackground {
+        id: "5",
+        key: "05",
+        name: "Aurora Muse 05",
+        file: "aurora-muse-05.jpg",
+        url: "https://thumb.wikimedia.org/wikipedia/commons/thumb/d/d3/Aurora_borealis_over_Eielson_Air_Force_Base%2C_Alaska.jpg/960px-Aurora_borealis_over_Eielson_Air_Force_Base%2C_Alaska.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=thumbnail&_=20070403104428",
+    },
+    ThemeBackground {
+        id: "6",
+        key: "06",
+        name: "Aurora Muse 06",
+        file: "aurora-muse-06.jpg",
+        url: "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/9c/Aleks_Dahlberg_2017_%28Unsplash%29.jpg/960px-Aleks_Dahlberg_2017_%28Unsplash%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=thumbnail&_=20170824231040",
     },
 ];
 
@@ -730,7 +761,7 @@ pub fn write_custom_backgrounds(
     }
 }
 
-/// Toàn bộ thư viện nền: 3 ảnh Aurora tĩnh + theme tự thêm (overlay).
+/// Toàn bộ thư viện nền: 6 ảnh Aurora tĩnh + theme tự thêm (overlay).
 /// Mọi chỗ tra cứu nền phải dùng hàm này thay vì `BACKGROUNDS` trực tiếp
 /// (không thì theme mới thêm sẽ không được /theme, gallery, random
 /// nhìn thấy). Overlay đọc từ `theme/custom.json` trong `theme_dir()`
@@ -2287,20 +2318,20 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("tạo thư mục test");
-        // Chưa có custom.json → rỗng; id mới bắt đầu từ 4 (sau 3 ảnh gốc).
+        // Chưa có custom.json → rỗng; id mới bắt đầu từ 7 (sau 6 ảnh gốc).
         assert!(read_custom_backgrounds(&dir).is_empty());
-        assert_eq!(next_custom_id(&dir), "4");
+        assert_eq!(next_custom_id(&dir), "7");
         // Ghi 1 entry rồi đọc lại đúng y hệt.
         let entry = ThemeBackgroundOwned {
-            id: "4".to_string(),
-            key: "4".to_string(),
+            id: "7".to_string(),
+            key: "7".to_string(),
             name: "Biển đêm".to_string(),
-            file: "custom-4.jpg".to_string(),
+            file: "custom-7.jpg".to_string(),
             url: String::new(),
         };
         write_custom_backgrounds(&dir, &[entry.clone()]).expect("ghi custom.json");
         assert_eq!(read_custom_backgrounds(&dir), vec![entry]);
-        assert_eq!(next_custom_id(&dir), "5");
+        assert_eq!(next_custom_id(&dir), "8");
         // File hỏng → rỗng (không crash).
         std::fs::write(dir.join(CUSTOM_FILE_NAME), "{khong-phai-json").unwrap();
         assert!(read_custom_backgrounds(&dir).is_empty());
@@ -2346,22 +2377,22 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("tạo thư mục test");
         let prev = std::env::var("THEME_DIR").ok();
         std::env::set_var("THEME_DIR", dir.to_str().unwrap());
-        // Id "4" chưa có trong overlay → về random.
-        let v = serde_json::json!({"selected": "4", "mode": "manual"});
+        // Id "7" chưa có trong overlay → về random.
+        let v = serde_json::json!({"selected": "7", "mode": "manual"});
         assert_eq!(resolve_stored_selection(&v, &dir), "random");
-        // Thêm overlay id "4" → manual "4" được khóa.
+        // Thêm overlay id "7" → manual "7" được khóa.
         write_custom_backgrounds(
             &dir,
             &[ThemeBackgroundOwned {
-                id: "4".to_string(),
-                key: "4".to_string(),
+                id: "7".to_string(),
+                key: "7".to_string(),
                 name: "Biển đêm".to_string(),
-                file: "custom-4.jpg".to_string(),
+                file: "custom-7.jpg".to_string(),
                 url: String::new(),
             }],
         )
         .expect("ghi custom.json");
-        assert_eq!(resolve_stored_selection(&v, &dir), "4");
+        assert_eq!(resolve_stored_selection(&v, &dir), "7");
         match prev {
             Some(v) => std::env::set_var("THEME_DIR", v),
             None => std::env::remove_var("THEME_DIR"),
@@ -2382,30 +2413,30 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("tạo thư mục test");
         let prev = std::env::var("THEME_DIR").ok();
         std::env::set_var("THEME_DIR", dir.to_str().unwrap());
-        invalidate_theme_photo_cache("4");
+        invalidate_theme_photo_cache("7");
         write_custom_backgrounds(
             &dir,
             &[ThemeBackgroundOwned {
-                id: "4".to_string(),
-                key: "4".to_string(),
+                id: "7".to_string(),
+                key: "7".to_string(),
                 name: "Biển đêm".to_string(),
-                file: "custom-4.jpg".to_string(),
+                file: "custom-7.jpg".to_string(),
                 url: String::new(),
             }],
         )
         .expect("ghi custom.json");
-        assert!(load_theme_photo("4").is_none(), "chưa có file thì miss");
+        assert!(load_theme_photo("7").is_none(), "chưa có file thì miss");
         let img = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]));
-        img.save(dir.join("custom-4.jpg")).expect("ghi jpg test");
+        img.save(dir.join("custom-7.jpg")).expect("ghi jpg test");
         assert!(
-            load_theme_photo("4").is_some(),
+            load_theme_photo("7").is_some(),
             "file custom đã có thì load được như ảnh gốc"
         );
         match prev {
             Some(v) => std::env::set_var("THEME_DIR", v),
             None => std::env::remove_var("THEME_DIR"),
         }
-        invalidate_theme_photo_cache("4");
+        invalidate_theme_photo_cache("7");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

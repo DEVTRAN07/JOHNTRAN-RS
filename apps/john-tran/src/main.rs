@@ -8,6 +8,7 @@
 
 mod health;
 mod listen;
+mod self_update;
 mod update_report;
 
 use health::HealthState;
@@ -447,6 +448,20 @@ async fn login_with_retry(
 
 #[tokio::main]
 async fn main() {
+    // Chế độ updater tách riêng cho /update trực tiếp (không supervisor):
+    // không login, không mở health server — pull + build + exec bot mới
+    // rồi thoát. Cờ sai cú pháp thì báo usage và exit 2 thay vì boot
+    // bot thường (tránh chạy 2 bot chồng nhau).
+    let argv: Vec<String> = std::env::args().collect();
+    if self_update::is_self_update_invocation(&argv) {
+        match self_update::parse_self_update_args(&argv) {
+            Some((repo_dir, bot_args)) => self_update::run_self_update(&repo_dir, &bot_args),
+            None => {
+                eprintln!("usage: john-tran --jt-self-update <repo_dir> [-- <argv bot>]");
+                exit(2);
+            }
+        }
+    }
     tracing_subscriber::fmt::init();
     banner();
     // Kiểm tra version mới ở nền (như JS) — lỗi/mất mạng thì im lặng.

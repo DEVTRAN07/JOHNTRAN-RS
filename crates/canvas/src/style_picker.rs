@@ -90,12 +90,13 @@ fn hex(hex: &str, a: f32) -> Rgba {
 
 /// 10 nhóm thật của /menu (y hệt spec render mẫu menu-style-*.png và
 /// `menu_groups()` trong router): INFO 2, UTILITY 10, MUSIC 2, GAME 5,
-/// TOOLS 7, ANTI 24, GROUP 3, ADMIN 8, BOT 8, SPECIAL 12 = 81 lệnh
-/// (82 lệnh registry trừ "menu" không thuộc nhóm nào — khớp
-/// `collect_menu_groups` admin và test `menu_groups_du_81_lenh`).
+/// TOOLS 7, ANTI 24, GROUP 3, ADMIN 8, BOT 8, SPECIAL 13 = 82 lệnh
+/// (83 lệnh registry trừ "menu" không thuộc nhóm nào — khớp
+/// `collect_menu_groups` admin và test `menu_groups_du_82_lenh`).
 /// /mybank + /chumo + /mo thuộc Utility (public, role 0,
 /// category "Tiện ích"); /tt thuộc Game (role 0, category "Game"); /xemtrom + /tuhuy thuộc
-/// Tools (role 0, category "Tiện ích" → fallback tools).
+/// Tools (role 0, category "Tiện ích" → fallback tools);
+/// /vẽ thuộc Special (hidden, role 0, category "AI").
 /// Canvas không phụ thuộc crate commands (tránh vòng tròn) nên bảng này
 /// hardcode — thêm/bớt lệnh thì sửa cả registry lẫn bảng này (và
 /// `menu_cmds_for` trong render.rs); test `menu_groups_json_khop_registry`
@@ -111,7 +112,7 @@ fn menu_groups_json() -> Value {
         {"name":"Group","usage":"3 lệnh","category":"Quản lý thành viên và tin nhắn","slug":"manager"},
         {"name":"Admin","usage":"8 lệnh","category":"Lệnh dành cho quản trị viên","slug":"admin"},
         {"name":"Bot","usage":"8 lệnh","category":"Theo dõi và điều khiển hoạt động bot","slug":"bot"},
-        {"name":"Special","usage":"12 lệnh","category":"Các lệnh đặc biệt, không hiển thị công khai","slug":"hidden"}
+        {"name":"Special","usage":"13 lệnh","category":"Các lệnh đặc biệt, không hiển thị công khai","slug":"hidden"}
     ])
 }
 
@@ -126,7 +127,7 @@ fn menu_thumb_spec(style_id: u8) -> Value {
         "prefix": "/",
         "page": 1,
         "commands": menu_groups_json(),
-        "totalCommands": 81,
+        "totalCommands": 82,
         "menuStyle": style_id,
     })
 }
@@ -474,10 +475,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_json_khop_registry_81_lenh() {
-        // Khóa số đếm theo registry thật (82 lệnh trừ "menu" = 81):
+    fn menu_groups_json_khop_registry_82_lenh() {
+        // Khóa số đếm theo registry thật (83 lệnh trừ "menu" = 82):
         // UTILITY 10 (có /mybank + /chumo + /mo), GAME 5 (có /tt), TOOLS 7 (có /xemtrom
-        // + /tuhuy), ADMIN 8, BOT 8 (có /style), SPECIAL 12 (có /doatxa + /giảadmin + /kickảo + /giagiaitan) — khớp
+        // + /tuhuy), ADMIN 8, BOT 8 (có /style), SPECIAL 13 (có /vẽ + /doatxa + /giảadmin + /kickảo + /giagiaitan) — khớp
         // collect_menu_groups admin và menu_groups() trong router. Đổi
         // registry thì sửa cả bảng này.
         let groups = menu_groups_json();
@@ -500,7 +501,7 @@ mod tests {
         assert_eq!(count("manager"), 3);
         assert_eq!(count("admin"), 8);
         assert_eq!(count("bot"), 8);
-        assert_eq!(count("hidden"), 12);
+        assert_eq!(count("hidden"), 13);
         let total: u64 = arr
             .iter()
             .map(|g| {
@@ -511,10 +512,10 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 81);
+        assert_eq!(total, 82);
         // totalCommands trong spec thumbnail phải bằng tổng các nhóm.
         let spec = menu_thumb_spec(1);
-        assert_eq!(spec.get("totalCommands").and_then(|t| t.as_u64()), Some(81));
+        assert_eq!(spec.get("totalCommands").and_then(|t| t.as_u64()), Some(82));
     }
 
     #[test]

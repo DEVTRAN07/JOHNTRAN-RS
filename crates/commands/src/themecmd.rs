@@ -4,7 +4,7 @@
 //! Quy ước: lệnh là `pub async fn run_theme(ctx: &CmdCtx<'_>) -> CmdReply`
 //! (theo `lib.rs`); không spawn binary cho mỗi lệnh.
 //!
-//! - Lệnh chỉ chọn ẢNH NỀN, KHÔNG chọn màu: 3 ảnh Aurora Muse 01/02/03;
+//! - Lệnh chỉ chọn ẢNH NỀN, KHÔNG chọn màu: 6 ảnh Aurora Muse 01–06;
 //!   màu thương hiệu Aurora Cyber cố định (brandTheme.js). File
 //!   `core/canvas/menuPalette.js` là code JS chết (không file nào dùng),
 //!   KHÔNG port thành bộ chọn màu.
@@ -61,7 +61,7 @@ pub const DOWNLOAD_USER_AGENT: &str = "Mozilla/5.0 JOHNTRAN-RS Canvas";
 
 /// 1 mục nền kèm cờ đang chọn (JS `getCurrent().backgrounds`).
 /// Các trường owned (String) vì thư viện gồm cả theme tự thêm lúc chạy
-/// (overlay `theme/custom.json`), không chỉ 3 ảnh tĩnh `&'static str`.
+/// (overlay `theme/custom.json`), không chỉ 6 ảnh tĩnh `&'static str`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ThemeBackgroundEntry {
     pub id: String,
@@ -75,7 +75,7 @@ pub struct ThemeBackgroundEntry {
 /// Lựa chọn hiện tại — đúng shape JS `getCurrent()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeCurrent {
-    /// `"1" | "2" | "3" | "random"`.
+    /// `"1" | "2" | "3" | "4" | "5" | "6" | "random"`.
     pub selected: String,
     pub random: bool,
     /// Tên ảnh đang chọn, hoặc `"Ngẫu nhiên · Aurora Mix"` khi random.
@@ -112,7 +112,7 @@ impl ThemeCurrent {
 //    (`theme_dir`, `read_selection`, `resolve_stored_selection`,
 //    `write_selection`) — file này chỉ gọi sang, không định nghĩa riêng.
 
-/// Port JS `normalizeSelection`: đổi input thành id `"1"|"2"|"3"` (hoặc id
+/// Port JS `normalizeSelection`: đổi input thành id `"1".."6"` (hoặc id
 /// theme tự thêm) hoặc `"random"`; `None` = không hợp lệ. `current` là
 /// lựa chọn đang lưu (dùng cho `next`: ảnh kế tiếp, quay vòng về đầu;
 /// `next` khi đang random thì ra ảnh đầu tiên — y hệt JS:
@@ -141,7 +141,7 @@ pub fn normalize_selection(input: &str, current: &str) -> Option<String> {
 }
 
 /// Câu lỗi khi lựa chọn sai — liệt kê id hiện có (gồm theme tự thêm).
-/// Với 3 ảnh gốc câu này đúng y hệt JS (test `set_selection_sai_bao_dung_cau_js`
+/// Với 6 ảnh gốc câu này đúng y hệt JS (test `set_selection_sai_bao_dung_cau_js`
 /// khóa).
 pub fn invalid_selection_message() -> String {
     let ids: Vec<String> = all_backgrounds()
@@ -171,7 +171,7 @@ pub fn set_selection(dir: &Path, input: &str) -> Result<ThemeCurrent, String> {
     Ok(ThemeCurrent::from_selected(&selected))
 }
 
-/// Danh sách nền — đúng shape JS `getBackgrounds()` (kèm URL): 3 ảnh gốc
+/// Danh sách nền — đúng shape JS `getBackgrounds()` (kèm URL): 6 ảnh gốc
 /// + theme tự thêm (overlay).
 pub fn get_backgrounds() -> Vec<ThemeBackgroundOwned> {
     all_backgrounds()
@@ -762,7 +762,7 @@ mod tests {
         let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         assert_eq!(normalize_selection("next", "1").as_deref(), Some("2"));
         assert_eq!(normalize_selection("next", "2").as_deref(), Some("3"));
-        assert_eq!(normalize_selection("next", "3").as_deref(), Some("1"));
+        assert_eq!(normalize_selection("next", "3").as_deref(), Some("4"));
         // Đang random: findIndex = -1 → ảnh 1 (y hệt JS).
         assert_eq!(normalize_selection("next", "random").as_deref(), Some("1"));
         for w in ["tiep", "tiếp", "ke-tiep", "kế-tiếp", "NEXT"] {
@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn lua_chon_sai_tra_none() {
         let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
-        for w in ["", "9", "0", "xyz", "mau-do", "blue", "4"] {
+        for w in ["", "9", "0", "xyz", "mau-do", "blue", "7"] {
             assert_eq!(normalize_selection(w, "random"), None, "từ {w:?} phải sai");
         }
     }
@@ -848,7 +848,7 @@ mod tests {
         let err = set_selection(&dir, "mau-xanh").unwrap_err();
         assert_eq!(
             err,
-            "Theme không hợp lệ. Dùng /theme, /theme 1, /theme 2, /theme 3, /theme random hoặc /theme next."
+            "Theme không hợp lệ. Dùng /theme, /theme 1, /theme 2, /theme 3, /theme 4, /theme 5, /theme 6, /theme random hoặc /theme next."
         );
         // File không bị ghi.
         assert!(!dir.join(SELECTION_FILE_NAME).exists());
@@ -871,6 +871,9 @@ mod tests {
             "  1. Aurora Muse 01 — /theme 1",
             "✓ 2. Aurora Muse 02 — /theme 2",
             "  3. Aurora Muse 03 — /theme 3",
+            "  4. Aurora Muse 04 — /theme 4",
+            "  5. Aurora Muse 05 — /theme 5",
+            "  6. Aurora Muse 06 — /theme 6",
             "",
             "/theme random — chọn ngẫu nhiên mỗi ảnh",
             "/theme next — chuyển sang ảnh kế tiếp",
@@ -905,7 +908,7 @@ mod tests {
             "✅ Đã chọn Aurora Muse 03 làm nền chung cho tất cả Canvas."
         );
         let bgs = spec["backgrounds"].as_array().unwrap();
-        assert_eq!(bgs.len(), 3);
+        assert_eq!(bgs.len(), 6);
         assert_eq!(bgs[0]["id"], "1");
         assert_eq!(bgs[0]["url"], BACKGROUNDS[0].url);
         assert_eq!(bgs[2]["selected"], true);
@@ -995,7 +998,7 @@ mod tests {
         let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let dir = fresh_theme_dir();
         std::env::set_var("THEME_DIR", dir.to_str().unwrap());
-        // Đặt sẵn 3 ảnh JPEG giả hợp lệ để renderer có ảnh thật.
+        // Đặt sẵn 6 ảnh JPEG giả hợp lệ để renderer có ảnh thật.
         for bg in BACKGROUNDS {
             let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0];
             jpeg.extend_from_slice(&[0x11u8; 500]);
@@ -1055,7 +1058,7 @@ mod tests {
         match reply {
             CmdReply::Text(t) => assert_eq!(
                 t,
-                "❌ Theme không hợp lệ. Dùng /theme, /theme 1, /theme 2, /theme 3, /theme random hoặc /theme next.\nDùng /theme để xem thư viện ảnh nền."
+                "❌ Theme không hợp lệ. Dùng /theme, /theme 1, /theme 2, /theme 3, /theme 4, /theme 5, /theme 6, /theme random hoặc /theme next.\nDùng /theme để xem thư viện ảnh nền."
             ),
             _ => panic!("theme sai phải trả Text"),
         }
@@ -1130,27 +1133,27 @@ mod tests {
         std::env::set_var("THEME_DIR", dir.to_str().unwrap());
         let png = gallery_png_bytes().await;
 
-        // Thêm lần 1 → id "4", file JPEG thật, tự chọn làm nền chung.
+        // Thêm lần 1 → id "7", file JPEG thật, tự chọn làm nền chung.
         let (id, name) = add_theme_from_bytes(&dir, "Biển đêm", &png)
             .expect("thêm theme lần 1");
-        assert_eq!(id, "4");
+        assert_eq!(id, "7");
         assert_eq!(name, "Biển đêm");
-        let jpg = std::fs::read(dir.join("custom-4.jpg")).expect("file custom-4.jpg");
+        let jpg = std::fs::read(dir.join("custom-7.jpg")).expect("file custom-7.jpg");
         assert_eq!(&jpg[0..3], &[0xff, 0xd8, 0xff], "file lưu phải là JPEG");
-        assert_eq!(read_selection(&dir), "4", "phải tự chọn theme mới");
+        assert_eq!(read_selection(&dir), "7", "phải tự chọn theme mới");
         let list = read_custom_backgrounds(&dir);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "Biển đêm");
-        assert_eq!(list[0].file, "custom-4.jpg");
+        assert_eq!(list[0].file, "custom-7.jpg");
         // Thư viện + normalize đều thấy id custom.
-        assert_eq!(normalize_selection("4", "random").as_deref(), Some("4"));
-        assert_eq!(get_backgrounds().len(), 4);
+        assert_eq!(normalize_selection("7", "random").as_deref(), Some("7"));
+        assert_eq!(get_backgrounds().len(), 7);
 
-        // Thêm lần 2 → id "5" (không đè lên "4").
+        // Thêm lần 2 → id "8" (không đè lên "7").
         let (id2, _) = add_theme_from_bytes(&dir, "Biển đêm", &png)
             .expect("thêm theme lần 2 (trùng tên cho phép)");
-        assert_eq!(id2, "5");
-        assert_eq!(read_selection(&dir), "5");
+        assert_eq!(id2, "8");
+        assert_eq!(read_selection(&dir), "8");
 
         // Lỗi: tên rỗng, tên quá dài, bytes rác, ảnh quá 8MB.
         assert!(add_theme_from_bytes(&dir, "   ", &png).is_err());
@@ -1226,14 +1229,14 @@ mod tests {
         ]);
         match run_add_theme(&ctx).await {
             CmdReply::Attachment { text, file } => {
-                assert_eq!(text, "✅ Đã thêm Biển đêm làm nền #4.");
+                assert_eq!(text, "✅ Đã thêm Biển đêm làm nền #7.");
                 assert!(file.exists());
                 let _ = std::fs::remove_file(&file);
             }
             other => panic!("qua link phải trả Attachment gallery"),
         }
-        assert_eq!(read_selection(&dir), "4");
-        assert!(dir.join("custom-4.jpg").is_file());
+        assert_eq!(read_selection(&dir), "7");
+        assert!(dir.join("custom-7.jpg").is_file());
 
         // Đường reply vào ảnh (quote.image).
         let url2 = serve_once(png);
@@ -1245,13 +1248,13 @@ mod tests {
         let ctx = ctx_for_test_with_fields(vec!["theme".into(), "Núi".into()], fields);
         match run_add_theme(&ctx).await {
             CmdReply::Attachment { text, file } => {
-                assert_eq!(text, "✅ Đã thêm Núi làm nền #5.");
+                assert_eq!(text, "✅ Đã thêm Núi làm nền #8.");
                 let _ = std::fs::remove_file(&file);
             }
             other => panic!("qua reply phải trả Attachment gallery"),
         }
-        assert_eq!(read_selection(&dir), "5");
-        assert!(dir.join("custom-5.jpg").is_file());
+        assert_eq!(read_selection(&dir), "8");
+        assert!(dir.join("custom-8.jpg").is_file());
 
         std::env::remove_var("THEME_DIR");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1265,8 +1268,8 @@ mod tests {
         let png = gallery_png_bytes().await;
         add_theme_from_bytes(&dir, "Biển đêm", &png).expect("thêm theme");
         // Xóa file ảnh: theme tự thêm không có URL nên không tải lại được.
-        std::fs::remove_file(dir.join("custom-4.jpg")).unwrap();
-        let err = download_background("4", &dir).await.unwrap_err();
+        std::fs::remove_file(dir.join("custom-7.jpg")).unwrap();
+        let err = download_background("7", &dir).await.unwrap_err();
         assert!(err.contains("không tải lại được"), "got: {err}");
         std::env::remove_var("THEME_DIR");
         let _ = std::fs::remove_dir_all(&dir);

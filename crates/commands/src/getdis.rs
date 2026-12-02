@@ -57,6 +57,16 @@ pub fn elwey_frame_url_elwey(hash: &str) -> String {
     format!("{ELWEY_IMG_BASE}/a_{hash}.png")
 }
 
+/// Mẫu tên file CHUẨN của khung /stk: `{id}_a_{hash}.png`
+/// (id = thứ tự khung, hash = định danh Discord 32 ký tự hex).
+/// Khung tĩnh 1–10, khung Premium 201–220 và file trong repo
+/// Discord-decor đều theo mẫu này; khung /get dis cũ lưu
+/// `a_{hash}.png` (thiếu id) được `merge_stk_overlay_frames` +
+/// migration lúc load đổi lại về mẫu này.
+pub fn stk_overlay_file_name(id: u32, hash: &str) -> String {
+    format!("{id}_a_{hash}.png")
+}
+
 /// Giải mã thực thể HTML thường gặp trong tên/collection elwey
 /// (`&#39;`, `&amp;`, `&quot;`, `&lt;`, `&gt;`, `&#x27;`, `&#NNN;`,
 /// `&#xHH;`, `&nbsp;`). Ký tự lạ không nhận ra thì giữ nguyên.
@@ -398,6 +408,18 @@ mod tests {
         assert_eq!(
             elwey_frame_url_elwey("e81e1e612b7f8e117aab78bd93a7b13f"),
             "https://elwey.fr/assets/collectibles/avatar_decorations/a_e81e1e612b7f8e117aab78bd93a7b13f.png"
+        );
+    }
+
+    #[test]
+    fn stk_overlay_file_name_theo_mau_id_a_hash() {
+        assert_eq!(
+            stk_overlay_file_name(201, "e81e1e612b7f8e117aab78bd93a7b13f"),
+            "201_a_e81e1e612b7f8e117aab78bd93a7b13f.png"
+        );
+        assert_eq!(
+            stk_overlay_file_name(220, "fff53c484a7da03e67af8ea73b777654"),
+            "220_a_fff53c484a7da03e67af8ea73b777654.png"
         );
     }
 }

@@ -594,6 +594,7 @@ fn resolve_alias(cmd: &str) -> &str {
         "up" | "capnhat" => "update",
         "vdgai" => "vdgirl",
         "wel" => "welcome",
+        "vẽ" => "ve",
         "xemtrộm" => "xemtrom",
         "tựhủy" => "tuhuy",
         _ => cmd,
@@ -622,7 +623,8 @@ fn format_plays_short(plays: i64) -> String {
 /// Cooldown từng lệnh (giây) theo JS `command.config.cooldowns` —
 /// tra từ `plugins/commands/*.js` (bản JS cuối, commit c3e94d38^):
 /// status 8, stats/topchat/lyric/noi/spam/spamsticker/scl 5, card 5,
-/// ask 5 (lệnh mới — gọi API AI, không cho spam), jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
+/// ask 5 (lệnh mới — gọi API AI, không cho spam), ve 5 (lệnh mới —
+/// gọi API tạo ảnh, không cho spam), jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
 /// autosend/cmd/girl/hon/id/reloadconfig/restart/theme/vdgirl/welcome/style
 /// 2, bot + 22 toggle anti 1, getvd/getvoice/infofb/tiktok 10,
 /// update 30, menu/caro/noitu/sam/tlmn/stk 0.
@@ -634,7 +636,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
     match cmd {
         "status" => 8,
         "stats" | "topchat" | "lyric" | "noi" | "spam" | "spamsticker" | "scl"
-        | "music" | "nhac" | "card" | "ask" => 5,
+        | "music" | "nhac" | "card" | "ask" | "ve" => 5,
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
@@ -2369,6 +2371,51 @@ impl Router {
                     }
                 }
             }
+            "ve" => {
+                // /vẽ — vẽ tranh theo mô tả bằng AI (OpenAI Images,
+                // dall-e-3 — xem commands::ve). Role 0: mọi người trong
+                // nhóm đã bật bot đều dùng được. Tạo ảnh thường mất
+                // 10–60s+, vượt COMMAND_TIMEOUT 25s của đường lệnh nên
+                // chạy task nền như pick nhạc (run_scl_pick): kiểm tra
+                // nhanh (thiếu mô tả/thiếu key) trả đồng bộ, còn lại
+                // spawn task riêng rồi trả Reply::None ngay — task tự
+                // gửi thẻ Canvas + câu lỗi qua bot khi xong, kèm tag
+                // người gọi như listen.rs vẫn làm ở đường đồng bộ.
+                // Reaction ⏳ trên tin lệnh lúc chờ, ✅/❌ khi xong
+                // (mẫu /stk). Tên người gọi lấy trước khi spawn
+                // (cache-first, tối đa 800ms khi chưa cache) để task
+                // nền gắn tag được.
+                if let Some(text) = commands::ve::ve_precheck(&cfg.ai, &args) {
+                    return Reply::Text(text);
+                }
+                let Some(bot) = self.bot.lock().await.clone() else {
+                    return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
+                };
+                let caller_name = self.requester_name(uid_from).await;
+                let http = self.http.clone();
+                let ai = cfg.ai.clone();
+                let thread_id_owned = thread_id.to_string();
+                let uid_owned = uid_from.to_string();
+                let args_owned = args.clone();
+                let msg_id_owned = ctx.msg_id.clone();
+                let cli_msg_id_owned = ctx.cli_msg_id.clone();
+                tokio::spawn(async move {
+                    Self::run_ve(
+                        bot,
+                        http,
+                        ai,
+                        thread_id_owned,
+                        is_group,
+                        uid_owned,
+                        caller_name,
+                        args_owned,
+                        msg_id_owned,
+                        cli_msg_id_owned,
+                    )
+                    .await;
+                });
+                Reply::None
+            }
             "mybank" => {
                 // /mybank — thẻ QR ngân hàng (nền theo mẫu + QR BIDV ghép
                 // lên bảng trắng, thông tin NH/chủ TK/STK decode từ QR
@@ -2963,13 +3010,19 @@ impl Router {
                 // process.send). Rust không có IPC tới giám sát nên chỉ
                 // kiểm tra được biến môi trường; file update-request.json
                 // là kênh thật để giám sát đọc (xem apply_admin_step).
+                // Không có supervisor cũng KHÔNG còn bị từ chối: update_start
+                // trả bước trực tiếp — router spawn updater tách riêng
+                // (john-tran --jt-self-update) rồi thoát code 0.
                 let supervisor_managed = std::env::var("UPDATE_SUPERVISOR").or_else(|_| std::env::var("JT_UPDATE_SUPERVISOR"))
                     .map(|v| v == "1")
                     .unwrap_or(false)
                     || std::env::var("PANEL_CHILD").or_else(|_| std::env::var("JT_PANEL_CHILD"))
                         .map(|v| v == "1")
                         .unwrap_or(false);
-                let git_dir_exists = std::path::Path::new(".git").exists();
+                // `.git` phải xét theo repo_dir() (JT_REPO_DIR rồi cwd),
+                // không chỉ cwd — bot có thể chạy từ thư mục khác repo.
+                let git_dir_exists = repo_dir().join(".git").exists()
+                    || std::path::Path::new(".git").exists();
                 let step = commands::admin::update_start(
                     already,
                     supervisor_managed,
@@ -3730,6 +3783,92 @@ impl Router {
             started.elapsed().as_millis()
         );
         Self::send_scl_reply(&bot, &thread_id, is_group, reply).await;
+    }
+
+    /// Chạy /ve trong task nền (spawn từ arm `"ve"`): tạo ảnh qua
+    /// OpenAI Images rồi tải bytes về → ghi file tạm → vẽ thẻ Canvas
+    /// `media-card` → tự gửi qua bot kèm tag người gọi. Không trả Reply
+    /// về cho dispatcher nữa — dispatcher đã trả `Reply::None` ngay lúc
+    /// spawn nên không bị `COMMAND_TIMEOUT` 25s drop giữa chừng (tạo
+    /// ảnh hợp lệ có thể mất 10–60s+). Tiến trình hiện bằng reaction
+    /// đồng hồ ⏳ trên tin lệnh lúc chờ, ✅ khi gửi xong thẻ, ❌ khi lỗi
+    /// (mẫu /stk — best-effort, không có msg id thì thôi).
+    async fn run_ve(
+        bot: Arc<ZaloBot>,
+        http: reqwest::Client,
+        ai: config::AiConfig,
+        thread_id: String,
+        is_group: bool,
+        uid_from: String,
+        caller_name: String,
+        args: Vec<String>,
+        msg_id: Option<String>,
+        cli_msg_id: Option<String>,
+    ) {
+        let started = Instant::now();
+        if let (Some(mid), Some(cid)) = (msg_id.as_deref(), cli_msg_id.as_deref()) {
+            let _ = bot
+                .add_reaction("⏳", mid, cid, &thread_id, is_group)
+                .await;
+        }
+        let outcome = commands::ve::ve_run(&http, &ai, &args).await;
+        let (reply, ok) = match outcome {
+            commands::ve::VeOutcome::Text(t) => (Reply::Text(t), false),
+            commands::ve::VeOutcome::Image {
+                bytes,
+                prompt,
+                model,
+            } => {
+                // Ghi ảnh gốc ra file tạm (đuôi theo magic bytes) để
+                // renderer Canvas đọc — renderer chỉ đọc file local.
+                let ext = commands::ve::image_ext_from_magic(&bytes).unwrap_or("png");
+                let millis = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let src_path =
+                    std::env::temp_dir().join(format!("ve-{thread_id}-{millis}.{ext}"));
+                let src_ok = tokio::fs::write(&src_path, &bytes).await.is_ok();
+                if !src_ok {
+                    (
+                        Reply::Text(
+                            "❌ Không lưu được ảnh đã vẽ để tạo thẻ, thử lại sau.".to_string(),
+                        ),
+                        false,
+                    )
+                } else {
+                    let spec = commands::ve::ve_card_spec(
+                        &prompt,
+                        &model,
+                        &src_path.to_string_lossy(),
+                    );
+                    let caption = format!("🎨 Đã vẽ xong — {model}");
+                    let rendered = render_card_with_caption(
+                        &spec,
+                        caption,
+                        "Không thể tạo thẻ vẽ tranh.".to_string(),
+                    )
+                    .await;
+                    // Ảnh gốc không còn cần sau khi render xong.
+                    schedule_cleanup(src_path);
+                    // Render lỗi thì helper trả Text fallback → ❌.
+                    let ok = !matches!(rendered, Reply::Text(_));
+                    (rendered, ok)
+                }
+            }
+        };
+        let reply = Self::tag_scl_reply(reply, &uid_from, &caller_name);
+        Self::send_scl_reply(&bot, &thread_id, is_group, reply).await;
+        println!(
+            "[ve] nhóm {thread_id} xong sau {}ms",
+            started.elapsed().as_millis()
+        );
+        if let (Some(mid), Some(cid)) = (msg_id.as_deref(), cli_msg_id.as_deref()) {
+            let icon = if ok { "✅" } else { "❌" };
+            let _ = bot
+                .add_reaction(icon, mid, cid, &thread_id, is_group)
+                .await;
+        }
     }
 
     /// Reaction tiến trình trên tin ACK (best-effort, lỗi thì thôi):
@@ -5888,6 +6027,10 @@ impl Router {
                 hash: hash.clone(),
                 name: ef.name.clone(),
                 vi: ef.name.clone(),
+                // Tên file tạm theo hash (lúc tải chưa biết id);
+                // merge_stk_overlay_frames đổi lại thành
+                // `{id}_a_{hash}.png` khi gán id (xem mẫu
+                // getdis::stk_overlay_file_name).
                 file: format!("a_{hash}.png"),
                 icon: cat_icon,
                 url: commands::getdis::elwey_frame_url_cdn(hash),
@@ -5977,7 +6120,7 @@ impl Router {
     }
 
     /// Ghép khung Discord vào ảnh/sticker được reply (hoặc avatar người
-    /// gửi) rồi upload & gửi custom sticker WebP lên Zalo (/stk dis <1-200>).
+    /// gửi) rồi upload & gửi custom sticker WebP lên Zalo (/stk dis <1-220>).
     ///
     /// Viết lại GỌN theo code Python gốc của user (`handle_stk_dis` +
     /// `process_discord_decor`): reaction ⏳ ngay → lấy URL media từ
@@ -6027,10 +6170,10 @@ impl Router {
             }
         }
         let Some(source_url) = source_url else {
-            return Reply::Text(
-                "⚠️ Không tìm thấy ảnh hoặc sticker trong tin nhắn được reply!\n👉 Hãy Reply vào ảnh/sticker của bạn rồi gõ: /stk dis <1-200>."
-                    .to_string(),
-            );
+            return Reply::Text(format!(
+                "⚠️ Không tìm thấy ảnh hoặc sticker trong tin nhắn được reply!\n👉 Hãy Reply vào ảnh/sticker của bạn rồi gõ: /stk dis <1-{}>.",
+                commands::autocmds::stk_total_frames()
+            ));
         };
 
         // Tải ảnh gốc + khung SONG SONG (timeout 10s như Python).
@@ -6655,7 +6798,7 @@ impl Router {
         })
     }
 
-    /// Gửi bảng mục khung Discord: thẻ Canvas Aurora (lưới 3 cột, 10
+    /// Gửi bảng mục khung Discord: thẻ Canvas Aurora (lưới 3 cột, 11
     /// mục thật) + text đúng mẫu user chốt 2026-11-27 ~09:18 (kèm
     /// @mention người gọi). Thay ảnh menu.jpg cũ.
     async fn send_stk_category_table(
@@ -7859,6 +8002,33 @@ async fn send_autosend_gif(
                     }
                 }
             }
+            AdminStep::RequestDirectUpdateThenExit { ack_text, code } => {
+                // Đường chạy trực tiếp (không supervisor): ghi request
+                // như đường supervisor (để updater đọc botName/threadId),
+                // spawn updater tách riêng RỒI mới hẹn thoát code 0.
+                // Spawn lỗi thì KHÔNG thoát — bot vẫn chạy, user gõ lại
+                // được; xóa request vừa ghi để không còn file chờ.
+                match write_update_request(&cfg.name_bot, thread_id, is_group) {
+                    Ok(()) => match spawn_detached_self_updater(&repo_dir()) {
+                        Ok(()) => {
+                            *self.update_requested.lock().await = true;
+                            schedule_exit(code);
+                            Reply::Text(ack_text)
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(
+                                repo_dir().join("data").join("update-request.json"),
+                            );
+                            Reply::Text(
+                                commands::admin::update_direct_spawn_error_text(&e),
+                            )
+                        }
+                    },
+                    Err(e) => {
+                        Reply::Text(commands::admin::update_write_error_text(&e))
+                    }
+                }
+            }
             // ── /events: cờ sự kiện + danh sách host guard ──
             AdminStep::SetEventFlagThenReply {
                 thread_id: tid,
@@ -8363,7 +8533,8 @@ async fn send_autosend_gif(
 fn _dedup_hint(_: &HashSet<String>) {}
 
 /// Hẹn thoát process sau 1.5s — đủ để listen.rs gửi reply trước.
-/// Dùng cho restart (exit 2) và update (exit 3).
+/// Dùng cho restart (exit 2), update qua supervisor (exit 3) và
+/// update trực tiếp (exit 0, updater tách riêng chạy lại bot).
 /// Chỉ hẹn 1 lần: gõ /restart 2 lần không tạo 2 timer chồng nhau.
 static EXIT_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
@@ -8375,6 +8546,61 @@ fn schedule_exit(code: i32) {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         std::process::exit(code);
     });
+}
+
+/// Tham số dòng lệnh để spawn updater tách riêng cho /update trực tiếp:
+/// `[binary bot hiện tại, --jt-self-update, <repo_dir tuyệt đối>, --,
+/// <argv gốc của bot>]`. Tách riêng thành hàm thuần để test được mà
+/// không spawn thật; argv gốc được truyền tiếp để updater exec lại bot
+/// mới với đúng tham số cũ (thường là rỗng — bot đọc config qua env).
+pub fn self_updater_argv(repo_dir: &std::path::Path) -> Result<(PathBuf, Vec<String>), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("không lấy được đường dẫn binary bot: {e}"))?;
+    let mut args = vec![
+        commands::admin::SELF_UPDATE_ARG.to_string(),
+        repo_dir.to_string_lossy().into_owned(),
+        "--".to_string(),
+    ];
+    args.extend(std::env::args().skip(1));
+    Ok((exe, args))
+}
+
+/// Spawn updater tách riêng cho /update khi chạy trực tiếp (không có
+/// tiến trình giám sát). Updater là chính binary bot chạy với cờ
+/// `--jt-self-update`: nó vào process group mới nên không nhận tín hiệu
+/// terminal (Ctrl-C) của nhóm bot cũ và sống sau khi bot thoát, tự
+/// git pull + cargo build --release + chạy lại binary mới, rồi ghi kết
+/// quả vào data/update-result.json để bot mới báo về nhóm khi khởi
+/// động (cùng file/kênh với đường supervisor).
+///
+/// stdin = null; stdout/stderr GIỮ NGUYÊN (inherit) để log của bot mới
+/// vẫn hiện trên terminal của user sau khi bot cũ thoát. Hàm chỉ spawn
+/// rồi trả ngay — bot hẹn thoát sau 1.5s (schedule_exit) để ack kịp gửi.
+/// Dùng `process_group(0)` của std (setpgid) thay vì setsid để không
+/// cần thêm dep libc (đổi Cargo.lock) và chạy được cả trên macOS
+/// (không có lệnh `setsid`).
+#[cfg(unix)]
+pub fn spawn_detached_self_updater(repo_dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let (exe, args) = self_updater_argv(repo_dir)?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        // Process group mới (pgid = pid của updater): tách khỏi nhóm
+        // của bot — Ctrl-C / thoát của bot không giết updater.
+        .process_group(0);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("không spawn được updater {exe:?}: {e}"))
+}
+
+/// Tự cập nhật khi chạy trực tiếp chỉ hỗ trợ Unix (macOS/Linux) vì
+/// cần setsid để updater sống sau khi bot thoát.
+#[cfg(not(unix))]
+pub fn spawn_detached_self_updater(_repo_dir: &std::path::Path) -> Result<(), String> {
+    Err("tự cập nhật khi chạy trực tiếp chỉ hỗ trợ macOS/Linux".to_string())
 }
 
 /// Vẽ thẻ Canvas từ spec; lỗi ở bất kỳ bước nào thì gửi text dự phòng
@@ -8946,9 +9172,9 @@ fn render_music_page(p: &Pending) -> String {
 /// 10 nhóm menu + số lệnh mỗi nhóm — đếm từ `collect_menu_groups`
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
-/// `c3e94d38^`), SPECIAL 12 (có /doatxa + /giảadmin + /kickảo + /giagiaitan), BOT 8 (có /style + /add),
+/// `c3e94d38^`), SPECIAL 13 (có /vẽ + /doatxa + /giảadmin + /kickảo + /giagiaitan), BOT 8 (có /style + /add),
 /// TOOLS 7 (có /xemtrom + /tuhuy),
-/// tổng 81 = 82 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// tổng 82 = 83 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -9715,7 +9941,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_81_lenh_dung_thu_tu() {
+    fn menu_groups_du_82_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -9728,7 +9954,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 81);
+        assert_eq!(total, 82);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -9742,13 +9968,13 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 12
-        // (có /doatxa + /giảadmin + /kickảo + /giagiaitan), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 13
+        // (có /vẽ + /doatxa + /giảadmin + /kickảo + /giagiaitan), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
         assert_eq!(by_slug("tools"), 7);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
-        assert_eq!(by_slug("hidden"), 12);
+        assert_eq!(by_slug("hidden"), 13);
         assert_eq!(by_slug("public"), 10);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(
@@ -10139,6 +10365,8 @@ mod tests {
         assert_eq!(resolve_alias("tienlen"), "tlmn");
         assert_eq!(resolve_alias("tienlenmiennam"), "tlmn");
         assert_eq!(resolve_alias("vdgai"), "vdgirl");
+        assert_eq!(resolve_alias("ve"), "ve");
+        assert_eq!(resolve_alias("vẽ"), "ve");
         // Lệnh không có alias thì giữ nguyên.
         assert_eq!(resolve_alias("tiktok"), "tiktok");
         assert_eq!(resolve_alias("status"), "status");
@@ -10263,6 +10491,14 @@ mod tests {
     fn ask_cooldown_5_giay() {
         // /ask gọi API AI nên cooldown 5s (như lyric/noi), chống spam.
         assert_eq!(command_cooldown_secs("ask"), 5);
+    }
+
+    #[test]
+    fn ve_cooldown_5_giay() {
+        // /ve gọi API tạo ảnh nên cooldown 5s như /ask, chống spam.
+        assert_eq!(command_cooldown_secs("ve"), 5);
+        // Alias "vẽ" đã resolve về "ve" trước khi tới bảng cooldown.
+        assert_eq!(command_cooldown_secs("vẽ"), 0);
     }
 
     #[test]
@@ -11675,6 +11911,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// /update trực tiếp: argv spawn updater là chính binary bot + cờ
+    /// --jt-self-update + repo_dir tuyệt đối + "--" rồi mới tới argv
+    /// gốc của bot (để updater exec lại bot mới với đúng tham số cũ).
+    #[test]
+    fn self_updater_argv_dung_co_va_repo_dir() {
+        let repo = std::path::Path::new("/tmp/jt-repo-fake");
+        let (exe, args) = self_updater_argv(repo).unwrap();
+        assert_eq!(exe, std::env::current_exe().unwrap());
+        assert_eq!(args[0], commands::admin::SELF_UPDATE_ARG);
+        assert_eq!(args[1], "/tmp/jt-repo-fake");
+        assert_eq!(args[2], "--");
+    }
+
     /// Mục 4: object chuẩn hóa của worker (`threadType`/`timestampMs`)
     /// đưa thẳng vào `get_recent_messages` thì bị loại hết (nó chỉ đọc
     /// key `type`/`timestamp`) — đường đổi qua shared client phải ra
@@ -12053,9 +12302,9 @@ mod tests {
                 mentions,
             } => {
                 assert!(text.starts_with(
-                    "@u1 ✨ BẢNG MỤC KHUNG AVATAR DISCORD (200 KHUNG) ✨"
+                    "@u1 ✨ BẢNG MỤC KHUNG AVATAR DISCORD (220 KHUNG) ✨"
                 ));
-                assert!(text.contains("stk dis muc <1-10>"));
+                assert!(text.contains("stk dis muc <1-11>"));
                 assert!(text.contains("stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)"));
                 assert!(text.contains("stk dis <số_khung> (Ví dụ: stk dis 1)"));
                 assert!(!text.contains("708") && !text.contains("1-36"));
