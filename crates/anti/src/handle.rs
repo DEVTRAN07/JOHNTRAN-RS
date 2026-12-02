@@ -76,6 +76,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::recall_log::RecalledMessage;
 use crate::toggle::BotRole;
 
 // ---------------------------------------------------------------------------
@@ -1430,6 +1431,11 @@ pub enum AntiAction {
         file_url: String,
         file_name_hint: String,
     },
+    /// Ghi tin đã thu hồi vào lịch sử nhóm (để `/antirecall xem` đọc lại)
+    /// — router/listen thực thi bằng `Router::record_recall`, không gửi
+    /// gì về nhóm. `undo_flow` đẩy action này ĐẦU danh sách để lịch sử
+    /// được ghi ngay cả khi bước gửi khôi phục sau đó lỗi mạng.
+    RecordRecall { msg: RecalledMessage },
 }
 
 /// Kết quả thực thi các lệnh xóa — router điền sau khi chạy xong các
@@ -2529,6 +2535,14 @@ impl<'a> Plan<'a> {
                 };
                 let title = v_str(&content, "title").unwrap_or("");
                 let text = format_undo_message(&self.user_name, time_send, time_undo, title);
+                // Như video/sticker/voice: gửi text giải thích TRƯỚC rồi
+                // mới gửi file — trước đây chỉ đẩy SendRestoreFile mà
+                // executor lại bỏ qua `text` của nó, nên nhóm thấy file
+                // hiện lại mà không biết ai thu hồi/lúc nào.
+                actions.push(AntiAction::SendRestoreText {
+                    thread_id: self.thread_id.clone(),
+                    text: text.clone(),
+                });
                 actions.push(AntiAction::SendRestoreFile {
                     thread_id: self.thread_id.clone(),
                     text,
@@ -2564,6 +2578,12 @@ impl<'a> Plan<'a> {
         }
         if actions.is_empty() {
             return self.ignore("undo-khong-co-noi-dung");
+        }
+        // Ghi lịch sử thu hồi TRƯỚC các bước gửi khôi phục: chỉ tới được
+        // đây khi anti thật sự khôi phục (các nhánh Ignore ở trên đã
+        // return), và bản ghi không phụ thuộc việc gửi sau đó có lỗi không.
+        if let Some(msg) = RecalledMessage::from_cached(cached, self.now_ms) {
+            actions.insert(0, AntiAction::RecordRecall { msg });
         }
         self.actions(actions)
     }
@@ -3285,6 +3305,68 @@ mod tests {
             a,
             AntiAction::SendRestorePhoto { image_url, .. } if image_url == "https://example.com/a.jpg"
         )));
+    }
+
+    #[test]
+    fn anti_undo_ghi_lich_su_thu_hoi_dau_danh_sach() {
+        let mut h = Harness::new();
+        h.flags.anti_undo = true;
+        let cached = json!({"threadId": "G1", "uidFrom": "U1", "dName": "An", "msgType": "webchat", "cliMsgId": "c9", "content": "hello world", "timestamp": 1700000000000i64});
+        let out = h.plan_cached(AntiEventType::Undo, &ev_undo(), Some(&cached));
+        let actions = actions_of(&out).expect("phai khoi phuc tin da thu hoi");
+        // RecordRecall phải đứng ĐẦU để lịch sử được ghi trước khi gửi khôi phục.
+        let first = actions.first().expect("phai co action");
+        let msg = match first {
+            AntiAction::RecordRecall { msg } => msg,
+            other => panic!("action dau phai la RecordRecall, got {other:?}"),
+        };
+        assert_eq!(msg.cli_msg_id, "c9");
+        assert_eq!(msg.uid_from, "U1");
+        assert_eq!(msg.sender_name, "An");
+        assert_eq!(msg.text, "hello world");
+        assert_eq!(msg.recalled_ms, h.now_ms);
+        // Vẫn có text khôi phục sau đó.
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, AntiAction::SendRestoreText { .. })));
+    }
+
+    #[test]
+    fn anti_undo_khong_cli_thi_khong_ghi_lich_su_mu() {
+        let mut h = Harness::new();
+        h.flags.anti_undo = true;
+        // cached_text() không có cliMsgId → khôi phục vẫn chạy nhưng
+        // không ghi lịch sử (không có id để dedupe/tra cứu).
+        let cached = cached_text();
+        let out = h.plan_cached(AntiEventType::Undo, &ev_undo(), Some(&cached));
+        let actions = actions_of(&out).expect("phai khoi phuc tin da thu hoi");
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, AntiAction::RecordRecall { .. })));
+    }
+
+    #[test]
+    fn anti_undo_khoi_phuc_file_kem_text_giai_thich() {
+        let mut h = Harness::new();
+        h.flags.anti_undo = true;
+        let cached = json!({"threadId": "G1", "uidFrom": "U1", "dName": "An", "msgType": "share.file", "content": {"cliMsgId": "f1", "title": "tai-lieu.pdf", "href": "https://example.com/f.pdf"}, "timestamp": 1700000000000i64});
+        let out = h.plan_cached(AntiEventType::Undo, &ev_undo(), Some(&cached));
+        let actions = actions_of(&out).expect("phai khoi phuc file");
+        // Text giải thích đứng TRƯỚC file (như video/sticker/voice).
+        let text_pos = actions
+            .iter()
+            .position(|a| matches!(a, AntiAction::SendRestoreText { .. }))
+            .expect("file khoi phuc phai kem text giai thich");
+        let file_pos = actions
+            .iter()
+            .position(|a| matches!(a, AntiAction::SendRestoreFile { .. }))
+            .expect("phai co SendRestoreFile");
+        assert!(text_pos < file_pos, "text giai thich phai gui truoc file");
+        // RecordRecall vẫn đứng đầu.
+        assert!(matches!(
+            actions.first(),
+            Some(AntiAction::RecordRecall { .. })
+        ));
     }
 
     #[test]

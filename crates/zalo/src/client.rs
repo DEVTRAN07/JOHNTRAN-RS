@@ -1156,6 +1156,77 @@ impl ZaloBot {
         Ok((resp.msg_id, resp.cli_msg_id))
     }
 
+    /// Giống `send_attachment_with_caption_track` nhưng gửi kèm TTL
+    /// native của Zalo (`ttl_ms`, MILLISECONDS — zca-js
+    /// `MessageContent.ttl` "Time-to-live for ephemeral messages";
+    /// upstream `SendMessageOptions.ttl` → param `"ttl"` của
+    /// `/api/group/sendmsg` và `photo_original/send` qua
+    /// `send_uploaded_attachments`): Zalo tự render đồng hồ đếm ngược
+    /// + viền nứt trên khung chat ("Tin nhắn tự xóa") và tự xóa tin
+    /// sau `ttl_ms`. Chỉ /tựhủy dùng (qua `Reply::AttachmentTtl`);
+    /// mọi lệnh khác vẫn dùng bản `ttl: None` (→ 0) như cũ.
+    /// `ttl_ms` ≤ 0 thì gửi như bản thường (ttl 0) — caller (/tựhủy)
+    /// luôn truyền 5_000–300_000.
+    pub async fn send_attachment_with_caption_ttl_track(
+        &self,
+        thread_id: &str,
+        file: &str,
+        caption: &str,
+        mentions: &[SendMention],
+        is_group: bool,
+        group_name: Option<&str>,
+        ttl_ms: i64,
+    ) -> Result<(i64, i64), String> {
+        let opts = SendMessageOptions {
+            message: caption.to_string(),
+            thread_id: thread_id.to_string(),
+            thread_type: thread_type(is_group),
+            mention_info: if mentions.is_empty() {
+                None
+            } else {
+                Some(mention_info_value(mentions))
+            },
+            quote_msg_id: None,
+            quote_owner_id: None,
+            quote_cli_id: None,
+            quote_type: None,
+            quote_ts: None,
+            quote_data: None,
+            quote_ttl: None,
+            attachments: Some(vec![AttachmentSource::Path(file.to_string())]),
+            text_properties: None,
+            urgency: None,
+            meta_data: None,
+            ttl: if ttl_ms > 0 { Some(ttl_ms) } else { None },
+            visibility: None,
+        };
+        let send_started = std::time::Instant::now();
+        let resp = self
+            .api
+            .send_message_options(opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        let file_kb = std::fs::metadata(file).map(|m| m.len() / 1024).unwrap_or(0);
+        let time_hms = Self::vn_hms_now();
+        let cap = Self::snippet_200(caption);
+        let cap_part = if cap.is_empty() {
+            String::new()
+        } else {
+            format!(" caption=\"{cap}\"")
+        };
+        match group_name.filter(|g| !g.is_empty() && *g != thread_id) {
+            Some(name) => println!(
+                "[send-attach] ms={} file_kb={file_kb} is_group={is_group} nhom=\"{name}\" ({thread_id}) time={time_hms} ttl_ms={ttl_ms}{cap_part}",
+                send_started.elapsed().as_millis()
+            ),
+            None => println!(
+                "[send-attach] ms={} file_kb={file_kb} is_group={is_group} nhom={thread_id} time={time_hms} ttl_ms={ttl_ms}{cap_part}",
+                send_started.elapsed().as_millis()
+            ),
+        }
+        Ok((resp.msg_id, resp.cli_msg_id))
+    }
+
     pub async fn get_group_info(
         &self,
         group_ids: Vec<String>,

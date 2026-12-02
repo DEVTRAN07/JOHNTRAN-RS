@@ -422,6 +422,21 @@ impl MessageCacheClient {
         Ok(messages.iter().filter_map(parse_cached_message).collect())
     }
 
+    /// Lấy NGUYÊN VẸN 1 tin đã upsert theo key
+    /// (`<thread_id>:<cliMsgId|msgId>`, op `get`). Trả `None` khi key
+    /// chưa có (kể cả key rỗng — worker trả `found=false`, không lỗi).
+    /// Dùng cho antirecall: `RecentMap` miss thì tra worker để vẫn khôi
+    /// phục được tin cũ (query chỉ trả metadata, không đủ nội dung).
+    pub fn get(&mut self, key: &str) -> Result<Option<Value>, CacheClientError> {
+        let payload = json!({"op": "get", "key": key});
+        let response = self.call("get", payload)?;
+        if response.get("found").and_then(Value::as_bool) == Some(true) {
+            Ok(response.get("value").cloned())
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Ghi snapshot ra đĩa (op `flush`).
     pub fn flush(&mut self) -> Result<FlushInfo, CacheClientError> {
         let response = self.call("flush", json!({"op": "flush"}))?;
@@ -749,6 +764,24 @@ mod tests {
 
         client.shutdown();
         assert!(!client.is_running());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn client_get_tra_nguyen_ven_tin_da_upsert() {
+        let dir = test_dir("get");
+        let file = dir.join("cache.json");
+        let mut client = MessageCacheClient::new(worker_bin(), file.clone());
+        client.spawn().expect("spawn worker phải thành công");
+        let now = now_ms();
+        let raw = nested_msg("c1", "m1", "u1", "tA", now - 1_000);
+        client.upsert_one("tA:c1", raw.clone()).unwrap();
+        // get trả đúng Value đã upsert (đủ data/content cho antirecall),
+        // khác query chỉ trả metadata.
+        assert_eq!(client.get("tA:c1").unwrap(), Some(raw));
+        assert_eq!(client.get("tA:khong-co").unwrap(), None);
+        assert_eq!(client.get("").unwrap(), None);
+        client.shutdown();
         let _ = fs::remove_dir_all(dir);
     }
 

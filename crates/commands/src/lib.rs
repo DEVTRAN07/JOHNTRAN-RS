@@ -1,4 +1,4 @@
-//! commands — thư viện handler Rust in-process và metadata cho 74 lệnh.
+//! commands — thư viện handler Rust in-process và metadata cho 76 lệnh.
 //!
 //! Các module bên dưới chứa logic theo nhóm (media, music, game, admin,
 //! anti, hệ thống và tiện ích). Router dựng CmdCtx từ event Zalo, gọi
@@ -17,6 +17,7 @@ pub mod addword;
 pub mod ask;
 pub mod autocmds;
 pub mod autodown_event;
+pub mod bithuat;
 pub mod daily_log;
 pub mod dict;
 pub mod doatxa;
@@ -707,6 +708,22 @@ pub enum CmdReply {
         text: String,
         file: std::path::PathBuf,
         recall_secs: u64,
+    },
+    /// File ảnh kèm caption, gửi kèm TTL native của Zalo (`ttl_ms`,
+    /// MILLISECONDS — zca-js `MessageContent.ttl`, upstream
+    /// `SendMessageOptions.ttl` → param `"ttl"` của
+    /// `/api/group/sendmsg` và `photo_original/send`): Zalo tự render
+    /// đồng hồ đếm ngược + viền nứt trên khung chat của chính tin nhắn
+    /// ("Tin nhắn tự xóa") và tự xóa tin sau `ttl_ms`. /tựhủy dùng
+    /// variant này thay cho `AttachmentRecall` (undo bằng tay).
+    /// Router chuyển sang `Reply::AttachmentTtl` (listen.rs gửi qua
+    /// `ZaloBot::send_attachment_with_caption_ttl_track`); listen.rs
+    /// vẫn hẹn `undo_message` cùng số giây làm dự phòng nếu server bỏ
+    /// qua ttl (undo lỗi chỉ log debug, xem `schedule_recall_after`).
+    AttachmentTtl {
+        text: String,
+        file: std::path::PathBuf,
+        ttl_ms: i64,
     },
     /// File voice (AAC, chuẩn voice Zalo — JS gửi qua api.sendVoice).
     /// Router chuyển sang Reply: hiện tại router map Voice → Attachment

@@ -722,7 +722,7 @@ pub struct CommandMeta {
     pub usage: &'static str,
 }
 
-/// Toàn bộ 75 lệnh của bot, sắp theo tên (a→z).
+/// Toàn bộ 77 lệnh của bot, sắp theo tên (a→z).
 pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     CommandMeta {
         name: "adc",
@@ -892,8 +892,8 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         version: "1.0.0",
         role: 0,
         category: "Anti",
-        description: "Lưu và khôi phục nội dung tin nhắn khi thành viên thu hồi",
-        usage: "antirecall [on/off]",
+        description: "Lưu và khôi phục nội dung tin nhắn khi thành viên thu hồi; xem lại tin đã thu hồi bằng /antirecall xem [số]",
+        usage: "antirecall [on/off|xem [số]]",
     },
     CommandMeta {
         name: "antisex",
@@ -1373,6 +1373,15 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         usage: "tt [hd|hoso|linhcan|daohieu|diemdanh|on|off|join|out]",
     },
     CommandMeta {
+        name: "tuhuy",
+        aliases: &["tựhủy"],
+        version: "1.0.0",
+        role: 0,
+        category: "Tiện ích",
+        description: "Gửi tin nhắn tự hủy sau N giây (thẻ Canvas)",
+        usage: "tựhủy <giây 5-300> <nội dung>",
+    },
+    CommandMeta {
         name: "update",
         aliases: &["up", "capnhat"],
         version: "1.0.0",
@@ -1398,6 +1407,15 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         category: "Quản lý nhóm",
         description: "Quản lý lời chào thành viên mới bằng Canvas",
         usage: "welcome | welcome on|off | welcome test",
+    },
+    CommandMeta {
+        name: "xemtrom",
+        aliases: &["xemtrộm"],
+        version: "1.0.0",
+        role: 0,
+        category: "Tiện ích",
+        description: "Xem trước nội dung link (tiêu đề, mô tả, ảnh) mà không cần mở link",
+        usage: "xemtrộm <link>",
     },
 ];
 
@@ -2626,8 +2644,8 @@ mod cmd_events_admin_tests {
     // --- registry ---
 
     #[test]
-    fn registry_du_75_lenh_va_tim_dung() {
-        assert_eq!(COMMAND_REGISTRY.len(), 75);
+    fn registry_du_77_lenh_va_tim_dung() {
+        assert_eq!(COMMAND_REGISTRY.len(), 77);
         let names: Vec<&str> = COMMAND_REGISTRY.iter().map(|c| c.name).collect();
         let mut sorted = names.clone();
         sorted.sort();
@@ -2680,6 +2698,15 @@ mod cmd_events_admin_tests {
             find_command("get").unwrap().usage,
             "get dis [số_lượng] | get qr <chữ/link>"
         );
+        // /xemtrom + /tuhuy (batch 4 bí thuật, worker w1): role 0,
+        // category "Tiện ích" → nhóm menu "tools"; alias có dấu vẫn tra
+        // được như "hôn" → "hon".
+        assert_eq!(find_command("xemtrom").unwrap().role, 0);
+        assert_eq!(find_command("xemtrom").unwrap().category, "Tiện ích");
+        assert_eq!(find_command("xemtrộm").unwrap().name, "xemtrom");
+        assert_eq!(find_command("tuhuy").unwrap().role, 0);
+        assert_eq!(find_command("tuhuy").unwrap().category, "Tiện ích");
+        assert_eq!(find_command("tựhủy").unwrap().name, "tuhuy");
     }
 
     #[test]
@@ -2733,6 +2760,15 @@ mod cmd_events_admin_tests {
             menu_group_for_command(find_command("add").unwrap()),
             Some("bot")
         );
+        // /xemtrom + /tuhuy: category "Tiện ích" → fallback tools.
+        assert_eq!(
+            menu_group_for_command(find_command("xemtrom").unwrap()),
+            Some("tools")
+        );
+        assert_eq!(
+            menu_group_for_command(find_command("tuhuy").unwrap()),
+            Some("tools")
+        );
         assert_eq!(
             menu_group_for_command(find_command("caro").unwrap()),
             Some("game")
@@ -2756,11 +2792,11 @@ mod cmd_events_admin_tests {
     }
 
     #[test]
-    fn collect_menu_groups_admin_thay_du_74_lenh() {
-        // 75 lệnh trừ "menu" (menuGroupForCommand trả null) = 74.
+    fn collect_menu_groups_admin_thay_du_76_lenh() {
+        // 77 lệnh trừ "menu" (menuGroupForCommand trả null) = 76.
         let groups = collect_menu_groups(true, false);
         let total: usize = groups.iter().map(|g| g.count).sum();
-        assert_eq!(total, 74);
+        assert_eq!(total, 76);
         let count = |slug: &str| {
             groups
                 .iter()
@@ -2772,7 +2808,7 @@ mod cmd_events_admin_tests {
         assert_eq!(count("public"), 8);
         assert_eq!(count("music"), 2);
         assert_eq!(count("game"), 5);
-        assert_eq!(count("tools"), 5);
+        assert_eq!(count("tools"), 7);
         assert_eq!(count("anti"), 24);
         assert_eq!(count("manager"), 3);
         assert_eq!(count("admin"), 8);
@@ -2782,7 +2818,7 @@ mod cmd_events_admin_tests {
         // Người thường chỉ thấy lệnh role 0.
         let pub_groups = collect_menu_groups(false, false);
         let pub_total: usize = pub_groups.iter().map(|g| g.count).sum();
-        assert!(pub_total < 74);
+        assert!(pub_total < 76);
         assert!(pub_groups.iter().all(|g| g
             .commands
             .iter()
@@ -2795,14 +2831,15 @@ mod cmd_events_admin_tests {
         assert!(text.starts_with("JOHNTRAN · COMMAND CENTER\n"));
         assert!(text.contains("📂 Anti · 24 lệnh · /anti"));
         assert!(text.contains("📂 Bot · 8 lệnh · /bot"));
-        assert!(text.ends_with("Tổng: 74 lệnh"));
+        assert!(text.contains("📂 Tools · 7 lệnh · /tools"));
+        assert!(text.ends_with("Tổng: 76 lệnh"));
     }
 
     #[test]
     fn cmd_folders_text_dung_format_js() {
         let text = cmd_folders_text("/", "JOHNTRAN", "1.0.0", true, false);
         assert!(text.contains("╭━━━〔 JOHNTRAN · TOÀN BỘ LỆNH 〕━━━╮"));
-        assert!(text.contains("│ 11 thư mục · 74 lệnh"));
+        assert!(text.contains("│ 11 thư mục · 76 lệnh"));
         assert!(text.contains("│ 〔🎵 Nhạc · 2〕"));
         assert!(text.contains(
             "│   • /scl <từ khóa | số thứ tự | next> — Tìm và tải nhạc từ SoundCloud"
@@ -2833,7 +2870,7 @@ mod cmd_events_admin_tests {
     fn cmd_step_cac_nhanh() {
         // list / folders / info / help.
         match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "1.0.0", true, false) {
-            AdminStep::Reply(t) => assert!(t.contains("Tổng: 74 lệnh")),
+            AdminStep::Reply(t) => assert!(t.contains("Tổng: 76 lệnh")),
             other => panic!("sai bước: {other:?}"),
         }
         match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "1.0.0", true, false) {

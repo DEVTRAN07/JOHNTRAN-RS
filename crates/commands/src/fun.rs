@@ -2699,6 +2699,9 @@ mod tests {
             CmdReply::AttachmentRecall { .. } => {
                 panic!("mong đợi Text, nhận AttachmentRecall")
             }
+            CmdReply::AttachmentTtl { .. } => {
+                panic!("mong đợi Text, nhận AttachmentTtl")
+            }
             CmdReply::Voice { .. } => panic!("mong đợi Text, nhận Voice"),
         }
     }
@@ -2710,6 +2713,7 @@ mod tests {
             | CmdReply::Attachment { text, .. }
             | CmdReply::AttachmentWithMentions { text, .. }
             | CmdReply::AttachmentRecall { text, .. }
+            | CmdReply::AttachmentTtl { text, .. }
             | CmdReply::Voice { text, .. } => text,
             CmdReply::None => panic!("mong đợi reply có caption, nhận None"),
         }
@@ -2722,6 +2726,7 @@ mod tests {
             CmdReply::Attachment { .. } => "Attachment",
             CmdReply::AttachmentWithMentions { .. } => "AttachmentWithMentions",
             CmdReply::AttachmentRecall { .. } => "AttachmentRecall",
+            CmdReply::AttachmentTtl { .. } => "AttachmentTtl",
             CmdReply::Voice { .. } => "Voice",
             CmdReply::None => "None",
         }
@@ -2733,6 +2738,7 @@ mod tests {
             CmdReply::Attachment { text, file } => (text, file),
             CmdReply::AttachmentWithMentions { text, file, .. } => (text, file),
             CmdReply::AttachmentRecall { text, file, .. } => (text, file),
+            CmdReply::AttachmentTtl { text, file, .. } => (text, file),
             CmdReply::Text(t) => panic!("mong đợi Attachment, nhận Text: {t}"),
             CmdReply::None => panic!("mong đợi Attachment, nhận None"),
             CmdReply::Voice { .. } => panic!("mong đợi Attachment, nhận Voice"),
@@ -2817,6 +2823,9 @@ mod tests {
             }
             CmdReply::AttachmentRecall { .. } => {
                 panic!("mong đợi help, nhận AttachmentRecall")
+            }
+            CmdReply::AttachmentTtl { .. } => {
+                panic!("mong đợi help, nhận AttachmentTtl")
             }
             CmdReply::Voice { .. } => panic!("mong đợi help, nhận Voice"),
         };

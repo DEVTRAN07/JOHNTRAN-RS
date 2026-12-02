@@ -1936,6 +1936,8 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "get", desc: "Lấy khung Discord mới từ web Dis / tạo mã QR", role: 0 },
             MenuCmd { name: "stk", desc: "Tạo sticker từ 200 khung Discord", role: 0 },
             MenuCmd { name: "topchat", desc: "Top thành viên nhắn nhiều nhất", role: 0 },
+            MenuCmd { name: "tuhuy", desc: "Gửi tin nhắn tự hủy sau N giây (thẻ Canvas)", role: 0 },
+            MenuCmd { name: "xemtrom", desc: "Xem trước nội dung link mà không cần mở link", role: 0 },
         ],
         "anti" => &[
             MenuCmd { name: "anti", desc: "", role: 0 },
@@ -3300,11 +3302,15 @@ fn render_tb_rtf(spec: &Value) -> Pixmap {
     draw_text(&mut pm, &fonts, "JOHNTRAN", 90.0, 236.0, 14.0, true, &accent);
     hline(&mut pm, 56.0, 694.0, 254.0);
 
-    // Footer: đếm ngược tự hủy 8s + thanh tiến trình (đầy = còn đủ 8s
-    // lúc thẻ mới hiện; bot tự thu hồi sau 8s — nối dây sau khi chốt mẫu).
+    // Footer: đếm ngược tự hủy + thanh tiến trình (đầy = còn đủ thời
+    // gian lúc thẻ mới hiện; bot tự thu hồi sau đó — nối dây sau khi
+    // chốt mẫu). Số giây đọc từ field "recallSecs" của spec (mặc định
+    // 8 như tb 1 của /style); /tựhủy ghi số giây thật vào đây để
+    // footer không ghi sai 8s khi thu hồi sau 5–300s.
+    let recall_secs = spec.get("recallSecs").and_then(|v| v.as_u64()).unwrap_or(8);
     stroke_circle(&mut pm, 52.0, 272.0, 7.0, &mute, 1.5);
-    draw_text(&mut pm, &fonts, "Tự hủy sau 8 giây", 66.0, 277.0, 14.0, false, &mute);
-    draw_text_right(&mut pm, &fonts, "8s", 694.0, 277.0, 15.0, true, &accent);
+    draw_text(&mut pm, &fonts, &format!("Tự hủy sau {recall_secs} giây"), 66.0, 277.0, 14.0, false, &mute);
+    draw_text_right(&mut pm, &fonts, &format!("{recall_secs}s"), 694.0, 277.0, 15.0, true, &accent);
     fill_rounded_rect(&mut pm, 44.0, 284.0, 662.0, 6.0, 3.0, &Rgba(255, 255, 255, 0.12));
     fill_rounded_rect(&mut pm, 44.0, 284.0, 662.0, 6.0, 3.0, &accent.a(0.90));
     pm
@@ -8843,17 +8849,18 @@ mod tests {
     }
 
     #[test]
-    fn menu_cmds_for_khop_registry_74_lenh() {
-        // Bảng chip/badge phải khớp registry thật (75 lệnh trừ "menu" = 74):
+    fn menu_cmds_for_khop_registry_76_lenh() {
+        // Bảng chip/badge phải khớp registry thật (77 lệnh trừ "menu" = 76):
         // UTILITY 8 (có /mybank), GAME 5 (có /tt), BOT 8 (có /style),
-        // HIDDEN 9 (có ask/gif/meme/pin/doatxa), ADMIN 8 (không có "menu" ảo).
+        // TOOLS 7 (có /xemtrom + /tuhuy), HIDDEN 9 (có ask/gif/meme/pin/doatxa),
+        // ADMIN 8 (không có "menu" ảo).
         // Đổi registry thì sửa cả bảng này (xem menu_cmds_for).
         let slugs = [
             ("info", 2),
             ("public", 8),
             ("music", 2),
             ("game", 5),
-            ("tools", 5),
+            ("tools", 7),
             ("anti", 24),
             ("manager", 3),
             ("admin", 8),
@@ -8875,7 +8882,7 @@ mod tests {
             dedup.dedup();
             assert_eq!(names.len(), dedup.len(), "nhóm {slug} trùng tên");
         }
-        assert_eq!(total, 74);
+        assert_eq!(total, 76);
         assert_eq!(menu_cmds_for("test").len(), 0);
         let has = |slug: &str, name: &str| {
             menu_cmds_for(slug).iter().any(|c| c.name == name)
@@ -8883,6 +8890,7 @@ mod tests {
         assert!(has("public", "mybank"), "thiếu /mybank ở Utility");
         assert!(has("game", "tt"), "thiếu /tt ở Game");
         assert!(has("bot", "style"), "thiếu /style ở Bot");
+        assert!(has("tools", "xemtrom") && has("tools", "tuhuy"), "thiếu /xemtrom + /tuhuy ở Tools");
         assert!(has("hidden", "ask") && has("hidden", "gif"));
         assert!(has("hidden", "meme") && has("hidden", "pin"));
         assert!(has("hidden", "đoạtxá"), "thiếu /đoạtxá ở Special");
@@ -10152,6 +10160,19 @@ mod tests {
         }
         let spec = json!({"type": "tb", "tbStyle": 9, "text": "x"});
         assert!(dispatch(&spec).is_ok(), "tbStyle lạ phải về mặc định 2");
+        // /tựhủy: tb 1 kèm recallSecs thật (60) vẫn render ra PNG
+        // (footer ghi "60s" thay vì mặc định 8s).
+        let spec = json!({
+            "type": "tb",
+            "tbStyle": 1,
+            "text": "Hẹn gặp lúc 8h tối",
+            "title": "TIN NHẮN TỰ HỦY · 60s",
+            "requesterName": "An",
+            "recallSecs": 60,
+        });
+        let png = dispatch(&spec).expect("tb recallSecs 60");
+        assert!(png.len() > 1000, "tb recallSecs 60 phải render ra PNG thật");
+        assert_eq!(&png[1..4], b"PNG", "tb recallSecs 60 phải là PNG");
     }
 
     /// Hồi quy: cả 6 mẫu menu đều phải đọc ảnh theme làm nền — có ảnh

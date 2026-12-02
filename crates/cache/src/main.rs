@@ -94,6 +94,16 @@ impl CacheState {
         }
     }
 
+    /// Lấy NGUYÊN VẸN 1 entry theo key (`<thread_id>:<cliMsgId|msgId>`) —
+    /// op `get` cho antirecall: `RecentMap` (5000 tin gần nhất toàn bot)
+    /// miss thì tra worker (50k tin + snapshot đĩa) để vẫn khôi phục
+    /// được tin cũ. Khác op `query` (chỉ trả metadata chuẩn hóa cho
+    /// /delmsg): `get` trả đúng `Value` đã upsert (raw event đầy đủ
+    /// `data`/`content`) để `cached_undo_value` dùng thẳng được.
+    fn get(&self, key: &str) -> Option<Value> {
+        self.entries.get(key).cloned()
+    }
+
     fn evict_to_limit(&mut self) -> usize {
         if self.entries.len() <= MAX_ENTRIES {
             return 0;
@@ -591,6 +601,27 @@ fn query_error_response(id: u64, error: String, elapsed_ms: f64) {
     let _ = io::stdout().flush();
 }
 
+/// Trả lời op `get`: `found=false` thì không có trường `value`.
+fn get_response(id: u64, value: Option<Value>, elapsed_ms: f64) {
+    let payload = match value {
+        Some(value) => json!({
+            "id": id,
+            "ok": true,
+            "found": true,
+            "value": value,
+            "durationMs": elapsed_ms
+        }),
+        None => json!({
+            "id": id,
+            "ok": true,
+            "found": false,
+            "durationMs": elapsed_ms
+        }),
+    };
+    println!("{payload}");
+    let _ = io::stdout().flush();
+}
+
 fn main() {
     let Some(file_arg) = env::args_os().nth(1) else {
         eprintln!("usage: message-cache <cache-file>");
@@ -666,6 +697,18 @@ fn main() {
                     }
                 }
             }
+            "get" => {
+                // Op `get` cho antirecall: lấy nguyên vẹn 1 tin theo key
+                // `<thread_id>:<cliMsgId|msgId>` (key thiếu/rỗng → found=false,
+                // không lỗi — RecentMap miss đã là trường hợp thường).
+                let id = request.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let started = Instant::now();
+                let value = request
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .and_then(|key| cache.get(key));
+                get_response(id, value, started.elapsed().as_secs_f64() * 1000.0);
+            }
             _ => {
                 eprintln!("ignored unknown cache command");
             }
@@ -702,6 +745,21 @@ mod tests {
         assert!(cache.entries.len() <= MAX_ENTRIES);
         assert!(!cache.entries.contains_key("message-0"));
         assert!(cache.entries.contains_key(&format!("message-{}", MAX_ENTRIES)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn get_tra_nguyen_ven_entry_da_upsert() {
+        let dir = test_dir("get");
+        let mut cache = CacheState::load(dir.join("cache.json"));
+        let raw = json!({"data": {"msgId": "m1", "cliMsgId": "c1", "uidFrom": "u1", "msgType": "webchat", "content": "hello"}});
+        cache.upsert("tA:c1".to_string(), raw.clone());
+        // Trả đúng Value đã upsert (không chuẩn hóa/metadata như query).
+        assert_eq!(cache.get("tA:c1"), Some(raw));
+        assert_eq!(cache.get("tA:khong-co"), None);
+        assert_eq!(cache.get(""), None);
+        cache.delete("tA:c1");
+        assert_eq!(cache.get("tA:c1"), None);
         let _ = fs::remove_dir_all(dir);
     }
 

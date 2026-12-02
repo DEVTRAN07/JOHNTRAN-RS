@@ -81,6 +81,27 @@ pub enum Reply {
         mentions: Vec<SendMention>,
         recall_secs: u64,
     },
+    /// File ảnh kèm caption, gửi kèm TTL native của Zalo (`ttl_ms`,
+    /// MILLISECONDS — upstream `SendMessageOptions.ttl`): Zalo tự
+    /// render đồng hồ đếm ngược + viền nứt trên khung chat ("Tin nhắn
+    /// tự xóa") và tự xóa tin sau `ttl_ms`. /tựhủy dùng variant này;
+    /// listen.rs gửi qua `send_attachment_with_caption_ttl_track` và
+    /// vẫn hẹn `undo_message` cùng số giây làm dự phòng nếu server bỏ
+    /// qua ttl. Tag @người gọi gắn ở listen.rs → thành
+    /// `AttachmentWithMentionsTtl` trước khi gửi.
+    AttachmentTtl {
+        text: String,
+        file: PathBuf,
+        ttl_ms: i64,
+    },
+    /// Như `AttachmentTtl` nhưng đã gắn mentions (listen.rs chuyển từ
+    /// `AttachmentTtl` khi thêm tag @người gọi).
+    AttachmentWithMentionsTtl {
+        text: String,
+        file: PathBuf,
+        mentions: Vec<SendMention>,
+        ttl_ms: i64,
+    },
     /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
     /// (+ upload_voice_url), không gửi như file đính kèm như trước.
     /// `mentions`: mention người gọi do listen.rs gắn (tag G1–G2, quy tắc
@@ -225,6 +246,13 @@ pub struct Router {
     /// VM) rồi mới trả. None khi Router chạy độc lập (test) — khi đó
     /// /delmsg fallback đường spawn cũ (`query_message_cache`).
     message_cache_client: Mutex<Option<Arc<std::sync::Mutex<cache::MessageCacheClient>>>>,
+    /// Lịch sử tin đã thu hồi theo nhóm (antirecall mạnh): `undo_flow`
+    /// ghi qua [`Router::record_recall`] mỗi khi khôi phục thành công;
+    /// `/antirecall xem [n]` đọc qua [`Router::recall_nth`]. Map RAM
+    /// là bản chính; bản bền nằm ở JsonStore key
+    /// `anti_recall_log:<thread_id>` (nạp lười khi nhóm chưa có trong
+    /// map, ghi sau mỗi lần ghi nhận).
+    recall_logs: Mutex<HashMap<String, anti::RecallLog>>,
 }
 
 #[derive(Clone)]
@@ -561,6 +589,8 @@ fn resolve_alias(cmd: &str) -> &str {
         "up" | "capnhat" => "update",
         "vdgai" => "vdgirl",
         "wel" => "welcome",
+        "xemtrộm" => "xemtrom",
+        "tựhủy" => "tuhuy",
         _ => cmd,
     }
 }
@@ -603,7 +633,8 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
-        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get" | "doatxa" => 2,
+        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get"
+        | "doatxa" | "xemtrom" | "tuhuy" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -855,6 +886,7 @@ impl Router {
             autodown_state,
             cooldowns: Mutex::new(HashMap::new()),
             message_cache_client: Mutex::new(None),
+            recall_logs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -899,6 +931,107 @@ impl Router {
         client: Arc<std::sync::Mutex<cache::MessageCacheClient>>,
     ) {
         *self.message_cache_client.lock().await = Some(client);
+    }
+
+    /// Nạp lịch sử thu hồi của 1 nhóm từ JsonStore (fail-open: thiếu key
+    /// hoặc JSON hỏng → log rỗng, không panic — mất lịch sử còn hơn crash
+    /// lệnh `/antirecall xem`).
+    async fn load_recall_log(&self, thread_id: &str) -> anti::RecallLog {
+        match self
+            .thread_store
+            .store
+            .get(&anti::recall_log_key(thread_id))
+            .await
+        {
+            Ok(Some(raw)) => anti::RecallLog::from_json_str(&raw),
+            _ => anti::RecallLog::default(),
+        }
+    }
+
+    /// Ghi 1 tin đã thu hồi vào lịch sử nhóm (gọi từ listen khi
+    /// `undo_flow` trả action `RecordRecall`): cập nhật map RAM rồi ghi
+    /// bền vào JsonStore. Lỗi ghi chỉ log — lịch sử RAM vẫn đúng, lần
+    /// ghi sau sẽ ghi đè lại toàn bộ log của nhóm.
+    pub async fn record_recall(&self, thread_id: &str, msg: anti::RecalledMessage) {
+        let now_ms = _now_ms() as u64;
+        let json = {
+            let mut guard = self.recall_logs.lock().await;
+            if !guard.contains_key(thread_id) {
+                let loaded = self.load_recall_log(thread_id).await;
+                guard.insert(thread_id.to_string(), loaded);
+            }
+            let log = guard.get_mut(thread_id).expect("vua chen log nhom");
+            log.record(msg, now_ms);
+            log.to_json_string()
+        };
+        if let Err(e) = self
+            .thread_store
+            .store
+            .set(&anti::recall_log_key(thread_id), &json)
+            .await
+        {
+            println!("[anti-recall] luu lich su thu hoi nhom {thread_id} loi: {e}");
+        }
+    }
+
+    /// Tin thu hồi thứ `n` gần nhất của nhóm (`n = 1` → mới nhất).
+    /// Nạp lười từ store khi nhóm chưa có trong map RAM, cắt tin quá hạn
+    /// (7 ngày) trước khi đọc.
+    pub async fn recall_nth(
+        &self,
+        thread_id: &str,
+        n: usize,
+    ) -> Option<anti::RecalledMessage> {
+        let now_ms = _now_ms() as u64;
+        let mut guard = self.recall_logs.lock().await;
+        if !guard.contains_key(thread_id) {
+            let loaded = self.load_recall_log(thread_id).await;
+            guard.insert(thread_id.to_string(), loaded);
+        }
+        let log = guard.get_mut(thread_id).expect("vua chen log nhom");
+        log.prune_expired(now_ms);
+        log.nth_recent(n).cloned()
+    }
+
+    /// Số tin đã thu hồi còn trong lịch sử nhóm (sau khi cắt quá hạn).
+    pub async fn recall_count(&self, thread_id: &str) -> usize {
+        let now_ms = _now_ms() as u64;
+        let mut guard = self.recall_logs.lock().await;
+        if !guard.contains_key(thread_id) {
+            let loaded = self.load_recall_log(thread_id).await;
+            guard.insert(thread_id.to_string(), loaded);
+        }
+        let log = guard.get_mut(thread_id).expect("vua chen log nhom");
+        log.prune_expired(now_ms);
+        log.len()
+    }
+
+    /// Tra 1 tin gốc theo `cliMsgId` qua worker message-cache thường trực
+    /// (op `get` mới — trả NGUYÊN VẸN raw event đã upsert, khác `query`
+    /// chỉ trả metadata). Dùng khi `RecentMap` miss: RecentMap chỉ giữ
+    /// 5000 tin gần nhất toàn bot, worker giữ 50k tin + snapshot đĩa
+    /// nên tin cũ vẫn khôi phục được. Chưa nối client thì fallback spawn
+    /// process 1 lần như `/delmsg`. Mọi lỗi → `None` (fail-open: coi như
+    /// không tìm thấy cache, như trước đây).
+    pub async fn lookup_cached_message_by_cli(
+        &self,
+        thread_id: &str,
+        cli_msg_id: &str,
+    ) -> Option<serde_json::Value> {
+        let key = format!("{thread_id}:{cli_msg_id}");
+        let shared = self.message_cache_client.lock().await.clone();
+        if let Some(client) = shared {
+            let k = key.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                let mut guard = client.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.get(&k)
+            })
+            .await
+            .ok()?
+            .ok()?;
+            return found;
+        }
+        get_message_cache_entry(&key).await.ok().flatten()
     }
 
     /// Đổi đường dẫn config.toml cho /reloadconfig (mặc định "config.toml";
@@ -1246,6 +1379,13 @@ impl Router {
         // Hết phần cổng vào (config + get_data + chốt bot + spam +
         // lệnh tắt/admin-only) — mọi khâu sau đó là chạy lệnh thật.
         timer.mark_gate();
+        // `/antirecall xem [n]`: xem lại tin đã thu hồi — không qua
+        // plan_toggle (args "xem" không phải on/off).
+        if cmd == "antirecall" && args.first().map(|s| s.as_str()) == Some("xem") {
+            return self
+                .handle_antirecall_view(thread_id, is_group, &args)
+                .await;
+        }
         // 22 lệnh toggle anti: tên lệnh tra trong bảng FEATURES của anti
         // (không qua match bên dưới để khỏi liệt kê 22 nhánh). Hub `anti`
         // không nằm trong FEATURES nên không đụng nhánh "anti" ở dưới.
@@ -1932,6 +2072,25 @@ impl Router {
                     commands::mybank::MYBANK_RENDER_FALLBACK.to_string(),
                 )
                 .await
+            }
+            "xemtrom" => {
+                // /xemtrộm — xem trước link phía server (OG + <title>),
+                // trả thẻ Canvas preview; lỗi/timeout/không có OG → 1
+                // dòng text ngắn. Dùng shared_client() trong bithuat
+                // (không tạo client mới); tag + JOHNTRAN do listen.rs
+                // gắn lên caption.
+                media_outcome_to_reply(commands::bithuat::xemtrom_run(&args).await).await
+            }
+            "tuhuy" => {
+                // /tựhủy — thẻ tb tự hủy sau N giây (5–300), TTL native
+                // của Zalo (đồng hồ + viền nứt trên khung chat).
+                // Tên người gọi lấy như arm "afk" để vẽ lên thẻ; trả
+                // CmdReply::AttachmentTtl { ttl_ms }, listen.rs gửi kèm
+                // ttl rồi hẹn undo_message cùng số giây làm dự phòng
+                // (không chặn đường trả lời).
+                let (name_opt, _, _) = self.requester_profile(uid_from).await;
+                let ctx = ctx.with_sender_name(name_opt.unwrap_or_default());
+                cmd_reply_to_reply(commands::bithuat::tuhuy_run(&ctx).await)
             }
             "hon" => {
                 let mention_uid = ctx.mentions.first().map(|m| m.uid.as_str());
@@ -3176,10 +3335,13 @@ impl Router {
                 }
             }
             Reply::AttachmentRecall { text, file, .. }
-            | Reply::AttachmentWithMentionsRecall { text, file, .. } => {
-                // Đường nền không hẹn thu hồi được (recall sống ở
-                // listen.rs) nên gửi như ảnh thường — thẻ now-playing
-                // không dùng variant này.
+            | Reply::AttachmentWithMentionsRecall { text, file, .. }
+            | Reply::AttachmentTtl { text, file, .. }
+            | Reply::AttachmentWithMentionsTtl { text, file, .. } => {
+                // Đường nền không hẹn thu hồi / không gắn ttl được
+                // (recall + ttl sống ở listen.rs) nên gửi như ảnh
+                // thường — thẻ now-playing không dùng các variant này
+                // (và /tựhủy cũng không đi đường nền).
                 let _ = bot
                     .send_attachment_with_caption(
                         thread_id,
@@ -3271,6 +3433,14 @@ impl Router {
             Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs } => {
                 let (text, mentions) = prepend(text, mentions);
                 Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs }
+            }
+            Reply::AttachmentTtl { text, file, ttl_ms } => {
+                let (text, mentions) = prepend(text, vec![]);
+                Reply::AttachmentWithMentionsTtl { text, file, mentions, ttl_ms }
+            }
+            Reply::AttachmentWithMentionsTtl { text, file, mentions, ttl_ms } => {
+                let (text, mentions) = prepend(text, mentions);
+                Reply::AttachmentWithMentionsTtl { text, file, mentions, ttl_ms }
             }
             Reply::Voice { text, file, mentions } => {
                 let (text, mentions) = prepend(text, mentions);
@@ -6943,6 +7113,98 @@ async fn send_autosend_gif(
         }
     }
 
+    /// `/antirecall xem [n]`: xem lại tin đã thu hồi thứ `n` gần nhất
+    /// trong lịch sử nhóm (cùng feature antirecall, không phải lệnh
+    /// riêng — xem `anti::RecallLog`). Mọi thành viên đều xem được
+    /// (role 0, như xem trạng thái toggle); chỉ nhóm mới có lịch sử.
+    /// Không có tin → 1 dòng text ngắn; có tin → thẻ Canvas (nội dung
+    /// ở subtitle để renderer tự wrap, metadata ngắn ở sections).
+    async fn handle_antirecall_view(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        args: &[String],
+    ) -> Reply {
+        if !is_group {
+            return Reply::Text(
+                "⚠️ Lệnh này chỉ sử dụng được trong nhóm Zalo.".to_string(),
+            );
+        }
+        let n: usize = match args.get(1) {
+            None => 1,
+            Some(s) => match s.parse::<usize>() {
+                Ok(n) if n >= 1 => n,
+                _ => return Reply::Text("⚠️ Cách dùng: /antirecall xem [số]".to_string()),
+            },
+        };
+        let Some(msg) = self.recall_nth(thread_id, n).await else {
+            let total = self.recall_count(thread_id).await;
+            if total == 0 {
+                return Reply::Text(
+                    "Chưa có tin nào bị thu hồi được lưu trong nhóm này.".to_string(),
+                );
+            }
+            return Reply::Text(format!(
+                "Chỉ có {total} tin đã thu hồi được lưu trong nhóm này."
+            ));
+        };
+        let total = self.recall_count(thread_id).await;
+        let text = msg.display_text();
+        // Caption + subtitle cắt ở 1000 ký tự: thẻ tự wrap nhưng không
+        // nên cao vô hạn vì 1 tin dài; nội dung đầy đủ đã được anti
+        // khôi phục tự động gửi lại nhóm lúc thu hồi.
+        let shown: String = if text.chars().count() > 1000 {
+            format!("{}…", text.chars().take(1000).collect::<String>())
+        } else {
+            text.clone()
+        };
+        let sender = if msg.sender_name.chars().count() > 40 {
+            format!(
+                "{}…",
+                msg.sender_name.chars().take(40).collect::<String>()
+            )
+        } else {
+            msg.sender_name.clone()
+        };
+        let time = anti::format_vn_timestamp(msg.sent_ms);
+        let recalled = anti::format_vn_timestamp(msg.recalled_ms);
+        let spec = serde_json::json!({
+            "type": "card",
+            "title": "TIN NHẮN ĐÃ THU HỒI",
+            "subtitle": shown,
+            "theme": "Aurora Cyber",
+            "brand": "JOHNTRAN",
+            "chip": "ANTI-RECALL",
+            "sections": [
+                {"title": "NGƯỜI GỬI", "lines": [sender, format!("Gửi lúc {time}")]},
+                {"title": "THU HỒI", "lines": [format!("Thu hồi lúc {recalled}"), format!("Tin thứ {n}/{total} • Loại: {}", msg.kind_label())]},
+            ],
+            "footer": "JOHNTRAN • ANTI-RECALL"
+        });
+        let fallback = format!("Tin đã thu hồi của {sender}: {shown}");
+        match Self::render_jpeg_to_temp(
+            format!(
+                "anti-recall-{}.jpg",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ),
+            spec,
+        )
+        .await
+        {
+            Ok(path) => {
+                schedule_cleanup(path.clone());
+                Reply::Attachment {
+                    text: fallback,
+                    file: path,
+                }
+            }
+            Err(_) => Reply::Text(fallback),
+        }
+    }
+
     /// Hub `anti`: action link|undo|spam + on|off; action/mode sai thì text
     /// hướng dẫn ngắn (plan_hub lo); không có action thì menu text fallback
     /// (đường `/anti` trần đã vẽ ảnh trước khi tới đây).
@@ -8123,6 +8385,11 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
             file,
             recall_secs,
         },
+        commands::CmdReply::AttachmentTtl { text, file, ttl_ms } => Reply::AttachmentTtl {
+            text,
+            file,
+            ttl_ms,
+        },
         // Voice (AAC): giữ nguyên dạng voice để listen.rs gửi qua
         // ZaloBot::send_voice (upload_voice_url + send_voice đã có
         // trong zalo) thay vì gửi như file đính kèm.
@@ -8159,8 +8426,9 @@ fn render_music_page(p: &Pending) -> String {
 /// 10 nhóm menu + số lệnh mỗi nhóm — đếm từ `collect_menu_groups`
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
-/// `c3e94d38^`), SPECIAL 8, BOT 8 (có /style + /add),
-/// tổng 74 = 75 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// `c3e94d38^`), SPECIAL 9 (có /doatxa), BOT 8 (có /style + /add), TOOLS 7 (có
+/// /xemtrom + /tuhuy),
+/// tổng 76 = 77 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -8298,6 +8566,55 @@ async fn query_message_cache(
         .and_then(|x| x.as_array())
         .cloned()
         .unwrap_or_default())
+}
+
+/// Lấy NGUYÊN VẸN 1 tin theo key (`<thread_id>:<cliMsgId|msgId>`) qua
+/// worker message-cache — đường FALLBACK khi Router chưa nối client
+/// thường trực (`set_message_cache_client`): spawn 1 lần, worker nạp
+/// snapshot lúc khởi động, đọc 1 dòng request rồi trả 1 dòng response;
+/// đóng stdin thì worker thoát. Dùng cho antirecall khi `RecentMap`
+/// miss (tin cũ). Key không có → `Ok(None)` (không lỗi).
+async fn get_message_cache_entry(key: &str) -> Result<Option<serde_json::Value>, String> {
+    use tokio::io::AsyncWriteExt;
+    let path = binary_path("message-cache");
+    let req = serde_json::json!({
+        "id": 1,
+        "op": "get",
+        "key": key,
+    });
+    let mut child = tokio::process::Command::new(&path)
+        .arg("data/message_cache.json")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("không chạy được message-cache: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{req}\n").as_bytes()).await;
+        // stdin đóng khi drop → worker đọc EOF rồi thoát.
+    }
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .map_err(|_| "message-cache timeout sau 10s".to_string())?
+        .map_err(|e| format!("đọc message-cache lỗi: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .ok_or("message-cache không trả gì")?;
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("message-cache trả JSON lỗi: {e}"))?;
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("cache get thất bại")
+            .to_string());
+    }
+    if v.get("found").and_then(|x| x.as_bool()) != Some(true) {
+        return Ok(None);
+    }
+    Ok(v.get("value").cloned())
 }
 
 /// Ghi 1 cờ sự kiện vào ThreadData (cờ nào theo EventField).
@@ -8878,7 +9195,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_74_lenh_dung_thu_tu() {
+    fn menu_groups_du_76_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -8891,7 +9208,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 74);
+        assert_eq!(total, 76);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -8906,8 +9223,9 @@ mod tests {
                 .unwrap_or(0)
         };
         // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 9
-        // (có /doatxa), UTILITY 8 (có /mybank), TOOLS 5 (có /get), GAME 5 (có /tt).
+        // (có /doatxa), UTILITY 8 (có /mybank), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
+        assert_eq!(by_slug("tools"), 7);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
         assert_eq!(by_slug("hidden"), 9);
@@ -8942,6 +9260,29 @@ mod tests {
                 assert_eq!(recall_secs, 8);
             }
             _ => panic!("AttachmentRecall phải map sang Reply::AttachmentRecall"),
+        }
+    }
+
+    #[test]
+    fn cmd_reply_attachment_ttl_map_sang_reply_ttl() {
+        // /tựhủy: CmdReply mang ttl_ms (Zalo tính bằng ms), router
+        // chuyển nguyên sang Reply để listen.rs gửi kèm ttl native.
+        let r = cmd_reply_to_reply(commands::CmdReply::AttachmentTtl {
+            text: String::new(),
+            file: std::path::PathBuf::from("/tmp/tuhuy.jpg"),
+            ttl_ms: 60_000,
+        });
+        match r {
+            Reply::AttachmentTtl {
+                text,
+                file,
+                ttl_ms,
+            } => {
+                assert!(text.is_empty());
+                assert_eq!(file, std::path::PathBuf::from("/tmp/tuhuy.jpg"));
+                assert_eq!(ttl_ms, 60_000);
+            }
+            _ => panic!("AttachmentTtl phải map sang Reply::AttachmentTtl"),
         }
     }
 
@@ -9213,6 +9554,9 @@ mod tests {
         assert_eq!(resolve_alias("loibaihat"), "lyric");
         assert_eq!(resolve_alias("tts"), "noi");
         assert_eq!(resolve_alias("doc"), "noi");
+        // Lệnh bí thuật batch 4 (w1): alias có dấu về tên gốc không dấu.
+        assert_eq!(resolve_alias("xemtrộm"), "xemtrom");
+        assert_eq!(resolve_alias("tựhủy"), "tuhuy");
         assert_eq!(resolve_alias("gai"), "girl");
         assert_eq!(resolve_alias("kiss"), "hon");
         assert_eq!(resolve_alias("hôn"), "hon");
@@ -9396,6 +9740,18 @@ mod tests {
         // gif/pin/meme/afk.
         assert_eq!(command_cooldown_secs("mybank"), 2);
         assert_eq!(commands::mybank::mybank_spec()["type"], "mybank");
+    }
+
+    #[test]
+    fn bithuat_cooldown_2_giay_va_role_0() {
+        // /xemtrộm + /tựhủy (batch 4 bí thuật, w1): cooldown 2s như
+        // gif/pin/meme/afk/mybank; role 0 theo registry.
+        assert_eq!(command_cooldown_secs("xemtrom"), 2);
+        assert_eq!(command_cooldown_secs("tuhuy"), 2);
+        assert_eq!(command_role("xemtrom"), 0);
+        assert_eq!(command_role("tuhuy"), 0);
+        assert_eq!(command_role("xemtrộm"), 0);
+        assert_eq!(command_role("tựhủy"), 0);
     }
 
     #[test]
@@ -10987,6 +11343,151 @@ mod tests {
             .set_data("g1", &data)
             .await
             .expect("ghi cờ bật");
+    }
+
+    fn now_ms_test() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn recall_msg(cli: &str, text: &str, recalled_ms: u64) -> anti::RecalledMessage {
+        anti::RecalledMessage {
+            cli_msg_id: cli.to_string(),
+            uid_from: "U1".to_string(),
+            sender_name: "An".to_string(),
+            msg_type: "webchat".to_string(),
+            text: text.to_string(),
+            media_url: None,
+            sent_ms: recalled_ms - 1000,
+            recalled_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn antirecall_xem_khong_lich_su_bao_1_dong() {
+        let (router, _dir) = router_bat_san("router-recall-xem-rong");
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        let r = router
+            .handle_command("g1", true, "u1", "/antirecall xem", &fields)
+            .await;
+        assert!(matches!(
+            &r,
+            Reply::Text(t) if t == "Chưa có tin nào bị thu hồi được lưu trong nhóm này."
+        ));
+        // Chat riêng: không có lịch sử nhóm.
+        let r = router
+            .handle_command("g1", false, "u1", "/antirecall xem", &fields)
+            .await;
+        assert!(matches!(r, Reply::Text(_)));
+    }
+
+    #[tokio::test]
+    async fn antirecall_xem_tra_the_dung_tin_moi_nhat() {
+        let (router, _dir) = router_bat_san("router-recall-xem");
+        bat_bot(&router).await;
+        router.record_recall("g1", recall_msg("c1", "tin cu", now_ms_test() - 2000)).await;
+        router.record_recall("g1", recall_msg("c2", "tin moi", now_ms_test() - 1000)).await;
+        assert_eq!(router.recall_count("g1").await, 2);
+        let fields = commands::EventFields::default();
+
+        // Mặc định xem tin mới nhất → thẻ Canvas (JPEG thật), caption
+        // có tên người gửi + nội dung. Gọi thẳng handler thay vì qua
+        // handle_command: render thẻ dưới máy nghẽn có thể chạm ngưỡng
+        // timeout 25s của dispatch (ask/stk cũng flake y vậy) — đường
+        // dispatch đã được phủ bởi test lịch sử rỗng + các case text dưới.
+        let r = router
+            .handle_antirecall_view("g1", true, &["xem".to_string()])
+            .await;
+        match r {
+            Reply::Attachment { text, file } => {
+                assert!(text.contains("An"), "caption: {text}");
+                assert!(text.contains("tin moi"), "caption: {text}");
+                let bytes = std::fs::read(&file).expect("đọc file thẻ");
+                // JPEG thật (magic FFD8), chiều cao động theo nội dung
+                // nên không assert kích thước cố định như thẻ bảng mục.
+                assert!(bytes.len() > 1000, "the phai co noi dung");
+                assert_eq!(&bytes[0..2], &[0xFF, 0xD8], "phai la JPEG");
+            }
+            other => panic!("mong Attachment, got {other:?}"),
+        }
+        // xem 2 → tin cũ hơn.
+        let r = router
+            .handle_antirecall_view("g1", true, &["xem".to_string(), "2".to_string()])
+            .await;
+        match r {
+            Reply::Attachment { text, .. } => {
+                assert!(text.contains("tin cu"), "caption: {text}");
+            }
+            other => panic!("mong Attachment, got {other:?}"),
+        }
+        // xem 3 → chỉ có 2 tin: 1 dòng text.
+        let r = router
+            .handle_command("g1", true, "u1", "/antirecall xem 3", &fields)
+            .await;
+        assert!(matches!(
+            &r,
+            Reply::Text(t) if t == "Chỉ có 2 tin đã thu hồi được lưu trong nhóm này."
+        ));
+        // Số sai → hướng dẫn ngắn. Gọi thẳng handler: cooldown 1s của
+        // /antirecall sẽ chặn các lần gọi dispatch liên tiếp trong test.
+        let r = router
+            .handle_antirecall_view("g1", true, &["xem".to_string(), "abc".to_string()])
+            .await;
+        assert!(matches!(
+            &r,
+            Reply::Text(t) if t == "⚠️ Cách dùng: /antirecall xem [số]"
+        ));
+        let r = router
+            .handle_antirecall_view("g1", true, &["xem".to_string(), "0".to_string()])
+            .await;
+        assert!(matches!(
+            &r,
+            Reply::Text(t) if t == "⚠️ Cách dùng: /antirecall xem [số]"
+        ));
+    }
+
+    #[tokio::test]
+    async fn antirecall_xem_nap_lai_tu_store() {
+        // Ghi bằng router 1, đọc bằng router 2 (chung store, map RAM
+        // trống) → đường nạp lười từ JsonStore phải trả đúng tin.
+        let (router1, dir) = router_bat_san("router-recall-store");
+        router1
+            .record_recall("g1", recall_msg("c1", "tin luu ben", now_ms_test() - 500))
+            .await;
+        assert_eq!(router1.recall_count("g1").await, 1);
+        // JsonStore set() chỉ đổi RAM + đánh dirty (batch persist nền) —
+        // flush ngay để router 2 đọc được từ file.
+        router1
+            .thread_store
+            .store
+            .flush()
+            .await
+            .expect("flush store");
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router2 = Router::new(config::Config::default(), store);
+        assert_eq!(
+            router2
+                .recall_nth("g1", 1)
+                .await
+                .map(|m| m.text),
+            Some("tin luu ben".to_string())
+        );
+        assert_eq!(router2.recall_count("g1").await, 1);
+    }
+
+    #[tokio::test]
+    async fn lookup_cached_message_khong_client_tra_none() {
+        // Chưa nối worker cache + không có binary để spawn fallback →
+        // fail-open None (coi như không tìm thấy cache).
+        let (router, _dir) = router_bat_san("router-recall-lookup");
+        assert_eq!(
+            router.lookup_cached_message_by_cli("g1", "c-khong-co").await,
+            None
+        );
     }
 
     #[tokio::test]

@@ -513,6 +513,39 @@ fn tag_caller_reply(reply: Reply, uid_from: &str, display_name: &str) -> Reply {
                 merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
             Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs }
         }
+        Reply::AttachmentTtl { text, file, ttl_ms } => {
+            // /tựhủy: thẻ tự hủy native TTL — tag như Attachment,
+            // giữ ttl_ms để send_reply gửi kèm ttl Zalo.
+            if text.starts_with(&tag) {
+                Reply::AttachmentTtl {
+                    text: insert_johntran(&text, &tag).unwrap_or(text),
+                    file,
+                    ttl_ms,
+                }
+            } else {
+                let tagged = if text.trim().is_empty() {
+                    format!("{tag}\nJOHNTRAN")
+                } else {
+                    format!("{tag}\nJOHNTRAN\n{text}")
+                };
+                Reply::AttachmentWithMentionsTtl {
+                    text: tagged,
+                    file,
+                    mentions: vec![caller],
+                    ttl_ms,
+                }
+            }
+        }
+        Reply::AttachmentWithMentionsTtl {
+            text,
+            file,
+            mentions,
+            ttl_ms,
+        } => {
+            let (text, mentions) =
+                merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
+            Reply::AttachmentWithMentionsTtl { text, file, mentions, ttl_ms }
+        }
         Reply::Voice { text, file, mentions } => {
             if text.trim().is_empty() && !mentions.iter().any(|m| m.uid == uid_from) {
                 // /getvoice: text rỗng → chỉ gửi tin tag trần rồi voice
@@ -581,7 +614,9 @@ fn reply_kind(reply: &Reply) -> &'static str {
         | Reply::AttachmentWithMentions { .. }
         | Reply::Attachments { .. }
         | Reply::AttachmentRecall { .. }
-        | Reply::AttachmentWithMentionsRecall { .. } => "card",
+        | Reply::AttachmentWithMentionsRecall { .. }
+        | Reply::AttachmentTtl { .. }
+        | Reply::AttachmentWithMentionsTtl { .. } => "card",
         Reply::Voice { .. } => "voice",
         Reply::Text(_)
         | Reply::TextWithMentions { .. }
@@ -656,6 +691,8 @@ async fn send_reply(
             | Reply::Attachments { .. }
             | Reply::AttachmentRecall { .. }
             | Reply::AttachmentWithMentionsRecall { .. }
+            | Reply::AttachmentTtl { .. }
+            | Reply::AttachmentWithMentionsTtl { .. }
             | Reply::Voice { .. }
     );
     let log_content = commands::syscmds::log_snippet(&job.text_trim);
@@ -1017,6 +1054,101 @@ async fn send_reply(
                         &mentions,
                         job.is_group,
                     Some(log_group_name.as_str()),
+                    ),
+                ),
+            )
+            .await;
+            match r {
+                Ok(Ok(ids)) => (true, Some(ids)),
+                Ok(Err(e)) => {
+                    println!("[send] gửi file lỗi: {e}");
+                    panel.note_send_error();
+                    shared_metrics().record_error();
+                    report_attach_failure(bot, panel, job, &e).await;
+                    (false, None)
+                }
+                Err(_) => {
+                    println!("[send] gửi file lỗi: quá 150 giây");
+                    panel.note_send_error();
+                    shared_metrics().record_error();
+                    report_attach_failure(
+                        bot,
+                        panel,
+                        job,
+                        "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
+                    )
+                    .await;
+                    (false, None)
+                }
+            }
+        }
+        Reply::AttachmentTtl { text, file, ttl_ms } => {
+            // /tựhủy: như AttachmentRecall, nhưng gửi kèm ttl native
+            // của Zalo (milliseconds) để Zalo tự render đồng hồ đếm
+            // ngược + viền nứt trên khung chat và tự xóa tin — caller
+            // vẫn hẹn undo_message cùng số giây làm dự phòng (xem
+            // `recall_override` ở caller).
+            let path = file.to_string_lossy().to_string();
+            let r = tokio::time::timeout(
+                ATTACH_SEND_TIMEOUT,
+                api_timed(
+                    "sendAttachment",
+                    bot.send_attachment_with_caption_ttl_track(
+                        &job.thread_id,
+                        &path,
+                        &text,
+                        &[],
+                        job.is_group,
+                        Some(log_group_name.as_str()),
+                        ttl_ms,
+                    ),
+                ),
+            )
+            .await;
+            match r {
+                Ok(Ok(ids)) => (true, Some(ids)),
+                Ok(Err(e)) => {
+                    println!("[send] gửi file lỗi: {e}");
+                    panel.note_send_error();
+                    shared_metrics().record_error();
+                    report_attach_failure(bot, panel, job, &e).await;
+                    (false, None)
+                }
+                Err(_) => {
+                    println!("[send] gửi file lỗi: quá 150 giây");
+                    panel.note_send_error();
+                    shared_metrics().record_error();
+                    report_attach_failure(
+                        bot,
+                        panel,
+                        job,
+                        "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
+                    )
+                    .await;
+                    (false, None)
+                }
+            }
+        }
+        Reply::AttachmentWithMentionsTtl {
+            text,
+            file,
+            mentions,
+            ttl_ms,
+        } => {
+            // Như AttachmentTtl, nhưng caption đã gắn mention người gọi.
+            let path = file.to_string_lossy().to_string();
+            let r = tokio::time::timeout(
+                ATTACH_SEND_TIMEOUT,
+                api_timed(
+                    "sendAttachment",
+                    bot.send_attachment_with_caption_ttl_track(
+                        &job.thread_id,
+                        &path,
+                        &text,
+                        &mentions,
+                        job.is_group,
+                        Some(log_group_name.as_str()),
+                        ttl_ms,
                     ),
                 ),
             )
@@ -2144,6 +2276,14 @@ fn spawn_thread_worker(
                         Reply::AttachmentRecall { recall_secs, .. }
                         | Reply::AttachmentWithMentionsRecall { recall_secs, .. } => {
                             Some(*recall_secs)
+                        }
+                        Reply::AttachmentTtl { ttl_ms, .. }
+                        | Reply::AttachmentWithMentionsTtl { ttl_ms, .. } => {
+                            // /tựhủy native TTL: undo làm DỰ PHÒNG cùng
+                            // số giây (ttl_ms → giây) nếu server bỏ qua
+                            // ttl; undo lỗi chỉ log debug (xem
+                            // `schedule_recall_after`).
+                            Some((*ttl_ms / 1000) as u64)
                         }
                         _ => None,
                     };
@@ -4051,6 +4191,12 @@ async fn execute_anti_actions(
             anti::AntiAction::SendReactionNotice { data, .. } => {
                 notices.push(CollectedNotice::Reaction(data));
             }
+            anti::AntiAction::RecordRecall { msg } => {
+                // Ghi lịch sử thu hồi của nhóm (để `/antirecall xem` đọc
+                // lại). Không gửi gì về nhóm; lỗi ghi chỉ log trong
+                // record_recall, không chặn các action khôi phục sau đó.
+                router.record_recall(thread_id, msg).await;
+            }
             anti::AntiAction::SendRestoreText {
                 thread_id: tid,
                 text,
@@ -4060,12 +4206,19 @@ async fn execute_anti_actions(
             },
             anti::AntiAction::SendRestorePhoto {
                 thread_id: tid,
-                text: _,
+                text,
                 image_url,
             } => match download_to_temp(&image_url, "photo").await {
                 Ok(path) => {
                     let p = path.to_string_lossy().to_string();
-                    if let Err(e) = bot.send_attachment(&tid, &p, true).await {
+                    // Gửi kèm caption (text giải thích ai thu hồi/lúc
+                    // nào) trong CÙNG 1 tin như Zalo JS — trước đây dùng
+                    // send_attachment nên `text` bị bỏ, nhóm chỉ thấy
+                    // ảnh hiện lại mà không biết ngữ cảnh.
+                    if let Err(e) = bot
+                        .send_attachment_with_caption(&tid, &p, &text, &[], true)
+                        .await
+                    {
                         println!("[anti-recall] gửi ảnh khôi phục lỗi: {e}");
                     }
                     let _ = tokio::fs::remove_file(&path).await;
@@ -4759,11 +4912,33 @@ async fn handle_recall(
     let Some(cli) = recall.cli_msg_id.clone() else {
         return;
     };
+    // Tin gốc: ưu tiên RecentMap (RAM, ~ms). Miss thì tra worker
+    // message-cache (50k tin + snapshot đĩa) — RecentMap chỉ giữ 5000
+    // tin gần nhất TOÀN BOT nên tin cũ hơn vẫn còn trong worker mà
+    // trước đây bị bỏ qua ("undo-khong-tim-thay-cache").
     let cached = recent
         .lock()
         .unwrap()
         .get(&recall.thread_id, &cli)
         .cloned();
+    let cached = match cached {
+        Some(cached) => Some(cached),
+        None => {
+            let raw = router
+                .lookup_cached_message_by_cli(&recall.thread_id, &cli)
+                .await;
+            match raw {
+                Some(raw) => {
+                    println!(
+                        "[anti-recall] RecentMap miss {}/{} — lấy tin gốc từ worker cache",
+                        recall.thread_id, cli
+                    );
+                    cached_undo_value(&raw, &recall.thread_id, now_ms as i64)
+                }
+                None => None,
+            }
+        }
+    };
     let event = serde_json::json!({
         "threadId": recall.thread_id,
         "isSelf": recall.uid_from == bot.uid,
@@ -6792,7 +6967,9 @@ mod tests {
             | Reply::StyledText { text: t, .. }
             | Reply::Attachments { text: t, .. }
             | Reply::AttachmentRecall { text: t, .. }
-            | Reply::AttachmentWithMentionsRecall { text: t, .. } => t.clone(),
+            | Reply::AttachmentWithMentionsRecall { text: t, .. }
+            | Reply::AttachmentTtl { text: t, .. }
+            | Reply::AttachmentWithMentionsTtl { text: t, .. } => t.clone(),
             Reply::None => String::new(),
         }
     }
