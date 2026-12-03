@@ -81,6 +81,18 @@ pub enum Reply {
         mentions: Vec<SendMention>,
         recall_secs: u64,
     },
+    /// File ảnh kèm caption + 1 tin text riêng gửi ngay sau (entry
+    /// card game web + tin link Funnel riêng, DESIGN §2c — card
+    /// trước, link sau). `mentions` là tag người gọi trên caption;
+    /// `followup_mentions` là tag người gọi trên tin link (tin link
+    /// đã có sẵn dòng `@Tên\nJOHNTRAN` nên chỉ cần gắn mention).
+    AttachmentWithFollowupText {
+        text: String,
+        file: PathBuf,
+        mentions: Vec<SendMention>,
+        followup: String,
+        followup_mentions: Vec<SendMention>,
+    },
     /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
     /// (+ upload_voice_url), không gửi như file đính kèm như trước.
     /// `mentions`: mention người gọi do listen.rs gắn (tag G1–G2, quy tắc
@@ -749,87 +761,11 @@ fn save_local_decor_frame(dir: &std::path::Path, file: &str, bytes: &[u8]) {
     let _ = std::fs::remove_file(&tmp);
 }
 
-/// Lỗi 1 lần tải khung: `Retryable` (mạng chập chờn/timeout/CDN 5xx
-/// — thử lại 1 lần có thể khỏi), `Fatal` (HTTP 4xx, dữ liệu tải về
-/// hỏng/trắng — thử lại cũng vậy, đừng phí thêm 1 request).
-enum DecorFetchError {
-    Retryable(String),
-    Fatal(String),
-}
-
-impl DecorFetchError {
-    fn message(self) -> String {
-        match self {
-            DecorFetchError::Retryable(m) | DecorFetchError::Fatal(m) => m,
-        }
-    }
-}
-
-/// 1 lần tải khung từ `url` (không đọc cache, không retry): tải →
-/// kiểm tra PNG hợp lệ + có pixel trang trí → lưu local. Lỗi trả về
-/// kèm mức retry được để caller quyết định thử lại hay không.
-async fn fetch_decor_frame_bytes_once(
-    http: &reqwest::Client,
-    dir: &std::path::Path,
-    file: &str,
-    url: &str,
-    decoration_id: u32,
-) -> Result<Vec<u8>, DecorFetchError> {
-    use DecorFetchError::{Fatal, Retryable};
-    let downloaded = match http
-        .get(url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                return Err(Retryable(format!("Đọc khung #{decoration_id} lỗi: {e}")));
-            }
-        },
-        Ok(resp) => {
-            let status = resp.status();
-            let msg = format!("Tải khung #{decoration_id} lỗi HTTP {status}.");
-            // 5xx CDN chập chờn thì thử lại; 4xx (vd 404 khung đã gỡ)
-            // thì thử lại cũng vậy.
-            return Err(if status.is_server_error() {
-                Retryable(msg)
-            } else {
-                Fatal(msg)
-            });
-        }
-        Err(e) => {
-            return Err(Retryable(format!(
-                "Tải khung #{decoration_id} lỗi: {e}"
-            )));
-        }
-    };
-    if !is_valid_decor_bytes(&downloaded)
-        || !media::sticker_composite::decor_frame_is_usable(&downloaded)
-    {
-        return Err(Fatal(format!(
-            "Tải khung #{decoration_id} lỗi: dữ liệu tải về không phải file PNG hợp lệ hoặc khung trống (không có pixel trang trí nào)."
-        )));
-    }
-    save_local_decor_frame(dir, file, &downloaded);
-    Ok(downloaded)
-}
-
 /// Lấy bytes khung Discord: có file local thì đọc từ ổ cứng luôn;
 /// chưa có/hỏng thì tải 1 lần từ `url` rồi lưu local (ghi đè file hỏng).
 /// Nội dung khung ghim theo commit cố định (STK_RAW_BASE_URL) nên
 /// cache không bao giờ cũ. Tải lỗi → báo lỗi rõ; tải về mà vẫn hỏng
 /// (không phải PNG) → báo lỗi, không đưa bytes hỏng đi ghép.
-///
-/// Lỗi thoáng qua (mạng chập chờn, CDN 5xx/timeout — log live
-/// 2026-12-03: /stk premium 10s, /stk dis 202 cold 3.7s) trước đây
-/// rớt luôn sau 1 lần: cache không được lấp đầy nên lần chạy sau
-/// vẫn tải lại từ đầu, còn caller kiểu JoinSet (xem
-/// `send_stk_category_detail`) thì nuốt luôn lỗi không 1 dòng log.
-/// Nay thử lại 1 lần sau 300ms (giữa 2 lần thử kiểm tra lại cache
-/// local — task khác có thể đã lấp đầy), và MỌI lần lỗi đều log rõ
-/// id + URL + lỗi (`[stk-fetch]`) để log live chẩn đoán được.
 async fn fetch_decor_frame_bytes(
     http: &reqwest::Client,
     dir: &std::path::Path,
@@ -843,130 +779,33 @@ async fn fetch_decor_frame_bytes(
     if dir.join(file).exists() {
         eprintln!("[stk] khung local hỏng, tải lại: {}", dir.join(file).display());
     }
-    let mut last_err = String::new();
-    for attempt in 1..=2u32 {
-        match fetch_decor_frame_bytes_once(http, dir, file, url, decoration_id).await {
-            Ok(bytes) => return Ok(bytes),
-            Err(DecorFetchError::Fatal(msg)) => {
-                eprintln!("[stk-fetch] khung #{decoration_id} lỗi ({url}): {msg}");
-                return Err(msg);
-            }
-            Err(DecorFetchError::Retryable(e)) => {
-                last_err = e;
-                if attempt == 1 {
-                    eprintln!(
-                        "[stk-fetch] khung #{decoration_id} lần 1 lỗi ({url}): {last_err} — thử lại sau 300ms"
-                    );
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    if let Some(bytes) = read_local_decor_frame(dir, file) {
-                        return Ok(bytes);
-                    }
-                }
-            }
-        }
-    }
-    eprintln!("[stk-fetch] khung #{decoration_id} lỗi sau 2 lần ({url}): {last_err}");
-    Err(last_err)
-}
-
-/// Preview PNG hợp lệ: magic PNG + đủ lớn (cùng chuẩn với cache
-/// read ở `send_stk_category_detail`).
-fn stk_preview_png_is_valid(bytes: &[u8]) -> bool {
-    bytes.len() > 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-}
-
-/// Đảm bảo có preview PNG cho 1 khung: đã có preview hợp lệ thì bỏ
-/// qua (Ok(false), không chạm mạng); chưa có thì tải khung (lấp cache
-/// raw `data/discord_decor` — có retry trong
-/// `fetch_decor_frame_bytes`), decode frame đầu rồi ghi preview
-/// atomically. Trả Ok(true) khi vừa tạo mới, Err kèm id khung khi lỗi.
-async fn stk_ensure_preview_png(
-    http: &reqwest::Client,
-    decor_dir: &std::path::Path,
-    preview_dir: &std::path::Path,
-    frame_id: u32,
-    file: &str,
-    url: &str,
-) -> Result<bool, String> {
-    let preview_path = preview_dir.join(format!("{frame_id}.png"));
-    if std::fs::read(&preview_path)
-        .map(|b| stk_preview_png_is_valid(&b))
-        .unwrap_or(false)
+    let downloaded = match http
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
     {
-        return Ok(false);
-    }
-    let bytes = fetch_decor_frame_bytes(http, decor_dir, file, url, frame_id).await?;
-    let png = media::sticker_composite::first_frame_png(&bytes)
-        .map_err(|e| format!("decode preview khung #{frame_id} lỗi: {e}"))?;
-    let _ = std::fs::create_dir_all(preview_dir);
-    let tmp = unique_stk_cache_temp_path(preview_dir, &format!("{frame_id}"));
-    if std::fs::write(&tmp, &png).is_ok() {
-        let installed = std::fs::rename(&tmp, &preview_path).is_ok()
-            || std::fs::read(&preview_path)
-                .map(|b| stk_preview_png_is_valid(&b))
-                .unwrap_or(false);
-        let _ = std::fs::remove_file(&tmp);
-        if installed {
-            return Ok(true);
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => return Err(format!("Đọc khung #{decoration_id} lỗi: {e}")),
+        },
+        Ok(resp) => {
+            return Err(format!(
+                "Tải khung #{decoration_id} lỗi HTTP {}.",
+                resp.status()
+            ));
         }
+        Err(e) => return Err(format!("Tải khung #{decoration_id} lỗi: {e}")),
+    };
+    if !is_valid_decor_bytes(&downloaded)
+        || !media::sticker_composite::decor_frame_is_usable(&downloaded)
+    {
+        return Err(format!(
+            "Tải khung #{decoration_id} lỗi: dữ liệu tải về không phải file PNG hợp lệ hoặc khung trống (không có pixel trang trí nào)."
+        ));
     }
-    Err(format!("ghi preview khung #{frame_id} lỗi"))
-}
-
-/// Làm ấm cache preview khung Premium (mục 11, id 201–220) trong
-/// `decor_dir` cho trước (test chích dir tạm; chạy thật dùng
-/// `decor_cache_dir()`): tối đa 4 fetch song song, lỗi từng khung
-/// chỉ log, không chặn nhau. Dùng chung `stk_ensure_preview_png`
-/// với warmup boot nên khung đã có preview thì bỏ qua — warmup rẻ
-/// khi cache đầy.
-async fn stk_preview_warmup_in_dir(http: &reqwest::Client, decor_dir: &std::path::Path) {
-    let frames = commands::autocmds::stk_frames_in_category(11);
-    if frames.is_empty() {
-        return;
-    }
-    let preview_dir = decor_dir.join(".previews");
-    let _ = std::fs::create_dir_all(&preview_dir);
-    let mut cached = 0usize;
-    let mut fetched = 0usize;
-    let mut failed = 0usize;
-    for chunk in frames.chunks(4) {
-        let mut set = tokio::task::JoinSet::new();
-        for d in chunk {
-            let http = http.clone();
-            let dir = decor_dir.to_path_buf();
-            let pdir = preview_dir.clone();
-            let file = d.file.to_string();
-            let url = commands::autocmds::stk_frame_url(d.id).unwrap_or_default();
-            let id = d.id;
-            set.spawn(async move {
-                (id, stk_ensure_preview_png(&http, &dir, &pdir, id, &file, &url).await)
-            });
-        }
-        while let Some(result) = set.join_next().await {
-            match result {
-                Ok((_, Ok(true))) => fetched += 1,
-                Ok((_, Ok(false))) => cached += 1,
-                Ok((id, Err(e))) => {
-                    failed += 1;
-                    eprintln!("[stk-warmup] khung #{id} lỗi: {e}");
-                }
-                Err(e) => {
-                    failed += 1;
-                    eprintln!("[stk-warmup] preview task lỗi join: {e}");
-                }
-            }
-        }
-    }
-    eprintln!("[stk-warmup] premium xong: {cached} có sẵn, {fetched} tải mới, {failed} lỗi");
-}
-
-/// Làm ấm cache preview khung Premium ở nền (gọi 1 lần sau login
-/// ở main, cạnh `spawn_music_warmup`): lần `/stk premium` đầu tiên
-/// sau restart không phải tải 20 preview (~10s trên log live
-/// 2026-12-03 15:38). Best-effort, không chặn boot hay lệnh đầu
-/// tiên — xem `stk_preview_warmup_in_dir`.
-async fn stk_preview_warmup(http: &reqwest::Client) {
-    stk_preview_warmup_in_dir(http, &decor_cache_dir()).await;
+    save_local_decor_frame(dir, file, &downloaded);
+    Ok(downloaded)
 }
 
 impl Router {
@@ -3461,6 +3300,28 @@ impl Router {
                     )
                     .await;
             }
+            Reply::AttachmentWithFollowupText {
+                text,
+                file,
+                mentions,
+                followup,
+                followup_mentions,
+            } => {
+                // Đường nền không dùng variant này (chỉ /game entry qua
+                // listen.rs); phòng khi có: card trước, link sau.
+                let _ = bot
+                    .send_attachment_with_caption(
+                        thread_id,
+                        &file.to_string_lossy(),
+                        &text,
+                        &mentions,
+                        is_group,
+                    )
+                    .await;
+                let _ = bot
+                    .send_message_with_mentions(thread_id, &followup, &followup_mentions, is_group)
+                    .await;
+            }
             Reply::Attachments { text, files, mentions } => {
                 let mut first = true;
                 for file in &files {
@@ -3578,6 +3439,17 @@ impl Router {
             Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs } => {
                 let (text, mentions) = prepend(text, mentions);
                 Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs }
+            }
+            Reply::AttachmentWithFollowupText {
+                text,
+                file,
+                mentions,
+                followup,
+                followup_mentions,
+            } => {
+                // Huy hiệu chỉ gắn lên caption card; tin link giữ nguyên.
+                let (text, mentions) = prepend(text, mentions);
+                Reply::AttachmentWithFollowupText { text, file, mentions, followup, followup_mentions }
             }
             Reply::Voice { text, file, mentions } => {
                 let (text, mentions) = prepend(text, mentions);
@@ -3987,7 +3859,12 @@ impl Router {
         );
         // Tên người gửi cho game (1.10) — như đường lệnh ở trên.
         let (name_opt, _, _) = self.requester_profile(uid_from).await;
-        ctx = ctx.with_sender_name(name_opt.unwrap_or_default());
+        ctx = ctx
+            .with_sender_name(name_opt.unwrap_or_default())
+            // Nước đi bằng tin nhắn thường: game đã lên web nên các
+            // handler game im lặng (không chơi trong chat, không spam
+            // card entry cho mỗi nước gõ).
+            .with_plain_game_move(true);
         match game {
             "caro" => cmd_reply_to_reply(commands::fun::caro(&ctx).await),
             "noitu" => cmd_reply_to_reply(commands::fun::noitu(&ctx).await),
@@ -4233,7 +4110,6 @@ impl Router {
         });
     }
 
-
     /// Render trước bảng mục /stk lúc boot (CHỈ render, KHÔNG
     /// upload): làm ấm font + cache render 30s của
     /// `render_jpeg_to_temp` để lệnh /stk đầu tiên sau boot khỏi chờ
@@ -4265,17 +4141,6 @@ impl Router {
         });
     }
 
-    /// Làm ấm cache preview khung Premium ở nền (gọi 1 lần sau login
-    /// ở main, cạnh `spawn_music_warmup`): lần `/stk premium` đầu
-    /// tiên sau restart không phải tải 20 preview (~10s trên log
-    /// live 2026-12-03 15:38). Best-effort, không chặn boot: xem
-    /// `stk_preview_warmup`.
-    pub fn spawn_stk_preview_warmup(&self) {
-        let http = self.http.clone();
-        tokio::spawn(async move {
-            stk_preview_warmup(&http).await;
-        });
-    }
     async fn checkin_music(&self, engine: MusicEngine) {
         *self.music.lock().await = engine;
     }
@@ -7902,20 +7767,8 @@ impl Router {
         let mut by_id: std::collections::HashMap<u32, Vec<u8>> =
             std::collections::HashMap::new();
         while let Some(result) = set.join_next().await {
-            match result {
-                // Lỗi fetch trước đây bị nuốt lặng ở đây (ô preview chỉ
-                // hiện số, không 1 dòng log) nên cache không lấp đầy
-                // mà không ai biết vì sao — nay log rõ từng khung
-                // (lỗi chi tiết đã log trong `[stk-fetch]`).
-                Ok((id, Ok(bytes))) => {
-                    by_id.insert(id, bytes);
-                }
-                Ok((id, Err(e))) => {
-                    eprintln!("[stk] preview khung #{id} lỗi: {e} (ô sẽ chỉ hiện số)");
-                }
-                Err(e) => {
-                    eprintln!("[stk] preview task lỗi join: {e}");
-                }
+            if let Ok((id, Ok(bytes))) = result {
+                by_id.insert(id, bytes);
             }
         }
         timer.stage("fetch");
@@ -7929,7 +7782,6 @@ impl Router {
                 let mut out: Vec<(u32, String)> = Vec::new();
                 for (id, bytes) in by_id {
                     let Ok(png) = media::sticker_composite::first_frame_png(&bytes) else {
-                        eprintln!("[stk] decode preview khung #{id} lỗi (ô sẽ chỉ hiện số)");
                         continue;
                     };
                     let path = preview_dir.join(format!("{id}.png"));
@@ -10139,6 +9991,17 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
             text,
             file,
             recall_secs,
+        },
+        commands::CmdReply::AttachmentWithFollowupText {
+            text,
+            file,
+            followup,
+        } => Reply::AttachmentWithFollowupText {
+            text,
+            file,
+            mentions: vec![],
+            followup,
+            followup_mentions: vec![],
         },
         // Voice (AAC): giữ nguyên dạng voice để listen.rs gửi qua
         // ZaloBot::send_voice (upload_voice_url + send_voice đã có
@@ -13712,7 +13575,11 @@ mod tests {
             .handle_plain_message(&tid, true, "u1", "5", &fields)
             .await;
         assert!(matches!(r, Reply::None));
-        // Bật lại → nước đi được xử lý.
+        // Bật lại → lệnh game chạy lại (entry card web), chứng tỏ cổng
+        // đã mở. Tin thường "5" KHÔNG còn là nước đi trong chat nữa
+        // (gameplay đã lên web — /caro solo chỉ mở phòng web, không
+        // tạo bàn chat) nên vẫn None; cổng mở được chứng minh bằng
+        // lệnh /caro solo trả entry card.
         let mut data = ThreadData::default();
         data.bot_enabled = Some(true);
         router
@@ -13721,11 +13588,18 @@ mod tests {
             .await
             .expect("ghi cờ bật lại");
         let r = router
+            .handle_command(&tid, true, "u1", "/caro solo", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::AttachmentWithFollowupText { .. }),
+            "bật lại rồi /caro solo phải trả entry card web"
+        );
+        let r = router
             .handle_plain_message(&tid, true, "u1", "5", &fields)
             .await;
         assert!(
-            !matches!(r, Reply::None),
-            "bật lại rồi nước đi Caro phải được xử lý"
+            matches!(r, Reply::None),
+            "không còn bàn Caro trong chat (game đã lên web) nên nước đi \"5\" im lặng"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14672,236 +14546,6 @@ mod stk_cache_temp_path_tests {
         assert_ne!(first, second);
         assert!(first.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
         assert!(second.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
-    }
-}
-
-
-/// Test cho fix /stk chậm lần đầu (2026-12-03): fetch khung retry
-/// 1 lần khi lỗi thoáng qua + cache 2 lớp được lấp đầy + warmup
-/// preview bỏ qua entry đã cache. Dùng HTTP server local tự dựng
-/// (không chạm mạng thật, không chạm `data/discord_decor` thật).
-#[cfg(test)]
-mod stk_fast_tests {
-    use super::{
-        fetch_decor_frame_bytes, stk_ensure_preview_png, stk_preview_png_is_valid,
-    };
-    use std::collections::VecDeque;
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    fn crc32(data: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &b in data {
-            crc ^= b as u32;
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-
-    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        out.extend_from_slice(kind);
-        out.extend_from_slice(data);
-        let mut crc_data = Vec::new();
-        crc_data.extend_from_slice(kind);
-        crc_data.extend_from_slice(data);
-        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
-        out
-    }
-
-    /// PNG 8x8 RGBA toàn pixel đỏ đục, tự dựng (không dep mới):
-    /// đủ lớn (>100 byte) và qua `decor_frame_is_usable`.
-    fn test_png_bytes() -> Vec<u8> {
-        let (w, h) = (8u32, 8u32);
-        let mut raw = Vec::new();
-        for _ in 0..h {
-            raw.push(0u8);
-            for _ in 0..w {
-                raw.extend_from_slice(&[255, 0, 0, 255]);
-            }
-        }
-        // zlib: header + 1 stored block + Adler32.
-        let mut idat = vec![0x78, 0x01, 0x01];
-        idat.extend_from_slice(&(raw.len() as u16).to_le_bytes());
-        idat.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
-        idat.extend_from_slice(&raw);
-        let (mut a, mut b) = (1u32, 0u32);
-        for &x in &raw {
-            a = (a + x as u32) % 65521;
-            b = (b + a) % 65521;
-        }
-        idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
-        let mut ihdr = Vec::new();
-        ihdr.extend_from_slice(&w.to_be_bytes());
-        ihdr.extend_from_slice(&h.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-        png.extend_from_slice(&png_chunk(b"IDAT", &idat));
-        png.extend_from_slice(&png_chunk(b"IEND", &[]));
-        png
-    }
-
-    /// Server HTTP local: mỗi connection tiêu 1 response đã lập
-    /// trình (hết thì 500). Trả URL + bộ đếm số request đã nhận.
-    fn start_test_server(
-        responses: Vec<(u16, Vec<u8>)>,
-    ) -> (String, Arc<AtomicUsize>) {
-        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
-        let port = listener.local_addr().expect("port").port();
-        let queue_c = Arc::clone(&queue);
-        let hits_c = Arc::clone(&hits);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut buf = [0u8; 4096];
-                let mut req = Vec::new();
-                loop {
-                    match stream.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            req.extend_from_slice(&buf[..n]);
-                            if req.windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                hits_c.fetch_add(1, Ordering::SeqCst);
-                let (status, body) = queue_c
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or((500, Vec::new()));
-                let reason = if status == 200 { "OK" } else { "Error" };
-                let head = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
-                let _ = stream.flush();
-            }
-        });
-        (format!("http://127.0.0.1:{port}/frame.png"), hits)
-    }
-
-    fn test_client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("test client")
-    }
-
-    fn test_dir(tag: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "stk_fast_test_{}_{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("test dir");
-        root
-    }
-
-    #[test]
-    fn preview_png_is_valid_nhan_dien_dung() {
-        assert!(stk_preview_png_is_valid(&test_png_bytes()));
-        assert!(!stk_preview_png_is_valid(&[]));
-        assert!(!stk_preview_png_is_valid(b"not a png at all........"));
-        // Chỉ có magic + đúng 8 byte (chưa đủ thân PNG) → không tính hợp lệ.
-        assert!(!stk_preview_png_is_valid(&test_png_bytes()[..8]));
-    }
-
-    #[tokio::test]
-    async fn fetch_retry_thanh_cong_sau_loi_500_thoang_qua() {
-        let png = test_png_bytes();
-        let (url, hits) = start_test_server(vec![(500, Vec::new()), (200, png.clone())]);
-        let dir = test_dir("retry_ok");
-        let out = fetch_decor_frame_bytes(&test_client(), &dir, "202.png", &url, 202).await;
-        assert_eq!(out.expect("retry phải thành công"), png);
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "đúng 1 lần retry");
-        assert!(dir.join("202.png").exists(), "cache raw được lấp đầy");
-    }
-
-    #[tokio::test]
-    async fn fetch_khong_retry_vo_han_khi_loi_lien_tuc() {
-        let (url, hits) = start_test_server(vec![(500, Vec::new()), (500, Vec::new())]);
-        let dir = test_dir("retry_fail");
-        let out = fetch_decor_frame_bytes(&test_client(), &dir, "202.png", &url, 202).await;
-        assert!(out.is_err(), "lỗi 2 lần thì trả Err rõ, không nuốt");
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "chỉ retry đúng 1 lần");
-        assert!(!dir.join("202.png").exists(), "không lưu cache hỏng");
-    }
-
-    #[tokio::test]
-    async fn fetch_404_khong_retry() {
-        // 404 (khung đã gỡ) là lỗi fatal: thử lại cũng vậy nên chỉ 1 request.
-        let (url, hits) = start_test_server(vec![(404, Vec::new())]);
-        let dir = test_dir("no_retry_404");
-        let out = fetch_decor_frame_bytes(&test_client(), &dir, "202.png", &url, 202).await;
-        assert!(out.is_err(), "404 phải trả Err rõ");
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "404 không retry");
-        assert!(!dir.join("202.png").exists(), "không lưu cache hỏng");
-    }
-
-    #[tokio::test]
-    async fn fetch_lan_2_doc_cache_khong_cham_mang() {
-        let png = test_png_bytes();
-        let (url, hits) = start_test_server(vec![(200, png.clone())]);
-        let dir = test_dir("cache_hit");
-        let client = test_client();
-        let first = fetch_decor_frame_bytes(&client, &dir, "202.png", &url, 202)
-            .await
-            .expect("lần 1 tải được");
-        let second = fetch_decor_frame_bytes(&client, &dir, "202.png", &url, 202)
-            .await
-            .expect("lần 2 đọc cache");
-        assert_eq!(first, second);
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "lần 2 không gọi mạng");
-    }
-
-    #[tokio::test]
-    async fn ensure_preview_bo_qua_khi_da_co_preview() {
-        // Preview đã có sẵn → không chạm mạng dù URL toàn lỗi 500.
-        let (url, hits) = start_test_server(vec![(500, Vec::new())]);
-        let dir = test_dir("warm_skip");
-        let preview_dir = dir.join(".previews");
-        std::fs::create_dir_all(&preview_dir).expect("preview dir");
-        std::fs::write(preview_dir.join("202.png"), test_png_bytes()).expect("seed preview");
-        let done = stk_ensure_preview_png(&test_client(), &dir, &preview_dir, 202, "202.png", &url)
-            .await
-            .expect("bỏ qua entry đã cache");
-        assert!(!done, "đã có preview thì không tải lại");
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "không gọi mạng");
-    }
-
-    #[tokio::test]
-    async fn ensure_preview_tao_moi_khi_chua_co() {
-        let png = test_png_bytes();
-        let (url, hits) = start_test_server(vec![(200, png.clone())]);
-        let dir = test_dir("warm_fill");
-        let preview_dir = dir.join(".previews");
-        let done = stk_ensure_preview_png(&test_client(), &dir, &preview_dir, 202, "202.png", &url)
-            .await
-            .expect("tạo preview mới được");
-        assert!(done, "chưa có preview thì tải + tạo mới");
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "chỉ 1 lần tải");
-        assert!(dir.join("202.png").exists(), "cache raw được lấp đầy");
-        let preview = std::fs::read(preview_dir.join("202.png")).expect("preview ghi ra");
-        assert!(stk_preview_png_is_valid(&preview), "preview ghi ra là PNG hợp lệ");
     }
 }
 

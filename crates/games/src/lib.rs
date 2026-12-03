@@ -31,6 +31,7 @@ pub mod game_stats;
 pub mod ghepchu;
 pub mod noitu_cmd;
 pub mod sam_cmd;
+pub mod game_token;
 pub mod tlmn_cmd;
 pub mod tutien_cmd;
 pub mod escrow;

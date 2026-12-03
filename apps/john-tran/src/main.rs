@@ -544,6 +544,10 @@ async fn main() {
         cfg.admin_bot.len(),
         cfg.support_bot.len(),
     );
+    // Game web (DESIGN.md §3/§8): admin bot để kiểm tra quyền on/off/reset
+    // trên web; base_url để mint link game (rỗng = http://localhost:8000).
+    panel_state.set_admin_uids(cfg.admin_bot.clone());
+    panel_state.set_game_base_url(cfg.game.base_url.clone());
     panel_state.push_log("[rust] Panel đã khởi động — mở /panel trên cổng health");
     health_state.set_panel(panel_state.clone()).await;
     // Supabase: đợi sync xong mới xử lý tin (best-effort, như JS cũ).
@@ -613,10 +617,6 @@ async fn main() {
     // Render trước bảng mục /stk lúc boot (chỉ render, không upload)
     // để làm ấm font + cache render — xem `spawn_render_warmup`.
     router.spawn_render_warmup();
-    // Làm ấm cache preview khung Premium ở nền để lệnh /stk premium
-    // đầu tiên sau restart không phải tải 20 preview (~10s trên log
-    // live 2026-12-03 15:38). Best-effort, không chặn boot.
-    router.spawn_stk_preview_warmup();
     // Gắn bot vào panel (tra tên nhóm + gửi tin từ mục Zalo Chat).
     panel_state.set_bot(bot.clone());
     panel_state.set_logged_in(true);

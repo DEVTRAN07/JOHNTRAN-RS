@@ -2423,6 +2423,7 @@ mod tests {
             // Chỉ test helper: thêm field mới của CmdCtx (sender_name)
             // để literal đủ field — không đổi hành vi test nào.
             sender_name: String::new(),
+            plain_game_move: false,
         }
     }
 

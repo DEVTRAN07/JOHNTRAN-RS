@@ -176,6 +176,45 @@ pub async fn start(port: u16, state: Arc<HealthState>) {
                 return;
             }
 
+            // Game web: /game/* (trang + asset + API, chung cổng health).
+            // Asset tĩnh ở root (/game.css, /game_shell.js, /game_tt.js)
+            // cũng đi qua đây (trình duyệt phân giải tương đối từ /game).
+            // Cùng mẫu /panel: PanelState chưa có thì 503.
+            if path == "/game"
+                || path.starts_with("/game/")
+                || path == "/game.css"
+                || path == "/game_shell.js"
+                || path.starts_with("/game_")
+            {
+                let panel_state = state.panel.read().await.clone();
+                let (status, content_type, body): (&str, &str, Vec<u8>) = match panel_state {
+                    Some(ps) => match panel::routes::handle_game_request(
+                        method, path, query, body, &ps,
+                    )
+                    .await
+                    {
+                        Some(r) => (r.status_line(), r.content_type, r.body),
+                        None => (
+                            "404 Not Found",
+                            "text/plain",
+                            b"Khong co route game nay".to_vec(),
+                        ),
+                    },
+                    None => (
+                        "503 Service Unavailable",
+                        "text/plain",
+                        b"Panel chua khoi dong xong".to_vec(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                return;
+            }
+
             let (status, content_type, body): (&str, &str, Vec<u8>) = match path {
                 "/health" => {
                     let logged_in = state.logged_in.load(Ordering::SeqCst);

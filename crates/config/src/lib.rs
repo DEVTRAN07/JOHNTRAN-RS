@@ -94,6 +94,24 @@ impl Default for CanvasConfig {
     }
 }
 
+/// Cấu hình game web (DESIGN.md §3): URL công khai của bot để mint
+/// link game. Trống = `http://localhost:8000` (mở ngay trên Mac).
+/// User đặt `game.base_url = "https://<tên-máy>.<tailnet>.ts.net"`
+/// trong config.toml rồi restart bot (PanelState giữ bản sao từ lúc
+/// boot; /reloadconfig chỉ đổi Config của router).
+#[derive(Debug, Clone)]
+pub struct GameConfig {
+    pub base_url: String,
+}
+
+impl Default for GameConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PanelConfig {
     pub enabled: bool,
@@ -394,6 +412,7 @@ pub struct Config {
     pub music: MusicConfig,
     pub canvas: CanvasConfig,
     pub panel: PanelConfig,
+    pub game: GameConfig,
     pub zalo_client_config: ZaloClientConfig,
     pub ai: AiConfig,
     pub media: MediaConfig,
@@ -427,6 +446,7 @@ impl Default for Config {
             music: MusicConfig::default(),
             canvas: CanvasConfig::default(),
             panel: PanelConfig::default(),
+            game: GameConfig::default(),
             zalo_client_config: ZaloClientConfig::default(),
             ai: AiConfig::default(),
             media: MediaConfig::default(),
@@ -650,6 +670,7 @@ fn apply_env_value(cfg: &mut Config, path: &[String], raw: &str) {
         ("panel", "token", 2) => cfg.panel.token = unquote(raw),
         ("panel", "bridge_token", 2) => cfg.panel.bridge_token = unquote(raw),
         ("panel", "allowed_origins", 2) => cfg.panel.allowed_origins = split_list(raw),
+        ("game", "base_url", 2) => cfg.game.base_url = unquote(raw),
         ("zalo_client_config", "selflisten" | "self_listen", 2) => {
             cfg.zalo_client_config.self_listen = parse_bool_env(raw)
         }
@@ -1205,6 +1226,7 @@ fn apply_toml_scalar(cfg: &mut Config, section: &str, key: &str, val: &TomlValue
         ("panel", "port") => cfg.panel.port = toml_u64(val, cfg.panel.port as u64) as u16,
         ("panel", "token") => cfg.panel.token = toml_str(val),
         ("panel", "bridge_token") => cfg.panel.bridge_token = toml_str(val),
+        ("game", "base_url") => cfg.game.base_url = toml_str(val),
         ("zalo_client_config", "selfListen" | "self_listen") => {
             cfg.zalo_client_config.self_listen = toml_bool(val, cfg.zalo_client_config.self_listen)
         }
@@ -1580,6 +1602,7 @@ pub fn load(path: &str) -> Config {
                 ("panel", "port") => cfg.panel.port = parse_u16(val, cfg.panel.port),
                 ("panel", "token") => cfg.panel.token = strip_quotes(val),
                 ("panel", "bridge_token") => cfg.panel.bridge_token = strip_quotes(val),
+                ("game", "base_url") => cfg.game.base_url = strip_quotes(val),
                 ("zalo_client_config", "selfListen" | "self_listen") => {
                     cfg.zalo_client_config.self_listen = parse_bool(val)
                 }
@@ -1882,6 +1905,20 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn game_base_url_toml_va_yaml() {
+        let cfg = load_from_str_toml(
+            "[game]\nbase_url = \"https://may-chu.tailnet.ts.net\"\n",
+        );
+        assert_eq!(cfg.game.base_url, "https://may-chu.tailnet.ts.net");
+        let cfg = load_from_str(
+            "game:\n  base_url: \"https://may-chu.tailnet.ts.net\"\n",
+        );
+        assert_eq!(cfg.game.base_url, "https://may-chu.tailnet.ts.net");
+        // Mặc định trống (= http://localhost:8000 khi mint link).
+        assert_eq!(Config::default().game.base_url, "");
     }
 
     #[test]

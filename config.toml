@@ -52,6 +52,14 @@ token = "" # đặt qua PANEL__TOKEN; public Panel bắt buộc token mạnh t�
 bridge_token = "" # secret riêng cho bridge nội bộ; để trống sẽ tự sinh
 allowed_origins = [] # origin dashboard ngoài (vd https://devtran07.github.io), phân tách bằng dấu phẩy qua PANEL__ALLOWED_ORIGINS
 
+# ===== GAME WEB (chơi trên web thay vì trong Zalo) =====
+# base_url: URL gốc công khai để mint link game. Để trống = http://localhost:8000.
+# Muốn chơi từ ngoài: chạy `tailscale funnel 8000` trên Mac rồi đặt
+# base_url = "https://<tên-máy>.<tailnet>.ts.net" (xem DESIGN.md §3).
+# Mac phải bật + Tailscale chạy thì mới chơi được (KHÔNG 24/7).
+[game]
+base_url = ""
+
 # cấu hình của zalo-client
 [zalo_client_config]
 selfListen = true # true = bot xử lý cả tin do CHÍNH acc bot gửi (test bot bằng acc đã chạy bot)

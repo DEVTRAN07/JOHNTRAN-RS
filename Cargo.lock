@@ -822,6 +822,7 @@ checksum = "312d2295c7302019c395cfb90dacd00a82a2eabd700429bba9c7a3f38dbbe11b"
 name = "games"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -1591,8 +1592,10 @@ name = "panel"
 version = "0.1.0"
 dependencies = [
  "anti",
+ "canvas",
  "commands",
  "config",
+ "games",
  "serde",
  "serde_json",
  "store",

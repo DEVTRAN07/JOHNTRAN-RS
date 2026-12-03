@@ -2754,6 +2754,13 @@ impl TuTienStore {
         Self::default()
     }
 
+    /// Game có đang bật trong nhóm không (vắng = TẮT — khớp
+    /// `TuTienState::is_enabled`; web entry dùng để chặn link khi
+    /// admin đã `/tt off`, giữ ngữ nghĩa on/off cũ).
+    pub fn is_enabled(&self, thread_id: &str) -> bool {
+        self.state.is_enabled(thread_id)
+    }
+
     /// Bền qua restart: nạp state từ file JSON nếu có.
     pub fn with_file(path: impl Into<PathBuf>) -> Self {
         let path = path.into();

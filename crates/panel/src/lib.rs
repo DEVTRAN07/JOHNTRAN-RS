@@ -15,6 +15,14 @@
 //!   cần token đó (query `?token=` hoặc header `Authorization: Bearer`);
 //!   để trống = mở (bot chạy trên máy của chủ bot).
 
+pub mod game_api;
+pub mod game_api_caro;
+pub mod game_api_noitu;
+pub mod game_api_sam;
+pub mod game_api_tlmn;
+pub mod game_api_tt;
+pub mod game_assets;
+pub mod game_pages;
 pub mod page;
 pub mod routes;
 
@@ -127,6 +135,12 @@ pub struct PanelState {
     support_count: usize,
     bot: Mutex<Option<Arc<zalo::ZaloBot>>>,
     uid: Mutex<Option<String>>,
+    /// UID admin bot (config `admin_bot`) — web game kiểm tra quyền
+    /// toggle /tt và bàn luyện tập AI /tlmn (main đăng ký 1 lần).
+    admin_uids: Mutex<Vec<String>>,
+    /// URL gốc game web (`game.base_url` trong config; rỗng =
+    /// `http://localhost:8000`) — main đăng ký 1 lần.
+    game_base_url: Mutex<String>,
     group_names: Mutex<HashMap<String, (String, Instant)>>,
     /// Avatar nhóm (URL) — tra cùng lúc với tên nhóm từ
     /// `get_group_info` (`gridInfoMap[id].avatar`), cache 60s như tên.
@@ -187,6 +201,8 @@ impl PanelState {
             support_count,
             bot: Mutex::new(None),
             uid: Mutex::new(None),
+            admin_uids: Mutex::new(Vec::new()),
+            game_base_url: Mutex::new(String::new()),
             group_names: Mutex::new(HashMap::new()),
             group_avatars: Mutex::new(HashMap::new()),
             profiles: Mutex::new(HashMap::new()),
@@ -390,6 +406,229 @@ impl PanelState {
     pub fn set_bot(&self, bot: Arc<zalo::ZaloBot>) {
         *self.uid.lock().unwrap() = Some(bot.uid.clone());
         *self.bot.lock().unwrap() = Some(bot);
+    }
+
+    /// Đăng ký UID admin bot (main gọi 1 lần sau khi tạo PanelState).
+    pub fn set_admin_uids(&self, uids: Vec<String>) {
+        *self.admin_uids.lock().unwrap() = uids;
+    }
+
+    /// Đăng ký URL gốc game web (main gọi 1 lần, từ `game.base_url`).
+    pub fn set_game_base_url(&self, url: String) {
+        *self.game_base_url.lock().unwrap() = url;
+    }
+
+    /// UID có phải admin bot không (web game kiểm tra quyền toggle /
+    /// bàn luyện tập AI).
+    pub fn is_game_admin(&self, uid: &str) -> bool {
+        self.admin_uids.lock().unwrap().iter().any(|u| u == uid)
+    }
+
+    /// URL gốc game web; rỗng = `http://localhost:8000`.
+    pub fn game_base_url(&self) -> String {
+        let u = self.game_base_url.lock().unwrap().clone();
+        let u = u.trim().trim_end_matches('/');
+        if u.is_empty() {
+            "http://localhost:8000".to_string()
+        } else {
+            u.to_string()
+        }
+    }
+
+    /// Người gửi có phải admin bot không (DESIGN.md §8).
+    pub fn is_admin(&self, uid: &str) -> bool {
+        self.admin_uids.lock().unwrap().iter().any(|u| u == uid)
+    }
+
+    /// Alias của `is_admin` (tên caro/tt dùng).
+    pub fn is_admin_uid(&self, uid: &str) -> bool {
+        self.is_admin(uid)
+    }
+
+    /// Tên hiển thị Zalo thật của 1 uid (cache 1h qua `resolve_profiles`);
+    /// chưa tra được thì fallback uid (không bịa tên).
+    pub async fn display_name(&self, uid: &str) -> String {
+        let profiles = self.resolve_profiles(&[uid.to_string()]).await;
+        profiles
+            .get(uid)
+            .map(|p| p.display_name.clone())
+            .unwrap_or_else(|| uid.to_string())
+    }
+
+    /// Tên hiển thị Zalo thật của 1 uid (cache 1h như panel feed,
+    /// miss thì tra `get_user_info`). `None` = chưa tra được (caller
+    /// fallback về uid).
+    pub async fn resolve_display_name(&self, uid: &str) -> Option<String> {
+        let found = self.resolve_profiles(&[uid.to_string()]).await;
+        found.get(uid).map(|p| p.display_name.clone()).filter(|n| !n.trim().is_empty())
+    }
+
+    /// Game có đang bật trong nhóm không (JS mặc định BẬT — cờ chỉ tắt
+    /// khi `=== false`; sam/tt không có cờ → luôn true).
+    pub async fn game_enabled(&self, thread_id: &str, game: &str) -> bool {
+        let Ok(data) = store::threads::get_data(&self.store, thread_id).await else {
+            return true; // Không đọc được store → mặc định bật.
+        };
+        match game {
+            "caro" => data.caro_enabled.unwrap_or(true),
+            "noitu" => data.noitu_enabled.unwrap_or(true),
+            "tlmn" => data.tlmn_enabled.unwrap_or(true),
+            _ => true,
+        }
+    }
+
+    /// Bot có đang bật trong nhóm không (mặc định TẮT — nhóm OFF thì
+    /// sự kiện game im lặng, §2b).
+    pub async fn bot_enabled(&self, thread_id: &str) -> bool {
+        store::threads::get_data(&self.store, thread_id)
+            .await
+            .map(|d| d.bot_enabled.unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    /// Ghi cờ bật/tắt game của nhóm (hiệu ứng `SetGameEnabled` của
+    /// engine web). Trả lỗi khi game không có cờ bật/tắt.
+    pub async fn set_game_enabled(
+        &self,
+        thread_id: &str,
+        game: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let mut data = store::threads::get_data(&self.store, thread_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        match game {
+            "caro" => data.caro_enabled = Some(enabled),
+            "noitu" => data.noitu_enabled = Some(enabled),
+            "tlmn" => data.tlmn_enabled = Some(enabled),
+            _ => return Err(format!("Game '{game}' không có cờ bật/tắt")),
+        }
+        store::threads::set_data(&self.store, thread_id, &data)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Gửi ảnh kèm caption + mention vào thread (sự kiện game §2b).
+    /// `file` là đường dẫn file ảnh tạm (vd card Canvas đã render).
+    pub async fn send_attachment_caption(
+        &self,
+        thread_id: &str,
+        file: &std::path::Path,
+        caption: &str,
+        mentions: &[zalo::SendMention],
+        is_group: bool,
+    ) -> Result<i64, String> {
+        let bot = self.bot().ok_or_else(|| "Bot chưa đăng nhập".to_string())?;
+        let path = file
+            .to_str()
+            .ok_or_else(|| "Đường dẫn file không hợp lệ".to_string())?;
+        bot.send_attachment_with_caption(thread_id, path, caption, mentions, is_group)
+            .await
+    }
+
+    /// Người này có phải QTV nhóm không (tra `get_group_info` như
+    /// `fun.rs::is_group_admin` — dùng cho quyền bật/tắt game web).
+    /// Bot chưa login / tra lỗi → `false`.
+    pub async fn is_group_admin(&self, thread_id: &str, uid: &str) -> bool {
+        let Some(bot) = self.bot() else {
+            return false;
+        };
+        let Ok(info) = bot.get_group_info(vec![thread_id.to_string()]).await else {
+            return false;
+        };
+        commands::eventcmds::is_group_admin_from_info(&info, thread_id, uid)
+    }
+
+    /// Gửi 1 tin sự kiện game RIÊNG vào nhóm (DESIGN.md §2b): card
+    /// Canvas + caption (tag người chơi liên quan + JOHNTRAN do caller
+    /// soạn; mention thật kèm theo). Nhóm OFF (bot_enabled=false) thì
+    /// im lặng, không gửi. Lỗi gửi → false + log stderr, không retry
+    /// (tránh trùng tin). File tạm render xong xóa ngay.
+    pub async fn notify_group(
+        &self,
+        thread_id: &str,
+        spec: &Value,
+        caption: &str,
+        mentions: &[zalo::SendMention],
+    ) -> bool {
+        let enabled = store::threads::get_data(&self.store, thread_id)
+            .await
+            .map(|d| d.bot_enabled.unwrap_or(false))
+            .unwrap_or(false);
+        if !enabled {
+            return false;
+        }
+        let Some(bot) = self.bot() else {
+            return false;
+        };
+        let spec = spec.clone();
+        let path = match tokio::task::spawn_blocking(move || {
+            commands::game_entry::render_event_card_to_temp(&spec)
+        })
+        .await
+        {
+            Ok(Some(p)) => p,
+            _ => {
+                eprintln!("[game] render card su kien loi, khong gui ve nhom {thread_id}");
+                return false;
+            }
+        };
+        let path_str = path.to_string_lossy().to_string();
+        let r = bot
+            .send_attachment_with_caption_track(
+                thread_id,
+                &path_str,
+                caption,
+                mentions,
+                true,
+                None,
+            )
+            .await;
+        let _ = std::fs::remove_file(&path);
+        match r {
+            Ok(_) => {
+                self.push_log(&format!("[game] da gui tin su kien ve nhom {thread_id}"));
+                true
+            }
+            Err(e) => {
+                eprintln!("[game] gui tin su kien ve nhom {thread_id} loi: {e}");
+                false
+            }
+        }
+    }
+
+    /// Snapshot bàn Tiến Lên đã lưu bền (ThreadData.tlmn_room) — web
+    /// API khôi phục bàn sau restart (cùng dữ liệu fun.rs dùng).
+    pub async fn tlmn_room_snapshot(&self, thread_id: &str) -> Option<Value> {
+        store::threads::get_data(&self.store, thread_id)
+            .await
+            .ok()?
+            .tlmn_room
+            .clone()
+    }
+
+    /// Cờ bật/tắt Tiến Lên của nhóm (ThreadData.tlmn_enabled, mặc
+    /// định BẬT như JS): game tắt thì web API từ chối mọi action/state
+    /// — cùng luật với lệnh chat (entry card cũng không đưa link khi
+    /// game tắt, xem `fun::tlmn`).
+    pub async fn tlmn_game_enabled(&self, thread_id: &str) -> bool {
+        store::threads::get_data(&self.store, thread_id)
+            .await
+            .map(|d| d.tlmn_enabled.unwrap_or(true))
+            .unwrap_or(true)
+    }
+
+    /// Lưu/xóa snapshot bàn Tiến Lên (None = xóa sau khi ván kết
+    /// thúc/hủy). Trả false khi ghi store lỗi.
+    pub async fn save_tlmn_room(&self, thread_id: &str, room: Option<Value>) -> bool {
+        let mut data = match store::threads::get_data(&self.store, thread_id).await {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        data.tlmn_room = room;
+        store::threads::set_data(&self.store, thread_id, &data)
+            .await
+            .is_ok()
     }
 
     fn bot(&self) -> Option<Arc<zalo::ZaloBot>> {

@@ -1,0 +1,229 @@
+/* Game web — Aurora Flat (DESIGN.md §7): nền phẳng #0a0f1a, panel phẳng
+   #101c2e, hairline, chữ trắng/muted #8fa3b8, accent #62dcff.
+   Mobile-first, 1 cột < 640px; KHÔNG scroll ngang; nút chạm >= 44px;
+   chữ body >= 15px; KHÔNG blur/backdrop-filter, KHÔNG animation thừa.
+   Bản gộp 5 game: nền tlmn-a (đã đo §7) + block riêng caro/sam/noitu/tt.
+   Xung đột đã xử lý: .row = flex space-between (vừa button-row vừa
+   kv-row của tt, bỏ border-bottom); .players = grid tlmn (caro xếp dọc
+   1 cột trên mobile); .toast = fixed + #toast.show (bỏ dạng static của
+   caro); button.small 40px bị DROP (vi phạm 44px, không JS nào dùng). */
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: #0a0f1a; color: #eef2f7;
+  font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 15px; line-height: 1.5; overflow-x: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+a { color: #62dcff; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+h2 { font-size: 17px; margin: 0 0 8px; }
+p { margin: 0 0 10px; }
+.muted { color: #8fa3b8; }
+.num { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace; }
+.wrap { max-width: 720px; margin: 0 auto; padding: 12px 12px 40px; }
+header.top {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 10px 2px 12px; flex-wrap: wrap;
+  border-bottom: 1px solid #1c2b3d; margin-bottom: 12px;
+}
+header.top .ttl { font-weight: 800; font-size: 20px; }
+header.top .ttl span { color: #62dcff; }
+.wallet {
+  font-size: 14px; color: #8fa3b8; text-align: right; white-space: nowrap;
+}
+/* Màn hẹp: xếp dọc, ví được xuống dòng (không cắt chữ, không tràn). */
+@media (max-width: 639px) {
+  header.top { flex-direction: column; align-items: flex-start; }
+  header.top .ttl { font-size: 18px; }
+  .wallet { text-align: left; white-space: normal; }
+}
+.wallet b { color: #eef2f7; }
+.card {
+  background: #101c2e; border: 1px solid #1c2b3d; border-radius: 12px;
+  padding: 14px; margin-bottom: 12px;
+}
+.row { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: center; }
+.row + .row { margin-top: 8px; }
+.row button { flex: 1 1 auto; }
+.row .k { color: #8fa3b8; }
+.row .v { text-align: right; font-weight: 600; }
+button, .btn {
+  min-height: 44px; padding: 10px 16px; border-radius: 10px;
+  border: 1px solid #1c2b3d; background: #16283d; color: #eef2f7;
+  font-size: 15px; font-weight: 700; cursor: pointer; touch-action: manipulation;
+}
+button:active { background: #1d3349; }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: #62dcff; border-color: #62dcff; color: #06222e; }
+button.danger { background: transparent; border-color: #7a2e2e; color: #ff9a9a; }
+input[type=text], input[type=number] {
+  min-height: 44px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid #1c2b3d; background: #0a0f1a; color: #eef2f7;
+  font-size: 15px; width: 100%;
+}
+label { display: block; font-size: 14px; color: #8fa3b8; margin-bottom: 6px; }
+.players { display: grid; gap: 8px; list-style: none; margin: 0 0 8px; padding: 0; }
+.player {
+  display: flex; justify-content: space-between; gap: 8px; align-items: center;
+  background: #0a0f1a; border: 1px solid #1c2b3d; border-radius: 10px;
+  padding: 10px 12px; min-height: 48px;
+}
+.player.turn { border-color: #62dcff; }
+.player .nm { display: block; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.player .sym { font-size: 17px; font-weight: 800; }
+.player .sym.x { color: #62dcff; }
+.player .sym.o { color: #ff9ecf; }
+.player .st { color: #8fa3b8; font-size: 14px; white-space: nowrap; }
+.badge {
+  display: inline-block; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid #62dcff; color: #62dcff; font-size: 13px; font-weight: 700;
+}
+.badge.dim { border-color: #1c2b3d; color: #8fa3b8; }
+.badge.gold { border-color: #ffd166; color: #ffd166; }
+.badge.green { border-color: #5ee6a8; color: #5ee6a8; }
+.lastplay { font-size: 15px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.lastplay > .pcard { width: 44px; height: 60px; min-height: 60px; min-width: 44px; font-size: 15px; }
+.lastplay .pcard .suit { font-size: 16px; }
+.lastplay .cards { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.hand {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0;
+}
+.pcard {
+  width: 56px; height: 78px; border-radius: 8px; background: #f4f6f8; color: #101418;
+  border: 1px solid #c8d0d8; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; cursor: pointer;
+  font-weight: 800; user-select: none; touch-action: manipulation;
+  padding: 0;
+}
+.pcard > span { font-size: 18px; line-height: 1.1; }
+.pcard .r { font-size: 19px; line-height: 1.1; }
+.pcard .suit { font-size: 20px; line-height: 1; }
+.pcard .s { font-size: 20px; line-height: 1.1; }
+.pcard.red { color: #c81e2b; }
+.pcard.sel { transform: translateY(-8px); outline: 3px solid #62dcff; }
+.pcard:disabled { opacity: .55; cursor: default; }
+.pcard.mini { width: 34px; height: 48px; cursor: default; }
+.pcard.mini .r { font-size: 13px; }
+.pcard.mini .s { font-size: 14px; }
+.pcard.mini.sel { transform: none; outline: none; }
+.notice {
+  background: #101c2e; border: 1px solid #1c2b3d; border-left: 3px solid #62dcff;
+  border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 15px;
+}
+.notice:empty { display: none; }
+#toast {
+  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);
+  max-width: 92vw; background: #101c2e; border: 1px solid #62dcff; color: #eef2f7;
+  border-radius: 10px; padding: 12px 16px; font-size: 15px; display: none; z-index: 50;
+}
+#toast.show { display: block; }
+#toast.err { border-color: #ff6b6b; }
+.result { text-align: center; }
+.result .win { font-size: 20px; font-weight: 800; color: #62dcff; }
+.result .lose { font-size: 16px; color: #8fa3b8; }
+pre.settle {
+  white-space: pre-wrap; word-break: break-word; text-align: left;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 14px; color: #c7d3de; background: #0a0f1a;
+  border: 1px solid #1c2b3d; border-radius: 8px; padding: 10px; margin: 10px 0 0;
+}
+.kv { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; }
+.kv b { font-weight: 700; }
+.center { text-align: center; }
+@media (min-width: 640px) {
+  .wrap { padding: 16px 16px 48px; }
+  h1 { font-size: 22px; }
+  .players { grid-template-columns: 1fr 1fr; }
+}
+
+/* ── Caro: bàn 16×16 ── */
+.panel {
+  background: #101c2e; border: 1px solid #1e2f45; border-radius: 12px;
+  padding: 16px; margin-bottom: 12px;
+}
+.small { font-size: 13px; color: #8fa3b8; }
+.pill {
+  flex: none; font-size: 13px; color: #62dcff; border: 1px solid #1e2f45;
+  border-radius: 999px; padding: 6px 10px; white-space: nowrap;
+}
+.pill.bad { color: #ff8a8a; }
+.status { font-size: 15px; margin: 8px 0; }
+.status b { color: #62dcff; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.board {
+  display: grid; grid-template-columns: repeat(16, 1fr); gap: 2px;
+  width: 100%; max-width: 560px; margin: 12px auto 0;
+  touch-action: manipulation; user-select: none; -webkit-user-select: none;
+}
+.cell {
+  aspect-ratio: 1; min-height: 0; min-width: 0; padding: 0; border-radius: 4px;
+  border: 1px solid #1e2f45; background: #0d1826; color: #eef2f7;
+  font-size: 15px; font-weight: 700; line-height: 1;
+  display: grid; place-items: center;
+}
+.cell.x { color: #62dcff; }
+.cell.o { color: #ff9ecf; }
+.cell.win { background: #1d3a2a; border-color: #3fae6a; }
+.cell:disabled { opacity: 1; cursor: default; }
+.cell.playable:active { background: #1e3449; }
+
+/* ── Sâm Lốc ── */
+.turn-banner {
+  border: 1px solid #62dcff; color: #62dcff; border-radius: 8px;
+  padding: 10px 12px; margin: 10px 0; font-weight: 700;
+}
+.topbar { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.coins { color: #ffd166; font-weight: 700; white-space: nowrap; }
+.result-win { color: #ffd166; font-size: 18px; font-weight: 700; }
+.result-lose { color: #8fa3b8; }
+table.settle { width: 100%; border-collapse: collapse; font-size: 15px; }
+table.settle td { padding: 8px 4px; border-bottom: 1px solid #1c2b3d; }
+table.settle td.num { text-align: right; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+
+/* ── Nối Từ ── */
+.loading { color: #8fa3b8; text-align: center; padding: 32px 0; }
+.current {
+  font-size: 24px; font-weight: 800; text-align: center;
+  padding: 10px 8px; border: 1px solid rgba(98,220,255,.35);
+  border-radius: 10px; background: #0a0f1a; margin: 8px 0 4px;
+  word-break: break-word;
+}
+.last { text-align: center; color: #62dcff; font-weight: 700; font-size: 17px; }
+.turn { text-align: center; font-weight: 700; margin: 6px 0; }
+.turn.me { color: #62dcff; }
+.countdown { text-align: center; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; color: #8fa3b8; }
+.countdown.low { color: #ff6b6b; font-weight: 700; }
+.btnrow { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.btnrow button { flex: 1 1 auto; }
+.hist { list-style: none; margin: 8px 0 0; padding: 0; max-height: 220px; overflow-y: auto; }
+.hist li { padding: 7px 10px; border-bottom: 1px solid rgba(255,255,255,.06); font-size: 15px; }
+.hist li:last-child { border-bottom: 0; }
+.hist li b { color: #62dcff; }
+.players li { display: flex; justify-content: space-between; gap: 8px; padding: 7px 2px; border-bottom: 1px solid rgba(255,255,255,.06); }
+.players li:last-child { border-bottom: 0; }
+.players .pts { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #62dcff; }
+pre.text {
+  white-space: pre-wrap; word-break: break-word; margin: 6px 0;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 15px; line-height: 1.5;
+}
+
+/* ── Tu Tiên ── */
+.expbar { height: 10px; background: #0a0f1a; border: 1px solid #1e2f45; border-radius: 6px; overflow: hidden; }
+.expbar > i { display: block; height: 100%; background: #62dcff; width: 0%; transition: width 150ms linear; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+button.busy { opacity: .6; }
+select {
+  width: 100%; min-height: 44px; padding: 10px 12px; font-size: 15px;
+  border-radius: 10px; border: 1px solid #1c2b3d; background: #0a0f1a; color: #eef2f7;
+}
+table.bxh { width: 100%; border-collapse: collapse; font-size: 15px; }
+table.bxh th, table.bxh td { padding: 8px 6px; border-bottom: 1px solid #1a2a3d; text-align: left; }
+table.bxh td.n, table.bxh th.n { text-align: right; }
+table.bxh tr.me td { color: #62dcff; font-weight: 700; }
+#actions { display: grid; gap: 8px; margin-bottom: 12px; }
+.result { white-space: pre-wrap; word-break: break-word; }
+
+/* ── Container rỗng thì ẩn (trang gộp có đủ container cho 5 game) ── */
+#hub:empty, #actions:empty, #wallet:empty, #notice:empty { display: none; }

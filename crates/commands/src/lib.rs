@@ -21,6 +21,7 @@ pub mod daily_log;
 pub mod dict;
 pub mod eventcmds;
 pub mod fun;
+pub mod game_entry;
 pub mod getdis;
 pub mod getqr;
 pub mod media;
@@ -616,6 +617,12 @@ pub struct CmdCtx<'a> {
     pub msg_id: Option<String>,
     /// cliMsgId của chính tin nhắn lệnh.
     pub cli_msg_id: Option<String>,
+    /// `true` khi ctx này tới từ nước đi bằng tin nhắn thường (router
+    /// `handle_plain_message`, vd gõ "3b" để đánh bài) chứ không phải
+    /// lệnh có prefix. Game đã lên web: các handler game trả
+    /// `CmdReply::None` khi cờ này bật (không chơi trong chat nữa,
+    /// cũng không spam card entry cho mỗi nước gõ).
+    pub plain_game_move: bool,
 }
 
 impl<'a> CmdCtx<'a> {
@@ -650,6 +657,7 @@ impl<'a> CmdCtx<'a> {
             quoted_uid: fields.quoted_uid,
             msg_id: fields.msg_id,
             cli_msg_id: fields.cli_msg_id,
+            plain_game_move: false,
         }
     }
 
@@ -668,6 +676,13 @@ impl<'a> CmdCtx<'a> {
     /// TÍCH HỢP cho worker router Wave 2 ở cuối file).
     pub fn with_sender_name(mut self, name: impl Into<String>) -> Self {
         self.sender_name = name.into();
+        self
+    }
+
+    /// Đánh dấu ctx tới từ nước đi bằng tin nhắn thường (router
+    /// `handle_plain_message` gọi sau `new`).
+    pub fn with_plain_game_move(mut self, value: bool) -> Self {
+        self.plain_game_move = value;
         self
     }
 
@@ -706,6 +721,17 @@ pub enum CmdReply {
         text: String,
         file: std::path::PathBuf,
         recall_secs: u64,
+    },
+    /// File ảnh kèm caption + 1 tin text gửi RIÊNG ngay sau card
+    /// (DESIGN.md §2c — link game Funnel gửi riêng dạng xem trước
+    /// link, không nhét vào card). `followup` là nội dung tin text
+    /// riêng (đã gồm tag người gọi + JOHNTRAN + URL trần).
+    /// Router chuyển sang `Reply::AttachmentWithFollowupText`;
+    /// listen.rs gửi card trước, tin link sau, đúng thứ tự.
+    AttachmentWithFollowupText {
+        text: String,
+        file: std::path::PathBuf,
+        followup: String,
     },
     /// File voice (AAC, chuẩn voice Zalo — JS gửi qua api.sendVoice).
     /// Router chuyển sang Reply: hiện tại router map Voice → Attachment

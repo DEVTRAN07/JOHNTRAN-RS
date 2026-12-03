@@ -52,7 +52,7 @@ impl Response {
     }
 
     pub fn json_err(status: u16, msg: &str) -> Self {
-        Self::json(status, json!({ "error": msg }))
+        Self::json(status, json!({ "ok": false, "error": msg }))
     }
 
     pub fn html(status: u16, body: String) -> Self {
@@ -90,7 +90,7 @@ impl Response {
 
 /// Lấy giá trị 1 tham số query (?a=1&b=2). Không giải mã % — token
 /// panel là chuỗi đơn giản, không chứa ký tự đặc biệt.
-fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == key {
@@ -443,6 +443,19 @@ pub async fn handle_request(
     }
 }
 
+/// Xử lý 1 request game web (DESIGN.md §5): delegate sang
+/// `game_api::handle_game_request` (trang + asset + API đủ 5 game).
+/// Trả None khi path không thuộc game (health server tự xử route khác).
+/// Auth bằng token game riêng (§4) — KHÔNG dùng token panel.
+pub async fn handle_game_request(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    state: &Arc<PanelState>,
+) -> Option<Response> {
+    crate::game_api::handle_game_request(method, path, query, body, state).await
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,5 +956,310 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status, 404);
+    }
+
+    #[tokio::test]
+    async fn game_tlmn_tat_thi_api_tu_choi() {
+        // Tắt Tiến Lên trong store rồi mint token: action/state đều bị
+        // từ chối với câu "đã tắt" (cùng luật với lệnh chat).
+        let path = std::env::temp_dir().join(format!(
+            "panel-tlmn-off-{}.json",
+            std::process::id()
+        ));
+        let store = Arc::new(store::Store::new_json(path.to_str().unwrap()));
+        let mut data = store::ThreadData::default();
+        data.tlmn_enabled = Some(false);
+        store::threads::set_data(&store, "t1", &data)
+            .await
+            .unwrap();
+        let st = Arc::new(PanelState::new(store, "".to_string(), "BOT".into(), "/".into(), 1, 0));
+        let token = games::game_token::mint_named("u1", "t1", "tlmn", "Quang");
+        let body = serde_json::json!({"t": token, "action": "create", "args": []});
+        let r = handle_game_request(
+            "POST",
+            "/game/api/tlmn/action",
+            "",
+            body.to_string().as_bytes(),
+            &st,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 400);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert!(v["error"].as_str().unwrap_or("").contains("đã tắt"));
+        // State lỗi trả 401 theo quy ước sẵn của route state (action lỗi trả 400).
+        let r = handle_game_request(
+            "GET",
+            "/game/api/tlmn/state",
+            &format!("t={token}"),
+            &[],
+            &st,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 401);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert!(v["error"].as_str().unwrap_or("").contains("đã tắt"));
+    }
+
+    #[tokio::test]
+    async fn game_khong_token_tra_401_co_huong_dan() {
+        let st = state_for_test("");
+        let r = handle_game_request("GET", "/game/tlmn", "", &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 401);
+        let html = String::from_utf8(r.body).unwrap();
+        assert!(html.contains("Link hết hạn"), "thieu huong dan lay link moi");
+        assert!(html.contains("/tlmn"), "thieu lenh lay link moi");
+        assert!(!html.contains("game_tlmn.js"), "trang loi khong can JS game");
+        // Game không tồn tại → 404.
+        let r = handle_game_request("GET", "/game/khong-co", "t=x", &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 404);
+        // Không phải route game → None.
+        assert!(handle_game_request("GET", "/health", "", &[], &st)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn game_asset_tinh_tra_dung_loai_khong_can_token() {
+        let st = state_for_test("");
+        for (path, ctype, needle) in [
+            ("/game.css", "text/css; charset=utf-8", "#0a0f1a"),
+            ("/game_shell.js", "text/javascript; charset=utf-8", "GameShell"),
+            ("/game_tlmn.js", "text/javascript; charset=utf-8", "myHand"),
+        ] {
+            let r = handle_game_request("GET", path, "", &[], &st)
+                .await
+                .unwrap();
+            assert_eq!(r.status, 200, "{path} phai 200");
+            assert_eq!(r.content_type, ctype, "{path} sai loai");
+            assert!(
+                String::from_utf8_lossy(&r.body).contains(needle),
+                "{path} thieu {needle}"
+            );
+        }
+        // Cây gộp có đủ 5 game: asset game khác cũng 200.
+        let r = handle_game_request("GET", "/game_tt.js", "", &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.content_type, "text/javascript; charset=utf-8");
+        assert!(!r.body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn game_tlmn_mo_ban_qua_api() {
+        let st = state_for_test("");
+        let token = games::game_token::mint_named("u1", "t1", "tlmn", "Quang");
+        // Trang game với token đúng → 200 + shell đủ asset.
+        let r = handle_game_request("GET", "/game/tlmn", &format!("t={token}"), &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        let html = String::from_utf8(r.body).unwrap();
+        assert!(html.contains("/game.css"));
+        assert!(html.contains("/game_shell.js"));
+        assert!(html.contains("/game_tlmn.js"));
+        assert!(html.contains(&token));
+        // Action không token → lỗi, không mở bàn.
+        let body = serde_json::json!({"t": "sai", "action": "create", "args": []});
+        let r = handle_game_request(
+            "POST",
+            "/game/api/tlmn/action",
+            "",
+            body.to_string().as_bytes(),
+            &st,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 400);
+        // Action create → bàn chờ, chủ phòng là người mint token.
+        let body = serde_json::json!({"t": token, "action": "create", "args": []});
+        let r = handle_game_request(
+            "POST",
+            "/game/api/tlmn/action",
+            "",
+            body.to_string().as_bytes(),
+            &st,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 200);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["state"]["room"]["status"], "waiting");
+        assert_eq!(v["state"]["room"]["ownerId"], "u1");
+        assert_eq!(v["state"]["room"]["players"][0]["name"], "Quang");
+        // State polling → cùng bàn chờ.
+        let r = handle_game_request(
+            "GET",
+            "/game/api/tlmn/state",
+            &format!("t={token}"),
+            &[],
+            &st,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 200);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["state"]["room"]["status"], "waiting");
+        // Token game khác không mở được tlmn.
+        let other = games::game_token::mint_named("u1", "t1", "caro", "Quang");
+        let r = handle_game_request("GET", "/game/tlmn", &format!("t={other}"), &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 401);
+    }
+    // ── Sâm Lốc (port từ sam-b, đã sửa cho cây gộp) ──
+
+    fn sam_token(uid: &str, thread: &str) -> String {
+        games::game_token::mint(uid, thread, "sam")
+    }
+
+    fn body_json(s: &str) -> serde_json::Value {
+        serde_json::from_str(s).unwrap()
+    }
+
+    #[tokio::test]
+    async fn game_page_sam_token_dung_tra_html() {
+        let st = state_for_test("");
+        let thread = format!("t-game-page-{}", std::process::id());
+        let tok = sam_token("u1", &thread);
+        let r = handle_game_request("GET", "/game/sam", &format!("t={tok}"), &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.content_type, "text/html; charset=utf-8");
+        let html = String::from_utf8(r.body).unwrap();
+        assert!(html.contains("Sâm Lốc"), "{html}");
+        assert!(html.contains("/game.css"), "{html}");
+        assert!(html.contains("/game_sam.js"), "{html}");
+        // Trang gộp NHÚNG token (tlmn/tt cần) — khác sam-b gốc (token chỉ
+        // trong URL); trang chỉ phục vụ người cầm token hợp lệ.
+        assert!(html.contains(&tok), "trang gộp phải nhúng token: {html}");
+    }
+
+    #[tokio::test]
+    async fn game_page_token_sai_tra_401() {
+        let st = state_for_test("");
+        let r = handle_game_request("GET", "/game/sam", "t=sai", &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 401);
+        let html = String::from_utf8(r.body).unwrap();
+        assert!(html.contains("Link hết hạn"), "{html}");
+        // Token đúng game khác vẫn sai cho /game/sam.
+        let thread = format!("t-game-page-401-{}", std::process::id());
+        let tok = games::game_token::mint("u1", &thread, "caro");
+        let r = handle_game_request("GET", "/game/sam", &format!("t={tok}"), &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 401);
+    }
+
+    #[tokio::test]
+    async fn game_asset_khong_can_token_va_game_tt_200() {
+        let st = state_for_test("");
+        let r = handle_game_request("GET", "/game.css", "", &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.content_type, "text/css; charset=utf-8");
+        assert!(r.body.len() < 60_000, "game.css phải <60KB");
+        let r = handle_game_request("GET", "/game_shell.js", "", &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        let r = handle_game_request("GET", "/game_sam.js", "", &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.content_type, "text/javascript; charset=utf-8");
+        // Cây gộp có đủ 5 game: asset tt cũng 200, trang tt token sai → 401.
+        let r = handle_game_request("GET", "/game_tt.js", "", &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        let r = handle_game_request("GET", "/game/tt", "t=x", &[], &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 401);
+    }
+
+    #[tokio::test]
+    async fn game_api_sam_go_join_start_roi_state() {
+        // Ví test riêng (file tạm) — không ghi data/tlmn_wallet.json thật.
+        // Phải đặt trước lần dùng ví đầu tiên trong process test này.
+        std::env::set_var(
+            "TLMN_WALLET_FILE",
+            std::env::temp_dir()
+                .join(format!("panel-game-sam-wallet-{}.json", std::process::id()))
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let st = state_for_test("");
+        let thread = format!("t-game-api-sam-{}", std::process::id());
+        let tok1 = sam_token("u1", &thread);
+        let tok2 = sam_token("u2", &thread);
+        // go: mở bàn mới.
+        let body = body_json(&format!(
+            r#"{{"t":"{tok1}","action":"go","args":[],"name":"An"}}"#
+        ));
+        let r = handle_game_request("POST", "/game/api/sam/action", "", body.to_string().as_bytes(), &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["state"]["room"]["status"], "waiting", "{v}");
+        assert_eq!(v["state"]["room"]["players"][0]["name"], "An", "{v}");
+        assert_eq!(v["state"]["is_owner"], true, "{v}");
+        let room_id = v["state"]["room"]["id"].as_str().unwrap().to_string();
+        assert_eq!(room_id.len(), 5, "mã bàn 5 chữ số: {room_id}");
+        // join: người thứ 2 vào đúng mã bàn.
+        let body = body_json(&format!(
+            r#"{{"t":"{tok2}","action":"join","args":["{room_id}"],"name":"Bình"}}"#
+        ));
+        let r = handle_game_request("POST", "/game/api/sam/action", "", body.to_string().as_bytes(), &st)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["state"]["room"]["players"].as_array().unwrap().len(), 2, "{v}");
+        // state polling: thấy cùng bàn, không lộ bài người khác.
+        let r = handle_game_request("GET", "/game/api/sam/state", &format!("t={tok1}"), &[], &st)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["state"]["room"]["id"], room_id, "{v}");
+        assert_eq!(v["state"]["my_hand"].as_array().unwrap().len(), 0, "{v}");
+        // start: đếm ngược 10s (ví mặc định 100.000 xu đủ cược).
+        let body = body_json(&format!(r#"{{"t":"{tok1}","action":"start","args":[]}}"#));
+        let r = handle_game_request("POST", "/game/api/sam/action", "", body.to_string().as_bytes(), &st)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(
+            v["state"]["room"]["countdown_secs"].as_u64().unwrap_or(0) > 0,
+            "start phải đếm ngược: {v}"
+        );
+        // action lạ → 400; token sai → 401.
+        let body = body_json(&format!(r#"{{"t":"{tok1}","action":"danh-bai","args":[]}}"#));
+        let r = handle_game_request("POST", "/game/api/sam/action", "", body.to_string().as_bytes(), &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 400);
+        let body = body_json(r#"{"t":"sai","action":"go","args":[]}"#);
+        let r = handle_game_request("POST", "/game/api/sam/action", "", body.to_string().as_bytes(), &st)
+            .await
+            .unwrap();
+        assert_eq!(r.status, 401);
     }
 }

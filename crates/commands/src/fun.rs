@@ -70,6 +70,37 @@ fn text(msg: String) -> CmdReply {
     CmdReply::Text(msg)
 }
 
+/// Entry web của game (DESIGN.md §2/§2c): ủy quyền cho
+/// `crate::game_entry::entry_reply` (nền sam-b: mint token có tên +
+/// render card entry KHÔNG chứa link + tin link Funnel riêng; game tắt
+/// → trả đúng câu báo tắt của engine thay vì link web).
+async fn game_entry_reply(ctx: &CmdCtx<'_>, game: &str) -> CmdReply {
+    crate::game_entry::entry_reply(ctx, game).await
+}
+/// Lệnh game nào thì ở lại chat thay vì đi entry web: bật/tắt admin,
+/// chuyển xu, BXH, tra cứu — không phải gameplay. Gameplay còn lại
+/// (mở/vào bàn, đánh bài, xem trạng thái...) → entry web.
+fn game_stays_in_chat(game: &str, args: &[String]) -> bool {
+    let first = args.first().map(|a| a.to_lowercase());
+    let first = first.as_deref().unwrap_or("");
+    match game {
+        "tlmn" => matches!(first, "on" | "off" | "pay" | "nap" | "bxh" | "rank"),
+        "caro" => matches!(first, "on" | "off"),
+        "noitu" => matches!(
+            first,
+            "on" | "off" | "reset" | "check" | "words" | "gc" | "bxh" | "rank"
+        ),
+        // Sâm: KHÔNG có cờ bật/tắt trong ThreadData và engine cũng không
+        // có action on/off (JS cũng không có) — nhưng "on"/"off" vẫn ở
+        // lại chat để chạy engine như cũ (quyết định coordinator:
+        // on/off giữ trong chat cho TẤT CẢ game, không vào entry web).
+        // Cần toggle Sâm thật thì phải thêm ThreadData.sam_enabled +
+        // SamEffect::SetGameEnabled — ngoài phạm vi cây này.
+        "sam" => matches!(first, "on" | "off"),
+        _ => false,
+    }
+}
+
 /// Cờ bật/tắt game theo nhóm trong `ThreadData` (JS mặc định BẬT).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GameFlag {
@@ -525,7 +556,7 @@ fn take_notices(thread_id: &str) -> Vec<String> {
 }
 
 /// Ghép thông báo timeout đang chờ lên đầu câu trả lời (nếu có).
-fn with_pending_notices(thread_id: &str, msg: String) -> String {
+pub(crate) fn with_pending_notices(thread_id: &str, msg: String) -> String {
     let notices = take_notices(thread_id);
     if notices.is_empty() {
         return msg;
@@ -1595,12 +1626,23 @@ fn caro_apply_effects(store: &mut caro::CaroStore, effects: &[caro_cmd::CaroEffe
 }
 
 pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
+    // Game đã lên web (§2): nước đi bằng tin nhắn thường im lặng;
+    // lệnh gameplay trong nhóm → entry card + tin link riêng (§2c).
+    // on/off ở lại chat (điều khiển admin, cần chạy cả khi web sập).
+    if ctx.plain_game_move {
+        return CmdReply::None;
+    }
+    // Game đang tắt trong nhóm → KHÔNG đưa link web, để engine trả câu
+    // "đã tắt" trong chat như cũ (test caro_on_off_... bắt hành vi này).
+    let enabled = game_flag_enabled(ctx, GameFlag::Caro).await;
+    if ctx.is_group && !game_stays_in_chat("caro", &ctx.args) && enabled {
+        return game_entry_reply(ctx, "caro").await;
+    }
     let args: Vec<String> = ctx.args.clone();
     // on/off: delegate thẳng cho handler — nó kiểm tra admin bot, off
     // hủy ván đang chạy (trả lại bàn cờ "⚔️ CARO ĐÃ HỦY") và trả đúng
     // câu báo JS ("✅ Đã bật..." / "🚫 Đã tắt..."); adapter chỉ lưu cờ
     // thật vào ThreadData qua effect SetGameEnabled (xem dưới).
-    let enabled = game_flag_enabled(ctx, GameFlag::Caro).await;
     // other_game_busy thật (JS chặn mở Caro khi nhóm đang có Nối Từ /
     // Ghép Chữ): đọc state game thật, không hardcode.
     let other_game_busy = {
@@ -1792,12 +1834,23 @@ fn noitu_apply_effects(effects: &[noitu_cmd::NoituEffect], thread_id: &str) {
 }
 
 pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
+    // Game đã lên web (§2): nước đi bằng tin nhắn thường im lặng;
+    // lệnh gameplay trong nhóm → entry card + tin link riêng (§2c).
+    // on/off/reset/tra cứu/gc/bxh ở lại chat.
+    if ctx.plain_game_move {
+        return CmdReply::None;
+    }
+    // Game đang tắt trong nhóm → KHÔNG đưa link web, để engine trả câu
+    // "đang tắt" trong chat như cũ (test noitu_on_off_... bắt hành vi này).
+    let enabled = game_flag_enabled(ctx, GameFlag::Noitu).await;
+    if ctx.is_group && !game_stays_in_chat("noitu", &ctx.args) && enabled {
+        return game_entry_reply(ctx, "noitu").await;
+    }
     let args: Vec<String> = ctx.args.clone();
     // on/off: delegate thẳng cho handler — nó kiểm tra admin bot, off
     // hủy mọi ván đang chạy và trả đúng câu báo JS ("✅ Đã bật..." /
     // "🚫 Đã tắt..."); adapter chỉ lưu cờ thật vào ThreadData qua
     // effect SetGameEnabled (xem dưới).
-    let enabled = game_flag_enabled(ctx, GameFlag::Noitu).await;
     let raw = args.join(" ");
     let action = args
         .first()
@@ -2122,6 +2175,16 @@ async fn sam_apply_effects(
 }
 
 pub async fn sam(ctx: &CmdCtx<'_>) -> CmdReply {
+    // Game đã lên web (§2): nước đi bằng tin nhắn thường im lặng;
+    // mọi lệnh trong nhóm → entry card + tin link riêng (§2c).
+    // Riêng "on"/"off" ở lại chat (quyết định coordinator) để chạy
+    // engine như cũ — Sâm không có toggle thật (không cờ ThreadData).
+    if ctx.plain_game_move {
+        return CmdReply::None;
+    }
+    if ctx.is_group && !game_stays_in_chat("sam", &ctx.args) {
+        return game_entry_reply(ctx, "sam").await;
+    }
     // Đợt 3: migrate ví JS cũ 1 lần/process + khôi phục bàn đã lưu bền
     // (lệnh đầu tiên sau restart) trước khi xử lý lệnh này.
     ensure_wallet_migrated_once();
@@ -2336,6 +2399,18 @@ async fn tlmn_apply_effects(
 }
 
 pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
+    // Game đã lên web (§2): nước đi bằng tin nhắn thường im lặng;
+    // lệnh gameplay trong nhóm → entry card + tin link riêng (§2c).
+    // on/off/chuyển xu/bxh ở lại chat.
+    if ctx.plain_game_move {
+        return CmdReply::None;
+    }
+    // Game đang tắt trong nhóm → KHÔNG đưa link web, để engine trả câu
+    // "đã tắt" trong chat như cũ (test tlmn_on_off_... bắt hành vi này).
+    let enabled = game_flag_enabled(ctx, GameFlag::Tlmn).await;
+    if ctx.is_group && !game_stays_in_chat("tlmn", &ctx.args) && enabled {
+        return game_entry_reply(ctx, "tlmn").await;
+    }
     // Đợt 3: migrate ví JS cũ 1 lần/process + khôi phục bàn đã lưu bền
     // (lệnh đầu tiên sau restart) trước khi xử lý lệnh này.
     ensure_wallet_migrated_once();
@@ -2348,7 +2423,6 @@ pub async fn tlmn(ctx: &CmdCtx<'_>) -> CmdReply {
     // xóa bàn đang chơi và trả đúng câu báo JS ("🟢 Đã bật..." /
     // "🔴 Đã tắt..."); adapter chỉ lưu cờ thật vào ThreadData qua
     // effect SetGameEnabled (xem dưới).
-    let enabled = game_flag_enabled(ctx, GameFlag::Tlmn).await;
     let raw = args.join(" ");
     let is_command = args.is_empty()
         || args
@@ -2529,7 +2603,7 @@ async fn is_group_admin(ctx: &CmdCtx<'_>) -> bool {
 /// hoặc QTV nhóm): on/off, reset, boss on/off, tm auto on/off.
 /// Chỉ bật/tắt mới cần quyền — xem trạng thái (`/tt boss`, `/tt tm
 /// auto` trần) không tốn 1 lượt API `get_group_info` (đường <1s).
-fn needs_toggle_check(args: &[String]) -> bool {
+pub fn needs_toggle_check(args: &[String]) -> bool {
     let first = args.first().map(|s| s.to_lowercase());
     let second = args.get(1).map(|s| s.to_lowercase());
     let third = args.get(2).map(|s| s.to_lowercase());
@@ -2545,6 +2619,15 @@ fn needs_toggle_check(args: &[String]) -> bool {
 }
 
 pub async fn tutien(ctx: &CmdCtx<'_>) -> CmdReply {
+    // Game đã lên web (§2): gõ ngắn bằng tin nhắn thường im lặng;
+    // mọi subcommand gameplay trong nhóm → entry card + tin link
+    // riêng (§2c). on/off/reset/boss/tm auto ở lại chat.
+    if ctx.plain_game_move {
+        return CmdReply::None;
+    }
+    if ctx.is_group && !needs_toggle_check(&ctx.args) {
+        return game_entry_reply(ctx, "tt").await;
+    }
     let args: Vec<String> = ctx.args.clone();
     // Chỉ xác minh quyền khi on/off/reset/boss on|off/tm auto (xem ghi
     // chú trên) — GĐ5 thêm reset + 2 cờ auto vào cùng mẫu.
@@ -2689,6 +2772,7 @@ mod tests {
             quoted_uid: None,
             msg_id: None,
                 cli_msg_id: None,
+            plain_game_move: false,
         }
     }
 
@@ -2703,6 +2787,9 @@ mod tests {
             CmdReply::AttachmentRecall { .. } => {
                 panic!("mong đợi Text, nhận AttachmentRecall")
             }
+            CmdReply::AttachmentWithFollowupText { .. } => {
+                panic!("mong đợi Text, nhận AttachmentWithFollowupText")
+            }
             CmdReply::Voice { .. } => panic!("mong đợi Text, nhận Voice"),
         }
     }
@@ -2714,6 +2801,7 @@ mod tests {
             | CmdReply::Attachment { text, .. }
             | CmdReply::AttachmentWithMentions { text, .. }
             | CmdReply::AttachmentRecall { text, .. }
+            | CmdReply::AttachmentWithFollowupText { text, .. }
             | CmdReply::Voice { text, .. } => text,
             CmdReply::None => panic!("mong đợi reply có caption, nhận None"),
         }
@@ -2726,6 +2814,7 @@ mod tests {
             CmdReply::Attachment { .. } => "Attachment",
             CmdReply::AttachmentWithMentions { .. } => "AttachmentWithMentions",
             CmdReply::AttachmentRecall { .. } => "AttachmentRecall",
+            CmdReply::AttachmentWithFollowupText { .. } => "AttachmentWithFollowupText",
             CmdReply::Voice { .. } => "Voice",
             CmdReply::None => "None",
         }
@@ -2737,10 +2826,209 @@ mod tests {
             CmdReply::Attachment { text, file } => (text, file),
             CmdReply::AttachmentWithMentions { text, file, .. } => (text, file),
             CmdReply::AttachmentRecall { text, file, .. } => (text, file),
+            // Card entry game (§2c) cũng là card (caption + file).
+            CmdReply::AttachmentWithFollowupText { text, file, .. } => (text, file),
             CmdReply::Text(t) => panic!("mong đợi Attachment, nhận Text: {t}"),
             CmdReply::None => panic!("mong đợi Attachment, nhận None"),
             CmdReply::Voice { .. } => panic!("mong đợi Attachment, nhận Voice"),
         }
+    }
+
+
+    /// ctx DM (is_group=false) cho test game: gameplay trong DM vẫn chạy
+    /// engine chat cũ (chỉ nhóm mới đi entry web) — test mở bàn/timer
+    /// dùng DM để tạo bàn thật rồi kiểm tra logic engine/timer.
+    fn ctx_for_test_dm(
+        thread_id: &'static str,
+        uid: &'static str,
+        args: Vec<String>,
+        admin: bool,
+    ) -> CmdCtx<'static> {
+        let mut ctx = ctx_for_test(thread_id, uid, args, admin);
+        ctx.is_group = false;
+        ctx
+    }
+
+    /// Như `ctx_for_test_full` nhưng DM (có tên người gửi + store riêng).
+    fn ctx_for_test_full_dm(
+        thread_id: &'static str,
+        uid: &'static str,
+        args: Vec<String>,
+        admin: bool,
+        store_path: &'static str,
+        sender_name: &'static str,
+    ) -> CmdCtx<'static> {
+        let mut ctx =
+            ctx_for_test_full(thread_id, uid, args, admin, store_path, sender_name);
+        ctx.is_group = false;
+        ctx
+    }
+
+    /// Entry card web: trả (caption, file, followup-link). Panic khi không
+    /// phải entry (gameplay trong nhóm phải đi web, không chơi chat).
+    fn reply_entry(reply: CmdReply) -> (String, std::path::PathBuf, String) {
+        match reply {
+            CmdReply::AttachmentWithFollowupText { text, file, followup } => {
+                (text, file, followup)
+            }
+            other => panic!("mong đợi entry card web, nhận {}", cmd_reply_kind(&other)),
+        }
+    }
+
+    /// Chạy lệnh TLMN qua engine trực tiếp (như API web làm): trả text
+    /// output. Dùng cho test vòng đời/timer — adapter chat trong nhóm giờ
+    /// trả entry web, engine lại từ chối DM ("chỉ mở trong nhóm") nên
+    /// không tạo bàn qua lệnh chat được nữa.
+    fn tlmn_engine(thread: &str, uid: &str, args: &[&str]) -> String {
+        let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
+        let mut g = lock_recover(games());
+        let out = handler.handle_command(
+            &mut g,
+            &mut *wallet,
+            &mut *ledger,
+            tlmn_cmd::TlmnInput {
+                thread_id: thread.to_string(),
+                uid: uid.to_string(),
+                name: uid.to_string(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+                prefix: "/".to_string(),
+                is_admin: false,
+                is_group: true,
+                game_enabled: true,
+                mentions: Vec::new(),
+                msg_id: String::new(),
+                now_ms: now_ms(),
+            },
+        );
+        out.joined_text()
+    }
+
+    /// Như `tlmn_engine` cho Sâm.
+    fn sam_engine(thread: &str, uid: &str, args: &[&str]) -> String {
+        let mut handler = lock_recover(sam_cmd::sam_handler());
+        let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+        let mut ledger = lock_recover(pay_ledger());
+        let mut g = lock_recover(games());
+        let out = handler.handle_command(
+            &mut g,
+            &mut *wallet,
+            &mut *ledger,
+            sam_cmd::SamInput {
+                thread_id: thread.to_string(),
+                uid: uid.to_string(),
+                name: uid.to_string(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+                prefix: "/".to_string(),
+                is_group: true,
+                now_ms: now_ms(),
+            },
+        );
+        out.joined_text()
+    }
+
+    /// Đẩy hạn sảnh chờ ra xa (1 giờ) để timer lobby thật (60s TLMN /
+    /// 5 phút Sâm) không nổ giữa chừng khi máy tải nặng render card
+    /// chậm: timer thật tỉnh dậy thấy deadline lệch vé → stale → im.
+    /// Gọi ngay sau `go` đầu tiên, trước các render card chậm sau đó.
+    fn defuse_lobby_timer(thread: &str) {
+        let mut g = lock_recover(games());
+        let far = now_ms() + 3_600_000;
+        let _ = g.sam.set_lobby_deadline(thread, far);
+        let _ = g.tlmn.set_lobby_deadline(thread, far);
+    }
+
+    /// Chờ tối đa `timeout_ms` để thông báo chứa `needle` xuất hiện
+    /// trong hàng đợi test (máy tải nặng, thread timer có thể bị đói
+    /// CPU nên sleep cố định 2s không đủ — như test timer TLMN từng
+    /// fail chỉ vì thread timer chưa kịp chạy). Gom mọi thông báo đã
+    /// xếp trong lúc chờ (vì `take_notices` rút cạn hàng đợi).
+    fn wait_notices_containing(thread: &str, needle: &str, timeout_ms: u64) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        let step = std::time::Duration::from_millis(200);
+        let mut waited = 0;
+        while waited <= timeout_ms {
+            all.extend(take_notices(thread));
+            if all.iter().any(|n| n.contains(needle)) {
+                return all;
+            }
+            std::thread::sleep(step);
+            waited += 200;
+        }
+        all.extend(take_notices(thread));
+        all
+    }
+
+    // ── Điểm vào web (DESIGN §2/§2c, port từ tt-a) ──
+
+    #[tokio::test]
+    async fn game_entry_card_khong_link_followup_co_link() {
+        // Cả 5 game: dispatcher trả 1 card (caption KHÔNG có URL) +
+        // 1 tin link riêng (followup có URL /game/<name>?t=<32 base64url>).
+        // Caption entry dùng nhãn Title Case (game_label), không phải
+        // tiêu đề HOA trên ảnh card — xem `game_entry::entry_caption`.
+        for (game, name, title) in [
+            ("caro", "caro", "Caro"),
+            ("noitu", "noitu", "Nối Từ"),
+            ("sam", "sam", "Sâm Lốc"),
+            ("tlmn", "tlmn", "Tiến Lên Miền Nam"),
+            ("tt", "tutien", "Tu Tiên"),
+        ] {
+            let thread = format!("t-entry-{name}");
+            let thread: &'static str = Box::leak(thread.into_boxed_str());
+            // Tu Tiên mặc định TẮT với thread mới (guard trong entry):
+            // bật trước để entry không bị chặn.
+            if game == "tt" {
+                let ctx_on = ctx_for_test(thread, "u1", vec!["on".to_string()], true);
+                let _ = tutien(&ctx_on).await;
+            }
+            let ctx = ctx_for_test(thread, "u1", vec![], false);
+            let (caption, file, followup) = match game {
+                "caro" => reply_entry(caro(&ctx).await),
+                "noitu" => reply_entry(noitu(&ctx).await),
+                "sam" => reply_entry(sam(&ctx).await),
+                "tlmn" => reply_entry(tlmn(&ctx).await),
+                _ => reply_entry(tutien(&ctx).await),
+            };
+            assert!(caption.contains(title), "{game}: caption phải có tên game {title}: {caption}");
+            assert!(!caption.contains("http"), "{game}: caption entry không được chứa URL: {caption}");
+            assert!(file.is_file(), "{game}: file card phải tồn tại");
+            let _ = std::fs::remove_file(&file);
+            assert!(
+                followup.contains(&format!("/game/{game}?t=")),
+                "{game}: followup phải có link game: {followup}"
+            );
+            let token = followup.rsplit("?t=").next().unwrap_or("");
+            assert_eq!(token.len(), 32, "{game}: token phải 32 ký tự base64url: {token}");
+            assert!(token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+            // Tin link đúng mẫu §2c: tag + JOHNTRAN + 1 dòng + URL trần.
+            assert!(followup.starts_with("@u1\nJOHNTRAN\n"), "{game}: followup phải tag + JOHNTRAN đầu tin: {followup}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tutien_on_off_reset_giu_trong_chat() {
+        // /tt on/off/reset (điều khiển admin) vẫn chạy trong chat,
+        // không trả entry card.
+        let thread = "t-tt-onoff-web";
+        let store_path: &'static str =
+            Box::leak(format!("/tmp/fun-tt-onoff-store-{}.json", std::process::id()).into_boxed_str());
+        let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
+        let t = reply_caption(tutien(&ctx).await);
+        assert!(t.contains("BẬT") || t.contains("ĐANG BẬT"), "{t}");
+        let ctx = ctx_for_test_full(thread, "u1", vec!["off".to_string()], true, store_path, "");
+        let t = reply_caption(tutien(&ctx).await);
+        assert!(t.contains("TẮT") || t.contains("ĐÃ TẮT"), "{t}");
+        // Không có quyền thì báo không có quyền (không trả entry card).
+        let ctx = ctx_for_test_full(thread, "u2", vec!["on".to_string()], false, store_path, "");
+        let t = reply_caption(tutien(&ctx).await);
+        assert!(t.contains("KHÔNG CÓ QUYỀN"), "{t}");
+        // Bật lại để thread test sạch.
+        let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
+        let _ = reply_caption(tutien(&ctx).await);
     }
 
     // ── Caro ──
@@ -2777,7 +3065,7 @@ mod tests {
         let store_path: &'static str =
             Box::leak(format!("/tmp/fun-110-caro-off-store-{}.json", std::process::id()).into_boxed_str());
         // Mở ván solo rồi tắt: phải trả lại bàn cờ "CARO ĐÃ HỦY".
-        let ctx = ctx_for_test_full(thread, "u1", vec!["solo".to_string()], false, store_path, "");
+        let ctx = ctx_for_test_full_dm(thread, "u1", vec!["solo".to_string()], false, store_path, "");
         let t = reply_caption(caro(&ctx).await);
         assert!(t.contains("BẮT ĐẦU CARO SOLO"), "{t}");
         let ctx = ctx_for_test_full(thread, "u1", vec!["off".to_string()], true, store_path, "");
@@ -2795,11 +3083,11 @@ mod tests {
             Box::leak(format!("/tmp/fun-110-caro-ten-store-{}.json", std::process::id()).into_boxed_str());
         // u1 (tên An) mở phòng pvp, u2 (tên Bình) join: câu báo phải
         // hiện tên Bình, không hiện UID u2.
-        let ctx = ctx_for_test_full(thread, "u1", vec!["pvp".to_string()], false, store_path, "An");
+        let ctx = ctx_for_test_full_dm(thread, "u1", vec!["pvp".to_string()], false, store_path, "An");
         let t = reply_caption(caro(&ctx).await);
         assert!(t.contains("An"), "chủ phòng phải hiện tên An: {t}");
         assert!(!t.contains("u1"), "không được hiện UID chủ phòng: {t}");
-        let ctx = ctx_for_test_full(thread, "u2", vec!["join".to_string()], false, store_path, "Bình");
+        let ctx = ctx_for_test_full_dm(thread, "u2", vec!["join".to_string()], false, store_path, "Bình");
         let t = reply_caption(caro(&ctx).await);
         assert!(t.contains("Bình"), "người join phải hiện tên Bình: {t}");
         assert!(!t.contains("u2"), "không được hiện UID người join: {t}");
@@ -2810,34 +3098,33 @@ mod tests {
     #[tokio::test]
     async fn noitu_help_khi_khong_co_args() {
         let ctx = ctx_for_test("t-nt-help", "u1", vec![], false);
-        // Help nối từ trả kèm thẻ hướng dẫn (canvas) — nội dung help
-        // nằm ở caption của ảnh, giữ nguyên tiêu đề NỐI TỪ.
-        let t = match noitu(&ctx).await {
-            CmdReply::Text(t) => t,
-            CmdReply::Attachment { text, .. } => text,
-            CmdReply::None => panic!("mong đợi help, nhận None"),
-            CmdReply::AttachmentWithMentions { .. } => {
-                panic!("mong đợi help, nhận AttachmentWithMentions")
-            }
-            CmdReply::AttachmentRecall { .. } => {
-                panic!("mong đợi help, nhận AttachmentRecall")
-            }
-            CmdReply::Voice { .. } => panic!("mong đợi help, nhận Voice"),
-        };
-        assert!(t.contains("NỐI TỪ"), "help phải có tiêu đề Nối Từ: {t}");
+        // Game đã lên web: lệnh không args trong nhóm → entry card web
+        // (không còn help trong chat); caption có tên game, link ở tin riêng.
+        let (t, _file, link) = reply_entry(noitu(&ctx).await);
+        assert!(t.contains("Nối Từ"), "entry phải có tên game: {t}");
+        assert!(!t.contains("http"), "caption entry không chứa link: {t}");
+        assert!(
+            link.contains("/game/noitu?t="),
+            "tin riêng phải có link game: {link}"
+        );
     }
 
     #[tokio::test]
     async fn noitu_cum_la_khong_co_van_tra_help() {
-        // Không có ván → tin nhắn thường rơi về handle_command → help.
+        // Không có ván → trước đây trả help; game lên web rồi nên lệnh
+        // trong nhóm → entry card web.
         let ctx = ctx_for_test(
             "t-nt-no-game",
             "u1",
             vec!["hoa".to_string(), "hồng".to_string()],
             false,
         );
-        let t = reply_text(noitu(&ctx).await);
-        assert!(t.contains("NỐI TỪ"), "không có ván phải trả help: {t}");
+        let (t, _file, link) = reply_entry(noitu(&ctx).await);
+        assert!(t.contains("Nối Từ"), "entry phải có tên game: {t}");
+        assert!(
+            link.contains("/game/noitu?t="),
+            "tin riêng phải có link game: {link}"
+        );
     }
 
     #[tokio::test]
@@ -2883,11 +3170,11 @@ mod tests {
     #[tokio::test]
     async fn noitu_go_roi_lose_qua_tin_nhan_thuong() {
         let thread = "t-nt-go-lose";
-        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
+        let ctx = ctx_for_test_dm(thread, "u1", vec!["go".to_string()], false);
         let t = reply_text(noitu(&ctx).await);
         assert!(t.contains("VÁN MỚI NỐI TỪ"), "go phải mở ván solo: {t}");
         // "lose" không phải action lệnh → đi qua handle_incoming → chịu thua.
-        let ctx = ctx_for_test(thread, "u1", vec!["lose".to_string()], false);
+        let ctx = ctx_for_test_dm(thread, "u1", vec!["lose".to_string()], false);
         let t = reply_text(noitu(&ctx).await);
         assert!(t.contains("chủ động chịu thua"), "lose phải chịu thua solo: {t}");
     }
@@ -2897,19 +3184,17 @@ mod tests {
     #[tokio::test]
     async fn sam_go_roi_start_roi_stop() {
         let thread = "t-sam-go-stop";
+        // Lệnh trong nhóm → entry web (không tạo bàn trong chat nữa).
         let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        // go mở bàn → card bàn Sâm (không còn text trơ — lỗi S1).
-        let (t, file) = reply_attachment(sam(&ctx).await);
+        let (t, _file, link) = reply_entry(sam(&ctx).await);
+        assert!(t.contains("Sâm"), "go phải trả entry Sâm: {t}");
+        assert!(link.contains("/game/sam?t="), "tin riêng phải có link game: {link}");
+        // Vòng đời bàn qua engine trực tiếp (như API web làm).
+        let t = sam_engine(thread, "u1", &["go"]);
         assert!(t.contains("SÂM"), "go phải mở bàn Sâm: {t}");
-        assert!(file.is_file() && file.metadata().map(|m| m.len()).unwrap_or(0) > 0);
-        let _ = std::fs::remove_file(&file);
-        // Tin nhắn thường "start" → handle_incoming → bắt đầu; 1 người
-        // thì báo cần thêm người (chứng tỏ đã route đúng, không phải help).
-        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
-        let t = reply_text(sam(&ctx).await);
+        let t = sam_engine(thread, "u1", &["start"]);
         assert!(t.contains("Cần ít nhất 2 người chơi"), "{t}");
-        let ctx = ctx_for_test(thread, "u1", vec!["stop".to_string()], false);
-        let t = reply_text(sam(&ctx).await);
+        let t = sam_engine(thread, "u1", &["stop"]);
         assert!(t.contains("Đã hủy bàn Sâm"), "{t}");
     }
 
@@ -2927,22 +3212,20 @@ mod tests {
     #[tokio::test]
     async fn tlmn_go_roi_start_roi_stop() {
         let thread = "t-tlmn-go-stop";
+        // Lệnh trong nhóm → entry web (không tạo bàn trong chat nữa).
         let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        // go mở bàn → card bàn Tiến Lên (không còn text trơ — lỗi T1).
-        let (t, file) = reply_attachment(tlmn(&ctx).await);
+        let (t, _file, link) = reply_entry(tlmn(&ctx).await);
+        assert!(t.contains("Tiến Lên"), "go phải trả entry Tiến Lên: {t}");
+        assert!(link.contains("/game/tlmn?t="), "tin riêng phải có link game: {link}");
+        // Vòng đời bàn qua engine trực tiếp (như API web làm).
+        let t = tlmn_engine(thread, "u1", &["go"]);
         assert!(t.contains("TIẾN LÊN"), "go phải mở bàn Tiến Lên: {t}");
-        assert!(file.is_file() && file.metadata().map(|m| m.len()).unwrap_or(0) > 0);
-        let _ = std::fs::remove_file(&file);
-        // Tin nhắn thường "start" → handle_incoming → bắt đầu; 1 người
-        // thì báo cần thêm người (chứng tỏ đã route đúng, không phải help).
-        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
-        let t = reply_text(tlmn(&ctx).await);
+        let t = tlmn_engine(thread, "u1", &["start"]);
         assert!(
             t.contains("Cần ít nhất 2 người chơi mới bắt đầu được"),
             "{t}"
         );
-        let ctx = ctx_for_test(thread, "u1", vec!["stop".to_string()], false);
-        let t = reply_text(tlmn(&ctx).await);
+        let t = tlmn_engine(thread, "u1", &["stop"]);
         assert!(t.contains("Đã hủy bàn"), "{t}");
     }
 
@@ -2966,6 +3249,12 @@ mod tests {
         assert!(t.contains("🔴 Đã tắt Tiến Lên"), "{t}");
         let data = ctx.thread_store.get_data(thread).await.unwrap();
         assert_eq!(data.tlmn_enabled, Some(false));
+        // Tắt rồi thì lệnh gameplay trong nhóm → câu "đã tắt" trong
+        // chat, KHÔNG đưa link web (lệnh trần không args trả help nên
+        // dùng "go" để bắt đúng nhánh chặn game tắt).
+        let ctx = ctx_for_test_full(thread, "u1", vec!["go".to_string()], true, store_path, "");
+        let t = reply_text(tlmn(&ctx).await);
+        assert!(t.contains("đã tắt"), "{t}");
         let ctx = ctx_for_test_full(thread, "u1", vec!["on".to_string()], true, store_path, "");
         let t = reply_text(tlmn(&ctx).await);
         assert!(t.contains("🟢 Đã bật Tiến Lên"), "{t}");
@@ -3118,124 +3407,57 @@ mod tests {
     #[tokio::test]
     async fn tlmn_start_tra_card_dem_nguoc_roi_moi_tag_luot() {
         let thread = "t-tlmn-card-mention";
-        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let _ = reply_attachment(tlmn(&ctx).await);
+        // Card đếm ngược/tag lượt của adapter không còn đi qua lệnh chat
+        // (nhóm → entry web, DM thì engine từ chối) nên test vòng đời
+        // qua engine trực tiếp; logic tag lượt thuần đã có test riêng.
+        let _ = tlmn_engine(thread, "u1", &["go"]);
         defuse_lobby_timer(thread);
-        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
-        let _ = reply_attachment(tlmn(&ctx).await);
+        let _ = tlmn_engine(thread, "u2", &["go"]);
         fund_test_wallet(&["u1", "u2"]);
-        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
-        // `start` chỉ đếm ngược 10s (JS `startRoom`): card bàn đang chờ,
-        // chưa chia bài nên chưa có tag người đến lượt. Nếu timer thật
-        // nổ trong lúc render card start (máy tải nặng) thì bàn đã chia
-        // bài rồi — bỏ qua assert đếm ngược, đi thẳng tới assert status.
-        let dealt_early = match tlmn(&ctx).await {
-            CmdReply::Attachment { text, file } => {
-                let dealt = !text.contains("bắt đầu sau 10 giây")
-                    && lock_recover(games())
-                        .tlmn
-                        .get(thread)
-                        .map(|r| r.hand_count("u1"))
-                        == Some(13);
-                if !dealt {
-                    assert!(text.contains("bắt đầu sau 10 giây"), "{text}");
-                    assert!(text.contains("Trận đấu bắt đầu sau"), "{text}");
-                    assert!(!text.contains("🎯 @"), "chưa chia bài thì chưa tag lượt: {text}");
-                    assert!(file.is_file());
-                }
-                let _ = std::fs::remove_file(&file);
-                dealt
-            }
-            other => panic!(
-                "start Tiến Lên phải trả card đếm ngược (Attachment), nhận {}",
-                cmd_reply_kind(&other)
-            ),
+        // `start` chỉ đếm ngược 10s (JS `startRoom`): bàn đang chờ đếm
+        // ngược, chưa chia bài nên chưa có lượt.
+        let _ = tlmn_engine(thread, "u1", &["start"]);
+        let countdown = {
+            let g = lock_recover(games());
+            let room = g
+                .tlmn
+                .get(thread)
+                .expect("phải có bàn Tiến Lên sau start");
+            assert_eq!(room.hand_count("u1"), 0, "đang đếm ngược thì chưa chia bài");
+            room.start_countdown_at_ms
         };
         // Hết 10s đếm ngược → chia bài qua handler (như timer nền làm).
-        if !dealt_early {
-            let deadline = {
-                let g = lock_recover(games());
-                g.tlmn
-                    .get(thread)
-                    .expect("phải có bàn Tiến Lên sau start")
-                    .start_countdown_at_ms
-            };
-            if let Some(deadline) = deadline {
-                let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
-                let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
-                let mut ledger = lock_recover(pay_ledger());
-                let mut g = lock_recover(games());
-                let out = handler.handle_countdown_complete(
-                    &mut g,
-                    &mut *wallet,
-                    &mut *ledger,
-                    thread,
-                    deadline,
-                );
-                assert!(out.show_table, "hết đếm ngược phải chia bài: {}", out.joined_text());
-            } else {
-                let room = lock_recover(games())
-                    .tlmn
-                    .get(thread)
-                    .expect("phải có bàn Tiến Lên sau start");
-                assert_eq!(room.hand_count("u1"), 13, "timer thật đã nổ thì bài phải chia rồi");
-            }
+        if let Some(deadline) = countdown {
+            let mut handler = lock_recover(tlmn_cmd::tlmn_handler());
+            let mut wallet = lock_recover(tlmn_cmd::mem_tlmn_wallet());
+            let mut ledger = lock_recover(pay_ledger());
+            let mut g = lock_recover(games());
+            let out = handler.handle_countdown_complete(
+                &mut g,
+                &mut *wallet,
+                &mut *ledger,
+                thread,
+                deadline,
+            );
+            assert!(out.show_table, "hết đếm ngược phải chia bài: {}", out.joined_text());
+        } else {
+            let room = lock_recover(games())
+                .tlmn
+                .get(thread)
+                .expect("phải có bàn Tiến Lên sau start");
+            assert_eq!(room.hand_count("u1"), 13, "timer thật đã nổ thì bài phải chia rồi");
         }
-        // Đã chia bài → card bàn + tag người đến lượt (JS buildTurnMentionCaption).
-        let ctx = ctx_for_test(thread, "u1", vec!["status".to_string()], false);
-        match tlmn(&ctx).await {
-            CmdReply::AttachmentWithMentions {
-                text,
-                file,
-                mentions,
-            } => {
-                assert!(text.contains("🎯 @"), "caption phải tag người đến lượt: {text}");
-                assert_eq!(mentions.len(), 1);
-                assert!(
-                    mentions[0].uid == "u1" || mentions[0].uid == "u2",
-                    "mention phải là người đến lượt: {:?}",
-                    mentions[0].uid
-                );
-                assert!(file.is_file());
-                let _ = std::fs::remove_file(&file);
-            }
-            other => panic!(
-                "status Tiến Lên sau khi chia bài phải trả AttachmentWithMentions, nhận {}",
-                cmd_reply_kind(&other)
-            ),
-        }
-    }
-
-    /// Đẩy hạn sảnh chờ ra xa (1 giờ) để timer lobby thật (60s TLMN /
-    /// 5 phút Sâm) không nổ giữa chừng khi máy tải nặng render card
-    /// chậm: timer thật tỉnh dậy thấy deadline lệch vé → stale → im.
-    /// Gọi ngay sau `go` đầu tiên, trước các render card chậm sau đó.
-    fn defuse_lobby_timer(thread: &str) {
-        let mut g = lock_recover(games());
-        let far = now_ms() + 3_600_000;
-        let _ = g.sam.set_lobby_deadline(thread, far);
-        let _ = g.tlmn.set_lobby_deadline(thread, far);
-    }
-
-    /// Chờ tối đa `timeout_ms` để thông báo chứa `needle` xuất hiện
-    /// trong hàng đợi test (máy tải nặng, thread timer có thể bị đói
-    /// CPU nên sleep cố định 2s không đủ — như test timer TLMN từng
-    /// fail chỉ vì thread timer chưa kịp chạy). Gom mọi thông báo đã
-    /// xếp trong lúc chờ (vì `take_notices` rút cạn hàng đợi).
-    fn wait_notices_containing(thread: &str, needle: &str, timeout_ms: u64) -> Vec<String> {
-        let mut all: Vec<String> = Vec::new();
-        let step = std::time::Duration::from_millis(200);
-        let mut waited = 0;
-        while waited <= timeout_ms {
-            all.extend(take_notices(thread));
-            if all.iter().any(|n| n.contains(needle)) {
-                return all;
-            }
-            std::thread::sleep(step);
-            waited += 200;
-        }
-        all.extend(take_notices(thread));
-        all
+        // Đã chia bài → có lượt (turn_uid là 1 trong 2 người chơi).
+        let room = lock_recover(games())
+            .tlmn
+            .get(thread)
+            .expect("phải có bàn Tiến Lên sau start");
+        assert_eq!(room.hand_count("u1"), 13);
+        assert!(
+            room.turn_uid == "u1" || room.turn_uid == "u2",
+            "phải có người đến lượt: {}",
+            room.turn_uid
+        );
     }
 
     #[tokio::test]
@@ -3244,14 +3466,11 @@ mod tests {
         // nhóm để lệnh sau gửi kèm; DM trong fallback chỉ ghi log.
         let thread = "t-timer-sam-live";
         assert!(take_notices(thread).is_empty());
-        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
+        let _ = sam_engine(thread, "u1", &["go"]);
         defuse_lobby_timer(thread);
-        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
+        let _ = sam_engine(thread, "u2", &["go"]);
         fund_test_wallet(&["u1", "u2"]);
-        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
+        let _ = sam_engine(thread, "u1", &["start"]);
         // `start` chỉ đếm ngược 10s — hoàn tất đếm ngược qua handler để
         // chia bài rồi mới hẹn giờ lượt (đợt 2). Nếu timer đếm ngược
         // thật đã nổ trước khi test đọc deadline (máy tải nặng, render
@@ -3318,14 +3537,11 @@ mod tests {
         let thread = "t-timer-tlmn-live";
         let _queue_mode = force_queue_notice_for_test(thread);
         assert!(take_notices(thread).is_empty());
-        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let _ = reply_attachment(tlmn(&ctx).await);
+        let _ = tlmn_engine(thread, "u1", &["go"]);
         defuse_lobby_timer(thread);
-        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
-        let _ = reply_attachment(tlmn(&ctx).await);
+        let _ = tlmn_engine(thread, "u2", &["go"]);
         fund_test_wallet(&["u1", "u2"]);
-        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
-        let _ = reply_attachment(tlmn(&ctx).await);
+        let _ = tlmn_engine(thread, "u1", &["start"]);
         // `start` chỉ đếm ngược 10s — hoàn tất đếm ngược qua handler để
         // chia bài rồi mới hẹn giờ lượt (đợt 2). Timer thật đã nổ trước
         // thì bàn đã chia bài rồi (như test Sâm), khỏi hoàn tất nữa.
@@ -3396,14 +3612,11 @@ mod tests {
         // chờ đủ 10 giây (mẫu `set_turn_deadline` của timer lượt).
         let thread = "t-timer-sam-countdown";
         assert!(take_notices(thread).is_empty());
-        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
+        let _ = sam_engine(thread, "u1", &["go"]);
         defuse_lobby_timer(thread);
-        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
+        let _ = sam_engine(thread, "u2", &["go"]);
         fund_test_wallet(&["u1", "u2"]);
-        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
+        let _ = sam_engine(thread, "u1", &["start"]);
         let deadline = {
             let mut g = lock_recover(games());
             let deadline = now_ms() + 300;
@@ -3434,14 +3647,11 @@ mod tests {
     async fn tlmn_countdown_timer_chia_bai_khi_het_10_giay() {
         let thread = "t-timer-tlmn-countdown";
         assert!(take_notices(thread).is_empty());
-        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let _ = reply_attachment(tlmn(&ctx).await);
+        let _ = tlmn_engine(thread, "u1", &["go"]);
         defuse_lobby_timer(thread);
-        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
-        let _ = reply_attachment(tlmn(&ctx).await);
+        let _ = tlmn_engine(thread, "u2", &["go"]);
         fund_test_wallet(&["u1", "u2"]);
-        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
-        let _ = reply_attachment(tlmn(&ctx).await);
+        let _ = tlmn_engine(thread, "u1", &["start"]);
         let deadline = {
             let mut g = lock_recover(games());
             let deadline = now_ms() + 300;
@@ -3473,8 +3683,7 @@ mod tests {
         // đủ 5 phút (vé giữ nguyên token nên vẫn hợp lệ).
         let thread = "t-timer-sam-lobby";
         assert!(take_notices(thread).is_empty());
-        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
+        let _ = sam_engine(thread, "u1", &["go"]);
         let ticket = {
             let mut g = lock_recover(games());
             let room = g.sam.get(thread).expect("phải có bàn Sâm sau go");
@@ -3504,8 +3713,7 @@ mod tests {
     async fn tlmn_lobby_timer_huy_ban_khi_het_60_giay() {
         let thread = "t-timer-tlmn-lobby";
         assert!(take_notices(thread).is_empty());
-        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let _ = reply_attachment(tlmn(&ctx).await);
+        let _ = tlmn_engine(thread, "u1", &["go"]);
         let ticket = {
             let mut g = lock_recover(games());
             let room = g.tlmn.get(thread).expect("phải có bàn Tiến Lên sau go");
@@ -3566,13 +3774,10 @@ mod tests {
     async fn persist_snapshot_roi_restore_ban_playing() {
         use games::room_persist::{sam_from_json, sam_to_json};
         let thread = "t-persist-sam";
-        let ctx = ctx_for_test(thread, "u1", vec!["go".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
-        let ctx = ctx_for_test(thread, "u2", vec!["go".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
+        let _ = sam_engine(thread, "u1", &["go"]);
+        let _ = sam_engine(thread, "u2", &["go"]);
         fund_test_wallet(&["u1", "u2"]);
-        let ctx = ctx_for_test(thread, "u1", vec!["start".to_string()], false);
-        let _ = reply_attachment(sam(&ctx).await);
+        let _ = sam_engine(thread, "u1", &["start"]);
         // Hoàn tất đếm ngược qua handler để chia bài.
         let countdown = {
             let g = lock_recover(games());
@@ -3607,9 +3812,13 @@ mod tests {
         // Adapter đã lưu snapshot vào ThreadData sau mỗi lệnh — nhưng
         // lần chia bài vừa rồi gọi handler trực tiếp (không qua adapter)
         // nên snapshot trong store vẫn là bàn lúc `start` (chưa chia).
-        // Gọi thêm 1 lệnh qua adapter để persist bàn đã chia.
-        let ctx = ctx_for_test(thread, "u1", vec!["status".to_string()], false);
-        let _ = sam(&ctx).await;
+        // Lệnh chat trong nhóm giờ trả entry web nên không đi qua adapter
+        // nữa: gọi thẳng persist_game_room để lưu bàn đã chia.
+        let ctx = ctx_for_test_dm(thread, "u1", vec!["status".to_string()], false);
+        assert!(
+            persist_game_room(&ctx, GameFlag::Sam).await,
+            "persist phải lưu được bàn vào ThreadData"
+        );
         let data = ctx.thread_store.get_data(thread).await.unwrap();
         assert!(data.sam_room.is_some(), "adapter phải persist bàn vào ThreadData");
         let from_store = sam_from_json(data.sam_room.as_ref().unwrap()).unwrap();

@@ -11,6 +11,9 @@ store = { path = "../store" }
 anti = { path = "../anti" }
 commands = { path = "../commands" }
 zalo = { path = "../zalo" }
+games = { path = "../games" }
+canvas = { path = "../canvas" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
