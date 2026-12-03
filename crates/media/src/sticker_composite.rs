@@ -25,7 +25,7 @@
 // lượng nhiều mức như JS — chỉ thử lại quality 45 → 30 và hạ nửa số
 // frame khi output vượt giới hạn 480 KiB của Zalo.
 
-use image::codecs::gif::GifDecoder;
+use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
 use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::{self, FilterType};
@@ -67,6 +67,16 @@ const VIDEO_PROBE_TIMEOUT_MS: u64 = 5_000;
 /// avatar cuối (240px) để `circle_crop` khỏi phải resize lại
 /// (Lanczos3 trong debug rất chậm) và đỡ RAM/CPU khi decode.
 const VIDEO_EXTRACT_MAX_WIDTH: u32 = 240;
+/// Số frame GIF `/stk nhay` (16 frame × 100ms = vòng lặp 1.6s).
+pub const NHAY_FRAME_COUNT: usize = 16;
+/// Delay mỗi frame GIF nhay (ms) — vòng lặp 16 × 100ms = 1.6s.
+pub const NHAY_FRAME_DELAY_MS: u32 = 100;
+/// Độ phóng to lớn nhất của khung trong nhịp nhay (108%).
+pub const NHAY_MAX_SCALE: f32 = 1.08;
+/// Alpha thấp nhất của khung trong nhịp nhay (mờ nhẹ tới 90%).
+pub const NHAY_MIN_ALPHA: f32 = 0.90;
+/// Kích thước canvas khi phải hạ độ phân giải để GIF vừa 480 KiB.
+const NHAY_SMALL_SIZE: u32 = 240;
 
 /// Ảnh sticker đã ghép xong, sẵn sàng upload.
 #[derive(Debug, Clone)]
@@ -693,6 +703,10 @@ pub struct CompositedGif {
     pub frame_count: usize,
     /// Duration từng frame output (ms).
     pub durations_ms: Vec<u32>,
+    /// Delay từng frame khi các frame đều nhau (nhay) — bằng durations_ms[0].
+    pub frame_delay_ms: u32,
+    /// Tổng thời lượng 1 vòng lặp (ms) = tổng durations_ms.
+    pub loop_ms: u32,
 }
 
 /// Ghép khung Discord vào ảnh/sticker nguồn theo đúng pipeline Python
@@ -752,6 +766,8 @@ fn encode_gif(
     let mut buf = Vec::new();
     {
         let mut enc = GifEncoder::new(&mut buf);
+        enc.set_repeat(Repeat::Infinite)
+            .map_err(|e| StickerCompositeError::Encode(format!("{e}")))?;
         let gif_frames: Vec<image::Frame> = frames
             .iter()
             .zip(durations_ms.iter())
@@ -795,7 +811,9 @@ pub fn compose_gif(
                 height: CANVAS_SIZE,
                 animated: frames.len() > 1,
                 frame_count: frames.len(),
-                durations_ms: durs,
+                durations_ms: durs.clone(),
+                frame_delay_ms: durs.first().copied().unwrap_or(0),
+                loop_ms: durs.iter().sum(),
             });
         }
         if frames.len() > 1 {
@@ -863,6 +881,138 @@ pub fn compose_sticker(
             }
             frames = kept_frames;
             durs = kept_durs;
+            continue;
+        }
+        return Err(StickerCompositeError::OutputTooLarge {
+            smallest_bytes: bytes.len(),
+            max_bytes: MAX_OUTPUT_BYTES,
+        });
+    }
+}
+
+/// Nhịp nhay của khung ở frame thứ `i` trong `n` frame: scale
+/// 1.00 → 1.08 → 1.00 + alpha 1.00 → 0.90 → 1.00 (cosin 1 vòng,
+/// bắt đầu và kết thúc ở trạng thái gốc để vòng lặp liền mạch).
+fn nhay_pulse(i: usize, n: usize) -> (f32, f32) {
+    let n = n.max(1) as f32;
+    let phase = (i as f32 / n) * std::f32::consts::TAU;
+    let k = 0.5 - 0.5 * phase.cos();
+    (
+        1.0 + (NHAY_MAX_SCALE - 1.0) * k,
+        1.0 - (1.0 - NHAY_MIN_ALPHA) * k,
+    )
+}
+
+/// Phóng to khung quanh tâm canvas theo `scale` rồi nhân alpha theo
+/// `alpha`. Khung phóng to bị cắt ở viền canvas (overlay cắt tự
+/// động) → hiệu ứng zoom vào; alpha < 1 → nhịp mờ nhẹ.
+fn pulse_decor_frame(decor: &RgbaImage, scale: f32, alpha: f32) -> RgbaImage {
+    let w = ((CANVAS_SIZE as f32) * scale).round().max(1.0) as u32;
+    let resized = if w == CANVAS_SIZE {
+        decor.clone()
+    } else {
+        imageops::resize(decor, w, w, FilterType::Triangle)
+    };
+    let mut out = RgbaImage::new(CANVAS_SIZE, CANVAS_SIZE);
+    let off = (CANVAS_SIZE as i64 - w as i64) / 2;
+    imageops::overlay(&mut out, &resized, off, off);
+    if alpha < 1.0 {
+        for p in out.pixels_mut() {
+            p[3] = (p[3] as f32 * alpha).round() as u8;
+        }
+    }
+    out
+}
+
+/// Encode các frame RGBA thành 1 file GIF động lặp vô hạn.
+/// Làm khung Discord tĩnh chuyển động (`/stk nhay`): khung nhấp
+/// nháy/phóng to-thu nhỏ theo nhịp cosin, ghép lên ảnh nguồn rồi
+/// encode thành 1 file GIF động lặp vô hạn (16 frame × 100ms =
+/// vòng lặp 1.6s, canvas 288x288 như sticker thường).
+///
+/// - Khung vốn đã động (APNG nhiều frame): nhịp nhay áp lên TỪNG
+///   frame khung (quay vòng) nên vừa giữ chuyển động gốc của khung
+///   vừa thêm nhịp phóng to-thu nhỏ — không mất hiệu ứng gốc.
+/// - Nguồn động (GIF/APNG/WebP nhiều frame, video qua ffmpeg):
+///   frame nguồn quay vòng theo frame GIF; video lỗi ffmpeg thì
+///   fallback 1 frame ở 0.5s như `compose_sticker` rồi vẫn nhay
+///   bình thường — không crash, không treo (ffmpeg đã có timeout).
+/// - Vượt 480 KiB thì bỏ nửa frame (nhân đôi delay, giữ nguyên
+///   1.6s/vòng) rồi hạ canvas còn 240px; vẫn quá thì báo lỗi rõ.
+pub fn compose_nhay_gif(
+    source: &[u8],
+    frame: &[u8],
+    decor_id: u32,
+    source_path: Option<&Path>,
+) -> Result<CompositedGif, StickerCompositeError> {
+    if source.is_empty() {
+        return Err(StickerCompositeError::InvalidSource("ảnh gốc rỗng".to_string()));
+    }
+    if frame.is_empty() {
+        return Err(StickerCompositeError::InvalidFrame("khung rỗng".to_string()));
+    }
+    if frame.len() > MAX_FRAME_BYTES {
+        return Err(StickerCompositeError::FrameTooLarge(frame.len()));
+    }
+    let decor = get_decor_frames(decor_id, frame)?;
+    let decor_frames = &decor.0;
+    // Nguồn động trích đủ frame như `compose_sticker` (video: số
+    // frame khớp số frame khung, tối đa 45); ít hơn thì quay vòng.
+    let source_frames = decode_source(
+        source,
+        source_path,
+        decor_frames.len().min(MAX_VIDEO_FRAMES),
+    )?;
+    let avatars: Vec<RgbaImage> = source_frames
+        .iter()
+        .map(|(img, _)| circle_crop(img))
+        .collect();
+    let mut frames: Vec<RgbaImage> = (0..NHAY_FRAME_COUNT)
+        .map(|i| {
+            let (scale, alpha) = nhay_pulse(i, NHAY_FRAME_COUNT);
+            let pulsed =
+                pulse_decor_frame(&decor_frames[i % decor_frames.len()], scale, alpha);
+            compose_frame(&avatars[i % avatars.len()], &pulsed)
+        })
+        .collect();
+    let mut delay = NHAY_FRAME_DELAY_MS;
+    let mut durs = vec![delay; frames.len()];
+    let mut size = CANVAS_SIZE;
+    loop {
+        let bytes = encode_gif(&frames, &durs)?;
+        if bytes.len() <= MAX_OUTPUT_BYTES {
+            return Ok(CompositedGif {
+                size: bytes.len(),
+                bytes,
+                width: size,
+                height: size,
+                animated: frames.len() > 1,
+                frame_count: frames.len(),
+                durations_ms: durs,
+                frame_delay_ms: delay,
+                loop_ms: delay * frames.len() as u32,
+            });
+        }
+        if frames.len() > 8 {
+            let mut kept = Vec::new();
+            let mut kept_durs = Vec::new();
+            for (i, fr) in frames.into_iter().enumerate() {
+                if i % 2 == 0 {
+                    kept.push(fr);
+                    kept_durs.push(durs[i] * 2);
+                }
+            }
+            frames = kept;
+            durs = kept_durs;
+            delay *= 2;
+            continue;
+        }
+        if size > NHAY_SMALL_SIZE {
+            size = NHAY_SMALL_SIZE;
+            frames = frames
+                .into_iter()
+                .map(|f| imageops::resize(&f, size, size, FilterType::Triangle))
+                .collect();
             continue;
         }
         return Err(StickerCompositeError::OutputTooLarge {
@@ -1459,5 +1609,120 @@ mod tests {
         assert_eq!(d2[0].0.dimensions(), (100, 80));
         assert!(first_frame_png(&[0u8; 5]).is_err());
         assert!(first_frame_png(&[]).is_err());
+    }
+
+    // ---------- /stk nhay ----------
+
+    fn decode_gif_frames(bytes: &[u8]) -> Vec<(RgbaImage, u32)> {
+        let dec = GifDecoder::new(Cursor::new(bytes)).unwrap();
+        dec.into_frames()
+            .collect_frames()
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                let d = delay_ms(f.delay());
+                (f.into_buffer(), d)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nhay_pulse_bat_dau_ket_thuc_o_goc_va_giua_vong_phong_to_nhat() {
+        let (s0, a0) = nhay_pulse(0, NHAY_FRAME_COUNT);
+        assert!((s0 - 1.0).abs() < 1e-6);
+        assert!((a0 - 1.0).abs() < 1e-6);
+        let (s8, a8) = nhay_pulse(8, NHAY_FRAME_COUNT);
+        assert!((s8 - NHAY_MAX_SCALE).abs() < 1e-6);
+        assert!((a8 - NHAY_MIN_ALPHA).abs() < 1e-6);
+        // Mọi frame trong [1.0, 1.08] / [0.90, 1.0]; frame cuối gần
+        // về gốc để vòng lặp liền mạch.
+        for i in 0..NHAY_FRAME_COUNT {
+            let (s, a) = nhay_pulse(i, NHAY_FRAME_COUNT);
+            assert!((1.0..=NHAY_MAX_SCALE).contains(&s), "frame {i}: scale {s}");
+            assert!((NHAY_MIN_ALPHA..=1.0).contains(&a), "frame {i}: alpha {a}");
+        }
+        let (s15, _) = nhay_pulse(15, NHAY_FRAME_COUNT);
+        assert!(s15 < 1.01, "frame cuối phải gần về gốc, got {s15}");
+    }
+
+    #[test]
+    fn compose_nhay_gif_khung_tinh_nguon_tinh_ra_gif_16_frame() {
+        // Khung tĩnh: viền 10px (như khung Discord thật); nguồn tĩnh.
+        let frame = apng_ring_bytes(1, 50);
+        let source = png_bytes(&solid_rgba(100, 100, Rgba([200, 30, 40, 255])));
+        let gif = compose_nhay_gif(&source, &frame, 916, None).unwrap();
+        assert!(gif.bytes.starts_with(b"GIF89a"), "phải là GIF89a");
+        assert_eq!(gif.frame_count, NHAY_FRAME_COUNT);
+        assert_eq!(gif.frame_delay_ms, NHAY_FRAME_DELAY_MS);
+        assert_eq!(gif.loop_ms, 1600, "vòng lặp 16 × 100ms = 1.6s");
+        assert_eq!((gif.width, gif.height), (CANVAS_SIZE, CANVAS_SIZE));
+        assert!(gif.size <= MAX_OUTPUT_BYTES, "GIF {}B vượt 480 KiB", gif.size);
+        eprintln!("[stk-nhay-test] gif tinh: {}B, {} frame, loop {}ms", gif.size, gif.frame_count, gif.loop_ms);
+        // Decode lại: đủ 16 frame 288x288, delay 100ms; nhịp nhay
+        // thấy được (frame giữa vòng khác frame đầu).
+        let decoded = decode_gif_frames(&gif.bytes);
+        assert_eq!(decoded.len(), NHAY_FRAME_COUNT);
+        assert!(decoded.iter().all(|(img, _)| img.dimensions() == (CANVAS_SIZE, CANVAS_SIZE)));
+        assert!(decoded.iter().all(|(_, d)| *d == 100));
+        assert_ne!(
+            decoded[0].0.as_raw(),
+            decoded[8].0.as_raw(),
+            "frame giữa vòng phải khác frame đầu (khung đã phóng to)"
+        );
+        // Viền khung phải còn nhìn thấy ở góc (khung viền 10px đè lên
+        // góc canvas nên góc KHÔNG trong suốt), còn điểm ngoài vòng
+        // tròn avatar và ngoài viền khung phải trong suốt (GIF giữ
+        // được alpha 0 như sticker WebP).
+        assert_ne!(decoded[0].0.get_pixel(0, 0)[3], 0, "viền khung phải phủ góc");
+        assert_eq!(
+            decoded[0].0.get_pixel(20, 20)[3],
+            0,
+            "điểm ngoài vòng tròn + ngoài viền phải trong suốt"
+        );
+    }
+
+    #[test]
+    fn compose_nhay_gif_khung_apng_giu_chuyen_dong_goc() {
+        // Khung APNG 6 frame + nguồn tĩnh → GIF vẫn 16 frame, vừa
+        // giữ chuyển động gốc của khung vừa thêm nhịp nhay.
+        let frame = apng_ring_bytes(6, 50);
+        let source = png_bytes(&solid_rgba(100, 100, Rgba([30, 200, 40, 255])));
+        let gif = compose_nhay_gif(&source, &frame, 917, None).unwrap();
+        assert_eq!(gif.frame_count, NHAY_FRAME_COUNT);
+        assert_eq!(gif.loop_ms, 1600);
+        assert!(gif.size <= MAX_OUTPUT_BYTES, "GIF {}B vượt 480 KiB", gif.size);
+        eprintln!("[stk-nhay-test] gif khung APNG: {}B, {} frame", gif.size, gif.frame_count);
+        let decoded = decode_gif_frames(&gif.bytes);
+        assert_eq!(decoded.len(), NHAY_FRAME_COUNT);
+        assert_ne!(decoded[0].0.as_raw(), decoded[1].0.as_raw());
+    }
+
+    #[test]
+    fn compose_nhay_gif_nguon_gif_dong_quay_vong_duoc() {
+        // Nguồn GIF 3 frame + khung tĩnh → GIF nhay 16 frame.
+        let frame = apng_ring_bytes(1, 50);
+        let source = gif_bytes(3);
+        let gif = compose_nhay_gif(&source, &frame, 918, None).unwrap();
+        assert_eq!(gif.frame_count, NHAY_FRAME_COUNT);
+        assert!(gif.size <= MAX_OUTPUT_BYTES, "GIF {}B vượt 480 KiB", gif.size);
+        let decoded = decode_gif_frames(&gif.bytes);
+        assert_eq!(decoded.len(), NHAY_FRAME_COUNT);
+    }
+
+    #[test]
+    fn compose_nhay_gif_loi_dau_vao_ro_rang() {
+        let good = png_bytes(&solid_rgba(64, 64, Rgba([1, 1, 1, 255])));
+        assert!(matches!(
+            compose_nhay_gif(&[], &good, 919, None),
+            Err(StickerCompositeError::InvalidSource(_))
+        ));
+        assert!(matches!(
+            compose_nhay_gif(&good, &[], 919, None),
+            Err(StickerCompositeError::InvalidFrame(_))
+        ));
+        assert!(matches!(
+            compose_nhay_gif(&good, &[0u8; 5], 919, None),
+            Err(StickerCompositeError::InvalidFrame(_))
+        ));
     }
 }

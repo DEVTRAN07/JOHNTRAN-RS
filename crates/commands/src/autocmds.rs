@@ -221,6 +221,13 @@ pub enum AutoStep {
     /// Discord decoration (tải khung, ghép ảnh, gửi custom sticker —
     /// xem mục 4 đầu file).
     ProcessStk { decoration_id: u32 },
+    /// Tạo GIF khung `decoration_id` nhấp nháy (`/stk nhay <số>`):
+    /// router resolve nguồn media Y HỆT `ProcessStk` (reply trước,
+    /// fallback avatar, ảnh reply 404 → fallback avatar), rồi làm
+    /// khung tĩnh chuyển động (nhịp phóng to-thu nhỏ + mờ nhẹ, 16
+    /// frame × 100ms = vòng lặp 1.6s) và gửi bằng đường GIF sẵn có
+    /// của bot (`ZaloBot::send_gif`).
+    ProcessStkNhay { decoration_id: u32 },
     /// Như [`AutoStep::ProcessStk`] nhưng xuất file GIF động thay vì
     /// sticker WebP: router ghép khung rồi gửi qua đường GIF riêng
     /// của bot (`ZaloBot::send_gif`), kèm text SUCCESS có mention thật.
@@ -1547,7 +1554,8 @@ pub fn stk_category_table_text(tag: &str) -> String {
          \n\
          🆕 Lệnh mới:\n\
          /stk dis <số> @người — ghép khung lên avatar người được tag\n\
-         /stk gif <số> — xuất file GIF động thay vì sticker WebP"
+         /stk gif <số> — xuất file GIF động thay vì sticker WebP\n\
+         ✨ Khung nhấp nháy (xuất GIF): stk nhay <số_khung> (Ví dụ: stk nhay 1)"
     )
 }
 
@@ -1560,6 +1568,9 @@ pub struct StkArgs {
     pub menu: bool,
     /// Số khung (1–tổng động) nếu hợp lệ.
     pub decoration_id: Option<u32>,
+    /// true khi lệnh là `/stk nhay <số>` (khung nhấp nháy, xuất GIF)
+    /// thay vì `/stk dis <số>` (ghép khung tĩnh thành sticker).
+    pub nhay: bool,
     /// Số mục (1–số mục động) khi xem chi tiết mục (`stk dis muc <m> [trang]`).
     pub category_id: Option<u32>,
     /// Trang chi tiết mục (mặc định 1; mỗi trang 20 khung).
@@ -1589,6 +1600,7 @@ impl StkArgs {
 /// - `premium [trang]` → chi tiết mục Premium (mục 11).
 /// - `dis muc <1-N> [trang]` → chi tiết mục.
 /// - `dis <1-T>` hoặc `<1-T>` → ghép khung số đó.
+/// - `nhay <1-T>` → khung tĩnh thành nhấp nháy, xuất GIF.
 /// - còn lại → lỗi cú pháp.
 pub fn parse_stk_args(args: &[String]) -> StkArgs {
     let total = stk_total_frames() as u32;
@@ -1629,6 +1641,32 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
         return StkArgs {
             category_id: Some(11),
             category_page: page,
+            ..Default::default()
+        };
+    }
+
+    if tokens[0].to_lowercase() == "nhay" {
+        // `/stk nhay <số>` → khung tĩnh thành nhấp nháy, xuất GIF.
+        // Lỗi số ngoài khoảng báo Y HỆT `dis` ("không tồn tại").
+        if tokens.len() != 2 || !is_stk_number(&tokens[1]) {
+            return StkArgs::err(format!(
+                "Cú pháp: /stk nhay <1-{total}> để làm khung nhấp nháy (ví dụ: /stk nhay 12)."
+            ));
+        }
+        let decoration_id = tokens[1].parse::<u32>().unwrap_or(0);
+        if !(1..=total).contains(&decoration_id) {
+            return StkArgs {
+                nhay: true,
+                decoration_id: Some(decoration_id),
+                error: Some(format!(
+                    "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến {total}."
+                )),
+                ..Default::default()
+            };
+        }
+        return StkArgs {
+            nhay: true,
+            decoration_id: Some(decoration_id),
             ..Default::default()
         };
     }
@@ -1761,6 +1799,7 @@ pub fn stk_help_text(prefix: &str) -> String {
          Xem bảng mục: {prefix}stk\n\
          Xem chi tiết mục: {prefix}stk dis muc <1-{ncats}>\n\
          Xem khung Premium (miễn phí): {prefix}stk premium\n\
+         Khung nhấp nháy (xuất GIF): {prefix}stk nhay <1-{total}>\n\
          1. Reply vào ảnh, sticker, GIF hoặc video.\n\
          2. Gõ: {prefix}stk dis <1-{total}> [@người]\n\
          \n\
@@ -1782,6 +1821,8 @@ pub fn stk_help_text(prefix: &str) -> String {
 /// - Lỗi cú pháp → text "⚠️ ..." y hệt JS.
 /// - Khung hợp lệ → [`AutoStep::ProcessStk`] (router resolve media rồi
 ///   xử lý qua service Discord — xem mục 4 đầu file).
+/// - `nhay <số>` hợp lệ → [`AutoStep::ProcessStkNhay`] (khung nhấp
+///   nháy, xuất GIF — cùng đường resolve nguồn với `ProcessStk`).
 pub fn stk_plan(args: &[String], prefix: &str) -> AutoStep {
     let options = parse_stk_args(args);
     if options.menu {
@@ -1800,12 +1841,22 @@ pub fn stk_plan(args: &[String], prefix: &str) -> AutoStep {
         if stk_decoration(id).is_none() {
             return AutoStep::Reply(format!("❌ Không tìm thấy khung #{id}."));
         }
+        if options.nhay {
+            return AutoStep::ProcessStkNhay { decoration_id: id };
+        }
         if options.gif {
             return AutoStep::ProcessStkGif { decoration_id: id };
         }
         return AutoStep::ProcessStk { decoration_id: id };
     }
     AutoStep::Reply(stk_help_text(prefix))
+}
+
+/// Text SUCCESS sau khi gửi GIF `/stk nhay` — cùng mẫu `/stk dis`
+/// ("@tag\nJOHNTRAN\nSUCCESS\n..."), thêm chữ "nhấp nháy" + số
+/// khung đã dùng để user biết khung nào vừa làm GIF.
+pub fn stk_nhay_success_text(tag: &str, decor_display: &str, decoration_id: u32) -> String {
+    format!("{tag}\nJOHNTRAN\nSUCCESS\nĐã thêm khung Discord nhấp nháy #{decoration_id} [{decor_display}]")
 }
 
 /// Text lỗi khi tạo sticker Discord thất bại (port nhánh catch của job
@@ -2721,6 +2772,45 @@ mod tests {
             table.contains("/stk gif <số> — xuất file GIF động thay vì sticker WebP"),
             "got: {table}"
         );
+    }
+
+    #[test]
+    fn parse_stk_args_nhay() {
+        // `/stk nhay <số>` → decoration_id + cờ nhay, không phải dis.
+        let a = parse_stk_args(&args(&["nhay", "12"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert!(a.nhay);
+        assert!(a.error.is_none());
+        // Số ngoài khoảng → lỗi "không tồn tại" Y HỆT `dis`.
+        let a = parse_stk_args(&args(&["nhay", "999"]));
+        assert!(a.nhay);
+        assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
+        // Thiếu số / thừa token / không phải số → lỗi cú pháp.
+        for bad in [&["nhay"][..], &["nhay", "12", "34"][..], &["nhay", "abc"][..]] {
+            let a = parse_stk_args(&args(bad));
+            assert!(a.error.as_deref().unwrap().contains("Cú pháp:"), "got: {a:?}");
+            assert!(a.decoration_id.is_none());
+        }
+        // `dis` không bị lẫn cờ nhay.
+        let a = parse_stk_args(&args(&["dis", "12"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert!(!a.nhay);
+        // `stk_plan` route nhay sang ProcessStkNhay, dis giữ nguyên.
+        let step = stk_plan(&args(&["nhay", "12"]), "/");
+        assert!(matches!(step, AutoStep::ProcessStkNhay { decoration_id: 12 }));
+        let step = stk_plan(&args(&["nhay", "999"]), "/");
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("không tồn tại"), "got: {t}"),
+            _ => panic!("mong Reply lỗi khung không tồn tại, got {step:?}"),
+        }
+        // Text SUCCESS nhay: tag + JOHNTRAN ngay dưới tag + số khung.
+        let t = stk_nhay_success_text("@Quang", "Angry - Tức giận", 12);
+        assert!(t.starts_with("@Quang\nJOHNTRAN\nSUCCESS\n"));
+        assert!(t.contains("nhấp nháy #12"));
+        assert!(t.contains("[Angry - Tức giận]"));
+        // Help + bảng mục liệt kê đúng 1 dòng nhay.
+        assert!(stk_help_text("/").contains("/stk nhay <1-"));
+        assert!(stk_category_table_text("@Quang").contains("stk nhay <số_khung>"));
     }
 
     #[test]

@@ -4885,6 +4885,13 @@ impl Router {
                         .process_stk_gif(thread_id, is_group, "", None, decoration_id, None, None)
                         .await;
                 }
+                AutoStep::ProcessStkNhay { decoration_id } => {
+                    return self
+                        .process_stk_nhay(
+                            thread_id, is_group, "", None, decoration_id, None, None,
+                        )
+                        .await;
+                }
             }
         }
     }
@@ -5061,6 +5068,18 @@ impl Router {
             }
             commands::autocmds::AutoStep::ProcessStkGif { decoration_id } => {
                 self.process_stk_gif(
+                    thread_id,
+                    is_group,
+                    uid_from,
+                    quoted,
+                    decoration_id,
+                    msg_id,
+                    cli_msg_id,
+                )
+                .await
+            }
+            commands::autocmds::AutoStep::ProcessStkNhay { decoration_id } => {
+                self.process_stk_nhay(
                     thread_id,
                     is_group,
                     uid_from,
@@ -5409,6 +5428,132 @@ impl Router {
     /// nền trong suốt) → upload lấy `fileUrl` gốc + watermark →
     /// `sendCustomSticker` (animation = static, 512x512) → reply
     /// SUCCESS (xanh đậm gạch chân) + reaction ✅. Lỗi báo rõ về nhóm.
+    /// Resolve nguồn media cho /stk — DÙNG CHUNG cho `dis` và `nhay`
+    /// (cùng 1 đường, cùng thứ tự Python `extract_media_url_from_quote`):
+    /// ảnh/sticker/video được reply trước, không có thì avatar người
+    /// gọi; ảnh reply 404 (hết hạn) thì fallback sang avatar.
+    /// `usage` là gợi ý cú pháp khi không có nguồn nào (vd
+    /// "/stk dis <1-220>"). Trả (bytes, content-type) khi thành công,
+    /// hoặc TEXT ĐẦY ĐỦ để trả thẳng cho user khi lỗi (đúng câu
+    /// `process_stk` vẫn dùng, kể cả câu "ảnh hết hạn" khi 404 mà
+    /// avatar cũng không lấy được).
+    async fn load_stk_source(
+        &self,
+        bot: &ZaloBot,
+        uid_from: &str,
+        quoted: Option<&commands::QuotedMedia>,
+        usage: &str,
+    ) -> Result<(Vec<u8>, String), String> {
+        // Nguồn media: đúng thứ tự Python `extract_media_url_from_quote`
+        // (webp → video → image → file — `url_for_sticker` đã khớp).
+        let quoted_url = quoted
+            .and_then(|q| q.url_for_sticker())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut source_url = quoted_url.clone();
+        let mut using_avatar = false;
+        if source_url.is_none() && !uid_from.is_empty() {
+            let (_, avatar, _) = self.requester_profile(uid_from).await;
+            if !avatar.trim().is_empty() {
+                source_url = Some(avatar);
+                using_avatar = true;
+            }
+        }
+        let Some(source_url) = source_url else {
+            return Err(format!(
+                "⚠️ Không tìm thấy ảnh hoặc sticker trong tin nhắn được reply!\n👉 Hãy Reply vào ảnh/sticker của bạn rồi gõ: {usage}."
+            ));
+        };
+        // Avatar người gọi đi qua cache bytes + fail-fast 5s (slow3);
+        // ảnh reply giữ đường tải thường (không cache theo uid).
+        let first = if using_avatar {
+            self.download_avatar_bytes(bot, uid_from, &source_url)
+                .await
+                .map(|b| (b, String::new()))
+        } else {
+            self.download_stk_source(bot, &source_url).await
+        };
+        // Ảnh được reply hết hạn/không còn (HTTP 404) thì fallback sang
+        // avatar người gọi như Python (trước đây lỗi 404 là dừng luôn
+        // dù avatar vẫn lấy được).
+        let outcome: Result<(Vec<u8>, String), String> = match first {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if quoted_url.is_some() && is_stk_not_found_error(&e) && !uid_from.is_empty() {
+                    let (_, avatar, _) = self.requester_profile(uid_from).await;
+                    match avatar.trim().is_empty() {
+                        true => Err(format!(
+                            "Tải ảnh gốc lỗi: {e}. Không lấy được avatar để thay thế."
+                        )),
+                        false => match self
+                            .download_avatar_bytes(bot, uid_from, avatar.trim())
+                            .await
+                            .map(|b| (b, String::new()))
+                        {
+                            Ok(v) => Ok(v),
+                            Err(e2) => Err(format!(
+                                "Tải ảnh gốc lỗi: {e}. Avatar thay thế cũng lỗi: {e2}"
+                            )),
+                        },
+                    }
+                } else {
+                    Err(format!("Tải ảnh gốc lỗi: {e}"))
+                }
+            }
+        };
+        match outcome {
+            Ok(v) => Ok(v),
+            Err(err_text) => {
+                // Hết hạn mà avatar cũng không lấy được → báo rõ như Python.
+                if is_stk_not_found_error(&err_text) && !using_avatar {
+                    Err(
+                        "⚠️ Ảnh/Sticker này đã hết hạn lưu trữ trên máy chủ Zalo (404 Not Found do cache đã bị xóa).\n👉 Vui lòng gửi lại ảnh mới vào nhóm rồi Reply lại để tạo khung!"
+                            .to_string(),
+                    )
+                } else {
+                    Err(format!("❌ {err_text}"))
+                }
+            }
+        }
+    }
+
+    /// Gửi text SUCCESS của /stk (dis/nhay) kèm mention thật + JOHNTRAN
+    /// ngay dưới tag (quy ước bot), SUCCESS tô xanh đậm gạch chân.
+    /// `succ_text` đã build sẵn theo mẫu "@tag\nJOHNTRAN\nSUCCESS\n...".
+    async fn reply_stk_success(
+        &self,
+        bot: &ZaloBot,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        tag: &str,
+        succ_text: &str,
+    ) -> Reply {
+        // JOHNTRAN chèn dưới dòng tag nên span SUCCESS dịch xuống thêm
+        // "JOHNTRAN\n" = 9 đơn vị UTF-16.
+        let off_success = tag.encode_utf16().count() + 1 + 9; // sau "@tag\nJOHNTRAN\n"
+        let style_json = serde_json::json!({
+            "styles": [{ "start": off_success, "len": 7, "st": "c_15a85f,b,u" }],
+            "ver": 0,
+        })
+        .to_string();
+        let mention = zalo::SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        };
+        match bot
+            .send_styled_text(thread_id, succ_text, &[mention.clone()], &style_json, is_group)
+            .await
+        {
+            Ok(_) => Reply::None,
+            Err(_) => Reply::TextWithMentions {
+                text: succ_text.to_string(),
+                mentions: vec![mention],
+            },
+        }
+    }
+
     async fn process_stk(
         &self,
         thread_id: &str,
@@ -5484,9 +5629,11 @@ impl Router {
         };
 
         // Tải ảnh gốc + khung SONG SONG (timeout 10s như Python).
-        // Ảnh được reply hết hạn/không còn (HTTP 404) thì fallback sang
-        // avatar người gọi như Python (trước đây lỗi 404 là dừng luôn
-        // dù avatar vẫn lấy được).
+        // Nguồn resolve qua `load_stk_source` (dùng chung với nhay).
+        let usage = format!(
+            "/stk dis <1-{}>",
+            commands::autocmds::stk_total_frames()
+        );
         let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
         let mut timer = DispatchTimer::new(
             &format!("stk#{decoration_id}"),
@@ -5551,16 +5698,7 @@ impl Router {
         let (source_bytes, frame_bytes) = tokio::join!(source_fut, frame_fut);
         let (source_bytes, _source_content_type) = match source_bytes {
             Ok(v) => v,
-            Err(e) => {
-                // Hết hạn mà avatar cũng không lấy được → báo rõ như Python.
-                if is_stk_not_found_error(&e) && !using_avatar {
-                    return Reply::Text(
-                        "⚠️ Ảnh/Sticker này đã hết hạn lưu trữ trên máy chủ Zalo (404 Not Found do cache đã bị xóa).\n👉 Vui lòng gửi lại ảnh mới vào nhóm rồi Reply lại để tạo khung!"
-                            .to_string(),
-                    );
-                }
-                return Reply::Text(format!("❌ {e}"));
-            }
+            Err(text) => return Reply::Text(text),
         };
         let frame_bytes = match frame_bytes {
             Ok(b) => b,
@@ -5704,29 +5842,168 @@ impl Router {
             format!("{} - {}", decor.name, decor.vi)
         };
         let succ_text = format!("{tag}\nJOHNTRAN\nSUCCESS\nĐã thêm khung Discord [{decor_display}]");
-        // JOHNTRAN chèn dưới dòng tag nên span SUCCESS dịch xuống thêm
-        // "JOHNTRAN\n" = 9 đơn vị UTF-16.
-        let off_success = tag.encode_utf16().count() + 1 + 9; // sau "@tag\nJOHNTRAN\n"
-        let style_json = serde_json::json!({
-            "styles": [{ "start": off_success, "len": 7, "st": "c_15a85f,b,u" }],
-            "ver": 0,
-        })
-        .to_string();
-        let mention = zalo::SendMention {
-            uid: uid_from.to_string(),
-            pos: 0,
-            len: tag.encode_utf16().count() as i64,
-        };
-        match bot
-            .send_styled_text(thread_id, &succ_text, &[mention.clone()], &style_json, is_group)
+        self.reply_stk_success(&bot, thread_id, is_group, uid_from, &tag, &succ_text)
             .await
-        {
-            Ok(_) => Reply::None,
-            Err(_) => Reply::TextWithMentions {
-                text: succ_text,
-                mentions: vec![mention],
-            },
+    }
+
+    /// `/stk nhay <số>`: khung tĩnh thành nhấp nháy, xuất GIF.
+    /// Resolve nguồn Y HỆT `process_stk` (reply → avatar → 404
+    /// fallback) qua `load_stk_source`; ghép bằng `compose_nhay_gif`
+    /// (16 frame × 100ms, vòng lặp 1.6s, ≤480 KiB); gửi bằng đường
+    /// GIF sẵn có của bot (`ZaloBot::send_gif` — cùng đường autosend
+    /// và `/tt dk` dùng), rồi báo SUCCESS kèm mention như `dis`.
+    async fn process_stk_nhay(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        quoted: Option<&commands::QuotedMedia>,
+        decoration_id: u32,
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
+    ) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
+        };
+        let Some(decor) = commands::autocmds::stk_decoration(decoration_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy khung #{decoration_id}."));
+        };
+        let Some(frame_url) = commands::autocmds::stk_frame_url(decoration_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy khung #{decoration_id}."));
+        };
+
+        // Reaction ⏳ ngay như Python (best-effort, không có msg id thì thôi).
+        if let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) {
+            let _ = bot.add_reaction("⏳", mid, cid, thread_id, is_group).await;
         }
+
+        // Tải ảnh gốc + khung SONG SONG như `process_stk`.
+        let usage = format!(
+            "/stk nhay <1-{}>",
+            commands::autocmds::stk_total_frames()
+        );
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            &format!("stk-nhay#{decoration_id}"),
+            thread_id,
+            slow_sender,
+            slow_group,
+            String::new(),
+        );
+        // Đường này gửi GIF trực tiếp rồi mới trả text "SUCCESS" nên
+        // luôn tính ngưỡng card (2s) — xem mark_card.
+        timer.mark_card();
+        let source_fut = self.load_stk_source(&bot, uid_from, quoted, &usage);
+        // Giữ `decor_dir` sống qua `join!` (mượn tạm sẽ bị drop).
+        let decor_dir = decor_cache_dir();
+        let decor_file = decor.file.to_string();
+        let frame_fut = fetch_decor_frame_bytes(
+            &self.http,
+            &decor_dir,
+            &decor_file,
+            &frame_url,
+            decoration_id,
+        );
+        let (source_bytes, frame_bytes) = tokio::join!(source_fut, frame_fut);
+        let (source_bytes, _source_content_type) = match source_bytes {
+            Ok(v) => v,
+            Err(text) => return Reply::Text(text),
+        };
+        let frame_bytes = match frame_bytes {
+            Ok(b) => b,
+            Err(e) => return Reply::Text(format!("❌ {e}")),
+        };
+        timer.stage("fetch");
+
+        // Ghi file tạm cho nguồn (chỉ dùng khi nguồn là video: ffmpeg
+        // trích nhiều frame) rồi ghép trong spawn_blocking để không
+        // chặn đường trả lời.
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let source_path =
+            std::env::temp_dir().join(format!("stk-nhay-src-{decoration_id}-{ts}.bin"));
+        if let Err(e) = std::fs::write(&source_path, &source_bytes) {
+            return Reply::Text(format!("❌ Ghi file ảnh gốc lỗi: {e}"));
+        }
+        schedule_cleanup(source_path.clone());
+
+        let composited = match tokio::task::spawn_blocking(move || {
+            media::sticker_composite::compose_nhay_gif(
+                &source_bytes,
+                &frame_bytes,
+                decoration_id,
+                Some(&source_path),
+            )
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                return Reply::Text(format!("❌ Làm khung nhấp nháy #{decoration_id} lỗi: {e}"))
+            }
+            Err(e) => {
+                return Reply::Text(format!(
+                    "❌ Lỗi xử lý ảnh khung nhấp nháy #{decoration_id}: {e}"
+                ))
+            }
+        };
+        timer.stage("compose");
+        // Chẩn đoán để phân biệt lỗi ghép vs lỗi gửi: ghép đúng thì
+        // frames=16 (hoặc 8 khi hạ frame), loop_ms=1600, size>0.
+        eprintln!(
+            "[stk-nhay-compose] decor=#{decoration_id} frames={} loop_ms={} size={}B",
+            composited.frame_count, composited.loop_ms, composited.size
+        );
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("stk-nhay-{decoration_id}-{ts}.gif"));
+        if let Err(e) = std::fs::write(&path, &composited.bytes) {
+            return Reply::Text(format!("❌ Ghi file GIF lỗi: {e}"));
+        }
+        schedule_cleanup(path.clone());
+
+        let path_str = path.to_string_lossy().to_string();
+        // Upload/gửi qua API Zalo trước đây không timeout — treo vô hạn
+        // thì /stk treo theo. Chặn 30s như `process_stk`.
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            bot.send_gif(thread_id, &path_str, "", is_group),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Reply::Text(format!("❌ Gửi GIF lỗi: {e}")),
+            Err(_) => return Reply::Text("❌ Gửi GIF quá 30 giây.".to_string()),
+        }
+        timer.stage("send");
+
+        // Báo SUCCESS như `dis` (reaction ✅ trước khi báo).
+        if let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) {
+            let _ = bot.add_reaction("✅", mid, cid, thread_id, is_group).await;
+        }
+        // Tên người gọi: requester_name đọc cache trước, chỉ gọi mạng
+        // khi chưa có (như `process_stk`).
+        let name = self.requester_name(uid_from).await;
+        let name = if name.trim().is_empty() || name == uid_from {
+            "Bạn".to_string()
+        } else {
+            name
+        };
+        let tag = format!("@{name}");
+        let decor_display = if decor.vi.is_empty() {
+            decor.name.to_string()
+        } else {
+            format!("{} - {}", decor.name, decor.vi)
+        };
+        let succ_text =
+            commands::autocmds::stk_nhay_success_text(&tag, &decor_display, decoration_id);
+        self.reply_stk_success(&bot, thread_id, is_group, uid_from, &tag, &succ_text)
+            .await
     }
 
     /// `/stk gif <n>`: ghép khung rồi xuất FILE GIF ĐỘNG qua đường GIF
