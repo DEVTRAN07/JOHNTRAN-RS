@@ -71,6 +71,10 @@
 //     send_custom_sticker_url: POST form params=<AES> lên
 //       /api/group|message/photo_url qua post_encrypted — y hệt
 //       send_card.rs (service_url + make_url + post_encrypted).
+//     send_gif: WORKAROUND bug upstream 404 (pin 20cd2bbd dựng URL
+//       `.../api/api/group/gif`) — tự POST upthumb + gif với URL
+//       đúng `.../api/group|message/gif` (helper `gif_*`); khi lib
+//       sửa + bump pin thì xóa workaround, trả về gọi upstream.
 //     fetch_zalo_media: GET có cookie qua ApiClient::request_get
 //       (URL CDN Zalo: zdn.vn|dlfl.vn|zadn.vn|zaloapp.com|zalo.me|
 //       zalo.ai), ≤20MB, ≥64 byte — JS fetchZaloMedia.
@@ -79,7 +83,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use zalo_rs::api::add_reaction::{AddReactionDestination, AddReactionMessageData};
 use zalo_rs::api::delete_message::{DeleteMessageData, DeleteMessageDestination};
@@ -827,6 +832,199 @@ fn session_base(api: &zalo_rs::api::ApiClient) -> ContextBase {
     }
 }
 
+// ── GIF riêng (workaround bug upstream `zalo_rs::send_gif` 404) ──
+// Live 2026-12-03: /stk gif + /stk nhay đều 404 ở bước POST GIF
+// ("Multipart POST failed with status 404 Not Found", 3/3 lần).
+// Nguyên nhân (pin Zalo-RS 20cd2bbd, `send_message.rs::send_gif`):
+// `file_base = service_url("file", "/api")` đã tận cùng bằng `/api`
+// (vd `https://tt-files-wpa.chat.zalo.me/api`), nhưng path lại là
+// `"/api/group/gif"` → URL cuối `.../api/api/group/gif` (thừa 1
+// `/api`) → server 404. Mọi endpoint khác dùng 1 trong 2 cách đúng:
+// `service_url("file", "/api/group/...")` HOẶC `file_base +
+// "/group/..."` (vd photo upload: `file_base + "/group/
+// photo_original/upload"` → `.../api/group/photo_original/upload`
+// đúng, đã thấy trong log live). Riêng upthumb của chính `send_gif`
+// lại đúng (`file_base + "/message/upthumb"`).
+// Workaround này làm ĐÚNG Y HỆT upstream (upthumb + 1 chunk
+// chunkContent + checksum MD5 + params AES, header Origin/Referer/
+// UA, timeout theo retry policy) chỉ khác URL GIF đúng
+// (`file_base + "/group|message/gif"`). KHI lib sửa (patch: bỏ
+// tiền tố `/api` ở 2 path trong `send_gif` — xem báo cáo) + bump
+// pin thì XÓA workaround, trả `send_gif` về gọi upstream như cũ.
+// Hàm thuần (params/dims/checksum/URL/msgId) để test được mà
+// không cần đăng nhập; 2 bước POST tách lỗi rõ (`upthumb GIF ...`
+// vs `Multipart POST ...`) để log live phân biệt được bước nào lỗi.
+
+/// clientId duy nhất, tăng nghiêm ngặt trong process (y hệt
+/// `next_client_id` của upstream: millis wall-clock, bump +1 khi
+/// clock chưa tiến — Zalo dedup theo clientId nên 2 lần gửi cùng
+/// ms không được trùng id).
+static LAST_GIF_CLIENT_ID: AtomicI64 = AtomicI64::new(0);
+
+fn gif_next_client_id() -> i64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut last = LAST_GIF_CLIENT_ID.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST_GIF_CLIENT_ID.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return next,
+            Err(actual) => last = actual,
+        }
+    }
+}
+
+/// Kích thước GIF từ header (byte 6..10, LE u16) — y hệt
+/// `image_dimensions` của upstream cho GIF. Không đọc được → (0, 0).
+fn gif_dimensions(bytes: &[u8]) -> (u64, u64) {
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u64;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u64;
+        if w > 0 && h > 0 {
+            return (w, h);
+        }
+    }
+    (0, 0)
+}
+
+/// MD5 hex của bytes (checksum param của endpoint gif) — y hệt
+/// `checksum_bytes` của upstream.
+fn gif_checksum_md5(bytes: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    let mut hasher = Md5::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Đọc 1 setting số từ `settings` (features/sharefile) — y hệt
+/// `sharefile_setting_u64` của upstream.
+fn gif_sharefile_setting_u64(settings: &Option<Value>, key: &str, default: u64) -> u64 {
+    settings
+        .as_ref()
+        .and_then(|s| s.get("features").or_else(|| s.get("sharefile")))
+        .and_then(|s| {
+            if s.get(key).is_some() {
+                Some(s)
+            } else {
+                s.get("sharefile")
+            }
+        })
+        .and_then(|s| s.get(key))
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n.max(0) as u64)))
+        .unwrap_or(default)
+}
+
+/// Params cho endpoint `gif?` — y hệt `gif_send_params` của
+/// upstream (clientId string, `visibility`/`grid` chỉ nhóm,
+/// `toid` chỉ chat riêng).
+fn gif_send_params(
+    client_id: i64,
+    file_name: &str,
+    total_size: u64,
+    width: u64,
+    height: u64,
+    msg: &str,
+    ttl: i64,
+    is_group: bool,
+    thread_id: &str,
+    thumb: &str,
+    checksum: &str,
+) -> Value {
+    let mut p = serde_json::json!({
+        "clientId": client_id.to_string(),
+        "fileName": file_name,
+        "totalSize": total_size,
+        "width": width,
+        "height": height,
+        "msg": msg,
+        "type": 1,
+        "ttl": ttl,
+        "thumb": thumb,
+        "checksum": checksum,
+        "totalChunk": 1,
+        "chunkId": 1,
+    });
+    if is_group {
+        p["grid"] = Value::String(thread_id.to_string());
+        p["visibility"] = Value::from(0);
+    } else {
+        p["toid"] = Value::String(thread_id.to_string());
+    }
+    p
+}
+
+/// Đường dẫn GIF dưới `file_base` (đã tận cùng `/api`): CHỈ
+/// `"group/gif"` / `"message/gif"` — KHÔNG thêm `/api` nữa
+/// (thêm là thành `.../api/api/group/gif` → 404, đúng bug upstream).
+fn gif_api_path(is_group: bool) -> &'static str {
+    if is_group {
+        "group/gif"
+    } else {
+        "message/gif"
+    }
+}
+
+/// URL đầy đủ của endpoint GIF: `{file_base}/{group|message}/gif`.
+fn gif_file_url(file_base: &str, is_group: bool) -> String {
+    format!(
+        "{}/{}",
+        file_base.trim_end_matches('/'),
+        gif_api_path(is_group)
+    )
+}
+
+/// Lấy msg_id từ response endpoint gif (msgId/msg_id, số hoặc chuỗi)
+/// — y hệt `extract_msg_id` của upstream.
+fn gif_extract_msg_id(response: &Value) -> Option<i64> {
+    response
+        .get("msgId")
+        .or_else(|| response.get("msg_id"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+}
+
+/// Header Origin/Referer/UA cho POST multipart GIF — y hệt
+/// `post_multipart` của upstream.
+fn gif_post_headers(user_agent: &str) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ORIGIN,
+        reqwest::header::HeaderValue::from_static("https://chat.zalo.me"),
+    );
+    headers.insert(
+        reqwest::header::REFERER,
+        reqwest::header::HeaderValue::from_static("https://chat.zalo.me/"),
+    );
+    if let Ok(ua) = reqwest::header::HeaderValue::from_str(user_agent) {
+        headers.insert(reqwest::header::USER_AGENT, ua);
+    }
+    headers
+}
+
+/// Timeout 1 lần POST multipart GIF: theo retry policy, mặc định 60s
+/// (y hệt `post_multipart` của upstream).
+fn gif_post_timeout_ms(retry_timeout_ms: u64) -> Duration {
+    if retry_timeout_ms > 0 {
+        Duration::from_millis(retry_timeout_ms)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+/// Có nên thử lại toàn bộ lần gửi file khi gặp lỗi này không:
+/// CHỈ đúng lỗi server 112 do upload rỗng (`"Lỗi không xác định
+/// (code 112)"` — message rỗng + code 112). Mọi lỗi khác (mạng,
+/// 404, hết hạn, ...) KHÔNG retry ở tầng này để tránh gửi trùng
+/// hoặc retry vô ích. Hàm thuần để test được.
+fn should_retry_empty_upload_112(err: &str) -> bool {
+    err.contains("(code 112)")
+}
+
 impl ZaloBot {
     pub fn api(&self) -> &ZaloApi {
         &self.api
@@ -1094,7 +1292,18 @@ impl ZaloBot {
         is_group: bool,
         group_name: Option<&str>,
     ) -> Result<(i64, i64), String> {
-        let opts = SendMessageOptions {
+        // Lỗi 112 (live 2026-12-03, /stk dis): upload 1 chunk duy nhất
+        // mà chunk đầu lỗi mạng rồi retry bị server trả Duplicated →
+        // upstream chỉ còn response tổng hợp KHÔNG mang URL/id nào,
+        // vẫn đẩy tiếp sang `photo_original/send` với URL rỗng →
+        // server trả `error_code=112` không message ("Lỗi không xác
+        // định (code 112)"). Đây là lỗi thoáng qua của 1 lần upload,
+        // không phải lỗi hệ thống: thử lại TOÀN BỘ lần gửi (upload
+        // mới với clientId mới — server không còn coi là trùng) thì
+        // khỏi. Chỉ retry đúng lỗi 112, tối đa 1 lần, nghỉ 500ms
+        // trước lần 2; lỗi khác trả ngay như cũ, không retry bừa
+        // (tránh gửi trùng khi tin đã đi). Xem `should_retry_112`.
+        let build_opts = || SendMessageOptions {
             message: caption.to_string(),
             thread_id: thread_id.to_string(),
             thread_type: thread_type(is_group),
@@ -1118,11 +1327,36 @@ impl ZaloBot {
             visibility: None,
         };
         let send_started = std::time::Instant::now();
-        let resp = self
-            .api
-            .send_message_options(opts)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut resp = None;
+        let mut last_err: Option<String> = None;
+        for attempt in 0..2 {
+            match self.api.send_message_options(build_opts()).await {
+                Ok(r) => {
+                    resp = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if should_retry_empty_upload_112(&msg) && attempt == 0 {
+                        eprintln!(
+                            "[stk-send] gui file loi 112 (upload rong sau Duplicated?), thu lai toan bo lan 2 sau 500ms"
+                        );
+                        last_err = Some(msg);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    last_err = Some(msg);
+                    break;
+                }
+            }
+        }
+        let resp = match resp {
+            Some(r) => r,
+            None => {
+                return Err(last_err
+                    .unwrap_or_else(|| "Gửi file đính kèm thất bại.".to_string()))
+            }
+        };
         // Đo tách: upload chunk + POST photo send đều nằm TRONG upstream
         // `send_message_options` (Zalo-RS: `send_uploaded_attachments`
         // là private, bot không tách được ở tầng này) nên log tổng +
@@ -1789,19 +2023,18 @@ impl ZaloBot {
     }
 
     /// Gửi 1 file GIF ĐỘNG qua endpoint GIF riêng của Zalo
-    /// (`/api/group|message/gif?`) — ủy quyền cho upstream
-    /// `zalo_rs::api::send_message::send_gif` (pin d3fc3751, parity
-    /// JS: upthumb + 1 chunk + checksum MD5 + params mã hóa AES).
-    /// Workaround tay trước đây (tự đọc header GIF, tự dựng params,
-    /// tự POST multipart — `gif_dimensions` / `gif_send_params` /
-    /// `upthumb_gif`) đã xóa: upstream làm đúng y hệt (so từng
-    /// field params + header Origin/Referer/UA) và còn trả
-    /// `SendMessageResponse { msg_id, cli_msg_id }` để hẹn thu hồi.
-    /// Gửi GIF qua `send_attachment` cũng đã được upstream tách sang
-    /// `send_gif` nên không còn đường nào flatten GIF thành tĩnh.
-    /// Chữ ký giữ nguyên (`Result<Value, String>`) để 2 caller
-    /// (`/tt dk` ở fun.rs, autosend ở router) không đổi; `Value`
-    /// trả về giờ là `{"msgId", "cliMsgId"}` thật từ upstream.
+    /// (`/api/group|message/gif?`).
+    ///
+    /// WORKAROUND bug upstream (pin Zalo-RS 20cd2bbd): `zalo_rs::
+    /// send_gif` dựng URL sai `.../api/api/group/gif` (thừa `/api`)
+    /// nên mọi GIF đều 404 live 2026-12-03. Hàm này tự làm đúng y
+    /// hệt upstream (upthumb + 1 chunk + checksum MD5 + params AES)
+    /// chỉ khác URL GIF đúng — xem khối helper `gif_*` trên
+    /// `impl ZaloBot` (đường dẫn, params, header, timeout, msgId).
+    /// Khi lib sửa + bump pin thì xóa workaround, trả về gọi
+    /// upstream như cũ. Chữ ký giữ nguyên (`Result<Value, String>`)
+    /// để caller (`/tt dk`, autosend, /stk gif/nhay) không đổi;
+    /// `Value` trả về là `{"msgId", "cliMsgId"}` thật.
     pub async fn send_gif(
         &self,
         thread_id: &str,
@@ -1809,19 +2042,147 @@ impl ZaloBot {
         msg: &str,
         is_group: bool,
     ) -> Result<Value, String> {
-        let resp = zalo_rs::api::send_message::send_gif(
-            self.api.api_client(),
-            thread_id,
-            thread_type(is_group),
-            AttachmentSource::Path(file_path.to_string()),
+        if thread_id.is_empty() {
+            return Err("Missing thread_id".to_string());
+        }
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| format!("Không đọc được file GIF: {e}"))?;
+        if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+            return Err("File is not a GIF (expected GIF87a/GIF89a header)".to_string());
+        }
+        let file_name = Path::new(file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let client = self.api.api_client();
+        let max_size_mb = gif_sharefile_setting_u64(
+            &client.ctx().settings,
+            "max_size_share_file_v3",
+            100,
+        );
+        let max_size_bytes = max_size_mb.saturating_mul(1024 * 1024);
+        if max_size_bytes > 0 && (bytes.len() as u64) > max_size_bytes {
+            return Err(format!(
+                "File {file_name} size exceed maximum size of {max_size_mb}MB"
+            ));
+        }
+        let (width, height) = gif_dimensions(&bytes);
+        let file_base = client
+            .service_url("file", "/api")
+            .map_err(|e| e.to_string())?;
+        let timeout = gif_post_timeout_ms(client.ctx().options.retry.timeout_ms);
+        let headers = gif_post_headers(&client.ctx().user_agent);
+        let base = session_base(client);
+        let http = zalo_rs::http::get_http(&base)
+            .await
+            .map_err(|e| e.to_string())?;
+        // Bước 1 — upthumb (đúng JS `upthumb`): POST bytes GIF làm
+        // `fileContent` (filename `blob`, `image/png`) tới
+        // `{file}/api/message/upthumb?params=<AES {clientId, imei}>`.
+        let thumb = {
+            let params = serde_json::json!({
+                "clientId": gif_next_client_id(),
+                "imei": client.ctx().imei,
+            });
+            let encrypted = client
+                .encode_aes(&params.to_string())
+                .ok_or_else(|| "Không mã hóa được thông tin upthumb GIF.".to_string())?;
+            let url_path = format!(
+                "{}/message/upthumb",
+                file_base.trim_end_matches('/')
+            );
+            let url = client
+                .make_url(&url_path, &[("params", encrypted)], true)
+                .map_err(|e| e.to_string())?;
+            let form = reqwest::multipart::Form::new().part(
+                "fileContent",
+                reqwest::multipart::Part::bytes(bytes.clone())
+                    .file_name("blob".to_string())
+                    .mime_str("image/png")
+                    .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new())),
+            );
+            let resp = http
+                .client
+                .post(&url)
+                .headers(headers.clone())
+                .multipart(form)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| format!("upthumb GIF lỗi mạng: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(format!("upthumb GIF lỗi HTTP {status}"));
+            }
+            let data: Value = client.resolve(resp).await.map_err(|e| e.to_string())?;
+            data.get("url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .ok_or_else(|| "upthumb GIF không trả thumb url".to_string())?
+        };
+        // Bước 2 — POST 1 chunk `chunkContent` (toàn bộ file) tới
+        // `{file}/api/{group|message}/gif?nretry=0&params=<AES>&type=1`.
+        // URL ĐÚNG: `file_base` đã tận cùng `/api` nên chỉ thêm
+        // `group/gif` / `message/gif` (thêm `/api` nữa là 404).
+        let client_id = gif_next_client_id();
+        let checksum = gif_checksum_md5(&bytes);
+        let params = gif_send_params(
+            client_id,
+            &file_name,
+            bytes.len() as u64,
+            width,
+            height,
             msg,
-            None,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+            0,
+            is_group,
+            thread_id,
+            &thumb,
+            &checksum,
+        );
+        let encrypted = client
+            .encode_aes(&params.to_string())
+            .ok_or_else(|| "Không mã hóa được thông tin gửi GIF.".to_string())?;
+        let url_path = gif_file_url(&file_base, is_group);
+        let url = client
+            .make_url(
+                &url_path,
+                &[
+                    ("nretry", "0".to_string()),
+                    ("params", encrypted),
+                    ("type", "1".to_string()),
+                ],
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new().part(
+            "chunkContent",
+            reqwest::multipart::Part::bytes(bytes)
+                .file_name(file_name)
+                .mime_str("application/octet-stream")
+                .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new())),
+        );
+        let resp = http
+            .client
+            .post(&url)
+            .headers(headers)
+            .multipart(form)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("Multipart POST failed with status {status}"));
+        }
+        let data: Value = client.resolve(resp).await.map_err(|e| e.to_string())?;
+        let msg_id = gif_extract_msg_id(&data)
+            .ok_or_else(|| "Missing msg_id in response".to_string())?;
         Ok(serde_json::json!({
-            "msgId": resp.msg_id,
-            "cliMsgId": resp.cli_msg_id,
+            "msgId": msg_id,
+            "cliMsgId": client_id,
         }))
     }
 
@@ -2591,6 +2952,115 @@ mod tests {
         assert!(u.contains("ENC%2B1%2F2"));
         let u2 = sticker_upload_url("https://h/api/", false, "E");
         assert_eq!(u2, "https://h/api/message/photo_original/upload?type=2&params=E");
+    }
+
+    // send_gif (workaround bug upstream 404): URL GIF đúng chỉ có
+    // 1 `/api` — hồi quy lỗi live 2026-12-03 (`.../api/api/group/gif`).
+    #[test]
+    fn gif_file_url_chi_mot_api() {
+        let base = "https://tt-files-wpa.chat.zalo.me/api";
+        assert_eq!(
+            gif_file_url(base, true),
+            "https://tt-files-wpa.chat.zalo.me/api/group/gif"
+        );
+        assert_eq!(
+            gif_file_url(base, false),
+            "https://tt-files-wpa.chat.zalo.me/api/message/gif"
+        );
+        // Base thừa `/` cuối vẫn ra URL đúng, không `//`.
+        assert_eq!(
+            gif_file_url("https://h/api/", true),
+            "https://h/api/group/gif"
+        );
+        // Khẳng định KHÔNG chứa `/api/api/` (đúng bug upstream).
+        assert!(!gif_file_url(base, true).contains("/api/api/"));
+        assert!(!gif_file_url(base, false).contains("/api/api/"));
+    }
+
+    #[test]
+    fn gif_send_params_group_vs_private() {
+        let p = gif_send_params(111, "stk.gif", 1000, 288, 288, "", 0, true, "g1", "thumb", "abc");
+        assert_eq!(p["clientId"], "111");
+        assert_eq!(p["fileName"], "stk.gif");
+        assert_eq!(p["totalSize"], 1000);
+        assert_eq!(p["width"], 288);
+        assert_eq!(p["height"], 288);
+        assert_eq!(p["type"], 1);
+        assert_eq!(p["ttl"], 0);
+        assert_eq!(p["thumb"], "thumb");
+        assert_eq!(p["checksum"], "abc");
+        assert_eq!(p["totalChunk"], 1);
+        assert_eq!(p["chunkId"], 1);
+        assert_eq!(p["grid"], "g1");
+        assert_eq!(p["visibility"], 0);
+        assert!(p.get("toid").is_none());
+        let p2 = gif_send_params(222, "a.gif", 10, 0, 0, "hi", 0, false, "u1", "t", "c");
+        assert_eq!(p2["toid"], "u1");
+        assert_eq!(p2["msg"], "hi");
+        assert!(p2.get("grid").is_none());
+    }
+
+    #[test]
+    fn gif_dimensions_va_checksum_md5() {
+        // Header GIF89a + width/height LE u16 ở byte 6..10.
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend_from_slice(&[0x20, 0x01, 0x20, 0x01]); // 288x288
+        bytes.extend_from_slice(&[0u8; 10]);
+        assert_eq!(gif_dimensions(&bytes), (288, 288));
+        assert_eq!(gif_dimensions(b"GIF87a"), (0, 0));
+        assert_eq!(gif_dimensions(b"not a gif"), (0, 0));
+        // Vector kiểm MD5 đã biết.
+        assert_eq!(
+            gif_checksum_md5(b""),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+        assert_eq!(
+            gif_checksum_md5(b"abc"),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        // clientId tăng nghiêm ngặt, không trùng khi gọi dồn.
+        let mut ids = Vec::new();
+        for _ in 0..100 {
+            ids.push(gif_next_client_id());
+        }
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn gif_extract_msg_id_ca_dang() {
+        let n: Value = serde_json::from_str(r#"{"msgId": 123}"#).unwrap();
+        assert_eq!(gif_extract_msg_id(&n), Some(123));
+        let s: Value = serde_json::from_str(r#"{"msgId": "456"}"#).unwrap();
+        assert_eq!(gif_extract_msg_id(&s), Some(456));
+        let u: Value = serde_json::from_str(r#"{"msg_id": "789"}"#).unwrap();
+        assert_eq!(gif_extract_msg_id(&u), Some(789));
+        let none: Value = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(gif_extract_msg_id(&none), None);
+    }
+
+    #[test]
+    fn gif_post_timeout_theo_policy_mac_dinh_60s() {
+        assert_eq!(
+            gif_post_timeout_ms(5000),
+            Duration::from_millis(5000)
+        );
+        assert_eq!(gif_post_timeout_ms(0), Duration::from_secs(60));
+    }
+
+    // Lỗi 112: chỉ retry đúng lỗi upload rỗng code 112.
+    #[test]
+    fn should_retry_empty_upload_112_chi_dung_112() {
+        assert!(should_retry_empty_upload_112(
+            "Lỗi không xác định (code 112)"
+        ));
+        assert!(!should_retry_empty_upload_112(
+            "Multipart POST failed with status 404 Not Found"
+        ));
+        assert!(!should_retry_empty_upload_112(
+            "Upload failed with status 500"
+        ));
+        assert!(!should_retry_empty_upload_112("Lỗi không xác định (code 1)"));
+        assert!(!should_retry_empty_upload_112(""));
     }
 
     #[test]

@@ -366,12 +366,28 @@ pub fn random_recolor_shift_degrees() -> f32 {
     rand::thread_rng().gen_range(60.0..=300.0)
 }
 
+/// Ngưỡng saturation coi là "xám" để colorize thay vì hue-shift
+/// thuần (đen/trắng/xám: hue-shift không tác dụng).
+const RECOLOR_GRAY_SAT_MAX: f32 = 0.15;
+/// Saturation gán cho pixel xám khi colorize — vừa phải: lên màu
+/// rõ mà không chói.
+const RECOLOR_GRAY_SAT: f32 = 0.6;
+/// Lightness clamp cho pixel xám khi colorize: đen (l≈0) / trắng
+/// (l≈1) vẫn lên màu thấy rõ thay vì đen/trắng nguyên.
+const RECOLOR_GRAY_LIGHT_MIN: f32 = 0.25;
+const RECOLOR_GRAY_LIGHT_MAX: f32 = 0.75;
+
 /// Đổi hue của từng pixel theo `degrees` (RGB→HSL→RGB, giữ nguyên
-/// alpha/trong suốt). Pixel xám (saturation ≈ 0: đen/trắng/xám) KHÔNG
-/// đổi màu theo hue-shift — đó là giới hạn của hue-shift, không phải
-/// bug: khung nào toàn xám thì recolor gần như không thấy đổi.
+/// alpha/trong suốt). Pixel có màu thì hue-shift như cũ; pixel
+/// saturation thấp (xám/đen/trắng) thì COLORIZE thay vì bỏ qua:
+/// gán hue = hue gốc + shift, saturation vừa phải, giữ lightness
+/// nhưng clamp vào [0.25, 0.75] để đen/trắng vẫn lên màu thấy rõ.
+/// `degrees` ≡ 0 (mod 360) → trả ảnh y hệt (không recolor).
 pub fn hue_shift_image(img: &RgbaImage, degrees: f32) -> RgbaImage {
     let shift = degrees.rem_euclid(360.0);
+    if shift == 0.0 {
+        return img.clone();
+    }
     let mut out = RgbaImage::new(img.width(), img.height());
     for (x, y, p) in img.enumerate_pixels() {
         let (r, g, b, a) = (p[0], p[1], p[2], p[3]);
@@ -380,11 +396,17 @@ pub fn hue_shift_image(img: &RgbaImage, degrees: f32) -> RgbaImage {
             continue;
         }
         let (h, s, l) = rgb_to_hsl(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
-        let (nr, ng, nb) = if s < 0.001 {
-            (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
+        let (nh, ns, nl) = if s < RECOLOR_GRAY_SAT_MAX {
+            // COLORIZE: xám/đen/trắng → màu bão hòa vừa, giữ sáng/tối.
+            (
+                (h + shift).rem_euclid(360.0),
+                RECOLOR_GRAY_SAT,
+                l.clamp(RECOLOR_GRAY_LIGHT_MIN, RECOLOR_GRAY_LIGHT_MAX),
+            )
         } else {
-            hsl_to_rgb((h + shift).rem_euclid(360.0), s, l)
+            ((h + shift).rem_euclid(360.0), s, l)
         };
+        let (nr, ng, nb) = hsl_to_rgb(nh, ns, nl);
         out.put_pixel(
             x,
             y,
@@ -1741,28 +1763,85 @@ mod tests {
     }
 
     #[test]
-    fn hue_shift_doi_mau_giu_alpha_va_xam_khong_doi() {
+    fn hue_shift_doi_mau_giu_alpha_va_xam_duoc_colorize() {
         // Đỏ (255,0,0) shift 120° → xanh lá; shift 0° → y hệt;
-        // pixel xám + pixel trong suốt không đổi.
-        let mut img = RgbaImage::new(3, 1);
+        // pixel trong suốt không đổi; pixel xám/đen/trắng thì
+        // COLORIZE (không còn giữ nguyên như hue-shift thuần).
+        let mut img = RgbaImage::new(5, 1);
         img.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
         img.put_pixel(1, 0, Rgba([128, 128, 128, 255]));
         img.put_pixel(2, 0, Rgba([10, 20, 30, 0]));
+        img.put_pixel(3, 0, Rgba([0, 0, 0, 255]));
+        img.put_pixel(4, 0, Rgba([255, 255, 255, 255]));
         let shifted = hue_shift_image(&img, 120.0);
         let p0 = shifted.get_pixel(0, 0).0;
         assert!(
             p0[1] > 200 && p0[0] < 55 && p0[2] < 55,
             "đỏ +120° phải thành xanh lá, got {p0:?}"
         );
-        assert_eq!(shifted.get_pixel(1, 0).0, [128, 128, 128, 255]);
+        // Xám giữa +120° → xanh lá bão hòa vừa (~51,204,51).
+        let p1 = shifted.get_pixel(1, 0).0;
+        assert!(
+            p1[1] > 150 && p1[0] < 100 && p1[2] < 100,
+            "xám +120° phải colorize thành xanh lá, got {p1:?}"
+        );
         assert_eq!(shifted.get_pixel(2, 0).0, [10, 20, 30, 0]);
+        // Đen +120° → xanh đậm thấy rõ (~26,102,26), không còn đen.
+        let p3 = shifted.get_pixel(3, 0).0;
+        assert!(
+            p3[1] > 50 && p3[1] > p3[0] && p3[1] > p3[2],
+            "đen +120° phải lên xanh đậm thấy rõ, got {p3:?}"
+        );
+        // Trắng +120° → xanh nhạt thấy rõ (~153,230,153).
+        let p4 = shifted.get_pixel(4, 0).0;
+        assert!(
+            p4[1] > 200 && p4[0] > 100 && p4[0] < 200,
+            "trắng +120° phải lên xanh nhạt thấy rõ, got {p4:?}"
+        );
         let same = hue_shift_image(&img, 0.0);
         assert_eq!(same.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(same.get_pixel(1, 0).0, [128, 128, 128, 255]);
         // Góc random nằm trong [60, 300] — đủ xa màu gốc.
         for _ in 0..50 {
             let d = random_recolor_shift_degrees();
             assert!((60.0..=300.0).contains(&d), "góc {d} ngoài [60,300]");
         }
+    }
+
+    #[test]
+    fn hue_shift_colorize_khung_toan_xam_doi_mau_ro() {
+        // Hồi quy lỗi live 2026-12-03: khung toàn xám/đen/trắng sau
+        // recolor phải đổi màu RÕ — trung bình chênh lệch kênh màu
+        // trước/sau > 40, alpha giữ nguyên từng pixel.
+        let grays: [[u8; 4]; 8] = [
+            [0, 0, 0, 255],
+            [64, 64, 64, 255],
+            [128, 128, 128, 255],
+            [200, 200, 200, 255],
+            [255, 255, 255, 255],
+            [90, 90, 90, 128],
+            [160, 160, 160, 200],
+            [30, 30, 30, 255],
+        ];
+        let mut img = RgbaImage::new(4, 2);
+        for (i, px) in grays.iter().enumerate() {
+            img.put_pixel((i % 4) as u32, (i / 4) as u32, Rgba(*px));
+        }
+        let shifted = hue_shift_image(&img, 120.0);
+        let mut total_diff: u32 = 0;
+        let mut n: u32 = 0;
+        for (p0, p1) in img.pixels().zip(shifted.pixels()) {
+            assert_eq!(p0[3], p1[3], "colorize phải giữ alpha, got {p0:?} -> {p1:?}");
+            for c in 0..3 {
+                total_diff += (p0[c] as i32 - p1[c] as i32).unsigned_abs();
+            }
+            n += 1;
+        }
+        let mean = total_diff as f32 / (n * 3) as f32;
+        assert!(
+            mean > 40.0,
+            "khung toàn xám sau recolor phải đổi màu rõ, mean diff {mean}"
+        );
     }
 
     #[test]

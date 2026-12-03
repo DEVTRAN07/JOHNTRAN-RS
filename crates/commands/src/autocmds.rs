@@ -1251,6 +1251,25 @@ fn migrate_stk_overlay_filenames(frames: &mut [StkOverlayFrame]) -> bool {
 
 /// Đọc overlay từ đĩa (thiếu/hỏng → rỗng, không làm sập bot).
 /// Chỉ giữ khung hợp lệ (id > 200, đủ file/url/tên).
+/// Backfill `vi` cho khung overlay cũ (thuần, không IO — test được):
+/// khung fetch trước đây có `vi` == tên Anh hoặc rỗng (do /get dis
+/// không dịch) thì dịch lại bằng `stk_translate_frame_name` (cùng
+/// từ điển với lỗi 5); khung đã có `vi` tiếng Việt thì giữ nguyên;
+/// từ chưa biết thì `vi` giữ tên gốc. Trả về true nếu đổi gì đó.
+fn backfill_stk_overlay_vi(frames: &mut [StkOverlayFrame]) -> bool {
+    let mut changed = false;
+    for f in frames.iter_mut() {
+        if f.vi == f.name || f.vi.trim().is_empty() {
+            let vi = stk_translate_frame_name(&f.name);
+            if vi != f.name && !vi.is_empty() {
+                f.vi = vi;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn load_stk_overlay_state() -> StkOverlayState {
     let mut raw: StkOverlay = std::fs::read_to_string(stk_overlay_path())
         .ok()
@@ -1260,7 +1279,12 @@ fn load_stk_overlay_state() -> StkOverlayState {
         .retain(|f| f.id > 200 && !f.file.is_empty() && !f.url.is_empty() && !f.name.is_empty());
     raw.frames.sort_by_key(|f| f.id);
     raw.frames.dedup_by_key(|f| f.id);
-    if migrate_stk_overlay_filenames(&mut raw.frames) {
+    let file_changed = migrate_stk_overlay_filenames(&mut raw.frames);
+    // Backfill `vi` cho khung cũ (lỗi 6): khung fetch trước đây có
+    // `vi` == tên Anh (do /get dis không dịch) thì dịch lại bằng
+    // vốn từ hiện tại; ghi đĩa 1 lần như migration tên file ở trên.
+    let vi_changed = backfill_stk_overlay_vi(&mut raw.frames);
+    if file_changed || vi_changed {
         let _ = save_stk_overlay_state(&raw);
     }
     let (leaked, urls) = build_stk_overlay_leaked(&raw.frames);
@@ -1348,6 +1372,271 @@ pub fn stk_known_frame_keys() -> (HashSet<String>, HashSet<String>) {
     stk_known_frame_keys_for(&stk_overlay_snapshot())
 }
 
+/// Từ điển từ tiếng Anh → tiếng Việt cho tên khung Discord mới
+/// (/get dis): dựng từ các cặp name→vi ĐÃ DỊCH trong catalog tĩnh
+/// (200 khung gốc + 20 Premium; ~150 khung còn lại trong catalog
+/// tĩnh cũng chưa dịch nên không lấy từ từ đó). Từ vay mượn giữ
+/// nguyên dạng gốc (Neon, Cyber, Glitch, ... — đúng cách catalog
+/// tĩnh dịch). Chỉ dùng để dịch tên KHUNG MỚI fetch về; không đổi
+/// `name` (giữ tên gốc Discord).
+static STK_VI_WORD_DICT: &[(&str, &str)] = &[
+    // Màu sắc.
+    ("black", "đen"),
+    ("white", "trắng"),
+    ("red", "đỏ"),
+    ("purple", "tím"),
+    ("crimson", "đỏ thắm"),
+    ("pink", "hồng"),
+    ("blue", "xanh dương"),
+    ("green", "xanh lá"),
+    ("yellow", "vàng"),
+    ("orange", "cam"),
+    ("gold", "vàng"),
+    ("dark", "tối"),
+    ("light", "ánh sáng"),
+    ("midnight", "bóng đêm"),
+    // Bầu trời / thiên nhiên.
+    ("star", "sao"),
+    ("stars", "sao"),
+    ("starlight", "ánh sao"),
+    ("stardust", "bụi sao"),
+    ("moon", "trăng"),
+    ("moonlight", "ánh trăng"),
+    ("lunar", "mặt trăng"),
+    ("sun", "mặt trời"),
+    ("solar", "mặt trời"),
+    ("sky", "bầu trời"),
+    ("cloud", "mây"),
+    ("clouds", "mây"),
+    ("rain", "mưa"),
+    ("snow", "tuyết"),
+    ("ice", "băng"),
+    ("fire", "lửa"),
+    ("flame", "lửa"),
+    ("flaming", "lửa"),
+    ("water", "nước"),
+    ("ocean", "biển"),
+    ("sea", "biển"),
+    ("wave", "sóng"),
+    ("waves", "sóng"),
+    ("lightning", "sấm sét"),
+    ("storm", "bão"),
+    ("forest", "rừng"),
+    ("rainbow", "cầu vồng"),
+    ("aurora", "cực quang"),
+    ("borealis", "phương bắc"),
+    ("void", "hư không"),
+    ("hole", "hố"),
+    ("universe", "vũ trụ"),
+    ("orbit", "quỹ đạo"),
+    ("flower", "hoa"),
+    ("flowers", "hoa"),
+    ("blossom", "hoa"),
+    ("cherry", "anh đào"),
+    ("sakura", "hoa anh đào"),
+    ("pumpkin", "bí ngô"),
+    ("pumpkins", "bí ngô"),
+    ("gourd", "bầu bí"),
+    ("gourds", "bầu bí"),
+    ("summer", "mùa hè"),
+    ("winter", "mùa đông"),
+    ("autumn", "mùa thu"),
+    ("spring", "mùa xuân"),
+    ("night", "đêm"),
+    ("hour", "giờ"),
+    // Ma thuật / sinh vật huyền bí.
+    ("magic", "ma thuật"),
+    ("witch", "phù thủy"),
+    ("witching", "phù thủy"),
+    ("wizard", "pháp sư"),
+    ("fairy", "tiên nữ"),
+    ("potion", "thuốc"),
+    ("portal", "cổng"),
+    ("rune", "cổ tự"),
+    ("runes", "cổ tự"),
+    ("aura", "hào quang"),
+    ("energy", "năng lượng"),
+    ("spirit", "linh hồn"),
+    ("spirits", "linh hồn"),
+    ("soul", "hồn"),
+    ("ghost", "ma"),
+    ("ghosts", "bóng ma"),
+    ("demon", "ác quỷ"),
+    ("devil", "ác ma"),
+    ("angel", "thiên thần"),
+    ("dragon", "rồng"),
+    ("phoenix", "phượng hoàng"),
+    ("kitsune", "Kitsune"),
+    ("hex", "Hex"),
+    ("neon", "Neon"),
+    ("cyber", "Cyber"),
+    ("glitch", "Glitch"),
+    ("hologram", "Hologram"),
+    ("poison", "độc"),
+    ("dust", "bụi"),
+    ("glowing", "phát sáng"),
+    ("dream", "giấc mơ"),
+    ("monster", "quái vật"),
+    // Động vật.
+    ("cat", "mèo"),
+    ("kitten", "mèo"),
+    ("dog", "chó"),
+    ("wolf", "sói"),
+    ("bear", "gấu"),
+    ("bunny", "thỏ"),
+    ("rabbit", "thỏ"),
+    ("frog", "ếch"),
+    ("fox", "cáo"),
+    ("leopard", "báo"),
+    ("raccoon", "gấu trúc"),
+    ("bat", "dơi"),
+    ("bats", "dơi"),
+    ("spider", "nhện"),
+    ("snake", "rắn"),
+    // Vật dụng / cơ thể.
+    ("hat", "mũ"),
+    ("crown", "vương miện"),
+    ("helmet", "mũ"),
+    ("hoodie", "mũ"),
+    ("mask", "mặt nạ"),
+    ("sword", "kiếm"),
+    ("katana", "kiếm"),
+    ("blade", "lưỡi kiếm"),
+    ("arrow", "mũi tên"),
+    ("ring", "nhẫn"),
+    ("wing", "cánh"),
+    ("wings", "cánh"),
+    ("ear", "tai"),
+    ("ears", "tai"),
+    ("eye", "mắt"),
+    ("eyes", "mắt"),
+    ("eyed", "mắt"),
+    ("starry", "sao"),
+    ("horn", "sừng"),
+    ("horns", "sừng"),
+    ("heart", "trái tim"),
+    ("hearts", "trái tim"),
+    ("love", "tình yêu"),
+    ("blood", "máu"),
+    ("bone", "xương"),
+    ("bones", "xương"),
+    ("clock", "đồng hồ"),
+    // Người / vai trò.
+    ("king", "vua"),
+    ("queen", "nữ hoàng"),
+    ("prince", "hoàng tử"),
+    ("princess", "công chúa"),
+    ("astronaut", "phi hành gia"),
+    // Đồ ăn.
+    ("ramen", "Ramen"),
+    ("sushi", "Sushi"),
+    ("mochi", "Mochi"),
+    ("donut", "Donut"),
+    ("jelly", "thạch"),
+    ("bowl", "tô"),
+    ("roll", "cuộn"),
+    ("bubble", "bong bóng"),
+    ("bubbles", "bong bóng"),
+    // Cảm xúc / tính chất.
+    ("angry", "tức giận"),
+    ("happy", "vui vẻ"),
+    ("sad", "buồn"),
+    ("shy", "ngại ngùng"),
+    ("shocked", "giật mình"),
+    ("surprised", "ngạc nhiên"),
+    ("dismay", "hoang mang"),
+    ("grinning", "cười"),
+    // Động từ / khác.
+    ("leaving", "lìa"),
+    ("body", "xác"),
+    ("bundle", "gói"),
+    ("viper", "Viper"),
+    ("malefic", "hắc ám"),
+    ("lovestruck", "si tình"),
+    ("bloodthirsty", "khát máu"),
+];
+
+/// Từ nối/giới từ bỏ qua khi dịch từng từ (không cần dịch, không
+/// tính là "từ chưa biết").
+const STK_VI_STOPWORDS: &[&str] = &[
+    "in", "of", "the", "a", "an", "for", "with", "and", "to", "on", "at", "by", "from",
+];
+
+/// Bỏ hậu tố "(...)" ở cuối tên (vd "(Base)", "(Blue)") để so tên
+/// tĩnh khi tên fetch về không kèm hậu tố.
+fn stk_strip_paren_suffix(name: &str) -> &str {
+    let mut s = name.trim();
+    while s.ends_with(')') {
+        let Some(open) = s.rfind('(') else {
+            break;
+        };
+        s = s[..open].trim_end();
+    }
+    s
+}
+
+/// Dịch tên khung Discord mới sang tiếng Việt (cho `vi` của khung
+/// /get dis):
+/// 1. Trùng y hệt tên tĩnh (không phân biệt hoa/thường, có/không
+///    hậu tố "(...)" như "(Base)") → lấy `vi` tĩnh nguyên văn
+///    (bản dịch tự do của catalog, vd "Radiating Energy" →
+///    "Hào quang tím").
+/// 2. Mọi từ nội dung đều có trong từ điển → dịch từng từ rồi
+///    ĐẢO thứ tự (tiếng Việt đặt từ chính trước: "Midnight Witch
+///    Hat" → "Mũ phù thủy bóng đêm"), viết hoa chữ đầu.
+/// 3. Còn lại (từ chưa biết, tên riêng, ...) → giữ nguyên tên gốc,
+///    KHÔNG bịa bản dịch.
+/// Lũy đẳng: dịch tên đã là tiếng Việt thì trả y nguyên (từ Việt
+/// không có trong từ điển Anh → rơi về bước 3).
+pub fn stk_translate_frame_name(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return String::new();
+    }
+    // Bước 1 — trùng tên tĩnh (cả khi bỏ hậu tố "(...)").
+    // Lượt 1 khớp đủ tên trước (để "Dark Moon (Blood Moon)" ra
+    // "Trăng Máu" chứ không khớp nhầm "Dark Moon (Base)"); lượt 2
+    // mới bỏ hậu tố ("Dark Moon" → "Trăng Tối").
+    let key = getdis::normalize_frame_key(name);
+    let key_stripped = getdis::normalize_frame_key(stk_strip_paren_suffix(name));
+    for d in STK_CATALOG.iter().chain(STK_PREMIUM_CATALOG.iter()) {
+        if getdis::normalize_frame_key(d.name) == key {
+            return d.vi.to_string();
+        }
+    }
+    for d in STK_CATALOG.iter().chain(STK_PREMIUM_CATALOG.iter()) {
+        let dk_stripped = getdis::normalize_frame_key(stk_strip_paren_suffix(d.name));
+        if dk_stripped == key || dk_stripped == key_stripped {
+            return d.vi.to_string();
+        }
+    }
+    // Bước 2 — dịch từng từ (bỏ từ nối + mảnh 1 ký tự như "'s").
+    let tokens: Vec<String> = name
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2 && !STK_VI_STOPWORDS.contains(w))
+        .map(|w| w.to_string())
+        .collect();
+    if tokens.is_empty() {
+        return name.to_string();
+    }
+    let mut translated: Vec<&str> = Vec::with_capacity(tokens.len());
+    for t in &tokens {
+        let Some((_, vi)) = STK_VI_WORD_DICT.iter().find(|(en, _)| en == t) else {
+            return name.to_string();
+        };
+        translated.push(vi);
+    }
+    // Đảo thứ tự cụm từ (từ chính tiếng Việt đứng trước).
+    translated.reverse();
+    let joined = translated.join(" ");
+    let mut chars = joined.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => joined,
+    }
+}
+
 /// Gộp khung mới vào overlay (thuần, không IO — test được): lọc trùng
 /// catalog tĩnh + Premium + overlay cũ (theo hash và tên chuẩn hoá),
 /// gán id mới liên tiếp từ 221 trở đi, tạo mục mới khi `category_id == 0`
@@ -1419,10 +1708,17 @@ pub fn merge_stk_overlay_frames(
         };
         let id = next_id;
         next_id += 1;
+        // `vi`: dịch từ tên Anh khi `vi` chưa dịch (bằng tên gốc
+        // hoặc rỗng) — khung nào đã có `vi` riêng thì giữ nguyên.
+        let vi_src = if nf.vi.trim().is_empty() || nf.vi == nf.name {
+            nf.name.as_str()
+        } else {
+            nf.vi.as_str()
+        };
         let frame = StkOverlayFrame {
             id,
             name: nf.name.clone(),
-            vi: nf.vi.clone(),
+            vi: stk_translate_frame_name(vi_src),
             file: getdis::stk_overlay_file_name(id, &nf.hash),
             icon: nf.icon.clone(),
             url: nf.url.clone(),
@@ -1577,7 +1873,7 @@ pub fn stk_category_table_text(tag: &str) -> String {
          👥 /stk đôi @người — ghép 2 avatar vào 1 khung\n\
          🏆 /stk top — khung dùng nhiều nhất tuần\n\
          \n\
-         🆕 Lệnh mới:\n\
+         🆕 Tag / GIF / nhấp nháy:\n\
          /stk dis <số> @người — ghép khung lên avatar người được tag\n\
          /stk gif <số> — xuất file GIF động thay vì sticker WebP\n\
          ✨ Khung nhấp nháy (xuất GIF): stk nhay <số_khung> (Ví dụ: stk nhay 1)"
@@ -1910,14 +2206,41 @@ fn is_stk_number(s: &str) -> bool {
     !s.is_empty() && s.len() <= 3 && s.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Danh sách id khung thật từ overlay đã cho (tĩnh 1–220 + id
+/// overlay), tăng dần, không trùng. Hàm thuần để test được với
+/// overlay có lỗ hổng mà không cần chạm global.
+fn stk_all_frame_ids_from(overlay_frames: &[StkOverlayFrame]) -> Vec<u32> {
+    let mut ids: Vec<u32> = (1..=200)
+        .chain(STK_PREMIUM_FIRST_ID..=STK_PREMIUM_LAST_ID)
+        .collect();
+    ids.extend(overlay_frames.iter().map(|f| f.id));
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Toàn bộ id khung THẬT đang có (tĩnh 1–200 + Premium 201–220 +
+/// overlay /get dis), tăng dần, không lỗ hổng. Overlay có thể bị
+/// xóa bớt khung nên `1..=stk_total_frames()` KHÔNG phải danh sách
+/// id thật — random theo khoảng đó có thể trúng id đã xóa (live
+/// 2026-12-03: `/stk random` → "Không tìm thấy khung #312" trong
+/// khi bảng mục ghi 317 khung). Mọi chỗ chọn ngẫu nhiên phải lấy
+/// từ danh sách này, không random số trong khoảng rồi lookup.
+pub fn stk_all_frame_ids() -> Vec<u32> {
+    stk_all_frame_ids_from(&stk_overlay_snapshot().frames)
+}
+
+/// Chọn ngẫu nhiên 1 phần tử TRONG danh sách id đã cho — không
+/// bao giờ trả id ngoài danh sách (kể cả khi danh sách có lỗ).
+/// Danh sách rỗng (không thể) → 1.
+fn stk_pick_random_id(ids: &[u32]) -> u32 {
+    ids.choose(&mut rand::thread_rng()).copied().unwrap_or(1)
+}
+
 /// Chọn ngẫu nhiên 1 khung trong catalog (cả 260 khung khi đủ).
 /// Catalog rỗng (không thể) → 1.
 pub fn stk_random_frame_id() -> u32 {
-    let total = stk_total_frames() as u32;
-    if total == 0 {
-        return 1;
-    }
-    rand::thread_rng().gen_range(1..=total)
+    stk_pick_random_id(&stk_all_frame_ids())
 }
 
 /// Số khung hiển thị tối đa trong /stk top.
@@ -2028,7 +2351,7 @@ pub fn stk_help_text(prefix: &str) -> String {
          1. Reply vào ảnh, sticker, GIF hoặc video.\n\
          2. Gõ: {prefix}stk dis <1-{total}> [@người]\n\
          \n\
-         🆕 Lệnh mới:\n\
+         🆕 Tag / GIF:\n\
          {prefix}stk dis <số> @người — ghép khung lên avatar người được tag\n\
          {prefix}stk gif <số> — xuất file GIF động thay vì sticker WebP\n\
          \n\
@@ -3025,6 +3348,10 @@ mod tests {
             table.contains("/stk gif <số> — xuất file GIF động thay vì sticker WebP"),
             "got: {table}"
         );
+        // Hồi quy audit 2026-12-03: 2 khối "Lệnh mới" trùng tiêu đề
+        // đã gộp — mỗi text chỉ còn đúng 1 lần "Lệnh mới".
+        assert_eq!(help.matches("Lệnh mới").count(), 1, "got: {help}");
+        assert_eq!(table.matches("Lệnh mới").count(), 1, "got: {table}");
     }
 
     #[test]
@@ -3355,6 +3682,209 @@ mod tests {
             STK_CATALOG.len() + STK_PREMIUM_CATALOG.len() + merged.frames.len(),
             222
         );
+    }
+
+    #[test]
+    fn stk_random_frame_id_khong_bao_gio_trung_id_khong_ton_tai() {
+        // Hồi quy lỗi live 2026-12-03: random theo khoảng 1..=total
+        // trúng #312 đã xóa khỏi overlay → "Không tìm thấy khung #312".
+        // Overlay giả có lỗ (221, 223 — thiếu 222) + id 312: danh
+        // sách thật không chứa 222, và 1000 lần pick chỉ trả id
+        // trong danh sách.
+        let frames = vec![
+            StkOverlayFrame {
+                id: 221,
+                name: "A".to_string(),
+                vi: String::new(),
+                file: "221_a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png".to_string(),
+                icon: String::new(),
+                url: String::new(),
+                category_id: 11,
+            },
+            StkOverlayFrame {
+                id: 223,
+                name: "B".to_string(),
+                vi: String::new(),
+                file: "223_a_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png".to_string(),
+                icon: String::new(),
+                url: String::new(),
+                category_id: 11,
+            },
+            StkOverlayFrame {
+                id: 312,
+                name: "C".to_string(),
+                vi: String::new(),
+                file: "312_a_cccccccccccccccccccccccccccccccc.png".to_string(),
+                icon: String::new(),
+                url: String::new(),
+                category_id: 12,
+            },
+        ];
+        let ids = stk_all_frame_ids_from(&frames);
+        assert!(ids.contains(&221) && ids.contains(&223) && ids.contains(&312));
+        assert!(!ids.contains(&222), "danh sách thật không được chứa id đã xóa 222");
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "danh sách phải tăng dần, không trùng");
+        for _ in 0..1000 {
+            let id = stk_pick_random_id(&ids);
+            assert!(ids.contains(&id), "pick trúng id ngoài danh sách #{id}");
+        }
+        assert_eq!(stk_pick_random_id(&[]), 1, "danh sách rỗng → 1");
+        // Tích hợp với catalog thật: mọi id trong danh sách đều tra
+        // được khung, và 500 lần random thật không trúng id ảo.
+        for id in stk_all_frame_ids() {
+            assert!(stk_decoration(id).is_some(), "id {id} trong danh sách nhưng không tra được khung");
+        }
+        for _ in 0..500 {
+            let id = stk_random_frame_id();
+            assert!(stk_decoration(id).is_some(), "random trúng id không tồn tại #{id}");
+        }
+    }
+
+    #[test]
+    fn stk_translate_frame_name_dich_ten_moi_bang_von_tu_tinh() {
+        // Hồi quy lỗi live 2026-12-03 (lỗi 5): /get dis gán
+        // `vi = name` nên khung fetch về không có tên Việt.
+        // Trùng tên tĩnh → `vi` tĩnh nguyên văn (kể cả bản dịch tự do).
+        assert_eq!(
+            stk_translate_frame_name("Midnight Witch Hat"),
+            "Mũ phù thủy bóng đêm"
+        );
+        assert_eq!(
+            stk_translate_frame_name("Radiating Energy"),
+            "Hào quang tím"
+        );
+        // Không kèm hậu tố "(Base)" vẫn khớp tên tĩnh có hậu tố.
+        assert_eq!(stk_translate_frame_name("Dark Moon"), "Trăng Tối");
+        assert_eq!(
+            stk_translate_frame_name("dark moon (base)"),
+            "Trăng Tối"
+        );
+        // Khớp đủ tên trước khi bỏ hậu tố: "(Blood Moon)" không được
+        // khớp nhầm sang "(Base)".
+        assert_eq!(
+            stk_translate_frame_name("Dark Moon (Blood Moon)"),
+            "Trăng Máu"
+        );
+        // Không phân biệt hoa/thường.
+        assert_eq!(
+            stk_translate_frame_name("midnight witch hat"),
+            "Mũ phù thủy bóng đêm"
+        );
+        // Tên mới, mọi từ đều biết → dịch từng từ + đảo thứ tự.
+        assert_eq!(
+            stk_translate_frame_name("Purple Witch Hat"),
+            "Mũ phù thủy tím"
+        );
+        assert_eq!(stk_translate_frame_name("Snow Wolf"), "Sói tuyết");
+        assert_eq!(
+            stk_translate_frame_name("Magic Potion"),
+            "Thuốc ma thuật"
+        );
+        // Từ chưa biết → giữ nguyên tên gốc, không bịa.
+        assert_eq!(stk_translate_frame_name("Zqxj Wobble"), "Zqxj Wobble");
+        assert_eq!(
+            stk_translate_frame_name("Zqxj Witch Hat"),
+            "Zqxj Witch Hat"
+        );
+        // Tên đã là tiếng Việt → y nguyên (lũy đẳng).
+        assert_eq!(
+            stk_translate_frame_name("Mũ phù thủy bóng đêm"),
+            "Mũ phù thủy bóng đêm"
+        );
+        assert_eq!(stk_translate_frame_name(""), "");
+    }
+
+    #[test]
+    fn merge_stk_overlay_frames_dich_vi_ten_moi() {
+        // Gộp khung mới kiểu /get dis (`vi` == tên Anh như router
+        // truyền trước đây) → `vi` ra tiếng Việt, `name` giữ gốc.
+        // "Dark Moon" khớp tên tĩnh "Dark Moon (Base)" khi bỏ hậu tố
+        // nên lấy `vi` tĩnh nguyên văn; "Midnight Witch Hat" trùng
+        // y hệt tên tĩnh nên merge bỏ qua (dedup) — không test ở đây.
+        let (merged, result) = merge_stk_overlay_frames(
+            &StkOverlay::default(),
+            vec![
+                new_stk_frame(
+                    "dddddddddddddddddddddddddddddddd",
+                    "Dark Moon",
+                    2,
+                    "",
+                ),
+                new_stk_frame(
+                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "Purple Witch Hat",
+                    2,
+                    "",
+                ),
+                new_stk_frame(
+                    "ffffffffffffffffffffffffffffffff",
+                    "Zqxj Wobble",
+                    2,
+                    "",
+                ),
+            ],
+        );
+        assert_eq!(result.added.len(), 3);
+        assert_eq!(merged.frames[0].name, "Dark Moon");
+        assert_eq!(merged.frames[0].vi, "Trăng Tối");
+        assert_eq!(merged.frames[1].vi, "Mũ phù thủy tím");
+        assert_eq!(merged.frames[2].vi, "Zqxj Wobble");
+    }
+
+    #[test]
+    fn backfill_stk_overlay_vi_dich_khung_cu_giu_khung_da_dich() {
+        // Hồi quy lỗi 6: overlay hiện có (221–317) có `vi` == tên
+        // Anh; khi load phải dịch lại bằng cùng từ điển lỗi 5, khung
+        // đã có `vi` tiếng Việt giữ nguyên, `name`/`id` không đổi.
+        // (Test ở tầng hàm thuần: load thật đọc global OnceLock nên
+        // không gọi trực tiếp trong suite chung.)
+        let mut frames = vec![
+            StkOverlayFrame {
+                id: 221,
+                name: "Midnight Witch Hat".to_string(),
+                vi: "Midnight Witch Hat".to_string(),
+                file: "221_a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png".to_string(),
+                icon: String::new(),
+                url: "https://x/221".to_string(),
+                category_id: 2,
+            },
+            StkOverlayFrame {
+                id: 222,
+                name: "Snow Wolf".to_string(),
+                vi: String::new(),
+                file: "222_a_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png".to_string(),
+                icon: String::new(),
+                url: "https://x/222".to_string(),
+                category_id: 2,
+            },
+            StkOverlayFrame {
+                id: 223,
+                name: "Mũ phù thủy bóng đêm".to_string(),
+                vi: "Mũ phù thủy bóng đêm".to_string(),
+                file: "223_a_cccccccccccccccccccccccccccccccc.png".to_string(),
+                icon: String::new(),
+                url: "https://x/223".to_string(),
+                category_id: 2,
+            },
+            StkOverlayFrame {
+                id: 224,
+                name: "Zqxj Wobble".to_string(),
+                vi: "Zqxj Wobble".to_string(),
+                file: "224_a_dddddddddddddddddddddddddddddddd.png".to_string(),
+                icon: String::new(),
+                url: "https://x/224".to_string(),
+                category_id: 2,
+            },
+        ];
+        assert!(backfill_stk_overlay_vi(&mut frames));
+        assert_eq!(frames[0].vi, "Mũ phù thủy bóng đêm");
+        assert_eq!(frames[0].id, 221);
+        assert_eq!(frames[0].name, "Midnight Witch Hat");
+        assert_eq!(frames[1].vi, "Sói tuyết");
+        assert_eq!(frames[2].vi, "Mũ phù thủy bóng đêm");
+        assert_eq!(frames[3].vi, "Zqxj Wobble");
+        // Chạy lại: không còn gì để đổi (lũy đẳng).
+        assert!(!backfill_stk_overlay_vi(&mut frames));
     }
 
     /// Hồi quy deadlock: `stk_overlay_add_new` giữ khóa GHI rồi merge —

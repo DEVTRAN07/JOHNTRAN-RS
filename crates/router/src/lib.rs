@@ -5439,7 +5439,11 @@ impl Router {
             new_frames.push(commands::autocmds::NewStkFrame {
                 hash: hash.clone(),
                 name: ef.name.clone(),
-                vi: ef.name.clone(),
+                // `vi` DỊCH từ tên Anh bằng vốn từ catalog tĩnh (xem
+                // `stk_translate_frame_name`): trước đây copy y nguyên
+                // tên Anh nên khung fetch về (id 221+) không có tên
+                // Việt. Từ chưa biết thì giữ tên gốc, không bịa.
+                vi: commands::autocmds::stk_translate_frame_name(&ef.name),
                 // Tên file tạm theo hash (lúc tải chưa biết id);
                 // merge_stk_overlay_frames đổi lại thành
                 // `{id}_a_{hash}.png` khi gán id (xem mẫu
@@ -6162,6 +6166,10 @@ impl Router {
         }
         timer.stage("send");
 
+        // Đếm lượt dùng cho /stk top (như `finish_stk` của `dis`:
+        // nhay/gif trước đây không đếm nên top thiếu lượt dùng).
+        self.record_stk_use(thread_id, decoration_id).await;
+
         // Báo SUCCESS như `dis` (reaction ✅ trước khi báo).
         if let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) {
             let _ = bot.add_reaction("✅", mid, cid, thread_id, is_group).await;
@@ -6376,6 +6384,10 @@ impl Router {
             Err(_) => return Reply::Text("❌ Gửi GIF quá 30 giây.".to_string()),
         }
         timer.stage("send");
+
+        // Đếm lượt dùng cho /stk top (như `finish_stk` của `dis`:
+        // gif/nhay trước đây không đếm nên top thiếu lượt dùng).
+        self.record_stk_use(thread_id, decoration_id).await;
 
         // Báo SUCCESS như `/stk dis`: "@tag\nSUCCESS\nĐã tạo GIF khung
         // Discord [Tên - tên Việt]", SUCCESS tô xanh đậm gạch chân.
@@ -12967,6 +12979,36 @@ mod tests {
             matches!(r, Reply::AttachmentWithMentions { ref text, .. } if text.contains("Chưa có lượt dùng")),
             "tuần cũ phải ra thẻ rỗng, got: {r:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stk_top_ghi_nhan_qua_record_stk_use_nhu_gif_nhay() {
+        // Hồi quy audit 2026-12-03: gif/nhay không gọi record_stk_use
+        // nên /stk top thiếu lượt dùng (chỉ `dis`/`đôi` qua finish_stk
+        // đếm). Đường gif/nhay giờ gọi cùng hàm này sau khi gửi xong
+        // nên lượt dùng của chúng phải hiện trong top — test ở tầng
+        // hàm ghi (đường gif/nhay đầy đủ cần bot đăng nhập thật nên
+        // kiểm chứng live trên Mac: /stk gif 12 rồi /stk top).
+        let (router, _dir) = router_bat_san("router-stk-top-record");
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        router.record_stk_use("g1", 12).await;
+        router.record_stk_use("g1", 12).await;
+        router.record_stk_use("g1", 44).await;
+        let r = router
+            .handle_command("g1", true, "u1", "/stk top", &fields)
+            .await;
+        match r {
+            Reply::AttachmentWithMentions { text, .. } => {
+                assert!(text.contains("Tổng 3 lượt"), "got: {text}");
+            }
+            other => panic!("mong AttachmentWithMentions, got {other:?}"),
+        }
+        // Đếm lưu đúng từng khung (đọc lại store trực tiếp).
+        let data = router.thread_store.get_data("g1").await.expect("đọc store");
+        let counts = data.stk_top_counts.unwrap_or_default();
+        assert_eq!(counts.get(&12), Some(&2));
+        assert_eq!(counts.get(&44), Some(&1));
     }
 
     #[tokio::test]

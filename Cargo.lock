@@ -3144,6 +3144,8 @@ name = "zalo"
 version = "1.0.0"
 dependencies = [
  "cookie_store 0.21.1",
+ "hex",
+ "md-5",
  "reqwest",
  "reqwest_cookie_store",
  "serde",
