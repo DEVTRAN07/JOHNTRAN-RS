@@ -221,6 +221,10 @@ pub enum AutoStep {
     /// Discord decoration (tải khung, ghép ảnh, gửi custom sticker —
     /// xem mục 4 đầu file).
     ProcessStk { decoration_id: u32 },
+    /// Như [`AutoStep::ProcessStk`] nhưng xuất file GIF động thay vì
+    /// sticker WebP: router ghép khung rồi gửi qua đường GIF riêng
+    /// của bot (`ZaloBot::send_gif`), kèm text SUCCESS có mention thật.
+    ProcessStkGif { decoration_id: u32 },
 }
 
 /// Hành động cần kho sticker của spamsticker.
@@ -1539,7 +1543,11 @@ pub fn stk_category_table_text(tag: &str) -> String {
          ━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\
          📖 Xem chi tiết danh sách khung: stk dis muc <1-{ncats}>\n\
          👉 Ví dụ: stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)\n\
-         🖼️ Ghép khung vào Avatar: stk dis <số_khung> (Ví dụ: stk dis 1)"
+         🖼️ Ghép khung vào Avatar: stk dis <số_khung> (Ví dụ: stk dis 1)\n\
+         \n\
+         🆕 Lệnh mới:\n\
+         /stk dis <số> @người — ghép khung lên avatar người được tag\n\
+         /stk gif <số> — xuất file GIF động thay vì sticker WebP"
     )
 }
 
@@ -1556,6 +1564,12 @@ pub struct StkArgs {
     pub category_id: Option<u32>,
     /// Trang chi tiết mục (mặc định 1; mỗi trang 20 khung).
     pub category_page: u32,
+    /// `/stk gif <n>`: xuất file GIF động thay vì sticker WebP.
+    pub gif: bool,
+    /// `/stk dis <n> @người`: ghép khung lên avatar người được tag
+    /// (token thứ 3 bắt đầu bằng `@`); router resolve uid từ mentions
+    /// thật của tin nhắn, không parse tên từ text.
+    pub tagged: bool,
     /// Lỗi cú pháp (gửi kèm "⚠️ " như JS).
     pub error: Option<String>,
 }
@@ -1661,16 +1675,25 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
                 ..Default::default()
             };
         }
-        // `stk dis <số>`.
-        if tokens.len() != 2 || !is_stk_number(&tokens[1]) {
+        // `stk dis <số> [@người]`: ghép khung lên avatar mình, hoặc
+        // avatar người được tag khi có token `@...` ở vị trí thứ 3
+        // (tên hiển thị có khoảng trắng thì tách thành nhiều token —
+        // chỉ cần token đầu bắt đầu bằng `@`, router resolve uid từ
+        // mentions thật của tin nhắn, không parse tên).
+        if tokens.len() < 2
+            || !is_stk_number(&tokens[1])
+            || (tokens.len() > 2 && !tokens[2].starts_with('@'))
+            || (tokens.len() > 2 && tokens[2].len() < 2)
+        {
             return StkArgs::err(format!(
-                "Cú pháp: /stk dis <1-{total}> để ghép khung, /stk dis muc <1-{ncats}> để xem chi tiết mục."
+                "Cú pháp: /stk dis <1-{total}> [@người] để ghép khung, /stk dis muc <1-{ncats}> để xem chi tiết mục."
             ));
         }
         let decoration_id = tokens[1].parse::<u32>().unwrap_or(0);
         if !(1..=total).contains(&decoration_id) {
             return StkArgs {
                 decoration_id: Some(decoration_id),
+                tagged: tokens.len() > 2,
                 error: Some(format!(
                     "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến {total}."
                 )),
@@ -1679,20 +1702,46 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
         }
         return StkArgs {
             decoration_id: Some(decoration_id),
+            tagged: tokens.len() > 2,
+            ..Default::default()
+        };
+    }
+
+    if tokens[0].to_lowercase() == "gif" {
+        // `stk gif <số>` → xuất file GIF động (song song với `dis`).
+        if tokens.len() != 2 || !is_stk_number(&tokens[1]) {
+            return StkArgs::err(format!(
+                "Cú pháp: /stk gif <1-{total}> để xuất file GIF động."
+            ));
+        }
+        let decoration_id = tokens[1].parse::<u32>().unwrap_or(0);
+        if !(1..=total).contains(&decoration_id) {
+            return StkArgs {
+                decoration_id: Some(decoration_id),
+                gif: true,
+                error: Some(format!(
+                    "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến {total}."
+                )),
+                ..Default::default()
+            };
+        }
+        return StkArgs {
+            decoration_id: Some(decoration_id),
+            gif: true,
             ..Default::default()
         };
     }
 
     if tokens.len() != 1 || !is_stk_number(&tokens[0]) {
         return StkArgs::err(format!(
-            "Cú pháp: /stk để xem bảng mục, /stk dis muc <1-{ncats}> để xem chi tiết mục, /stk dis <1-{total}> để ghép khung."
+            "Cú pháp: /stk để xem bảng mục, /stk dis muc <1-{ncats}> để xem chi tiết mục, /stk dis <1-{total}> [@người] để ghép khung, /stk gif <1-{total}> để xuất file GIF động."
         ));
     }
 
     // Số trần `/stk 1` là SAI CÚ PHÁP (user chốt 2026-11-28): cú pháp
     // đúng là `/stk dis <số>`, cho đúng với `/stk dis muc <số>`.
     StkArgs::err(format!(
-        "Cú pháp: /stk dis <1-{total}> để ghép khung, /stk dis muc <1-{ncats}> để xem chi tiết mục."
+        "Cú pháp: /stk dis <1-{total}> [@người] để ghép khung, /stk dis muc <1-{ncats}> để xem chi tiết mục, /stk gif <1-{total}> để xuất file GIF động."
     ))
 }
 
@@ -1713,10 +1762,15 @@ pub fn stk_help_text(prefix: &str) -> String {
          Xem chi tiết mục: {prefix}stk dis muc <1-{ncats}>\n\
          Xem khung Premium (miễn phí): {prefix}stk premium\n\
          1. Reply vào ảnh, sticker, GIF hoặc video.\n\
-         2. Gõ: {prefix}stk dis <1-{total}>\n\
+         2. Gõ: {prefix}stk dis <1-{total}> [@người]\n\
+         \n\
+         🆕 Lệnh mới:\n\
+         {prefix}stk dis <số> @người — ghép khung lên avatar người được tag\n\
+         {prefix}stk gif <số> — xuất file GIF động thay vì sticker WebP\n\
          \n\
          Ví dụ: {prefix}stk dis 12\n\
-         Không reply media? Bot sẽ thử dùng avatar Zalo của người gửi lệnh."
+         Ghép lên avatar người được tag: {prefix}stk dis 12 @An\n\
+         Không reply media? Bot sẽ thử dùng avatar Zalo của người gửi lệnh (hoặc của người được tag)."
     )
 }
 
@@ -1745,6 +1799,9 @@ pub fn stk_plan(args: &[String], prefix: &str) -> AutoStep {
     if let Some(id) = options.decoration_id {
         if stk_decoration(id).is_none() {
             return AutoStep::Reply(format!("❌ Không tìm thấy khung #{id}."));
+        }
+        if options.gif {
+            return AutoStep::ProcessStkGif { decoration_id: id };
         }
         return AutoStep::ProcessStk { decoration_id: id };
     }
@@ -2605,6 +2662,65 @@ mod tests {
         assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
         let a = parse_stk_args(&args(&["abc"]));
         assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+        // `gif <số>` → xuất GIF động (song song với `dis`).
+        let a = parse_stk_args(&args(&["gif", "12"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert!(a.gif && !a.tagged);
+        assert!(a.error.is_none());
+        let a = parse_stk_args(&args(&["gif"]));
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+        let a = parse_stk_args(&args(&["gif", "999"]));
+        assert!(a.gif);
+        assert!(a.error.as_deref().unwrap().contains("không tồn tại"));
+        let a = parse_stk_args(&args(&["gif", "abc"]));
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+        // `dis <số> @người` → ghép lên avatar người được tag (tên có
+        // khoảng trắng tách thành nhiều token vẫn nhận).
+        let a = parse_stk_args(&args(&["dis", "12", "@An"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert!(a.tagged && !a.gif);
+        assert!(a.error.is_none());
+        let a = parse_stk_args(&args(&["dis", "12", "@Nguyễn", "Văn", "A"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert!(a.tagged);
+        let a = parse_stk_args(&args(&["dis", "12", "An"]));
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+        let a = parse_stk_args(&args(&["dis", "12", "@"]));
+        assert!(a.error.as_deref().unwrap().contains("Cú pháp:"));
+    }
+
+    #[test]
+    fn stk_plan_gif_va_tag() {
+        let step = stk_plan(&args(&["gif", "12"]), "/");
+        assert!(matches!(step, AutoStep::ProcessStkGif { decoration_id: 12 }));
+        // `dis <n> @người` vẫn đi đường sticker thường (router resolve
+        // uid được tag từ mentions thật).
+        let step = stk_plan(&args(&["dis", "12", "@An"]), "/");
+        assert!(matches!(step, AutoStep::ProcessStk { decoration_id: 12 }));
+        // Help text ghi đúng 2 cú pháp mới.
+        let help = stk_help_text("/");
+        assert!(help.contains("/stk dis <1-"), "got: {help}");
+        assert!(help.contains("@người"), "got: {help}");
+        assert!(help.contains("/stk gif <số>"), "got: {help}");
+        // Phần liệt kê lệnh mới: đúng 2 dòng, mỗi dòng 1 lệnh + mô tả.
+        assert!(
+            help.contains("/stk dis <số> @người — ghép khung lên avatar người được tag"),
+            "got: {help}"
+        );
+        assert!(
+            help.contains("/stk gif <số> — xuất file GIF động thay vì sticker WebP"),
+            "got: {help}"
+        );
+        // Text kèm bảng mục (`/stk` trần) cũng liệt kê đúng 2 dòng đó.
+        let table = stk_category_table_text("@Quang");
+        assert!(
+            table.contains("/stk dis <số> @người — ghép khung lên avatar người được tag"),
+            "got: {table}"
+        );
+        assert!(
+            table.contains("/stk gif <số> — xuất file GIF động thay vì sticker WebP"),
+            "got: {table}"
+        );
     }
 
     #[test]

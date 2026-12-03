@@ -676,17 +676,37 @@ fn decode_source(
     decode_frames(&bytes).map_err(|e| StickerCompositeError::InvalidSource(e))
 }
 
+/// Ảnh GIF đã ghép xong, sẵn sàng gửi qua đường GIF riêng của Zalo.
+#[derive(Debug, Clone)]
+pub struct CompositedGif {
+    /// Bytes GIF động (1 frame nếu nguồn + khung đều tĩnh).
+    pub bytes: Vec<u8>,
+    /// Chiều rộng (luôn bằng canvas, 288).
+    pub width: u32,
+    /// Chiều cao (luôn bằng canvas, 288).
+    pub height: u32,
+    /// Số byte của `bytes`.
+    pub size: usize,
+    /// true khi output có >1 frame thật.
+    pub animated: bool,
+    /// Số frame trong output.
+    pub frame_count: usize,
+    /// Duration từng frame output (ms).
+    pub durations_ms: Vec<u32>,
+}
+
 /// Ghép khung Discord vào ảnh/sticker nguồn theo đúng pipeline Python
 /// (xem đầu file). `source_path` là file nguồn trên đĩa, chỉ dùng khi
 /// nguồn là video (ffmpeg trích nhiều frame; fallback 1 frame ở
 /// 0.5s). Chạy trong `spawn_blocking` vì decode/resize/encode là CPU
-/// nặng.
-pub fn compose_sticker(
+/// nặng. Trả (frame RGBA 288x288 đã ghép, duration từng frame ms) —
+/// dùng chung cho cả WebP (`compose_sticker`) lẫn GIF (`compose_gif`).
+fn compose_frames(
     source: &[u8],
     frame: &[u8],
     decor_id: u32,
     source_path: Option<&Path>,
-) -> Result<CompositedSticker, StickerCompositeError> {
+) -> Result<(Vec<RgbaImage>, Vec<u32>), StickerCompositeError> {
     if source.is_empty() {
         return Err(StickerCompositeError::InvalidSource("ảnh gốc rỗng".to_string()));
     }
@@ -716,12 +736,103 @@ pub fn compose_sticker(
         .enumerate()
         .map(|(i, decor)| compose_frame(&avatars[i % avatars.len()], decor))
         .collect();
+    Ok((composed, durations.clone()))
+}
 
+/// Encode các frame thành GIF động (`image` crate `GifEncoder`,
+/// loop vô hạn, delay từng frame theo duration). GIF chỉ có alpha
+/// 1 bit nên viền cắt tròn nửa trong suốt sẽ về trong suốt/đục —
+/// chấp nhận được cho file GIF chia sẻ (khác sticker WebP giữ
+/// alpha đầy đủ). 1 frame → GIF tĩnh 1 frame.
+fn encode_gif(
+    frames: &[RgbaImage],
+    durations_ms: &[u32],
+) -> Result<Vec<u8>, StickerCompositeError> {
+    use image::codecs::gif::GifEncoder;
+    let mut buf = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut buf);
+        let gif_frames: Vec<image::Frame> = frames
+            .iter()
+            .zip(durations_ms.iter())
+            .map(|(img, dur)| {
+                image::Frame::from_parts(
+                    img.clone(),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms((*dur).max(10), 1),
+                )
+            })
+            .collect();
+        enc.encode_frames(gif_frames)
+            .map_err(|e| StickerCompositeError::Encode(format!("{e}")))?;
+    }
+    Ok(buf)
+}
+
+/// Ghép khung Discord vào ảnh/sticker nguồn rồi xuất FILE GIF ĐỘNG
+/// (thay vì sticker WebP) — dùng cho `/stk gif <n>`. Nguồn động
+/// (GIF/APNG/WebP/video nhiều frame) + khung động → GIF giữ chuyển
+/// động; nguồn tĩnh + khung tĩnh → GIF 1 frame. Vượt 480 KiB thì hạ
+/// nửa số frame (nhân đôi duration) cho tới khi vừa — vẫn quá thì
+/// báo lỗi rõ. Tối đa 45 frame (~2.9s ở duration khung 35–65ms).
+pub fn compose_gif(
+    source: &[u8],
+    frame: &[u8],
+    decor_id: u32,
+    source_path: Option<&Path>,
+) -> Result<CompositedGif, StickerCompositeError> {
+    let (composed, durations) = compose_frames(source, frame, decor_id, source_path)?;
+    let mut frames = composed;
+    let mut durs = durations;
+    loop {
+        let bytes = encode_gif(&frames, &durs)?;
+        if bytes.len() <= MAX_OUTPUT_BYTES {
+            return Ok(CompositedGif {
+                size: bytes.len(),
+                bytes,
+                width: CANVAS_SIZE,
+                height: CANVAS_SIZE,
+                animated: frames.len() > 1,
+                frame_count: frames.len(),
+                durations_ms: durs,
+            });
+        }
+        if frames.len() > 1 {
+            let mut kept_frames = Vec::new();
+            let mut kept_durs = Vec::new();
+            for (i, fr) in frames.into_iter().enumerate() {
+                if i % 2 == 0 {
+                    kept_frames.push(fr);
+                    kept_durs.push(durs[i] * 2);
+                }
+            }
+            frames = kept_frames;
+            durs = kept_durs;
+            continue;
+        }
+        return Err(StickerCompositeError::OutputTooLarge {
+            smallest_bytes: bytes.len(),
+            max_bytes: MAX_OUTPUT_BYTES,
+        });
+    }
+}
+
+/// Ghép khung Discord vào ảnh/sticker nguồn rồi xuất sticker WebP
+/// động (xem pipeline ở đầu file). Chạy trong `spawn_blocking` vì
+/// decode/resize/encode là CPU nặng.
+pub fn compose_sticker(
+    source: &[u8],
+    frame: &[u8],
+    decor_id: u32,
+    source_path: Option<&Path>,
+) -> Result<CompositedSticker, StickerCompositeError> {
+    let (composed, durations) = compose_frames(source, frame, decor_id, source_path)?;
     // Encode; vượt 480 KiB thì thử lại quality 30, rồi hạ nửa số
     // frame (nhân đôi duration) — vẫn quá thì báo lỗi rõ.
     let mut quality = WEBP_QUALITY;
     let mut frames = composed;
-    let mut durs = durations.clone();
+    let mut durs = durations;
     loop {
         let bytes = encode_webp(&frames, &durs, quality)?;
         if bytes.len() <= MAX_OUTPUT_BYTES {
@@ -1222,6 +1333,75 @@ mod tests {
         let decoded = decode_frames(&out.bytes).unwrap();
         assert_eq!(decoded[0].0.get_pixel(0, 0)[3], 0);
         assert_ne!(decoded[0].0.get_pixel(144, 144)[3], 0);
+    }
+
+    #[test]
+    fn compose_gif_animated_decor_keeps_motion() {
+        // Nguồn tĩnh + khung APNG 6 frame → GIF động 6 frame, header
+        // GIF89a, decode lại được đủ 6 frame 288x288, ≤480 KiB.
+        let source = png_bytes(&solid_rgba(400, 300, Rgba([220, 30, 30, 255])));
+        let frame = apng_bytes(6, 50);
+        let out = compose_gif(&source, &frame, 911, None).unwrap();
+        assert!(out.animated);
+        assert_eq!(out.frame_count, 6);
+        assert!(out.bytes.starts_with(b"GIF89a") || out.bytes.starts_with(b"GIF87a"));
+        assert!(out.size <= MAX_OUTPUT_BYTES);
+        assert_eq!((out.width, out.height), (CANVAS_SIZE, CANVAS_SIZE));
+        let decoded = decode_frames(&out.bytes).unwrap();
+        assert_eq!(decoded.len(), 6);
+        assert_eq!(decoded[0].0.dimensions(), (CANVAS_SIZE, CANVAS_SIZE));
+        assert_eq!(decoded[0].0.get_pixel(0, 0)[3], 0, "góc phải trong suốt");
+        assert_ne!(decoded[0].0.get_pixel(144, 144)[3], 0);
+    }
+
+    #[test]
+    fn compose_gif_static_source_and_decor_is_one_frame() {
+        // Nguồn tĩnh + khung tĩnh → GIF 1 frame vẫn hợp lệ.
+        let source = png_bytes(&solid_rgba(200, 200, Rgba([30, 200, 90, 255])));
+        let mut decor_img = RgbaImage::new(CANVAS_SIZE, CANVAS_SIZE);
+        for y in 10..30 {
+            for x in 10..30 {
+                decor_img.put_pixel(x, y, Rgba([200, 30, 30, 255]));
+            }
+        }
+        let frame = png_bytes(&decor_img);
+        let out = compose_gif(&source, &frame, 912, None).unwrap();
+        assert!(!out.animated);
+        assert_eq!(out.frame_count, 1);
+        let decoded = decode_frames(&out.bytes).unwrap();
+        assert_eq!(decoded.len(), 1);
+    }
+
+    #[test]
+    fn compose_gif_animated_source_keeps_motion() {
+        // Nguồn GIF 3 frame + khung APNG 6 frame → GIF 6 frame (số
+        // frame theo khung, avatar quay vòng như WebP).
+        let source = gif_bytes(3);
+        let frame = apng_bytes(6, 50);
+        let out = compose_gif(&source, &frame, 913, None).unwrap();
+        assert!(out.animated);
+        assert_eq!(out.frame_count, 6);
+        assert_eq!(decode_frames(&out.bytes).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn compose_gif_invalid_inputs_error() {
+        let good = png_bytes(&solid_rgba(64, 64, Rgba([1, 1, 1, 255])));
+        assert!(matches!(
+            compose_gif(&[], &good, 914, None),
+            Err(StickerCompositeError::InvalidSource(_))
+        ));
+        assert!(matches!(
+            compose_gif(&good, &[], 914, None),
+            Err(StickerCompositeError::InvalidFrame(_))
+        ));
+        // WebP và GIF từ cùng input phải khớp số frame (không lệch
+        // pipeline): khung APNG 6 frame → cả 2 đều 6 frame.
+        let source = png_bytes(&solid_rgba(400, 300, Rgba([220, 30, 30, 255])));
+        let frame = apng_bytes(6, 50);
+        let webp = compose_sticker(&source, &frame, 915, None).unwrap();
+        let gif = compose_gif(&source, &frame, 915, None).unwrap();
+        assert_eq!(webp.frame_count, gif.frame_count);
     }
 
     #[test]

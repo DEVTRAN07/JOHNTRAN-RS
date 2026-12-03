@@ -2465,6 +2465,7 @@ impl Router {
                         &args,
                         ctx.msg_id.as_deref(),
                         ctx.cli_msg_id.as_deref(),
+                        &ctx.mentions,
                         &cfg,
                     )
                     .await;
@@ -3653,6 +3654,7 @@ impl Router {
                     &stk_args,
                     event_fields.msg_id.as_deref(),
                     event_fields.cli_msg_id.as_deref(),
+                    &event_fields.mentions,
                     &cfg,
                 )
                 .await;
@@ -4875,7 +4877,12 @@ impl Router {
                 }
                 AutoStep::ProcessStk { decoration_id } => {
                     return self
-                        .process_stk(thread_id, is_group, "", None, decoration_id, None, None)
+                        .process_stk(thread_id, is_group, "", None, decoration_id, None, None, None)
+                        .await;
+                }
+                AutoStep::ProcessStkGif { decoration_id } => {
+                    return self
+                        .process_stk_gif(thread_id, is_group, "", None, decoration_id, None, None)
                         .await;
                 }
             }
@@ -4999,6 +5006,8 @@ impl Router {
 
     /// Chạy 1 lệnh stk — dùng chung cho đường "/stk" (có prefix) và
     /// tin thường "stk ..." (không prefix, qua `handle_plain_message`).
+    /// `mentions` là mentions thật của chính tin nhắn lệnh (listen.rs
+    /// rút sẵn từ event) — dùng để resolve `/stk dis <n> @người`.
     async fn run_stk(
         &self,
         thread_id: &str,
@@ -5008,6 +5017,7 @@ impl Router {
         args: &[String],
         msg_id: Option<&str>,
         cli_msg_id: Option<&str>,
+        mentions: &[commands::Mention],
         cfg: &Config,
     ) -> Reply {
         let step = commands::autocmds::stk_plan(args, &cfg.prefix);
@@ -5015,7 +5025,42 @@ impl Router {
             commands::autocmds::AutoStep::ProcessStk { decoration_id } => {
                 // Ack "Đang ghép khung..." đã XÓA theo lệnh user 20:45 —
                 // không gửi tin ack riêng nữa.
+                // `/stk dis <n> @người`: token `@` có trong args nhưng
+                // uid thật lấy từ mentions của tin nhắn (tên hiển thị
+                // có khoảng trắng nên không parse uid từ text). Tag sai
+                // / gõ `@tên` mà không tag thật → báo rõ, không fallback
+                // lén sang avatar mình. Tag chính mình = avatar mình.
+                let tagged = commands::autocmds::parse_stk_args(args).tagged;
+                let mut tagged_uid: Option<&str> = None;
+                if tagged {
+                    match mentions
+                        .iter()
+                        .find(|m| !m.uid.trim().is_empty())
+                        .map(|m| m.uid.as_str())
+                    {
+                        Some(uid) => tagged_uid = Some(uid),
+                        None => {
+                            return Reply::Text(
+                                "⚠️ Không tìm thấy người được tag trong tin nhắn. Hãy tag thật 1 người trong nhóm (gõ @ rồi chọn tên) rồi thử lại."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
                 self.process_stk(
+                    thread_id,
+                    is_group,
+                    uid_from,
+                    quoted,
+                    decoration_id,
+                    msg_id,
+                    cli_msg_id,
+                    tagged_uid,
+                )
+                .await
+            }
+            commands::autocmds::AutoStep::ProcessStkGif { decoration_id } => {
+                self.process_stk_gif(
                     thread_id,
                     is_group,
                     uid_from,
@@ -5373,6 +5418,7 @@ impl Router {
         decoration_id: u32,
         msg_id: Option<&str>,
         cli_msg_id: Option<&str>,
+        tagged_uid: Option<&str>,
     ) -> Reply {
         let Some(bot) = self.bot.lock().await.clone() else {
             return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
@@ -5395,14 +5441,40 @@ impl Router {
             .and_then(|q| q.url_for_sticker())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        // Ưu tiên nguồn: ảnh/video reply > avatar người được tag >
+        // avatar mình. `avatar_uid` là uid lấy avatar (tag khác mình
+        // thì lấy avatar người đó, không lấy avatar mình).
+        let avatar_uid = tagged_uid
+            .filter(|u| !u.is_empty())
+            .unwrap_or(uid_from);
+        let is_tagged_other = tagged_uid
+            .map(|u| !u.is_empty() && u != uid_from)
+            .unwrap_or(false);
         let mut source_url = quoted_url.clone();
         let mut using_avatar = false;
-        if source_url.is_none() && !uid_from.is_empty() {
-            let (_, avatar, _) = self.requester_profile(uid_from).await;
+        let mut tagged_display = String::new();
+        let mut tagged_avatar_missing = false;
+        if source_url.is_none() && !avatar_uid.is_empty() {
+            let (name_opt, avatar, _) = self.requester_profile(avatar_uid).await;
+            if is_tagged_other {
+                tagged_display = name_opt.unwrap_or_default();
+                if tagged_display.trim().is_empty() {
+                    tagged_display = avatar_uid.to_string();
+                }
+            }
             if !avatar.trim().is_empty() {
                 source_url = Some(avatar);
                 using_avatar = true;
+            } else if is_tagged_other {
+                // Tag người khác mà không lấy được avatar → báo rõ,
+                // KHÔNG fallback lén sang avatar mình.
+                tagged_avatar_missing = true;
             }
+        }
+        if tagged_avatar_missing {
+            return Reply::Text(format!(
+                "❌ Không lấy được avatar của @{tagged_display}. Người này có thể chưa đặt avatar Zalo hoặc bot không xem được hồ sơ của họ."
+            ));
         }
         let Some(source_url) = source_url else {
             return Reply::Text(format!(
@@ -5430,7 +5502,7 @@ impl Router {
             // Avatar người gọi đi qua cache bytes + fail-fast 5s (slow3);
             // ảnh reply giữ đường tải thường (không cache theo uid).
             let first = if using_avatar {
-                self.download_avatar_bytes(&bot, uid_from, &source_url)
+                self.download_avatar_bytes(&bot, avatar_uid, &source_url)
                     .await
                     .map(|b| (b, String::new()))
             } else {
@@ -5439,14 +5511,16 @@ impl Router {
             match first {
                 Ok(v) => Ok(v),
                 Err(e) => {
-                    if quoted_url.is_some() && is_stk_not_found_error(&e) && !uid_from.is_empty() {
-                        let (_, avatar, _) = self.requester_profile(uid_from).await;
+                    if quoted_url.is_some() && is_stk_not_found_error(&e) && !avatar_uid.is_empty() {
+                        // Ảnh reply 404 → fallback sang avatar (người
+                        // được tag nếu có, không thì người gọi).
+                        let (_, avatar, _) = self.requester_profile(avatar_uid).await;
                         match avatar.trim().is_empty() {
                             true => Err(format!(
                                 "Tải ảnh gốc lỗi: {e}. Không lấy được avatar để thay thế."
                             )),
                             false => match self
-                                .download_avatar_bytes(&bot, uid_from, avatar.trim())
+                                .download_avatar_bytes(&bot, avatar_uid, avatar.trim())
                                 .await
                                 .map(|b| (b, String::new()))
                             {
@@ -5632,6 +5706,239 @@ impl Router {
         let succ_text = format!("{tag}\nJOHNTRAN\nSUCCESS\nĐã thêm khung Discord [{decor_display}]");
         // JOHNTRAN chèn dưới dòng tag nên span SUCCESS dịch xuống thêm
         // "JOHNTRAN\n" = 9 đơn vị UTF-16.
+        let off_success = tag.encode_utf16().count() + 1 + 9; // sau "@tag\nJOHNTRAN\n"
+        let style_json = serde_json::json!({
+            "styles": [{ "start": off_success, "len": 7, "st": "c_15a85f,b,u" }],
+            "ver": 0,
+        })
+        .to_string();
+        let mention = zalo::SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        };
+        match bot
+            .send_styled_text(thread_id, &succ_text, &[mention.clone()], &style_json, is_group)
+            .await
+        {
+            Ok(_) => Reply::None,
+            Err(_) => Reply::TextWithMentions {
+                text: succ_text,
+                mentions: vec![mention],
+            },
+        }
+    }
+
+    /// `/stk gif <n>`: ghép khung rồi xuất FILE GIF ĐỘNG qua đường GIF
+    /// riêng của bot (`ZaloBot::send_gif`, endpoint `gif?` — gửi qua
+    /// đường ảnh thường bị Zalo flatten thành tĩnh). Nguồn: ảnh/video
+    /// reply, không có thì avatar mình (như `dis`). Khung động APNG /
+    /// video nhiều frame → GIF giữ chuyển động (dùng lại pipeline
+    /// `compose_frames` chung với sticker WebP, chỉ khác encode).
+    /// `send_gif` không mang mentions nên GIF gửi caption rỗng, text
+    /// SUCCESS gửi riêng kèm mention thật của người gọi (y như `dis`).
+    async fn process_stk_gif(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        quoted: Option<&commands::QuotedMedia>,
+        decoration_id: u32,
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
+    ) -> Reply {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
+        };
+        let Some(decor) = commands::autocmds::stk_decoration(decoration_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy khung #{decoration_id}."));
+        };
+        let Some(frame_url) = commands::autocmds::stk_frame_url(decoration_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy khung #{decoration_id}."));
+        };
+
+        // Reaction ⏳ ngay như `process_stk` (best-effort).
+        if let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) {
+            let _ = bot.add_reaction("⏳", mid, cid, thread_id, is_group).await;
+        }
+
+        // Nguồn media: ảnh/video reply trước, không có thì avatar mình.
+        let quoted_url = quoted
+            .and_then(|q| q.url_for_sticker())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut source_url = quoted_url.clone();
+        let mut using_avatar = false;
+        if source_url.is_none() && !uid_from.is_empty() {
+            let (_, avatar, _) = self.requester_profile(uid_from).await;
+            if !avatar.trim().is_empty() {
+                source_url = Some(avatar);
+                using_avatar = true;
+            }
+        }
+        let Some(source_url) = source_url else {
+            return Reply::Text(format!(
+                "⚠️ Không tìm thấy ảnh hoặc sticker trong tin nhắn được reply!\n👉 Hãy Reply vào ảnh/sticker của bạn rồi gõ: /stk gif <1-{}>.",
+                commands::autocmds::stk_total_frames()
+            ));
+        };
+
+        // Tải ảnh gốc + khung SONG SONG (timeout 10s như Python);
+        // ảnh reply 404 thì fallback sang avatar người gọi.
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            &format!("stk-gif#{decoration_id}"),
+            thread_id,
+            slow_sender,
+            slow_group,
+            String::new(),
+        );
+        timer.mark_card();
+        let source_fut = async {
+            let first = if using_avatar {
+                self.download_avatar_bytes(&bot, uid_from, &source_url)
+                    .await
+                    .map(|b| (b, String::new()))
+            } else {
+                self.download_stk_source(&bot, &source_url).await
+            };
+            match first {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    if quoted_url.is_some() && is_stk_not_found_error(&e) && !uid_from.is_empty() {
+                        let (_, avatar, _) = self.requester_profile(uid_from).await;
+                        match avatar.trim().is_empty() {
+                            true => Err(format!(
+                                "Tải ảnh gốc lỗi: {e}. Không lấy được avatar để thay thế."
+                            )),
+                            false => match self
+                                .download_avatar_bytes(&bot, uid_from, avatar.trim())
+                                .await
+                                .map(|b| (b, String::new()))
+                            {
+                                Ok(v) => Ok(v),
+                                Err(e2) => Err(format!(
+                                    "Tải ảnh gốc lỗi: {e}. Avatar thay thế cũng lỗi: {e2}"
+                                )),
+                            },
+                        }
+                    } else {
+                        Err(format!("Tải ảnh gốc lỗi: {e}"))
+                    }
+                }
+            }
+        };
+        let decor_dir = decor_cache_dir();
+        let decor_file = decor.file.to_string();
+        let frame_fut = fetch_decor_frame_bytes(
+            &self.http,
+            &decor_dir,
+            &decor_file,
+            &frame_url,
+            decoration_id,
+        );
+        let (source_bytes, frame_bytes) = tokio::join!(source_fut, frame_fut);
+        let (source_bytes, _source_content_type) = match source_bytes {
+            Ok(v) => v,
+            Err(e) => {
+                if is_stk_not_found_error(&e) && !using_avatar {
+                    return Reply::Text(
+                        "⚠️ Ảnh/Sticker này đã hết hạn lưu trữ trên máy chủ Zalo (404 Not Found do cache đã bị xóa).\n👉 Vui lòng gửi lại ảnh mới vào nhóm rồi Reply lại để tạo GIF!"
+                            .to_string(),
+                    );
+                }
+                return Reply::Text(format!("❌ {e}"));
+            }
+        };
+        let frame_bytes = match frame_bytes {
+            Ok(b) => b,
+            Err(e) => return Reply::Text(format!("❌ {e}")),
+        };
+        timer.stage("fetch");
+
+        // Ghi file tạm cho nguồn (chỉ dùng khi nguồn là video: ffmpeg
+        // trích nhiều frame) rồi ghép trong spawn_blocking.
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let source_path =
+            std::env::temp_dir().join(format!("stk-src-{decoration_id}-{ts}.bin"));
+        if let Err(e) = std::fs::write(&source_path, &source_bytes) {
+            return Reply::Text(format!("❌ Ghi file ảnh gốc lỗi: {e}"));
+        }
+        schedule_cleanup(source_path.clone());
+
+        let composited = match tokio::task::spawn_blocking(move || {
+            media::sticker_composite::compose_gif(
+                &source_bytes,
+                &frame_bytes,
+                decoration_id,
+                Some(&source_path),
+            )
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                return Reply::Text(format!("❌ Ghép GIF khung #{decoration_id} lỗi: {e}"))
+            }
+            Err(e) => {
+                return Reply::Text(format!("❌ Lỗi xử lý GIF khung #{decoration_id}: {e}"))
+            }
+        };
+        timer.stage("compose");
+        eprintln!(
+            "[stk-gif] decor=#{decoration_id} frames={} animated={} size={}B",
+            composited.frame_count, composited.animated, composited.size
+        );
+
+        // File tạm GIỮ đuôi .gif (đường gửi GIF nhận diện theo đuôi).
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("stk-{decoration_id}-{ts}.gif"));
+        if let Err(e) = std::fs::write(&path, &composited.bytes) {
+            return Reply::Text(format!("❌ Ghi file GIF lỗi: {e}"));
+        }
+        schedule_cleanup(path.clone());
+
+        let path_str = path.to_string_lossy().to_string();
+        // Gửi qua endpoint GIF riêng, chặn 30s (như upload sticker).
+        // Caption rỗng: `send_gif` không mang mentions, text SUCCESS
+        // có mention thật gửi riêng ngay sau (y như `/stk dis`).
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            bot.send_gif(thread_id, &path_str, "", is_group),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Reply::Text(format!("❌ Gửi GIF lỗi: {e}")),
+            Err(_) => return Reply::Text("❌ Gửi GIF quá 30 giây.".to_string()),
+        }
+        timer.stage("send");
+
+        // Báo SUCCESS như `/stk dis`: "@tag\nSUCCESS\nĐã tạo GIF khung
+        // Discord [Tên - tên Việt]", SUCCESS tô xanh đậm gạch chân.
+        // Reaction ✅ trước khi báo như Python.
+        if let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) {
+            let _ = bot.add_reaction("✅", mid, cid, thread_id, is_group).await;
+        }
+        let name = self.requester_name(uid_from).await;
+        let name = if name.trim().is_empty() || name == uid_from {
+            "Bạn".to_string()
+        } else {
+            name
+        };
+        let tag = format!("@{name}");
+        let decor_display = if decor.vi.is_empty() {
+            decor.name.to_string()
+        } else {
+            format!("{} - {}", decor.name, decor.vi)
+        };
+        let succ_text = format!("{tag}\nJOHNTRAN\nSUCCESS\nĐã tạo GIF khung Discord [{decor_display}]");
         let off_success = tag.encode_utf16().count() + 1 + 9; // sau "@tag\nJOHNTRAN\n"
         let style_json = serde_json::json!({
             "styles": [{ "start": off_success, "len": 7, "st": "c_15a85f,b,u" }],
@@ -11477,6 +11784,57 @@ mod tests {
                 assert_eq!(jpeg_dims(&bytes), (750, 506));
             }
             other => panic!("mong AttachmentWithMentions, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stk_gif_va_tag_bao_loi_ro_khong_cham_mang() {
+        // `/stk gif <n>` khung không tồn tại → lỗi cú pháp rõ.
+        let (router, _dir) = router_bat_san("router-stk-gif-err");
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        let r = router
+            .handle_command("g1", true, "u1", "/stk gif 999", &fields)
+            .await;
+        match r {
+            Reply::Text(t) => assert!(t.contains("không tồn tại"), "got: {t}"),
+            other => panic!("mong Text lỗi khung, got {other:?}"),
+        }
+        // `/stk gif <n>` hợp lệ → đi đúng đường GIF (chưa login nên
+        // dừng ở "Bot chưa đăng nhập", không rơi sang đường sticker).
+        let r = router
+            .handle_command("g1", true, "u1", "/stk gif 12", &fields)
+            .await;
+        match r {
+            Reply::Text(t) => assert!(t.contains("chưa đăng nhập"), "got: {t}"),
+            other => panic!("mong Text chưa đăng nhập, got {other:?}"),
+        }
+        // `/stk dis 12 @An` mà tin nhắn KHÔNG có mention thật → báo
+        // rõ, không fallback lén sang avatar mình.
+        let r = router
+            .handle_command("g1", true, "u1", "/stk dis 12 @An", &fields)
+            .await;
+        match r {
+            Reply::Text(t) => {
+                assert!(t.contains("Không tìm thấy người được tag"), "got: {t}")
+            }
+            other => panic!("mong Text tag lỗi, got {other:?}"),
+        }
+        // Có mention thật nhưng chưa login → đi tiếp tới process_stk
+        // (dừng ở "Bot chưa đăng nhập", không báo lỗi tag).
+        let mut fields_tag = commands::EventFields::default();
+        fields_tag.mentions = vec![commands::Mention {
+            uid: "777".into(),
+            name: "An".into(),
+            pos: 13,
+            len: 3,
+        }];
+        let r = router
+            .handle_command("g1", true, "u1", "/stk dis 12 @An", &fields_tag)
+            .await;
+        match r {
+            Reply::Text(t) => assert!(t.contains("chưa đăng nhập"), "got: {t}"),
+            other => panic!("mong Text chưa đăng nhập, got {other:?}"),
         }
     }
 
