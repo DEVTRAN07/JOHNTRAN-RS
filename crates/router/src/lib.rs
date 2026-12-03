@@ -4984,7 +4984,7 @@ impl Router {
                     return self
                         .process_stk(
                             thread_id, is_group, "", None, decoration_id, None, None, None, None,
-                            false,
+                            false, None,
                         )
                         .await;
                 }
@@ -5005,6 +5005,34 @@ impl Router {
                             None,
                             Some(format!("🎲 Khung ngẫu nhiên #{id}")),
                             false,
+                            None,
+                        )
+                        .await;
+                }
+                AutoStep::ProcessStkTransform {
+                    decoration_id,
+                    scale,
+                    rotate_degrees,
+                } => {
+                    return self
+                        .process_stk(
+                            thread_id,
+                            is_group,
+                            "",
+                            None,
+                            decoration_id,
+                            None,
+                            None,
+                            None,
+                            Some(commands::autocmds::stk_transform_success_note(
+                                scale,
+                                rotate_degrees,
+                            )),
+                            false,
+                            Some(media::sticker_composite::DecorTransform {
+                                scale,
+                                rotate_degrees,
+                            }),
                         )
                         .await;
                 }
@@ -5209,6 +5237,54 @@ impl Router {
                     tagged_uid,
                     None,
                     recolor,
+                    None,
+                )
+                .await
+            }
+            commands::autocmds::AutoStep::ProcessStkTransform {
+                decoration_id,
+                scale,
+                rotate_degrees,
+            } => {
+                // `/stk to|nhỏ|xoay <n> [@người]`: resolve @tag Y HỆT
+                // arm ProcessStk (uid thật từ mentions, không parse
+                // tên); recolor random màu vẫn tôn trọng như `dis`.
+                let tagged = commands::autocmds::parse_stk_args(args).tagged;
+                let mut tagged_uid: Option<&str> = None;
+                if tagged {
+                    match mentions
+                        .iter()
+                        .find(|m| !m.uid.trim().is_empty())
+                        .map(|m| m.uid.as_str())
+                    {
+                        Some(uid) => tagged_uid = Some(uid),
+                        None => {
+                            return Reply::Text(
+                                "⚠️ Không tìm thấy người được tag trong tin nhắn. Hãy tag thật 1 người trong nhóm (gõ @ rồi chọn tên) rồi thử lại."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                let recolor = self.stk_random_mau_enabled(thread_id).await;
+                self.process_stk(
+                    thread_id,
+                    is_group,
+                    uid_from,
+                    quoted,
+                    decoration_id,
+                    msg_id,
+                    cli_msg_id,
+                    tagged_uid,
+                    Some(commands::autocmds::stk_transform_success_note(
+                        scale,
+                        rotate_degrees,
+                    )),
+                    recolor,
+                    Some(media::sticker_composite::DecorTransform {
+                        scale,
+                        rotate_degrees,
+                    }),
                 )
                 .await
             }
@@ -5226,6 +5302,7 @@ impl Router {
                     None,
                     Some(format!("🎲 Khung ngẫu nhiên #{id}")),
                     recolor,
+                    None,
                 )
                 .await
             }
@@ -5756,6 +5833,7 @@ impl Router {
         tagged_uid: Option<&str>,
         success_note: Option<String>,
         recolor: bool,
+        transform: Option<media::sticker_composite::DecorTransform>,
     ) -> Reply {
         let Some(bot) = self.bot.lock().await.clone() else {
             return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
@@ -5909,6 +5987,7 @@ impl Router {
             cli_msg_id,
             success_note,
             recolor,
+            transform,
             timer,
         )
         .await
@@ -5919,7 +5998,9 @@ impl Router {
     /// /stk random và /stk đôi (đôi đưa nguồn là ảnh 2 avatar đã ghép).
     /// `frame_bytes`: khung đã tải; `success_note`: dòng ghi chú thêm
     /// sau SUCCESS (vd "🎲 Khung ngẫu nhiên #N"); `recolor`: hue-shift
-    /// khung ngẫu nhiên khi chế độ random màu của nhóm đang BẬT.
+    /// khung ngẫu nhiên khi chế độ random màu của nhóm đang BẬT;
+    /// `transform`: `/stk to|nhỏ|xoay` — biến đổi khung trước khi
+    /// ghép (sau recolor); None = giữ nguyên.
     async fn finish_stk(
         &self,
         bot: &ZaloBot,
@@ -5933,6 +6014,7 @@ impl Router {
         cli_msg_id: Option<&str>,
         success_note: Option<String>,
         recolor: bool,
+        transform: Option<media::sticker_composite::DecorTransform>,
         mut timer: DispatchTimer,
     ) -> Reply {
         let Some(decor) = commands::autocmds::stk_decoration(decoration_id) else {
@@ -5962,12 +6044,13 @@ impl Router {
             None
         };
         let composited = match tokio::task::spawn_blocking(move || {
-            media::sticker_composite::compose_sticker(
+            media::sticker_composite::compose_sticker_with_transform(
                 &source_bytes,
                 &frame_bytes,
                 decoration_id,
                 Some(&source_path),
                 hue_shift,
+                transform,
             )
         })
         .await
@@ -6839,6 +6922,7 @@ impl Router {
             cli_msg_id,
             Some(note),
             recolor,
+            None,
             timer,
         )
         .await

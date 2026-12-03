@@ -251,6 +251,17 @@ pub enum AutoStep {
     /// sticker WebP: router ghép khung rồi gửi qua đường GIF riêng
     /// của bot (`ZaloBot::send_gif`), kèm text SUCCESS có mention thật.
     ProcessStkGif { decoration_id: u32 },
+    /// `/stk to|nhỏ <số>` / `/stk xoay <số> <độ>`: như
+    /// [`AutoStep::ProcessStk`] (cùng đường resolve nguồn, recolor
+    /// random màu, gửi sticker) nhưng biến đổi KHUNG trước khi ghép:
+    /// `scale` ≠ 1.0 = phóng to/thu nhỏ quanh tâm (to = 1.25, nhỏ =
+    /// 0.8), `rotate_degrees` ≠ 0 = xoay quanh tâm, giữ alpha, nền
+    /// trong suốt. Avatar không đổi.
+    ProcessStkTransform {
+        decoration_id: u32,
+        scale: f32,
+        rotate_degrees: f32,
+    },
 }
 
 /// Hành động cần kho sticker của spamsticker.
@@ -1872,6 +1883,9 @@ pub fn stk_category_table_text(tag: &str) -> String {
          🎨 /stk random mau — đổi màu khung ngẫu nhiên (bật/tắt: /stk random mau on|off)\n\
          👥 /stk đôi @người — ghép 2 avatar vào 1 khung\n\
          🏆 /stk top — khung dùng nhiều nhất tuần\n\
+         🔍 /stk to <số> — khung to hơn 25%\n\
+         🔎 /stk nhỏ <số> — khung nhỏ hơn 20%\n\
+         🔄 /stk xoay <số> <độ> — xoay khung quanh tâm (-180..180)\n\
          \n\
          🆕 Tag / GIF / nhấp nháy:\n\
          /stk dis <số> @người — ghép khung lên avatar người được tag\n\
@@ -1912,6 +1926,12 @@ pub struct StkArgs {
     pub duo_frame_id: Option<u32>,
     /// `/stk gif <n>`: xuất file GIF động thay vì sticker WebP.
     pub gif: bool,
+    /// `/stk to <n>` / `/stk nhỏ <n>`: hệ số cỡ khung (to = 1.25,
+    /// nhỏ = 0.8); None = cỡ mặc định.
+    pub scale: Option<f32>,
+    /// `/stk xoay <n> <độ>`: góc xoay khung quanh tâm, độ,
+    /// [-180, 180]; None = không xoay.
+    pub rotate_degrees: Option<f32>,
     /// `/stk dis <n> @người`: ghép khung lên avatar người được tag
     /// (token thứ 3 bắt đầu bằng `@`); router resolve uid từ mentions
     /// thật của tin nhắn, không parse tên từ text.
@@ -1936,6 +1956,8 @@ impl StkArgs {
 /// - `dis muc <1-N> [trang]` → chi tiết mục.
 /// - `dis <1-T>` hoặc `<1-T>` → ghép khung số đó.
 /// - `nhay <1-T>` → khung tĩnh thành nhấp nháy, xuất GIF.
+/// - `to|nhỏ <1-T> [@người]` → khung to hơn 25% / nhỏ hơn 20%.
+/// - `xoay <1-T> <độ -180..180> [@người]` → xoay khung quanh tâm.
 /// - còn lại → lỗi cú pháp.
 pub fn parse_stk_args(args: &[String]) -> StkArgs {
     let total = stk_total_frames() as u32;
@@ -2188,6 +2210,87 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
         };
     }
 
+    // `/stk to <số> [@người]` / `/stk nhỏ <số> [@người]` — chỉnh
+    // cỡ khung so với mặc định (to = 1.25x, nhỏ = 0.8x). Số khung
+    // ngoài khoảng báo lỗi "không tồn tại" Y HỆT `dis`; token `@`
+    // thì router resolve uid từ mentions thật như `dis`.
+    let first = tokens[0].to_lowercase();
+    if first == "to" || first == "nhỏ" || first == "nho" {
+        let (scale, label) = if first == "to" {
+            (1.25f32, "to")
+        } else {
+            (0.8f32, "nhỏ")
+        };
+        if tokens.len() < 2
+            || tokens.len() > 3
+            || !is_stk_number(&tokens[1])
+            || (tokens.len() == 3 && (!tokens[2].starts_with('@') || tokens[2].len() < 2))
+        {
+            return StkArgs::err(format!(
+                "Cú pháp: /stk {label} <1-{total}> [@người] để đổi cỡ khung (ví dụ: /stk {label} 12)."
+            ));
+        }
+        let decoration_id = tokens[1].parse::<u32>().unwrap_or(0);
+        if !(1..=total).contains(&decoration_id) {
+            return StkArgs {
+                decoration_id: Some(decoration_id),
+                scale: Some(scale),
+                tagged: tokens.len() == 3,
+                error: Some(format!(
+                    "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến {total}."
+                )),
+                ..Default::default()
+            };
+        }
+        return StkArgs {
+            decoration_id: Some(decoration_id),
+            scale: Some(scale),
+            tagged: tokens.len() == 3,
+            ..Default::default()
+        };
+    }
+
+    // `/stk xoay <số> <độ> [@người]` — xoay khung quanh tâm, giữ
+    // alpha, nền trong suốt. Độ trong [-180, 180]; ngoài khoảng →
+    // lỗi cú pháp. Số khung ngoài khoảng báo Y HỆT `dis`.
+    if first == "xoay" {
+        if tokens.len() < 3
+            || tokens.len() > 4
+            || !is_stk_number(&tokens[1])
+            || (tokens.len() == 4 && (!tokens[3].starts_with('@') || tokens[3].len() < 2))
+        {
+            return StkArgs::err(format!(
+                "Cú pháp: /stk xoay <1-{total}> <độ -180..180> [@người] (ví dụ: /stk xoay 12 15)."
+            ));
+        }
+        let decoration_id = tokens[1].parse::<u32>().unwrap_or(0);
+        let degrees: f32 = match tokens[2].parse() {
+            Ok(d) if (-180.0..=180.0).contains(&d) => d,
+            _ => {
+                return StkArgs::err(format!(
+                    "Cú pháp: /stk xoay <1-{total}> <độ -180..180> [@người] (ví dụ: /stk xoay 12 15)."
+                ));
+            }
+        };
+        if !(1..=total).contains(&decoration_id) {
+            return StkArgs {
+                decoration_id: Some(decoration_id),
+                rotate_degrees: Some(degrees),
+                tagged: tokens.len() == 4,
+                error: Some(format!(
+                    "Khung #{decoration_id} không tồn tại. Vui lòng chọn từ 1 đến {total}."
+                )),
+                ..Default::default()
+            };
+        }
+        return StkArgs {
+            decoration_id: Some(decoration_id),
+            rotate_degrees: Some(degrees),
+            tagged: tokens.len() == 4,
+            ..Default::default()
+        };
+    }
+
     if tokens.len() != 1 || !is_stk_number(&tokens[0]) {
         return StkArgs::err(format!(
             "Cú pháp: /stk để xem bảng mục, /stk dis muc <1-{ncats}> để xem chi tiết mục, /stk dis <1-{total}> [@người] để ghép khung, /stk gif <1-{total}> để xuất file GIF động."
@@ -2346,6 +2449,9 @@ pub fn stk_help_text(prefix: &str) -> String {
          🎨 {prefix}stk random mau — đổi màu khung ngẫu nhiên (bật/tắt: {prefix}stk random mau on|off)\n\
          👥 {prefix}stk đôi @người — ghép 2 avatar vào 1 khung\n\
          🏆 {prefix}stk top — khung dùng nhiều nhất tuần\n\
+         🔍 {prefix}stk to <số> — khung to hơn 25%\n\
+         🔎 {prefix}stk nhỏ <số> — khung nhỏ hơn 20%\n\
+         🔄 {prefix}stk xoay <số> <độ> — xoay khung quanh tâm (-180..180)\n\
          \n\
          Khung nhấp nháy (xuất GIF): {prefix}stk nhay <1-{total}>\n\
          1. Reply vào ảnh, sticker, GIF hoặc video.\n\
@@ -2376,6 +2482,9 @@ pub fn stk_help_text(prefix: &str) -> String {
 ///   xử lý qua service Discord — xem mục 4 đầu file).
 /// - `nhay <số>` hợp lệ → [`AutoStep::ProcessStkNhay`] (khung nhấp
 ///   nháy, xuất GIF — cùng đường resolve nguồn với `ProcessStk`).
+/// - `to|nhỏ <số>` / `xoay <số> <độ>` hợp lệ →
+///   [`AutoStep::ProcessStkTransform`] (đổi cỡ/xoay khung, còn lại
+///   y hệt `ProcessStk`).
 pub fn stk_plan(args: &[String], prefix: &str) -> AutoStep {
     let options = parse_stk_args(args);
     if options.menu {
@@ -2417,9 +2526,39 @@ pub fn stk_plan(args: &[String], prefix: &str) -> AutoStep {
         if options.gif {
             return AutoStep::ProcessStkGif { decoration_id: id };
         }
+        if options.scale.is_some() || options.rotate_degrees.is_some() {
+            return AutoStep::ProcessStkTransform {
+                decoration_id: id,
+                scale: options.scale.unwrap_or(1.0),
+                rotate_degrees: options.rotate_degrees.unwrap_or(0.0),
+            };
+        }
         return AutoStep::ProcessStk { decoration_id: id };
     }
     AutoStep::Reply(stk_help_text(prefix))
+}
+
+/// Ghi chú thêm vào text SUCCESS của `/stk to|nhỏ|xoay`: cỡ/góc
+/// khung đã dùng ("🔍 Khung to hơn 25%", "🔍 Khung nhỏ hơn 20%",
+/// "🔄 Khung xoay 15°"). `scale` = 1.0 và `rotate` = 0 → chuỗi rỗng.
+pub fn stk_transform_success_note(scale: f32, rotate_degrees: f32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if (scale - 1.0).abs() >= f32::EPSILON {
+        if scale > 1.0 {
+            parts.push(format!("🔍 Khung to hơn {}%", ((scale - 1.0) * 100.0).round() as i32));
+        } else {
+            parts.push(format!("🔍 Khung nhỏ hơn {}%", ((1.0 - scale) * 100.0).round() as i32));
+        }
+    }
+    if rotate_degrees.abs() >= f32::EPSILON {
+        let deg = if rotate_degrees.fract() == 0.0 {
+            format!("{}", rotate_degrees as i32)
+        } else {
+            format!("{rotate_degrees:.1}")
+        };
+        parts.push(format!("🔄 Khung xoay {deg}°"));
+    }
+    parts.join(" · ")
 }
 
 /// Text SUCCESS sau khi gửi GIF `/stk nhay` — cùng mẫu `/stk dis`
@@ -3391,6 +3530,111 @@ mod tests {
         // Help + bảng mục liệt kê đúng 1 dòng nhay.
         assert!(stk_help_text("/").contains("/stk nhay <1-"));
         assert!(stk_category_table_text("@Quang").contains("stk nhay <số_khung>"));
+    }
+
+    #[test]
+    fn parse_stk_args_to_nho_xoay() {
+        // `/stk to <số>` → scale 1.25; `/stk nhỏ <số>` → scale 0.8
+        // (cả dạng không dấu "nho").
+        let a = parse_stk_args(&args(&["to", "12"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert_eq!(a.scale, Some(1.25));
+        assert!(a.rotate_degrees.is_none() && a.error.is_none());
+        let a = parse_stk_args(&args(&["nhỏ", "12"]));
+        assert_eq!(a.scale, Some(0.8));
+        assert!(a.error.is_none());
+        let a = parse_stk_args(&args(&["nho", "12"]));
+        assert_eq!(a.scale, Some(0.8));
+        // `@người` được nhận như `dis` (router resolve uid thật).
+        let a = parse_stk_args(&args(&["to", "12", "@An"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert!(a.tagged && a.error.is_none());
+        let a = parse_stk_args(&args(&["xoay", "12", "15", "@An"]));
+        assert_eq!(a.decoration_id, Some(12));
+        assert_eq!(a.rotate_degrees, Some(15.0));
+        assert!(a.tagged && a.error.is_none());
+        // `/stk xoay <số> <độ>`: chấp nhận âm + thập phân, biên
+        // -180/180; ngoài khoảng → lỗi cú pháp.
+        let a = parse_stk_args(&args(&["xoay", "12", "-20"]));
+        assert_eq!(a.rotate_degrees, Some(-20.0));
+        assert!(a.error.is_none());
+        let a = parse_stk_args(&args(&["xoay", "12", "180"]));
+        assert!(a.error.is_none());
+        let a = parse_stk_args(&args(&["xoay", "12", "-180"]));
+        assert!(a.error.is_none());
+        for bad in [
+            &["xoay", "12", "181"][..],
+            &["xoay", "12", "-181"][..],
+            &["xoay", "12", "abc"][..],
+            &["xoay", "12"][..],
+            &["xoay", "12", "15", "x"][..],
+            &["to"][..],
+            &["to", "12", "34"][..],
+            &["to", "abc"][..],
+            &["nhỏ", "12", "An"][..],
+        ] {
+            let a = parse_stk_args(&args(bad));
+            assert!(a.error.as_deref().unwrap().contains("Cú pháp:"), "got: {a:?}");
+        }
+        // Số khung ngoài khoảng → lỗi "không tồn tại" Y HỆT `dis`.
+        for bad in [&["to", "999"][..], &["nhỏ", "999"][..], &["xoay", "999", "15"][..]] {
+            let a = parse_stk_args(&args(bad));
+            assert!(a.error.as_deref().unwrap().contains("không tồn tại"), "got: {a:?}");
+            assert_eq!(a.decoration_id, Some(999));
+        }
+        // `stk_plan` route cả 3 sang ProcessStkTransform, `dis`
+        // giữ nguyên đường thường; khung không tồn tại → Reply lỗi.
+        let step = stk_plan(&args(&["to", "12"]), "/");
+        assert!(matches!(
+            step,
+            AutoStep::ProcessStkTransform { decoration_id: 12, scale, rotate_degrees }
+                if (scale - 1.25).abs() < f32::EPSILON && rotate_degrees == 0.0
+        ));
+        let step = stk_plan(&args(&["nhỏ", "12"]), "/");
+        assert!(matches!(
+            step,
+            AutoStep::ProcessStkTransform { decoration_id: 12, scale, rotate_degrees }
+                if (scale - 0.8).abs() < f32::EPSILON && rotate_degrees == 0.0
+        ));
+        let step = stk_plan(&args(&["xoay", "12", "-20"]), "/");
+        assert!(matches!(
+            step,
+            AutoStep::ProcessStkTransform { decoration_id: 12, scale, rotate_degrees }
+                if scale == 1.0 && rotate_degrees == -20.0
+        ));
+        let step = stk_plan(&args(&["xoay", "12", "200"]), "/");
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("Cú pháp:"), "got: {t}"),
+            _ => panic!("mong Reply lỗi cú pháp, got {step:?}"),
+        }
+        let step = stk_plan(&args(&["to", "999"]), "/");
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("không tồn tại"), "got: {t}"),
+            _ => panic!("mong Reply lỗi khung không tồn tại, got {step:?}"),
+        }
+        // Ghi chú SUCCESS: to +25%, nhỏ -20%, xoay kèm độ.
+        assert_eq!(
+            stk_transform_success_note(1.25, 0.0),
+            "🔍 Khung to hơn 25%"
+        );
+        assert_eq!(
+            stk_transform_success_note(0.8, 0.0),
+            "🔍 Khung nhỏ hơn 20%"
+        );
+        assert_eq!(
+            stk_transform_success_note(1.0, 15.0),
+            "🔄 Khung xoay 15°"
+        );
+        assert_eq!(stk_transform_success_note(1.0, 0.0), "");
+        // Help + bảng mục liệt kê đủ 3 dòng mới.
+        let help = stk_help_text("/");
+        assert!(help.contains("/stk to <số> — khung to hơn 25%"), "got: {help}");
+        assert!(help.contains("/stk nhỏ <số> — khung nhỏ hơn 20%"), "got: {help}");
+        assert!(help.contains("/stk xoay <số> <độ> — xoay khung quanh tâm (-180..180)"), "got: {help}");
+        let table = stk_category_table_text("@Quang");
+        assert!(table.contains("/stk to <số> — khung to hơn 25%"), "got: {table}");
+        assert!(table.contains("/stk nhỏ <số> — khung nhỏ hơn 20%"), "got: {table}");
+        assert!(table.contains("/stk xoay <số> <độ> — xoay khung quanh tâm (-180..180)"), "got: {table}");
     }
 
     #[test]

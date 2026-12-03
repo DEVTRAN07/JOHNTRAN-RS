@@ -76,6 +76,10 @@ pub const NHAY_FRAME_DELAY_MS: u32 = 100;
 pub const NHAY_MAX_SCALE: f32 = 1.08;
 /// Alpha thấp nhất của khung trong nhịp nhay (mờ nhẹ tới 90%).
 pub const NHAY_MIN_ALPHA: f32 = 0.90;
+/// Hệ số phóng to của `/stk to <số>` so với khung mặc định (+25%).
+pub const STK_SCALE_TO: f32 = 1.25;
+/// Hệ số thu nhỏ của `/stk nhỏ <số>` so với khung mặc định (−20%).
+pub const STK_SCALE_NHO: f32 = 0.8;
 /// Kích thước canvas khi phải hạ độ phân giải để GIF vừa 480 KiB.
 const NHAY_SMALL_SIZE: u32 = 240;
 
@@ -854,12 +858,15 @@ pub struct CompositedGif {
 /// `hue_shift_degrees`: chế độ random màu — Some(độ) thì hue-shift
 /// từng frame KHUNG (không đụng avatar, không đụng cache khung gốc);
 /// None = giữ màu gốc.
+/// `transform`: `/stk to|nhỏ|xoay` — Some thì biến đổi từng frame
+/// KHUNG (sau recolor, trước khi ghép lên avatar); None = giữ nguyên.
 fn compose_frames(
     source: &[u8],
     frame: &[u8],
     decor_id: u32,
     source_path: Option<&Path>,
     hue_shift_degrees: Option<f32>,
+    transform: Option<DecorTransform>,
 ) -> Result<(Vec<RgbaImage>, Vec<u32>), StickerCompositeError> {
     if source.is_empty() {
         return Err(StickerCompositeError::InvalidSource("ảnh gốc rỗng".to_string()));
@@ -879,6 +886,21 @@ fn compose_frames(
     let decor_frames: &[RgbaImage] = match &shifted_frames {
         Some(v) => v,
         None => &decor.0,
+    };
+    // Biến đổi khung (`/stk to|nhỏ|xoay`): làm trên BẢN COPY từng
+    // frame (cache gốc giữ nguyên); khung APNG động thì biến đổi đủ
+    // mọi frame nên chuyển động giữ nguyên, chỉ cỡ/góc đổi.
+    let transformed_frames: Option<Vec<RgbaImage>> = transform
+        .filter(|t| !t.is_identity())
+        .map(|t| {
+            decor_frames
+                .iter()
+                .map(|f| transform_decor_frame(f, t))
+                .collect()
+        });
+    let decor_frames: &[RgbaImage] = match &transformed_frames {
+        Some(v) => v,
+        None => decor_frames,
     };
     let durations = &decor.1;
     // Video nguồn trích đúng số frame khung để chuyển động khớp 1:1
@@ -947,7 +969,8 @@ pub fn compose_gif(
     decor_id: u32,
     source_path: Option<&Path>,
 ) -> Result<CompositedGif, StickerCompositeError> {
-    let (composed, durations) = compose_frames(source, frame, decor_id, source_path, None)?;
+    let (composed, durations) =
+        compose_frames(source, frame, decor_id, source_path, None, None)?;
     let mut frames = composed;
     let mut durs = durations;
     loop {
@@ -995,8 +1018,22 @@ pub fn compose_sticker(
     source_path: Option<&Path>,
     hue_shift_degrees: Option<f32>,
 ) -> Result<CompositedSticker, StickerCompositeError> {
+    compose_sticker_with_transform(source, frame, decor_id, source_path, hue_shift_degrees, None)
+}
+
+/// Như [`compose_sticker`] nhưng biến đổi khung trước khi ghép
+/// (`/stk to|nhỏ|xoay` — `transform`: Some(cỡ/góc), None = giữ
+/// nguyên). Recolor (hue-shift) áp trước, transform áp sau.
+pub fn compose_sticker_with_transform(
+    source: &[u8],
+    frame: &[u8],
+    decor_id: u32,
+    source_path: Option<&Path>,
+    hue_shift_degrees: Option<f32>,
+    transform: Option<DecorTransform>,
+) -> Result<CompositedSticker, StickerCompositeError> {
     let (composed, durations) =
-        compose_frames(source, frame, decor_id, source_path, hue_shift_degrees)?;
+        compose_frames(source, frame, decor_id, source_path, hue_shift_degrees, transform)?;
     // Encode; vượt 480 KiB thì thử lại quality 30, rồi hạ nửa số
     // frame (nhân đôi duration) — vẫn quá thì báo lỗi rõ.
     let mut quality = WEBP_QUALITY;
@@ -1073,6 +1110,121 @@ fn pulse_decor_frame(decor: &RgbaImage, scale: f32, alpha: f32) -> RgbaImage {
         }
     }
     out
+}
+
+/// Biến đổi khung trước khi ghép (`/stk to|nhỏ|xoay`): chỉ biến
+/// đổi KHUNG, avatar giữ nguyên. `scale` là tỉ lệ khung so với mặc
+/// định (1.0 = giữ nguyên; to = [`STK_SCALE_TO`], nhỏ =
+/// [`STK_SCALE_NHO`]); `rotate_degrees` là góc xoay quanh tâm
+/// canvas, chiều kim đồng hồ, [-180, 180] (0 = không xoay). Nền
+/// ngoài khung giữ trong suốt (alpha = 0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecorTransform {
+    pub scale: f32,
+    pub rotate_degrees: f32,
+}
+
+impl DecorTransform {
+    /// Chỉ đổi cỡ (xoay = 0).
+    pub fn scale(scale: f32) -> Self {
+        Self {
+            scale,
+            rotate_degrees: 0.0,
+        }
+    }
+
+    /// Chỉ xoay quanh tâm (cỡ = 1).
+    pub fn rotate(degrees: f32) -> Self {
+        Self {
+            scale: 1.0,
+            rotate_degrees: degrees,
+        }
+    }
+
+    /// true khi không đổi gì (cỡ 1 + xoay 0) — khỏi biến đổi.
+    pub fn is_identity(&self) -> bool {
+        (self.scale - 1.0).abs() < f32::EPSILON && self.rotate_degrees.abs() < f32::EPSILON
+    }
+}
+
+/// Xoay 1 frame 288x288 quanh tâm canvas theo `degrees` (chiều kim
+/// đồng hồ, y hướng xuống). Lấy mẫu song tuyến tính (bilinear) từ
+/// ảnh gốc bằng ánh xạ ngược; pixel ngoài ảnh gốc → trong suốt nên
+/// nền giữ trong suốt, alpha của khung được giữ nguyên.
+fn rotate_decor_frame(decor: &RgbaImage, degrees: f32) -> RgbaImage {
+    let rad = degrees.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let c = CANVAS_SIZE as f32 / 2.0;
+    let mut out = RgbaImage::new(CANVAS_SIZE, CANVAS_SIZE);
+    for y in 0..CANVAS_SIZE {
+        for x in 0..CANVAS_SIZE {
+            // Ánh xạ ngược: điểm đích quay -θ quanh tâm → điểm nguồn.
+            let dx = x as f32 + 0.5 - c;
+            let dy = y as f32 + 0.5 - c;
+            let sx = cos * dx + sin * dy + c - 0.5;
+            let sy = -sin * dx + cos * dy + c - 0.5;
+            let x0 = sx.floor() as i64;
+            let y0 = sy.floor() as i64;
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let mut acc = [0f32; 4];
+            let mut wsum = 0f32;
+            for (ox, oy, w) in [
+                (0i64, 0i64, (1.0 - fx) * (1.0 - fy)),
+                (1, 0, fx * (1.0 - fy)),
+                (0, 1, (1.0 - fx) * fy),
+                (1, 1, fx * fy),
+            ] {
+                let (px, py) = (x0 + ox, y0 + oy);
+                if !(0..CANVAS_SIZE as i64).contains(&px)
+                    || !(0..CANVAS_SIZE as i64).contains(&py)
+                    || w <= 0.0
+                {
+                    continue;
+                }
+                let p = decor.get_pixel(px as u32, py as u32);
+                // Nhân trước alpha để viền nửa trong suốt không bị
+                // lem màu của pixel trong suốt kề bên.
+                let a = p[3] as f32 / 255.0;
+                for i in 0..3 {
+                    acc[i] += p[i] as f32 * a * w;
+                }
+                acc[3] += p[3] as f32 * w;
+                wsum += w;
+            }
+            if wsum <= 0.0 || acc[3] <= 0.5 {
+                continue;
+            }
+            let a = acc[3] / wsum;
+            let mut px = image::Rgba([0, 0, 0, 0]);
+            for i in 0..3 {
+                // Chia lại alpha (un-premultiply) để màu gốc giữ nguyên.
+                px[i] = ((acc[i] / wsum) / (a / 255.0)).round().clamp(0.0, 255.0) as u8;
+            }
+            px[3] = a.round().clamp(0.0, 255.0) as u8;
+            out.put_pixel(x, y, px);
+        }
+    }
+    out
+}
+
+/// Áp biến đổi lên 1 frame khung 288x288: phóng to/thu nhỏ quanh
+/// tâm trước (khung to quá bị cắt ở viền canvas như nhịp nhay),
+/// rồi xoay quanh tâm. `identity` → trả khung gốc, không copy.
+pub fn transform_decor_frame(decor: &RgbaImage, transform: DecorTransform) -> RgbaImage {
+    if transform.is_identity() {
+        return decor.clone();
+    }
+    let scaled = if (transform.scale - 1.0).abs() < f32::EPSILON {
+        decor.clone()
+    } else {
+        pulse_decor_frame(decor, transform.scale, 1.0)
+    };
+    if transform.rotate_degrees.abs() < f32::EPSILON {
+        scaled
+    } else {
+        rotate_decor_frame(&scaled, transform.rotate_degrees)
+    }
 }
 
 /// Encode các frame RGBA thành 1 file GIF động lặp vô hạn.
@@ -2005,5 +2157,111 @@ mod tests {
             compose_nhay_gif(&good, &[0u8; 5], 919, None),
             Err(StickerCompositeError::InvalidFrame(_))
         ));
+    }
+
+    /// Khung chỉ có 1 ô vuông đỏ ở 1 góc — dùng để kiểm tra xoay
+    /// di chuyển họa tiết đúng hướng (không dùng khung thật).
+    fn corner_square_frame() -> RgbaImage {
+        let mut frame = RgbaImage::new(CANVAS_SIZE, CANVAS_SIZE);
+        for y in 10..60 {
+            for x in 10..60 {
+                frame.put_pixel(x, y, Rgba([220, 30, 30, 255]));
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn transform_decor_frame_to_nho_doi_kich_thuoc_that() {
+        assert!((STK_SCALE_TO - 1.25).abs() < f32::EPSILON);
+        assert!((STK_SCALE_NHO - 0.8).abs() < f32::EPSILON);
+        // Thu nhỏ 0.8: khung đặc 288 → còn 230, căn giữa — 4 góc
+        // canvas hở ra trong suốt, giữa vẫn đặc.
+        let solid = solid_rgba(CANVAS_SIZE, CANVAS_SIZE, Rgba([220, 30, 30, 255]));
+        let small = transform_decor_frame(&solid, DecorTransform::scale(STK_SCALE_NHO));
+        assert_eq!(small.get_pixel(0, 0)[3], 0);
+        assert_eq!(small.get_pixel(287, 287)[3], 0);
+        assert_eq!(small.get_pixel(144, 144)[3], 255);
+        // Phóng to 1.25: ô vuông đỏ giữa (100x100) nở thành 125x125
+        // — điểm ngoài ô gốc nhưng trong ô mới thành đặc, điểm xa
+        // hơn vẫn trong suốt.
+        let mut frame = RgbaImage::new(CANVAS_SIZE, CANVAS_SIZE);
+        for y in 94..194 {
+            for x in 94..194 {
+                frame.put_pixel(x, y, Rgba([220, 30, 30, 255]));
+            }
+        }
+        let big = transform_decor_frame(&frame, DecorTransform::scale(STK_SCALE_TO));
+        assert_eq!(big.get_pixel(200, 144)[3], 255);
+        assert_eq!(big.get_pixel(70, 144)[3], 0);
+        assert_eq!(big.get_pixel(144, 144)[3], 255);
+        // Identity → khung gốc, không đổi pixel nào.
+        let same = transform_decor_frame(&solid, DecorTransform::scale(1.0));
+        assert_eq!(same.as_raw(), solid.as_raw());
+    }
+
+    #[test]
+    fn transform_decor_frame_xoay_quanh_tam_giu_alpha() {
+        // Ô vuông góc trên-trái xoay 90° chiều kim đồng hồ → góc
+        // trên-phải; xoay -90° → góc dưới-trái; 180° → dưới-phải.
+        let frame = corner_square_frame();
+        let cw = transform_decor_frame(&frame, DecorTransform::rotate(90.0));
+        assert_eq!(*cw.get_pixel(250, 35), Rgba([220, 30, 30, 255]));
+        assert_eq!(cw.get_pixel(35, 35)[3], 0);
+        let ccw = transform_decor_frame(&frame, DecorTransform::rotate(-90.0));
+        assert_eq!(*ccw.get_pixel(35, 250), Rgba([220, 30, 30, 255]));
+        assert_eq!(ccw.get_pixel(35, 35)[3], 0);
+        let half = transform_decor_frame(&frame, DecorTransform::rotate(180.0));
+        assert_eq!(*half.get_pixel(250, 250), Rgba([220, 30, 30, 255]));
+        assert_eq!(half.get_pixel(35, 35)[3], 0);
+        // Xoay 0° = giữ nguyên; khung trong suốt xoay vẫn trong suốt.
+        let same = transform_decor_frame(&frame, DecorTransform::rotate(0.0));
+        assert_eq!(same.as_raw(), frame.as_raw());
+        let blank = RgbaImage::new(CANVAS_SIZE, CANVAS_SIZE);
+        let spun = transform_decor_frame(&blank, DecorTransform::rotate(45.0));
+        assert!(spun.pixels().all(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn compose_sticker_with_transform_to_nho_xoay_doi_output_that() {
+        // Nguồn trong suốt + khung đặc đỏ: `/stk nhỏ` → 4 góc output
+        // trong suốt (khung thu nhỏ, hở viền); không transform thì
+        // góc đặc đỏ. `/stk xoay` khung góc → họa tiết đổi góc thật.
+        let source = png_bytes(&RgbaImage::new(CANVAS_SIZE, CANVAS_SIZE));
+        let solid_frame = png_bytes(&solid_rgba(
+            CANVAS_SIZE,
+            CANVAS_SIZE,
+            Rgba([220, 30, 30, 255]),
+        ));
+        let plain = compose_sticker(&source, &solid_frame, 921, None, None).unwrap();
+        let first_plain = decode_frames(&plain.bytes).unwrap().into_iter().next().unwrap().0;
+        assert_ne!(first_plain.get_pixel(0, 0)[3], 0);
+        let small = compose_sticker_with_transform(
+            &source,
+            &solid_frame,
+            922,
+            None,
+            None,
+            Some(DecorTransform::scale(STK_SCALE_NHO)),
+        )
+        .unwrap();
+        let first_small = decode_frames(&small.bytes).unwrap().into_iter().next().unwrap().0;
+        assert_eq!(first_small.get_pixel(0, 0)[3], 0);
+        assert_ne!(first_small.get_pixel(144, 144)[3], 0);
+        let corner_frame = png_bytes(&corner_square_frame());
+        let spun = compose_sticker_with_transform(
+            &source,
+            &corner_frame,
+            923,
+            None,
+            None,
+            Some(DecorTransform::rotate(90.0)),
+        )
+        .unwrap();
+        let first_spun = decode_frames(&spun.bytes).unwrap().into_iter().next().unwrap().0;
+        // WebP lossy nên chỉ kiểm tra alpha (đặc/không đặc), không
+        // kiểm tra màu tuyệt đối.
+        assert_ne!(first_spun.get_pixel(250, 35)[3], 0);
+        assert_eq!(first_spun.get_pixel(35, 35)[3], 0);
     }
 }
