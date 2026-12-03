@@ -2467,6 +2467,7 @@ impl Router {
                         ctx.cli_msg_id.as_deref(),
                         &ctx.mentions,
                         &cfg,
+                        ctx.mentions.first().map(|m| m.uid.as_str()),
                     )
                     .await;
             }
@@ -3656,6 +3657,7 @@ impl Router {
                     event_fields.cli_msg_id.as_deref(),
                     &event_fields.mentions,
                     &cfg,
+                    event_fields.mentions.first().map(|m| m.uid.as_str()),
                 )
                 .await;
         }
@@ -4877,7 +4879,30 @@ impl Router {
                 }
                 AutoStep::ProcessStk { decoration_id } => {
                     return self
-                        .process_stk(thread_id, is_group, "", None, decoration_id, None, None, None)
+                        .process_stk(
+                            thread_id, is_group, "", None, decoration_id, None, None, None, None,
+                            false,
+                        )
+                        .await;
+                }
+                // Các arm /stk mới: run_stk đã chặn trước nên ở đây chỉ
+                // là dự phòng (không tới được trong thực tế) — vẫn xử
+                // lý đúng thay vì panic exhaustive.
+                AutoStep::ProcessStkRandom => {
+                    let id = commands::autocmds::stk_random_frame_id();
+                    return self
+                        .process_stk(
+                            thread_id,
+                            is_group,
+                            "",
+                            None,
+                            id,
+                            None,
+                            None,
+                            None,
+                            Some(format!("🎲 Khung ngẫu nhiên #{id}")),
+                            false,
+                        )
                         .await;
                 }
                 AutoStep::ProcessStkGif { decoration_id } => {
@@ -4891,6 +4916,18 @@ impl Router {
                             thread_id, is_group, "", None, decoration_id, None, None,
                         )
                         .await;
+                }
+                AutoStep::SetStkRandomMauEnabled { enabled } => {
+                    return self.set_stk_random_mau(thread_id, "", enabled, cfg).await;
+                }
+                AutoStep::SendStkRandomMauStatus => {
+                    return self.send_stk_random_mau_status(thread_id, "").await;
+                }
+                AutoStep::SendStkTop => {
+                    return self.send_stk_top(thread_id, "").await;
+                }
+                AutoStep::ProcessStkDuo { .. } => {
+                    return Reply::Text(commands::autocmds::stk_duo_usage_text());
                 }
             }
         }
@@ -5013,6 +5050,8 @@ impl Router {
 
     /// Chạy 1 lệnh stk — dùng chung cho đường "/stk" (có prefix) và
     /// tin thường "stk ..." (không prefix, qua `handle_plain_message`).
+    /// `mention_uid`: uid người được tag trong tin nhắn (cho /stk đôi),
+    /// None khi không tag ai.
     /// `mentions` là mentions thật của chính tin nhắn lệnh (listen.rs
     /// rút sẵn từ event) — dùng để resolve `/stk dis <n> @người`.
     async fn run_stk(
@@ -5026,6 +5065,7 @@ impl Router {
         cli_msg_id: Option<&str>,
         mentions: &[commands::Mention],
         cfg: &Config,
+        mention_uid: Option<&str>,
     ) -> Reply {
         let step = commands::autocmds::stk_plan(args, &cfg.prefix);
         match step {
@@ -5054,6 +5094,7 @@ impl Router {
                         }
                     }
                 }
+                let recolor = self.stk_random_mau_enabled(thread_id).await;
                 self.process_stk(
                     thread_id,
                     is_group,
@@ -5063,6 +5104,48 @@ impl Router {
                     msg_id,
                     cli_msg_id,
                     tagged_uid,
+                    None,
+                    recolor,
+                )
+                .await
+            }
+            commands::autocmds::AutoStep::ProcessStkRandom => {
+                let id = commands::autocmds::stk_random_frame_id();
+                let recolor = self.stk_random_mau_enabled(thread_id).await;
+                self.process_stk(
+                    thread_id,
+                    is_group,
+                    uid_from,
+                    quoted,
+                    id,
+                    msg_id,
+                    cli_msg_id,
+                    None,
+                    Some(format!("🎲 Khung ngẫu nhiên #{id}")),
+                    recolor,
+                )
+                .await
+            }
+            commands::autocmds::AutoStep::SetStkRandomMauEnabled { enabled } => {
+                self.set_stk_random_mau(thread_id, uid_from, enabled, cfg)
+                    .await
+            }
+            commands::autocmds::AutoStep::SendStkRandomMauStatus => {
+                self.send_stk_random_mau_status(thread_id, uid_from)
+                    .await
+            }
+            commands::autocmds::AutoStep::SendStkTop => {
+                self.send_stk_top(thread_id, uid_from).await
+            }
+            commands::autocmds::AutoStep::ProcessStkDuo { decoration_id } => {
+                self.process_stk_duo(
+                    thread_id,
+                    is_group,
+                    uid_from,
+                    mention_uid,
+                    decoration_id,
+                    msg_id,
+                    cli_msg_id,
                 )
                 .await
             }
@@ -5564,6 +5647,8 @@ impl Router {
         msg_id: Option<&str>,
         cli_msg_id: Option<&str>,
         tagged_uid: Option<&str>,
+        success_note: Option<String>,
+        recolor: bool,
     ) -> Reply {
         let Some(bot) = self.bot.lock().await.clone() else {
             return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
@@ -5705,6 +5790,48 @@ impl Router {
             Err(e) => return Reply::Text(format!("❌ {e}")),
         };
         timer.stage("fetch");
+        self.finish_stk(
+            &bot,
+            thread_id,
+            is_group,
+            uid_from,
+            decoration_id,
+            source_bytes,
+            frame_bytes,
+            msg_id,
+            cli_msg_id,
+            success_note,
+            recolor,
+            timer,
+        )
+        .await
+    }
+
+    /// Đuôi chung của /stk: ghép khung (kể cả recolor) → upload →
+    /// gửi custom sticker → báo SUCCESS. Dùng chung cho /stk thường,
+    /// /stk random và /stk đôi (đôi đưa nguồn là ảnh 2 avatar đã ghép).
+    /// `frame_bytes`: khung đã tải; `success_note`: dòng ghi chú thêm
+    /// sau SUCCESS (vd "🎲 Khung ngẫu nhiên #N"); `recolor`: hue-shift
+    /// khung ngẫu nhiên khi chế độ random màu của nhóm đang BẬT.
+    async fn finish_stk(
+        &self,
+        bot: &ZaloBot,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        decoration_id: u32,
+        source_bytes: Vec<u8>,
+        frame_bytes: Vec<u8>,
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
+        success_note: Option<String>,
+        recolor: bool,
+        mut timer: DispatchTimer,
+    ) -> Reply {
+        let Some(decor) = commands::autocmds::stk_decoration(decoration_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy khung #{decoration_id}."));
+        };
+        timer.stage("fetch");
 
         // Ghi file tạm cho nguồn (chỉ dùng khi nguồn là video: ffmpeg
         // lấy 1 frame) rồi ghép trong spawn_blocking để không chặn
@@ -5720,12 +5847,20 @@ impl Router {
         }
         schedule_cleanup(source_path.clone());
 
+        // Recolor: góc hue-shift ngẫu nhiên 60..=300° khi chế độ
+        // random màu của nhóm đang BẬT; TẮT thì giữ màu gốc.
+        let hue_shift = if recolor {
+            Some(media::sticker_composite::random_recolor_shift_degrees())
+        } else {
+            None
+        };
         let composited = match tokio::task::spawn_blocking(move || {
             media::sticker_composite::compose_sticker(
                 &source_bytes,
                 &frame_bytes,
                 decoration_id,
                 Some(&source_path),
+                hue_shift,
             )
         })
         .await
@@ -5817,6 +5952,8 @@ impl Router {
             Err(_) => return Reply::Text("❌ Gửi sticker quá 30 giây.".to_string()),
         }
         timer.stage("send");
+        // Đếm lượt dùng cho /stk top (best-effort: lỗi ghi chỉ log).
+        self.record_stk_use(thread_id, decoration_id).await;
 
         // Báo SUCCESS như Python: "@tag\nSUCCESS\nĐã thêm khung Discord
         // [Tên - tên Việt]", SUCCESS tô xanh đậm gạch chân. Reaction ✅
@@ -5841,7 +5978,19 @@ impl Router {
         } else {
             format!("{} - {}", decor.name, decor.vi)
         };
-        let succ_text = format!("{tag}\nJOHNTRAN\nSUCCESS\nĐã thêm khung Discord [{decor_display}]");
+        let mut succ_text = format!("{tag}\nJOHNTRAN\nSUCCESS\nĐã thêm khung Discord [{decor_display}]");
+        // Ghi chú thêm: khung ngẫu nhiên / màu ngẫu nhiên (recolor) —
+        // append sau dòng SUCCESS nên không lệch span style của SUCCESS.
+        let mut note = success_note.unwrap_or_default();
+        if hue_shift.is_some() {
+            if !note.is_empty() {
+                note.push_str(" · ");
+            }
+            note.push_str("🎨 Màu ngẫu nhiên");
+        }
+        if !note.is_empty() {
+            succ_text.push_str(&format!("\n{note}"));
+        }
         self.reply_stk_success(&bot, thread_id, is_group, uid_from, &tag, &succ_text)
             .await
     }
@@ -6237,6 +6386,347 @@ impl Router {
                 mentions: vec![mention],
             },
         }
+    }
+
+    /// Đọc cờ random màu của nhóm: None (dữ liệu cũ / chưa từng bật)
+    /// = TẮT (khác cờ game `!== false` — random màu mặc định TẮT để
+    /// không đổi hành vi /stk dis hiện tại). Đọc lỗi → TẮT.
+    async fn stk_random_mau_enabled(&self, thread_id: &str) -> bool {
+        self.thread_store
+            .get_data(thread_id)
+            .await
+            .map(|d| d.stk_random_mau_enabled.unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    /// Bật/tắt chế độ random màu của nhóm — chỉ admin bot (cùng mức
+    /// quyền on/off game: uid trong `config.admin_bot` — xem fun.rs
+    /// `is_admin`). Trả TEXT như game on/off (không phải card). Lưu
+    /// lỗi thì báo rõ thay vì nhận đã bật/tắt trong khi cờ chưa lưu.
+    async fn set_stk_random_mau(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+        enabled: bool,
+        cfg: &Config,
+    ) -> Reply {
+        if !Self::is_admin(cfg, uid_from) {
+            return Reply::Text(ROLE_DENIED.to_string());
+        }
+        let mut data = self.thread_store.get_data(thread_id).await.unwrap_or_default();
+        data.stk_random_mau_enabled = Some(enabled);
+        if self.thread_store.set_data(thread_id, &data).await.is_err() {
+            return Reply::Text(
+                "❌ Không lưu được trạng thái random màu (lỗi ghi store). Thử lại sau."
+                    .to_string(),
+            );
+        }
+        if enabled {
+            Reply::Text(
+                "✅ Đã bật random màu trong nhóm này.\n👉 /stk dis <số> và /stk random sẽ đổi màu khung ngẫu nhiên."
+                    .to_string(),
+            )
+        } else {
+            Reply::Text(
+                "🚫 Đã tắt random màu trong nhóm này.\n👉 Khung giữ màu gốc. Gõ /stk random mau on để bật lại."
+                    .to_string(),
+            )
+        }
+    }
+
+    /// Cộng 1 lượt dùng cho khung `frame_id` vào đếm tuần của nhóm
+    /// (cho /stk top). Best-effort: lỗi đọc/ghi chỉ log, không làm
+    /// hỏng lệnh vừa ghép xong. Gọi sau khi gửi sticker thành công.
+    async fn record_stk_use(&self, thread_id: &str, frame_id: u32) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let Ok(mut data) = self.thread_store.get_data(thread_id).await else {
+            return;
+        };
+        let mut week = data.stk_top_week.unwrap_or(0);
+        let mut counts = data.stk_top_counts.clone().unwrap_or_default();
+        commands::autocmds::stk_top_record(&mut counts, &mut week, now, frame_id);
+        data.stk_top_week = Some(week);
+        data.stk_top_counts = Some(counts);
+        if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
+            eprintln!("[stk-top] ghi đếm lỗi: {e}");
+        }
+    }
+
+    /// Vẽ 1 thẻ Canvas /stk (top / trạng thái random màu) rồi trả
+    /// Attachment kèm caption bắt đầu bằng @tag + mention người gọi
+    /// (mẫu `send_stk_category_table`; uid rỗng → Attachment không
+    /// mention). Chỉ đọc store/render local, không gọi mạng (<1s).
+    async fn send_stk_card(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+        timer_name: &str,
+        spec: serde_json::Value,
+        caption_for_tag: impl FnOnce(&str) -> String,
+    ) -> Reply {
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            timer_name,
+            thread_id,
+            slow_sender,
+            slow_group,
+            String::new(),
+        );
+        timer.mark_card();
+        let path = match Self::render_jpeg_to_temp(
+            format!("{timer_name}-{}.jpg", _now_ms()),
+            spec,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => return Reply::Text(format!("❌ Vẽ thẻ lỗi: {e}")),
+        };
+        schedule_cleanup(path.clone());
+        timer.stage("render");
+        let (name_opt, _, _) = self.requester_profile(uid_from).await;
+        let name = name_opt.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+            if uid_from.trim().is_empty() {
+                "Bạn".to_string()
+            } else {
+                uid_from.to_string()
+            }
+        });
+        let tag = format!("@{name}");
+        let text = caption_for_tag(&tag);
+        if uid_from.trim().is_empty() {
+            return Reply::Attachment { text, file: path };
+        }
+        let mention = zalo::SendMention {
+            uid: uid_from.to_string(),
+            pos: 0,
+            len: tag.encode_utf16().count() as i64,
+        };
+        Reply::AttachmentWithMentions {
+            text,
+            file: path,
+            mentions: vec![mention],
+        }
+    }
+
+    /// /stk top — thẻ Canvas top khung dùng nhiều nhất tuần này
+    /// (per-group, reset theo tuần — xem `stk_week_bucket`).
+    async fn send_stk_top(&self, thread_id: &str, uid_from: &str) -> Reply {
+        let (week, counts) = match self.thread_store.get_data(thread_id).await {
+            Ok(d) => (d.stk_top_week, d.stk_top_counts),
+            Err(_) => (None, None),
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let current_week = commands::autocmds::stk_week_bucket(now);
+        let entries: Vec<(u32, u64)> = match (week, counts) {
+            (Some(w), Some(c)) if w == current_week => {
+                commands::autocmds::stk_top_sorted(&c, commands::autocmds::STK_TOP_LIMIT)
+            }
+            _ => Vec::new(),
+        };
+        let total: u64 = entries.iter().map(|(_, c)| c).sum();
+        let shown = entries.len();
+        let entries_json: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(id, count)| {
+                let decor = commands::autocmds::stk_decoration(*id);
+                let name = decor
+                    .map(|d| {
+                        if d.vi.is_empty() {
+                            d.name.to_string()
+                        } else {
+                            format!("{} - {}", d.name, d.vi)
+                        }
+                    })
+                    .unwrap_or_default();
+                serde_json::json!({"id": id, "name": name, "count": count})
+            })
+            .collect();
+        let spec = serde_json::json!({
+            "type": "stk-top",
+            "total": total,
+            "entries": entries_json,
+        });
+        self.send_stk_card(thread_id, uid_from, "stk-top", spec, move |tag| {
+            commands::autocmds::stk_top_caption_text(tag, total, shown)
+        })
+        .await
+    }
+
+    /// /stk random mau (không on/off) — thẻ Canvas báo trạng thái
+    /// BẬT/TẮT của chế độ random màu trong nhóm + cách bật/tắt.
+    async fn send_stk_random_mau_status(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+    ) -> Reply {
+        let enabled = self.stk_random_mau_enabled(thread_id).await;
+        let (title, lines, footer) = if enabled {
+            (
+                "RANDOM MÀU: BẬT",
+                vec![
+                    "Chế độ đổi màu khung ngẫu nhiên đang BẬT trong nhóm này.",
+                    "/stk dis <n> và /stk random sẽ đổi màu khung ngẫu nhiên.",
+                    "Tắt: /stk random mau off (chỉ admin bot).",
+                ],
+                "/stk random vẫn chạy bình thường.",
+            )
+        } else {
+            (
+                "RANDOM MÀU: TẮT",
+                vec![
+                    "Chế độ đổi màu khung ngẫu nhiên đang TẮT trong nhóm này.",
+                    "Khung giữ màu gốc như hiện tại.",
+                    "Bật: /stk random mau on (chỉ admin bot).",
+                ],
+                "/stk random vẫn chạy bình thường.",
+            )
+        };
+        let spec = serde_json::json!({
+            "type": "stk-notice",
+            "title": title,
+            "lines": lines,
+            "footer": footer,
+        });
+        self.send_stk_card(
+            thread_id,
+            uid_from,
+            "stk-random-mau",
+            spec,
+            move |tag| {
+                commands::autocmds::stk_random_mau_status_caption_text(tag, enabled)
+            },
+        )
+        .await
+    }
+
+    /// Tải avatar cho /stk đôi: cache bytes + fail-fast 5s (như /stk
+    /// thường). Trả (bytes, fallback): rỗng + true khi không lấy được
+    /// (URL trống hoặc tải lỗi) — caller dùng nửa xám placeholder.
+    async fn duo_avatar_bytes(&self, bot: &ZaloBot, uid: &str) -> (Vec<u8>, bool) {
+        let (_, avatar, _) = self.requester_profile(uid).await;
+        if avatar.trim().is_empty() {
+            return (Vec::new(), true);
+        }
+        match self.download_avatar_bytes(bot, uid, avatar.trim()).await {
+            Ok(b) => (b, false),
+            Err(_) => (Vec::new(), true),
+        }
+    }
+
+    /// /stk đôi — ghép avatar người gọi + người được tag (nửa trái /
+    /// nửa phải) vào chung 1 khung rồi gửi sticker như /stk thường
+    /// (kể cả recolor khi chế độ random màu đang BẬT — qua finish_stk
+    /// nên đôi tự áp dụng cùng luật, không code riêng).
+    async fn process_stk_duo(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        uid_from: &str,
+        target_uid: Option<&str>,
+        decoration_id: Option<u32>,
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
+    ) -> Reply {
+        let Some(target_uid) = target_uid.filter(|u| !u.trim().is_empty()) else {
+            return Reply::Text(commands::autocmds::stk_duo_usage_text());
+        };
+        if target_uid == uid_from {
+            return Reply::Text(
+                "⚠️ /stk đôi cần tag 1 người khác bạn. Gõ: /stk đôi @tên".to_string(),
+            );
+        }
+        let frame_id = match decoration_id {
+            Some(id) => id,
+            None => commands::autocmds::stk_random_frame_id(),
+        };
+        let Some(decor) = commands::autocmds::stk_decoration(frame_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy khung #{frame_id}."));
+        };
+        let Some(frame_url) = commands::autocmds::stk_frame_url(frame_id) else {
+            return Reply::Text(format!("❌ Không tìm thấy khung #{frame_id}."));
+        };
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
+        };
+        if let (Some(mid), Some(cid)) = (msg_id, cli_msg_id) {
+            let _ = bot.add_reaction("⏳", mid, cid, thread_id, is_group).await;
+        }
+        let (slow_sender, slow_group) = self.slow_log_ctx(thread_id, uid_from).await;
+        let mut timer = DispatchTimer::new(
+            &format!("stk-doi#{frame_id}"),
+            thread_id,
+            slow_sender,
+            slow_group,
+            String::new(),
+        );
+        timer.mark_card();
+        let (a_bytes, a_fallback) = self.duo_avatar_bytes(&bot, uid_from).await;
+        let (b_bytes, b_fallback) = self.duo_avatar_bytes(&bot, target_uid).await;
+        let mut caller_name = self.requester_name(uid_from).await;
+        if caller_name.trim().is_empty() || caller_name == uid_from {
+            caller_name = "Bạn".to_string();
+        }
+        let mut target_name = self.requester_name(target_uid).await;
+        if target_name.trim().is_empty() || target_name == target_uid {
+            target_name = "người được tag".to_string();
+        }
+        let mut fallback_note = String::new();
+        if a_fallback || b_fallback {
+            let who = match (a_fallback, b_fallback) {
+                (true, true) => format!("{caller_name} và {target_name}"),
+                (true, false) => caller_name.clone(),
+                (false, true) => target_name.clone(),
+                _ => unreachable!(),
+            };
+            fallback_note = format!(" (avatar {who} dùng ảnh mặc định)");
+        }
+        let decor_dir = decor_cache_dir();
+        let decor_file = decor.file.to_string();
+        let frame_bytes = match fetch_decor_frame_bytes(
+            &self.http,
+            &decor_dir,
+            &decor_file,
+            &frame_url,
+            frame_id,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => return Reply::Text(format!("❌ {e}")),
+        };
+        timer.stage("fetch");
+        let duo_bytes = match tokio::task::spawn_blocking(move || {
+            media::sticker_composite::compose_duo_source(&a_bytes, &b_bytes)
+        })
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => return Reply::Text(format!("❌ Ghép 2 avatar lỗi: {e}")),
+        };
+        let recolor = self.stk_random_mau_enabled(thread_id).await;
+        let note = format!("👥 {caller_name} + {target_name}{fallback_note}");
+        self.finish_stk(
+            &bot,
+            thread_id,
+            is_group,
+            uid_from,
+            frame_id,
+            duo_bytes,
+            frame_bytes,
+            msg_id,
+            cli_msg_id,
+            Some(note),
+            recolor,
+            timer,
+        )
+        .await
     }
 
     /// Dừng job spam đang chạy của nhóm (JS: /spam off).
@@ -12216,6 +12706,144 @@ mod tests {
             .handle_plain_message("g1", true, "u1", "stk 1", &fields)
             .await;
         assert!(matches!(r, Reply::None), "got: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn stk_top_rong_va_co_so_lieu_tra_card_dung() {
+        // /stk top chỉ đọc store + render local, không chạm mạng.
+        let (router, _dir) = router_bat_san("router-stk-top");
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        // Chưa có lượt dùng → thẻ rỗng 750x176 + caption "Chưa có".
+        let r = router
+            .handle_command("g1", true, "u1", "/stk top", &fields)
+            .await;
+        match r {
+            Reply::AttachmentWithMentions { text, file, mentions } => {
+                assert!(text.contains("TOP KHUNG /stk"), "got: {text}");
+                assert!(text.contains("Chưa có lượt dùng"), "got: {text}");
+                assert_eq!(mentions.len(), 1);
+                let bytes = std::fs::read(&file).expect("đọc file thẻ");
+                assert_eq!(jpeg_dims(&bytes), (750, 176));
+            }
+            other => panic!("mong AttachmentWithMentions, got {other:?}"),
+        }
+        // Seed đếm tuần hiện tại: khung #3 ×9, #12 ×5 → top 2, tổng 14.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        data.stk_top_week = Some(commands::autocmds::stk_week_bucket(now));
+        data.stk_top_counts = Some(
+            [(3u32, 9u64), (12u32, 5u64)]
+                .iter()
+                .cloned()
+                .collect(),
+        );
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi đếm top");
+        let r = router
+            .handle_command("g1", true, "u1", "/stk top", &fields)
+            .await;
+        match r {
+            Reply::AttachmentWithMentions { text, file, .. } => {
+                assert!(text.contains("Tổng 14 lượt"), "got: {text}");
+                let bytes = std::fs::read(&file).expect("đọc file thẻ");
+                // header 96 + 2 hàng × 26 + footer 54 = 202.
+                assert_eq!(jpeg_dims(&bytes), (750, 202));
+            }
+            other => panic!("mong AttachmentWithMentions, got {other:?}"),
+        }
+        // Đếm tuần CŨ → coi như rỗng (reset theo tuần).
+        let mut data2 = ThreadData::default();
+        data2.bot_enabled = Some(true);
+        data2.stk_top_week = Some(commands::autocmds::stk_week_bucket(now) - 1);
+        data2.stk_top_counts = Some([(3u32, 99u64)].iter().cloned().collect());
+        router
+            .thread_store
+            .set_data("g1", &data2)
+            .await
+            .expect("ghi đếm tuần cũ");
+        let r = router
+            .handle_command("g1", true, "u1", "/stk top", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::AttachmentWithMentions { ref text, .. } if text.contains("Chưa có lượt dùng")),
+            "tuần cũ phải ra thẻ rỗng, got: {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stk_random_mau_trang_thai_va_toggle_quyen() {
+        let (router, _dir) = router_bat_san("router-stk-mau");
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        // Mặc định TẮT → thẻ trạng thái 750x228, caption "TẮT".
+        let r = router
+            .handle_command("g1", true, "u1", "/stk random mau", &fields)
+            .await;
+        match r {
+            Reply::AttachmentWithMentions { text, file, .. } => {
+                assert!(text.contains("RANDOM MÀU: TẮT"), "got: {text}");
+                let bytes = std::fs::read(&file).expect("đọc file thẻ");
+                assert_eq!(jpeg_dims(&bytes), (750, 228));
+            }
+            other => panic!("mong AttachmentWithMentions, got {other:?}"),
+        }
+        // u1 không phải admin bot (Config mặc định admin_bot rỗng) →
+        // toggle bị từ chối quyền, cờ không đổi.
+        let r = router
+            .handle_command("g1", true, "u1", "/stk random mau on", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("không có quyền")),
+            "got: {r:?}"
+        );
+        assert!(!router.stk_random_mau_enabled("g1").await);
+        // Bật bằng tay qua store → thẻ trạng thái báo BẬT.
+        let mut data = ThreadData::default();
+        data.bot_enabled = Some(true);
+        data.stk_random_mau_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi cờ random màu");
+        let r = router
+            .handle_command("g1", true, "u1", "/stk random mau", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::AttachmentWithMentions { ref text, .. } if text.contains("RANDOM MÀU: BẬT")),
+            "got: {r:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stk_doi_khong_tag_bao_huong_dan_va_random_dinh_tuyen() {
+        let (router, _dir) = router_bat_san("router-stk-doi");
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        // /stk đôi không tag ai → text hướng dẫn 1 dòng, không crash.
+        let r = router
+            .handle_command("g1", true, "u1", "/stk đôi", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("cần tag 1 người")),
+            "got: {r:?}"
+        );
+        // /stk random đi đúng đường process (chưa login bot → báo rõ).
+        let r = router
+            .handle_command("g1", true, "u1", "/stk random", &fields)
+            .await;
+        assert!(
+            matches!(r, Reply::Text(ref t) if t.contains("chưa đăng nhập")),
+            "got: {r:?}"
+        );
     }
 
     #[tokio::test]

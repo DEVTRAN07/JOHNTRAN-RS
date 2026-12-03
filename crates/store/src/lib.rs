@@ -192,6 +192,17 @@ pub struct ThreadData {
     // chính acc bot — user tự gõ lệnh bằng acc đó). Option: dữ liệu cũ
     // thiếu field → None = không ai AFK, không lỗi deserialize.
     pub afk: Option<AfkState>,
+    // Đếm lượt dùng khung /stk theo tuần (lệnh /stk top): bucket tuần
+    // (Monday 00:00 UTC, xem autocmds::stk_week_bucket) + id khung →
+    // số lần ghép thành công trong tuần đó. Sang tuần mới thì reset
+    // (ghi lười lúc đếm). Option: dữ liệu cũ thiếu field → None.
+    pub stk_top_week: Option<u64>,
+    pub stk_top_counts: Option<HashMap<u32, u64>>,
+    // Công tắc random màu /stk của nhóm (`/stk random mau on|off`,
+    // chỉ admin bot; mặc định TẮT để không đổi hành vi `/stk dis`
+    // hiện tại — None = TẮT, KHÁC cờ game `!== false`). Chỉ chế độ
+    // recolor bị ảnh hưởng; `/stk random` thường vẫn luôn chạy.
+    pub stk_random_mau_enabled: Option<bool>,
 }
 
 
@@ -278,6 +289,11 @@ mod tests {
         // Bàn Sâm/TLMN lưu bền (đợt 3): dữ liệu cũ thiếu field -> None.
         assert_eq!(td.sam_room, None);
         assert_eq!(td.tlmn_room, None);
+        // Đếm top /stk + công tắc random màu: dữ liệu cũ thiếu field
+        // -> None (= chưa đếm / random màu TẮT), không lỗi deserialize.
+        assert_eq!(td.stk_top_week, None);
+        assert_eq!(td.stk_top_counts, None);
+        assert_eq!(td.stk_random_mau_enabled, None);
         // Round-trip giữ nguyên giá trị (kể cả false).
         let mut td2 = ThreadData::default();
         td2.caro_enabled = Some(false);

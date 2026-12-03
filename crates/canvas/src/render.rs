@@ -618,6 +618,10 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
         "stk-categories" | "stk_categories" => render_stk_categories(spec),
         "stk-category" | "stk_category" => render_stk_category(spec),
+        // Top khung /stk theo tuần (lệnh /stk top) + thẻ thông báo ngắn
+        // (vd trạng thái random màu — /stk random mau).
+        "stk-top" | "stk_top" => render_stk_top(spec),
+        "stk-notice" | "stk_notice" => render_stk_notice(spec),
         // Game (caro.js / sam.js / tlmn.js / noituGuide.js / ghepchu.js).
         "caro" => render_caro(spec),
         "sam" => render_sam(spec),
@@ -5642,6 +5646,183 @@ fn render_stk_get_result(spec: &Value) -> Pixmap {
     pm
 }
 
+/// Top khung /stk dùng nhiều nhất tuần này (lệnh /stk top).
+/// Spec: { "type": "stk-top", "total": N, "entries": [{ "id", "name",
+/// "count" }] } — entries rỗng → 1 dòng "Chưa có lượt dùng nào".
+/// Layout như stk-get-result: header 96 + N hàng × 26 + footer 54.
+fn render_stk_top(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
+    let w = WIDTH;
+    let total = get_i64(spec, "total", 0);
+    let entries = get_arr(spec, "entries");
+    let row_h = s(26.0);
+    let header_h = s(96.0);
+    let footer_h = s(54.0);
+    let rows = entries.len().max(1);
+    let h = (header_h + rows as f32 * row_h + footer_h) as u32;
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+    let text = pal.ink;
+    let muted = pal.mute;
+    let accent = pal.accent;
+    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+    draw_text_centered_shadowed(
+        &mut pm,
+        &fonts,
+        "TOP KHUNG /stk — TUẦN NÀY",
+        w as f32 / 2.0,
+        s(38.0),
+        s(19.0),
+        true,
+        &title_color,
+    );
+    let subtitle = format!(
+        "Lượt ghép thành công trong tuần (thứ 2 → chủ nhật) · Tổng {total} lượt"
+    );
+    draw_text_centered(
+        &mut pm,
+        &fonts,
+        &subtitle,
+        w as f32 / 2.0,
+        s(62.0),
+        s(11.0),
+        false,
+        &muted,
+    );
+    let pad = s(24.0);
+    if entries.is_empty() {
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            "Chưa có lượt dùng nào trong tuần này.",
+            pad,
+            header_h + s(18.0),
+            w as f32 - 2.0 * pad,
+            s(12.0),
+            false,
+            &text,
+        );
+    } else {
+        for (i, e) in entries.iter().enumerate() {
+            let y = header_h + i as f32 * row_h;
+            let id = get_i64(e, "id", 0);
+            let name = get_str(e, "name").unwrap_or("");
+            let count = get_i64(e, "count", 0);
+            let rank = format!("#{}  ", i + 1);
+            let line = format!("{rank}#{id} — {name}");
+            draw_text_max(
+                &mut pm,
+                &fonts,
+                &line,
+                pad,
+                y + s(18.0),
+                w as f32 - 2.0 * pad - s(90.0),
+                s(12.0),
+                false,
+                &text,
+            );
+            let count_text = format!("{count} lần");
+            draw_text(
+                &mut pm,
+                &fonts,
+                &count_text,
+                w as f32 - pad - s(70.0),
+                y + s(18.0),
+                s(12.0),
+                true,
+                &accent,
+            );
+        }
+    }
+    draw_text_centered(
+        &mut pm,
+        &fonts,
+        "/stk random thử vận may · /stk đôi @tên ghép chung khung",
+        w as f32 / 2.0,
+        header_h + rows as f32 * row_h + s(30.0),
+        s(11.0),
+        false,
+        &accent,
+    );
+    pm
+}
+
+/// Thẻ thông báo ngắn 1 tiêu đề + vài dòng (vd trạng thái random
+/// màu — /stk random mau). Spec: { "type": "stk-notice", "title",
+/// "lines": [...], "footer": "..." }.
+/// Layout: header 96 + N dòng × 26 + footer 54 (N ≥ 1).
+fn render_stk_notice(spec: &Value) -> Pixmap {
+    let fonts = Fonts::load();
+    let mut pal = aurora_palette();
+    let _tc = pal.randomize_text(render_seed());
+    let w = WIDTH;
+    let title = get_str(spec, "title").unwrap_or("THÔNG BÁO");
+    let lines = get_arr(spec, "lines");
+    let footer = get_str(spec, "footer").unwrap_or("");
+    let row_h = s(26.0);
+    let header_h = s(96.0);
+    let footer_h = s(54.0);
+    let rows = lines.len().max(1);
+    let h = (header_h + rows as f32 * row_h + footer_h) as u32;
+    let mut pm = new_pixmap(w, h);
+    paint_aurora_background(&mut pm, w, h);
+    let text = pal.ink;
+    let muted = pal.mute;
+    let accent = pal.accent;
+    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+    draw_text_centered_shadowed(
+        &mut pm,
+        &fonts,
+        title,
+        w as f32 / 2.0,
+        s(38.0),
+        s(19.0),
+        true,
+        &title_color,
+    );
+    draw_text_centered(
+        &mut pm,
+        &fonts,
+        "Chế độ theo nhóm — /stk random mau on|off (chỉ admin bot)",
+        w as f32 / 2.0,
+        s(62.0),
+        s(11.0),
+        false,
+        &muted,
+    );
+    let pad = s(24.0);
+    for (i, line) in lines.iter().enumerate() {
+        let y = header_h + i as f32 * row_h;
+        let s_line = line.as_str().unwrap_or("");
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            s_line,
+            pad,
+            y + s(18.0),
+            w as f32 - 2.0 * pad,
+            s(12.0),
+            false,
+            &text,
+        );
+    }
+    if !footer.is_empty() {
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            footer,
+            w as f32 / 2.0,
+            header_h + rows as f32 * row_h + s(30.0),
+            s(11.0),
+            false,
+            &accent,
+        );
+    }
+    pm
+}
+
 // WELCOME — core/canvas/welcome.js (renderWelcomeCard)
 // ---------------------------------------------------------------------------
 
@@ -9571,6 +9752,43 @@ mod tests {
         });
         let png = dispatch(&spec).expect("stk-get-result");
         // header 96 + 3 hàng × 26 + footer 54 = 228.
+        assert_eq!(png_size(&png), (750, 228));
+    }
+
+    #[test]
+    fn stk_top_renders_3_khung_750x228_va_rong_750x150() {
+        let spec = json!({
+            "type": "stk-top",
+            "total": 14,
+            "entries": [
+                {"id": 3, "name": "Dismay - Hoang mang", "count": 9},
+                {"id": 12, "name": "Khung 12", "count": 3},
+                {"id": 5, "name": "Radiating Energy - Hào quang tím", "count": 2}
+            ]
+        });
+        let png = dispatch(&spec).expect("stk-top");
+        // header 96 + 3 hàng × 26 + footer 54 = 228.
+        assert_eq!(png_size(&png), (750, 228));
+        let empty = json!({"type": "stk-top", "total": 0, "entries": []});
+        let png2 = dispatch(&empty).expect("stk-top rong");
+        // header 96 + 1 hàng × 26 + footer 54 = 176.
+        assert_eq!(png_size(&png2), (750, 176));
+    }
+
+    #[test]
+    fn stk_notice_renders_3_dong_750x228() {
+        let spec = json!({
+            "type": "stk-notice",
+            "title": "RANDOM MÀU: TẮT",
+            "lines": [
+                "Chế độ đổi màu khung ngẫu nhiên đang TẮT trong nhóm này.",
+                "Khung giữ màu gốc như hiện tại.",
+                "Bật: /stk random mau on (chỉ admin bot)."
+            ],
+            "footer": "/stk random vẫn chạy bình thường."
+        });
+        let png = dispatch(&spec).expect("stk-notice");
+        // header 96 + 3 dòng × 26 + footer 54 = 228.
         assert_eq!(png_size(&png), (750, 228));
     }
 

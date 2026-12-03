@@ -221,6 +221,25 @@ pub enum AutoStep {
     /// Discord decoration (tải khung, ghép ảnh, gửi custom sticker —
     /// xem mục 4 đầu file).
     ProcessStk { decoration_id: u32 },
+    /// /stk random: router chọn ngẫu nhiên 1 khung trong catalog rồi
+    /// chạy như ProcessStk (kể cả video). Khi chế độ random màu của
+    /// nhóm đang BẬT thì khung được ghép với màu đã đổi ngẫu nhiên
+    /// (hue-shift, xem media::sticker_composite).
+    ProcessStkRandom,
+    /// /stk random mau on|off: bật/tắt chế độ random màu (RECOLOR
+    /// khung) của nhóm — chỉ admin bot; mặc định TẮT. Router tự kiểm
+    /// tra quyền + lưu cờ.
+    SetStkRandomMauEnabled { enabled: bool },
+    /// /stk random mau (không on/off): router vẽ thẻ Canvas báo trạng
+    /// thái BẬT/TẮT của chế độ random màu trong nhóm + cách bật/tắt
+    /// (không chạy random).
+    SendStkRandomMauStatus,
+    /// /stk top: router đọc đếm lượt dùng tuần này rồi vẽ thẻ Canvas
+    /// top khung (không gọi mạng).
+    SendStkTop,
+    /// /stk đôi: router ghép avatar người gọi + người được tag vào
+    /// chung 1 khung; `decoration_id: None` = khung ngẫu nhiên.
+    ProcessStkDuo { decoration_id: Option<u32> },
     /// Tạo GIF khung `decoration_id` nhấp nháy (`/stk nhay <số>`):
     /// router resolve nguồn media Y HỆT `ProcessStk` (reply trước,
     /// fallback avatar, ảnh reply 404 → fallback avatar), rồi làm
@@ -1552,6 +1571,12 @@ pub fn stk_category_table_text(tag: &str) -> String {
          👉 Ví dụ: stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)\n\
          🖼️ Ghép khung vào Avatar: stk dis <số_khung> (Ví dụ: stk dis 1)\n\
          \n\
+         ✨ Lệnh mới:\n\
+         🎲 /stk random — ghép khung ngẫu nhiên\n\
+         🎨 /stk random mau — đổi màu khung ngẫu nhiên (bật/tắt: /stk random mau on|off)\n\
+         👥 /stk đôi @người — ghép 2 avatar vào 1 khung\n\
+         🏆 /stk top — khung dùng nhiều nhất tuần\n\
+         \n\
          🆕 Lệnh mới:\n\
          /stk dis <số> @người — ghép khung lên avatar người được tag\n\
          /stk gif <số> — xuất file GIF động thay vì sticker WebP\n\
@@ -1575,6 +1600,20 @@ pub struct StkArgs {
     pub category_id: Option<u32>,
     /// Trang chi tiết mục (mặc định 1; mỗi trang 20 khung).
     pub category_page: u32,
+    /// `/stk random` (không màu) → random cả catalog.
+    pub random: bool,
+    /// `/stk random mau` (không on/off) → xem trạng thái chế độ
+    /// random màu của nhóm (thẻ Canvas, không chạy random).
+    pub random_mau_status: bool,
+    /// `/stk random mau on|off` → bật/tắt random màu của nhóm
+    /// (Some(true) = on, Some(false) = off).
+    pub random_mau_toggle: Option<bool>,
+    /// `/stk top` → xem khung dùng nhiều nhất tuần này.
+    pub top: bool,
+    /// `/stk đôi` → ghép avatar người gọi + người được tag.
+    pub duo: bool,
+    /// Số khung của `/stk đôi` (None = khung ngẫu nhiên).
+    pub duo_frame_id: Option<u32>,
     /// `/stk gif <n>`: xuất file GIF động thay vì sticker WebP.
     pub gif: bool,
     /// `/stk dis <n> @người`: ghép khung lên avatar người được tag
@@ -1617,6 +1656,89 @@ pub fn parse_stk_args(args: &[String]) -> StkArgs {
         return StkArgs {
             menu: true,
             category_page: 1,
+            ..Default::default()
+        };
+    }
+
+    // `/stk random` — random 1 khung trong catalog. Random màu là
+    // RECOLOR (chế độ theo nhóm, không phải nhập màu): chỉ có 2 dạng
+    // kèm theo là `random mau` (xem trạng thái) và `random mau on|off`
+    // (công tắc nhóm, chỉ admin bot). Mọi token khác sau `random` đều
+    // là sai cú pháp (user không nhập màu).
+    if tokens[0].to_lowercase() == "random" {
+        if tokens.len() == 1 {
+            return StkArgs {
+                random: true,
+                ..Default::default()
+            };
+        }
+        let is_mau = {
+            let t = tokens[1].to_lowercase();
+            t == "mau" || t == "màu"
+        };
+        // `/stk random mau on|off` — công tắc random màu của nhóm.
+        // Phải xét TRƯỚC nhánh "mau" trần.
+        if tokens.len() == 3
+            && is_mau
+            && ["on", "off"].contains(&tokens[2].to_lowercase().as_str())
+        {
+            return StkArgs {
+                random: true,
+                random_mau_toggle: Some(tokens[2].eq_ignore_ascii_case("on")),
+                ..Default::default()
+            };
+        }
+        // `/stk random mau` — thẻ trạng thái BẬT/TẮT, không chạy random.
+        if tokens.len() == 2 && is_mau {
+            return StkArgs {
+                random: true,
+                random_mau_status: true,
+                ..Default::default()
+            };
+        }
+        return StkArgs::err(
+            "Cú pháp: /stk random, /stk random mau, /stk random mau on|off.".to_string(),
+        );
+    }
+
+    // `/stk top` — khung dùng nhiều nhất tuần này (thẻ Canvas).
+    if tokens[0].to_lowercase() == "top" {
+        if tokens.len() != 1 {
+            return StkArgs::err(
+                "Cú pháp: /stk top để xem khung dùng nhiều nhất tuần này.".to_string(),
+            );
+        }
+        return StkArgs {
+            top: true,
+            ..Default::default()
+        };
+    }
+
+    // `/stk đôi [@tên] [số khung]` — ghép avatar người gọi + người
+    // được tag vào chung 1 khung. Tag lấy từ mentions của tin nhắn,
+    // KHÔNG parse từ text (tên có thể chứa số/khoảng trắng); token
+    // "@Tên" trong args bỏ qua. Chỉ nhận tối đa 1 số khung.
+    if tokens[0].to_lowercase() == "doi" || tokens[0].to_lowercase() == "đôi" {
+        let mut frame_id = None;
+        for t in &tokens[1..] {
+            if is_stk_number(t) {
+                let n = t.parse::<u32>().unwrap_or(0);
+                if !(1..=total).contains(&n) {
+                    return StkArgs::err(format!(
+                        "Khung #{n} không tồn tại. Vui lòng chọn từ 1 đến {total}."
+                    ));
+                }
+                if frame_id.is_some() {
+                    return StkArgs::err(
+                        "Cú pháp: /stk đôi [số khung] @tên (chỉ 1 số khung).".to_string(),
+                    );
+                }
+                frame_id = Some(n);
+            }
+        }
+        return StkArgs {
+            duo: true,
+            duo_frame_id: frame_id,
             ..Default::default()
         };
     }
@@ -1788,6 +1910,102 @@ fn is_stk_number(s: &str) -> bool {
     !s.is_empty() && s.len() <= 3 && s.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Chọn ngẫu nhiên 1 khung trong catalog (cả 260 khung khi đủ).
+/// Catalog rỗng (không thể) → 1.
+pub fn stk_random_frame_id() -> u32 {
+    let total = stk_total_frames() as u32;
+    if total == 0 {
+        return 1;
+    }
+    rand::thread_rng().gen_range(1..=total)
+}
+
+/// Số khung hiển thị tối đa trong /stk top.
+pub const STK_TOP_LIMIT: usize = 10;
+
+/// Bucket tuần của /stk top: tuần bắt đầu 00:00 thứ 2 (UTC).
+/// 1970-01-01 là thứ 5 nên cộng 3 ngày rồi chia 7 — bucket đổi đúng
+/// 00:00 thứ 2, không cần chrono.
+pub fn stk_week_bucket(now_unix_secs: u64) -> u64 {
+    (now_unix_secs / 86_400 + 3) / 7
+}
+
+/// Cộng 1 lượt dùng cho khung `frame_id` vào đếm tuần; sang tuần mới
+/// (bucket khác) thì reset đếm trước khi cộng.
+pub fn stk_top_record(
+    counts: &mut std::collections::HashMap<u32, u64>,
+    week: &mut u64,
+    now_unix_secs: u64,
+    frame_id: u32,
+) {
+    let bucket = stk_week_bucket(now_unix_secs);
+    if *week != bucket {
+        *week = bucket;
+        counts.clear();
+    }
+    *counts.entry(frame_id).or_insert(0) += 1;
+}
+
+/// Top khung theo lượt dùng, giảm dần; hòa thì id nhỏ trước. Cắt ở
+/// `limit` (mặc định [`STK_TOP_LIMIT`]).
+pub fn stk_top_sorted(
+    counts: &std::collections::HashMap<u32, u64>,
+    limit: usize,
+) -> Vec<(u32, u64)> {
+    let mut v: Vec<(u32, u64)> = counts.iter().map(|(&k, &c)| (k, c)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(limit);
+    v
+}
+
+/// Text hướng dẫn 1 dòng khi /stk đôi thiếu tag (router trả thẳng,
+/// không crash).
+pub fn stk_duo_usage_text() -> String {
+    "⚠️ /stk đôi cần tag 1 người: /stk đôi @tên (kèm số khung: /stk đôi 12 @tên).".to_string()
+}
+
+/// Caption kèm thẻ top khung (bắt đầu bằng @tag như bảng mục; JOHNTRAN
+/// dưới tag do listen.rs chèn khi gửi).
+pub fn stk_top_caption_text(tag: &str, total: u64, shown: usize) -> String {
+    if shown == 0 {
+        format!(
+            "{tag} 🏆 TOP KHUNG /stk — TUẦN NÀY 🏆\n\
+             ━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\
+             📊 Chưa có lượt dùng nào trong tuần này.\n\
+             👉 Gõ /stk dis <số> để ghép khung, /stk random thử vận may."
+        )
+    } else {
+        format!(
+            "{tag} 🏆 TOP KHUNG /stk — TUẦN NÀY 🏆\n\
+             ━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\
+             📊 Tổng {total} lượt ghép trong tuần · Top {shown} khung\n\
+             👉 Gõ /stk dis <số> để ghép khung, /stk random thử vận may."
+        )
+    }
+}
+
+/// Caption kèm thẻ trạng thái random màu (bắt đầu bằng @tag như bảng
+/// mục; JOHNTRAN dưới tag do listen.rs chèn khi gửi).
+pub fn stk_random_mau_status_caption_text(tag: &str, enabled: bool) -> String {
+    if enabled {
+        format!(
+            "{tag} 🎨 RANDOM MÀU: BẬT 🎨\n\
+             ━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\
+             ✅ Chế độ đổi màu khung ngẫu nhiên đang BẬT trong nhóm này.\n\
+             👉 /stk dis <số> và /stk random sẽ đổi màu khung ngẫu nhiên.\n\
+             🚫 Tắt: /stk random mau off (chỉ admin bot)."
+        )
+    } else {
+        format!(
+            "{tag} 🎨 RANDOM MÀU: TẮT 🎨\n\
+             ━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\
+             ⏸️ Chế độ đổi màu khung ngẫu nhiên đang TẮT trong nhóm này.\n\
+             👉 Khung giữ màu gốc như hiện tại.\n\
+             ✅ Bật: /stk random mau on (chỉ admin bot)."
+        )
+    }
+}
+
 /// Text hướng dẫn /stk (port `helpText`, cập nhật theo luồng mục mới;
 /// số khung/mục ĐỘNG theo catalog đã gộp).
 pub fn stk_help_text(prefix: &str) -> String {
@@ -1799,6 +2017,13 @@ pub fn stk_help_text(prefix: &str) -> String {
          Xem bảng mục: {prefix}stk\n\
          Xem chi tiết mục: {prefix}stk dis muc <1-{ncats}>\n\
          Xem khung Premium (miễn phí): {prefix}stk premium\n\
+         \n\
+         ✨ Lệnh mới:\n\
+         🎲 {prefix}stk random — ghép khung ngẫu nhiên\n\
+         🎨 {prefix}stk random mau — đổi màu khung ngẫu nhiên (bật/tắt: {prefix}stk random mau on|off)\n\
+         👥 {prefix}stk đôi @người — ghép 2 avatar vào 1 khung\n\
+         🏆 {prefix}stk top — khung dùng nhiều nhất tuần\n\
+         \n\
          Khung nhấp nháy (xuất GIF): {prefix}stk nhay <1-{total}>\n\
          1. Reply vào ảnh, sticker, GIF hoặc video.\n\
          2. Gõ: {prefix}stk dis <1-{total}> [@người]\n\
@@ -1818,6 +2043,11 @@ pub fn stk_help_text(prefix: &str) -> String {
 ///   (thẻ Canvas Aurora + text mẫu kèm @mention).
 /// - `dis muc <1-N> [trang]` → chi tiết mục (thẻ Canvas Aurora).
 /// - `premium [trang]` → chi tiết mục Premium (mục 11).
+/// - `random` → khung ngẫu nhiên (cả catalog).
+/// - `random mau` → thẻ trạng thái chế độ random màu (RECOLOR).
+/// - `random mau on|off` → bật/tắt random màu của nhóm.
+/// - `top` → thẻ top khung tuần này.
+/// - `đôi [@tên] [số]` → ghép avatar người gọi + người được tag.
 /// - Lỗi cú pháp → text "⚠️ ..." y hệt JS.
 /// - Khung hợp lệ → [`AutoStep::ProcessStk`] (router resolve media rồi
 ///   xử lý qua service Discord — xem mục 4 đầu file).
@@ -1830,6 +2060,23 @@ pub fn stk_plan(args: &[String], prefix: &str) -> AutoStep {
     }
     if let Some(err) = options.error {
         return AutoStep::Reply(format!("⚠️ {err}"));
+    }
+    if options.random {
+        if let Some(enabled) = options.random_mau_toggle {
+            return AutoStep::SetStkRandomMauEnabled { enabled };
+        }
+        if options.random_mau_status {
+            return AutoStep::SendStkRandomMauStatus;
+        }
+        return AutoStep::ProcessStkRandom;
+    }
+    if options.top {
+        return AutoStep::SendStkTop;
+    }
+    if options.duo {
+        return AutoStep::ProcessStkDuo {
+            decoration_id: options.duo_frame_id,
+        };
     }
     if let Some(category_id) = options.category_id {
         return AutoStep::SendStkCategoryDetail {
@@ -2854,6 +3101,11 @@ mod tests {
         assert!(t.contains("stk dis muc <1-11>"));
         assert!(t.contains("stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)"));
         assert!(t.contains("stk dis <số_khung> (Ví dụ: stk dis 1)"));
+        // Phần liệt kê lệnh mới (user chốt 11:39): 4 dòng, mỗi dòng 1 lệnh.
+        assert!(t.contains("/stk random — ghép khung ngẫu nhiên"));
+        assert!(t.contains("/stk random mau — đổi màu khung ngẫu nhiên (bật/tắt: /stk random mau on|off)"));
+        assert!(t.contains("/stk đôi @người — ghép 2 avatar vào 1 khung"));
+        assert!(t.contains("/stk top — khung dùng nhiều nhất tuần"));
         assert!(!t.contains("708") && !t.contains("1-36"));
     }
 
@@ -3172,6 +3424,91 @@ mod tests {
             AutoStep::Reply(t) => assert!(t.contains("Mục #12 không tồn tại")),
             _ => panic!("mong Reply lỗi mục, got {step:?}"),
         }
+    }
+
+    #[test]
+    fn stk_random_top_doi_plan() {
+        // `/stk random` trần → random cả catalog (luôn chạy, không bị
+        // công tắc random màu ảnh hưởng).
+        let step = stk_plan(&args(&["random"]), "/");
+        assert!(
+            matches!(step, AutoStep::ProcessStkRandom),
+            "got: {step:?}"
+        );
+        // `/stk random mau` (không on/off) → thẻ trạng thái, KHÔNG chạy
+        // random; gõ có dấu "màu" cũng nhận.
+        for w in ["mau", "màu", "MÀU"] {
+            let step = stk_plan(&args(&["random", w]), "/");
+            assert!(
+                matches!(step, AutoStep::SendStkRandomMauStatus),
+                "got: {step:?}"
+            );
+        }
+        // `/stk random mau on|off` → công tắc nhóm (router kiểm quyền
+        // admin bot).
+        let step = stk_plan(&args(&["random", "mau", "on"]), "/");
+        assert!(
+            matches!(step, AutoStep::SetStkRandomMauEnabled { enabled: true }),
+            "got: {step:?}"
+        );
+        let step = stk_plan(&args(&["random", "mau", "off"]), "/");
+        assert!(
+            matches!(step, AutoStep::SetStkRandomMauEnabled { enabled: false }),
+            "got: {step:?}"
+        );
+        // Random màu là RECOLOR, user KHÔNG nhập màu: gõ màu sau
+        // `random` là sai cú pháp.
+        let step = stk_plan(&args(&["random", "đỏ"]), "/");
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("Cú pháp: /stk random")),
+            _ => panic!("mong Reply lỗi cú pháp, got {step:?}"),
+        }
+        // `/stk top` → thẻ top tuần.
+        let step = stk_plan(&args(&["top"]), "/");
+        assert!(matches!(step, AutoStep::SendStkTop), "got: {step:?}");
+        // `/stk đôi` → duo, không số = random khung; có số = khung đó.
+        let step = stk_plan(&args(&["đôi"]), "/");
+        assert!(
+            matches!(step, AutoStep::ProcessStkDuo { decoration_id: None }),
+            "got: {step:?}"
+        );
+        let step = stk_plan(&args(&["doi", "12"]), "/");
+        assert!(
+            matches!(step, AutoStep::ProcessStkDuo { decoration_id: Some(12) }),
+            "got: {step:?}"
+        );
+        let step = stk_plan(&args(&["doi", "999"]), "/");
+        match step {
+            AutoStep::Reply(t) => assert!(t.contains("Khung #999 không tồn tại")),
+            _ => panic!("mong Reply lỗi khung, got {step:?}"),
+        }
+        // Caption trạng thái random màu: BẬT và TẮT.
+        assert!(stk_random_mau_status_caption_text("@A", true).contains("BẬT"));
+        assert!(stk_random_mau_status_caption_text("@A", false).contains("TẮT"));
+    }
+
+    #[test]
+    fn stk_tuan_va_top_dem() {
+        // Bucket tuần đổi đúng 00:00 thứ 2 (UTC): thứ 2 2026-11-30
+        // 00:00 và chủ nhật 2026-12-06 23:59 cùng bucket; thứ 2 sau +1.
+        let mon = 1_795_996_800u64; // Mon 2026-11-30 00:00 UTC
+        let sun = 1_796_601_540u64; // Sun 2026-12-06 23:59 UTC
+        let mon2 = 1_796_601_600u64; // Mon 2026-12-07 00:00 UTC
+        assert_eq!(stk_week_bucket(mon), stk_week_bucket(sun));
+        assert_eq!(stk_week_bucket(mon2), stk_week_bucket(mon) + 1);
+        // Đếm + reset sang tuần mới + sắp xếp (hòa thì id nhỏ trước).
+        let mut counts = std::collections::HashMap::new();
+        let mut week = 0u64;
+        stk_top_record(&mut counts, &mut week, mon, 12);
+        stk_top_record(&mut counts, &mut week, mon, 12);
+        stk_top_record(&mut counts, &mut week, mon, 3);
+        assert_eq!(stk_top_sorted(&counts, 10), vec![(12, 2), (3, 1)]);
+        stk_top_record(&mut counts, &mut week, mon2, 5);
+        assert_eq!(week, stk_week_bucket(mon2));
+        assert_eq!(stk_top_sorted(&counts, 10), vec![(5, 1)]);
+        // Caption top: rỗng và có số liệu.
+        assert!(stk_top_caption_text("@A", 0, 0).contains("Chưa có lượt dùng"));
+        assert!(stk_top_caption_text("@A", 14, 2).contains("Tổng 14 lượt"));
     }
 
     // ---------- autodown ----------

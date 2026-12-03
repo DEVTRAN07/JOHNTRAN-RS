@@ -30,6 +30,7 @@ use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::{self, FilterType};
 use image::{AnimationDecoder, Delay, DynamicImage, ImageReader, RgbaImage};
+use rand::Rng;
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
@@ -325,6 +326,119 @@ fn compose_frame(avatar: &RgbaImage, decor: &RgbaImage) -> RgbaImage {
     imageops::overlay(&mut canvas, avatar, OFFSET as i64, OFFSET as i64);
     imageops::overlay(&mut canvas, decor, 0, 0);
     canvas
+}
+
+/// Ghép 2 avatar thành 1 ảnh nguồn vuông 240x240 cho /stk đôi: nửa
+/// trái avatar A, nửa phải avatar B (mỗi nửa crop fill 120x240).
+/// Avatar lỗi/rỗng → nửa đó là màu xám placeholder (không fail lệnh
+/// — router báo rõ trong card khi avatar ai đó không lấy được).
+/// Trả PNG (không trong suốt) để `compose_sticker` xử lý như nguồn
+/// ảnh thường (circle_crop cắt tròn sau).
+pub fn compose_duo_source(a: &[u8], b: &[u8]) -> Vec<u8> {
+    use image::ImageEncoder;
+    let half_w = AVATAR_SIZE / 2;
+    let mut out = RgbaImage::new(AVATAR_SIZE, AVATAR_SIZE);
+    for (x0, bytes) in [(0u32, a), (half_w, b)] {
+        let img = decode_first_frame(bytes)
+            .map(|(img, _)| img)
+            .unwrap_or_else(|_| {
+                RgbaImage::from_pixel(1, 1, image::Rgba([0x88, 0x88, 0x88, 0xff]))
+            });
+        let half = DynamicImage::ImageRgba8(img)
+            .resize_to_fill(half_w, AVATAR_SIZE, FilterType::Lanczos3)
+            .to_rgba8();
+        imageops::overlay(&mut out, &half, x0 as i64, 0);
+    }
+    let mut buf = Vec::new();
+    let _ = image::codecs::png::PngEncoder::new(&mut buf).write_image(
+        out.as_raw(),
+        out.width(),
+        out.height(),
+        image::ExtendedColorType::Rgba8,
+    );
+    buf
+}
+
+/// Chọn 1 góc hue-shift ngẫu nhiên cho chế độ random màu: 60..=300
+/// độ — đủ xa màu gốc (không shift gần 0/360°) để màu ra khác rõ,
+/// vẫn giữ tông màu rực của khung.
+pub fn random_recolor_shift_degrees() -> f32 {
+    rand::thread_rng().gen_range(60.0..=300.0)
+}
+
+/// Đổi hue của từng pixel theo `degrees` (RGB→HSL→RGB, giữ nguyên
+/// alpha/trong suốt). Pixel xám (saturation ≈ 0: đen/trắng/xám) KHÔNG
+/// đổi màu theo hue-shift — đó là giới hạn của hue-shift, không phải
+/// bug: khung nào toàn xám thì recolor gần như không thấy đổi.
+pub fn hue_shift_image(img: &RgbaImage, degrees: f32) -> RgbaImage {
+    let shift = degrees.rem_euclid(360.0);
+    let mut out = RgbaImage::new(img.width(), img.height());
+    for (x, y, p) in img.enumerate_pixels() {
+        let (r, g, b, a) = (p[0], p[1], p[2], p[3]);
+        if a == 0 {
+            out.put_pixel(x, y, *p);
+            continue;
+        }
+        let (h, s, l) = rgb_to_hsl(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+        let (nr, ng, nb) = if s < 0.001 {
+            (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
+        } else {
+            hsl_to_rgb((h + shift).rem_euclid(360.0), s, l)
+        };
+        out.put_pixel(
+            x,
+            y,
+            image::Rgba([
+                (nr.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (ng.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (nb.clamp(0.0, 1.0) * 255.0).round() as u8,
+                a,
+            ]),
+        );
+    }
+    out
+}
+
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d.abs() < f32::EPSILON {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if max == r {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) * 60.0
+    } else if max == g {
+        ((b - r) / d + 2.0) * 60.0
+    } else {
+        ((r - g) / d + 4.0) * 60.0
+    };
+    (h, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    if s == 0.0 {
+        return (l, l, l);
+    }
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let h2 = h / 60.0;
+    let x = c * (1.0 - (h2 % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match h2 as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (r + m, g + m, b + m)
 }
 
 /// Đếm số frame thật của WebP động = số chunk ANMF trong bytes.
@@ -715,11 +829,15 @@ pub struct CompositedGif {
 /// 0.5s). Chạy trong `spawn_blocking` vì decode/resize/encode là CPU
 /// nặng. Trả (frame RGBA 288x288 đã ghép, duration từng frame ms) —
 /// dùng chung cho cả WebP (`compose_sticker`) lẫn GIF (`compose_gif`).
+/// `hue_shift_degrees`: chế độ random màu — Some(độ) thì hue-shift
+/// từng frame KHUNG (không đụng avatar, không đụng cache khung gốc);
+/// None = giữ màu gốc.
 fn compose_frames(
     source: &[u8],
     frame: &[u8],
     decor_id: u32,
     source_path: Option<&Path>,
+    hue_shift_degrees: Option<f32>,
 ) -> Result<(Vec<RgbaImage>, Vec<u32>), StickerCompositeError> {
     if source.is_empty() {
         return Err(StickerCompositeError::InvalidSource("ảnh gốc rỗng".to_string()));
@@ -731,7 +849,16 @@ fn compose_frames(
         return Err(StickerCompositeError::FrameTooLarge(frame.len()));
     }
     let decor = get_decor_frames(decor_id, frame)?;
-    let (decor_frames, durations) = (&decor.0, &decor.1);
+    // Recolor: shift trên BẢN COPY từng frame khung (cache gốc giữ
+    // nguyên để lần sau TẮT vẫn ra màu gốc); khung APNG động thì shift
+    // đủ mọi frame nên chuyển động giữ nguyên, chỉ màu đổi.
+    let shifted_frames: Option<Vec<RgbaImage>> = hue_shift_degrees
+        .map(|deg| decor.0.iter().map(|f| hue_shift_image(f, deg)).collect());
+    let decor_frames: &[RgbaImage] = match &shifted_frames {
+        Some(v) => v,
+        None => &decor.0,
+    };
+    let durations = &decor.1;
     // Video nguồn trích đúng số frame khung để chuyển động khớp 1:1
     // (tối đa 45); ít hơn thì avatar quay vòng như trước.
     let source_frames = decode_source(
@@ -798,7 +925,7 @@ pub fn compose_gif(
     decor_id: u32,
     source_path: Option<&Path>,
 ) -> Result<CompositedGif, StickerCompositeError> {
-    let (composed, durations) = compose_frames(source, frame, decor_id, source_path)?;
+    let (composed, durations) = compose_frames(source, frame, decor_id, source_path, None)?;
     let mut frames = composed;
     let mut durs = durations;
     loop {
@@ -844,8 +971,10 @@ pub fn compose_sticker(
     frame: &[u8],
     decor_id: u32,
     source_path: Option<&Path>,
+    hue_shift_degrees: Option<f32>,
 ) -> Result<CompositedSticker, StickerCompositeError> {
-    let (composed, durations) = compose_frames(source, frame, decor_id, source_path)?;
+    let (composed, durations) =
+        compose_frames(source, frame, decor_id, source_path, hue_shift_degrees)?;
     // Encode; vượt 480 KiB thì thử lại quality 30, rồi hạ nửa số
     // frame (nhân đôi duration) — vẫn quá thì báo lỗi rõ.
     let mut quality = WEBP_QUALITY;
@@ -1211,7 +1340,7 @@ mod tests {
         // thật (>1 frame ANMF), góc trong suốt (không nền trắng/đen).
         let source = png_bytes(&solid_rgba(400, 300, Rgba([220, 30, 30, 255])));
         let frame = apng_bytes(6, 50);
-        let out = compose_sticker(&source, &frame, 901, None).unwrap();
+        let out = compose_sticker(&source, &frame, 901, None, None).unwrap();
         assert!(out.animated, "output phải động (khung APNG)");
         assert!(out.frame_count > 1, "frame_count={}", out.frame_count);
         assert_eq!(count_webp_frames(&out.bytes), out.frame_count);
@@ -1241,7 +1370,7 @@ mod tests {
         // quanh mep canvas) — output phai giu nguyen cac pixel do.
         let source = png_bytes(&solid_rgba(400, 300, Rgba([220, 30, 30, 255])));
         let frame = apng_ring_bytes(6, 50);
-        let out = compose_sticker(&source, &frame, 906, None).unwrap();
+        let out = compose_sticker(&source, &frame, 906, None, None).unwrap();
         assert!(out.animated);
         let decoded = decode_frames(&out.bytes).unwrap();
         let first = &decoded[0].0;
@@ -1295,7 +1424,7 @@ mod tests {
             Rgba([0, 0, 0, 0]),
         ));
         assert!(matches!(
-            compose_sticker(&source, &blank, 907, None),
+            compose_sticker(&source, &blank, 907, None, None),
             Err(StickerCompositeError::InvalidFrame(_))
         ));
     }
@@ -1307,7 +1436,7 @@ mod tests {
         // → 6 frame động.
         let source = gif_bytes(3);
         let frame = apng_bytes(6, 50);
-        let out = compose_sticker(&source, &frame, 902, None).unwrap();
+        let out = compose_sticker(&source, &frame, 902, None, None).unwrap();
         assert!(out.animated);
         assert_eq!(out.frame_count, 6);
         assert_eq!(count_webp_frames(&out.bytes), 6);
@@ -1413,7 +1542,7 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let frame = apng_ring_bytes(6, 50);
         let start = std::time::Instant::now();
-        let out = compose_sticker(&bytes, &frame, 910, Some(&path)).unwrap();
+        let out = compose_sticker(&bytes, &frame, 910, Some(&path), None).unwrap();
         let elapsed = start.elapsed();
         eprintln!(
             "[stk-vid-test] compose video 12f + decor 6f: {elapsed:?}, frames={}, size={}B",
@@ -1454,7 +1583,7 @@ mod tests {
         let bad = dir.join("bad.mp4");
         std::fs::write(&bad, vec![0xABu8; 500]).unwrap();
         let frame = apng_bytes(3, 50);
-        let out = compose_sticker(&[0xABu8; 500], &frame, 911, Some(&bad));
+        let out = compose_sticker(&[0xABu8; 500], &frame, 911, Some(&bad), None);
         assert!(
             matches!(out, Err(StickerCompositeError::Ffmpeg(_))),
             "video rác phải lỗi Ffmpeg, có {out:?}"
@@ -1477,7 +1606,7 @@ mod tests {
             }
         }
         let frame = png_bytes(&decor_img);
-        let out = compose_sticker(&source, &frame, 903, None).unwrap();
+        let out = compose_sticker(&source, &frame, 903, None, None).unwrap();
         assert!(!out.animated);
         assert_eq!(out.frame_count, 1);
         let decoded = decode_frames(&out.bytes).unwrap();
@@ -1549,7 +1678,7 @@ mod tests {
         // pipeline): khung APNG 6 frame → cả 2 đều 6 frame.
         let source = png_bytes(&solid_rgba(400, 300, Rgba([220, 30, 30, 255])));
         let frame = apng_bytes(6, 50);
-        let webp = compose_sticker(&source, &frame, 915, None).unwrap();
+        let webp = compose_sticker(&source, &frame, 915, None, None).unwrap();
         let gif = compose_gif(&source, &frame, 915, None).unwrap();
         assert_eq!(webp.frame_count, gif.frame_count);
     }
@@ -1558,20 +1687,20 @@ mod tests {
     fn invalid_inputs_return_clear_errors() {
         let good = png_bytes(&solid_rgba(64, 64, Rgba([1, 1, 1, 255])));
         assert!(matches!(
-            compose_sticker(&[], &good, 904, None),
+            compose_sticker(&[], &good, 904, None, None),
             Err(StickerCompositeError::InvalidSource(_))
         ));
         assert!(matches!(
-            compose_sticker(&good, &[], 904, None),
+            compose_sticker(&good, &[], 904, None, None),
             Err(StickerCompositeError::InvalidFrame(_))
         ));
         assert!(matches!(
-            compose_sticker(&good, &[0u8; 5], 904, None),
+            compose_sticker(&good, &[0u8; 5], 904, None, None),
             Err(StickerCompositeError::InvalidFrame(_))
         ));
         let huge = vec![0u8; MAX_FRAME_BYTES + 1];
         assert!(matches!(
-            compose_sticker(&good, &huge, 904, None),
+            compose_sticker(&good, &huge, 904, None, None),
             Err(StickerCompositeError::FrameTooLarge(_))
         ));
     }
@@ -1609,6 +1738,79 @@ mod tests {
         assert_eq!(d2[0].0.dimensions(), (100, 80));
         assert!(first_frame_png(&[0u8; 5]).is_err());
         assert!(first_frame_png(&[]).is_err());
+    }
+
+    #[test]
+    fn hue_shift_doi_mau_giu_alpha_va_xam_khong_doi() {
+        // Đỏ (255,0,0) shift 120° → xanh lá; shift 0° → y hệt;
+        // pixel xám + pixel trong suốt không đổi.
+        let mut img = RgbaImage::new(3, 1);
+        img.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        img.put_pixel(1, 0, Rgba([128, 128, 128, 255]));
+        img.put_pixel(2, 0, Rgba([10, 20, 30, 0]));
+        let shifted = hue_shift_image(&img, 120.0);
+        let p0 = shifted.get_pixel(0, 0).0;
+        assert!(
+            p0[1] > 200 && p0[0] < 55 && p0[2] < 55,
+            "đỏ +120° phải thành xanh lá, got {p0:?}"
+        );
+        assert_eq!(shifted.get_pixel(1, 0).0, [128, 128, 128, 255]);
+        assert_eq!(shifted.get_pixel(2, 0).0, [10, 20, 30, 0]);
+        let same = hue_shift_image(&img, 0.0);
+        assert_eq!(same.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        // Góc random nằm trong [60, 300] — đủ xa màu gốc.
+        for _ in 0..50 {
+            let d = random_recolor_shift_degrees();
+            assert!((60.0..=300.0).contains(&d), "góc {d} ngoài [60,300]");
+        }
+    }
+
+    #[test]
+    fn compose_duo_source_ghep_2_avatar_nua_trai_phai() {
+        let a = png_bytes(&solid_rgba(100, 100, Rgba([220, 30, 30, 255])));
+        let b = png_bytes(&solid_rgba(100, 100, Rgba([30, 30, 220, 255])));
+        let duo = compose_duo_source(&a, &b);
+        let (img, _) = decode_first_frame(&duo).unwrap();
+        assert_eq!(img.dimensions(), (240, 240));
+        // Nửa trái đỏ, nửa phải xanh (điểm giữa mỗi nửa, tránh biên).
+        let left = img.get_pixel(60, 120).0;
+        let right = img.get_pixel(180, 120).0;
+        assert!(left[0] > 150 && left[2] < 100, "nửa trái phải đỏ, got {left:?}");
+        assert!(
+            right[2] > 150 && right[0] < 100,
+            "nửa phải phải xanh, got {right:?}"
+        );
+        // Avatar lỗi → nửa xám, không fail, vẫn 240x240.
+        let duo2 = compose_duo_source(&[], &b);
+        let (img2, _) = decode_first_frame(&duo2).unwrap();
+        assert_eq!(img2.dimensions(), (240, 240));
+        assert_eq!(img2.get_pixel(60, 120).0, [0x88, 0x88, 0x88, 255]);
+    }
+
+    #[test]
+    fn compose_sticker_recolor_doi_mau_khung_giu_so_frame() {
+        // Khung APNG (frame đầu xanh dương 0,120,200) + nguồn tĩnh:
+        // recolor 120° → điểm giữa khung thành đỏ-tím (~200,0,120),
+        // số frame + kích thước giữ nguyên, bytes khác hẳn.
+        let source = png_bytes(&solid_rgba(400, 300, Rgba([30, 30, 220, 255])));
+        let frame = apng_bytes(6, 50);
+        let plain = compose_sticker(&source, &frame, 901, None, None).unwrap();
+        let recolored = compose_sticker(&source, &frame, 901, None, Some(120.0)).unwrap();
+        assert_ne!(plain.bytes, recolored.bytes, "recolor phải đổi bytes output");
+        assert_eq!(recolored.frame_count, plain.frame_count);
+        assert_eq!((recolored.width, recolored.height), (288, 288));
+        let (img_plain, _) = decode_first_frame(&plain.bytes).unwrap();
+        let (img_re, _) = decode_first_frame(&recolored.bytes).unwrap();
+        let c0 = img_plain.get_pixel(144, 144).0;
+        let c1 = img_re.get_pixel(144, 144).0;
+        assert!(
+            c0[2] > 120 && c0[0] < 120,
+            "gốc giữa khung phải xanh dương, got {c0:?}"
+        );
+        assert!(
+            c1[0] > 120 && c1[2] > 60 && c1[1] < 120,
+            "recolor +120° giữa khung phải đỏ-tím, got {c1:?}"
+        );
     }
 
     // ---------- /stk nhay ----------
