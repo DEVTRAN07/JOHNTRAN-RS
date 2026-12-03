@@ -209,7 +209,34 @@ fn clear_caches_for_test() {
     }
 }
 
+/// Id SoundCloud đã cấu hình qua Config (`[music] soundcloud_client_id`
+/// trong config.toml, hoặc `SOUNDCLOUD_CLIENT_ID` trong .env / env —
+/// router đăng ký ở `Router::new`): thắng discovery, khỏi quét trang chủ.
+/// Tách khỏi `CACHED_CLIENT_ID` (id discovery được, có thể hết hạn):
+/// id đã cấu hình không bao giờ bị `clear_cached_client_id` xóa.
+static CONFIGURED_CLIENT_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// Đăng ký id SoundCloud đã cấu hình (từ Config đã resolve xong).
+/// Chuỗi rỗng/trắng → bỏ qua, giữ hành vi tự discovery.
+pub fn set_configured_client_id(id: &str) {
+    let id = id.trim();
+    if id.is_empty() {
+        return;
+    }
+    let lock = CONFIGURED_CLIENT_ID.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(id.to_string());
+    }
+}
+
 fn configured_client_id() -> Option<String> {
+    if let Some(lock) = CONFIGURED_CLIENT_ID.get() {
+        if let Ok(g) = lock.lock() {
+            if let Some(v) = g.clone().filter(|v| !v.trim().is_empty()) {
+                return Some(v);
+            }
+        }
+    }
     for key in [
         "SOUNDCLOUD_CLIENT_ID",
         "MUSIC_SOUNDCLOUD_CLIENT_ID",
@@ -226,34 +253,72 @@ fn configured_client_id() -> Option<String> {
     None
 }
 
-fn extract_from_pos(text: &str, start: usize) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut i = start;
-    while i < bytes.len() {
-        // Bỏ qua ký tự không phải alphanum.
-        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
-            i += 1;
+/// Trích giá trị client_id CHẶT ngay sau 1 key (`client_id` / `clientId`):
+/// chỉ nhận literal nằm NGAY sau key — `client_id:"<32 ký tự alnum>"`,
+/// `client_id = '...'` — hoặc param URL không quote
+/// (`?client_id=<32 ký tự>&...`, đúng 32 ký tự rồi tới ký tự phân cách).
+/// KHÔNG quét xa: bản cũ lấy run 32 ký tự ĐẦU TIÊN sau key dù cách xa
+/// hàng nghìn ký tự nên gom toàn rác — tên hàm JS
+/// (`getCreatorSubscriptionIdentifier`), hash hex, chuỗi charset
+/// (`ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef`) — 14/15 candidate trả 401, còn
+/// id thật duy nhất (trong bundle chính ~3MB, hay quá timeout 5s) thì
+/// lúc có lúc không; warmup vẫn in "xong" vì cache phải rác đó.
+/// Đã kiểm chứng 2026-12-03 trên bundle thật: bản chặt chỉ ra đúng 1 id
+/// `7F6tGPFXuZvAMUI0hmrlsTnCBQ6JIDo6`, các bundle khác ra 0.
+fn extract_value_at(text: &str, key_end: usize) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = key_end;
+    // Khoảng trắng ngay sau key (vd `client_id : "..."`), tối đa 4 ký tự.
+    let mut skipped = 0;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') && skipped < 4 {
+        i += 1;
+        skipped += 1;
+    }
+    if i >= b.len() || (b[i] != b':' && b[i] != b'=') {
+        return None;
+    }
+    let sep = b[i];
+    i += 1;
+    skipped = 0;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') && skipped < 4 {
+        i += 1;
+        skipped += 1;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    // Sau `:` phải là literal có quote (vd `client_id:"..."`); giá trị
+    // không quote sau `:` chỉ là tên biến/hàm (`client_id:n(4)...`,
+    // `clientId:g`) — không phải id. Sau `=` mới chấp nhận cả dạng
+    // param URL không quote (`?client_id=<32 ký tự>&...`).
+    if sep == b':' && b[i] != b'"' && b[i] != b'\'' {
+        return None;
+    }
+    if b[i] == b'"' || b[i] == b'\'' {
+        let q = b[i];
+        let start = i + 1;
+        if start + 32 > b.len() || !text.is_char_boundary(start + 32) {
+            return None;
         }
-        let run_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-            i += 1;
+        let val = &text[start..start + 32];
+        if !val.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
         }
-        let run_len = i - run_start;
-        if run_len == 32 {
-            return Some(text[run_start..i].to_string());
+        if b[start + 32] != q {
+            return None;
         }
-        // Nếu run dài hơn 32 mà bắt đầu ngay sau client_id thì vẫn có thể là client_id
-        // bị dính thêm ký tự khác — chỉ lấy đúng 32 ký tự đầu khi run_len > 32
-        // và ký tự trước run là một trong = : " '.
-        if run_len > 32 && run_start > 0 {
-            let prev = bytes[run_start - 1] as char;
-            if prev == '=' || prev == ':' || prev == '"' || prev == '\'' {
-                return Some(text[run_start..run_start + 32].to_string());
-            }
+        return Some(val.to_string());
+    }
+    if b[i].is_ascii_alphanumeric() {
+        let start = i;
+        let mut end = i;
+        while end < b.len() && b[end].is_ascii_alphanumeric() {
+            end += 1;
         }
-        if run_len == 0 {
-            break;
+        if end - start == 32 {
+            return Some(text[start..end].to_string());
         }
+        return None;
     }
     None
 }
@@ -267,7 +332,7 @@ pub fn extract_all_client_ids(text: &str) -> Vec<String> {
         let mut search_from = 0;
         while let Some(pos) = text[search_from..].find(needle) {
             let abs = search_from + pos;
-            if let Some(id) = extract_from_pos(text, abs + needle.len()) {
+            if let Some(id) = extract_value_at(text, abs + needle.len()) {
                 if !out.contains(&id) {
                     out.push(id);
                 }
@@ -389,10 +454,13 @@ async fn discover_client_id_candidates(client: &reqwest::Client) -> Result<Vec<S
     }
 
     // Tải 15 bundle JS SONG SONG (JoinSet) thay vì nối tiếp: mỗi bundle
-    // timeout 5s nên bản nối tiếp cũ tốn tới ~10s+ ở lần search đầu
+    // timeout 10s nên bản nối tiếp cũ tốn tới ~10s+ ở lần search đầu
     // sau restart (log live 19:04: search 9993ms) — song song thì chỉ
-    // còn bằng bundle chậm nhất. Kết quả gom giống hệt bản nối tiếp
-    // (cùng tập URL, cùng thứ tự ưu tiên qua `candidates.contains`).
+    // còn bằng bundle chậm nhất. Bundle chính chứa client_id (~3MB)
+    // hay quá timeout 5s cũ trên mạng chậm nên nới lên 10s: mất bundle
+    // này là mất luôn id thật duy nhất (nguyên nhân 401 live 14:42).
+    // Kết quả gom giống hệt bản nối tiếp (cùng tập URL, cùng thứ tự ưu
+    // tiên qua `candidates.contains`).
     let script_urls = script_urls_from_html(&html);
     let mut fetch_set = tokio::task::JoinSet::new();
     for url in script_urls.iter().take(15) {
@@ -402,7 +470,7 @@ async fn discover_client_id_candidates(client: &reqwest::Client) -> Result<Vec<S
             let resp = client
                 .get(&url)
                 .header("User-Agent", UA)
-                .timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
                 .send()
                 .await
                 .ok()?;
@@ -462,10 +530,31 @@ async fn discover_client_id(client: &reqwest::Client) -> Result<String, MusicErr
 /// ở boot để search đầu chỉ còn 1 lần gọi API. Best-effort: lỗi/mất
 /// mạng thì thôi, search đầu sẽ tự discovery lại. Giới hạn 30s để
 /// task nền không treo mãi.
+/// Khác bản cũ: KIỂM CHỨNG id vừa lấy bằng 1 lần search thật (limit 1)
+/// rồi mới in "xong" — bản cũ chỉ discovery xong đã in "xong" dù id
+/// cache phải rác 401 (live 14:42: warmup xong nhưng search vẫn 401).
+/// Kiểm chứng lỗi thì xóa cache để search đầu discovery lại từ đầu.
 pub async fn warmup_client_id(client: &reqwest::Client) {
-    match tokio::time::timeout(Duration::from_secs(30), discover_client_id(client)).await {
-        Ok(Ok(_)) => println!("[scl] warmup client_id xong"),
-        _ => println!("[scl] warmup client_id chưa được (search đầu sẽ tự lấy)"),
+    let warmed = tokio::time::timeout(
+        Duration::from_secs(30),
+        async {
+            discover_client_id(client).await?;
+            api_get(
+                client,
+                "/search/tracks",
+                &[("q", "soundcloud".to_string()), ("limit", "1".to_string())],
+            )
+            .await?;
+            Ok::<(), MusicError>(())
+        },
+    )
+    .await;
+    match warmed {
+        Ok(Ok(_)) => println!("[scl] warmup client_id xong (đã kiểm chứng)"),
+        _ => {
+            clear_cached_client_id();
+            println!("[scl] warmup client_id chưa được (search đầu sẽ tự lấy)")
+        }
     }
 }
 
@@ -1158,6 +1247,92 @@ mod tests {
         match prev {
             Some(v) => set_cached_client_id(&v),
             None => clear_cached_client_id(),
+        }
+    }
+
+    /// Extractor CHẶT chỉ nhận literal ngay sau key — hồi quy lỗi 401
+    /// live 2026-12-03: bản cũ quét run 32 ký tự đầu tiên sau key dù
+    /// cách xa nên gom rác (tên hàm JS, hash hex, chuỗi charset).
+    #[test]
+    fn trich_client_id_chat_chi_nhan_literal_ngay_sau_key() {
+        // Literal thật: nhận (cả `:` / `=` / khoảng trắng / nháy đơn).
+        assert_eq!(
+            extract_client_id(r#"client_id:"7F6tGPFXuZvAMUI0hmrlsTnCBQ6JIDo6""#).as_deref(),
+            Some("7F6tGPFXuZvAMUI0hmrlsTnCBQ6JIDo6")
+        );
+        assert_eq!(
+            extract_client_id(r#"clientId = '7F6tGPFXuZvAMUI0hmrlsTnCBQ6JIDo6'"#).as_deref(),
+            Some("7F6tGPFXuZvAMUI0hmrlsTnCBQ6JIDo6")
+        );
+        // Param URL không quote: nhận khi đúng 32 ký tự + phân cách.
+        assert_eq!(
+            extract_client_id("https://api-v2.soundcloud.com/x?client_id=7F6tGPFXuZvAMUI0hmrlsTnCBQ6JIDo6&limit=2")
+                .as_deref(),
+            Some("7F6tGPFXuZvAMUI0hmrlsTnCBQ6JIDo6")
+        );
+        // Key khác trỏ tới hàm/biến, không phải literal → không nhận,
+        // và KHÔNG được quét xa lấy run 32 ký tự ở chỗ khác trong file.
+        assert_eq!(
+            extract_client_id(
+                r#"a={client_id:n(4).get("client_id")};function getCreatorSubscriptionIdentifier(){}"#
+            ),
+            None
+        );
+        assert_eq!(
+            extract_client_id(r#"var x={clientId:g,refreshToken:v}"#),
+            None
+        );
+        // Key Google/Apple có đuôi khác: giá trị chứa dấu chấm, không
+        // phải 32 alnum → không nhận (bản cũ quét xa lấy hash rác).
+        assert_eq!(
+            extract_client_id(
+                r#"google_client_id:"984739005367.apps.googleusercontent.com",apple_id_client_id:"com.soundcloud.services.siwa",x:"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef""#
+            ),
+            None
+        );
+        // Chuỗi charset 32 ký tự KHÔNG nằm sau key → không nhận.
+        assert_eq!(
+            extract_client_id(r#"var c="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef""#),
+            None
+        );
+        // Hash hex 32 ký tự sau key nhưng không quote/ngay sau → không nhận.
+        assert_eq!(
+            extract_client_id(r#"client_id: 1403ed11563185e9cff6cfeedf4f2ecf"#),
+            None
+        );
+    }
+
+    /// Hồi quy bằng đoạn bundle 55 thật (2026-12-03): trong cả đoạn chỉ
+    /// có đúng 1 id thật, extractor phải ra đúng nó và không thêm rác.
+    #[test]
+    fn trich_client_id_doan_bundle_55_that_chi_ra_1_id_dung() {
+        let js = r#"ps://web-errors.soundcloud.com",client_application_id:46941,client_id:"7F6tGPFXuZvAMUI0hmrlsTnCBQ6JIDo6",client_is_expiring:!1,force_sso_via_connect_session_cookie:!1,airbrake_project_id:"129825",fb_app_id:"19507961798",google_client_id:"984739005367.apps.googleusercontent.com",apple_id_client_id:"com.soundcloud.services.siwa",query:function(){return{client_id:r(4).get("client_id")}}}"#;
+        assert_eq!(
+            extract_all_client_ids(js),
+            vec!["7F6tGPFXuZvAMUI0hmrlsTnCBQ6JIDo6".to_string()]
+        );
+    }
+
+    /// Id đã cấu hình qua `set_configured_client_id` thắng env/discovery
+    /// (đường Config: config.toml `[music]` / SOUNDCLOUD_CLIENT_ID
+    /// trong .env). Khôi phục sau test để không ảnh hưởng test khác.
+    #[test]
+    fn id_da_cau_hinh_thang_env_va_discovery() {
+        let lock = CONFIGURED_CLIENT_ID.get_or_init(|| Mutex::new(None));
+        let prev = lock.lock().ok().and_then(|g| g.clone());
+        set_configured_client_id("  id-da-cau-hinh-0123456789abcdef  ");
+        assert_eq!(
+            configured_client_id().as_deref(),
+            Some("id-da-cau-hinh-0123456789abcdef")
+        );
+        // Chuỗi rỗng không ghi đè id đã đăng ký.
+        set_configured_client_id("   ");
+        assert_eq!(
+            configured_client_id().as_deref(),
+            Some("id-da-cau-hinh-0123456789abcdef")
+        );
+        if let Ok(mut g) = lock.lock() {
+            *g = prev;
         }
     }
 }

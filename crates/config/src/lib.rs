@@ -1385,6 +1385,16 @@ fn finish_load(mut cfg: Config, resolved: &std::path::Path) -> Config {
     if let Some(v) = env_or_dotenv("YOUTUBE_COOKIES", &dotenv) {
         cfg.media.youtube_cookies = v;
     }
+    // /scl: SOUNDCLOUD_CLIENT_ID (env thật trước, .env sau — như các
+    // cookie ở trên). Trước đây key này chỉ được crate music đọc bằng
+    // std::env::var nên đặt trong .env là chết, còn
+    // `[music] soundcloud_client_id` trong config.toml thì không ai
+    // đọc — giờ load() resolve cả hai vào đây, router đăng ký cho
+    // music ở Router::new. `MUSIC__SOUNDCLOUD_CLIENT_ID` (env/.env)
+    // vẫn thắng qua apply_env_overrides ở cuối hàm.
+    if let Some(v) = env_or_dotenv("SOUNDCLOUD_CLIENT_ID", &dotenv) {
+        cfg.music.soundcloud_client_id = v;
+    }
     // Key AI cho /ask (+ antinude dùng chung key OpenAI): env thật
     // trước rồi tới .env, theo chuỗi fallback từng provider (xem
     // openai_api_key/gemini_api_key). KHÔNG đọc key từ config.toml.
@@ -1937,6 +1947,36 @@ mod tests {
         assert_eq!(cfg.prefix, "/");
         assert_eq!(cfg.logging_level, "debug");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn soundcloud_client_id_doc_tu_dotenv_va_toml() {
+        // Hồi quy lỗi live 2026-12-03: SOUNDCLOUD_CLIENT_ID đặt trong
+        // .env không tới được crate music (chỉ std::env::var), còn
+        // [music] soundcloud_client_id trong config.toml thì không ai
+        // đọc — load() phải resolve cả hai vào cfg.music.
+        std::env::remove_var("SOUNDCLOUD_CLIENT_ID");
+        let dir = tempdir_path();
+        std::fs::write(
+            dir.join(".env"),
+            "SOUNDCLOUD_CLIENT_ID=id-trong-dotenv-0123456789abcdef\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("config.toml"), "[music]\nmax_results = 5\n").unwrap();
+        let cfg = load(dir.join("config.toml").to_str().unwrap());
+        assert_eq!(
+            cfg.music.soundcloud_client_id,
+            "id-trong-dotenv-0123456789abcdef"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        // Giá trị trong config.toml cũng phải vào cfg (không có .env).
+        let cfg = load_from_str_toml(
+            "[music]\nsoundcloud_client_id = \"id-trong-toml-0123456789abcdef\"\n",
+        );
+        assert_eq!(
+            cfg.music.soundcloud_client_id,
+            "id-trong-toml-0123456789abcdef"
+        );
     }
 
     #[test]

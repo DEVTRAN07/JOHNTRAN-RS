@@ -822,6 +822,17 @@ impl Router {
                 },
             ),
         ));
+        // /scl: id SoundCloud đã cấu hình ([music] soundcloud_client_id
+        // trong config.toml, hoặc SOUNDCLOUD_CLIENT_ID trong .env / env
+        // — config load đã resolve xong) đăng ký cho crate music TRƯỚC
+        // khi warmup/discovery chạy: id này thắng discovery, khỏi quét
+        // trang chủ. Trước đây không ai chuyền cfg này cho music nên cả
+        // config.toml lẫn .env đều chết, chỉ còn discovery (rác 401).
+        if !config.music.soundcloud_client_id.trim().is_empty() {
+            music::soundcloud::set_configured_client_id(
+                config.music.soundcloud_client_id.trim(),
+            );
+        }
         Self {
             config,
             thread_store,
