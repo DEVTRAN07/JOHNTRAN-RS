@@ -67,7 +67,7 @@ pub use ai_check::{
 pub use features::{feature, AntiFeature, FEATURES, ALL_KEYS};
 pub use handle::{
     apply_ai_verdict, apply_qr_verdict, apply_url_scan, format_undo_message,
-    format_vn_timestamp, plan_anti_event, AntiAction, AntiEventType, AntiFlags, AntiInput,
+    format_vn_timestamp, get_image_url, image_url_from_content, plan_anti_event, AntiAction, AntiEventType, AntiFlags, AntiInput,
     AntiOutcome, AntiRates, AntiSelfEcho, AntiState, IntentionalRecall, JoinNoticeData,
     MsgRef, NudeNoticeData, PendingAiCheck, PendingQrDecode, PendingUrlScan,
     PendingViolation, ReactionNoticeData, ViolationNoticeData, ANTI_JOIN_WINDOW_MS,

@@ -856,29 +856,101 @@ pub fn extract_plain_text(data: &Value) -> String {
 }
 
 /// URL của ảnh trong tin nhắn — port `getImageUrl`.
+/// Field bám bộ key URL ảnh của codebase (`parse_quote` trong commands):
+/// `photoUrl` (string hoặc OBJECT `{oriUrl, normalUrl, ...}`), `oriUrl`,
+/// `normalUrl`, `hdUrl`, `href`, `url`, `src`, `thumbUrl`/`thumb` (chỉ
+/// fallback — thumbnail mờ làm mất QR), `attach` (object hoặc chuỗi
+/// JSON), `attachments[]`. Trước đây chỉ đọc
+/// `href|url|imageUrl|image_url|src` nên ảnh nào URL nằm ở các field
+/// kia không bao giờ được anti_qr quét hay antinude kiểm duyệt — lặng
+/// lẽ Pass. `content` là chuỗi JSON thì parse thử (một số frame Zalo).
 pub fn get_image_url(data: &Value) -> Option<String> {
     let content = data.get("content")?;
-    if !content.is_object() {
-        return None;
+    let url = image_url_from_content(content)
+        .or_else(|| data.get("attach").and_then(image_url_from_value));
+    url
+}
+
+/// URL ảnh từ `content` của tin nhắn (object hoặc chuỗi JSON).
+pub fn image_url_from_content(content: &Value) -> Option<String> {
+    let owned;
+    let content = match content {
+        Value::Object(_) => content,
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(v) if v.is_object() => {
+                owned = v;
+                &owned
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    image_url_from_value(content)
+}
+
+/// URL ảnh từ một object/chuỗi JSON chứa các field URL ảnh Zalo.
+/// Đọc `attach` (object/chuỗi JSON) và `attachments[]` nữa.
+fn image_url_from_value(value: &Value) -> Option<String> {
+    let owned;
+    let value = match value {
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(v) if v.is_object() => {
+                owned = v;
+                &owned
+            }
+            _ => return None,
+        },
+        Value::Object(_) => value,
+        _ => return None,
+    };
+    if let Some(url) = pick_image_url(value) {
+        return Some(url);
     }
-    for field in ["href", "url", "imageUrl", "image_url", "src"] {
-        if let Some(url) = v_str(content, field) {
-            let lower = url.to_ascii_lowercase();
-            if lower.starts_with("http://") || lower.starts_with("https://") {
-                return Some(url.to_string());
+    if let Some(attach) = value.get("attach") {
+        if let Some(url) = image_url_from_value(attach) {
+            return Some(url);
+        }
+    }
+    if let Some(attachments) = value.get("attachments").and_then(|v| v.as_array()) {
+        for attachment in attachments {
+            if let Some(url) = image_url_from_value(attachment) {
+                return Some(url);
             }
         }
     }
-    if let Some(attachments) = content.get("attachments").and_then(|v| v.as_array()) {
-        for attachment in attachments {
-            for field in ["href", "url", "imageUrl"] {
-                if let Some(url) = v_str(attachment, field) {
-                    let lower = url.to_ascii_lowercase();
-                    if lower.starts_with("http://") || lower.starts_with("https://") {
-                        return Some(url.to_string());
-                    }
+    None
+}
+
+/// Quét các field URL ảnh trong 1 object — ORIGINAL trước: photoUrl →
+/// oriUrl → normalUrl → hdUrl → href → url/src → thumbUrl/thumb cuối
+/// cùng (chỉ fallback). Khác `parse_quote` (quote) ở chỗ `href` xếp
+/// TRƯỚC thumb: trong tin trực tiếp `href` là ảnh gốc còn `thumb*` chỉ
+/// là thumbnail — QR decode/AI nude cần ảnh gốc, thumbnail mờ có thể
+/// làm mất QR. `photoUrl` có thể là chuỗi hoặc object
+/// `{oriUrl, normalUrl, ...}`.
+fn pick_image_url(obj: &Value) -> Option<String> {
+    const FIELDS: [&str; 11] = [
+        "photoUrl", "imageUrl", "oriUrl", "normalUrl", "hdUrl", "href", "url", "src",
+        "image_url", "thumbUrl", "thumb",
+    ];
+    for field in FIELDS {
+        let Some(v) = obj.get(field) else {
+            continue;
+        };
+        match v {
+            Value::String(url) => {
+                let lower = url.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    return Some(url.to_string());
                 }
             }
+            Value::Object(_) => {
+                // vd `"photoUrl": {"normalUrl": "...", "oriUrl": "..."}`.
+                if let Some(url) = pick_image_url(v) {
+                    return Some(url);
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -1598,6 +1670,9 @@ pub fn render_nude_notice(
 #[derive(Debug, Clone)]
 pub struct JoinNoticeData {
     pub member_name: String,
+    /// Uid người vừa vào/ra — để thẻ vi phạm tag được người đó
+    /// (2026-12-03: mọi notice vi phạm đều tag + JOHNTRAN).
+    pub member_uid: String,
     pub warned_count: Option<u8>,
     pub should_kick: bool,
 }
@@ -1724,6 +1799,12 @@ struct Plan<'a> {
     badwords: &'a [String],
     now_ms: u64,
     state_changed: bool,
+    /// Lý do quét QR đã bỏ qua cho ảnh này (`qr-bot-chua-co-qtv` /
+    /// `qr-khong-co-url-anh`) — để pipeline trả Ignore có lý do rõ
+    /// thay vì `khong-vi-pham` chung chung (2026-12-03: user test
+    /// antiqr không thấy báo gì, log không phân biệt được "ảnh không
+    /// có QR" với "quét chưa từng chạy").
+    qr_skip: Option<&'static str>,
 }
 
 impl<'a> Plan<'a> {
@@ -1793,6 +1874,7 @@ impl<'a> Plan<'a> {
             badwords,
             now_ms,
             state_changed: false,
+            qr_skip: None,
         }
     }
 
@@ -2016,7 +2098,25 @@ impl<'a> Plan<'a> {
             NudeStage::NeedAi(p) => return AntiOutcome::NeedAiCheck(p),
             NudeStage::Stop => return self.ignore("bot-chua-co-qtv"),
         }
-        self.run_url_stage(false)
+        let outcome = self.run_url_stage(false);
+        match outcome {
+            // Ảnh đã qua hết pipeline mà không vi phạm: nếu quét QR đã
+            // bị bỏ qua thì trả đúng lý do đó để log chẩn đoán được.
+            AntiOutcome::Ignore {
+                reason,
+                state_changed,
+            } if reason == "khong-vi-pham" => match self.qr_skip {
+                Some(qr_reason) => AntiOutcome::Ignore {
+                    reason: qr_reason,
+                    state_changed,
+                },
+                None => AntiOutcome::Ignore {
+                    reason,
+                    state_changed,
+                },
+            },
+            other => other,
+        }
     }
 
     /// Tiếp tục pipeline sau khi biết ảnh KHÔNG chứa QR: từ payload lỗi.
@@ -2051,9 +2151,14 @@ impl<'a> Plan<'a> {
         // QR trong ảnh thường: chỉ giải mã khi bot có QTV (JS gate bằng
         // ensureBotKey); không có QTV thì coi như không có QR.
         let should_scan_qr = self.flags.anti_qr && kind == Some("photo") && !self.flags.anti_photo;
-        if should_scan_qr && !self.observe_only && self.bot_role.is_privileged() {
-            if let Some(url) = get_image_url(self.data) {
+        if should_scan_qr && !self.observe_only {
+            if !self.bot_role.is_privileged() {
+                // Ghi lý do để log phân biệt "chưa quét" với "ảnh sạch".
+                self.qr_skip = Some("qr-bot-chua-co-qtv");
+            } else if let Some(url) = get_image_url(self.data) {
                 return MediaStage::NeedQr(url);
+            } else {
+                self.qr_skip = Some("qr-khong-co-url-anh");
             }
         }
         let qr_blocked = self.flags.anti_qr && kind == Some("qr");
@@ -2312,6 +2417,7 @@ impl<'a> Plan<'a> {
                     thread_id: self.thread_id.clone(),
                     data: JoinNoticeData {
                         member_name: display,
+                        member_uid: uid.clone(),
                         warned_count: Some(next),
                         should_kick: false,
                     },
@@ -2331,11 +2437,12 @@ impl<'a> Plan<'a> {
                     thread_id: self.thread_id.clone(),
                     user_id: uid.clone(),
                 });
-                actions.push(AntiAction::ClearJoinRecord { user_id: uid });
+                actions.push(AntiAction::ClearJoinRecord { user_id: uid.clone() });
                 actions.push(AntiAction::SendJoinNotice {
                     thread_id: self.thread_id.clone(),
                     data: JoinNoticeData {
                         member_name: display,
+                        member_uid: uid.clone(),
                         warned_count: None,
                         should_kick: true,
                     },
@@ -2424,14 +2531,17 @@ impl<'a> Plan<'a> {
         let content = cached.get("content").cloned().unwrap_or(Value::Null);
         let mut actions: Vec<AntiAction> = Vec::new();
         match msg_type {
-            "chat.photo" => {
+            "chat.photo" | "chat.image" => {
                 let title = v_str(&content, "title").unwrap_or("");
                 let text = format_undo_message(&self.user_name, time_send, time_undo, title);
-                match v_str(&content, "href") {
-                    Some(href) => actions.push(AntiAction::SendRestorePhoto {
+                // URL ảnh Zalo không chỉ ở `href` (xem `get_image_url`):
+                // ảnh photoUrl/oriUrl/normalUrl/attach trước đây rơi về
+                // text-only, mất ảnh khôi phục.
+                match image_url_from_content(&content) {
+                    Some(url) => actions.push(AntiAction::SendRestorePhoto {
                         thread_id: self.thread_id.clone(),
                         text,
-                        image_url: href.to_string(),
+                        image_url: url,
                     }),
                     None => actions.push(AntiAction::SendRestoreText {
                         thread_id: self.thread_id.clone(),
@@ -3559,6 +3669,206 @@ mod tests {
         h.flags.anti_qr = true;
         let out = h.plan(AntiEventType::Message, &ev_photo());
         assert!(has_delete(actions_of(&out).expect("anti_photo chan thang, khong can giai ma QR")));
+    }
+
+    #[test]
+    fn get_image_url_doc_field_goc_va_chuoi_json() {
+        // Ảnh Zalo mang URL ở photoUrl/oriUrl/normalUrl (không phải
+        // href) vẫn phải tìm thấy để anti_qr/anti_nude quét được.
+        let d = json!({"msgType": "chat.photo", "content": {"title": "", "photoUrl": "https://example.com/ori.jpg", "thumb": "https://example.com/t.jpg"}});
+        assert_eq!(
+            get_image_url(&d).as_deref(),
+            Some("https://example.com/ori.jpg")
+        );
+        let d = json!({"msgType": "chat.photo", "content": {"title": "", "normalUrl": "https://example.com/n.jpg"}});
+        assert_eq!(get_image_url(&d).as_deref(), Some("https://example.com/n.jpg"));
+        // content là chuỗi JSON (dạng attachment Zalo hay trả).
+        let d = json!({"msgType": "chat.photo", "content": "{\"href\": \"https://example.com/s.jpg\", \"thumb\": \"https://example.com/t.jpg\"}"});
+        assert_eq!(get_image_url(&d).as_deref(), Some("https://example.com/s.jpg"));
+        // Không có URL nào → None như cũ.
+        let d = json!({"msgType": "chat.photo", "content": {"title": ""}});
+        assert_eq!(get_image_url(&d), None);
+        // href vẫn ưu tiên sau bản gốc: có cả oriUrl lẫn href → oriUrl.
+        let d = json!({"msgType": "chat.photo", "content": {"oriUrl": "https://example.com/o.jpg", "href": "https://example.com/h.jpg"}});
+        assert_eq!(get_image_url(&d).as_deref(), Some("https://example.com/o.jpg"));
+    }
+
+    #[test]
+    fn anti_qr_anh_khong_url_bao_ly_do_ro() {
+        // anti_qr BẬT, ảnh không có URL → Ignore phải mang lý do riêng
+        // (qr-khong-co-url-anh), không phải khong-vi-pham chung chung.
+        let mut h = Harness::new();
+        h.flags.anti_qr = true;
+        let event = json!({"threadId": "G1", "isSelf": false, "data": {"uidFrom": "U1", "dName": "An", "msgType": "chat.photo", "content": {"title": ""}, "cliMsgId": "c1", "msgId": "m1"}});
+        match h.plan(AntiEventType::Message, &event) {
+            AntiOutcome::Ignore { reason, .. } => {
+                assert_eq!(reason, "qr-khong-co-url-anh");
+            }
+            other => panic!("phai tra Ignore qr-khong-co-url-anh, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anti_qr_khong_qtv_bao_ly_do_ro() {
+        // anti_qr BẬT nhưng bot không có QTV → quét bị bỏ qua, lý do rõ.
+        let mut h = Harness::new();
+        h.flags.anti_qr = true;
+        h.bot_role = BotRole::Member;
+        match h.plan(AntiEventType::Message, &ev_photo()) {
+            AntiOutcome::Ignore { reason, .. } => {
+                assert_eq!(reason, "qr-bot-chua-co-qtv");
+            }
+            other => panic!("phai tra Ignore qr-bot-chua-co-qtv, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anti_qr_anh_field_oriurl_van_quet() {
+        // Ảnh chỉ có oriUrl (không href) vẫn phải ra NeedQrDecode.
+        let mut h = Harness::new();
+        h.flags.anti_qr = true;
+        let event = json!({"threadId": "G1", "isSelf": false, "data": {"uidFrom": "U1", "dName": "An", "msgType": "chat.photo", "content": {"title": "", "oriUrl": "https://example.com/o.jpg"}, "cliMsgId": "c1", "msgId": "m1"}});
+        match h.plan(AntiEventType::Message, &event) {
+            AntiOutcome::NeedQrDecode(p) => {
+                assert_eq!(p.image_url, "https://example.com/o.jpg");
+            }
+            other => panic!("phai tra NeedQrDecode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn get_image_url_doc_du_dang_url_anh() {
+        // href cũ vẫn đọc được.
+        let data = json!({"content": {"title": "", "href": "https://example.com/a.jpg"}});
+        assert_eq!(
+            get_image_url(&data).as_deref(),
+            Some("https://example.com/a.jpg")
+        );
+        // photoUrl dạng chuỗi (không có href).
+        let data = json!({"content": {"photoUrl": "https://example.com/p.jpg"}});
+        assert_eq!(
+            get_image_url(&data).as_deref(),
+            Some("https://example.com/p.jpg")
+        );
+        // photoUrl dạng object {oriUrl, normalUrl} → lấy oriUrl (gốc).
+        let data = json!({"content": {"photoUrl": {"normalUrl": "https://example.com/n.jpg", "oriUrl": "https://example.com/o.jpg"}}});
+        assert_eq!(
+            get_image_url(&data).as_deref(),
+            Some("https://example.com/o.jpg")
+        );
+        // oriUrl / normalUrl / thumbUrl trực tiếp.
+        let data = json!({"content": {"oriUrl": "https://example.com/o.jpg"}});
+        assert_eq!(
+            get_image_url(&data).as_deref(),
+            Some("https://example.com/o.jpg")
+        );
+        // attach là chuỗi JSON chứa photoUrl.
+        let data = json!({"content": {"attach": "{\"photoUrl\": \"https://example.com/a.jpg\", \"thumbUrl\": \"https://example.com/t.jpg\"}"}});
+        assert_eq!(
+            get_image_url(&data).as_deref(),
+            Some("https://example.com/a.jpg")
+        );
+        // attachments[] có href.
+        let data =
+            json!({"content": {"attachments": [{"href": "https://example.com/att.jpg"}]}});
+        assert_eq!(
+            get_image_url(&data).as_deref(),
+            Some("https://example.com/att.jpg")
+        );
+        // content là chuỗi JSON.
+        let data = json!({"content": "{\"href\": \"https://example.com/s.jpg\"}"});
+        assert_eq!(
+            get_image_url(&data).as_deref(),
+            Some("https://example.com/s.jpg")
+        );
+        // Không có URL nào → None (không panic, pipeline đi tiếp).
+        let data = json!({"content": {"title": "chi co chu"}});
+        assert_eq!(get_image_url(&data), None);
+        let data = json!({"content": "chi la text"});
+        assert_eq!(get_image_url(&data), None);
+    }
+
+    #[test]
+    fn anti_qr_anh_photourl_cung_can_giai_ma() {
+        let mut h = Harness::new();
+        h.flags.anti_qr = true;
+        let event = ev_kind(
+            "chat.photo",
+            json!({"title": "", "photoUrl": "https://example.com/qr.jpg"}),
+        );
+        match h.plan(AntiEventType::Message, &event) {
+            AntiOutcome::NeedQrDecode(p) => {
+                assert_eq!(p.image_url, "https://example.com/qr.jpg");
+            }
+            other => panic!("anh photoUrl phai tra NeedQrDecode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anti_qr_anh_attach_chuoi_json_cung_can_giai_ma() {
+        let mut h = Harness::new();
+        h.flags.anti_qr = true;
+        let event = ev_kind(
+            "chat.photo",
+            json!({"title": "", "attach": "{\"oriUrl\": \"https://example.com/qr2.jpg\"}"}),
+        );
+        match h.plan(AntiEventType::Message, &event) {
+            AntiOutcome::NeedQrDecode(p) => {
+                assert_eq!(p.image_url, "https://example.com/qr2.jpg");
+            }
+            other => panic!("anh attach JSON phai tra NeedQrDecode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anti_nude_anh_photourl_object_can_ai() {
+        let mut h = Harness::new();
+        h.flags.anti_nude = true;
+        let event = ev_kind(
+            "chat.photo",
+            json!({"title": "", "photoUrl": {"normalUrl": "https://example.com/n.jpg"}}),
+        );
+        match h.plan(AntiEventType::Message, &event) {
+            AntiOutcome::NeedAiCheck(p) => {
+                assert_eq!(p.image_url, "https://example.com/n.jpg");
+            }
+            other => panic!("anh photoUrl object phai tra NeedAiCheck, got {other:?}"),
+        }
+    }
+
+    // -- undo ảnh: chat.image + photoUrl -------------------------------------
+
+    #[test]
+    fn undo_anh_chat_image_photourl_khoi_phuc_anh() {
+        let mut h = Harness::new();
+        h.flags.anti_undo = true;
+        let cached = json!({"threadId": "G1", "uidFrom": "U1", "dName": "An", "msgType": "chat.image", "content": {"title": "", "photoUrl": "https://example.com/pic.jpg"}, "timestamp": 1700000000000i64});
+        let out = h.plan_cached(AntiEventType::Undo, &ev_undo(), Some(&cached));
+        let actions = actions_of(&out).expect("undo anh chat.image phai khoi phuc");
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                AntiAction::SendRestorePhoto { image_url, .. } if image_url == "https://example.com/pic.jpg"
+            )),
+            "phai co SendRestorePhoto dung URL photoUrl, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn join_notice_co_member_uid_de_tag() {
+        let mut h = Harness::new();
+        h.flags.anti_join = true;
+        let _ = h.plan(AntiEventType::GroupJoin, &ev_join("U9"));
+        h.now_ms += 60_000;
+        let out = h.plan(AntiEventType::GroupJoin, &ev_join("U9"));
+        let actions = actions_of(&out).expect("vao lai phai canh cao");
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                AntiAction::SendJoinNotice { data, .. } if data.member_uid == "U9" && data.member_name == "Moi"
+            )),
+            "join notice phai mang member_uid de tag, got {actions:?}"
+        );
     }
 
     // -- nude AI ---------------------------------------------------------------

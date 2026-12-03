@@ -446,34 +446,6 @@ fn tag_caller_reply(reply: Reply, uid_from: &str, display_name: &str) -> Reply {
                 merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
             Reply::AttachmentWithMentions { text, file, mentions }
         }
-        Reply::AttachmentWithFollowupText {
-            text,
-            file,
-            mentions,
-            followup,
-            followup_mentions,
-        } => {
-            // Caption card tag như Attachment; tin link đã có sẵn dòng
-            // "@Tên\nJOHNTRAN" nên merge_caller chỉ gắn mention thật
-            // (không prepend thêm tag mới).
-            let (text, mentions) =
-                merge_caller(text, mentions, &tag, tag_len, caller.clone(), uid_from);
-            let (followup, followup_mentions) = merge_caller(
-                followup,
-                followup_mentions,
-                &tag,
-                tag_len,
-                caller,
-                uid_from,
-            );
-            Reply::AttachmentWithFollowupText {
-                text,
-                file,
-                mentions,
-                followup,
-                followup_mentions,
-            }
-        }
         Reply::AttachmentRecall { text, file, recall_secs } => {
             // tb 1 của /style: thẻ tự hủy — tag như Attachment, giữ số
             // giây để listen.rs hẹn thu hồi sau khi gửi.
@@ -875,8 +847,7 @@ fn reply_kind(reply: &Reply) -> &'static str {
         | Reply::AttachmentWithMentions { .. }
         | Reply::Attachments { .. }
         | Reply::AttachmentRecall { .. }
-        | Reply::AttachmentWithMentionsRecall { .. }
-        | Reply::AttachmentWithFollowupText { .. } => "card",
+        | Reply::AttachmentWithMentionsRecall { .. } => "card",
         Reply::Voice { .. } => "voice",
         Reply::Text(_)
         | Reply::TextWithMentions { .. }
@@ -939,22 +910,6 @@ async fn send_reply(
         Reply::TextWithMentions { text, mentions } => Reply::StyledText { text, mentions },
         other => other,
     };
-    // Entry card game + tin link riêng (§2c): tách followup ra trước
-    // để match gửi bên dưới dùng lại arm AttachmentWithMentions;
-    // tin link gửi SAU khi card đã gửi xong (xem cuối hàm).
-    let (reply, followup) = match reply {
-        Reply::AttachmentWithFollowupText {
-            text,
-            file,
-            mentions,
-            followup,
-            followup_mentions,
-        } => (
-            Reply::AttachmentWithMentions { text, file, mentions },
-            Some((followup, followup_mentions)),
-        ),
-        other => (other, None),
-    };
     // Context chi tiết cho log latency + [send-attach]: tên người gửi đã
     // có trong job, tên nhóm resolve cache-only (anti đã seed từ tin nhắn
     // — xem `seed_group_info` trong `enforce_anti`). Miss → fallback ID số.
@@ -978,7 +933,6 @@ async fn send_reply(
             | Reply::Attachments { .. }
             | Reply::AttachmentRecall { .. }
             | Reply::AttachmentWithMentionsRecall { .. }
-            | Reply::AttachmentWithFollowupText { .. }
             | Reply::Voice { .. }
     );
     let log_content = commands::syscmds::log_snippet(&job.text_trim);
@@ -1185,41 +1139,7 @@ async fn send_reply(
             send_upload_ms = upload_ms;
             (ok, None, text_ms)
         }
-        // Không tới được: followup đã tách ra trước match (xem đầu hàm).
-        Reply::AttachmentWithFollowupText { .. } => {
-            unreachable!("followup da tach ra truoc match")
-        }
     };
-    // Tin link riêng (§2c): chỉ gửi khi card đã gửi xong (card trước,
-    // link sau). Lỗi/timeout thì log, không làm hỏng kết quả card.
-    if let Some((followup, followup_mentions)) = followup {
-        if send_ok {
-            let r = tokio::time::timeout(
-                Duration::from_secs(30),
-                api_timed(
-                    "sendMessageWithMentions",
-                    bot.send_message_with_mentions_track(
-                        &job.thread_id,
-                        &followup,
-                        &followup_mentions,
-                        job.is_group,
-                    ),
-                ),
-            )
-            .await;
-            match r {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    println!("[send] gui tin link game loi: {e}");
-                    panel.note_send_error();
-                }
-                Err(_) => {
-                    println!("[send] gui tin link game loi: qua 30 giay");
-                    panel.note_send_error();
-                }
-            }
-        }
-    }
     // Tách latency thành 3 phần để lần sau soi được đúng khâu chậm:
     // queue_ms (chờ hàng đợi worker nhóm) + handle_ms (chạy lệnh, đã có
     // log [slow] riêng của router) + send_ms (gửi qua API Zalo).
@@ -3688,6 +3608,136 @@ enum CollectedNotice {
     Reaction(anti::handle::ReactionNoticeData),
 }
 
+/// Spec thẻ Canvas cho 1 notice Anti — thuần, test được (cùng shape với
+/// `send_anti_notice` của router: card Aurora, chip ANTI, footer JOHNTRAN).
+fn anti_notice_card_spec(
+    title: &str,
+    subtitle: &str,
+    chip: &str,
+    member_line: &str,
+    status_line: &str,
+) -> Value {
+    serde_json::json!({
+        "type": "card",
+        "title": title,
+        "subtitle": subtitle,
+        "theme": "Aurora Cyber",
+        "brand": "JOHNTRAN",
+        "chip": chip,
+        "rows": [{
+            "label": "THÀNH VIÊN VI PHẠM",
+            "lines": [member_line, status_line]
+        }],
+        "footer": "JOHNTRAN • GROUP SECURITY"
+    })
+}
+
+/// Dòng trạng thái cảnh cáo/kick trên thẻ notice — thuần, test được.
+fn anti_warning_status(
+    warned_count: Option<u8>,
+    should_kick: bool,
+    kick: &KickReport,
+    bot_authored: bool,
+) -> String {
+    if bot_authored {
+        return "Tin do bot gửi — chỉ thu hồi, không cảnh cáo.".to_string();
+    }
+    if should_kick {
+        if kick.attempted && !kick.succeeded {
+            return "Đã đủ 3 lần cảnh cáo — kick chưa thành công, sẽ thử lại lần sau."
+                .to_string();
+        }
+        return "Đã đủ 3 lần cảnh cáo — đã kick khỏi nhóm.".to_string();
+    }
+    match warned_count {
+        Some(n) => format!("Cảnh cáo lần {n}/3 — tái phạm lần 4 sẽ bị kick."),
+        None => "Đã xử lý vi phạm.".to_string(),
+    }
+}
+
+/// Gửi 1 notice Anti bằng thẻ Canvas Aurora + caption tag thật
+/// (`@Tên\nJOHNTRAN\n<nội dung>` qua `tag_caller_reply`, cùng luật tag
+/// như mọi reply lệnh — trước đây notice vi phạm chỉ là text thuần, trái
+/// luật bot thuần card Canvas). Trả `true` khi thẻ đã gửi; `false` khi
+/// vẽ/ghi/gửi lỗi để caller rơi về text cũ (không bao giờ mất notice
+/// vì Canvas lỗi). `caption_text` là text notice đầy đủ; `member_uid`
+/// rỗng thì gửi card không tag (như text cũ).
+async fn send_anti_notice_card(
+    rt: &AntiRuntime,
+    bot: &ZaloBot,
+    thread_id: &str,
+    title: &str,
+    subtitle: &str,
+    chip: &str,
+    member_name: &str,
+    member_uid: &str,
+    status_line: &str,
+    caption_text: &str,
+    now_ms: u64,
+) -> bool {
+    let spec = anti_notice_card_spec(title, subtitle, chip, member_name, status_line);
+    let jpg = match canvas::render_jpeg(&spec) {
+        Ok(jpg) => jpg,
+        Err(e) => {
+            println!("[anti] vẽ thẻ notice lỗi: {e}");
+            return false;
+        }
+    };
+    let path = std::env::temp_dir().join(format!(
+        "anti-notice-{thread_id}-{}.jpg",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    if let Err(e) = std::fs::write(&path, &jpg) {
+        println!("[anti] ghi thẻ notice lỗi: {e}");
+        return false;
+    }
+    // Caption qua tag_caller_reply để có `@Tên\nJOHNTRAN\n...` + mention
+    // thật như mọi reply lệnh; uid rỗng thì giữ caption gốc, không tag.
+    let (caption, mentions) = if member_uid.is_empty() {
+        (caption_text.to_string(), Vec::new())
+    } else {
+        match tag_caller_reply(
+            Reply::Attachment {
+                text: caption_text.to_string(),
+                file: path.clone(),
+            },
+            member_uid,
+            member_name,
+        ) {
+            Reply::Attachment { text, .. } => (text, Vec::new()),
+            Reply::AttachmentWithMentions {
+                text, mentions, ..
+            } => (text, mentions),
+            _ => (caption_text.to_string(), Vec::new()),
+        }
+    };
+    let sent = bot
+        .send_attachment_with_caption(
+            thread_id,
+            &path.to_string_lossy(),
+            &caption,
+            &mentions,
+            true,
+        )
+        .await
+        .is_ok();
+    // JS xóa ảnh Canvas sau 60s.
+    let cleanup_path = path.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(60));
+        let _ = std::fs::remove_file(&cleanup_path);
+    });
+    if sent {
+        remember_echo(rt, thread_id, &caption, now_ms).await;
+    } else {
+        println!("[anti] gửi thẻ notice lỗi");
+    }
+    sent
+}
+
 /// Thi hành các [`anti::AntiAction`] theo đúng thứ tự pipeline trả về:
 /// xóa/kick trước (gom report), áp dụng bước dọn state chỉ khi kick ngay
 /// trước đó thành công, rồi mới lưu state + render/gửi notice (notice cần
@@ -3977,6 +4027,31 @@ async fn execute_anti_actions(
             CollectedNotice::Violation(mut data) => {
                 data.persist_error = persist_error.clone();
                 let (text, mentions) = render_violation_notice(&data, &delete, &kick);
+                let chip = if data.should_kick {
+                    "ANTI / KICK"
+                } else {
+                    "ANTI / CẢNH CÁO"
+                };
+                let status =
+                    anti_warning_status(data.warned_count, data.should_kick, &kick, data.bot_authored);
+                // Thẻ Canvas trước, text cũ làm fallback (không mất notice).
+                let sent_card = send_anti_notice_card(
+                    rt,
+                    bot,
+                    thread_id,
+                    "CẢNH BÁO ANTI",
+                    &data.reason,
+                    chip,
+                    &data.member_name,
+                    &data.member_uid,
+                    &status,
+                    &text,
+                    now_ms,
+                )
+                .await;
+                if sent_card {
+                    continue;
+                }
                 if let Err(e) = bot
                     .send_message_with_mentions(
                         thread_id,
@@ -3995,6 +4070,34 @@ async fn execute_anti_actions(
                 data.persist_error = persist_error.clone();
                 data.cleanup_error = persist_error.clone();
                 let (text, mentions) = render_nude_notice(&data, &delete, &kick);
+                let chip = if data.should_kick {
+                    "ANTI / KICK"
+                } else {
+                    "ANTI / CẢNH CÁO"
+                };
+                let subtitle = format!(
+                    "AI phát hiện ảnh vi phạm (điểm sexual {}%).",
+                    data.score_pct
+                );
+                let status =
+                    anti_warning_status(data.warned_count, data.should_kick, &kick, data.bot_authored);
+                let sent_card = send_anti_notice_card(
+                    rt,
+                    bot,
+                    thread_id,
+                    "CẢNH BÁO ANTI",
+                    &subtitle,
+                    chip,
+                    &data.member_name,
+                    &data.member_uid,
+                    &status,
+                    &text,
+                    now_ms,
+                )
+                .await;
+                if sent_card {
+                    continue;
+                }
                 if let Err(e) = bot
                     .send_message_with_mentions(
                         thread_id,
@@ -4010,11 +4113,36 @@ async fn execute_anti_actions(
                 }
             }
             CollectedNotice::Join(data) => {
-                // render_join_notice trả String thuần, không kèm mentions
-                // (JoinNoticeData không có member_uid để @mention) — khác
-                // các notice còn lại nên đừng destructure tuple ở đây.
                 let text = render_join_notice(&data, &kick);
                 if text.is_empty() {
+                    continue;
+                }
+                let chip = if data.should_kick {
+                    "ANTI / KICK"
+                } else {
+                    "ANTI / CẢNH CÁO"
+                };
+                let status = anti_warning_status(
+                    data.warned_count,
+                    data.should_kick,
+                    &kick,
+                    false,
+                );
+                let sent_card = send_anti_notice_card(
+                    rt,
+                    bot,
+                    thread_id,
+                    "CẢNH BÁO ANTI",
+                    &text,
+                    chip,
+                    &data.member_name,
+                    &data.member_uid,
+                    &status,
+                    &text,
+                    now_ms,
+                )
+                .await;
+                if sent_card {
                     continue;
                 }
                 if let Err(e) = bot
@@ -4034,6 +4162,30 @@ async fn execute_anti_actions(
             CollectedNotice::Reaction(data) => {
                 let (text, mentions) = render_reaction_notice(&data, &kick);
                 if text.is_empty() {
+                    continue;
+                }
+                let chip = if data.should_kick {
+                    "ANTI / KICK"
+                } else {
+                    "ANTI / CẢNH CÁO"
+                };
+                let status =
+                    anti_warning_status(data.warned_count, data.should_kick, &kick, false);
+                let sent_card = send_anti_notice_card(
+                    rt,
+                    bot,
+                    thread_id,
+                    "CẢNH BÁO ANTI",
+                    "Phát hiện spam cảm xúc (hơn 5 reaction trong 10 giây).",
+                    chip,
+                    &data.member_name,
+                    &data.member_uid,
+                    &status,
+                    &text,
+                    now_ms,
+                )
+                .await;
+                if sent_card {
                     continue;
                 }
                 if let Err(e) = bot
@@ -4214,12 +4366,49 @@ async fn enforce_anti(
                 .await
             }
             AntiContinuation::Qr(pending) => {
-                let found = anti::image_contains_qr(
+                // Tải ảnh rồi giải mã QR. LỖI PHẢI LOG RÕ (trước đây
+                // `.unwrap_or(false)` nuốt hết: HTTP 403/timeout/
+                // content-type không phải ảnh/ảnh hỏng đều biến thành
+                // "không có QR" khiến antiqr test live im lặng dù cờ
+                // đã bật và ảnh đã tới pipeline). Decode rqrr là CPU
+                // thuần nên chạy trong spawn_blocking, không chặn
+                // executor async của vòng nhận tin.
+                let image_url = pending.image_url.clone();
+                let found = match anti::download_image_bytes(
                     &pending.image_url,
                     &anti::QrScanConfig::default(),
                 )
                 .await
-                .unwrap_or(false);
+                {
+                    Ok(downloaded) => {
+                        let bytes = downloaded.bytes;
+                        match tokio::task::spawn_blocking(move || {
+                            anti::decode_qr_from_bytes(&bytes)
+                        })
+                        .await
+                        {
+                            Ok(Ok(found)) => found.is_some(),
+                            Ok(Err(e)) => {
+                                println!(
+                                    "[anti-qr] giải mã QR lỗi ({image_url}): {e} — coi như không có QR"
+                                );
+                                false
+                            }
+                            Err(e) => {
+                                println!(
+                                    "[anti-qr] task giải mã QR lỗi ({image_url}): {e} — coi như không có QR"
+                                );
+                                false
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        println!(
+                            "[anti-qr] tải ảnh QR lỗi ({image_url}): {e} — coi như không có QR"
+                        );
+                        false
+                    }
+                };
                 rt.with_input(
                     thread_id,
                     event_type,
@@ -6449,6 +6638,53 @@ mod tests {
         assert_eq!(*completed.lock().unwrap(), vec!["b-fast", "a-slow", "a-last"]);
     }
 
+    /// Spec thẻ notice Anti: card Aurora, chip ANTI, footer JOHNTRAN —
+    /// cùng shape với thẻ toggle của router; caption tag qua
+    /// `tag_caller_reply` nên thẻ nào cũng có `@Tên\nJOHNTRAN\n...`.
+    #[test]
+    fn anti_notice_card_spec_dung_shape_aurora() {
+        let spec = anti_notice_card_spec(
+            "CẢNH BÁO ANTI",
+            "nhóm không cho phép gửi mã QR.",
+            "ANTI / CẢNH CÁO",
+            "An",
+            "Cảnh cáo lần 1/3 — tái phạm lần 4 sẽ bị kick.",
+        );
+        assert_eq!(spec["type"], "card");
+        assert_eq!(spec["title"], "CẢNH BÁO ANTI");
+        assert_eq!(spec["subtitle"], "nhóm không cho phép gửi mã QR.");
+        assert_eq!(spec["theme"], "Aurora Cyber");
+        assert_eq!(spec["brand"], "JOHNTRAN");
+        assert_eq!(spec["chip"], "ANTI / CẢNH CÁO");
+        assert_eq!(spec["footer"], "JOHNTRAN • GROUP SECURITY");
+        assert_eq!(spec["rows"][0]["label"], "THÀNH VIÊN VI PHẠM");
+        assert_eq!(spec["rows"][0]["lines"][0], "An");
+        assert!(spec["rows"][0]["lines"][1]
+            .as_str()
+            .unwrap()
+            .contains("Cảnh cáo lần 1/3"));
+    }
+
+    #[test]
+    fn anti_warning_status_canh_cao_kick_bot() {
+        let no_kick = KickReport::default();
+        assert!(anti_warning_status(Some(1), false, &no_kick, false).contains("Cảnh cáo lần 1/3"));
+        let kicked = KickReport {
+            attempted: true,
+            succeeded: true,
+            error: None,
+        };
+        assert!(anti_warning_status(None, true, &kicked, false).contains("đã kick khỏi nhóm"));
+        let kick_failed = KickReport {
+            attempted: true,
+            succeeded: false,
+            error: Some("Zalo từ chối".to_string()),
+        };
+        assert!(anti_warning_status(None, true, &kick_failed, false)
+            .contains("kick chưa thành công"));
+        assert!(anti_warning_status(None, false, &no_kick, true).contains("chỉ thu hồi"));
+    }
+
     #[test]
     fn settings_changing_command_nhan_dung_lenh_doi_thiet_lap() {
         // Đổi thiết lập nhóm: /bot, hub anti, 22 toggle, /autokick + alias.
@@ -6604,7 +6840,6 @@ mod tests {
         match r {
             Reply::TextWithMentions { mentions, .. }
             | Reply::AttachmentWithMentions { mentions, .. }
-            | Reply::AttachmentWithFollowupText { mentions, .. }
             | Reply::Voice { mentions, .. }
             | Reply::StyledText { mentions, .. }
             | Reply::Attachments { mentions, .. } => mentions.clone(),
@@ -6618,7 +6853,6 @@ mod tests {
             | Reply::TextWithMentions { text: t, .. }
             | Reply::Attachment { text: t, .. }
             | Reply::AttachmentWithMentions { text: t, .. }
-            | Reply::AttachmentWithFollowupText { text: t, .. }
             | Reply::Voice { text: t, .. }
             | Reply::StyledText { text: t, .. }
             | Reply::Attachments { text: t, .. }
@@ -6636,45 +6870,6 @@ mod tests {
             caller_mention(&r),
             vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
         );
-    }
-
-    #[test]
-    fn tag_followup_text_gan_mention_ca_card_lan_link() {
-        // Entry card game (§2c): caption chưa có tag -> prepend tag +
-        // JOHNTRAN; tin link đã có "@Tên\nJOHNTRAN" -> chỉ gắn mention
-        // thật, không prepend thêm dòng tag mới.
-        let r = tag_caller_reply(
-            Reply::AttachmentWithFollowupText {
-                text: "Chơi Tu Tiên trên web.".to_string(),
-                file: PathBuf::from("/tmp/a.png"),
-                mentions: vec![],
-                followup: "@Quang\nJOHNTRAN\nChơi Tu Tiên tại đây:\nhttps://x/game/tt?t=abc".to_string(),
-                followup_mentions: vec![],
-            },
-            "u1",
-            "Quang",
-        );
-        assert_eq!(
-            reply_text(&r),
-            "@Quang\nJOHNTRAN\nChơi Tu Tiên trên web."
-        );
-        assert_eq!(
-            caller_mention(&r),
-            vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
-        );
-        match r {
-            Reply::AttachmentWithFollowupText { followup, followup_mentions, .. } => {
-                assert_eq!(
-                    followup,
-                    "@Quang\nJOHNTRAN\nChơi Tu Tiên tại đây:\nhttps://x/game/tt?t=abc"
-                );
-                assert_eq!(
-                    followup_mentions,
-                    vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
-                );
-            }
-            other => panic!("mong doi AttachmentWithFollowupText, nhan {:?}", other),
-        }
     }
 
     #[test]

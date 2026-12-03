@@ -83,7 +83,7 @@ impl RecalledMessage {
     /// Nhãn loại tin ngắn để hiện trên thẻ (`Ảnh`, `Video`, ...).
     pub fn kind_label(&self) -> &'static str {
         match self.msg_type.as_str() {
-            "chat.photo" => "Ảnh",
+            "chat.photo" | "chat.image" => "Ảnh",
             "chat.video.msg" => "Video",
             "chat.sticker" => "Sticker",
             "chat.voice" => "Voice",
@@ -100,7 +100,7 @@ impl RecalledMessage {
             return self.text.clone();
         }
         match self.msg_type.as_str() {
-            "chat.photo" => "[Ảnh]".to_string(),
+            "chat.photo" | "chat.image" => "[Ảnh]".to_string(),
             "chat.video.msg" => "[Video]".to_string(),
             "chat.sticker" => "[Sticker]".to_string(),
             "chat.voice" => "[Tin nhắn thoại]".to_string(),
@@ -143,9 +143,10 @@ impl RecalledMessage {
             .or_else(|| u64_field(cached, "ts"))
             .unwrap_or(recalled_ms);
         let (text, media_url) = match msg_type.as_str() {
-            "chat.photo" => (
+            "chat.photo" | "chat.image" => (
                 str_field(&content, "title").unwrap_or("").to_string(),
-                str_field(&content, "href").map(|s| s.to_string()),
+                // URL ảnh không chỉ ở `href` (xem `handle::get_image_url`).
+                crate::handle::image_url_from_content(&content),
             ),
             "chat.video.msg" | "chat.voice" => (
                 String::new(),
@@ -383,6 +384,11 @@ mod tests {
         assert_eq!(m.sender_name, "U1");
         assert_eq!(m.display_text(), "[Sticker]");
         assert_eq!(m.kind_label(), "Sticker");
+        // Ảnh chỉ có photoUrl (không href) vẫn giữ được media_url.
+        let photo2 = json!({"uidFrom": "U1", "dName": "An", "msgType": "chat.image", "content": {"cliMsgId": "p2", "title": "", "photoUrl": "https://example.com/b.jpg"}, "timestamp": 1000});
+        let m2 = RecalledMessage::from_cached(&photo2, 2000).unwrap();
+        assert_eq!(m2.media_url.as_deref(), Some("https://example.com/b.jpg"));
+        assert_eq!(m2.kind_label(), "Ảnh");
     }
 
     #[test]
