@@ -3159,7 +3159,7 @@ dependencies = [
 [[package]]
 name = "zalo-rs"
 version = "0.1.0"
-source = "git+https://github.com/DEVTRAN07/Zalo-rs?rev=20cd2bbd8bdabd741df5a46a65dc50d0c9b260e0#20cd2bbd8bdabd741df5a46a65dc50d0c9b260e0"
+source = "git+https://github.com/DEVTRAN07/Zalo-rs?rev=bac9cc714190c5d0ba41d1c2cae4d9b75b67790a#bac9cc714190c5d0ba41d1c2cae4d9b75b67790a"
 dependencies = [
  "aes",
  "aes-gcm",

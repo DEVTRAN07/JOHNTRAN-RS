@@ -149,6 +149,13 @@ pub struct Router {
     /// được khóa/engine sau khi dispatcher đã trả — gỡ khóa mọi
     /// đường (kể cả panic) nên không bao giờ kẹt như trước.
     sending_music: Arc<Mutex<HashSet<String>>>,
+    /// Cache voiceUrl prefetch cho /scl (user 2026-12-03 15:45): gõ tên
+    /// bài → prefetch top 3 trang 1 (resolve → tải → convert → upload
+    /// voice trước), gõ số → pick lấy URL sẵn có, chỉ còn send_voice
+    /// (~50ms) + thẻ. Bọc Arc để task nền prefetch (spawn từ
+    /// `handle_music`) và task nền pick (spawn từ `handle_nav`) dùng
+    /// chung sau khi dispatcher đã trả. Key xem `scl_prefetch_key`.
+    scl_prefetch: SclPrefetchSlot,
     spam: Mutex<HashMap<(String, String), Vec<Instant>>>,
     started_at: Instant,
     /// ZaloBot đã login — main gắn bằng set_bot() sau khi login xong.
@@ -840,6 +847,7 @@ impl Router {
             music: Arc::new(Mutex::new(MusicEngine::new(vec![]))),
             pending_music: Mutex::new(HashMap::new()),
             sending_music: Arc::new(Mutex::new(HashSet::new())),
+            scl_prefetch: Arc::new(Mutex::new(HashMap::new())),
             spam: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
             bot: Mutex::new(None),
@@ -2704,6 +2712,7 @@ impl Router {
                 // 800ms khi chưa cache) để task nền gắn tag được.
                 let caller_name = self.requester_name(uid_from).await;
                 let music_slot = Arc::clone(&self.music);
+                let prefetch_slot = Arc::clone(&self.scl_prefetch);
                 let lock_slot = Arc::clone(&self.sending_music);
                 let http = self.http.clone();
                 let thread_id_owned = thread_id.to_string();
@@ -2719,6 +2728,7 @@ impl Router {
                         bot,
                         http,
                         music_slot,
+                        prefetch_slot,
                         thread_id_owned.clone(),
                         is_group,
                         track,
@@ -2774,48 +2784,31 @@ impl Router {
         e.contains("without a fileUrl") || e.contains("file_done event never arrived")
     }
 
-    /// Pipeline phát 1 bài đã chọn: ack → resolve → tải mp3 → convert
-    /// AAC → gửi voice → thẻ now-playing (JS `sendTrack` trong
-    /// `core/music/command.js`). Voice là kết quả chính; thẻ chỉ trang
-    /// trí nên gửi sau voice. Lỗi ở bước nào thì trả đúng câu lỗi đó +
-    /// ghi `record_error` (router biết chắc lệnh lỗi — không gọi
-    /// `record_command_error` để khỏi đếm trùng với `record_command`
-    /// của listen). Hàm thuần (không `&self`): chạy trong task nền
-    /// spawn từ `handle_nav` nên không giữ được `&Router`; mọi thứ
-    /// cần thiết (bot/http/engine) được truyền vào rõ ràng. Tiến trình
-    /// hiện bằng 1 reaction duy nhất đổi mặt trên tin ACK
-    /// (🔍→⬇️→🎵→📤→✅/❌, best-effort) thay vì spam thêm tin mới.
-    async fn scl_pick_pipeline(
+    /// Chuẩn bị voiceUrl cho 1 bài đã pick: prefetch hit → trả ngay URL
+    /// đã upload sẵn (không resolve/tải/convert/upload lại); chưa hit →
+    /// đường cũ (resolve → tải mp3 → convert AAC → upload voice, thử lại
+    /// 1 lần khi thiếu fileUrl). Tách từ `scl_pick_pipeline` để prefetch
+    /// và pick dùng chung 1 đường chuẩn bị; lỗi trả đúng Reply như cũ
+    /// (pipeline chỉ việc `return` nó).
+    async fn scl_pick_voice_url(
         bot: &Arc<ZaloBot>,
         http: &reqwest::Client,
         engine: &mut MusicEngine,
+        prefetch: &SclPrefetchSlot,
         thread_id: &str,
         is_group: bool,
         track: &music::Track,
-        idx: usize,
-        total: usize,
         quality: Option<i64>,
-    ) -> Reply {
-        let title_short: String = track.title.chars().take(100).collect();
-        // Ack trước khi tải/chuyển đổi (chọn bài có thể mất nhiều giây);
-        // giữ lại msg_id để reaction tiến trình bám vào đúng tin này.
-        let ack_id = match bot
-            .send_message(
-                thread_id,
-                &format!(
-                    "⏳ Đã nhận lựa chọn \"{title_short}\" trên SoundCloud. Bot đang chuẩn bị âm thanh..."
-                ),
-                is_group,
-            )
-            .await
+        ack_id: Option<i64>,
+    ) -> Result<String, Reply> {
+        // Prefetch hit: voice đã upload sẵn từ lúc search — khỏi
+        // resolve/tải/convert/upload, chỉ còn send_voice ở caller.
+        if let Some(url) =
+            Self::scl_prefetch_take_ready(prefetch, thread_id, &track.id, quality).await
         {
-            Ok(id) => Some(id),
-            Err(e) => {
-                println!("[music] gửi ack chọn bài lỗi: {e}");
-                None
-            }
-        };
-        Self::scl_progress(bot, ack_id, thread_id, is_group, "🔍").await;
+            println!("[scl-pick] prefetch hit id={}", track.id);
+            return Ok(url);
+        }
         let link = track.source_url.clone().unwrap_or_default();
         // Cache audio trên đĩa (mục 10b): chọn lại cùng bài + cùng chất
         // lượng thì khỏi resolve/tải/convert — xem `scl_audio_cache_key`.
@@ -2898,10 +2891,10 @@ impl Router {
                     Err(e) => {
                         Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                         commands::metrics::shared_metrics().record_error();
-                        return Reply::Text(format!(
+                        return Err(Reply::Text(format!(
                             "❌ Không tải được bài \"{title}\": {e}\nLink: {link}",
                             title = track.title,
-                        ));
+                        )));
                     }
                 };
                 Self::scl_progress(bot, ack_id, thread_id, is_group, "🎵").await;
@@ -2933,28 +2926,28 @@ impl Router {
                 schedule_cleanup(mp3_path);
                 Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
-                return Reply::Text(format!(
+                return Err(Reply::Text(format!(
                     "❌ Không phát được bài \"{title}\": {e}",
                     title = track.title,
-                ));
+                )));
             }
             Ok(Err(e)) => {
                 schedule_cleanup(mp3_path);
                 Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
-                return Reply::Text(format!(
+                return Err(Reply::Text(format!(
                     "❌ Không phát được bài \"{title}\": chuyển AAC lỗi: {e}",
                     title = track.title,
-                ));
+                )));
             }
             Err(_) => {
                 schedule_cleanup(mp3_path);
                 Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
-                return Reply::Text(format!(
+                return Err(Reply::Text(format!(
                     "❌ Không phát được bài \"{title}\": chuyển AAC quá thời gian",
                     title = track.title,
-                ));
+                )));
             }
         };
                 mp3_to_clean = Some(mp3_path);
@@ -2998,28 +2991,89 @@ impl Router {
             }
         };
         match voice_url {
-            Ok(voice_url) => {
-                if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
-                    Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
-                    commands::metrics::shared_metrics().record_error();
-                    return Reply::Text(format!(
-                        "❌ Không gửi được voice bài \"{title}\": {e}",
-                        title = track.title,
-                    ));
-                }
-                // Voice đã tới tay — đánh dấu xong ngay trước khi render
-                // thẻ (render có thể chậm, không để user chờ mới thấy ✅).
-                Self::scl_progress(bot, ack_id, thread_id, is_group, "✅").await;
-            }
+            Ok(url) => Ok(url),
             Err(e) => {
                 Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
-                return Reply::Text(format!(
+                Err(Reply::Text(format!(
                     "❌ Không tải được voice bài \"{title}\": {e}",
                     title = track.title,
-                ));
+                )))
             }
         }
+    }
+
+
+    /// Pipeline phát 1 bài đã chọn: ack → resolve → tải mp3 → convert
+    /// AAC → gửi voice → thẻ now-playing (JS `sendTrack` trong
+    /// `core/music/command.js`). Voice là kết quả chính; thẻ chỉ trang
+    /// trí nên gửi sau voice. Lỗi ở bước nào thì trả đúng câu lỗi đó +
+    /// ghi `record_error` (router biết chắc lệnh lỗi — không gọi
+    /// `record_command_error` để khỏi đếm trùng với `record_command`
+    /// của listen). Hàm thuần (không `&self`): chạy trong task nền
+    /// spawn từ `handle_nav` nên không giữ được `&Router`; mọi thứ
+    /// cần thiết (bot/http/engine) được truyền vào rõ ràng. Tiến trình
+    /// hiện bằng 1 reaction duy nhất đổi mặt trên tin ACK
+    /// (🔍→⬇️→🎵→📤→✅/❌, best-effort) thay vì spam thêm tin mới.
+    async fn scl_pick_pipeline(
+        bot: &Arc<ZaloBot>,
+        http: &reqwest::Client,
+        engine: &mut MusicEngine,
+        prefetch_slot: &SclPrefetchSlot,
+        thread_id: &str,
+        is_group: bool,
+        track: &music::Track,
+        idx: usize,
+        total: usize,
+        quality: Option<i64>,
+    ) -> Reply {
+        let title_short: String = track.title.chars().take(100).collect();
+        // Ack trước khi tải/chuyển đổi (chọn bài có thể mất nhiều giây);
+        // giữ lại msg_id để reaction tiến trình bám vào đúng tin này.
+        let ack_id = match bot
+            .send_message(
+                thread_id,
+                &format!(
+                    "⏳ Đã nhận lựa chọn \"{title_short}\" trên SoundCloud. Bot đang chuẩn bị âm thanh..."
+                ),
+                is_group,
+            )
+            .await
+        {
+            Ok(id) => Some(id),
+            Err(e) => {
+                println!("[music] gửi ack chọn bài lỗi: {e}");
+                None
+            }
+        };
+        Self::scl_progress(bot, ack_id, thread_id, is_group, "🔍").await;
+        let voice_url = match Self::scl_pick_voice_url(
+            bot,
+            http,
+            engine,
+            prefetch_slot,
+            thread_id,
+            is_group,
+            track,
+            quality,
+            ack_id,
+        )
+        .await
+        {
+            Ok(url) => url,
+            Err(reply) => return reply,
+        };
+        if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
+            Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
+            commands::metrics::shared_metrics().record_error();
+            return Reply::Text(format!(
+                "❌ Không gửi được voice bài \"{title}\": {e}",
+                title = track.title,
+            ));
+        }
+        // Voice đã tới tay — đánh dấu xong ngay trước khi render
+        // thẻ (render có thể chậm, không để user chờ mới thấy ✅).
+        Self::scl_progress(bot, ack_id, thread_id, is_group, "✅").await;
         // Thẻ now-playing SAU voice; render lỗi thì trả text. Ảnh bìa
         // tải trước khi render — lỗi/timeout thì bỏ qua, renderer tự
         // vẽ cover fallback; lỗi ảnh không được làm hỏng voice đã gửi.
@@ -3112,6 +3166,7 @@ impl Router {
         bot: Arc<ZaloBot>,
         http: reqwest::Client,
         music_slot: Arc<Mutex<MusicEngine>>,
+        prefetch_slot: SclPrefetchSlot,
         thread_id: String,
         is_group: bool,
         track: music::Track,
@@ -3127,7 +3182,16 @@ impl Router {
         };
         let started = Instant::now();
         let reply = Self::scl_pick_pipeline(
-            &bot, &http, &mut engine, &thread_id, is_group, &track, idx, total, quality,
+            &bot,
+            &http,
+            &mut engine,
+            &prefetch_slot,
+            &thread_id,
+            is_group,
+            &track,
+            idx,
+            total,
+            quality,
         )
         .await;
         let reply = Self::tag_scl_reply(reply, &uid_from, &caller_name);
@@ -4229,7 +4293,15 @@ impl Router {
                     .lock()
                     .await
                     .insert(Self::music_pending_key(thread_id, uid_from), pending);
-                self.render_music_grid_reply(thread_id, &query, &tracks, 1, &cfg.prefix).await
+                let reply = self
+                    .render_music_grid_reply(thread_id, &query, &tracks, 1, &cfg.prefix)
+                    .await;
+                // Prefetch voice top 3 trang 1 ở NỀN (sau khi có card,
+                // không chặn đường trả card): gõ số mà prefetch đã xong
+                // thì pick gửi voice ngay (<1s). Không có bot thì thôi.
+                self.spawn_scl_prefetch(thread_id, is_group, &tracks, quality)
+                    .await;
+                reply
             }
             Err(e) => Reply::Text(format!("❌ scl lỗi: {e}")),
         }
@@ -9893,6 +9965,315 @@ fn sticker_send_url(cdn_url: &str) -> String {
 /// bao giờ bị xóa nhầm.
 static SCL_CACHE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+/// Slot cache prefetch voice /scl (xem field `scl_prefetch` trên Router).
+type SclPrefetchSlot = Arc<Mutex<HashMap<String, SclPrefetchEntry>>>;
+
+#[derive(Clone)]
+struct SclPrefetchEntry {
+    state: SclPrefetchState,
+    fetched_at: Instant,
+}
+
+#[derive(Clone)]
+enum SclPrefetchState {
+    /// Đang resolve/tải/convert/upload ở nền.
+    Pending,
+    /// Đã có voiceUrl (URL file .aac đã upload lên Zalo) — pick gửi ngay.
+    Ready(String),
+    /// Prefetch lỗi (mạng/upload) — pick chạy đường cũ.
+    Failed,
+}
+
+/// Prefetch tối đa 3 bài đầu trang 1 (đỡ tốn băng thông/CPU).
+const SCL_PREFETCH_TOP_N: usize = 3;
+/// TTL voiceUrl prefetch: 30 phút (URL CDN Zalo bền nhưng không tin vô hạn).
+const SCL_PREFETCH_TTL: Duration = Duration::from_secs(1800);
+/// Tối đa entry prefetch trong RAM (vượt thì đuổi entry cũ nhất).
+const SCL_PREFETCH_MAX_ENTRIES: usize = 64;
+
+/// Key prefetch theo nhóm + bài + chất lượng (pick khác quality thì
+/// không trúng — pick chạy đường cũ như chưa prefetch).
+fn scl_prefetch_key(thread_id: &str, track_id: &str, quality: Option<i64>) -> Option<String> {
+    let id = track_id.trim();
+    if thread_id.trim().is_empty() || id.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "scl-prefetch:{}:{}:{}",
+        thread_id,
+        id,
+        quality.unwrap_or(128)
+    ))
+}
+
+/// Đuổi entry hết TTL, rồi đuổi entry cũ nhất khi vượt cap.
+fn scl_prefetch_prune(map: &mut HashMap<String, SclPrefetchEntry>) {
+    map.retain(|_, e| e.fetched_at.elapsed() < SCL_PREFETCH_TTL);
+    if map.len() > SCL_PREFETCH_MAX_ENTRIES {
+        let mut keys: Vec<(Instant, String)> = map
+            .iter()
+            .map(|(k, e)| (e.fetched_at, k.clone()))
+            .collect();
+        keys.sort();
+        for (_, k) in keys.iter().take(map.len() - SCL_PREFETCH_MAX_ENTRIES) {
+            map.remove(k);
+        }
+    }
+}
+
+impl Router {
+    /// Prefetch voice top 3 trang 1 sau khi trả card search (user
+    /// 2026-12-03 15:45): gõ tên bài là voice chờ sẵn, gõ số là gửi
+    /// ngay (<1s). Chạy NỀN, không chặn đường trả card; mỗi bài 1 task
+    /// riêng (resolve → tải → convert → upload voice trước, lấy
+    /// fileUrl rồi cache theo id). Chỉ top 3 để đỡ tốn băng thông/CPU.
+    /// Entry Pending/Ready còn hạn thì không spawn lại; Failed thì
+    /// lần search sau thử lại. Không có bot (chưa login) thì thôi.
+    async fn spawn_scl_prefetch(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        tracks: &[music::Track],
+        quality: Option<i64>,
+    ) {
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return;
+        };
+        let http = self.http.clone();
+        let music_slot = Arc::clone(&self.music);
+        let prefetch_slot = Arc::clone(&self.scl_prefetch);
+        let mut map = prefetch_slot.lock().await;
+        scl_prefetch_prune(&mut map);
+        for track in tracks.iter().take(SCL_PREFETCH_TOP_N) {
+            let Some(key) = scl_prefetch_key(thread_id, &track.id, quality) else {
+                continue;
+            };
+            match map.get(&key) {
+                // Pending/Ready còn hạn: khỏi spawn lại.
+                Some(e)
+                    if !matches!(e.state, SclPrefetchState::Failed)
+                        && e.fetched_at.elapsed() < SCL_PREFETCH_TTL =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            map.insert(
+                key.clone(),
+                SclPrefetchEntry {
+                    state: SclPrefetchState::Pending,
+                    fetched_at: Instant::now(),
+                },
+            );
+            let bot_c = Arc::clone(&bot);
+            let http_c = http.clone();
+            let music_c = Arc::clone(&music_slot);
+            let slot_c = Arc::clone(&prefetch_slot);
+            let thread_c = thread_id.to_string();
+            let track_c = track.clone();
+            tokio::spawn(async move {
+                Self::run_scl_prefetch(
+                    bot_c, http_c, music_c, slot_c, thread_c, is_group, track_c, quality,
+                    key,
+                )
+                .await;
+            });
+        }
+    }
+
+    /// 1 task prefetch cho 1 bài: chuẩn bị voiceUrl rồi ghi vào slot
+    /// (Ready để pick lấy ngay, Failed để pick chạy đường cũ).
+    async fn run_scl_prefetch(
+        bot: Arc<ZaloBot>,
+        http: reqwest::Client,
+        music_slot: Arc<Mutex<MusicEngine>>,
+        prefetch_slot: SclPrefetchSlot,
+        thread_id: String,
+        is_group: bool,
+        track: music::Track,
+        quality: Option<i64>,
+        key: String,
+    ) {
+        let started = Instant::now();
+        let result = Self::scl_prefetch_upload_one(
+            &bot,
+            &http,
+            &music_slot,
+            &thread_id,
+            is_group,
+            &track,
+            quality,
+        )
+        .await;
+        let mut map = prefetch_slot.lock().await;
+        match &result {
+            Ok(url) => {
+                println!(
+                    "[scl-prefetch] xong id={} sau {}ms (url_rong={})",
+                    track.id,
+                    started.elapsed().as_millis(),
+                    url.is_empty()
+                );
+                map.insert(
+                    key,
+                    SclPrefetchEntry {
+                        state: SclPrefetchState::Ready(url.clone()),
+                        fetched_at: Instant::now(),
+                    },
+                );
+            }
+            Err(e) => {
+                println!(
+                    "[scl-prefetch] loi id={} sau {}ms: {e}",
+                    track.id,
+                    started.elapsed().as_millis()
+                );
+                map.insert(
+                    key,
+                    SclPrefetchEntry {
+                        state: SclPrefetchState::Failed,
+                        fetched_at: Instant::now(),
+                    },
+                );
+            }
+        }
+        scl_prefetch_prune(&mut map);
+    }
+
+    /// Chuẩn bị voiceUrl cho 1 bài (dùng chung bước với pick, nhưng
+    /// KHÔNG ack/progress/retry): resolve → mp3 cache/tải → convert AAC
+    /// → upload voice lấy fileUrl. Trả đúng URL `upload_voice_url` trả
+    /// (đã gắn `.aac`) để `send_voice` dùng được ngay — `send_voice`
+    /// upstream chỉ nhúng `voiceUrl` vào tin nhắn, không upload lại,
+    /// nên URL upload trước dùng được cho lần gửi sau (điểm quyết định
+    /// prefetch). Lỗi ở bước nào thì trả câu lỗi đó, pick chạy đường cũ.
+    async fn scl_prefetch_upload_one(
+        bot: &Arc<ZaloBot>,
+        http: &reqwest::Client,
+        music_slot: &Arc<Mutex<MusicEngine>>,
+        thread_id: &str,
+        is_group: bool,
+        track: &music::Track,
+        quality: Option<i64>,
+    ) -> Result<String, String> {
+        let link = track.source_url.clone().unwrap_or_default();
+        let cache = media::cache::default_cache();
+        let aac_key = scl_audio_cache_key("aac", &track.id, quality);
+        let mp3_key = scl_audio_cache_key("mp3", &track.id, quality);
+        // Trúng cache AAC thì khỏi resolve/tải/convert, chỉ còn upload.
+        if let Some(aac_path) = aac_key
+            .as_ref()
+            .and_then(|k| media_cache_copy_to_temp(cache, k, "aac"))
+        {
+            let r = bot
+                .upload_voice_url(&aac_path.to_string_lossy(), thread_id, is_group)
+                .await;
+            schedule_cleanup(aac_path);
+            return r;
+        }
+        // Resolve stream URL: checkout engine rồi checkin ngay (không giữ
+        // lock trong lúc tải — như `run_scl_pick`).
+        let mut engine = {
+            let mut guard = music_slot.lock().await;
+            std::mem::replace(&mut *guard, MusicEngine::new(vec![]))
+        };
+        let stream_url = engine.resolve("scl", track).await;
+        *music_slot.lock().await = engine;
+        let mut downloaded_fresh = false;
+        let downloaded: Result<PathBuf, music::MusicError> = match mp3_key
+            .as_ref()
+            .and_then(|k| media_cache_copy_to_temp(cache, k, "mp3"))
+        {
+            Some(p) => Ok(p),
+            None => match stream_url {
+                Ok(url) => {
+                    let r = music::soundcloud::download_to_file(
+                        http, &url, "mp3", &link, quality,
+                    )
+                    .await
+                    .map(PathBuf::from);
+                    if r.is_ok() {
+                        downloaded_fresh = true;
+                        if let (Ok(p), Some(key)) = (&r, &mp3_key) {
+                            if let Ok(bytes) = std::fs::read(p) {
+                                cache.store(key, &bytes, "audio/mpeg");
+                            }
+                        }
+                    }
+                    r
+                }
+                Err(e) => Err(e),
+            },
+        };
+        let mp3_path = match downloaded {
+            Ok(p) => {
+                if downloaded_fresh {
+                    commands::metrics::shared_metrics().record_music_download();
+                }
+                p
+            }
+            Err(e) => return Err(format!("tải: {e}")),
+        };
+        let mp3_for_convert = mp3_path.clone();
+        let converted = tokio::time::timeout(
+            Duration::from_secs(180),
+            tokio::task::spawn_blocking(move || {
+                commands::media::mp3_to_aac(&mp3_for_convert)
+            }),
+        )
+        .await;
+        let aac_path = match converted {
+            Ok(Ok(Ok(p))) => {
+                if let (Some(key), Ok(bytes)) = (&aac_key, std::fs::read(&p)) {
+                    cache.store(key, &bytes, "audio/aac");
+                }
+                p
+            }
+            Ok(Ok(Err(e))) => {
+                schedule_cleanup(mp3_path);
+                return Err(format!("convert AAC: {e}"));
+            }
+            Ok(Err(e)) => {
+                schedule_cleanup(mp3_path);
+                return Err(format!("convert AAC task: {e}"));
+            }
+            Err(_) => {
+                schedule_cleanup(mp3_path);
+                return Err("convert AAC quá thời gian".to_string());
+            }
+        };
+        schedule_cleanup(mp3_path);
+        let r = bot
+            .upload_voice_url(&aac_path.to_string_lossy(), thread_id, is_group)
+            .await;
+        schedule_cleanup(aac_path);
+        r
+    }
+
+    /// Lấy voiceUrl prefetch sẵn cho pick: chỉ entry Ready còn TTL mới
+    /// dùng được; lấy là XÓA (dùng 1 lần — tránh URL cũ bị dùng lại vô
+    /// hạn). Pending/Failed/hết hạn → None, pick chạy đường cũ.
+    async fn scl_prefetch_take_ready(
+        slot: &SclPrefetchSlot,
+        thread_id: &str,
+        track_id: &str,
+        quality: Option<i64>,
+    ) -> Option<String> {
+        let key = scl_prefetch_key(thread_id, track_id, quality)?;
+        let mut map = slot.lock().await;
+        let entry = map.get(&key)?.clone();
+        match entry.state {
+            SclPrefetchState::Ready(url)
+                if entry.fetched_at.elapsed() < SCL_PREFETCH_TTL && !url.is_empty() =>
+            {
+                map.remove(&key);
+                Some(url)
+            }
+            _ => None,
+        }
+    }
+}
+
 fn scl_audio_cache_key(kind: &str, track_id: &str, quality: Option<i64>) -> Option<String> {
     let id = track_id.trim();
     if id.is_empty() {
@@ -11403,6 +11784,123 @@ mod tests {
         assert!(!Router::scl_upload_thieu_file_url(
             "Upload finished without a response"
         ));
+    }
+
+    #[test]
+    fn scl_prefetch_key_theo_thread_track_quality() {
+        assert_eq!(
+            scl_prefetch_key("g1", "123", None).as_deref(),
+            Some("scl-prefetch:g1:123:128")
+        );
+        assert_eq!(
+            scl_prefetch_key("g1", "123", Some(320)).as_deref(),
+            Some("scl-prefetch:g1:123:320")
+        );
+        // Khác nhóm / khác bài / khác quality → key khác.
+        assert_ne!(
+            scl_prefetch_key("g1", "123", None),
+            scl_prefetch_key("g2", "123", None)
+        );
+        assert_ne!(
+            scl_prefetch_key("g1", "123", None),
+            scl_prefetch_key("g1", "124", None)
+        );
+        assert_ne!(
+            scl_prefetch_key("g1", "123", None),
+            scl_prefetch_key("g1", "123", Some(320))
+        );
+        // Rỗng thì không có key (không prefetch).
+        assert_eq!(scl_prefetch_key("g1", "", None), None);
+        assert_eq!(scl_prefetch_key("", "123", None), None);
+        assert_eq!(scl_prefetch_key("g1", "   ", None), None);
+    }
+
+    #[tokio::test]
+    async fn scl_prefetch_take_ready_chi_1_lan_va_het_ttl() {
+        let slot: SclPrefetchSlot = Arc::new(Mutex::new(HashMap::new()));
+        let key = scl_prefetch_key("g1", "123", None).unwrap();
+        // Ready → lấy được 1 lần, lần 2 hết.
+        slot.lock().await.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Ready("https://cdn/voice.aac".to_string()),
+                fetched_at: Instant::now(),
+            },
+        );
+        assert_eq!(
+            Router::scl_prefetch_take_ready(&slot, "g1", "123", None)
+                .await
+                .as_deref(),
+            Some("https://cdn/voice.aac")
+        );
+        assert_eq!(
+            Router::scl_prefetch_take_ready(&slot, "g1", "123", None).await,
+            None
+        );
+        // Pending/Failed → không lấy (pick chạy đường cũ), entry giữ nguyên.
+        slot.lock().await.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Pending,
+                fetched_at: Instant::now(),
+            },
+        );
+        assert_eq!(
+            Router::scl_prefetch_take_ready(&slot, "g1", "123", None).await,
+            None
+        );
+        assert!(slot.lock().await.contains_key(&key));
+        slot.lock().await.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Failed,
+                fetched_at: Instant::now(),
+            },
+        );
+        assert_eq!(
+            Router::scl_prefetch_take_ready(&slot, "g1", "123", None).await,
+            None
+        );
+        // Ready nhưng hết TTL → không lấy.
+        slot.lock().await.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Ready("https://cdn/voice.aac".to_string()),
+                fetched_at: Instant::now() - SCL_PREFETCH_TTL - Duration::from_secs(1),
+            },
+        );
+        assert_eq!(
+            Router::scl_prefetch_take_ready(&slot, "g1", "123", None).await,
+            None
+        );
+        // Ready nhưng URL rỗng → không lấy.
+        slot.lock().await.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Ready(String::new()),
+                fetched_at: Instant::now(),
+            },
+        );
+        assert_eq!(
+            Router::scl_prefetch_take_ready(&slot, "g1", "123", None).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn scl_prefetch_spawn_khong_bot_thi_khong_prefetch() {
+        // Router test chưa login (bot None): spawn không tạo entry nào,
+        // không panic — search vẫn trả card bình thường.
+        let router = scl_test_router_with_pending("g-prefetch").await;
+        router
+            .spawn_scl_prefetch(
+                "g-prefetch",
+                true,
+                &[scl_test_track(1), scl_test_track(2)],
+                None,
+            )
+            .await;
+        assert!(router.scl_prefetch.lock().await.is_empty());
     }
 
     fn scl_test_track(i: i64) -> music::Track {
