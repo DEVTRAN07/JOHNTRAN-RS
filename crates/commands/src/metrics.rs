@@ -200,6 +200,10 @@ pub struct PipelineTiming {
     /// Gửi qua API Zalo (text: 1 POST; card/voice: gồm cả upload
     /// trong cùng call upstream — trừ voice đã tách ở trên).
     pub send_ms: u64,
+    /// Nhận tin → tin text đầu tiên gửi xong (text trả trước cho card:
+    /// mục tiêu <1000ms; 0 = không có tin text đi trước — reply text
+    /// thường thì bằng thời gian gửi text đó, card caption rỗng thì 0).
+    pub first_text_ms: u64,
     /// Nhận tin → gửi xong (tổng toàn pipeline).
     pub total_ms: u64,
 }
@@ -2460,6 +2464,7 @@ mod pipeline_tests {
             render_ms,
             upload_ms: 0,
             send_ms: 640,
+            first_text_ms: 0,
             total_ms,
         }
     }

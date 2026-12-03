@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 pub struct HealthState {
     pub logged_in: AtomicBool,
@@ -33,6 +33,20 @@ impl HealthState {
     pub async fn set_panel(&self, panel: Arc<panel::PanelState>) {
         *self.panel.write().await = Some(panel);
     }
+}
+
+async fn write_response(
+    socket: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+    let _ = socket.write_all(body).await;
 }
 
 pub async fn start(port: u16, state: Arc<HealthState>) {
@@ -82,7 +96,38 @@ pub async fn start(port: u16, state: Arc<HealthState>) {
             // từ /panel thì "panel.css" thành /panel.css ở root, health server
             // trả nhầm trang trạng thái text/html -> panel chỉ còn khung tĩnh,
             // CSS bị bỏ qua + JS lỗi cú pháp). Giữ query (?token=...) khi có.
+            // NGOẠI LỆ: khi panel có token mà request chưa kèm token hợp lệ
+            // thì trả thẳng form nhập token (401 HTML) qua đúng handler panel
+            // chung, khỏi bắt client theo redirect mới thấy form — cả /panel
+            // lẫn /panel/ đều trả form. Form tự chứa CSS/JS inline nên không
+            // cần redirect để phân giải asset. Khi đã có token hợp lệ thì
+            // vẫn 301 như cũ (trang panel cần asset tương đối).
             if path == "/panel" {
+                if method == "GET" {
+                    if let Some(ps) = state.panel.read().await.clone() {
+                        if let Some(r) = panel::routes::handle_request(
+                            method,
+                            path,
+                            query,
+                            auth.as_deref(),
+                            body,
+                            &ps,
+                        )
+                        .await
+                        {
+                            if r.status == 401 {
+                                write_response(
+                                    &mut socket,
+                                    r.status_line(),
+                                    r.content_type,
+                                    &r.body,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                }
                 let location = if query.is_empty() {
                     "/panel/".to_string()
                 } else {
@@ -188,5 +233,113 @@ pub async fn start(port: u16, state: Arc<HealthState>) {
             let _ = socket.write_all(resp.as_bytes()).await;
             let _ = socket.write_all(&body).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn free_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    fn temp_panel_state(token: &str) -> (Arc<panel::PanelState>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "panel-health-test-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(store::Store::new_json(path.to_str().unwrap()));
+        let ps = panel::PanelState::new(store, token.to_string(), "BOT".into(), "/".into(), 1, 0);
+        (ps, path)
+    }
+
+    async fn raw_get(port: u16, target: &str) -> String {
+        // Retry kết nối tới khi server nghe (start bind sau vài ms).
+        let mut last_err = None;
+        for _ in 0..100 {
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(mut s) => {
+                    let req = format!(
+                        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                    );
+                    s.write_all(req.as_bytes()).await.unwrap();
+                    let mut buf = Vec::new();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        s.read_to_end(&mut buf),
+                    )
+                    .await;
+                    return String::from_utf8_lossy(&buf).into_owned();
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        panic!("khong ket noi duoc toi health server: {last_err:?}");
+    }
+
+    #[tokio::test]
+    async fn panel_va_panel_slash_deu_tra_form_khi_co_token() {
+        let port = free_port();
+        let (ps, path) = temp_panel_state("secret123");
+        let state = HealthState::new(std::path::PathBuf::from("/tmp/qr-khong-co.png"));
+        state.set_panel(ps).await;
+        let server = tokio::spawn(start(port, state));
+        // Không token: cả /panel lẫn /panel/ đều trả form nhập token (HTML 401),
+        // không phải 301 hay JSON/text 401.
+        for target in ["/panel", "/panel/"] {
+            let resp = raw_get(port, target).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 401"),
+                "{target} phai 401, nhan: {}",
+                &resp[..resp.len().min(120)]
+            );
+            assert!(
+                resp.contains("Content-Type: text/html"),
+                "{target} phai tra HTML"
+            );
+            assert!(
+                resp.contains("Panel token"),
+                "{target} phai tra form nhap token"
+            );
+        }
+        // Token đúng qua query: /panel/ trả trang panel 200.
+        let resp = raw_get(port, "/panel/?token=secret123").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "token dung phai 200, nhan: {}",
+            &resp[..resp.len().min(120)]
+        );
+        // /panel kèm token đúng vẫn 301 sang /panel/ (giữ asset tương đối).
+        let resp = raw_get(port, "/panel?token=secret123").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 301"),
+            "/panel co token phai 301"
+        );
+        assert!(
+            resp.contains("Location: /panel/?token=secret123"),
+            "301 phai giu query token"
+        );
+        // API không token vẫn trả JSON 401 (không đổi).
+        let resp = raw_get(port, "/panel/api/bots").await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "API khong token phai 401"
+        );
+        assert!(
+            resp.contains("Content-Type: application/json"),
+            "API phai tra JSON"
+        );
+        server.abort();
+        let _ = std::fs::remove_file(&path);
     }
 }
