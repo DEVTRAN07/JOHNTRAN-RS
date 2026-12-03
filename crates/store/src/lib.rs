@@ -198,6 +198,13 @@ pub struct ThreadData {
     // (ghi lười lúc đếm). Option: dữ liệu cũ thiếu field → None.
     pub stk_top_week: Option<u64>,
     pub stk_top_counts: Option<HashMap<u32, u64>>,
+    // Cờ migrate renumber khung 2026-12-03: đếm /stk top tuần hiện tại
+    // đã đổi key id cũ → id mới (xem autocmds::stk_migrate_top_counts)
+    // hay chưa. None = dữ liệu cũ (chưa migrate — router migrate lười
+    // lúc đọc/ghi rồi ghi lại cờ); Some(true) = đã migrate, không đổi
+    // nữa (tránh migrate 2 lần làm lệch id vì bảng renumber là song ánh
+    // 1–200). Option: dữ liệu cũ thiếu field → None.
+    pub stk_top_renumbered: Option<bool>,
     // Công tắc random màu /stk của nhóm (`/stk random mau on|off`,
     // chỉ admin bot; mặc định TẮT để không đổi hành vi `/stk dis`
     // hiện tại — None = TẮT, KHÁC cờ game `!== false`). Chỉ chế độ
@@ -293,6 +300,7 @@ mod tests {
         // -> None (= chưa đếm / random màu TẮT), không lỗi deserialize.
         assert_eq!(td.stk_top_week, None);
         assert_eq!(td.stk_top_counts, None);
+        assert_eq!(td.stk_top_renumbered, None);
         assert_eq!(td.stk_random_mau_enabled, None);
         // Round-trip giữ nguyên giá trị (kể cả false).
         let mut td2 = ThreadData::default();

@@ -1073,7 +1073,8 @@ pub fn stk_total_frames() -> usize {
 /// 1 mục (danh mục) khung theo chủ đề — tên mục lấy từ ảnh mẫu
 /// user gửi 2026-11-27 ~09:21 (36 mục tham chiếu), chỉ giữ các mục
 /// có khung thật; mục không có khung thật thì bỏ, đánh số lại liên
-/// tục. Hiện 200 khung thật → 10 mục, mỗi mục 20 khung liên tiếp.
+/// tục. Hiện 200 khung thật → 10 mục, mỗi mục 1 dải liên tục theo
+/// chủ đề (kích thước khác nhau, xem `STK_CATEGORIES`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StkCategory {
     pub id: u32,
@@ -1083,19 +1084,24 @@ pub struct StkCategory {
     pub last_frame: u32,
 }
 
-/// Bảng mục thật (10 mục × 20 khung = 200 khung + mục Premium 20 khung
-/// = 220 khung).
+/// Bảng mục thật (200 khung + mục Premium 20 khung = 220 khung).
+/// Renumber 2026-12-03 (user chốt "renumber theo mục"): mỗi mục 1 dải
+/// id LIÊN TỤC theo đúng chủ đề khung (không còn chia đều 20 khung/mục
+/// như trước — khung được xếp theo tên/vi, giữ nguyên thứ tự các mục):
+/// mục 1: 41 khung, 2: 12, 3: 12, 4: 23, 5: 12, 6: 10, 7: 42, 8: 10,
+/// 9: 20, 10: 18, Premium: 20. Trong mỗi mục, khung giữ thứ tự id cũ
+/// (ổn định). Khung Premium 201–220 KHÔNG đổi id.
 pub const STK_CATEGORIES: &[StkCategory] = &[
-    StkCategory { id: 1, name: "Anime & Biểu Cảm", icon: "🌸", first_frame: 1, last_frame: 20 },
-    StkCategory { id: 2, name: "Ma Thuật & Nguyên Tố", icon: "🔮", first_frame: 21, last_frame: 40 },
-    StkCategory { id: 3, name: "Tình Yêu & Huyền Bí", icon: "💖", first_frame: 41, last_frame: 60 },
-    StkCategory { id: 4, name: "Cosplay & Dễ Thương", icon: "🐾", first_frame: 61, last_frame: 80 },
-    StkCategory { id: 5, name: "Cảm Xúc & Năng Lượng", icon: "⚡", first_frame: 81, last_frame: 100 },
-    StkCategory { id: 6, name: "Halloween & Lễ Hội", icon: "🎃", first_frame: 101, last_frame: 120 },
-    StkCategory { id: 7, name: "Gaming & Quái Thú", icon: "🎮", first_frame: 121, last_frame: 140 },
-    StkCategory { id: 8, name: "Chiến Binh & Cổ Tích", icon: "⚔️", first_frame: 141, last_frame: 160 },
-    StkCategory { id: 9, name: "Thiên Nhiên & Ánh Trăng", icon: "🌙", first_frame: 161, last_frame: 180 },
-    StkCategory { id: 10, name: "Động Vật & Mùa Hè", icon: "🍩", first_frame: 181, last_frame: 200 },
+    StkCategory { id: 1, name: "Anime & Biểu Cảm", icon: "🌸", first_frame: 1, last_frame: 41 },
+    StkCategory { id: 2, name: "Ma Thuật & Nguyên Tố", icon: "🔮", first_frame: 42, last_frame: 53 },
+    StkCategory { id: 3, name: "Tình Yêu & Huyền Bí", icon: "💖", first_frame: 54, last_frame: 65 },
+    StkCategory { id: 4, name: "Cosplay & Dễ Thương", icon: "🐾", first_frame: 66, last_frame: 88 },
+    StkCategory { id: 5, name: "Cảm Xúc & Năng Lượng", icon: "⚡", first_frame: 89, last_frame: 100 },
+    StkCategory { id: 6, name: "Halloween & Lễ Hội", icon: "🎃", first_frame: 101, last_frame: 110 },
+    StkCategory { id: 7, name: "Gaming & Quái Thú", icon: "🎮", first_frame: 111, last_frame: 152 },
+    StkCategory { id: 8, name: "Chiến Binh & Cổ Tích", icon: "⚔️", first_frame: 153, last_frame: 162 },
+    StkCategory { id: 9, name: "Thiên Nhiên & Ánh Trăng", icon: "🌙", first_frame: 163, last_frame: 182 },
+    StkCategory { id: 10, name: "Động Vật & Mùa Hè", icon: "🍩", first_frame: 183, last_frame: 200 },
     StkCategory { id: 11, name: "Premium", icon: "👑", first_frame: 201, last_frame: 220 },
 ];
 
@@ -1110,6 +1116,62 @@ pub fn stk_category_of(frame_id: u32) -> Option<&'static StkCategory> {
     STK_CATEGORIES
         .iter()
         .find(|c| frame_id >= c.first_frame && frame_id <= c.last_frame)
+}
+
+/// Bảng đánh lại id khung tĩnh 1–200 theo mục (renumber 2026-12-03,
+/// user chốt): `(id_cũ, id_mới)`, xếp theo id cũ tăng dần. Khung giữ
+/// nguyên name/vi/file/icon — chỉ id + thứ tự trong `STK_CATALOG`
+/// đổi. Premium 201–220 KHÔNG có trong bảng (giữ nguyên id).
+/// Dùng để migrate dữ liệu cũ key theo id: đếm /stk top tuần hiện
+/// tại + overlay /get dis (xem `migrate_stk_overlay_ids`,
+/// `stk_migrate_top_counts`). Trong mỗi mục, id mới giữ thứ tự id cũ.
+pub const STK_FRAME_ID_RENUMBER: &[(u32, u32)] = &[
+    (1, 1), (2, 2), (3, 3), (4, 89), (5, 90), (6, 111), (7, 66), (8, 42), (9, 43), (10, 153),
+    (11, 163), (12, 112), (13, 154), (14, 155), (15, 54), (16, 44), (17, 55), (18, 4), (19, 67), (20, 156),
+    (21, 5), (22, 68), (23, 45), (24, 46), (25, 47), (26, 48), (27, 113), (28, 114), (29, 115), (30, 116),
+    (31, 117), (32, 118), (33, 157), (34, 49), (35, 50), (36, 51), (37, 164), (38, 52), (39, 165), (40, 56),
+    (41, 57), (42, 58), (43, 59), (44, 60), (45, 69), (46, 6), (47, 7), (48, 8), (49, 9), (50, 183),
+    (51, 70), (52, 71), (53, 72), (54, 73), (55, 74), (56, 75), (57, 76), (58, 10), (59, 166), (60, 167),
+    (61, 77), (62, 78), (63, 79), (64, 80), (65, 81), (66, 11), (67, 12), (68, 91), (69, 13), (70, 14),
+    (71, 82), (72, 83), (73, 15), (74, 16), (75, 92), (76, 17), (77, 18), (78, 19), (79, 20), (80, 21),
+    (81, 22), (82, 23), (83, 24), (84, 25), (85, 26), (86, 93), (87, 94), (88, 95), (89, 96), (90, 61),
+    (91, 62), (92, 63), (93, 64), (94, 27), (95, 28), (96, 29), (97, 30), (98, 31), (99, 32), (100, 33),
+    (101, 101), (102, 102), (103, 103), (104, 104), (105, 105), (106, 106), (107, 107), (108, 108), (109, 119), (110, 120),
+    (111, 121), (112, 122), (113, 123), (114, 109), (115, 158), (116, 124), (117, 159), (118, 168), (119, 169), (120, 170),
+    (121, 125), (122, 126), (123, 184), (124, 127), (125, 171), (126, 128), (127, 185), (128, 172), (129, 129), (130, 130),
+    (131, 131), (132, 65), (133, 132), (134, 133), (135, 186), (136, 110), (137, 134), (138, 84), (139, 135), (140, 136),
+    (141, 137), (142, 138), (143, 139), (144, 140), (145, 160), (146, 141), (147, 142), (148, 85), (149, 143), (150, 144),
+    (151, 97), (152, 98), (153, 86), (154, 145), (155, 146), (156, 99), (157, 173), (158, 161), (159, 53), (160, 174),
+    (161, 175), (162, 176), (163, 177), (164, 178), (165, 179), (166, 187), (167, 180), (168, 181), (169, 34), (170, 35),
+    (171, 36), (172, 37), (173, 38), (174, 39), (175, 40), (176, 41), (177, 147), (178, 148), (179, 149), (180, 150),
+    (181, 151), (182, 188), (183, 182), (184, 189), (185, 190), (186, 191), (187, 192), (188, 193), (189, 194), (190, 195),
+    (191, 196), (192, 197), (193, 198), (194, 199), (195, 200), (196, 87), (197, 152), (198, 88), (199, 100), (200, 162),
+];
+
+/// Id mới của khung tĩnh `old_id` sau renumber theo mục (1–200).
+/// Premium (201–220) + overlay (221+) giữ nguyên id → None (caller
+/// giữ id cũ). Ngoài khoảng → None.
+pub fn stk_renumber_frame_id(old_id: u32) -> Option<u32> {
+    STK_FRAME_ID_RENUMBER
+        .binary_search_by_key(&old_id, |&(old, _)| old)
+        .ok()
+        .map(|i| STK_FRAME_ID_RENUMBER[i].1)
+}
+
+/// Migrate đếm /stk top (id khung → lượt dùng, tuần hiện tại) từ id cũ
+/// sang id mới: key tĩnh 1–200 đổi theo bảng renumber, key Premium /
+/// overlay giữ nguyên. Thuần — test được. Nếu 2 key cũ dồn về 1 key
+/// mới (không xảy ra với bảng renumber song ánh, chỉ phòng thủ) thì
+/// cộng dồn lượt dùng.
+pub fn stk_migrate_top_counts(
+    counts: &std::collections::HashMap<u32, u64>,
+) -> std::collections::HashMap<u32, u64> {
+    let mut out: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    for (&id, &c) in counts.iter() {
+        let new_id = stk_renumber_frame_id(id).unwrap_or(id);
+        *out.entry(new_id).or_insert(0) += c;
+    }
+    out
 }
 
 /// Chuỗi ví dụ tên khung của 1 mục ("Tai mèo, Tức giận, …") — lấy
@@ -1281,6 +1343,39 @@ fn backfill_stk_overlay_vi(frames: &mut [StkOverlayFrame]) -> bool {
     changed
 }
 
+/// Đánh lại id khung overlay (data/stk_catalog_extra.json) sau
+/// renumber tĩnh: xếp overlay theo `(category_id, id_cũ)` rồi gán id
+/// tiếp sau dải tĩnh + Premium (bắt đầu 221), KHÔNG chèn vào dải
+/// tĩnh. File `{id_cũ}_a_{hash}.png` đổi tiền tố theo id mới (file
+/// `a_{hash}.png` chưa có id thì để `migrate_stk_overlay_filenames`
+/// lo sau). Trả true nếu đổi id/file khung nào.
+/// Idempotent: id mới đơn điệu theo id cũ trong cùng mục + mục không
+/// đổi nên lần load sau xếp lại đúng thứ tự cũ → gán lại đúng id cũ.
+/// Thuần, không IO — test được; `load_stk_overlay_state` gọi rồi ghi
+/// lại đĩa khi có đổi, để lần sau không phải đổi nữa.
+fn migrate_stk_overlay_ids(frames: &mut [StkOverlayFrame]) -> bool {
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by_key(|&i| (frames[i].category_id, frames[i].id));
+    let mut changed = false;
+    let mut next_id = STK_PREMIUM_LAST_ID + 1;
+    for &i in &order {
+        let old_id = frames[i].id;
+        if old_id != next_id {
+            // File theo mẫu `{id_cũ}_a_{hash}.png` → đổi tiền tố id.
+            let prefix = format!("{old_id}_");
+            if let Some(rest) = frames[i].file.strip_prefix(&prefix) {
+                frames[i].file = format!("{next_id}_{rest}");
+            }
+            frames[i].id = next_id;
+            changed = true;
+        }
+        next_id += 1;
+    }
+    // Giữ thứ tự trong file theo id mới (như trước khi migrate).
+    frames.sort_by_key(|f| f.id);
+    changed
+}
+
 fn load_stk_overlay_state() -> StkOverlayState {
     let mut raw: StkOverlay = std::fs::read_to_string(stk_overlay_path())
         .ok()
@@ -1290,12 +1385,15 @@ fn load_stk_overlay_state() -> StkOverlayState {
         .retain(|f| f.id > 200 && !f.file.is_empty() && !f.url.is_empty() && !f.name.is_empty());
     raw.frames.sort_by_key(|f| f.id);
     raw.frames.dedup_by_key(|f| f.id);
+    // Renumber 2026-12-03: overlay gán lại id 221+ theo (mục, id cũ)
+    // TRƯỚC khi đổi tên file (để tên file theo id mới).
+    let id_changed = migrate_stk_overlay_ids(&mut raw.frames);
     let file_changed = migrate_stk_overlay_filenames(&mut raw.frames);
     // Backfill `vi` cho khung cũ (lỗi 6): khung fetch trước đây có
     // `vi` == tên Anh (do /get dis không dịch) thì dịch lại bằng
     // vốn từ hiện tại; ghi đĩa 1 lần như migration tên file ở trên.
     let vi_changed = backfill_stk_overlay_vi(&mut raw.frames);
-    if file_changed || vi_changed {
+    if id_changed || file_changed || vi_changed {
         let _ = save_stk_overlay_state(&raw);
     }
     let (leaked, urls) = build_stk_overlay_leaked(&raw.frames);
@@ -2306,6 +2404,7 @@ pub fn stk_category_table_text(tag: &str) -> String {
     format!(
         "{tag} ✨ BẢNG MỤC KHUNG AVATAR DISCORD ({total} KHUNG) ✨\n\
          ━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\
+         ⚠️ Đã đánh lại số khung theo mục — số /stk dis <n> đã đổi, xem lại bảng mục.\n\
          📖 Xem chi tiết danh sách khung: stk dis muc <1-{ncats}>\n\
          👉 Ví dụ: stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)\n\
          🖼️ Ghép khung vào Avatar: stk dis <số_khung> (Ví dụ: stk dis 1)\n\
@@ -4074,11 +4173,28 @@ mod tests {
         assert_eq!(STK_CATEGORIES.len(), 11);
         assert_eq!(STK_TOTAL_FRAMES, 200);
         assert_eq!(STK_PREMIUM_TOTAL_FRAMES, 20);
-        // Các mục liên tiếp, không chồng, không hở: 1-20, 21-40, …, 181-200, 201-220.
+        // Renumber theo mục 2026-12-03: các mục liên tiếp, không chồng,
+        // không hở, nhưng KÍCH THƯỚC KHÁC NHAU theo chủ đề (không còn
+        // chia đều 20 khung/mục): 1-41, 42-53, 54-65, 66-88, 89-100,
+        // 101-110, 111-152, 153-162, 163-182, 183-200, 201-220.
+        let want: &[(u32, u32)] = &[
+            (1, 41),
+            (42, 53),
+            (54, 65),
+            (66, 88),
+            (89, 100),
+            (101, 110),
+            (111, 152),
+            (153, 162),
+            (163, 182),
+            (183, 200),
+            (201, 220),
+        ];
         let mut next = 1u32;
-        for c in STK_CATEGORIES {
+        for (c, &(first, last)) in STK_CATEGORIES.iter().zip(want.iter()) {
+            assert_eq!(c.first_frame, first, "mục {} first sai", c.id);
+            assert_eq!(c.last_frame, last, "mục {} last sai", c.id);
             assert_eq!(c.first_frame, next);
-            assert_eq!(c.last_frame, c.first_frame + 19);
             assert!(!c.name.is_empty() && !c.icon.is_empty());
             next = c.last_frame + 1;
         }
@@ -4093,10 +4209,14 @@ mod tests {
         assert_eq!(stk_category(10).unwrap().name, "Động Vật & Mùa Hè");
         assert_eq!(stk_category(11).unwrap().name, "Premium");
         assert_eq!(stk_category(12), None);
-        assert_eq!(stk_frames_in_category(1).len(), 20);
+        assert_eq!(stk_frames_in_category(1).len(), 41);
         assert_eq!(stk_frames_in_category(1).first().unwrap().id, 1);
-        assert_eq!(stk_frames_in_category(1).last().unwrap().id, 20);
-        assert_eq!(stk_frames_in_category(10).first().unwrap().id, 181);
+        assert_eq!(stk_frames_in_category(1).last().unwrap().id, 41);
+        assert_eq!(stk_frames_in_category(7).len(), 42);
+        assert_eq!(stk_frames_in_category(7).first().unwrap().id, 111);
+        assert_eq!(stk_frames_in_category(7).last().unwrap().id, 152);
+        assert_eq!(stk_frames_in_category(10).len(), 18);
+        assert_eq!(stk_frames_in_category(10).first().unwrap().id, 183);
         assert_eq!(stk_frames_in_category(11).len(), 20);
         assert_eq!(stk_frames_in_category(11).first().unwrap().id, 201);
         assert_eq!(stk_frames_in_category(11).last().unwrap().id, 220);
@@ -4134,29 +4254,160 @@ mod tests {
     }
 
     #[test]
+    fn stk_renumber_theo_muc_song_anh_va_giu_file() {
+        // Bảng renumber là song ánh 1–200 → 1–200 (đủ khung, không
+        // trùng, không mất khung); Premium 201–220 ngoài bảng.
+        assert_eq!(STK_FRAME_ID_RENUMBER.len(), 200);
+        let mut olds: Vec<u32> = STK_FRAME_ID_RENUMBER.iter().map(|&(o, _)| o).collect();
+        olds.sort_unstable();
+        assert_eq!(olds, (1..=200u32).collect::<Vec<_>>());
+        let mut news: Vec<u32> = STK_FRAME_ID_RENUMBER.iter().map(|&(_, n)| n).collect();
+        news.sort_unstable();
+        assert_eq!(news, (1..=200u32).collect::<Vec<_>>());
+        assert_eq!(stk_renumber_frame_id(201), None);
+        assert_eq!(stk_renumber_frame_id(221), None);
+        assert_eq!(stk_renumber_frame_id(0), None);
+        // Điểm neo theo chủ đề: Angry vẫn #1 (đầu mục 1); Ki Energy
+        // 4→89 (đầu mục 5 Năng Lượng); Hologram Dragon 12→112 (mục 7
+        // Gaming); Fallen Angel 10→153 (đầu mục 8); Sakura 11→163
+        // (đầu mục 9); Derpy Frog 50→183 (đầu mục 10); Shenron
+        // 170→35 (về mục 1 Anime cùng Dragon Ball).
+        assert_eq!(stk_renumber_frame_id(1), Some(1));
+        assert_eq!(stk_renumber_frame_id(4), Some(89));
+        assert_eq!(stk_renumber_frame_id(12), Some(112));
+        assert_eq!(stk_renumber_frame_id(10), Some(153));
+        assert_eq!(stk_renumber_frame_id(11), Some(163));
+        assert_eq!(stk_renumber_frame_id(50), Some(183));
+        assert_eq!(stk_renumber_frame_id(170), Some(35));
+        // Tra theo id mới ra đúng khung cũ (name/vi/file không đổi).
+        assert_eq!(stk_decoration(89).unwrap().name, "Ki Energy");
+        assert_eq!(stk_decoration(89).unwrap().file, "4_a_f3af281c65cf0cf590e9e1f59e9c6cf6.png");
+        assert_eq!(stk_decoration(112).unwrap().name, "Hologram Dragon");
+        assert_eq!(stk_decoration(35).unwrap().name, "Shenron");
+        assert_eq!(stk_decoration(183).unwrap().name, "Derpy Frog");
+        assert_eq!(stk_decoration(162).unwrap().name, "Timekeeper's Clock");
+        // URL khung tĩnh vẫn theo tên file cũ (tải được từ GitHub raw).
+        assert!(
+            stk_frame_url(89).unwrap().ends_with("/4_a_f3af281c65cf0cf590e9e1f59e9c6cf6.png"),
+            "url khung 89 sai"
+        );
+        // Bảng mục báo breaking change rõ ràng.
+        let t = stk_category_table_text("@Quang");
+        assert!(t.contains("Đã đánh lại số khung theo mục"), "got: {t}");
+        assert!(t.contains("số /stk dis <n> đã đổi"), "got: {t}");
+    }
+
+    #[test]
+    fn stk_migrate_top_counts_doi_id_cu_sang_moi() {
+        let counts: std::collections::HashMap<u32, u64> =
+            [(4u32, 5u64), (12, 3), (201, 7), (250, 2)]
+                .iter()
+                .cloned()
+                .collect();
+        let out = stk_migrate_top_counts(&counts);
+        // Tĩnh đổi theo bảng; Premium (201) + overlay (250) giữ nguyên.
+        assert_eq!(out.get(&89), Some(&5));
+        assert_eq!(out.get(&112), Some(&3));
+        assert_eq!(out.get(&201), Some(&7));
+        assert_eq!(out.get(&250), Some(&2));
+        assert_eq!(out.len(), 4);
+        assert!(out.get(&4).is_none() && out.get(&12).is_none());
+    }
+
+    #[test]
+    fn migrate_stk_overlay_ids_xep_theo_muc_roi_gan_221() {
+        // Overlay cũ: id 230 (mục 3), 221 (mục 1), 240 (mục mới 12),
+        // 225 (mục 1) — xếp theo (mục, id cũ) rồi gán 221+; file đổi
+        // tiền tố id theo; lần 2 không đổi nữa (idempotent).
+        let mut frames = vec![
+            StkOverlayFrame {
+                id: 230,
+                name: "C".to_string(),
+                vi: "C".to_string(),
+                file: "230_a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png".to_string(),
+                icon: "✨".to_string(),
+                url: "https://x/230".to_string(),
+                category_id: 3,
+            },
+            StkOverlayFrame {
+                id: 221,
+                name: "A".to_string(),
+                vi: "A".to_string(),
+                file: "221_a_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png".to_string(),
+                icon: "✨".to_string(),
+                url: "https://x/221".to_string(),
+                category_id: 1,
+            },
+            StkOverlayFrame {
+                id: 240,
+                name: "D".to_string(),
+                vi: "D".to_string(),
+                file: "240_a_cccccccccccccccccccccccccccccccc.png".to_string(),
+                icon: "✨".to_string(),
+                url: "https://x/240".to_string(),
+                category_id: 12,
+            },
+            StkOverlayFrame {
+                id: 225,
+                name: "B".to_string(),
+                vi: "B".to_string(),
+                file: "225_a_dddddddddddddddddddddddddddddddd.png".to_string(),
+                icon: "✨".to_string(),
+                url: "https://x/225".to_string(),
+                category_id: 1,
+            },
+        ];
+        assert!(migrate_stk_overlay_ids(&mut frames));
+        // Mục 1 trước: A (cũ 221) → 221, B (cũ 225) → 222; mục 3: C → 223;
+        // mục mới 12 cuối: D → 224.
+        assert_eq!(frames[0].id, 221);
+        assert_eq!(frames[0].name, "A");
+        assert_eq!(frames[1].id, 222);
+        assert_eq!(frames[1].name, "B");
+        assert_eq!(frames[1].file, "222_a_dddddddddddddddddddddddddddddddd.png");
+        assert_eq!(frames[2].id, 223);
+        assert_eq!(frames[2].name, "C");
+        assert_eq!(frames[2].file, "223_a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        assert_eq!(frames[3].id, 224);
+        assert_eq!(frames[3].name, "D");
+        assert!(!migrate_stk_overlay_ids(&mut frames), "lần 2 phải không đổi");
+        assert_eq!(frames[0].id, 221);
+        assert_eq!(frames[3].id, 224);
+    }
+
+    #[test]
     fn stk_catalog_ten_file_theo_mau_va_ten_chuan_discord() {
-        // Mẫu tên file: `{id}_...png`; khung hash thì `{id}_a_{hash32}.png`;
-        // id = vị trí trong catalog (không lệch, không trùng tên/file).
+        // Renumber theo mục 2026-12-03: tên file GIỮ NGUYÊN id cũ
+        // (URL GitHub raw theo tên file cũ vẫn tải được) — mẫu tên file
+        // là `{id_cũ}_...png`; khung hash thì `{id_cũ}_a_{hash32}.png`.
+        // Id mới = vị trí trong catalog (không lệch, không trùng tên/file).
         let mut names = std::collections::HashSet::new();
         let mut files = std::collections::HashSet::new();
         for d in STK_CATALOG.iter() {
+            let old_id = STK_FRAME_ID_RENUMBER
+                .iter()
+                .find(|&&(_, new)| new == d.id)
+                .map(|&(old, _)| old)
+                .expect("khung tĩnh phải có trong bảng renumber");
             assert!(
-                d.file.starts_with(&format!("{}_", d.id)),
-                "khung #{} file sai mẫu: {}",
+                d.file.starts_with(&format!("{old_id}_")),
+                "khung #{} (cũ #{}) file sai mẫu: {}",
                 d.id,
+                old_id,
                 d.file
             );
             assert!(names.insert(d.name), "trùng tên: {}", d.name);
             assert!(files.insert(d.file), "trùng file: {}", d.file);
-            if let Some(rest) = d.file.strip_prefix(&format!("{}_a_", d.id)) {
+            if let Some(rest) = d.file.strip_prefix(&format!("{old_id}_a_")) {
                 let seg = rest.strip_suffix(".png").unwrap();
                 if seg.len() == 32 && seg.chars().all(|c| c.is_ascii_hexdigit()) {
-                    // Dạng hash Discord: `{id}_a_{hash32}.png` — đúng mẫu.
+                    // Dạng hash Discord: `{id_cũ}_a_{hash32}.png` — đúng mẫu.
                 } else {
                     // Dạng slug mà tên gốc bắt đầu bằng mạo từ "A":
-                    // #118 "A Real Fungi" -> `118_a_real_fungi.png`,
-                    // #185 "A Duck" -> `185_a_duck.png` — `a_` ở đây là
-                    // mạo từ, KHÔNG phải tiền tố hash; slug phải snake_case.
+                    // #168 (cũ #118) "A Real Fungi" -> `118_a_real_fungi.png`,
+                    // #190 (cũ #185) "A Duck" -> `185_a_duck.png` — `a_` ở
+                    // đây là mạo từ, KHÔNG phải tiền tố hash; slug phải
+                    // snake_case.
                     assert!(
                         seg.chars()
                             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
@@ -4174,13 +4425,16 @@ mod tests {
             );
         }
         // Tên đã sửa theo tên gốc Discord trên elwey.fr (kiểm chứng 2026-12-02).
-        assert_eq!(stk_decoration(32).unwrap().name, "Viper Poison Cloud");
-        assert_eq!(stk_decoration(34).unwrap().name, "Purple Magic Portal");
-        assert_eq!(stk_decoration(41).unwrap().name, "Lovestruck");
-        assert_eq!(stk_decoration(42).unwrap().name, "Crimson Candlelight");
-        assert_eq!(stk_decoration(43).unwrap().name, "Bloodthirsty");
-        assert_eq!(stk_decoration(32).unwrap().vi, "Mây độc Viper");
-        assert_eq!(stk_decoration(43).unwrap().vi, "Khát máu");
+        // Id mới sau renumber: Viper Poison Cloud 32→118, Purple Magic
+        // Portal 34→49, Lovestruck 41→57, Crimson Candlelight 42→58,
+        // Bloodthirsty 43→59.
+        assert_eq!(stk_decoration(118).unwrap().name, "Viper Poison Cloud");
+        assert_eq!(stk_decoration(49).unwrap().name, "Purple Magic Portal");
+        assert_eq!(stk_decoration(57).unwrap().name, "Lovestruck");
+        assert_eq!(stk_decoration(58).unwrap().name, "Crimson Candlelight");
+        assert_eq!(stk_decoration(59).unwrap().name, "Bloodthirsty");
+        assert_eq!(stk_decoration(118).unwrap().vi, "Mây độc Viper");
+        assert_eq!(stk_decoration(59).unwrap().vi, "Khát máu");
     }
 
     #[test]
@@ -4575,9 +4829,13 @@ mod tests {
         // Đợt 2 2026-12-03: catalog tĩnh 1–200 + Premium 201–220 phải
         // có `vi` tiếng Việt; chỉ tên riêng/thương hiệu mới giữ
         // nguyên tên Anh (whitelist dưới — `vi` == `name` có chủ ý).
+        // Renumber theo mục 2026-12-03: whitelist theo id MỚI
+        // (cùng 20 khung tên riêng/thương hiệu, chỉ id đổi).
         const PROPER_NOUN_IDS: &[u32] = &[
-            58, 61, 111, 113, 115, 130, 131, 134, 136, 138, 139, 144, 147, 150, 155,
-            169, 170, 173, 176, 181,
+            10, 34, 35, 38, 41,
+            77, 84, 110, 121, 123,
+            130, 131, 133, 135, 140,
+            142, 144, 146, 151, 158
         ];
         for d in STK_CATALOG.iter().chain(STK_PREMIUM_CATALOG.iter()) {
             assert!(!d.vi.trim().is_empty(), "khung #{} thiếu vi", d.id);
@@ -4588,23 +4846,24 @@ mod tests {
             }
         }
         // Spot-check bản dịch đợt 2.
-        assert_eq!(stk_decoration(51).unwrap().vi, "Mũ mèo Neon (Xanh Dương)");
-        assert_eq!(stk_decoration(56).unwrap().vi, "Mèo tinh nghịch");
-        assert_eq!(stk_decoration(75).unwrap().vi, "Hào quang xanh dương");
-        assert_eq!(stk_decoration(100).unwrap().vi, "Rơi nước mắt (Hồng)");
-        assert_eq!(stk_decoration(132).unwrap().vi, "Mắt tiên tri");
-        assert_eq!(stk_decoration(145).unwrap().vi, "Phượng hoàng");
-        assert_eq!(stk_decoration(151).unwrap().vi, "Tôi đang nhảy!");
-        assert_eq!(stk_decoration(177).unwrap().vi, "Zed hoa linh");
+        assert_eq!(stk_decoration(70).unwrap().vi, "Mũ mèo Neon (Xanh Dương)");
+        assert_eq!(stk_decoration(75).unwrap().vi, "Mèo tinh nghịch");
+        assert_eq!(stk_decoration(92).unwrap().vi, "Hào quang xanh dương");
+        assert_eq!(stk_decoration(33).unwrap().vi, "Rơi nước mắt (Hồng)");
+        assert_eq!(stk_decoration(65).unwrap().vi, "Mắt tiên tri");
+        assert_eq!(stk_decoration(160).unwrap().vi, "Phượng hoàng");
+        assert_eq!(stk_decoration(97).unwrap().vi, "Tôi đang nhảy!");
+        assert_eq!(stk_decoration(147).unwrap().vi, "Zed hoa linh");
         assert_eq!(
-            stk_decoration(200).unwrap().vi,
+            stk_decoration(162).unwrap().vi,
             "Đồng hồ người giữ thời gian"
         );
-        // `name`/`id`/`file` không đổi (đổi id làm vỡ /stk dis <n> cũ).
-        assert_eq!(stk_decoration(51).unwrap().name, "Neon Cat Hoodie (Blue)");
-        assert_eq!(stk_decoration(200).unwrap().name, "Timekeeper's Clock");
+        // Renumber theo mục 2026-12-03: `name`/`vi`/`file` không đổi,
+        // chỉ id đổi (51→70, 200→162); file giữ tên cũ theo id cũ.
+        assert_eq!(stk_decoration(70).unwrap().name, "Neon Cat Hoodie (Blue)");
+        assert_eq!(stk_decoration(162).unwrap().name, "Timekeeper's Clock");
         assert_eq!(
-            stk_decoration(200).unwrap().file,
+            stk_decoration(162).unwrap().file,
             "200_timekeepers_clock.png"
         );
     }
@@ -5128,103 +5387,103 @@ pub static STK_CATALOG: &[StkDecoration; 200] = &[
     StkDecoration { id: 1, name: "Angry", vi: "Tức giận", file: "1_a_3c97a2d37f433a7913a1c7b7a735d000.png", icon: "💢" },
     StkDecoration { id: 2, name: "Cat Ears", vi: "Tai mèo", file: "2_a_c3cffc19e9784f7d0b005eecdf1b566e.png", icon: "🐱" },
     StkDecoration { id: 3, name: "Dismay", vi: "Hoang mang", file: "3_a_51d3bb502109eec26c76386ec980bc8b.png", icon: "💧" },
-    StkDecoration { id: 4, name: "Ki Energy", vi: "Khí thế", file: "4_a_f3af281c65cf0cf590e9e1f59e9c6cf6.png", icon: "⚡" },
-    StkDecoration { id: 5, name: "Radiating Energy", vi: "Hào quang tím", file: "5_a_c7e1751e8122f1b475cb3006966fb28c.png", icon: "🔮" },
-    StkDecoration { id: 6, name: "Reyna's Leer", vi: "Mắt Reyna", file: "6_a_a87e3efa4de2956331831681231ce63b.png", icon: "👁️" },
-    StkDecoration { id: 7, name: "Astronaut Helmet", vi: "Mũ phi hành gia", file: "7_a_c9b84ee80a335a9d59b69352e34574f6.png", icon: "👨‍🚀" },
-    StkDecoration { id: 8, name: "Solar Orbit", vi: "Vòng lửa Mặt Trời", file: "8_a_9a6bf0ab30a6719d6eb09fa4996984ca.png", icon: "🔥" },
-    StkDecoration { id: 9, name: "Stardust", vi: "Bụi sao tinh tú", file: "9_a_a47890109a231f72dae7b17b27164676.png", icon: "✨" },
-    StkDecoration { id: 10, name: "Fallen Angel", vi: "Cánh thiên thần đen", file: "10_a_0559ecfc5e0d72ed1a2c5f1a6fd84558.png", icon: "🪽" },
-    StkDecoration { id: 11, name: "Sakura", vi: "Hoa anh đào", file: "11_sakura.png", icon: "🌸" },
-    StkDecoration { id: 12, name: "Hologram Dragon", vi: "Rồng Hologram", file: "12_hologram_dragon.png", icon: "🐉" },
-    StkDecoration { id: 13, name: "Cyber Katana", vi: "Kiếm Cyber", file: "13_cyber_katana.png", icon: "🗡️" },
-    StkDecoration { id: 14, name: "Malefic Crown", vi: "Vương miện hắc ám", file: "14_malefic_crown.png", icon: "👑" },
-    StkDecoration { id: 15, name: "Heartbloom", vi: "Trái tim nở hoa", file: "15_heartbloom.png", icon: "💖" },
-    StkDecoration { id: 16, name: "Glowing Runes", vi: "Cổ tự ma thuật", file: "16_glowing_runes.png", icon: "🌀" },
-    StkDecoration { id: 17, name: "Ghosts", vi: "Bóng ma bí ẩn", file: "17_ghosts.png", icon: "👻" },
-    StkDecoration { id: 18, name: "Dragon Balls", vi: "Ngọc rồng", file: "18_dragon_balls.png", icon: "🔮" },
-    StkDecoration { id: 19, name: "Neon Cat Hoodie", vi: "Mũ mèo Neon", file: "19_neon_cat_hoodie.png", icon: "🐾" },
-    StkDecoration { id: 20, name: "Angel Wings", vi: "Cánh thiên thần", file: "20_angel.png", icon: "👼" },
-    StkDecoration { id: 21, name: "Kitsune", vi: "Cáo Kitsune", file: "21_kitsune.png", icon: "🦊" },
-    StkDecoration { id: 22, name: "Devil Horns", vi: "Sừng ác ma", file: "22_devil.png", icon: "😈" },
-    StkDecoration { id: 23, name: "Fire Flame", vi: "Lửa rực cháy", file: "23_fire.png", icon: "🔥" },
-    StkDecoration { id: 24, name: "Ocean Wave", vi: "Sóng biển", file: "24_water.png", icon: "🌊" },
-    StkDecoration { id: 25, name: "Lightning Surge", vi: "Sấm sét", file: "25_lightning.png", icon: "⚡" },
-    StkDecoration { id: 26, name: "Black Hole", vi: "Hố đen vũ trụ", file: "26_black_hole.png", icon: "🌌" },
-    StkDecoration { id: 27, name: "UFO Abduction", vi: "Tàu ngoài hành tinh", file: "27_ufo.png", icon: "🛸" },
-    StkDecoration { id: 28, name: "Glitch Matrix", vi: "Ma trận Glitch", file: "28_glitch.png", icon: "💠" },
-    StkDecoration { id: 29, name: "Cybernetic Visor", vi: "Kính Cybernetic", file: "29_cybernetic.png", icon: "🕶️" },
-    StkDecoration { id: 30, name: "Blade Storm", vi: "Bão phi tiêu Jett", file: "30_blade_storm.png", icon: "🗡️" },
-    StkDecoration { id: 31, name: "Omen's Cowl", vi: "Mũ trùm Omen", file: "31_omens_cowl.png", icon: "👤" },
-    StkDecoration { id: 32, name: "Viper Poison Cloud", vi: "Mây độc Viper", file: "32_viper_poison_cloud.png", icon: "🧪" },
-    StkDecoration { id: 33, name: "Flaming Sword", vi: "Kiếm lửa hừng hực", file: "33_flaming_sword.png", icon: "⚔️" },
-    StkDecoration { id: 34, name: "Purple Magic Portal", vi: "Cổng ma thuật tím", file: "34_magic_portal_purple.png", icon: "🌀" },
-    StkDecoration { id: 35, name: "Fairy Sprites", vi: "Tiên nữ lấp lánh", file: "35_fairy_sprites.png", icon: "✨" },
-    StkDecoration { id: 36, name: "Phoenix Aura", vi: "Phượng hoàng lửa", file: "36_phoenix.png", icon: "🦅" },
-    StkDecoration { id: 37, name: "Aurora Borealis", vi: "Cực quang phương bắc", file: "37_aurora.png", icon: "🌌" },
-    StkDecoration { id: 38, name: "Water Bubbles", vi: "Bong bóng nước", file: "38_bubble.png", icon: "🫧" },
-    StkDecoration { id: 39, name: "Summer Fireflies", vi: "Đom đóm mùa hè", file: "39_fireflies.png", icon: "✨" },
-    StkDecoration { id: 40, name: "Aim For Love", vi: "Mũi tên tình yêu", file: "40_aim_for_love.png", icon: "💘" },
-    StkDecoration { id: 41, name: "Lovestruck", vi: "Si tình", file: "41_lovestruck.png", icon: "💕" },
-    StkDecoration { id: 42, name: "Crimson Candlelight", vi: "Ánh nến đỏ thắm", file: "42_candlelight_crimson.png", icon: "🕯️" },
-    StkDecoration { id: 43, name: "Bloodthirsty", vi: "Khát máu", file: "43_bloodthirsty.png", icon: "🩸" },
-    StkDecoration { id: 44, name: "Midnight Witch Hat", vi: "Mũ phù thủy bóng đêm", file: "44_witch_hat_midnight.png", icon: "🧙‍♀️" },
-    StkDecoration { id: 45, name: "Ramen Bowl", vi: "Tô mì Ramen bốc khói", file: "45_ramen_bowl.png", icon: "🍜" },
-    StkDecoration { id: 46, name: "Starry Eyed", vi: "Mắt sao lung linh", file: "46_starry_eyed.png", icon: "🤩" },
-    StkDecoration { id: 47, name: "In Love Hearts", vi: "Mắt trái tim yêu thương", file: "47_in_love.png", icon: "😍" },
-    StkDecoration { id: 48, name: "Shocked Pulse", vi: "Giật mình kinh ngạc", file: "48_shocked.png", icon: "⚡" },
-    StkDecoration { id: 49, name: "Soul Leaving Body", vi: "Hồn lìa khỏi xác", file: "49_soul_leaving_body.png", icon: "👻" },
-    StkDecoration { id: 50, name: "Derpy Frog", vi: "Chú ếch ngố", file: "50_frog_derpy.png", icon: "🐸" },
-    StkDecoration { id: 51, name: "Neon Cat Hoodie (Blue)", vi: "Mũ mèo Neon (Xanh Dương)", file: "51_neon_cat_hoodie_blue.png", icon: "🐱" },
-    StkDecoration { id: 52, name: "Neon Cat Hoodie (Pink)", vi: "Mũ mèo Neon (Hồng)", file: "52_neon_cat_hoodie_pink.png", icon: "🐱" },
-    StkDecoration { id: 53, name: "Neon Cat Hoodie (Black)", vi: "Mũ mèo Neon (Đen)", file: "53_neon_cat_hoodie_black.png", icon: "🐱" },
-    StkDecoration { id: 54, name: "Neon Decora Hair", vi: "Tóc Decora Neon", file: "54_neon_decora_hair.png", icon: "✨" },
-    StkDecoration { id: 55, name: "Neon Spike Choker", vi: "Vòng cổ gai Neon", file: "55_neon_spike_choker.png", icon: "✨" },
-    StkDecoration { id: 56, name: "Mischievous Kitties", vi: "Mèo tinh nghịch", file: "56_mischievous_kitties.png", icon: "🐱" },
-    StkDecoration { id: 57, name: "Skully Charms", vi: "Bùa đầu lâu", file: "57_skully_charms.png", icon: "💀" },
-    StkDecoration { id: 58, name: "Rawr xD", vi: "Rawr xD", file: "58_rawr_xd.png", icon: "✨" },
-    StkDecoration { id: 59, name: "Bonsai", vi: "Cây Bonsai", file: "59_bonsai.png", icon: "🪴" },
-    StkDecoration { id: 60, name: "Sakura City", vi: "Thành phố hoa anh đào", file: "60_sakura_city.png", icon: "🌸" },
-    StkDecoration { id: 61, name: "O.N.I", vi: "O.N.I", file: "61_o_n_i.png", icon: "👺" },
-    StkDecoration { id: 62, name: "Jingasa", vi: "Mũ Jingasa", file: "62_jingasa.png", icon: "✨" },
-    StkDecoration { id: 63, name: "Cat Onesie", vi: "Đồ mèo liền thân", file: "63_cat_onesie.png", icon: "🐱" },
-    StkDecoration { id: 64, name: "Cat Onesie (Pink)", vi: "Đồ mèo liền thân (Hồng)", file: "64_cat_onesie_pink.png", icon: "🐱" },
-    StkDecoration { id: 65, name: "Cat Onesie (Black)", vi: "Đồ mèo liền thân (Đen)", file: "65_cat_onesie_black.png", icon: "🐱" },
-    StkDecoration { id: 66, name: "Shy", vi: "Ngại ngùng", file: "66_shy.png", icon: "🥺" },
-    StkDecoration { id: 67, name: "Shy (In Love)", vi: "Ngại ngùng (Đang yêu)", file: "67_shy_in_love.png", icon: "💖" },
-    StkDecoration { id: 68, name: "Rumbling", vi: "Rung chuyển", file: "68_rumbling.png", icon: "💥" },
-    StkDecoration { id: 69, name: "Magical Girl", vi: "Cô gái ma thuật", file: "69_magical_girl.png", icon: "🧙" },
-    StkDecoration { id: 70, name: "Sakura Scholar", vi: "Học giả hoa anh đào", file: "70_sakura_scholar.png", icon: "🌸" },
-    StkDecoration { id: 71, name: "Sushi Roll", vi: "Cuộn Sushi", file: "71_sushi_roll.png", icon: "🍣" },
-    StkDecoration { id: 72, name: "Ramen Bowl (Toppings)", vi: "Tô mì Ramen (Đầy topping)", file: "72_ramen_bowl_toppings.png", icon: "🍜" },
-    StkDecoration { id: 73, name: "Angry (Pink)", vi: "Tức giận (Hồng)", file: "73_angry_pink.png", icon: "💢" },
-    StkDecoration { id: 74, name: "Angry (Yellow)", vi: "Tức giận (Vàng)", file: "74_angry_yellow.png", icon: "💢" },
-    StkDecoration { id: 75, name: "Radiating Energy (Blue)", vi: "Hào quang xanh dương", file: "75_radiating_energy_blue.png", icon: "🔮" },
-    StkDecoration { id: 76, name: "Sweat Drops", vi: "Giọt mồ hôi", file: "76_sweat_drops.png", icon: "💧" },
-    StkDecoration { id: 77, name: "Sweat Drops (Cyan)", vi: "Giọt mồ hôi (Xanh lơ)", file: "77_sweat_drops_cyan.png", icon: "💧" },
-    StkDecoration { id: 78, name: "Sweat Drops (Pink)", vi: "Giọt mồ hôi (Hồng)", file: "78_sweat_drops_pink.png", icon: "💧" },
-    StkDecoration { id: 79, name: "Soul Leaving Body (Blue)", vi: "Hồn lìa khỏi xác (Xanh dương)", file: "79_soul_leaving_body_blue.png", icon: "👻" },
-    StkDecoration { id: 80, name: "Starry Eyed (Green)", vi: "Mắt sao (Xanh lá)", file: "80_starry_eyed_green.png", icon: "🤩" },
-    StkDecoration { id: 81, name: "Starry Eyed (Pink)", vi: "Mắt sao (Hồng)", file: "81_starry_eyed_pink.png", icon: "🤩" },
-    StkDecoration { id: 82, name: "Shocked (Green)", vi: "Giật mình (Xanh lá)", file: "82_shocked_green.png", icon: "⚡" },
-    StkDecoration { id: 83, name: "Shocked (Yellow)", vi: "Giật mình (Vàng)", file: "83_shocked_yellow.png", icon: "⚡" },
-    StkDecoration { id: 84, name: "In Love (Blue)", vi: "Đang yêu (Xanh dương)", file: "84_in_love_blue.png", icon: "💖" },
-    StkDecoration { id: 85, name: "In Love (Green)", vi: "Đang yêu (Xanh lá)", file: "85_in_love_green.png", icon: "💖" },
-    StkDecoration { id: 86, name: "Ki Energy (Green)", vi: "Khí thế (Xanh lá)", file: "86_ki_energy_green.png", icon: "⚡" },
-    StkDecoration { id: 87, name: "Ki Energy (Cyan)", vi: "Khí thế (Xanh lơ)", file: "87_ki_energy_cyan.png", icon: "⚡" },
-    StkDecoration { id: 88, name: "Ki Energy (Blue)", vi: "Khí thế (Xanh dương)", file: "88_ki_energy_blue.png", icon: "⚡" },
-    StkDecoration { id: 89, name: "Ki Energy (Fuchsia)", vi: "Khí thế (Hồng đậm)", file: "89_ki_energy_fuchsia.png", icon: "⚡" },
-    StkDecoration { id: 90, name: "Heartbloom (Purple)", vi: "Trái tim nở hoa (Tím)", file: "90_heartbloom_purple.png", icon: "💖" },
-    StkDecoration { id: 91, name: "Heartbloom (Blue)", vi: "Trái tim nở hoa (Xanh dương)", file: "91_heartbloom_blue.png", icon: "💖" },
-    StkDecoration { id: 92, name: "Heartbloom (Yellow)", vi: "Trái tim nở hoa (Vàng)", file: "92_heartbloom_yellow.png", icon: "💖" },
-    StkDecoration { id: 93, name: "Heartbloom (Green)", vi: "Trái tim nở hoa (Xanh lá)", file: "93_heartbloom_green.png", icon: "💖" },
-    StkDecoration { id: 94, name: "Dismay (Purple)", vi: "Hoang mang (Tím)", file: "94_dismay_purple.png", icon: "💧" },
-    StkDecoration { id: 95, name: "Dismay (Pink)", vi: "Hoang mang (Hồng)", file: "95_dismay_pink.png", icon: "💧" },
-    StkDecoration { id: 96, name: "Dismay (Yellow)", vi: "Hoang mang (Vàng)", file: "96_dismay_yellow.png", icon: "💧" },
-    StkDecoration { id: 97, name: "Dismay (Green)", vi: "Hoang mang (Xanh lá)", file: "97_dismay_green.png", icon: "💧" },
-    StkDecoration { id: 98, name: "In Tears", vi: "Rơi nước mắt", file: "98_in_tears.png", icon: "😭" },
-    StkDecoration { id: 99, name: "In Tears (Purple)", vi: "Rơi nước mắt (Tím)", file: "99_in_tears_purple.png", icon: "😭" },
-    StkDecoration { id: 100, name: "In Tears (Pink)", vi: "Rơi nước mắt (Hồng)", file: "100_in_tears_pink.png", icon: "😭" },
+    StkDecoration { id: 4, name: "Dragon Balls", vi: "Ngọc rồng", file: "18_dragon_balls.png", icon: "🔮" },
+    StkDecoration { id: 5, name: "Kitsune", vi: "Cáo Kitsune", file: "21_kitsune.png", icon: "🦊" },
+    StkDecoration { id: 6, name: "Starry Eyed", vi: "Mắt sao lung linh", file: "46_starry_eyed.png", icon: "🤩" },
+    StkDecoration { id: 7, name: "In Love Hearts", vi: "Mắt trái tim yêu thương", file: "47_in_love.png", icon: "😍" },
+    StkDecoration { id: 8, name: "Shocked Pulse", vi: "Giật mình kinh ngạc", file: "48_shocked.png", icon: "⚡" },
+    StkDecoration { id: 9, name: "Soul Leaving Body", vi: "Hồn lìa khỏi xác", file: "49_soul_leaving_body.png", icon: "👻" },
+    StkDecoration { id: 10, name: "Rawr xD", vi: "Rawr xD", file: "58_rawr_xd.png", icon: "✨" },
+    StkDecoration { id: 11, name: "Shy", vi: "Ngại ngùng", file: "66_shy.png", icon: "🥺" },
+    StkDecoration { id: 12, name: "Shy (In Love)", vi: "Ngại ngùng (Đang yêu)", file: "67_shy_in_love.png", icon: "💖" },
+    StkDecoration { id: 13, name: "Magical Girl", vi: "Cô gái ma thuật", file: "69_magical_girl.png", icon: "🧙" },
+    StkDecoration { id: 14, name: "Sakura Scholar", vi: "Học giả hoa anh đào", file: "70_sakura_scholar.png", icon: "🌸" },
+    StkDecoration { id: 15, name: "Angry (Pink)", vi: "Tức giận (Hồng)", file: "73_angry_pink.png", icon: "💢" },
+    StkDecoration { id: 16, name: "Angry (Yellow)", vi: "Tức giận (Vàng)", file: "74_angry_yellow.png", icon: "💢" },
+    StkDecoration { id: 17, name: "Sweat Drops", vi: "Giọt mồ hôi", file: "76_sweat_drops.png", icon: "💧" },
+    StkDecoration { id: 18, name: "Sweat Drops (Cyan)", vi: "Giọt mồ hôi (Xanh lơ)", file: "77_sweat_drops_cyan.png", icon: "💧" },
+    StkDecoration { id: 19, name: "Sweat Drops (Pink)", vi: "Giọt mồ hôi (Hồng)", file: "78_sweat_drops_pink.png", icon: "💧" },
+    StkDecoration { id: 20, name: "Soul Leaving Body (Blue)", vi: "Hồn lìa khỏi xác (Xanh dương)", file: "79_soul_leaving_body_blue.png", icon: "👻" },
+    StkDecoration { id: 21, name: "Starry Eyed (Green)", vi: "Mắt sao (Xanh lá)", file: "80_starry_eyed_green.png", icon: "🤩" },
+    StkDecoration { id: 22, name: "Starry Eyed (Pink)", vi: "Mắt sao (Hồng)", file: "81_starry_eyed_pink.png", icon: "🤩" },
+    StkDecoration { id: 23, name: "Shocked (Green)", vi: "Giật mình (Xanh lá)", file: "82_shocked_green.png", icon: "⚡" },
+    StkDecoration { id: 24, name: "Shocked (Yellow)", vi: "Giật mình (Vàng)", file: "83_shocked_yellow.png", icon: "⚡" },
+    StkDecoration { id: 25, name: "In Love (Blue)", vi: "Đang yêu (Xanh dương)", file: "84_in_love_blue.png", icon: "💖" },
+    StkDecoration { id: 26, name: "In Love (Green)", vi: "Đang yêu (Xanh lá)", file: "85_in_love_green.png", icon: "💖" },
+    StkDecoration { id: 27, name: "Dismay (Purple)", vi: "Hoang mang (Tím)", file: "94_dismay_purple.png", icon: "💧" },
+    StkDecoration { id: 28, name: "Dismay (Pink)", vi: "Hoang mang (Hồng)", file: "95_dismay_pink.png", icon: "💧" },
+    StkDecoration { id: 29, name: "Dismay (Yellow)", vi: "Hoang mang (Vàng)", file: "96_dismay_yellow.png", icon: "💧" },
+    StkDecoration { id: 30, name: "Dismay (Green)", vi: "Hoang mang (Xanh lá)", file: "97_dismay_green.png", icon: "💧" },
+    StkDecoration { id: 31, name: "In Tears", vi: "Rơi nước mắt", file: "98_in_tears.png", icon: "😭" },
+    StkDecoration { id: 32, name: "In Tears (Purple)", vi: "Rơi nước mắt (Tím)", file: "99_in_tears_purple.png", icon: "😭" },
+    StkDecoration { id: 33, name: "In Tears (Pink)", vi: "Rơi nước mắt (Hồng)", file: "100_in_tears_pink.png", icon: "😭" },
+    StkDecoration { id: 34, name: "Gomah", vi: "Gomah", file: "169_gomah.png", icon: "✨" },
+    StkDecoration { id: 35, name: "Shenron", vi: "Shenron", file: "170_shenron.png", icon: "🐉" },
+    StkDecoration { id: 36, name: "Mini Goku", vi: "Goku nhỏ", file: "171_mini_goku.png", icon: "✨" },
+    StkDecoration { id: 37, name: "Mini Vegeta", vi: "Vegeta nhỏ", file: "172_mini_vegeta.png", icon: "✨" },
+    StkDecoration { id: 38, name: "Glorio", vi: "Glorio", file: "173_glorio.png", icon: "✨" },
+    StkDecoration { id: 39, name: "Mini Supreme Kai", vi: "Thần Kai nhỏ", file: "174_mini_supreme_kai.png", icon: "✨" },
+    StkDecoration { id: 40, name: "Mini Piccolo", vi: "Piccolo nhỏ", file: "175_mini_piccolo.png", icon: "✨" },
+    StkDecoration { id: 41, name: "Panzy", vi: "Panzy", file: "176_panzy.png", icon: "✨" },
+    StkDecoration { id: 42, name: "Solar Orbit", vi: "Vòng lửa Mặt Trời", file: "8_a_9a6bf0ab30a6719d6eb09fa4996984ca.png", icon: "🔥" },
+    StkDecoration { id: 43, name: "Stardust", vi: "Bụi sao tinh tú", file: "9_a_a47890109a231f72dae7b17b27164676.png", icon: "✨" },
+    StkDecoration { id: 44, name: "Glowing Runes", vi: "Cổ tự ma thuật", file: "16_glowing_runes.png", icon: "🌀" },
+    StkDecoration { id: 45, name: "Fire Flame", vi: "Lửa rực cháy", file: "23_fire.png", icon: "🔥" },
+    StkDecoration { id: 46, name: "Ocean Wave", vi: "Sóng biển", file: "24_water.png", icon: "🌊" },
+    StkDecoration { id: 47, name: "Lightning Surge", vi: "Sấm sét", file: "25_lightning.png", icon: "⚡" },
+    StkDecoration { id: 48, name: "Black Hole", vi: "Hố đen vũ trụ", file: "26_black_hole.png", icon: "🌌" },
+    StkDecoration { id: 49, name: "Purple Magic Portal", vi: "Cổng ma thuật tím", file: "34_magic_portal_purple.png", icon: "🌀" },
+    StkDecoration { id: 50, name: "Fairy Sprites", vi: "Tiên nữ lấp lánh", file: "35_fairy_sprites.png", icon: "✨" },
+    StkDecoration { id: 51, name: "Phoenix Aura", vi: "Phượng hoàng lửa", file: "36_phoenix.png", icon: "🦅" },
+    StkDecoration { id: 52, name: "Water Bubbles", vi: "Bong bóng nước", file: "38_bubble.png", icon: "🫧" },
+    StkDecoration { id: 53, name: "Astral Aura", vi: "Hào quang thiên thể", file: "159_astral_aura.png", icon: "✨" },
+    StkDecoration { id: 54, name: "Heartbloom", vi: "Trái tim nở hoa", file: "15_heartbloom.png", icon: "💖" },
+    StkDecoration { id: 55, name: "Ghosts", vi: "Bóng ma bí ẩn", file: "17_ghosts.png", icon: "👻" },
+    StkDecoration { id: 56, name: "Aim For Love", vi: "Mũi tên tình yêu", file: "40_aim_for_love.png", icon: "💘" },
+    StkDecoration { id: 57, name: "Lovestruck", vi: "Si tình", file: "41_lovestruck.png", icon: "💕" },
+    StkDecoration { id: 58, name: "Crimson Candlelight", vi: "Ánh nến đỏ thắm", file: "42_candlelight_crimson.png", icon: "🕯️" },
+    StkDecoration { id: 59, name: "Bloodthirsty", vi: "Khát máu", file: "43_bloodthirsty.png", icon: "🩸" },
+    StkDecoration { id: 60, name: "Midnight Witch Hat", vi: "Mũ phù thủy bóng đêm", file: "44_witch_hat_midnight.png", icon: "🧙‍♀️" },
+    StkDecoration { id: 61, name: "Heartbloom (Purple)", vi: "Trái tim nở hoa (Tím)", file: "90_heartbloom_purple.png", icon: "💖" },
+    StkDecoration { id: 62, name: "Heartbloom (Blue)", vi: "Trái tim nở hoa (Xanh dương)", file: "91_heartbloom_blue.png", icon: "💖" },
+    StkDecoration { id: 63, name: "Heartbloom (Yellow)", vi: "Trái tim nở hoa (Vàng)", file: "92_heartbloom_yellow.png", icon: "💖" },
+    StkDecoration { id: 64, name: "Heartbloom (Green)", vi: "Trái tim nở hoa (Xanh lá)", file: "93_heartbloom_green.png", icon: "💖" },
+    StkDecoration { id: 65, name: "Eye of Prophesy", vi: "Mắt tiên tri", file: "132_eye_of_prophesy.png", icon: "👁️" },
+    StkDecoration { id: 66, name: "Astronaut Helmet", vi: "Mũ phi hành gia", file: "7_a_c9b84ee80a335a9d59b69352e34574f6.png", icon: "👨‍🚀" },
+    StkDecoration { id: 67, name: "Neon Cat Hoodie", vi: "Mũ mèo Neon", file: "19_neon_cat_hoodie.png", icon: "🐾" },
+    StkDecoration { id: 68, name: "Devil Horns", vi: "Sừng ác ma", file: "22_devil.png", icon: "😈" },
+    StkDecoration { id: 69, name: "Ramen Bowl", vi: "Tô mì Ramen bốc khói", file: "45_ramen_bowl.png", icon: "🍜" },
+    StkDecoration { id: 70, name: "Neon Cat Hoodie (Blue)", vi: "Mũ mèo Neon (Xanh Dương)", file: "51_neon_cat_hoodie_blue.png", icon: "🐱" },
+    StkDecoration { id: 71, name: "Neon Cat Hoodie (Pink)", vi: "Mũ mèo Neon (Hồng)", file: "52_neon_cat_hoodie_pink.png", icon: "🐱" },
+    StkDecoration { id: 72, name: "Neon Cat Hoodie (Black)", vi: "Mũ mèo Neon (Đen)", file: "53_neon_cat_hoodie_black.png", icon: "🐱" },
+    StkDecoration { id: 73, name: "Neon Decora Hair", vi: "Tóc Decora Neon", file: "54_neon_decora_hair.png", icon: "✨" },
+    StkDecoration { id: 74, name: "Neon Spike Choker", vi: "Vòng cổ gai Neon", file: "55_neon_spike_choker.png", icon: "✨" },
+    StkDecoration { id: 75, name: "Mischievous Kitties", vi: "Mèo tinh nghịch", file: "56_mischievous_kitties.png", icon: "🐱" },
+    StkDecoration { id: 76, name: "Skully Charms", vi: "Bùa đầu lâu", file: "57_skully_charms.png", icon: "💀" },
+    StkDecoration { id: 77, name: "O.N.I", vi: "O.N.I", file: "61_o_n_i.png", icon: "👺" },
+    StkDecoration { id: 78, name: "Jingasa", vi: "Mũ Jingasa", file: "62_jingasa.png", icon: "✨" },
+    StkDecoration { id: 79, name: "Cat Onesie", vi: "Đồ mèo liền thân", file: "63_cat_onesie.png", icon: "🐱" },
+    StkDecoration { id: 80, name: "Cat Onesie (Pink)", vi: "Đồ mèo liền thân (Hồng)", file: "64_cat_onesie_pink.png", icon: "🐱" },
+    StkDecoration { id: 81, name: "Cat Onesie (Black)", vi: "Đồ mèo liền thân (Đen)", file: "65_cat_onesie_black.png", icon: "🐱" },
+    StkDecoration { id: 82, name: "Sushi Roll", vi: "Cuộn Sushi", file: "71_sushi_roll.png", icon: "🍣" },
+    StkDecoration { id: 83, name: "Ramen Bowl (Toppings)", vi: "Tô mì Ramen (Đầy topping)", file: "72_ramen_bowl_toppings.png", icon: "🍜" },
+    StkDecoration { id: 84, name: "Bing Bong", vi: "Bing Bong", file: "138_bing_bong.png", icon: "✨" },
+    StkDecoration { id: 85, name: "Moomoo Hood", vi: "Mũ trùm Moomoo", file: "148_moomoo_hood.png", icon: "🐮" },
+    StkDecoration { id: 86, name: "Bandit Mask", vi: "Mặt nạ cướp", file: "153_bandit_mask.png", icon: "👺" },
+    StkDecoration { id: 87, name: "Steampunk Cat Ears", vi: "Tai mèo Steampunk", file: "196_steampunk_cat_ears.png", icon: "🐱" },
+    StkDecoration { id: 88, name: "Bowler Hat", vi: "Mũ quả dưa", file: "198_bowler_hat.png", icon: "✨" },
+    StkDecoration { id: 89, name: "Ki Energy", vi: "Khí thế", file: "4_a_f3af281c65cf0cf590e9e1f59e9c6cf6.png", icon: "⚡" },
+    StkDecoration { id: 90, name: "Radiating Energy", vi: "Hào quang tím", file: "5_a_c7e1751e8122f1b475cb3006966fb28c.png", icon: "🔮" },
+    StkDecoration { id: 91, name: "Rumbling", vi: "Rung chuyển", file: "68_rumbling.png", icon: "💥" },
+    StkDecoration { id: 92, name: "Radiating Energy (Blue)", vi: "Hào quang xanh dương", file: "75_radiating_energy_blue.png", icon: "🔮" },
+    StkDecoration { id: 93, name: "Ki Energy (Green)", vi: "Khí thế (Xanh lá)", file: "86_ki_energy_green.png", icon: "⚡" },
+    StkDecoration { id: 94, name: "Ki Energy (Cyan)", vi: "Khí thế (Xanh lơ)", file: "87_ki_energy_cyan.png", icon: "⚡" },
+    StkDecoration { id: 95, name: "Ki Energy (Blue)", vi: "Khí thế (Xanh dương)", file: "88_ki_energy_blue.png", icon: "⚡" },
+    StkDecoration { id: 96, name: "Ki Energy (Fuchsia)", vi: "Khí thế (Hồng đậm)", file: "89_ki_energy_fuchsia.png", icon: "⚡" },
+    StkDecoration { id: 97, name: "I'm Dancin'!", vi: "Tôi đang nhảy!", file: "151_im_dancin.png", icon: "✨" },
+    StkDecoration { id: 98, name: "Finger Gun", vi: "Súng ngón tay", file: "152_finger_gun.png", icon: "✨" },
+    StkDecoration { id: 99, name: "Loot Lightshow", vi: "Ánh sáng chiến lợi phẩm", file: "156_loot_lightshow.png", icon: "✨" },
+    StkDecoration { id: 100, name: "Brass Beats", vi: "Nhịp đồng thau", file: "199_brass_beats.png", icon: "🎧" },
     StkDecoration { id: 101, name: "Trick Pumpkin", vi: "Bí ngô lừa", file: "101_trick_pumpkin.png", icon: "🎃" },
     StkDecoration { id: 102, name: "Treat Pumpkin", vi: "Bí ngô kẹo", file: "102_treat_pumpkin.png", icon: "🎃" },
     StkDecoration { id: 103, name: "Trick Spider", vi: "Nhện lừa", file: "103_trick_spider.png", icon: "🕷️" },
@@ -5233,98 +5492,98 @@ pub static STK_CATALOG: &[StkDecoration; 200] = &[
     StkDecoration { id: 106, name: "Treat Skull", vi: "Đầu lâu kẹo", file: "106_treat_skull.png", icon: "💀" },
     StkDecoration { id: 107, name: "Treat Ghost", vi: "Ma kẹo", file: "107_treat_ghost.png", icon: "👻" },
     StkDecoration { id: 108, name: "The Final Peel", vi: "Vỏ chuối cuối cùng", file: "108_the_final_peel.png", icon: "🍌" },
-    StkDecoration { id: 109, name: "Warframe Clem", vi: "Clem Warframe", file: "109_warframe_clem.png", icon: "✨" },
-    StkDecoration { id: 110, name: "Dart Monkey", vi: "Khỉ phi tiêu", file: "110_dart_monkey.png", icon: "🐵" },
-    StkDecoration { id: 111, name: "KOM", vi: "KOM", file: "111_kom.png", icon: "✨" },
-    StkDecoration { id: 112, name: "Mr. M", vi: "Ông M", file: "112_mr_m.png", icon: "✨" },
-    StkDecoration { id: 113, name: "skate.", vi: "skate.", file: "113_skate.png", icon: "🛹" },
-    StkDecoration { id: 114, name: "Airona Fireworks", vi: "Pháo hoa Airona", file: "114_airona_fireworks.png", icon: "🎆" },
-    StkDecoration { id: 115, name: "Daredevil", vi: "Daredevil", file: "115_daredevil.png", icon: "✨" },
-    StkDecoration { id: 116, name: "Champions Tactibear", vi: "Gấu chiến Champions", file: "116_champions_tactibear.png", icon: "🧸" },
-    StkDecoration { id: 117, name: "Travel Ring", vi: "Nhẫn du lịch", file: "117_travel_ring.png", icon: "💍" },
-    StkDecoration { id: 118, name: "A Real Fungi", vi: "Nấm thật", file: "118_a_real_fungi.png", icon: "🍄" },
-    StkDecoration { id: 119, name: "Dream Dive Stars", vi: "Sao lặn giấc mơ", file: "119_dream_dive_stars.png", icon: "✨" },
-    StkDecoration { id: 120, name: "Lover Girl Autumn", vi: "Cô gái yêu mùa thu", file: "120_lover_girl_autumn.png", icon: "🍂" },
-    StkDecoration { id: 121, name: "Cab Monster", vi: "Quái taxi", file: "121_cab_monster.png", icon: "👾" },
-    StkDecoration { id: 122, name: "Black Phone 2", vi: "Điện thoại đen 2", file: "122_black_phone_2.png", icon: "📱" },
-    StkDecoration { id: 123, name: "Cosy Deer", vi: "Hươu ấm áp", file: "123_cosy_deer.png", icon: "🦌" },
-    StkDecoration { id: 124, name: "Atsu's Mask", vi: "Mặt nạ Atsu", file: "124_atsus_mask.png", icon: "👺" },
-    StkDecoration { id: 125, name: "Autumn Foliage", vi: "Lá mùa thu", file: "125_autumn_foliage.png", icon: "🍂" },
-    StkDecoration { id: 126, name: "Tactibear Flex", vi: "Gấu Tacti khoe cơ", file: "126_tactibear_flex.png", icon: "🧸" },
-    StkDecoration { id: 127, name: "Hoppy Boi", vi: "Cậu nhảy nhót", file: "127_hoppy_boi.png", icon: "✨" },
-    StkDecoration { id: 128, name: "Forest Frolic", vi: "Vui đùa trong rừng", file: "128_forest_frolic.png", icon: "🌲" },
+    StkDecoration { id: 109, name: "Airona Fireworks", vi: "Pháo hoa Airona", file: "114_airona_fireworks.png", icon: "🎆" },
+    StkDecoration { id: 110, name: "Wendy’s x Wednesday", vi: "Wendy’s x Wednesday", file: "136_wendys_x_wednesday.png", icon: "✨" },
+    StkDecoration { id: 111, name: "Reyna's Leer", vi: "Mắt Reyna", file: "6_a_a87e3efa4de2956331831681231ce63b.png", icon: "👁️" },
+    StkDecoration { id: 112, name: "Hologram Dragon", vi: "Rồng Hologram", file: "12_hologram_dragon.png", icon: "🐉" },
+    StkDecoration { id: 113, name: "UFO Abduction", vi: "Tàu ngoài hành tinh", file: "27_ufo.png", icon: "🛸" },
+    StkDecoration { id: 114, name: "Glitch Matrix", vi: "Ma trận Glitch", file: "28_glitch.png", icon: "💠" },
+    StkDecoration { id: 115, name: "Cybernetic Visor", vi: "Kính Cybernetic", file: "29_cybernetic.png", icon: "🕶️" },
+    StkDecoration { id: 116, name: "Blade Storm", vi: "Bão phi tiêu Jett", file: "30_blade_storm.png", icon: "🗡️" },
+    StkDecoration { id: 117, name: "Omen's Cowl", vi: "Mũ trùm Omen", file: "31_omens_cowl.png", icon: "👤" },
+    StkDecoration { id: 118, name: "Viper Poison Cloud", vi: "Mây độc Viper", file: "32_viper_poison_cloud.png", icon: "🧪" },
+    StkDecoration { id: 119, name: "Warframe Clem", vi: "Clem Warframe", file: "109_warframe_clem.png", icon: "✨" },
+    StkDecoration { id: 120, name: "Dart Monkey", vi: "Khỉ phi tiêu", file: "110_dart_monkey.png", icon: "🐵" },
+    StkDecoration { id: 121, name: "KOM", vi: "KOM", file: "111_kom.png", icon: "✨" },
+    StkDecoration { id: 122, name: "Mr. M", vi: "Ông M", file: "112_mr_m.png", icon: "✨" },
+    StkDecoration { id: 123, name: "skate.", vi: "skate.", file: "113_skate.png", icon: "🛹" },
+    StkDecoration { id: 124, name: "Champions Tactibear", vi: "Gấu chiến Champions", file: "116_champions_tactibear.png", icon: "🧸" },
+    StkDecoration { id: 125, name: "Cab Monster", vi: "Quái taxi", file: "121_cab_monster.png", icon: "👾" },
+    StkDecoration { id: 126, name: "Black Phone 2", vi: "Điện thoại đen 2", file: "122_black_phone_2.png", icon: "📱" },
+    StkDecoration { id: 127, name: "Atsu's Mask", vi: "Mặt nạ Atsu", file: "124_atsus_mask.png", icon: "👺" },
+    StkDecoration { id: 128, name: "Tactibear Flex", vi: "Gấu Tacti khoe cơ", file: "126_tactibear_flex.png", icon: "🧸" },
     StkDecoration { id: 129, name: "Angela Avatar", vi: "Avatar Angela", file: "129_angela_avatar.png", icon: "✨" },
     StkDecoration { id: 130, name: "Echo 4", vi: "Echo 4", file: "130_echo_4.png", icon: "✨" },
     StkDecoration { id: 131, name: "NBA 2K26", vi: "NBA 2K26", file: "131_nba_2k26.png", icon: "✨" },
-    StkDecoration { id: 132, name: "Eye of Prophesy", vi: "Mắt tiên tri", file: "132_eye_of_prophesy.png", icon: "👁️" },
-    StkDecoration { id: 133, name: "inZOI Psycat", vi: "Psycat inZOI", file: "133_inzoi_psycat.png", icon: "🐱" },
-    StkDecoration { id: 134, name: "ESPN", vi: "ESPN", file: "134_espn.png", icon: "✨" },
-    StkDecoration { id: 135, name: "Cow Glider", vi: "Bò lượn", file: "135_cow_glider.png", icon: "🐮" },
-    StkDecoration { id: 136, name: "Wendy’s x Wednesday", vi: "Wendy’s x Wednesday", file: "136_wendys_x_wednesday.png", icon: "✨" },
-    StkDecoration { id: 137, name: "BF Soldier Helmet", vi: "Mũ lính BF", file: "137_bf_soldier_helmet.png", icon: "🪖" },
-    StkDecoration { id: 138, name: "Bing Bong", vi: "Bing Bong", file: "138_bing_bong.png", icon: "✨" },
-    StkDecoration { id: 139, name: "Hank Hill", vi: "Hank Hill", file: "139_hank_hill.png", icon: "✨" },
-    StkDecoration { id: 140, name: "The Entity", vi: "Thực thể", file: "140_the_entity.png", icon: "👾" },
-    StkDecoration { id: 141, name: "Descendant", vi: "Hậu duệ", file: "141_descendant.png", icon: "✨" },
-    StkDecoration { id: 142, name: "Sweet Tooth", vi: "Răng ngọt", file: "142_sweet_tooth.png", icon: "🍬" },
-    StkDecoration { id: 143, name: "Chomp Chomp", vi: "Ngoạm ngoạm", file: "143_chomp_chomp.png", icon: "✨" },
-    StkDecoration { id: 144, name: "Call of Duty: Mobile", vi: "Call of Duty: Mobile", file: "144_call_of_duty_mobile.png", icon: "✨" },
-    StkDecoration { id: 145, name: "Phoenix", vi: "Phượng hoàng", file: "145_jean_grey_phoenix.png", icon: "🦅" },
-    StkDecoration { id: 146, name: "THPS Half Pipe", vi: "Ống trượt THPS", file: "146_thps_half_pipe.png", icon: "✨" },
-    StkDecoration { id: 147, name: "Mecha BREAK", vi: "Mecha BREAK", file: "147_mecha_break.png", icon: "✨" },
-    StkDecoration { id: 148, name: "Moomoo Hood", vi: "Mũ trùm Moomoo", file: "148_moomoo_hood.png", icon: "🐮" },
-    StkDecoration { id: 149, name: "VALORANT Summer Kickoff", vi: "VALORANT khởi động mùa hè", file: "149_valorant_summer_kickoff.png", icon: "✨" },
-    StkDecoration { id: 150, name: "Palia", vi: "Palia", file: "150_palia.png", icon: "✨" },
-    StkDecoration { id: 151, name: "I'm Dancin'!", vi: "Tôi đang nhảy!", file: "151_im_dancin.png", icon: "✨" },
-    StkDecoration { id: 152, name: "Finger Gun", vi: "Súng ngón tay", file: "152_finger_gun.png", icon: "✨" },
-    StkDecoration { id: 153, name: "Bandit Mask", vi: "Mặt nạ cướp", file: "153_bandit_mask.png", icon: "👺" },
-    StkDecoration { id: 154, name: "Mad Moxxi", vi: "Moxxi điên", file: "154_mad_moxxi.png", icon: "✨" },
-    StkDecoration { id: 155, name: "Elpis", vi: "Elpis", file: "155_elpis.png", icon: "✨" },
-    StkDecoration { id: 156, name: "Loot Lightshow", vi: "Ánh sáng chiến lợi phẩm", file: "156_loot_lightshow.png", icon: "✨" },
-    StkDecoration { id: 157, name: "Lunar Flowers", vi: "Hoa mặt trăng", file: "157_lunar_flowers.png", icon: "🌸" },
-    StkDecoration { id: 158, name: "Starlight Tiara", vi: "Vương miện ánh sao", file: "158_starlight_tiara.png", icon: "✨" },
-    StkDecoration { id: 159, name: "Astral Aura", vi: "Hào quang thiên thể", file: "159_astral_aura.png", icon: "✨" },
-    StkDecoration { id: 160, name: "Luna Moths", vi: "Bướm đêm Luna", file: "160_luna_moths.png", icon: "✨" },
-    StkDecoration { id: 161, name: "Moonlit Charms", vi: "Bùa ánh trăng", file: "161_moonlit_charms.png", icon: "🌙" },
-    StkDecoration { id: 162, name: "Liquid Moon", vi: "Mặt trăng lỏng", file: "162_liquid_moon.png", icon: "🌙" },
-    StkDecoration { id: 163, name: "Terrarium", vi: "Bể cây cảnh", file: "163_terrarium.png", icon: "✨" },
-    StkDecoration { id: 164, name: "Mushcaps", vi: "Mũ nấm", file: "164_mushcaps.png", icon: "✨" },
-    StkDecoration { id: 165, name: "Blossomburst", vi: "Hoa nở rộ", file: "165_blossomburst.png", icon: "✨" },
-    StkDecoration { id: 166, name: "Greenhouse Cat", vi: "Mèo nhà kính", file: "166_greenhouse_cat.png", icon: "🐱" },
-    StkDecoration { id: 167, name: "Rainy Canopy", vi: "Tán cây mưa", file: "167_rainy_canopy.png", icon: "✨" },
-    StkDecoration { id: 168, name: "Snowdrops", vi: "Hoa tuyết", file: "168_snowdrops.png", icon: "❄️" },
-    StkDecoration { id: 169, name: "Gomah", vi: "Gomah", file: "169_gomah.png", icon: "✨" },
-    StkDecoration { id: 170, name: "Shenron", vi: "Shenron", file: "170_shenron.png", icon: "🐉" },
-    StkDecoration { id: 171, name: "Mini Goku", vi: "Goku nhỏ", file: "171_mini_goku.png", icon: "✨" },
-    StkDecoration { id: 172, name: "Mini Vegeta", vi: "Vegeta nhỏ", file: "172_mini_vegeta.png", icon: "✨" },
-    StkDecoration { id: 173, name: "Glorio", vi: "Glorio", file: "173_glorio.png", icon: "✨" },
-    StkDecoration { id: 174, name: "Mini Supreme Kai", vi: "Thần Kai nhỏ", file: "174_mini_supreme_kai.png", icon: "✨" },
-    StkDecoration { id: 175, name: "Mini Piccolo", vi: "Piccolo nhỏ", file: "175_mini_piccolo.png", icon: "✨" },
-    StkDecoration { id: 176, name: "Panzy", vi: "Panzy", file: "176_panzy.png", icon: "✨" },
-    StkDecoration { id: 177, name: "Spirit Blossom Zed", vi: "Zed hoa linh", file: "177_spirit_blossom_zed.png", icon: "✨" },
-    StkDecoration { id: 178, name: "Spirit Blossom Morgana", vi: "Morgana hoa linh", file: "178_spirit_blossom_morgana.png", icon: "✨" },
-    StkDecoration { id: 179, name: "Spirit Blossom Karma", vi: "Karma hoa linh", file: "179_spirit_blossom_karma.png", icon: "✨" },
-    StkDecoration { id: 180, name: "Spirit Blossom Springs", vi: "Suối hoa linh", file: "180_spirit_blossom_springs.png", icon: "✨" },
-    StkDecoration { id: 181, name: "Yunara", vi: "Yunara", file: "181_yunara.png", icon: "✨" },
-    StkDecoration { id: 182, name: "Sippy Juice", vi: "Nước ép ống hút", file: "182_sippy_juice.png", icon: "❄️" },
-    StkDecoration { id: 183, name: "Sunflowers", vi: "Hoa hướng dương", file: "183_sunflowers.png", icon: "🌸" },
-    StkDecoration { id: 184, name: "Beach Hat", vi: "Mũ đi biển", file: "184_beach_hat.png", icon: "✨" },
-    StkDecoration { id: 185, name: "a duck", vi: "Một chú vịt", file: "185_a_duck.png", icon: "🦆" },
-    StkDecoration { id: 186, name: "Berry Bunny", vi: "Thỏ dâu", file: "186_berry_bunny.png", icon: "🐰" },
-    StkDecoration { id: 187, name: "Mochi Bunny (Pink)", vi: "Thỏ Mochi (Hồng)", file: "187_mochi_bunny_pink.png", icon: "🐰" },
-    StkDecoration { id: 188, name: "Mochi Bunny (Blue)", vi: "Thỏ Mochi (Xanh dương)", file: "188_mochi_bunny_blue.png", icon: "🐰" },
-    StkDecoration { id: 189, name: "Nibbles", vi: "Gặm nhấm", file: "189_nibbles.png", icon: "✨" },
-    StkDecoration { id: 190, name: "Donut Cow", vi: "Bò Donut", file: "190_donut_cow.png", icon: "🥐" },
-    StkDecoration { id: 191, name: "Donut Cat", vi: "Mèo Donut", file: "191_donut_cat.png", icon: "🐱" },
-    StkDecoration { id: 192, name: "Donut Bear", vi: "Gấu Donut", file: "192_donut_bear.png", icon: "🐻" },
-    StkDecoration { id: 193, name: "Bread Doggy", vi: "Chó bánh mì", file: "193_bread_doggy.png", icon: "🐶" },
-    StkDecoration { id: 194, name: "Ice Cream Frog", vi: "Ếch kem", file: "194_ice_cream_frog.png", icon: "❄️" },
-    StkDecoration { id: 195, name: "Jelly Bear", vi: "Gấu thạch", file: "195_jelly_bear.png", icon: "🐻" },
-    StkDecoration { id: 196, name: "Steampunk Cat Ears", vi: "Tai mèo Steampunk", file: "196_steampunk_cat_ears.png", icon: "🐱" },
-    StkDecoration { id: 197, name: "Mech Flora", vi: "Cây máy móc", file: "197_mech_flora.png", icon: "🤖" },
-    StkDecoration { id: 198, name: "Bowler Hat", vi: "Mũ quả dưa", file: "198_bowler_hat.png", icon: "✨" },
-    StkDecoration { id: 199, name: "Brass Beats", vi: "Nhịp đồng thau", file: "199_brass_beats.png", icon: "🎧" },
-    StkDecoration { id: 200, name: "Timekeeper's Clock", vi: "Đồng hồ người giữ thời gian", file: "200_timekeepers_clock.png", icon: "✨" },
+    StkDecoration { id: 132, name: "inZOI Psycat", vi: "Psycat inZOI", file: "133_inzoi_psycat.png", icon: "🐱" },
+    StkDecoration { id: 133, name: "ESPN", vi: "ESPN", file: "134_espn.png", icon: "✨" },
+    StkDecoration { id: 134, name: "BF Soldier Helmet", vi: "Mũ lính BF", file: "137_bf_soldier_helmet.png", icon: "🪖" },
+    StkDecoration { id: 135, name: "Hank Hill", vi: "Hank Hill", file: "139_hank_hill.png", icon: "✨" },
+    StkDecoration { id: 136, name: "The Entity", vi: "Thực thể", file: "140_the_entity.png", icon: "👾" },
+    StkDecoration { id: 137, name: "Descendant", vi: "Hậu duệ", file: "141_descendant.png", icon: "✨" },
+    StkDecoration { id: 138, name: "Sweet Tooth", vi: "Răng ngọt", file: "142_sweet_tooth.png", icon: "🍬" },
+    StkDecoration { id: 139, name: "Chomp Chomp", vi: "Ngoạm ngoạm", file: "143_chomp_chomp.png", icon: "✨" },
+    StkDecoration { id: 140, name: "Call of Duty: Mobile", vi: "Call of Duty: Mobile", file: "144_call_of_duty_mobile.png", icon: "✨" },
+    StkDecoration { id: 141, name: "THPS Half Pipe", vi: "Ống trượt THPS", file: "146_thps_half_pipe.png", icon: "✨" },
+    StkDecoration { id: 142, name: "Mecha BREAK", vi: "Mecha BREAK", file: "147_mecha_break.png", icon: "✨" },
+    StkDecoration { id: 143, name: "VALORANT Summer Kickoff", vi: "VALORANT khởi động mùa hè", file: "149_valorant_summer_kickoff.png", icon: "✨" },
+    StkDecoration { id: 144, name: "Palia", vi: "Palia", file: "150_palia.png", icon: "✨" },
+    StkDecoration { id: 145, name: "Mad Moxxi", vi: "Moxxi điên", file: "154_mad_moxxi.png", icon: "✨" },
+    StkDecoration { id: 146, name: "Elpis", vi: "Elpis", file: "155_elpis.png", icon: "✨" },
+    StkDecoration { id: 147, name: "Spirit Blossom Zed", vi: "Zed hoa linh", file: "177_spirit_blossom_zed.png", icon: "✨" },
+    StkDecoration { id: 148, name: "Spirit Blossom Morgana", vi: "Morgana hoa linh", file: "178_spirit_blossom_morgana.png", icon: "✨" },
+    StkDecoration { id: 149, name: "Spirit Blossom Karma", vi: "Karma hoa linh", file: "179_spirit_blossom_karma.png", icon: "✨" },
+    StkDecoration { id: 150, name: "Spirit Blossom Springs", vi: "Suối hoa linh", file: "180_spirit_blossom_springs.png", icon: "✨" },
+    StkDecoration { id: 151, name: "Yunara", vi: "Yunara", file: "181_yunara.png", icon: "✨" },
+    StkDecoration { id: 152, name: "Mech Flora", vi: "Cây máy móc", file: "197_mech_flora.png", icon: "🤖" },
+    StkDecoration { id: 153, name: "Fallen Angel", vi: "Cánh thiên thần đen", file: "10_a_0559ecfc5e0d72ed1a2c5f1a6fd84558.png", icon: "🪽" },
+    StkDecoration { id: 154, name: "Cyber Katana", vi: "Kiếm Cyber", file: "13_cyber_katana.png", icon: "🗡️" },
+    StkDecoration { id: 155, name: "Malefic Crown", vi: "Vương miện hắc ám", file: "14_malefic_crown.png", icon: "👑" },
+    StkDecoration { id: 156, name: "Angel Wings", vi: "Cánh thiên thần", file: "20_angel.png", icon: "👼" },
+    StkDecoration { id: 157, name: "Flaming Sword", vi: "Kiếm lửa hừng hực", file: "33_flaming_sword.png", icon: "⚔️" },
+    StkDecoration { id: 158, name: "Daredevil", vi: "Daredevil", file: "115_daredevil.png", icon: "✨" },
+    StkDecoration { id: 159, name: "Travel Ring", vi: "Nhẫn du lịch", file: "117_travel_ring.png", icon: "💍" },
+    StkDecoration { id: 160, name: "Phoenix", vi: "Phượng hoàng", file: "145_jean_grey_phoenix.png", icon: "🦅" },
+    StkDecoration { id: 161, name: "Starlight Tiara", vi: "Vương miện ánh sao", file: "158_starlight_tiara.png", icon: "✨" },
+    StkDecoration { id: 162, name: "Timekeeper's Clock", vi: "Đồng hồ người giữ thời gian", file: "200_timekeepers_clock.png", icon: "✨" },
+    StkDecoration { id: 163, name: "Sakura", vi: "Hoa anh đào", file: "11_sakura.png", icon: "🌸" },
+    StkDecoration { id: 164, name: "Aurora Borealis", vi: "Cực quang phương bắc", file: "37_aurora.png", icon: "🌌" },
+    StkDecoration { id: 165, name: "Summer Fireflies", vi: "Đom đóm mùa hè", file: "39_fireflies.png", icon: "✨" },
+    StkDecoration { id: 166, name: "Bonsai", vi: "Cây Bonsai", file: "59_bonsai.png", icon: "🪴" },
+    StkDecoration { id: 167, name: "Sakura City", vi: "Thành phố hoa anh đào", file: "60_sakura_city.png", icon: "🌸" },
+    StkDecoration { id: 168, name: "A Real Fungi", vi: "Nấm thật", file: "118_a_real_fungi.png", icon: "🍄" },
+    StkDecoration { id: 169, name: "Dream Dive Stars", vi: "Sao lặn giấc mơ", file: "119_dream_dive_stars.png", icon: "✨" },
+    StkDecoration { id: 170, name: "Lover Girl Autumn", vi: "Cô gái yêu mùa thu", file: "120_lover_girl_autumn.png", icon: "🍂" },
+    StkDecoration { id: 171, name: "Autumn Foliage", vi: "Lá mùa thu", file: "125_autumn_foliage.png", icon: "🍂" },
+    StkDecoration { id: 172, name: "Forest Frolic", vi: "Vui đùa trong rừng", file: "128_forest_frolic.png", icon: "🌲" },
+    StkDecoration { id: 173, name: "Lunar Flowers", vi: "Hoa mặt trăng", file: "157_lunar_flowers.png", icon: "🌸" },
+    StkDecoration { id: 174, name: "Luna Moths", vi: "Bướm đêm Luna", file: "160_luna_moths.png", icon: "✨" },
+    StkDecoration { id: 175, name: "Moonlit Charms", vi: "Bùa ánh trăng", file: "161_moonlit_charms.png", icon: "🌙" },
+    StkDecoration { id: 176, name: "Liquid Moon", vi: "Mặt trăng lỏng", file: "162_liquid_moon.png", icon: "🌙" },
+    StkDecoration { id: 177, name: "Terrarium", vi: "Bể cây cảnh", file: "163_terrarium.png", icon: "✨" },
+    StkDecoration { id: 178, name: "Mushcaps", vi: "Mũ nấm", file: "164_mushcaps.png", icon: "✨" },
+    StkDecoration { id: 179, name: "Blossomburst", vi: "Hoa nở rộ", file: "165_blossomburst.png", icon: "✨" },
+    StkDecoration { id: 180, name: "Rainy Canopy", vi: "Tán cây mưa", file: "167_rainy_canopy.png", icon: "✨" },
+    StkDecoration { id: 181, name: "Snowdrops", vi: "Hoa tuyết", file: "168_snowdrops.png", icon: "❄️" },
+    StkDecoration { id: 182, name: "Sunflowers", vi: "Hoa hướng dương", file: "183_sunflowers.png", icon: "🌸" },
+    StkDecoration { id: 183, name: "Derpy Frog", vi: "Chú ếch ngố", file: "50_frog_derpy.png", icon: "🐸" },
+    StkDecoration { id: 184, name: "Cosy Deer", vi: "Hươu ấm áp", file: "123_cosy_deer.png", icon: "🦌" },
+    StkDecoration { id: 185, name: "Hoppy Boi", vi: "Cậu nhảy nhót", file: "127_hoppy_boi.png", icon: "✨" },
+    StkDecoration { id: 186, name: "Cow Glider", vi: "Bò lượn", file: "135_cow_glider.png", icon: "🐮" },
+    StkDecoration { id: 187, name: "Greenhouse Cat", vi: "Mèo nhà kính", file: "166_greenhouse_cat.png", icon: "🐱" },
+    StkDecoration { id: 188, name: "Sippy Juice", vi: "Nước ép ống hút", file: "182_sippy_juice.png", icon: "❄️" },
+    StkDecoration { id: 189, name: "Beach Hat", vi: "Mũ đi biển", file: "184_beach_hat.png", icon: "✨" },
+    StkDecoration { id: 190, name: "a duck", vi: "Một chú vịt", file: "185_a_duck.png", icon: "🦆" },
+    StkDecoration { id: 191, name: "Berry Bunny", vi: "Thỏ dâu", file: "186_berry_bunny.png", icon: "🐰" },
+    StkDecoration { id: 192, name: "Mochi Bunny (Pink)", vi: "Thỏ Mochi (Hồng)", file: "187_mochi_bunny_pink.png", icon: "🐰" },
+    StkDecoration { id: 193, name: "Mochi Bunny (Blue)", vi: "Thỏ Mochi (Xanh dương)", file: "188_mochi_bunny_blue.png", icon: "🐰" },
+    StkDecoration { id: 194, name: "Nibbles", vi: "Gặm nhấm", file: "189_nibbles.png", icon: "✨" },
+    StkDecoration { id: 195, name: "Donut Cow", vi: "Bò Donut", file: "190_donut_cow.png", icon: "🥐" },
+    StkDecoration { id: 196, name: "Donut Cat", vi: "Mèo Donut", file: "191_donut_cat.png", icon: "🐱" },
+    StkDecoration { id: 197, name: "Donut Bear", vi: "Gấu Donut", file: "192_donut_bear.png", icon: "🐻" },
+    StkDecoration { id: 198, name: "Bread Doggy", vi: "Chó bánh mì", file: "193_bread_doggy.png", icon: "🐶" },
+    StkDecoration { id: 199, name: "Ice Cream Frog", vi: "Ếch kem", file: "194_ice_cream_frog.png", icon: "❄️" },
+    StkDecoration { id: 200, name: "Jelly Bear", vi: "Gấu thạch", file: "195_jelly_bear.png", icon: "🐻" },
 ];
 
 /// Catalog khung Premium tĩnh (20 khung Discord Shop — trả phí trên

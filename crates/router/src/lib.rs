@@ -7157,6 +7157,14 @@ impl Router {
         };
         let mut week = data.stk_top_week.unwrap_or(0);
         let mut counts = data.stk_top_counts.clone().unwrap_or_default();
+        // Renumber khung 2026-12-03: đếm tuần hiện tại còn key theo id
+        // cũ thì đổi sang id mới 1 lần rồi ghi cờ (migrate lười — chỉ
+        // nhóm nào có đếm cũ mới chạm; nhóm mới/chưa có đếm thì cờ bật
+        // ngay, không tốn gì thêm).
+        if data.stk_top_renumbered != Some(true) {
+            counts = commands::autocmds::stk_migrate_top_counts(&counts);
+            data.stk_top_renumbered = Some(true);
+        }
         commands::autocmds::stk_top_record(&mut counts, &mut week, now, frame_id);
         data.stk_top_week = Some(week);
         data.stk_top_counts = Some(counts);
@@ -7225,9 +7233,9 @@ impl Router {
     /// /stk top — thẻ Canvas top khung dùng nhiều nhất tuần này
     /// (per-group, reset theo tuần — xem `stk_week_bucket`).
     async fn send_stk_top(&self, thread_id: &str, uid_from: &str) -> Reply {
-        let (week, counts) = match self.thread_store.get_data(thread_id).await {
-            Ok(d) => (d.stk_top_week, d.stk_top_counts),
-            Err(_) => (None, None),
+        let (week, counts, renumbered) = match self.thread_store.get_data(thread_id).await {
+            Ok(d) => (d.stk_top_week, d.stk_top_counts, d.stk_top_renumbered),
+            Err(_) => (None, None, None),
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7236,6 +7244,15 @@ impl Router {
         let current_week = commands::autocmds::stk_week_bucket(now);
         let entries: Vec<(u32, u64)> = match (week, counts) {
             (Some(w), Some(c)) if w == current_week => {
+                // Renumber khung 2026-12-03: đếm tuần hiện tại còn key
+                // theo id cũ thì đổi sang id mới để hiển thị (chỉ đổi
+                // trong bộ nhớ — ghi đĩa + ghi cờ do `record_stk_use`
+                // lo ở lần ghép tiếp theo; cờ đã bật thì không đổi nữa).
+                let c = if renumbered != Some(true) {
+                    commands::autocmds::stk_migrate_top_counts(&c)
+                } else {
+                    c
+                };
                 commands::autocmds::stk_top_sorted(&c, commands::autocmds::STK_TOP_LIMIT)
             }
             _ => Vec::new(),
@@ -7915,7 +7932,11 @@ impl Router {
         // APNG/PNG/GIF/WebP một lần; các lần sau đọc PNG đã tạo, không
         // decode lại 20 ảnh mỗi lượt xem.
         let decor_dir = decor_cache_dir();
-        let preview_dir = decor_dir.join(".previews");
+        // Renumber khung 2026-12-03: preview cache đặt tên theo id
+        // khung (`{id}.png`) nên cache cũ (id cũ) sẽ hiện nhầm ảnh cho
+        // id mới — đổi thư mục sang thế hệ mới, preview decode lại 1 lần
+        // khi xem mục (chỉ khi mở mục, không tốn lúc ghép khung).
+        let preview_dir = decor_dir.join(".previews-v2");
         let _ = std::fs::create_dir_all(&preview_dir);
         let mut preview_map: std::collections::HashMap<u32, String> =
             std::collections::HashMap::new();
@@ -14140,7 +14161,9 @@ mod tests {
         match r {
             Reply::Attachment { text, file } => {
                 assert!(text.contains("Mục 1: Anime & Biểu Cảm"), "got: {text}");
-                assert!(text.contains("khung #1–#20"));
+                // Renumber theo mục 2026-12-03: mục 1 giờ có 41 khung
+                // (trước đây 20) — trang 1 vẫn 20 khung, thẻ vẫn 750x878.
+                assert!(text.contains("khung #1–#41"));
                 let bytes = std::fs::read(&file).expect("đọc file thẻ");
                 assert_eq!(jpeg_dims(&bytes), (750, 878));
             }
