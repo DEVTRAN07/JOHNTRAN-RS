@@ -446,6 +446,34 @@ fn tag_caller_reply(reply: Reply, uid_from: &str, display_name: &str) -> Reply {
                 merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
             Reply::AttachmentWithMentions { text, file, mentions }
         }
+        Reply::AttachmentWithFollowupText {
+            text,
+            file,
+            mentions,
+            followup,
+            followup_mentions,
+        } => {
+            // Caption card tag như Attachment; tin link đã có sẵn dòng
+            // "@Tên\nJOHNTRAN" nên merge_caller chỉ gắn mention thật
+            // (không prepend thêm tag mới).
+            let (text, mentions) =
+                merge_caller(text, mentions, &tag, tag_len, caller.clone(), uid_from);
+            let (followup, followup_mentions) = merge_caller(
+                followup,
+                followup_mentions,
+                &tag,
+                tag_len,
+                caller,
+                uid_from,
+            );
+            Reply::AttachmentWithFollowupText {
+                text,
+                file,
+                mentions,
+                followup,
+                followup_mentions,
+            }
+        }
         Reply::AttachmentRecall { text, file, recall_secs } => {
             // tb 1 của /style: thẻ tự hủy — tag như Attachment, giữ số
             // giây để listen.rs hẹn thu hồi sau khi gửi.
@@ -847,7 +875,8 @@ fn reply_kind(reply: &Reply) -> &'static str {
         | Reply::AttachmentWithMentions { .. }
         | Reply::Attachments { .. }
         | Reply::AttachmentRecall { .. }
-        | Reply::AttachmentWithMentionsRecall { .. } => "card",
+        | Reply::AttachmentWithMentionsRecall { .. }
+        | Reply::AttachmentWithFollowupText { .. } => "card",
         Reply::Voice { .. } => "voice",
         Reply::Text(_)
         | Reply::TextWithMentions { .. }
@@ -910,6 +939,22 @@ async fn send_reply(
         Reply::TextWithMentions { text, mentions } => Reply::StyledText { text, mentions },
         other => other,
     };
+    // Entry card game + tin link riêng (§2c): tách followup ra trước
+    // để match gửi bên dưới dùng lại arm AttachmentWithMentions;
+    // tin link gửi SAU khi card đã gửi xong (xem cuối hàm).
+    let (reply, followup) = match reply {
+        Reply::AttachmentWithFollowupText {
+            text,
+            file,
+            mentions,
+            followup,
+            followup_mentions,
+        } => (
+            Reply::AttachmentWithMentions { text, file, mentions },
+            Some((followup, followup_mentions)),
+        ),
+        other => (other, None),
+    };
     // Context chi tiết cho log latency + [send-attach]: tên người gửi đã
     // có trong job, tên nhóm resolve cache-only (anti đã seed từ tin nhắn
     // — xem `seed_group_info` trong `enforce_anti`). Miss → fallback ID số.
@@ -933,6 +978,7 @@ async fn send_reply(
             | Reply::Attachments { .. }
             | Reply::AttachmentRecall { .. }
             | Reply::AttachmentWithMentionsRecall { .. }
+            | Reply::AttachmentWithFollowupText { .. }
             | Reply::Voice { .. }
     );
     let log_content = commands::syscmds::log_snippet(&job.text_trim);
@@ -1139,7 +1185,41 @@ async fn send_reply(
             send_upload_ms = upload_ms;
             (ok, None, text_ms)
         }
+        // Không tới được: followup đã tách ra trước match (xem đầu hàm).
+        Reply::AttachmentWithFollowupText { .. } => {
+            unreachable!("followup da tach ra truoc match")
+        }
     };
+    // Tin link riêng (§2c): chỉ gửi khi card đã gửi xong (card trước,
+    // link sau). Lỗi/timeout thì log, không làm hỏng kết quả card.
+    if let Some((followup, followup_mentions)) = followup {
+        if send_ok {
+            let r = tokio::time::timeout(
+                Duration::from_secs(30),
+                api_timed(
+                    "sendMessageWithMentions",
+                    bot.send_message_with_mentions_track(
+                        &job.thread_id,
+                        &followup,
+                        &followup_mentions,
+                        job.is_group,
+                    ),
+                ),
+            )
+            .await;
+            match r {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    println!("[send] gui tin link game loi: {e}");
+                    panel.note_send_error();
+                }
+                Err(_) => {
+                    println!("[send] gui tin link game loi: qua 30 giay");
+                    panel.note_send_error();
+                }
+            }
+        }
+    }
     // Tách latency thành 3 phần để lần sau soi được đúng khâu chậm:
     // queue_ms (chờ hàng đợi worker nhóm) + handle_ms (chạy lệnh, đã có
     // log [slow] riêng của router) + send_ms (gửi qua API Zalo).
@@ -6840,6 +6920,7 @@ mod tests {
         match r {
             Reply::TextWithMentions { mentions, .. }
             | Reply::AttachmentWithMentions { mentions, .. }
+            | Reply::AttachmentWithFollowupText { mentions, .. }
             | Reply::Voice { mentions, .. }
             | Reply::StyledText { mentions, .. }
             | Reply::Attachments { mentions, .. } => mentions.clone(),
@@ -6853,6 +6934,7 @@ mod tests {
             | Reply::TextWithMentions { text: t, .. }
             | Reply::Attachment { text: t, .. }
             | Reply::AttachmentWithMentions { text: t, .. }
+            | Reply::AttachmentWithFollowupText { text: t, .. }
             | Reply::Voice { text: t, .. }
             | Reply::StyledText { text: t, .. }
             | Reply::Attachments { text: t, .. }
@@ -6870,6 +6952,45 @@ mod tests {
             caller_mention(&r),
             vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
         );
+    }
+
+    #[test]
+    fn tag_followup_text_gan_mention_ca_card_lan_link() {
+        // Entry card game (§2c): caption chưa có tag -> prepend tag +
+        // JOHNTRAN; tin link đã có "@Tên\nJOHNTRAN" -> chỉ gắn mention
+        // thật, không prepend thêm dòng tag mới.
+        let r = tag_caller_reply(
+            Reply::AttachmentWithFollowupText {
+                text: "Chơi Tu Tiên trên web.".to_string(),
+                file: PathBuf::from("/tmp/a.png"),
+                mentions: vec![],
+                followup: "@Quang\nJOHNTRAN\nChơi Tu Tiên tại đây:\nhttps://x/game/tt?t=abc".to_string(),
+                followup_mentions: vec![],
+            },
+            "u1",
+            "Quang",
+        );
+        assert_eq!(
+            reply_text(&r),
+            "@Quang\nJOHNTRAN\nChơi Tu Tiên trên web."
+        );
+        assert_eq!(
+            caller_mention(&r),
+            vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
+        );
+        match r {
+            Reply::AttachmentWithFollowupText { followup, followup_mentions, .. } => {
+                assert_eq!(
+                    followup,
+                    "@Quang\nJOHNTRAN\nChơi Tu Tiên tại đây:\nhttps://x/game/tt?t=abc"
+                );
+                assert_eq!(
+                    followup_mentions,
+                    vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
+                );
+            }
+            other => panic!("mong doi AttachmentWithFollowupText, nhan {:?}", other),
+        }
     }
 
     #[test]
