@@ -1734,6 +1734,7 @@ pub fn jobs_spec(s: &JobsSnapshot) -> Value {
             "renderMs": r.timing.render_ms,
             "uploadMs": r.timing.upload_ms,
             "sendMs": r.timing.send_ms,
+            "firstTextMs": r.timing.first_text_ms,
             "totalMs": r.timing.total_ms,
         })).collect::<Vec<_>>(),
     })
@@ -2748,6 +2749,7 @@ mod tests {
                     render_ms: 180,
                     upload_ms: 0,
                     send_ms: 640,
+                    first_text_ms: 0,
                     total_ms: 871,
                 },
             }],

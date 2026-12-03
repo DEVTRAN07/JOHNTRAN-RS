@@ -610,6 +610,9 @@ async fn main() {
     // Làm ấm client_id SoundCloud ở nền để lệnh /scl đầu tiên sau
     // restart không phải chờ discovery (~10s trên log live 19:04).
     router.spawn_music_warmup();
+    // Render trước bảng mục /stk lúc boot (chỉ render, không upload)
+    // để làm ấm font + cache render — xem `spawn_render_warmup`.
+    router.spawn_render_warmup();
     // Gắn bot vào panel (tra tên nhóm + gửi tin từ mục Zalo Chat).
     panel_state.set_bot(bot.clone());
     panel_state.set_logged_in(true);

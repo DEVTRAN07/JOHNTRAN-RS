@@ -4022,6 +4022,37 @@ impl Router {
         });
     }
 
+    /// Render trước bảng mục /stk lúc boot (CHỈ render, KHÔNG
+    /// upload): làm ấm font + cache render 30s của
+    /// `render_jpeg_to_temp` để lệnh /stk đầu tiên sau boot khỏi chờ
+    /// render. Reuse URL / pre-upload đã BỎ: lib chặn (không có API
+    /// public gửi ảnh bằng URL/photoId; `AttachmentSource` chỉ có
+    /// Path/Inline, `send_uploaded_attachments` private) — muốn reuse
+    /// phải thêm API ở lib + chứng minh server Zalo chấp nhận photoId
+    /// cũ, chưa chứng minh được. Text-first vẫn là đòn chính đưa tin
+    /// đầu <1s; render cache chỉ rút ngắn thời gian card theo sau.
+    /// Menu folder KHÔNG warmup: spec của nó vẽ avatar/tên người gọi
+    /// nên không render chung trước được.
+    pub fn spawn_render_warmup(&self) {
+        tokio::spawn(async move {
+            let spec = Self::stk_categories_spec();
+            match Self::render_jpeg_to_temp(
+                format!("stk-cats-warmup-{}.jpg", _now_ms()),
+                spec,
+            )
+            .await
+            {
+                Ok(path) => {
+                    schedule_cleanup(path);
+                    println!("[warmup] bảng /stk đã render sẵn (cache render)");
+                }
+                Err(e) => {
+                    println!("[warmup] render bảng /stk lỗi: {e}");
+                }
+            }
+        });
+    }
+
     async fn checkin_music(&self, engine: MusicEngine) {
         *self.music.lock().await = engine;
     }
