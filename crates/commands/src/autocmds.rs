@@ -1565,6 +1565,287 @@ static STK_VI_WORD_DICT: &[(&str, &str)] = &[
     ("malefic", "hắc ám"),
     ("lovestruck", "si tình"),
     ("bloodthirsty", "khát máu"),
+    // Đợt 2b: từ rà thêm từ tên elwey (bundle/collection mới).
+    ("blob", "bong bóng"),
+    ("blobs", "bong bóng"),
+    ("slime", "chất nhờn"),
+    ("brown", "nâu"),
+    ("dewdrop", "giọt sương"),
+    ("bountiful", "phong phú"),
+    ("harvest", "mùa gặt"),
+    ("envelope", "phong bì"),
+    ("envelopes", "phong bì"),
+    ("zen", "thiền"),
+    ("samurai", "võ sĩ"),
+    ("study", "học"),
+    ("session", "buổi"),
+    ("girl", "cô gái"),
+    ("laurel", "nguyệt quế"),
+    ("wreath", "vòng hoa"),
+    ("city", "thành phố"),
+    ("wall", "tường"),
+    ("walls", "tường"),
+    ("next", "tiếp theo"),
+    ("turn", "lượt"),
+    ("button", "nút"),
+    ("year", "năm"),
+    ("defensive", "phòng thủ"),
+    ("medallion", "mề đay"),
+    ("lights", "đèn"),
+    ("polar", "cực"),
+    ("snowglobe", "quả cầu tuyết"),
+    ("pine", "thông"),
+    ("cinnamon", "quế"),
+    ("ribbon", "ruy băng"),
+    ("fan", "quạt"),
+    ("industrial", "công nghiệp"),
+    ("flux", "dòng chảy"),
+    ("clown", "chú hề"),
+    ("jester", "chú hề"),
+    ("pirate", "cướp biển"),
+    ("captain", "thuyền trưởng"),
+    ("sailor", "thủy thủ"),
+    ("knight", "hiệp sĩ"),
+    ("warrior", "chiến binh"),
+    ("soldier", "lính"),
+    ("guard", "lính gác"),
+    ("hunter", "thợ săn"),
+    ("archer", "cung thủ"),
+    ("assassin", "sát thủ"),
+    ("ninja", "ninja"),
+    ("ronin", "lãng khách"),
+    ("shogun", "tướng quân"),
+    ("emperor", "hoàng đế"),
+    ("empress", "nữ hoàng"),
+    ("duke", "công tước"),
+    ("lord", "chúa tể"),
+    ("lady", "quý bà"),
+    ("sir", "ngài"),
+    ("master", "bậc thầy"),
+    ("teacher", "giáo viên"),
+    ("student", "học sinh"),
+    ("doctor", "bác sĩ"),
+    ("nurse", "y tá"),
+    ("chef", "đầu bếp"),
+    ("baker", "thợ làm bánh"),
+    ("farmer", "nông dân"),
+    ("artist", "nghệ sĩ"),
+    ("singer", "ca sĩ"),
+    ("dancer", "vũ công"),
+    ("actor", "diễn viên"),
+    ("writer", "nhà văn"),
+    ("poet", "nhà thơ"),
+    // Đợt 2 (2026-12-03): vốn từ elwey.fr — tên khung mới /get dis
+    // (bundle/collection mới) dịch được ngay lúc thêm, không chờ backfill.
+    // Màu / sắc thái.
+    ("cyan", "xanh lơ"), ("fuchsia", "hồng đậm"), ("violet", "tím"), ("azure", "xanh da trời"),
+    ("scarlet", "đỏ tươi"), ("silver", "bạc"), ("bronze", "đồng"), ("teal", "xanh mòng két"),
+    ("lavender", "oải hương"), ("emerald", "lục bảo"), ("ruby", "hồng ngọc"), ("sapphire", "lam ngọc"),
+    ("amethyst", "thạch anh tím"), ("quartz", "thạch anh"), ("aquamarine", "xanh biển"),
+    ("golden", "vàng kim"), ("ivory", "ngà"),
+    // Thiên nhiên.
+    ("mermaid", "nàng tiên cá"), ("mirage", "ảo ảnh"), ("twilight", "chạng vạng"), ("dusk", "hoàng hôn"),
+    ("dawn", "bình minh"), ("meadow", "đồng cỏ"), ("garden", "vườn"), ("greenhouse", "nhà kính"),
+    ("foliage", "tán lá"), ("leaf", "lá"), ("leaves", "lá"), ("tree", "cây"), ("rose", "hồng"),
+    ("roses", "hồng"), ("lotus", "sen"), ("lily", "huệ"), ("sunflower", "hướng dương"),
+    ("sunflowers", "hướng dương"), ("bloom", "nở hoa"), ("petal", "cánh hoa"), ("vine", "dây leo"),
+    ("mushroom", "nấm"), ("fungi", "nấm"), ("terrarium", "bể cây cảnh"), ("thunder", "sấm"),
+    ("wind", "gió"), ("breeze", "gió nhẹ"), ("frost", "sương giá"), ("lava", "dung nham"),
+    ("ember", "than hồng"), ("smoke", "khói"), ("crystal", "pha lê"), ("diamond", "kim cương"),
+    ("gem", "ngọc"), ("pearl", "ngọc trai"), ("pearls", "ngọc trai"), ("coral", "san hô"),
+    ("marble", "cẩm thạch"), ("obsidian", "đá vỏ chai"), ("onyx", "mã não"), ("jade", "ngọc bích"),
+    ("turquoise", "ngọc lam"), ("opal", "đá mắt mèo"), ("topaz", "hoàng ngọc"), ("garnet", "ngọc hồng lựu"),
+    ("nightshade", "bóng đêm"), ("moonlit", "ánh trăng"), ("starlit", "ánh sao"), ("moonstone", "đá mặt trăng"),
+    ("mountain", "núi"), ("hill", "đồi"), ("valley", "thung lũng"), ("desert", "sa mạc"),
+    ("island", "đảo"), ("coast", "bờ biển"), ("beach", "bãi biển"), ("lake", "hồ"), ("river", "sông"),
+    ("stream", "suối"), ("waterfall", "thác nước"), ("fountain", "đài phun nước"), ("cave", "hang động"),
+    ("nest", "tổ"), ("web", "mạng nhện"), ("seed", "hạt giống"), ("sprout", "mầm"), ("root", "rễ"),
+    ("branch", "cành"), ("wood", "gỗ"), ("stone", "đá"), ("rock", "đá"), ("cliff", "vách đá"),
+    // Ma thuật / sinh vật huyền bí.
+    ("tarot", "tarot"), ("spell", "bùa chú"), ("sorceress", "nữ phù thủy"), ("sorcerer", "phù thủy"),
+    ("mage", "pháp sư"), ("alchemy", "giả kim"), ("alchemical", "giả kim"), ("arcane", "huyền bí"),
+    ("arcanist", "pháp sư huyền bí"), ("eldritch", "kỳ dị"), ("mystical", "huyền bí"),
+    ("enchanted", "được phù phép"), ("curse", "lời nguyền"), ("charm", "bùa"), ("charms", "bùa"),
+    ("amulet", "bùa hộ mệnh"), ("wand", "đũa phép"), ("staff", "gậy phép"), ("orb", "quả cầu"),
+    ("ball", "quả cầu"), ("unicorn", "kỳ lân"), ("elf", "tiên"), ("goblin", "yêu tinh"),
+    ("vampire", "ma cà rồng"), ("zombie", "xác sống"), ("werewolf", "người sói"), ("kraken", "quái vật biển"),
+    ("cerberus", "chó ba đầu"), ("hydra", "rắn nhiều đầu"), ("minotaur", "người đầu bò"),
+    ("centaur", "nhân mã"), ("valkyrie", "nữ chiến binh"), ("titan", "người khổng lồ"),
+    ("golem", "người đá"), ("elemental", "nguyên tố"), ("sprite", "tinh linh"), ("sprites", "tinh linh"),
+    ("pixie", "tiên nhỏ"), ("imp", "tiểu quỷ"), ("reaper", "tử thần"), ("wraith", "bóng ma"),
+    ("specter", "bóng ma"), ("phantom", "bóng ma"), ("banshee", "nữ quỷ"), ("ghoul", "quỷ ăn thịt"),
+    ("skeleton", "bộ xương"), ("skull", "đầu lâu"), ("mummy", "xác ướp"), ("shade", "bóng tối"),
+    ("shadow", "bóng tối"), ("abyss", "vực thẳm"), ("inferno", "địa ngục lửa"), ("celestial", "thiên thể"),
+    ("cosmic", "vũ trụ"), ("galactic", "thiên hà"), ("stellar", "sao"), ("infinite", "vô hạn"),
+    ("eternal", "vĩnh cửu"), ("endless", "vô tận"), ("immortal", "bất tử"), ("royal", "hoàng gia"),
+    ("noble", "quý tộc"), ("majestic", "uy nghi"), ("grand", "hoành tráng"), ("elegant", "thanh lịch"),
+    ("sacred", "thiêng liêng"), ("holy", "thánh thiện"), ("divine", "thần thánh"), ("cursed", "bị nguyền rủa"),
+    ("blessed", "được ban phước"), ("legendary", "huyền thoại"), ("mythical", "thần thoại"),
+    ("magical", "ma thuật"), ("epic", "sử thi"), ("ancient", "cổ xưa"), ("futuristic", "tương lai"),
+    ("retro", "cổ điển"), ("vintage", "cổ điển"), ("classic", "kinh điển"),
+    // Động vật.
+    ("whale", "cá voi"), ("whales", "cá voi"), ("shark", "cá mập"), ("dolphin", "cá heo"),
+    ("octopus", "bạch tuộc"), ("turtle", "rùa"), ("penguin", "chim cánh cụt"), ("owl", "cú"),
+    ("owlbear", "gấu cú"), ("eagle", "đại bàng"), ("hawk", "diều hâu"), ("raven", "quạ"),
+    ("crow", "quạ"), ("dove", "bồ câu"), ("duck", "vịt"), ("goose", "ngỗng"), ("swan", "thiên nga"),
+    ("peacock", "công"), ("flamingo", "hồng hạc"), ("lizard", "thằn lằn"), ("toad", "cóc"),
+    ("snail", "ốc sên"), ("bee", "ong"), ("butterfly", "bướm"), ("moth", "bướm đêm"),
+    ("moths", "bướm đêm"), ("ant", "kiến"), ("firefly", "đom đóm"), ("fireflies", "đom đóm"),
+    ("dragonfly", "chuồn chuồn"), ("crab", "cua"), ("lobster", "tôm hùm"), ("shrimp", "tôm"),
+    ("jellyfish", "sứa"), ("seahorse", "cá ngựa"), ("horse", "ngựa"), ("deer", "hươu"),
+    ("elk", "nai sừng tấm"), ("reindeer", "tuần lộc"), ("lion", "sư tử"), ("tiger", "hổ"),
+    ("jaguar", "báo đốm"), ("cheetah", "báo săn"), ("panther", "báo đen"), ("panda", "gấu trúc"),
+    ("koala", "gấu túi"), ("monkey", "khỉ"), ("gorilla", "khỉ đột"), ("elephant", "voi"),
+    ("giraffe", "hươu cao cổ"), ("zebra", "ngựa vằn"), ("kangaroo", "kangaroo"), ("mouse", "chuột"),
+    ("hamster", "chuột hamster"), ("squirrel", "sóc"), ("otter", "rái cá"), ("beaver", "hải ly"),
+    ("seal", "hải cẩu"), ("cow", "bò"), ("bull", "bò đực"), ("pig", "lợn"), ("sheep", "cừu"),
+    ("lamb", "cừu non"), ("goat", "dê"), ("chicken", "gà"), ("rooster", "gà trống"),
+    ("chick", "gà con"), ("falcon", "chim ưng"), ("sparrow", "chim sẻ"), ("ladybug", "bọ rùa"),
+    // Vật dụng.
+    ("shield", "khiên"), ("armor", "giáp"), ("tiara", "vương miện"), ("scepter", "quyền trượng"),
+    ("throne", "ngai vàng"), ("castle", "lâu đài"), ("tower", "tháp"), ("bridge", "cầu"),
+    ("gate", "cổng"), ("key", "chìa khóa"), ("lock", "ổ khóa"), ("chest", "rương"),
+    ("treasure", "kho báu"), ("coin", "đồng xu"), ("coins", "đồng xu"), ("jewel", "bảo thạch"),
+    ("necklace", "dây chuyền"), ("bracelet", "vòng tay"), ("lantern", "đèn lồng"), ("candle", "nến"),
+    ("torch", "đuốc"), ("lamp", "đèn"), ("mirror", "gương"), ("watch", "đồng hồ"),
+    ("hourglass", "đồng hồ cát"), ("compass", "la bàn"), ("map", "bản đồ"), ("book", "sách"),
+    ("scroll", "cuộn giấy"), ("camera", "máy ảnh"), ("phone", "điện thoại"), ("computer", "máy tính"),
+    ("keyboard", "bàn phím"), ("monitor", "màn hình"), ("screen", "màn hình"), ("speaker", "loa"),
+    ("headphone", "tai nghe"), ("headphones", "tai nghe"), ("headset", "tai nghe"), ("microphone", "micro"),
+    ("guitar", "đàn guitar"), ("piano", "đàn piano"), ("violin", "đàn violin"), ("drum", "trống"),
+    ("trumpet", "kèn trumpet"), ("flute", "sáo"), ("harp", "đàn hạc"), ("bell", "chuông"),
+    ("bow", "cung"), ("dagger", "dao găm"), ("axe", "rìu"), ("hammer", "búa"), ("spear", "giáo"),
+    ("whip", "roi"), ("chain", "xích"), ("rope", "dây thừng"), ("net", "lưới"), ("trap", "bẫy"),
+    ("bomb", "bom"), ("rocket", "tên lửa"), ("cannon", "đại bác"), ("gun", "súng"),
+    ("rifle", "súng trường"), ("pistol", "súng ngắn"), ("claw", "móng vuốt"), ("fang", "răng nanh"),
+    ("feather", "lông vũ"), ("tail", "đuôi"), ("antler", "gạc"), ("paw", "chân"),
+    ("finger", "ngón tay"), ("fist", "nắm đấm"), ("tooth", "răng"), ("teeth", "răng"),
+    ("tongue", "lưỡi"), ("hair", "tóc"), ("beard", "râu"), ("smile", "nụ cười"),
+    ("tear", "nước mắt"), ("tears", "nước mắt"), ("sweat", "mồ hôi"),
+    // Đồ ăn / uống.
+    ("bread", "bánh mì"), ("cake", "bánh"), ("cookie", "bánh quy"), ("cupcake", "bánh cupcake"),
+    ("muffin", "bánh muffin"), ("pie", "bánh"), ("pizza", "pizza"), ("burger", "bánh mì kẹp"),
+    ("sandwich", "bánh sandwich"), ("taco", "bánh taco"), ("noodles", "mì"), ("pasta", "mì Ý"),
+    ("rice", "cơm"), ("soup", "súp"), ("salad", "salad"), ("cheese", "phô mai"), ("milk", "sữa"),
+    ("coffee", "cà phê"), ("tea", "trà"), ("juice", "nước ép"), ("soda", "nước ngọt"),
+    ("beer", "bia"), ("wine", "rượu vang"), ("smoothie", "sinh tố"), ("milkshake", "sữa lắc"),
+    ("cream", "kem"), ("candy", "kẹo"), ("chocolate", "sô cô la"), ("honey", "mật ong"),
+    ("sugar", "đường"), ("salt", "muối"), ("pepper", "tiêu"), ("spice", "gia vị"), ("herb", "thảo mộc"),
+    ("fruit", "trái cây"), ("apple", "táo"), ("banana", "chuối"), ("lemon", "chanh"),
+    ("lime", "chanh xanh"), ("grape", "nho"), ("strawberry", "dâu tây"), ("blueberry", "việt quất"),
+    ("raspberry", "mâm xôi"), ("peach", "đào"), ("pear", "lê"), ("plum", "mận"), ("mango", "xoài"),
+    ("pineapple", "dứa"), ("coconut", "dừa"), ("watermelon", "dưa hấu"), ("melon", "dưa"),
+    ("kiwi", "kiwi"), ("nut", "hạt"), ("almond", "hạnh nhân"), ("peanut", "đậu phộng"),
+    ("corn", "ngô"), ("potato", "khoai tây"), ("carrot", "cà rốt"), ("tomato", "cà chua"),
+    ("onion", "hành"), ("garlic", "tỏi"), ("ginger", "gừng"), ("cucumber", "dưa chuột"),
+    ("egg", "trứng"), ("meat", "thịt"), ("beef", "thịt bò"), ("pork", "thịt lợn"),
+    ("fish", "cá"), ("oyster", "hàu"),
+    // Cảm xúc / tính chất.
+    ("cute", "dễ thương"), ("adorable", "đáng yêu"), ("lovely", "đáng yêu"), ("beautiful", "xinh đẹp"),
+    ("pretty", "xinh xắn"), ("gorgeous", "lộng lẫy"), ("charming", "quyến rũ"), ("sweet", "ngọt ngào"),
+    ("silly", "ngớ ngẩn"), ("funny", "hài hước"), ("crazy", "điên rồ"), ("wild", "hoang dã"),
+    ("brave", "dũng cảm"), ("strong", "mạnh mẽ"), ("mighty", "hùng mạnh"), ("powerful", "quyền năng"),
+    ("gentle", "dịu dàng"), ("kind", "tốt bụng"), ("friendly", "thân thiện"), ("cheerful", "vui vẻ"),
+    ("joyful", "vui sướng"), ("blissful", "hạnh phúc"), ("peaceful", "yên bình"), ("calm", "bình tĩnh"),
+    ("serene", "thanh thản"), ("quiet", "yên lặng"), ("loud", "ồn ào"), ("sleepy", "buồn ngủ"),
+    ("tired", "mệt mỏi"), ("lazy", "lười biếng"), ("energetic", "tràn đầy năng lượng"), ("chill", "thư giãn"),
+    ("cozy", "ấm cúng"), ("comfy", "thoải mái"), ("warm", "ấm áp"), ("cold", "lạnh"), ("hot", "nóng"),
+    ("cool", "mát mẻ"), ("fresh", "tươi mới"), ("new", "mới"), ("old", "cũ"), ("modern", "hiện đại"),
+    ("shiny", "sáng bóng"), ("sparkling", "lấp lánh"), ("glittering", "lấp lánh"), ("shimmering", "óng ánh"),
+    ("radiant", "rạng rỡ"), ("bright", "sáng"), ("brilliant", "rực rỡ"), ("vivid", "sống động"),
+    ("colorful", "nhiều màu"), ("pastel", "màu phấn"), ("electric", "điện"),
+    ("smiling", "đang cười"), ("laughing", "đang cười"), ("crying", "đang khóc"), ("sleeping", "đang ngủ"),
+    ("dreaming", "đang mơ"), ("flying", "đang bay"), ("swimming", "đang bơi"), ("running", "đang chạy"),
+    ("jumping", "đang nhảy"), ("dancing", "đang nhảy"), ("singing", "đang hát"), ("playing", "đang chơi"),
+    ("gaming", "đang chơi game"), ("reading", "đang đọc"), ("writing", "đang viết"), ("drawing", "đang vẽ"),
+    ("painting", "đang vẽ"), ("cooking", "đang nấu ăn"), ("fishing", "đang câu cá"), ("hunting", "đang săn"),
+    ("fighting", "đang chiến đấu"), ("traveling", "đang du lịch"), ("exploring", "đang khám phá"),
+    ("wandering", "đang lang thang"), ("drifting", "đang trôi"), ("floating", "đang nổi"),
+    ("diving", "đang lặn"), ("surfing", "đang lướt sóng"), ("skiing", "đang trượt tuyết"),
+    ("skating", "đang trượt băng"), ("cycling", "đang đạp xe"), ("driving", "đang lái xe"),
+    ("racing", "đang đua"), ("chasing", "đang đuổi theo"), ("waiting", "đang chờ"), ("watching", "đang xem"),
+    ("listening", "đang nghe"), ("talking", "đang nói"), ("whispering", "đang thì thầm"),
+    ("shouting", "đang hét"), ("cheering", "đang cổ vũ"), ("celebrating", "đang ăn mừng"),
+    ("relaxing", "đang thư giãn"), ("meditating", "đang thiền"), ("wishing", "đang ước"),
+    ("loving", "đang yêu"), ("missing", "đang nhớ"), ("thinking", "đang suy nghĩ"),
+    ("creating", "đang tạo ra"), ("building", "đang xây dựng"), ("making", "đang làm"),
+    ("eating", "đang ăn"), ("drinking", "đang uống"), ("hiding", "đang trốn"), ("seeking", "đang tìm"),
+    ("battling", "đang chiến đấu"), ("gardening", "đang làm vườn"), ("baking", "đang nướng bánh"),
+    ("cleaning", "đang dọn dẹp"), ("shopping", "đang mua sắm"), ("studying", "đang học"),
+    ("learning", "đang học"), ("teaching", "đang dạy"), ("adventuring", "đang phiêu lưu"),
+    ("roaming", "đang lang thang"), ("soaring", "đang bay cao"), ("climbing", "đang leo"),
+    ("escaping", "đang trốn thoát"), ("screaming", "đang hét"), ("partying", "đang tiệc tùng"),
+    ("praying", "đang cầu nguyện"), ("hoping", "đang hy vọng"), ("hating", "đang ghét"),
+    ("remembering", "đang nhớ lại"), ("forgetting", "đang quên"), ("wondering", "đang tự hỏi"),
+    ("imagining", "đang tưởng tượng"), ("crafting", "đang chế tạo"), ("tasting", "đang nếm"),
+    ("smelling", "đang ngửi"), ("touching", "đang chạm"), ("feeling", "đang cảm nhận"),
+    ("seeing", "đang nhìn"), ("hearing", "đang nghe"), ("speaking", "đang nói"),
+    ("counting", "đang đếm"), ("cutting", "đang cắt"), ("sewing", "đang may"), ("knitting", "đang đan"),
+    ("weaving", "đang dệt"), ("spinning", "đang quay"), ("twirling", "đang xoay"),
+    // Khác (kích thước / hình dạng / đồ dùng).
+    ("base", "gốc"), ("mini", "nhỏ"), ("tiny", "nhỏ xíu"), ("little", "nhỏ"), ("big", "lớn"),
+    ("giant", "khổng lồ"), ("huge", "khổng lồ"), ("small", "nhỏ"), ("large", "lớn"),
+    ("long", "dài"), ("short", "ngắn"), ("tall", "cao"), ("wide", "rộng"), ("narrow", "hẹp"),
+    ("thick", "dày"), ("thin", "mỏng"), ("heavy", "nặng"), ("hard", "cứng"), ("soft", "mềm"),
+    ("smooth", "mịn"), ("rough", "thô"), ("sharp", "sắc"), ("round", "tròn"), ("square", "vuông"),
+    ("triangle", "tam giác"), ("circle", "vòng tròn"), ("cross", "thập tự"),
+    // "jack"→"bồi" đã gỡ 2026-12-03: "Jack" trong tên khung luôn
+    // là tên riêng (Jack Skellington), dịch thành "bồi" là sai.
+    ("joker", "joker"), ("deck", "bộ bài"), ("card", "lá bài"), ("dice", "xúc xắc"),
+    ("chess", "cờ vua"), ("puzzle", "câu đố"), ("maze", "mê cung"), ("labyrinth", "mê cung"),
+    ("door", "cửa"), ("window", "cửa sổ"), ("stairs", "cầu thang"), ("ladder", "thang"),
+    ("tunnel", "đường hầm"), ("den", "hang"), ("hive", "tổ ong"), ("cocoon", "kén"),
+    ("blanket", "chăn"), ("pillow", "gối"), ("bed", "giường"), ("chair", "ghế"), ("table", "bàn"),
+    ("desk", "bàn làm việc"), ("sofa", "ghế sofa"), ("shelf", "kệ"), ("cabinet", "tủ"),
+    ("drawer", "ngăn kéo"), ("closet", "tủ quần áo"), ("rug", "thảm"), ("carpet", "thảm"),
+    ("towel", "khăn tắm"), ("soap", "xà phòng"), ("shampoo", "dầu gội"), ("toothbrush", "bàn chải"),
+    ("scissors", "kéo"), ("knife", "dao"), ("fork", "nĩa"), ("spoon", "thìa"), ("plate", "đĩa"),
+    ("cup", "cốc"), ("glass", "ly"), ("mug", "cốc"), ("bottle", "chai"), ("jar", "lọ"),
+    ("can", "lon"), ("box", "hộp"), ("bag", "túi"), ("backpack", "ba lô"), ("suitcase", "vali"),
+    ("wallet", "ví"), ("purse", "túi xách"), ("cap", "mũ lưỡi trai"), ("beanie", "mũ len"),
+    ("hood", "mũ trùm"), ("scarf", "khăn quàng"), ("glove", "găng tay"), ("gloves", "găng tay"),
+    ("sock", "tất"), ("socks", "tất"), ("shoe", "giày"), ("shoes", "giày"), ("boot", "ủng"),
+    ("boots", "ủng"), ("sandal", "dép"), ("slipper", "dép đi trong nhà"), ("sneaker", "giày thể thao"),
+    ("heel", "giày cao gót"), ("dress", "váy"), ("skirt", "váy"), ("shirt", "áo"), ("pants", "quần"),
+    ("jeans", "quần jeans"), ("shorts", "quần đùi"), ("jacket", "áo khoác"), ("coat", "áo khoác"),
+    ("sweater", "áo len"), ("tshirt", "áo phông"), ("blouse", "áo cánh"), ("suit", "bộ vest"),
+    ("tie", "cà vạt"), ("belt", "thắt lưng"), ("glasses", "kính"), ("sunglasses", "kính râm"),
+    ("umbrella", "ô"), ("raincoat", "áo mưa"), ("swimsuit", "đồ bơi"), ("bikini", "bikini"),
+    ("pajamas", "đồ ngủ"), ("robe", "áo choàng"), ("apron", "tạp dề"), ("uniform", "đồng phục"),
+    ("costume", "trang phục"), ("outfit", "trang phục"), ("fashion", "thời trang"), ("style", "phong cách"),
+    ("trend", "xu hướng"), ("chic", "sang trọng"), ("glamorous", "quyến rũ"), ("fabulous", "tuyệt vời"),
+    ("amazing", "tuyệt vời"), ("awesome", "tuyệt vời"), ("wonderful", "tuyệt vời"),
+    ("fantastic", "tuyệt vời"), ("incredible", "không thể tin được"), ("spectacular", "ngoạn mục"),
+    ("marvelous", "tuyệt vời"), ("magnificent", "tráng lệ"), ("splendid", "lộng lẫy"),
+    ("glorious", "vinh quang"), ("victorious", "chiến thắng"), ("triumphant", "khải hoàn"),
+    ("heroic", "anh hùng"), ("valiant", "dũng cảm"), ("fearless", "không sợ hãi"),
+    ("courageous", "can đảm"), ("daring", "táo bạo"), ("adventurous", "phiêu lưu"), ("bold", "táo bạo"),
+    ("confident", "tự tin"), ("proud", "tự hào"), ("humble", "khiêm tốn"), ("modest", "khiêm tốn"),
+    ("timid", "rụt rè"), ("nervous", "lo lắng"), ("anxious", "lo âu"), ("worried", "lo lắng"),
+    ("scared", "sợ hãi"), ("afraid", "sợ hãi"), ("terrified", "kinh hãi"), ("horrified", "kinh hoàng"),
+    ("amazed", "ngạc nhiên"), ("astonished", "kinh ngạc"), ("stunned", "choáng váng"),
+    ("confused", "bối rối"), ("puzzled", "bối rối"), ("curious", "tò mò"), ("interested", "quan tâm"),
+    ("excited", "hào hứng"), ("thrilled", "phấn khích"), ("delighted", "vui mừng"), ("pleased", "hài lòng"),
+    ("satisfied", "hài lòng"), ("content", "hài lòng"), ("grateful", "biết ơn"), ("thankful", "biết ơn"),
+    ("lucky", "may mắn"), ("fortunate", "may mắn"), ("unlucky", "không may"), ("doomed", "bị nguyền rủa"),
+    ("fated", "định mệnh"), ("destined", "định mệnh"), ("chosen", "được chọn"), ("special", "đặc biệt"),
+    ("unique", "độc nhất"), ("rare", "hiếm"), ("precious", "quý giá"), ("valuable", "có giá trị"),
+    ("priceless", "vô giá"), ("treasured", "được trân trọng"), ("beloved", "được yêu thương"),
+    ("adored", "được yêu mến"), ("cherished", "được trân trọng"), ("favored", "được ưu ái"),
+    ("popular", "nổi tiếng"), ("famous", "nổi tiếng"), ("renowned", "nổi tiếng"),
+    ("celebrated", "được tôn vinh"), ("honored", "được tôn vinh"), ("respected", "được tôn trọng"),
+    ("admired", "được ngưỡng mộ"), ("loved", "được yêu"), ("hated", "bị ghét"), ("feared", "bị sợ hãi"),
+    ("envied", "bị ghen tị"), ("desired", "được khao khát"), ("wanted", "được mong muốn"),
+    ("needed", "cần thiết"), ("essential", "thiết yếu"), ("important", "quan trọng"),
+    ("crucial", "quan trọng"), ("vital", "quan trọng"), ("critical", "nghiêm trọng"),
+    ("urgent", "khẩn cấp"), ("dangerous", "nguy hiểm"), ("safe", "an toàn"), ("secure", "an toàn"),
+    ("protected", "được bảo vệ"), ("guarded", "được canh gác"), ("defended", "được bảo vệ"),
+    ("shielded", "được che chắn"), ("armored", "được bọc giáp"), ("fortified", "được củng cố"),
+    ("reinforced", "được tăng cường"), ("strengthened", "được tăng cường"), ("empowered", "được trao quyền"),
+    ("hexed", "bị yểm bùa"), ("bewitched", "bị bỏ bùa"), ("charmed", "bị mê hoặc"),
+    ("spellbound", "bị mê hoặc"), ("mesmerized", "bị mê hoặc"), ("hypnotized", "bị thôi miên"),
+    ("entranced", "bị mê hoặc"), ("captivated", "bị quyến rũ"), ("fascinated", "bị mê hoặc"),
+    ("intrigued", "bị hấp dẫn"), ("enthralled", "bị mê hoặc"),
 ];
 
 /// Từ nối/giới từ bỏ qua khi dịch từng từ (không cần dịch, không
@@ -1595,14 +1876,31 @@ fn stk_strip_paren_suffix(name: &str) -> &str {
 /// 2. Mọi từ nội dung đều có trong từ điển → dịch từng từ rồi
 ///    ĐẢO thứ tự (tiếng Việt đặt từ chính trước: "Midnight Witch
 ///    Hat" → "Mũ phù thủy bóng đêm"), viết hoa chữ đầu.
-/// 3. Còn lại (từ chưa biết, tên riêng, ...) → giữ nguyên tên gốc,
-///    KHÔNG bịa bản dịch.
+/// 3. Còn từ chưa biết (tên riêng, nhân vật, ...) → dịch từng
+///    phần: từ nào biết thì dịch, từ chưa biết giữ nguyên văn
+///    (đợt 2 2026-12-03 — trước đây bước này trả nguyên tên Anh
+///    dài, là lỗi user báo 18:46 "khung mới thêm vẫn tên dài như
+///    cũ"). Thứ tự đảo/không đảo theo quy tắc ở
+///    `stk_translate_segment`: đảo khi đầu + cuối đều dịch được
+///    ("Mermaid Mirage" → "Ảo ảnh Nàng tiên cá"), khi cuối là
+///    tên riêng viết hoa ("Mad Moxxi" → "Moxxi điên"), hoặc khi
+///    chỉ có đúng 1 từ chưa biết đứng đầu ("Zqxj Witch Hat" →
+///    "Mũ phù thủy Zqxj"); còn lại giữ nguyên thứ tự ("Yuji
+///    Itadori Bundle" → "Gói Yuji Itadori", "Cozy Post-It" →
+///    "Ấm cúng Post It"); hậu tố "(...)" dịch riêng từng cụm.
+///    Tên đã là tiếng Việt (có dấu) thì trả y nguyên (lũy đẳng).
 /// Lũy đẳng: dịch tên đã là tiếng Việt thì trả y nguyên (từ Việt
 /// không có trong từ điển Anh → rơi về bước 3).
 pub fn stk_translate_frame_name(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() {
         return String::new();
+    }
+    // Tên đã là tiếng Việt (chữ có dấu, vd "Mũ phù thủy bóng đêm")
+    // → y nguyên, không dịch lại (giữ lũy đẳng cho merge/backfill
+    // gọi lại trên `vi` đã dịch).
+    if name.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+        return name.to_string();
     }
     // Bước 1 — trùng tên tĩnh (cả khi bỏ hậu tố "(...)").
     // Lượt 1 khớp đủ tên trước (để "Dark Moon (Blood Moon)" ra
@@ -1615,11 +1913,22 @@ pub fn stk_translate_frame_name(name: &str) -> String {
             return d.vi.to_string();
         }
     }
-    for d in STK_CATALOG.iter().chain(STK_PREMIUM_CATALOG.iter()) {
-        let dk_stripped = getdis::normalize_frame_key(stk_strip_paren_suffix(d.name));
-        if dk_stripped == key || dk_stripped == key_stripped {
-            return d.vi.to_string();
+    // Lượt 2 CHỈ khi tên nhập không có hậu tố "(...)" ("Dark Moon"
+    // → "Trăng Tối"). Tên đã có hậu tố ("Jack Skellington (Base)")
+    // không được khớp sang biến thể khác ("Jack Skellington (Bones)"
+    // → "Jack Xương Khô"); để bước 3 dịch riêng từng cụm.
+    if key == key_stripped {
+        for d in STK_CATALOG.iter().chain(STK_PREMIUM_CATALOG.iter()) {
+            let dk_stripped = getdis::normalize_frame_key(stk_strip_paren_suffix(d.name));
+            if dk_stripped == key {
+                return d.vi.to_string();
+            }
         }
+    }
+    // Tên có hậu tố "(...)" → sang bước 3 (dịch riêng từng cụm,
+    // giữ cấu trúc ngoặc; bước 2 đảo toàn bộ sẽ làm mất ngoặc).
+    if name.contains('(') {
+        return stk_translate_partial(name).unwrap_or_else(|| name.to_string());
     }
     // Bước 2 — dịch từng từ (bỏ từ nối + mảnh 1 ký tự như "'s").
     let tokens: Vec<String> = name
@@ -1634,7 +1943,8 @@ pub fn stk_translate_frame_name(name: &str) -> String {
     let mut translated: Vec<&str> = Vec::with_capacity(tokens.len());
     for t in &tokens {
         let Some((_, vi)) = STK_VI_WORD_DICT.iter().find(|(en, _)| en == t) else {
-            return name.to_string();
+            // Bước 3 — dịch từng phần (từ chưa biết giữ nguyên văn).
+            return stk_translate_partial(name).unwrap_or_else(|| name.to_string());
         };
         translated.push(vi);
     }
@@ -1646,6 +1956,128 @@ pub fn stk_translate_frame_name(name: &str) -> String {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => joined,
     }
+}
+
+/// Dịch từng phần tên khung (bước 3): tách hậu tố "(...)" ở cuối
+/// rồi dịch riêng từng cụm; cụm nào không có từ nào dịch được thì
+/// giữ nguyên cụm đó. Trả None khi toàn bộ tên không dịch được
+/// từ nào (vd "Zqxj Wobble").
+fn stk_translate_partial(name: &str) -> Option<String> {
+    // Tách các hậu tố "(...)" ở cuối (có thể nhiều cụm).
+    let mut base = name.trim();
+    let mut suffixes: Vec<&str> = Vec::new();
+    while base.ends_with(')') {
+        let Some(open) = base.rfind('(') else {
+            break;
+        };
+        suffixes.push(base[open + 1..base.len() - 1].trim());
+        base = base[..open].trim_end();
+    }
+    suffixes.reverse();
+    // Cụm gốc không dịch được từ nào thì giữ nguyên văn, vẫn dịch
+    // hậu tố (vd "Jack Skellington (Base)" → "Jack Skellington (Gốc)").
+    let mut any = false;
+    let base_t = match stk_translate_segment(base) {
+        Some(t) => {
+            any = true;
+            t
+        }
+        None => base.to_string(),
+    };
+    let mut parts: Vec<String> = vec![base_t];
+    for s in suffixes {
+        match stk_translate_segment(s) {
+            Some(t) => {
+                any = true;
+                parts.push(format!("({t})"));
+            }
+            None => parts.push(format!("({s})")),
+        }
+    }
+    if !any {
+        return None;
+    }
+    let joined = parts.join(" ");
+    let mut chars = joined.chars();
+    Some(match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => joined,
+    })
+}
+
+/// Dịch 1 cụm từ (không hậu tố): từ nào có trong từ điển thì dịch,
+/// từ chưa biết giữ nguyên văn; số/mã (chứa chữ số, vd "2K26")
+/// giữ nguyên; bỏ từ nối + mảnh 1 ký tự (vd "'s").
+/// Thứ tự: đảo khi (a) từ đầu + từ cuối đều dịch được và không có
+/// mã số ("Crystal Ball" → "Quả cầu pha lê", "Mermaid Mirage" →
+/// "Ảo ảnh Nàng tiên cá"); (b) từ đầu dịch được và
+/// từ cuối là tên riêng viết hoa ("Mad Moxxi" → "Moxxi điên");
+/// (c) chỉ có đúng 1 từ chưa biết đứng đầu ("Zqxj Witch Hat" →
+/// "Mũ phù thủy Zqxj", "Koi Fish Bundle" → "Gói Cá Koi"). Còn
+/// lại giữ nguyên thứ tự ("Yuji Itadori Bundle" → "Gói Yuji
+/// Itadori", "Cozy Post-It" → "Ấm cúng Post It"); "Gói" (từ
+/// "Bundle") luôn đưa lên đầu khi chưa ở đầu. Trả None khi không
+/// dịch được từ nào.
+fn stk_translate_segment(seg: &str) -> Option<String> {
+    // Tách từ, giữ nguyên cách viết gốc để tên riêng không mất hoa.
+    let raw_tokens: Vec<&str> = seg
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2 || w.chars().any(|c| c.is_ascii_digit()))
+        .filter(|w| !STK_VI_STOPWORDS.contains(&w.to_lowercase().as_str()))
+        .collect();
+    if raw_tokens.is_empty() {
+        return None;
+    }
+    let mut translated: Vec<String> = Vec::with_capacity(raw_tokens.len());
+    let mut known: Vec<bool> = Vec::with_capacity(raw_tokens.len());
+    let mut any_known = false;
+    for tok in &raw_tokens {
+        let key = tok.to_lowercase();
+        if let Some((_, vi)) = STK_VI_WORD_DICT.iter().find(|(en, _)| *en == key) {
+            any_known = true;
+            known.push(true);
+            translated.push(vi.to_string());
+        } else {
+            known.push(false);
+            translated.push((*tok).to_string());
+        }
+    }
+    if !any_known {
+        return None;
+    }
+    let n = raw_tokens.len();
+    let first_known = known[0];
+    let last_known = known[n - 1];
+    let has_digit = raw_tokens.iter().any(|t| t.chars().any(|c| c.is_ascii_digit()));
+    let leading_unknown = known.iter().take_while(|k| !**k).count();
+    let trailing_unknown = known.iter().rev().take_while(|k| !**k).count();
+    let last_capitalized = raw_tokens[n - 1]
+        .chars()
+        .next()
+        .map(|c| c.is_uppercase())
+        .unwrap_or(false);
+    // (a) đầu + cuối đều biết, không mã số; (b) đầu biết + cuối là
+    // tên riêng viết hoa; (c) chỉ 1 từ chưa biết đứng đầu.
+    let reverse = (first_known && last_known && !has_digit)
+        || (first_known && trailing_unknown == 1 && last_capitalized)
+        || (!first_known && leading_unknown == 1);
+    if reverse {
+        translated.reverse();
+    }
+    // "Bundle" → "gói" luôn đứng đầu (khi đảo rồi thì đã ở đầu).
+    // So sánh không phân biệt hoa/thường: từ điển ghi "gói" chữ
+    // thường, so "Gói" thì không bao giờ khớp ("Yuji Itadori
+    // Bundle" ra "Yuji Itadori gói" — bug đợt 2, fix 2026-12-03).
+    if let Some(pos) = translated
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case("gói"))
+    {
+        if pos != 0 {
+            let goi = translated.remove(pos);
+            translated.insert(0, goi);
+        }
+    }
+    Some(translated.join(" "))
 }
 
 /// Gộp khung mới vào overlay (thuần, không IO — test được): lọc trùng
@@ -4024,11 +4456,56 @@ mod tests {
             stk_translate_frame_name("Magic Potion"),
             "Thuốc ma thuật"
         );
-        // Từ chưa biết → giữ nguyên tên gốc, không bịa.
+        // Từ chưa biết → dịch từng phần (đợt 2 2026-12-03, hồi quy
+        // lỗi user báo 18:46 "khung mới thêm vẫn tên dài như cũ"):
+        // từ nào biết thì dịch, từ chưa biết giữ nguyên văn.
+        // Không dịch được từ nào mới giữ nguyên tên gốc.
         assert_eq!(stk_translate_frame_name("Zqxj Wobble"), "Zqxj Wobble");
         assert_eq!(
             stk_translate_frame_name("Zqxj Witch Hat"),
-            "Zqxj Witch Hat"
+            "Mũ phù thủy Zqxj"
+        );
+        assert_eq!(
+            stk_translate_frame_name("Mermaid Mirage Bundle"),
+            "Gói ảo ảnh nàng tiên cá"
+        );
+        assert_eq!(
+            stk_translate_frame_name("Yuji Itadori Bundle"),
+            "Gói Yuji Itadori"
+        );
+        assert_eq!(
+            stk_translate_frame_name("Mirage (Nightshade)"),
+            "Ảo ảnh (bóng đêm)"
+        );
+        assert_eq!(
+            stk_translate_frame_name("Crystal Ball (Purple)"),
+            "Quả cầu pha lê (tím)"
+        );
+        assert_eq!(stk_translate_frame_name("Atsu's Mask"), "Mặt nạ Atsu");
+        assert_eq!(
+            stk_translate_frame_name("Jack Skellington (Base)"),
+            "Jack Skellington (gốc)"
+        );
+        assert_eq!(
+            stk_translate_frame_name("Koi Fish Bundle"),
+            "Gói cá Koi"
+        );
+        assert_eq!(
+            stk_translate_frame_name("Black Ops 7 Bundle"),
+            // "đen" viết thường theo quy ước hàm: chỉ viết hoa chữ
+            // đầu chuỗi ("Gói ảo ảnh nàng tiên cá"); "Black Ops" là
+            // tên riêng game nhưng "black" là từ màu chung trong dict.
+            "Gói đen Ops 7"
+        );
+        assert_eq!(
+            stk_translate_frame_name("Cozy Post-It"),
+            "Ấm cúng Post It"
+        );
+        assert_eq!(stk_translate_frame_name("Lofi Girl"), "Cô gái Lofi");
+        // Tên có chữ không phải ASCII (vd "Kaïo") giữ nguyên văn.
+        assert_eq!(
+            stk_translate_frame_name("Mini Kaïo Shin"),
+            "Mini Kaïo Shin"
         );
         // Tên đã là tiếng Việt → y nguyên (lũy đẳng).
         assert_eq!(
@@ -4045,6 +4522,8 @@ mod tests {
         // "Dark Moon" khớp tên tĩnh "Dark Moon (Base)" khi bỏ hậu tố
         // nên lấy `vi` tĩnh nguyên văn; "Midnight Witch Hat" trùng
         // y hệt tên tĩnh nên merge bỏ qua (dedup) — không test ở đây.
+        // Đợt 2: tên bundle mới (tên riêng + từ chưa biết) cũng phải
+        // ra `vi` tiếng Việt ngay lúc thêm, không chờ backfill.
         let (merged, result) = merge_stk_overlay_frames(
             &StkOverlay::default(),
             vec![
@@ -4066,13 +4545,68 @@ mod tests {
                     2,
                     "",
                 ),
+                new_stk_frame(
+                    "11111111111111111111111111111111",
+                    "Yuji Itadori Bundle",
+                    2,
+                    "",
+                ),
+                new_stk_frame(
+                    "22222222222222222222222222222222",
+                    "Mermaid Mirage Bundle",
+                    2,
+                    "",
+                ),
             ],
         );
-        assert_eq!(result.added.len(), 3);
+        assert_eq!(result.added.len(), 5);
         assert_eq!(merged.frames[0].name, "Dark Moon");
         assert_eq!(merged.frames[0].vi, "Trăng Tối");
         assert_eq!(merged.frames[1].vi, "Mũ phù thủy tím");
         assert_eq!(merged.frames[2].vi, "Zqxj Wobble");
+        assert_eq!(merged.frames[3].name, "Yuji Itadori Bundle");
+        assert_eq!(merged.frames[3].vi, "Gói Yuji Itadori");
+        assert_eq!(merged.frames[4].name, "Mermaid Mirage Bundle");
+        assert_eq!(merged.frames[4].vi, "Gói ảo ảnh nàng tiên cá");
+    }
+
+    #[test]
+    fn stk_catalog_vi_dot2_khong_con_ten_anh_dai() {
+        // Đợt 2 2026-12-03: catalog tĩnh 1–200 + Premium 201–220 phải
+        // có `vi` tiếng Việt; chỉ tên riêng/thương hiệu mới giữ
+        // nguyên tên Anh (whitelist dưới — `vi` == `name` có chủ ý).
+        const PROPER_NOUN_IDS: &[u32] = &[
+            58, 61, 111, 113, 115, 130, 131, 134, 136, 138, 139, 144, 147, 150, 155,
+            169, 170, 173, 176, 181,
+        ];
+        for d in STK_CATALOG.iter().chain(STK_PREMIUM_CATALOG.iter()) {
+            assert!(!d.vi.trim().is_empty(), "khung #{} thiếu vi", d.id);
+            if PROPER_NOUN_IDS.contains(&d.id) {
+                assert_eq!(d.vi, d.name, "khung #{} tên riêng phải giữ vi == name", d.id);
+            } else {
+                assert_ne!(d.vi, d.name, "khung #{} ({}) chưa có vi tiếng Việt", d.id, d.name);
+            }
+        }
+        // Spot-check bản dịch đợt 2.
+        assert_eq!(stk_decoration(51).unwrap().vi, "Mũ mèo Neon (Xanh Dương)");
+        assert_eq!(stk_decoration(56).unwrap().vi, "Mèo tinh nghịch");
+        assert_eq!(stk_decoration(75).unwrap().vi, "Hào quang xanh dương");
+        assert_eq!(stk_decoration(100).unwrap().vi, "Rơi nước mắt (Hồng)");
+        assert_eq!(stk_decoration(132).unwrap().vi, "Mắt tiên tri");
+        assert_eq!(stk_decoration(145).unwrap().vi, "Phượng hoàng");
+        assert_eq!(stk_decoration(151).unwrap().vi, "Tôi đang nhảy!");
+        assert_eq!(stk_decoration(177).unwrap().vi, "Zed hoa linh");
+        assert_eq!(
+            stk_decoration(200).unwrap().vi,
+            "Đồng hồ người giữ thời gian"
+        );
+        // `name`/`id`/`file` không đổi (đổi id làm vỡ /stk dis <n> cũ).
+        assert_eq!(stk_decoration(51).unwrap().name, "Neon Cat Hoodie (Blue)");
+        assert_eq!(stk_decoration(200).unwrap().name, "Timekeeper's Clock");
+        assert_eq!(
+            stk_decoration(200).unwrap().file,
+            "200_timekeepers_clock.png"
+        );
     }
 
     #[test]
@@ -4641,156 +5175,156 @@ pub static STK_CATALOG: &[StkDecoration; 200] = &[
     StkDecoration { id: 48, name: "Shocked Pulse", vi: "Giật mình kinh ngạc", file: "48_shocked.png", icon: "⚡" },
     StkDecoration { id: 49, name: "Soul Leaving Body", vi: "Hồn lìa khỏi xác", file: "49_soul_leaving_body.png", icon: "👻" },
     StkDecoration { id: 50, name: "Derpy Frog", vi: "Chú ếch ngố", file: "50_frog_derpy.png", icon: "🐸" },
-    StkDecoration { id: 51, name: "Neon Cat Hoodie (Blue)", vi: "Neon Cat Hoodie (Blue)", file: "51_neon_cat_hoodie_blue.png", icon: "🐱" },
-    StkDecoration { id: 52, name: "Neon Cat Hoodie (Pink)", vi: "Neon Cat Hoodie (Pink)", file: "52_neon_cat_hoodie_pink.png", icon: "🐱" },
-    StkDecoration { id: 53, name: "Neon Cat Hoodie (Black)", vi: "Neon Cat Hoodie (Black)", file: "53_neon_cat_hoodie_black.png", icon: "🐱" },
-    StkDecoration { id: 54, name: "Neon Decora Hair", vi: "Neon Decora Hair", file: "54_neon_decora_hair.png", icon: "✨" },
-    StkDecoration { id: 55, name: "Neon Spike Choker", vi: "Neon Spike Choker", file: "55_neon_spike_choker.png", icon: "✨" },
-    StkDecoration { id: 56, name: "Mischievous Kitties", vi: "Mischievous Kitties", file: "56_mischievous_kitties.png", icon: "🐱" },
-    StkDecoration { id: 57, name: "Skully Charms", vi: "Skully Charms", file: "57_skully_charms.png", icon: "💀" },
+    StkDecoration { id: 51, name: "Neon Cat Hoodie (Blue)", vi: "Mũ mèo Neon (Xanh Dương)", file: "51_neon_cat_hoodie_blue.png", icon: "🐱" },
+    StkDecoration { id: 52, name: "Neon Cat Hoodie (Pink)", vi: "Mũ mèo Neon (Hồng)", file: "52_neon_cat_hoodie_pink.png", icon: "🐱" },
+    StkDecoration { id: 53, name: "Neon Cat Hoodie (Black)", vi: "Mũ mèo Neon (Đen)", file: "53_neon_cat_hoodie_black.png", icon: "🐱" },
+    StkDecoration { id: 54, name: "Neon Decora Hair", vi: "Tóc Decora Neon", file: "54_neon_decora_hair.png", icon: "✨" },
+    StkDecoration { id: 55, name: "Neon Spike Choker", vi: "Vòng cổ gai Neon", file: "55_neon_spike_choker.png", icon: "✨" },
+    StkDecoration { id: 56, name: "Mischievous Kitties", vi: "Mèo tinh nghịch", file: "56_mischievous_kitties.png", icon: "🐱" },
+    StkDecoration { id: 57, name: "Skully Charms", vi: "Bùa đầu lâu", file: "57_skully_charms.png", icon: "💀" },
     StkDecoration { id: 58, name: "Rawr xD", vi: "Rawr xD", file: "58_rawr_xd.png", icon: "✨" },
-    StkDecoration { id: 59, name: "Bonsai", vi: "Bonsai", file: "59_bonsai.png", icon: "🪴" },
-    StkDecoration { id: 60, name: "Sakura City", vi: "Sakura City", file: "60_sakura_city.png", icon: "🌸" },
+    StkDecoration { id: 59, name: "Bonsai", vi: "Cây Bonsai", file: "59_bonsai.png", icon: "🪴" },
+    StkDecoration { id: 60, name: "Sakura City", vi: "Thành phố hoa anh đào", file: "60_sakura_city.png", icon: "🌸" },
     StkDecoration { id: 61, name: "O.N.I", vi: "O.N.I", file: "61_o_n_i.png", icon: "👺" },
-    StkDecoration { id: 62, name: "Jingasa", vi: "Jingasa", file: "62_jingasa.png", icon: "✨" },
-    StkDecoration { id: 63, name: "Cat Onesie", vi: "Cat Onesie", file: "63_cat_onesie.png", icon: "🐱" },
-    StkDecoration { id: 64, name: "Cat Onesie (Pink)", vi: "Cat Onesie (Pink)", file: "64_cat_onesie_pink.png", icon: "🐱" },
-    StkDecoration { id: 65, name: "Cat Onesie (Black)", vi: "Cat Onesie (Black)", file: "65_cat_onesie_black.png", icon: "🐱" },
-    StkDecoration { id: 66, name: "Shy", vi: "Shy", file: "66_shy.png", icon: "🥺" },
-    StkDecoration { id: 67, name: "Shy (In Love)", vi: "Shy (In Love)", file: "67_shy_in_love.png", icon: "💖" },
-    StkDecoration { id: 68, name: "Rumbling", vi: "Rumbling", file: "68_rumbling.png", icon: "💥" },
-    StkDecoration { id: 69, name: "Magical Girl", vi: "Magical Girl", file: "69_magical_girl.png", icon: "🧙" },
-    StkDecoration { id: 70, name: "Sakura Scholar", vi: "Sakura Scholar", file: "70_sakura_scholar.png", icon: "🌸" },
-    StkDecoration { id: 71, name: "Sushi Roll", vi: "Sushi Roll", file: "71_sushi_roll.png", icon: "🍣" },
-    StkDecoration { id: 72, name: "Ramen Bowl (Toppings)", vi: "Ramen Bowl (Toppings)", file: "72_ramen_bowl_toppings.png", icon: "🍜" },
-    StkDecoration { id: 73, name: "Angry (Pink)", vi: "Angry (Pink)", file: "73_angry_pink.png", icon: "💢" },
-    StkDecoration { id: 74, name: "Angry (Yellow)", vi: "Angry (Yellow)", file: "74_angry_yellow.png", icon: "💢" },
-    StkDecoration { id: 75, name: "Radiating Energy (Blue)", vi: "Radiating Energy (Blue)", file: "75_radiating_energy_blue.png", icon: "🔮" },
-    StkDecoration { id: 76, name: "Sweat Drops", vi: "Sweat Drops", file: "76_sweat_drops.png", icon: "💧" },
-    StkDecoration { id: 77, name: "Sweat Drops (Cyan)", vi: "Sweat Drops (Cyan)", file: "77_sweat_drops_cyan.png", icon: "💧" },
-    StkDecoration { id: 78, name: "Sweat Drops (Pink)", vi: "Sweat Drops (Pink)", file: "78_sweat_drops_pink.png", icon: "💧" },
-    StkDecoration { id: 79, name: "Soul Leaving Body (Blue)", vi: "Soul Leaving Body (Blue)", file: "79_soul_leaving_body_blue.png", icon: "👻" },
-    StkDecoration { id: 80, name: "Starry Eyed (Green)", vi: "Starry Eyed (Green)", file: "80_starry_eyed_green.png", icon: "🤩" },
-    StkDecoration { id: 81, name: "Starry Eyed (Pink)", vi: "Starry Eyed (Pink)", file: "81_starry_eyed_pink.png", icon: "🤩" },
-    StkDecoration { id: 82, name: "Shocked (Green)", vi: "Shocked (Green)", file: "82_shocked_green.png", icon: "⚡" },
-    StkDecoration { id: 83, name: "Shocked (Yellow)", vi: "Shocked (Yellow)", file: "83_shocked_yellow.png", icon: "⚡" },
-    StkDecoration { id: 84, name: "In Love (Blue)", vi: "In Love (Blue)", file: "84_in_love_blue.png", icon: "💖" },
-    StkDecoration { id: 85, name: "In Love (Green)", vi: "In Love (Green)", file: "85_in_love_green.png", icon: "💖" },
-    StkDecoration { id: 86, name: "Ki Energy (Green)", vi: "Ki Energy (Green)", file: "86_ki_energy_green.png", icon: "⚡" },
-    StkDecoration { id: 87, name: "Ki Energy (Cyan)", vi: "Ki Energy (Cyan)", file: "87_ki_energy_cyan.png", icon: "⚡" },
-    StkDecoration { id: 88, name: "Ki Energy (Blue)", vi: "Ki Energy (Blue)", file: "88_ki_energy_blue.png", icon: "⚡" },
-    StkDecoration { id: 89, name: "Ki Energy (Fuchsia)", vi: "Ki Energy (Fuchsia)", file: "89_ki_energy_fuchsia.png", icon: "⚡" },
-    StkDecoration { id: 90, name: "Heartbloom (Purple)", vi: "Heartbloom (Purple)", file: "90_heartbloom_purple.png", icon: "💖" },
-    StkDecoration { id: 91, name: "Heartbloom (Blue)", vi: "Heartbloom (Blue)", file: "91_heartbloom_blue.png", icon: "💖" },
-    StkDecoration { id: 92, name: "Heartbloom (Yellow)", vi: "Heartbloom (Yellow)", file: "92_heartbloom_yellow.png", icon: "💖" },
-    StkDecoration { id: 93, name: "Heartbloom (Green)", vi: "Heartbloom (Green)", file: "93_heartbloom_green.png", icon: "💖" },
-    StkDecoration { id: 94, name: "Dismay (Purple)", vi: "Dismay (Purple)", file: "94_dismay_purple.png", icon: "💧" },
-    StkDecoration { id: 95, name: "Dismay (Pink)", vi: "Dismay (Pink)", file: "95_dismay_pink.png", icon: "💧" },
-    StkDecoration { id: 96, name: "Dismay (Yellow)", vi: "Dismay (Yellow)", file: "96_dismay_yellow.png", icon: "💧" },
-    StkDecoration { id: 97, name: "Dismay (Green)", vi: "Dismay (Green)", file: "97_dismay_green.png", icon: "💧" },
-    StkDecoration { id: 98, name: "In Tears", vi: "In Tears", file: "98_in_tears.png", icon: "😭" },
-    StkDecoration { id: 99, name: "In Tears (Purple)", vi: "In Tears (Purple)", file: "99_in_tears_purple.png", icon: "😭" },
-    StkDecoration { id: 100, name: "In Tears (Pink)", vi: "In Tears (Pink)", file: "100_in_tears_pink.png", icon: "😭" },
-    StkDecoration { id: 101, name: "Trick Pumpkin", vi: "Trick Pumpkin", file: "101_trick_pumpkin.png", icon: "🎃" },
-    StkDecoration { id: 102, name: "Treat Pumpkin", vi: "Treat Pumpkin", file: "102_treat_pumpkin.png", icon: "🎃" },
-    StkDecoration { id: 103, name: "Trick Spider", vi: "Trick Spider", file: "103_trick_spider.png", icon: "🕷️" },
-    StkDecoration { id: 104, name: "Treat Spider", vi: "Treat Spider", file: "104_treat_spider.png", icon: "🕷️" },
-    StkDecoration { id: 105, name: "Trick Skull", vi: "Trick Skull", file: "105_trick_skull.png", icon: "💀" },
-    StkDecoration { id: 106, name: "Treat Skull", vi: "Treat Skull", file: "106_treat_skull.png", icon: "💀" },
-    StkDecoration { id: 107, name: "Treat Ghost", vi: "Treat Ghost", file: "107_treat_ghost.png", icon: "👻" },
-    StkDecoration { id: 108, name: "The Final Peel", vi: "The Final Peel", file: "108_the_final_peel.png", icon: "🍌" },
-    StkDecoration { id: 109, name: "Warframe Clem", vi: "Warframe Clem", file: "109_warframe_clem.png", icon: "✨" },
-    StkDecoration { id: 110, name: "Dart Monkey", vi: "Dart Monkey", file: "110_dart_monkey.png", icon: "🐵" },
+    StkDecoration { id: 62, name: "Jingasa", vi: "Mũ Jingasa", file: "62_jingasa.png", icon: "✨" },
+    StkDecoration { id: 63, name: "Cat Onesie", vi: "Đồ mèo liền thân", file: "63_cat_onesie.png", icon: "🐱" },
+    StkDecoration { id: 64, name: "Cat Onesie (Pink)", vi: "Đồ mèo liền thân (Hồng)", file: "64_cat_onesie_pink.png", icon: "🐱" },
+    StkDecoration { id: 65, name: "Cat Onesie (Black)", vi: "Đồ mèo liền thân (Đen)", file: "65_cat_onesie_black.png", icon: "🐱" },
+    StkDecoration { id: 66, name: "Shy", vi: "Ngại ngùng", file: "66_shy.png", icon: "🥺" },
+    StkDecoration { id: 67, name: "Shy (In Love)", vi: "Ngại ngùng (Đang yêu)", file: "67_shy_in_love.png", icon: "💖" },
+    StkDecoration { id: 68, name: "Rumbling", vi: "Rung chuyển", file: "68_rumbling.png", icon: "💥" },
+    StkDecoration { id: 69, name: "Magical Girl", vi: "Cô gái ma thuật", file: "69_magical_girl.png", icon: "🧙" },
+    StkDecoration { id: 70, name: "Sakura Scholar", vi: "Học giả hoa anh đào", file: "70_sakura_scholar.png", icon: "🌸" },
+    StkDecoration { id: 71, name: "Sushi Roll", vi: "Cuộn Sushi", file: "71_sushi_roll.png", icon: "🍣" },
+    StkDecoration { id: 72, name: "Ramen Bowl (Toppings)", vi: "Tô mì Ramen (Đầy topping)", file: "72_ramen_bowl_toppings.png", icon: "🍜" },
+    StkDecoration { id: 73, name: "Angry (Pink)", vi: "Tức giận (Hồng)", file: "73_angry_pink.png", icon: "💢" },
+    StkDecoration { id: 74, name: "Angry (Yellow)", vi: "Tức giận (Vàng)", file: "74_angry_yellow.png", icon: "💢" },
+    StkDecoration { id: 75, name: "Radiating Energy (Blue)", vi: "Hào quang xanh dương", file: "75_radiating_energy_blue.png", icon: "🔮" },
+    StkDecoration { id: 76, name: "Sweat Drops", vi: "Giọt mồ hôi", file: "76_sweat_drops.png", icon: "💧" },
+    StkDecoration { id: 77, name: "Sweat Drops (Cyan)", vi: "Giọt mồ hôi (Xanh lơ)", file: "77_sweat_drops_cyan.png", icon: "💧" },
+    StkDecoration { id: 78, name: "Sweat Drops (Pink)", vi: "Giọt mồ hôi (Hồng)", file: "78_sweat_drops_pink.png", icon: "💧" },
+    StkDecoration { id: 79, name: "Soul Leaving Body (Blue)", vi: "Hồn lìa khỏi xác (Xanh dương)", file: "79_soul_leaving_body_blue.png", icon: "👻" },
+    StkDecoration { id: 80, name: "Starry Eyed (Green)", vi: "Mắt sao (Xanh lá)", file: "80_starry_eyed_green.png", icon: "🤩" },
+    StkDecoration { id: 81, name: "Starry Eyed (Pink)", vi: "Mắt sao (Hồng)", file: "81_starry_eyed_pink.png", icon: "🤩" },
+    StkDecoration { id: 82, name: "Shocked (Green)", vi: "Giật mình (Xanh lá)", file: "82_shocked_green.png", icon: "⚡" },
+    StkDecoration { id: 83, name: "Shocked (Yellow)", vi: "Giật mình (Vàng)", file: "83_shocked_yellow.png", icon: "⚡" },
+    StkDecoration { id: 84, name: "In Love (Blue)", vi: "Đang yêu (Xanh dương)", file: "84_in_love_blue.png", icon: "💖" },
+    StkDecoration { id: 85, name: "In Love (Green)", vi: "Đang yêu (Xanh lá)", file: "85_in_love_green.png", icon: "💖" },
+    StkDecoration { id: 86, name: "Ki Energy (Green)", vi: "Khí thế (Xanh lá)", file: "86_ki_energy_green.png", icon: "⚡" },
+    StkDecoration { id: 87, name: "Ki Energy (Cyan)", vi: "Khí thế (Xanh lơ)", file: "87_ki_energy_cyan.png", icon: "⚡" },
+    StkDecoration { id: 88, name: "Ki Energy (Blue)", vi: "Khí thế (Xanh dương)", file: "88_ki_energy_blue.png", icon: "⚡" },
+    StkDecoration { id: 89, name: "Ki Energy (Fuchsia)", vi: "Khí thế (Hồng đậm)", file: "89_ki_energy_fuchsia.png", icon: "⚡" },
+    StkDecoration { id: 90, name: "Heartbloom (Purple)", vi: "Trái tim nở hoa (Tím)", file: "90_heartbloom_purple.png", icon: "💖" },
+    StkDecoration { id: 91, name: "Heartbloom (Blue)", vi: "Trái tim nở hoa (Xanh dương)", file: "91_heartbloom_blue.png", icon: "💖" },
+    StkDecoration { id: 92, name: "Heartbloom (Yellow)", vi: "Trái tim nở hoa (Vàng)", file: "92_heartbloom_yellow.png", icon: "💖" },
+    StkDecoration { id: 93, name: "Heartbloom (Green)", vi: "Trái tim nở hoa (Xanh lá)", file: "93_heartbloom_green.png", icon: "💖" },
+    StkDecoration { id: 94, name: "Dismay (Purple)", vi: "Hoang mang (Tím)", file: "94_dismay_purple.png", icon: "💧" },
+    StkDecoration { id: 95, name: "Dismay (Pink)", vi: "Hoang mang (Hồng)", file: "95_dismay_pink.png", icon: "💧" },
+    StkDecoration { id: 96, name: "Dismay (Yellow)", vi: "Hoang mang (Vàng)", file: "96_dismay_yellow.png", icon: "💧" },
+    StkDecoration { id: 97, name: "Dismay (Green)", vi: "Hoang mang (Xanh lá)", file: "97_dismay_green.png", icon: "💧" },
+    StkDecoration { id: 98, name: "In Tears", vi: "Rơi nước mắt", file: "98_in_tears.png", icon: "😭" },
+    StkDecoration { id: 99, name: "In Tears (Purple)", vi: "Rơi nước mắt (Tím)", file: "99_in_tears_purple.png", icon: "😭" },
+    StkDecoration { id: 100, name: "In Tears (Pink)", vi: "Rơi nước mắt (Hồng)", file: "100_in_tears_pink.png", icon: "😭" },
+    StkDecoration { id: 101, name: "Trick Pumpkin", vi: "Bí ngô lừa", file: "101_trick_pumpkin.png", icon: "🎃" },
+    StkDecoration { id: 102, name: "Treat Pumpkin", vi: "Bí ngô kẹo", file: "102_treat_pumpkin.png", icon: "🎃" },
+    StkDecoration { id: 103, name: "Trick Spider", vi: "Nhện lừa", file: "103_trick_spider.png", icon: "🕷️" },
+    StkDecoration { id: 104, name: "Treat Spider", vi: "Nhện kẹo", file: "104_treat_spider.png", icon: "🕷️" },
+    StkDecoration { id: 105, name: "Trick Skull", vi: "Đầu lâu lừa", file: "105_trick_skull.png", icon: "💀" },
+    StkDecoration { id: 106, name: "Treat Skull", vi: "Đầu lâu kẹo", file: "106_treat_skull.png", icon: "💀" },
+    StkDecoration { id: 107, name: "Treat Ghost", vi: "Ma kẹo", file: "107_treat_ghost.png", icon: "👻" },
+    StkDecoration { id: 108, name: "The Final Peel", vi: "Vỏ chuối cuối cùng", file: "108_the_final_peel.png", icon: "🍌" },
+    StkDecoration { id: 109, name: "Warframe Clem", vi: "Clem Warframe", file: "109_warframe_clem.png", icon: "✨" },
+    StkDecoration { id: 110, name: "Dart Monkey", vi: "Khỉ phi tiêu", file: "110_dart_monkey.png", icon: "🐵" },
     StkDecoration { id: 111, name: "KOM", vi: "KOM", file: "111_kom.png", icon: "✨" },
-    StkDecoration { id: 112, name: "Mr. M", vi: "Mr. M", file: "112_mr_m.png", icon: "✨" },
+    StkDecoration { id: 112, name: "Mr. M", vi: "Ông M", file: "112_mr_m.png", icon: "✨" },
     StkDecoration { id: 113, name: "skate.", vi: "skate.", file: "113_skate.png", icon: "🛹" },
-    StkDecoration { id: 114, name: "Airona Fireworks", vi: "Airona Fireworks", file: "114_airona_fireworks.png", icon: "🎆" },
+    StkDecoration { id: 114, name: "Airona Fireworks", vi: "Pháo hoa Airona", file: "114_airona_fireworks.png", icon: "🎆" },
     StkDecoration { id: 115, name: "Daredevil", vi: "Daredevil", file: "115_daredevil.png", icon: "✨" },
-    StkDecoration { id: 116, name: "Champions Tactibear", vi: "Champions Tactibear", file: "116_champions_tactibear.png", icon: "🧸" },
-    StkDecoration { id: 117, name: "Travel Ring", vi: "Travel Ring", file: "117_travel_ring.png", icon: "💍" },
-    StkDecoration { id: 118, name: "A Real Fungi", vi: "A Real Fungi", file: "118_a_real_fungi.png", icon: "🍄" },
-    StkDecoration { id: 119, name: "Dream Dive Stars", vi: "Dream Dive Stars", file: "119_dream_dive_stars.png", icon: "✨" },
-    StkDecoration { id: 120, name: "Lover Girl Autumn", vi: "Lover Girl Autumn", file: "120_lover_girl_autumn.png", icon: "🍂" },
-    StkDecoration { id: 121, name: "Cab Monster", vi: "Cab Monster", file: "121_cab_monster.png", icon: "👾" },
-    StkDecoration { id: 122, name: "Black Phone 2", vi: "Black Phone 2", file: "122_black_phone_2.png", icon: "📱" },
-    StkDecoration { id: 123, name: "Cosy Deer", vi: "Cosy Deer", file: "123_cosy_deer.png", icon: "🦌" },
-    StkDecoration { id: 124, name: "Atsu's Mask", vi: "Atsu's Mask", file: "124_atsus_mask.png", icon: "👺" },
-    StkDecoration { id: 125, name: "Autumn Foliage", vi: "Autumn Foliage", file: "125_autumn_foliage.png", icon: "🍂" },
-    StkDecoration { id: 126, name: "Tactibear Flex", vi: "Tactibear Flex", file: "126_tactibear_flex.png", icon: "🧸" },
-    StkDecoration { id: 127, name: "Hoppy Boi", vi: "Hoppy Boi", file: "127_hoppy_boi.png", icon: "✨" },
-    StkDecoration { id: 128, name: "Forest Frolic", vi: "Forest Frolic", file: "128_forest_frolic.png", icon: "🌲" },
-    StkDecoration { id: 129, name: "Angela Avatar", vi: "Angela Avatar", file: "129_angela_avatar.png", icon: "✨" },
+    StkDecoration { id: 116, name: "Champions Tactibear", vi: "Gấu chiến Champions", file: "116_champions_tactibear.png", icon: "🧸" },
+    StkDecoration { id: 117, name: "Travel Ring", vi: "Nhẫn du lịch", file: "117_travel_ring.png", icon: "💍" },
+    StkDecoration { id: 118, name: "A Real Fungi", vi: "Nấm thật", file: "118_a_real_fungi.png", icon: "🍄" },
+    StkDecoration { id: 119, name: "Dream Dive Stars", vi: "Sao lặn giấc mơ", file: "119_dream_dive_stars.png", icon: "✨" },
+    StkDecoration { id: 120, name: "Lover Girl Autumn", vi: "Cô gái yêu mùa thu", file: "120_lover_girl_autumn.png", icon: "🍂" },
+    StkDecoration { id: 121, name: "Cab Monster", vi: "Quái taxi", file: "121_cab_monster.png", icon: "👾" },
+    StkDecoration { id: 122, name: "Black Phone 2", vi: "Điện thoại đen 2", file: "122_black_phone_2.png", icon: "📱" },
+    StkDecoration { id: 123, name: "Cosy Deer", vi: "Hươu ấm áp", file: "123_cosy_deer.png", icon: "🦌" },
+    StkDecoration { id: 124, name: "Atsu's Mask", vi: "Mặt nạ Atsu", file: "124_atsus_mask.png", icon: "👺" },
+    StkDecoration { id: 125, name: "Autumn Foliage", vi: "Lá mùa thu", file: "125_autumn_foliage.png", icon: "🍂" },
+    StkDecoration { id: 126, name: "Tactibear Flex", vi: "Gấu Tacti khoe cơ", file: "126_tactibear_flex.png", icon: "🧸" },
+    StkDecoration { id: 127, name: "Hoppy Boi", vi: "Cậu nhảy nhót", file: "127_hoppy_boi.png", icon: "✨" },
+    StkDecoration { id: 128, name: "Forest Frolic", vi: "Vui đùa trong rừng", file: "128_forest_frolic.png", icon: "🌲" },
+    StkDecoration { id: 129, name: "Angela Avatar", vi: "Avatar Angela", file: "129_angela_avatar.png", icon: "✨" },
     StkDecoration { id: 130, name: "Echo 4", vi: "Echo 4", file: "130_echo_4.png", icon: "✨" },
     StkDecoration { id: 131, name: "NBA 2K26", vi: "NBA 2K26", file: "131_nba_2k26.png", icon: "✨" },
-    StkDecoration { id: 132, name: "Eye of Prophesy", vi: "Eye of Prophesy", file: "132_eye_of_prophesy.png", icon: "👁️" },
-    StkDecoration { id: 133, name: "inZOI Psycat", vi: "inZOI Psycat", file: "133_inzoi_psycat.png", icon: "🐱" },
+    StkDecoration { id: 132, name: "Eye of Prophesy", vi: "Mắt tiên tri", file: "132_eye_of_prophesy.png", icon: "👁️" },
+    StkDecoration { id: 133, name: "inZOI Psycat", vi: "Psycat inZOI", file: "133_inzoi_psycat.png", icon: "🐱" },
     StkDecoration { id: 134, name: "ESPN", vi: "ESPN", file: "134_espn.png", icon: "✨" },
-    StkDecoration { id: 135, name: "Cow Glider", vi: "Cow Glider", file: "135_cow_glider.png", icon: "🐮" },
+    StkDecoration { id: 135, name: "Cow Glider", vi: "Bò lượn", file: "135_cow_glider.png", icon: "🐮" },
     StkDecoration { id: 136, name: "Wendy’s x Wednesday", vi: "Wendy’s x Wednesday", file: "136_wendys_x_wednesday.png", icon: "✨" },
-    StkDecoration { id: 137, name: "BF Soldier Helmet", vi: "BF Soldier Helmet", file: "137_bf_soldier_helmet.png", icon: "🪖" },
+    StkDecoration { id: 137, name: "BF Soldier Helmet", vi: "Mũ lính BF", file: "137_bf_soldier_helmet.png", icon: "🪖" },
     StkDecoration { id: 138, name: "Bing Bong", vi: "Bing Bong", file: "138_bing_bong.png", icon: "✨" },
     StkDecoration { id: 139, name: "Hank Hill", vi: "Hank Hill", file: "139_hank_hill.png", icon: "✨" },
-    StkDecoration { id: 140, name: "The Entity", vi: "The Entity", file: "140_the_entity.png", icon: "👾" },
-    StkDecoration { id: 141, name: "Descendant", vi: "Descendant", file: "141_descendant.png", icon: "✨" },
-    StkDecoration { id: 142, name: "Sweet Tooth", vi: "Sweet Tooth", file: "142_sweet_tooth.png", icon: "🍬" },
-    StkDecoration { id: 143, name: "Chomp Chomp", vi: "Chomp Chomp", file: "143_chomp_chomp.png", icon: "✨" },
+    StkDecoration { id: 140, name: "The Entity", vi: "Thực thể", file: "140_the_entity.png", icon: "👾" },
+    StkDecoration { id: 141, name: "Descendant", vi: "Hậu duệ", file: "141_descendant.png", icon: "✨" },
+    StkDecoration { id: 142, name: "Sweet Tooth", vi: "Răng ngọt", file: "142_sweet_tooth.png", icon: "🍬" },
+    StkDecoration { id: 143, name: "Chomp Chomp", vi: "Ngoạm ngoạm", file: "143_chomp_chomp.png", icon: "✨" },
     StkDecoration { id: 144, name: "Call of Duty: Mobile", vi: "Call of Duty: Mobile", file: "144_call_of_duty_mobile.png", icon: "✨" },
-    StkDecoration { id: 145, name: "Phoenix", vi: "Phoenix", file: "145_jean_grey_phoenix.png", icon: "🦅" },
-    StkDecoration { id: 146, name: "THPS Half Pipe", vi: "THPS Half Pipe", file: "146_thps_half_pipe.png", icon: "✨" },
+    StkDecoration { id: 145, name: "Phoenix", vi: "Phượng hoàng", file: "145_jean_grey_phoenix.png", icon: "🦅" },
+    StkDecoration { id: 146, name: "THPS Half Pipe", vi: "Ống trượt THPS", file: "146_thps_half_pipe.png", icon: "✨" },
     StkDecoration { id: 147, name: "Mecha BREAK", vi: "Mecha BREAK", file: "147_mecha_break.png", icon: "✨" },
-    StkDecoration { id: 148, name: "Moomoo Hood", vi: "Moomoo Hood", file: "148_moomoo_hood.png", icon: "🐮" },
-    StkDecoration { id: 149, name: "VALORANT Summer Kickoff", vi: "VALORANT Summer Kickoff", file: "149_valorant_summer_kickoff.png", icon: "✨" },
+    StkDecoration { id: 148, name: "Moomoo Hood", vi: "Mũ trùm Moomoo", file: "148_moomoo_hood.png", icon: "🐮" },
+    StkDecoration { id: 149, name: "VALORANT Summer Kickoff", vi: "VALORANT khởi động mùa hè", file: "149_valorant_summer_kickoff.png", icon: "✨" },
     StkDecoration { id: 150, name: "Palia", vi: "Palia", file: "150_palia.png", icon: "✨" },
-    StkDecoration { id: 151, name: "I'm Dancin'!", vi: "I’m Dancin’!", file: "151_im_dancin.png", icon: "✨" },
-    StkDecoration { id: 152, name: "Finger Gun", vi: "Finger Gun", file: "152_finger_gun.png", icon: "✨" },
-    StkDecoration { id: 153, name: "Bandit Mask", vi: "Bandit Mask", file: "153_bandit_mask.png", icon: "👺" },
-    StkDecoration { id: 154, name: "Mad Moxxi", vi: "Mad Moxxi", file: "154_mad_moxxi.png", icon: "✨" },
+    StkDecoration { id: 151, name: "I'm Dancin'!", vi: "Tôi đang nhảy!", file: "151_im_dancin.png", icon: "✨" },
+    StkDecoration { id: 152, name: "Finger Gun", vi: "Súng ngón tay", file: "152_finger_gun.png", icon: "✨" },
+    StkDecoration { id: 153, name: "Bandit Mask", vi: "Mặt nạ cướp", file: "153_bandit_mask.png", icon: "👺" },
+    StkDecoration { id: 154, name: "Mad Moxxi", vi: "Moxxi điên", file: "154_mad_moxxi.png", icon: "✨" },
     StkDecoration { id: 155, name: "Elpis", vi: "Elpis", file: "155_elpis.png", icon: "✨" },
-    StkDecoration { id: 156, name: "Loot Lightshow", vi: "Loot Lightshow", file: "156_loot_lightshow.png", icon: "✨" },
-    StkDecoration { id: 157, name: "Lunar Flowers", vi: "Lunar Flowers", file: "157_lunar_flowers.png", icon: "🌸" },
-    StkDecoration { id: 158, name: "Starlight Tiara", vi: "Starlight Tiara", file: "158_starlight_tiara.png", icon: "✨" },
-    StkDecoration { id: 159, name: "Astral Aura", vi: "Astral Aura", file: "159_astral_aura.png", icon: "✨" },
-    StkDecoration { id: 160, name: "Luna Moths", vi: "Luna Moths", file: "160_luna_moths.png", icon: "✨" },
-    StkDecoration { id: 161, name: "Moonlit Charms", vi: "Moonlit Charms", file: "161_moonlit_charms.png", icon: "🌙" },
-    StkDecoration { id: 162, name: "Liquid Moon", vi: "Liquid Moon", file: "162_liquid_moon.png", icon: "🌙" },
-    StkDecoration { id: 163, name: "Terrarium", vi: "Terrarium", file: "163_terrarium.png", icon: "✨" },
-    StkDecoration { id: 164, name: "Mushcaps", vi: "Mushcaps", file: "164_mushcaps.png", icon: "✨" },
-    StkDecoration { id: 165, name: "Blossomburst", vi: "Blossomburst", file: "165_blossomburst.png", icon: "✨" },
-    StkDecoration { id: 166, name: "Greenhouse Cat", vi: "Greenhouse Cat", file: "166_greenhouse_cat.png", icon: "🐱" },
-    StkDecoration { id: 167, name: "Rainy Canopy", vi: "Rainy Canopy", file: "167_rainy_canopy.png", icon: "✨" },
-    StkDecoration { id: 168, name: "Snowdrops", vi: "Snowdrops", file: "168_snowdrops.png", icon: "❄️" },
+    StkDecoration { id: 156, name: "Loot Lightshow", vi: "Ánh sáng chiến lợi phẩm", file: "156_loot_lightshow.png", icon: "✨" },
+    StkDecoration { id: 157, name: "Lunar Flowers", vi: "Hoa mặt trăng", file: "157_lunar_flowers.png", icon: "🌸" },
+    StkDecoration { id: 158, name: "Starlight Tiara", vi: "Vương miện ánh sao", file: "158_starlight_tiara.png", icon: "✨" },
+    StkDecoration { id: 159, name: "Astral Aura", vi: "Hào quang thiên thể", file: "159_astral_aura.png", icon: "✨" },
+    StkDecoration { id: 160, name: "Luna Moths", vi: "Bướm đêm Luna", file: "160_luna_moths.png", icon: "✨" },
+    StkDecoration { id: 161, name: "Moonlit Charms", vi: "Bùa ánh trăng", file: "161_moonlit_charms.png", icon: "🌙" },
+    StkDecoration { id: 162, name: "Liquid Moon", vi: "Mặt trăng lỏng", file: "162_liquid_moon.png", icon: "🌙" },
+    StkDecoration { id: 163, name: "Terrarium", vi: "Bể cây cảnh", file: "163_terrarium.png", icon: "✨" },
+    StkDecoration { id: 164, name: "Mushcaps", vi: "Mũ nấm", file: "164_mushcaps.png", icon: "✨" },
+    StkDecoration { id: 165, name: "Blossomburst", vi: "Hoa nở rộ", file: "165_blossomburst.png", icon: "✨" },
+    StkDecoration { id: 166, name: "Greenhouse Cat", vi: "Mèo nhà kính", file: "166_greenhouse_cat.png", icon: "🐱" },
+    StkDecoration { id: 167, name: "Rainy Canopy", vi: "Tán cây mưa", file: "167_rainy_canopy.png", icon: "✨" },
+    StkDecoration { id: 168, name: "Snowdrops", vi: "Hoa tuyết", file: "168_snowdrops.png", icon: "❄️" },
     StkDecoration { id: 169, name: "Gomah", vi: "Gomah", file: "169_gomah.png", icon: "✨" },
     StkDecoration { id: 170, name: "Shenron", vi: "Shenron", file: "170_shenron.png", icon: "🐉" },
-    StkDecoration { id: 171, name: "Mini Goku", vi: "Mini Goku", file: "171_mini_goku.png", icon: "✨" },
-    StkDecoration { id: 172, name: "Mini Vegeta", vi: "Mini Vegeta", file: "172_mini_vegeta.png", icon: "✨" },
+    StkDecoration { id: 171, name: "Mini Goku", vi: "Goku nhỏ", file: "171_mini_goku.png", icon: "✨" },
+    StkDecoration { id: 172, name: "Mini Vegeta", vi: "Vegeta nhỏ", file: "172_mini_vegeta.png", icon: "✨" },
     StkDecoration { id: 173, name: "Glorio", vi: "Glorio", file: "173_glorio.png", icon: "✨" },
-    StkDecoration { id: 174, name: "Mini Supreme Kai", vi: "Mini Supreme Kai", file: "174_mini_supreme_kai.png", icon: "✨" },
-    StkDecoration { id: 175, name: "Mini Piccolo", vi: "Mini Piccolo", file: "175_mini_piccolo.png", icon: "✨" },
+    StkDecoration { id: 174, name: "Mini Supreme Kai", vi: "Thần Kai nhỏ", file: "174_mini_supreme_kai.png", icon: "✨" },
+    StkDecoration { id: 175, name: "Mini Piccolo", vi: "Piccolo nhỏ", file: "175_mini_piccolo.png", icon: "✨" },
     StkDecoration { id: 176, name: "Panzy", vi: "Panzy", file: "176_panzy.png", icon: "✨" },
-    StkDecoration { id: 177, name: "Spirit Blossom Zed", vi: "Spirit Blossom Zed", file: "177_spirit_blossom_zed.png", icon: "✨" },
-    StkDecoration { id: 178, name: "Spirit Blossom Morgana", vi: "Spirit Blossom Morgana", file: "178_spirit_blossom_morgana.png", icon: "✨" },
-    StkDecoration { id: 179, name: "Spirit Blossom Karma", vi: "Spirit Blossom Karma", file: "179_spirit_blossom_karma.png", icon: "✨" },
-    StkDecoration { id: 180, name: "Spirit Blossom Springs", vi: "Spirit Blossom Springs", file: "180_spirit_blossom_springs.png", icon: "✨" },
+    StkDecoration { id: 177, name: "Spirit Blossom Zed", vi: "Zed hoa linh", file: "177_spirit_blossom_zed.png", icon: "✨" },
+    StkDecoration { id: 178, name: "Spirit Blossom Morgana", vi: "Morgana hoa linh", file: "178_spirit_blossom_morgana.png", icon: "✨" },
+    StkDecoration { id: 179, name: "Spirit Blossom Karma", vi: "Karma hoa linh", file: "179_spirit_blossom_karma.png", icon: "✨" },
+    StkDecoration { id: 180, name: "Spirit Blossom Springs", vi: "Suối hoa linh", file: "180_spirit_blossom_springs.png", icon: "✨" },
     StkDecoration { id: 181, name: "Yunara", vi: "Yunara", file: "181_yunara.png", icon: "✨" },
-    StkDecoration { id: 182, name: "Sippy Juice", vi: "Sippy Juice", file: "182_sippy_juice.png", icon: "❄️" },
-    StkDecoration { id: 183, name: "Sunflowers", vi: "Sunflowers", file: "183_sunflowers.png", icon: "🌸" },
-    StkDecoration { id: 184, name: "Beach Hat", vi: "Beach Hat", file: "184_beach_hat.png", icon: "✨" },
-    StkDecoration { id: 185, name: "a duck", vi: "a duck", file: "185_a_duck.png", icon: "🦆" },
-    StkDecoration { id: 186, name: "Berry Bunny", vi: "Berry Bunny", file: "186_berry_bunny.png", icon: "🐰" },
-    StkDecoration { id: 187, name: "Mochi Bunny (Pink)", vi: "Mochi Bunny (Pink)", file: "187_mochi_bunny_pink.png", icon: "🐰" },
-    StkDecoration { id: 188, name: "Mochi Bunny (Blue)", vi: "Mochi Bunny (Blue)", file: "188_mochi_bunny_blue.png", icon: "🐰" },
-    StkDecoration { id: 189, name: "Nibbles", vi: "Nibbles", file: "189_nibbles.png", icon: "✨" },
-    StkDecoration { id: 190, name: "Donut Cow", vi: "Donut Cow", file: "190_donut_cow.png", icon: "🥐" },
-    StkDecoration { id: 191, name: "Donut Cat", vi: "Donut Cat", file: "191_donut_cat.png", icon: "🐱" },
-    StkDecoration { id: 192, name: "Donut Bear", vi: "Donut Bear", file: "192_donut_bear.png", icon: "🐻" },
-    StkDecoration { id: 193, name: "Bread Doggy", vi: "Bread Doggy", file: "193_bread_doggy.png", icon: "🐶" },
-    StkDecoration { id: 194, name: "Ice Cream Frog", vi: "Ice Cream Frog", file: "194_ice_cream_frog.png", icon: "❄️" },
-    StkDecoration { id: 195, name: "Jelly Bear", vi: "Jelly Bear", file: "195_jelly_bear.png", icon: "🐻" },
-    StkDecoration { id: 196, name: "Steampunk Cat Ears", vi: "Steampunk Cat Ears", file: "196_steampunk_cat_ears.png", icon: "🐱" },
-    StkDecoration { id: 197, name: "Mech Flora", vi: "Mech Flora", file: "197_mech_flora.png", icon: "🤖" },
-    StkDecoration { id: 198, name: "Bowler Hat", vi: "Bowler Hat", file: "198_bowler_hat.png", icon: "✨" },
-    StkDecoration { id: 199, name: "Brass Beats", vi: "Brass Beats", file: "199_brass_beats.png", icon: "🎧" },
-    StkDecoration { id: 200, name: "Timekeeper's Clock", vi: "Timekeeper's Clock", file: "200_timekeepers_clock.png", icon: "✨" },
+    StkDecoration { id: 182, name: "Sippy Juice", vi: "Nước ép ống hút", file: "182_sippy_juice.png", icon: "❄️" },
+    StkDecoration { id: 183, name: "Sunflowers", vi: "Hoa hướng dương", file: "183_sunflowers.png", icon: "🌸" },
+    StkDecoration { id: 184, name: "Beach Hat", vi: "Mũ đi biển", file: "184_beach_hat.png", icon: "✨" },
+    StkDecoration { id: 185, name: "a duck", vi: "Một chú vịt", file: "185_a_duck.png", icon: "🦆" },
+    StkDecoration { id: 186, name: "Berry Bunny", vi: "Thỏ dâu", file: "186_berry_bunny.png", icon: "🐰" },
+    StkDecoration { id: 187, name: "Mochi Bunny (Pink)", vi: "Thỏ Mochi (Hồng)", file: "187_mochi_bunny_pink.png", icon: "🐰" },
+    StkDecoration { id: 188, name: "Mochi Bunny (Blue)", vi: "Thỏ Mochi (Xanh dương)", file: "188_mochi_bunny_blue.png", icon: "🐰" },
+    StkDecoration { id: 189, name: "Nibbles", vi: "Gặm nhấm", file: "189_nibbles.png", icon: "✨" },
+    StkDecoration { id: 190, name: "Donut Cow", vi: "Bò Donut", file: "190_donut_cow.png", icon: "🥐" },
+    StkDecoration { id: 191, name: "Donut Cat", vi: "Mèo Donut", file: "191_donut_cat.png", icon: "🐱" },
+    StkDecoration { id: 192, name: "Donut Bear", vi: "Gấu Donut", file: "192_donut_bear.png", icon: "🐻" },
+    StkDecoration { id: 193, name: "Bread Doggy", vi: "Chó bánh mì", file: "193_bread_doggy.png", icon: "🐶" },
+    StkDecoration { id: 194, name: "Ice Cream Frog", vi: "Ếch kem", file: "194_ice_cream_frog.png", icon: "❄️" },
+    StkDecoration { id: 195, name: "Jelly Bear", vi: "Gấu thạch", file: "195_jelly_bear.png", icon: "🐻" },
+    StkDecoration { id: 196, name: "Steampunk Cat Ears", vi: "Tai mèo Steampunk", file: "196_steampunk_cat_ears.png", icon: "🐱" },
+    StkDecoration { id: 197, name: "Mech Flora", vi: "Cây máy móc", file: "197_mech_flora.png", icon: "🤖" },
+    StkDecoration { id: 198, name: "Bowler Hat", vi: "Mũ quả dưa", file: "198_bowler_hat.png", icon: "✨" },
+    StkDecoration { id: 199, name: "Brass Beats", vi: "Nhịp đồng thau", file: "199_brass_beats.png", icon: "🎧" },
+    StkDecoration { id: 200, name: "Timekeeper's Clock", vi: "Đồng hồ người giữ thời gian", file: "200_timekeepers_clock.png", icon: "✨" },
 ];
 
 /// Catalog khung Premium tĩnh (20 khung Discord Shop — trả phí trên
