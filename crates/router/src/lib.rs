@@ -2483,16 +2483,26 @@ impl Router {
                 let step = commands::eventcmds::delmsg_plan(&ctx);
                 self.apply_event_step(thread_id, is_group, step).await
             }
-            // /autokick — role 1 (plugins/commands/autokick.js).
+            // /autokick — on/off chỉ admin bot (role 2); add/del/list
+            // giữ support (role 1) như trước.
             "autokick" => {
+                let first = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
+                if (first == "on" || first == "off") && !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
                 if !Self::is_support(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
                 let step = commands::eventcmds::autokick_plan(&ctx);
                 self.apply_event_step(thread_id, is_group, step).await
             }
-            // /autodown — role 0 (plugins/commands/autodown.js, chỉ phần lệnh).
+            // /autodown — on/off chỉ admin bot (role 2); xem status
+            // (trần/status/sai cú pháp) vẫn mở cho mọi người như trước.
             "autodown" => {
+                let first = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
+                if (first == "on" || first == "off") && !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
                 let group_enabled = self.raw_autodown_enabled(thread_id).await;
                 // Số liệu thật: config `[autodown]` mà pipeline đang chạy
                 // + stats live (tải đang chạy, circuit OPEN) từ state
@@ -2511,8 +2521,18 @@ impl Router {
                 );
                 self.apply_auto_step(thread_id, is_group, step, &cfg).await
             }
-            // /autosend — role 1 (plugins/commands/autosend.js, chỉ phần lệnh).
+            // /autosend — on/off (kể cả trần = đảo trạng thái, và mọi
+            // action lạ đều đảo trạng thái trong autosend_plan) chỉ admin
+            // bot (role 2); status/test giữ support (role 1) như trước.
             "autosend" => {
+                let first = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
+                let is_toggle = !matches!(
+                    first.as_str(),
+                    "test" | "thu" | "all" | "status" | "stt"
+                );
+                if is_toggle && !Self::is_admin(&cfg, uid_from) {
+                    return Reply::Text(ROLE_DENIED.to_string());
+                }
                 if !Self::is_support(&cfg, uid_from) {
                     return Reply::Text(ROLE_DENIED.to_string());
                 }
@@ -8002,7 +8022,7 @@ async fn send_autosend_gif(
         if !is_group {
             let input = anti::ToggleInput {
                 is_group: false,
-                is_group_admin: false,
+                is_admin: false,
                 bot_role: anti::BotRole::Unknown,
                 has_ai_key,
                 prefix: &cfg.prefix,
@@ -8017,16 +8037,23 @@ async fn send_autosend_gif(
                 }
             };
         }
+        // Chỉ admin bot mới được ĐỔI trạng thái on/off: chặn sớm bằng câu
+        // chuẩn ROLE_DENIED, trước cả khi tra cứu bot/group (không tốn
+        // 1 lượt API `get_group_info`). plan_toggle vẫn giữ chốt này
+        // làm điểm enforcement chính (xem `ToggleInput::is_admin`).
+        let mode = args.first().map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        if (mode == "on" || mode == "off") && !Self::is_admin(cfg, uid_from) {
+            return Reply::Text(ROLE_DENIED.to_string());
+        }
         let Some((bot, info)) = self.bot_and_group_info(thread_id).await else {
             return Reply::Text(
                 "⚠️ Lệnh anti cần bot đã đăng nhập Zalo để kiểm tra quyền nhóm."
                     .to_string(),
             );
         };
-        // Nếu get_group_info trả None (API lỗi/timeout) nhưng người dùng
-        // là admin trong config → vẫn cho phép toggle (tránh false negative).
-        let is_group_admin = group_admin_state(info.as_ref(), uid_from)
-            .unwrap_or_else(|| Self::is_admin(cfg, uid_from) || Self::is_support(cfg, uid_from));
+        // Chỉ admin bot (config.admin_bot) mới được đổi trạng thái —
+        // QTV nhóm không còn đủ (xem `ToggleInput::is_admin`).
+        let is_admin = Self::is_admin(cfg, uid_from);
         let bot_role = anti::bot_role_of(info.as_ref(), &bot.uid);
         let data = self
             .thread_store
@@ -8036,7 +8063,7 @@ async fn send_autosend_gif(
         let enabled_before = anti_flag(&data, feature.key);
         let input = anti::ToggleInput {
             is_group,
-            is_group_admin,
+            is_admin,
             bot_role,
             has_ai_key,
             prefix: &cfg.prefix,
@@ -8168,7 +8195,7 @@ async fn send_autosend_gif(
         if !is_group {
             let input = anti::HubInput {
                 is_group: false,
-                is_group_admin: false,
+                is_admin: false,
                 bot_role: anti::BotRole::Unknown,
                 action,
                 mode,
@@ -8186,15 +8213,27 @@ async fn send_autosend_gif(
                 }
             };
         }
+        // Như handle_anti_toggle: on/off chỉ admin bot mới được đổi —
+        // chặn sớm bằng ROLE_DENIED trước khi tra cứu bot/group.
+        // plan_hub vẫn giữ chốt này làm điểm enforcement chính.
+        // (Không mode = đảo trạng thái, cũng là đổi → plan_hub chặn;
+        // ở đây chỉ chặn sớm trường hợp on/off rõ ràng.)
+        let hub_mode = mode.trim().to_lowercase();
+        if (hub_mode == "on" || hub_mode == "off")
+            && anti::hub_key(action).is_some()
+            && !Self::is_admin(cfg, uid_from)
+        {
+            return Reply::Text(ROLE_DENIED.to_string());
+        }
         let Some((bot, info)) = self.bot_and_group_info(thread_id).await else {
             return Reply::Text(
                 "⚠️ Lệnh anti cần bot đã đăng nhập Zalo để kiểm tra quyền nhóm."
                     .to_string(),
             );
         };
-        // Nếu get_group_info trả None → fallback admin config
-        let is_group_admin = group_admin_state(info.as_ref(), uid_from)
-            .unwrap_or_else(|| Self::is_admin(cfg, uid_from) || Self::is_support(cfg, uid_from));
+        // Chỉ admin bot (config.admin_bot) mới được đổi trạng thái —
+        // QTV nhóm không còn đủ (xem `HubInput::is_admin`).
+        let is_admin = Self::is_admin(cfg, uid_from);
         let bot_role = anti::bot_role_of(info.as_ref(), &bot.uid);
         let data = self
             .thread_store
@@ -8205,7 +8244,7 @@ async fn send_autosend_gif(
         let enabled_before = key.map(|k| anti_flag(&data, k)).unwrap_or(false);
         let input = anti::HubInput {
             is_group,
-            is_group_admin,
+            is_admin,
             bot_role,
             action,
             mode,
@@ -10726,6 +10765,147 @@ mod tests {
         assert!(!is_none(
             &router
                 .handle_command("g1", true, "admin1", "/bot status", &fields)
+                .await
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mọi công tắc on/off chỉ admin bot (role 2) mới được đổi:
+    /// /autodown, /autosend (kể cả trần = đảo trạng thái), /autokick,
+    /// toggle anti (`/antilink`) và hub `/anti link`. Xem trạng thái giữ
+    /// nguyên như cũ: /autodown status mở cho mọi người, /autosend
+    /// status giữ support, /autokick list giữ support. Mỗi lượt gọi
+    /// dùng uid riêng để khỏi dính cooldown theo (lệnh, uid).
+    #[tokio::test]
+    async fn gate_onoff_chi_admin_bot() {
+        let dir = std::env::temp_dir().join(format!(
+            "router-onoff-admin-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec![
+            "admin1".to_string(),
+            "admin2".to_string(),
+            "admin3".to_string(),
+            "admin4".to_string(),
+            "admin5".to_string(),
+        ];
+        cfg.support_bot = vec!["sup1".to_string(), "sup2".to_string()];
+        let router = Router::new(cfg, store);
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        let denied = |r: &Reply| {
+            matches!(r, Reply::Text(t) if t == "🚫 Bạn không có quyền sử dụng lệnh này.")
+        };
+
+        // /autodown on: người thường bị chặn, admin bật được.
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "u1", "/autodown on", &fields)
+                .await
+        ));
+        let r = router
+            .handle_command("g1", true, "admin1", "/autodown on", &fields)
+            .await;
+        assert!(matches!(
+            &r,
+            Reply::Text(t) if t == "✅ AutoDown đã BẬT cho nhóm này."
+        ));
+        assert!(router.raw_autodown_enabled("g1").await);
+        // /autodown status: người thường vẫn xem được.
+        let r = router
+            .handle_command("g1", true, "u2", "/autodown status", &fields)
+            .await;
+        assert!(matches!(&r, Reply::Text(t) if t.contains("AutoDown status")));
+        // /autodown off: người thường bị chặn, admin tắt được.
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "u3", "/autodown off", &fields)
+                .await
+        ));
+        let r = router
+            .handle_command("g1", true, "admin2", "/autodown off", &fields)
+            .await;
+        assert!(matches!(
+            &r,
+            Reply::Text(t) if t == "✅ AutoDown đã TẮT cho nhóm này."
+        ));
+        assert!(!router.raw_autodown_enabled("g1").await);
+
+        // /autosend on: support (không phải admin) cũng bị chặn.
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "sup1", "/autosend on", &fields)
+                .await
+        ));
+        let r = router
+            .handle_command("g1", true, "admin3", "/autosend on", &fields)
+            .await;
+        assert!(matches!(&r, Reply::Text(t) if t.contains("Autosend đã được bật")));
+        assert!(router.raw_autosend_state("g1").await.enabled);
+        // /autosend trần (= đảo trạng thái) của người thường bị chặn,
+        // cờ không đổi.
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "u4", "/autosend", &fields)
+                .await
+        ));
+        assert!(router.raw_autosend_state("g1").await.enabled);
+        // /autosend status: support xem được, người thường thì không
+        // (giữ nguyên như trước khi đổi).
+        let r = router
+            .handle_command("g1", true, "sup2", "/autosend status", &fields)
+            .await;
+        assert!(matches!(&r, Reply::Text(t) if t.contains("Autosend nhóm này")));
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "u5", "/autosend status", &fields)
+                .await
+        ));
+        // /autosend off: admin tắt được.
+        let r = router
+            .handle_command("g1", true, "admin4", "/autosend off", &fields)
+            .await;
+        assert!(matches!(&r, Reply::Text(t) if t.contains("Autosend đã được tắt")));
+        assert!(!router.raw_autosend_state("g1").await.enabled);
+
+        // /autokick on: support bị chặn, admin bật được; list giữ support.
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "sup1", "/autokick on", &fields)
+                .await
+        ));
+        let r = router
+            .handle_command("g1", true, "admin5", "/autokick on", &fields)
+            .await;
+        assert!(matches!(
+            &r,
+            Reply::Text(t) if t == "✅ Autokick đã được bật."
+        ));
+        let r = router
+            .handle_command("g1", true, "sup2", "/autokick list", &fields)
+            .await;
+        assert!(matches!(&r, Reply::Text(_)) && !denied(&r));
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "u6", "/autokick off", &fields)
+                .await
+        ));
+
+        // Toggle anti: người thường gõ on bị chặn ngay (không cần bot
+        // đăng nhập — chặn sớm trước khi tra cứu group); xem trạng thái
+        // và admin bật thật được phủ bởi test planner ở crate anti.
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "u7", "/antilink on", &fields)
+                .await
+        ));
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "u8", "/anti link on", &fields)
                 .await
         ));
         let _ = std::fs::remove_dir_all(&dir);

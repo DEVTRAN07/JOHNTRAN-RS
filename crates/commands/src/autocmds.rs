@@ -2127,7 +2127,10 @@ pub fn stk_process_error_text(
 
 pub const AUTODOWN_NAME: &str = "autodown";
 pub const AUTODOWN_ALIASES: &[&str] = &["autodl"];
-pub const AUTODOWN_ROLE: u8 = 0;
+/// Role hiển thị của lệnh (menu): 2 = on/off chỉ admin bot; xem status
+/// vẫn mở cho mọi người — enforcement thật nằm ở arm "autodown" trong
+/// router, không phải const này.
+pub const AUTODOWN_ROLE: u8 = 2;
 pub const AUTODOWN_COOLDOWN_SECS: u64 = 3;
 
 /// Cấu hình autodown (port `DEFAULTS` + `global.config.autodown`).
@@ -2304,7 +2307,10 @@ pub fn autodown_plan(
 
 pub const AUTOSEND_NAME: &str = "autosend";
 pub const AUTOSEND_ALIASES: &[&str] = &[];
-pub const AUTOSEND_ROLE: u8 = 1;
+/// Role hiển thị của lệnh (menu): 2 = on/off chỉ admin bot; status/test
+/// giữ support — enforcement thật nằm ở arm "autosend" trong router,
+/// không phải const này.
+pub const AUTOSEND_ROLE: u8 = 2;
 pub const AUTOSEND_COOLDOWN_SECS: u64 = 2;
 
 /// Câu theo giờ cố định (port y hệt `HOURLY_MESSAGES` trong autosend.js).

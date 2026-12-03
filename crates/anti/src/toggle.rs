@@ -3,8 +3,8 @@
 //! quan sát được: câu trả lời, thứ tự kiểm tra, điều kiện chặn).
 //!
 //! Crate này thuần logic, không gọi Zalo API hay store trực tiếp: caller
-//! (router) cung cấp đầu vào đã tra cứu (`is_group_admin` qua
-//! `getGroupAdminState`, `bot_role` qua `getBotGroupRole`, `has_ai_key` từ
+//! (router) cung cấp đầu vào đã tra cứu (`is_admin`: uid có trong
+//! `config.admin_bot`, `bot_role` qua `getBotGroupRole`, `has_ai_key` từ
 //! env `OPENAI_API_KEY`/`ANTINUDE_OPENAI_API_KEY`, `enabled_before` từ
 //! ThreadData) rồi áp dụng kết quả `Save` vào `ThreadStore::set_data`.
 
@@ -113,8 +113,10 @@ pub fn bot_role_of(info: Option<&serde_json::Value>, bot_uid: &str) -> BotRole {
 pub struct ToggleInput<'a> {
     /// Tin nhắn có phải trong nhóm Zalo không.
     pub is_group: bool,
-    /// Người gọi có phải trưởng/phó nhóm không.
-    pub is_group_admin: bool,
+    /// Người gọi có phải admin bot (uid trong `config.admin_bot`) không.
+    /// Chỉ admin bot mới được ĐỔI trạng thái on/off; xem trạng thái thì
+    /// ai cũng xem được.
+    pub is_admin: bool,
     /// Vai trò của tài khoản bot trong nhóm.
     pub bot_role: BotRole,
     /// Đã cấu hình key AI quét ảnh chưa.
@@ -199,7 +201,7 @@ pub enum ToggleOutcome {
 
 /// Lập kế hoạch cho lệnh toggle, giữ nguyên thứ tự kiểm tra của JS
 /// trừ một chỗ đã sửa (xem dưới): nhóm → xem trạng thái (không mode,
-/// mọi thành viên đều xem được) → mode hợp lệ → QTV box (chỉ khi ĐỔI
+/// mọi thành viên đều xem được) → mode hợp lệ → admin bot (chỉ khi ĐỔI
 /// trạng thái on/off) → bot có QTV (khi bật) → key AI (antinude/antisex)
 /// → lưu + thông báo.
 ///
@@ -207,7 +209,9 @@ pub enum ToggleOutcome {
 /// thành viên thường gõ `/antilink` (không mode) chỉ để xem trạng thái
 /// cũng bị chặn "Chỉ trưởng nhóm...". Registry ghi role 0 cho mọi lệnh
 /// toggle và menu hiện lệnh cho mọi người, nên xem trạng thái không
-/// cần QTV; chỉ đổi on/off mới cần.
+/// cần QTV; chỉ đổi on/off mới cần — và từ 2026-12-03 chỉ admin bot
+/// (uid trong `config.admin_bot`) mới được đổi, QTV nhóm không còn đủ.
+/// Câu từ chối là câu chuẩn của bot (`ROLE_DENIED` trong router).
 pub fn plan_toggle(feature: &AntiFeature, input: &ToggleInput<'_>) -> ToggleOutcome {
     if !input.is_group {
         return ToggleOutcome::Send(
@@ -217,7 +221,7 @@ pub fn plan_toggle(feature: &AntiFeature, input: &ToggleInput<'_>) -> ToggleOutc
 
     let mode = input.mode.trim().to_lowercase();
     if mode.is_empty() {
-        // Chỉ xem trạng thái: không cần QTV nhóm (registry ghi role 0,
+        // Chỉ xem trạng thái: không cần admin bot (registry ghi role 0,
         // menu hiện lệnh cho mọi người).
         let mut text = format!(
             "👑 QTV BOX — {}\nTrạng thái: {}\nCách dùng: {}{}",
@@ -247,11 +251,11 @@ pub fn plan_toggle(feature: &AntiFeature, input: &ToggleInput<'_>) -> ToggleOutc
         ));
     }
 
-    // Chỉ ĐỔI trạng thái (on/off) mới cần QTV nhóm.
-    if !input.is_group_admin {
+    // Chỉ ĐỔI trạng thái (on/off) mới cần admin bot (QTV nhóm không đủ).
+    // Câu từ chối phải khớp câu chuẩn ROLE_DENIED của router.
+    if !input.is_admin {
         return ToggleOutcome::Send(
-            "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ này."
-                .to_string(),
+            "🚫 Bạn không có quyền sử dụng lệnh này.".to_string(),
         );
     }
 
@@ -291,7 +295,7 @@ mod tests {
     fn input() -> ToggleInput<'static> {
         ToggleInput {
             is_group: true,
-            is_group_admin: true,
+            is_admin: true,
             bot_role: BotRole::Deputy,
             has_ai_key: false,
             prefix: "/",
@@ -312,39 +316,33 @@ mod tests {
     }
 
     #[test]
-    fn chi_qtv_box_moi_doi_trang_thai() {
+    fn chi_admin_bot_moi_doi_trang_thai() {
         let mut inp = input();
-        inp.is_group_admin = false;
+        inp.is_admin = false;
         inp.mode = "on";
         let out = plan_toggle(feature("antilink").unwrap(), &inp);
         assert_eq!(
             out,
-            ToggleOutcome::Send(
-                "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ này."
-                    .into()
-            )
+            ToggleOutcome::Send("🚫 Bạn không có quyền sử dụng lệnh này.".into())
         );
     }
 
     #[test]
-    fn tat_cung_can_qtv() {
+    fn tat_cung_can_admin_bot() {
         let mut inp = input();
-        inp.is_group_admin = false;
+        inp.is_admin = false;
         inp.mode = "off";
         let out = plan_toggle(feature("antilink").unwrap(), &inp);
         assert_eq!(
             out,
-            ToggleOutcome::Send(
-                "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ này."
-                    .into()
-            )
+            ToggleOutcome::Send("🚫 Bạn không có quyền sử dụng lệnh này.".into())
         );
     }
 
     #[test]
-    fn xem_trang_thai_khong_can_qtv() {
+    fn xem_trang_thai_khong_can_admin_bot() {
         let mut inp = input();
-        inp.is_group_admin = false;
+        inp.is_admin = false;
         inp.mode = "";
         let out = plan_toggle(feature("antilink").unwrap(), &inp);
         assert_eq!(

@@ -19,8 +19,8 @@
 //! Crate này không phụ thuộc store hay Zalo API để router có thể gọi
 //! in-process mà không tạo vòng dep. Luồng nối dây (do worker router làm):
 //! 1. Router đọc ThreadData qua `ThreadStore::get_data(thread_id)`.
-//! 2. Router tra cứu `is_group_admin` (`getGroupAdminState`) và `bot_role`
-//!    (`getBotGroupRole`), `has_ai_key` từ env
+//! 2. Router tra cứu `is_admin` (uid có trong `config.admin_bot`) và
+//!    `bot_role` (`getBotGroupRole`), `has_ai_key` từ env
 //!    `OPENAI_API_KEY`/`ANTINUDE_OPENAI_API_KEY`.
 //! 3. Router gọi [`toggle::plan_toggle`] (hoặc [`hub::plan_hub` cho lệnh `anti`).
 //! 4. Nếu kết quả là `Save` thì ghi cờ vào ThreadData rồi gọi

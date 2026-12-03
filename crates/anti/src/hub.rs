@@ -298,8 +298,10 @@ pub fn hub_key(action: &str) -> Option<&'static str> {
 pub struct HubInput<'a> {
     /// Tin nhắn có phải trong nhóm Zalo không.
     pub is_group: bool,
-    /// Người gọi có phải trưởng/phó nhóm không.
-    pub is_group_admin: bool,
+    /// Người gọi có phải admin bot (uid trong `config.admin_bot`) không.
+    /// Chỉ admin bot mới được ĐỔI trạng thái (on/off hoặc đảo khi không
+    /// mode); xem menu thì ai cũng xem được.
+    pub is_admin: bool,
     /// Vai trò của tài khoản bot trong nhóm.
     pub bot_role: BotRole,
     /// args[0] thô (vd "link", "").
@@ -348,8 +350,9 @@ impl From<ToggleOutcome> for HubOutcome {
 /// Lập kế hoạch cho lệnh hub, giữ nguyên logic `module.exports.run` của JS:
 /// không phải nhóm → câu riêng; action rỗng → menu (router vẽ ảnh bảng);
 /// action/mode không hợp lệ → text hướng dẫn ngắn, KHÔNG hiện menu;
-/// không phải QTV box → từ chối; không mode thì đảo trạng thái; bật mà bot
-/// không có QTV thì từ chối; lưu cờ rồi gửi thẻ thông báo.
+/// không phải admin bot → từ chối bằng câu chuẩn ROLE_DENIED; không mode
+/// thì đảo trạng thái; bật mà bot không có QTV thì từ chối; lưu cờ rồi
+/// gửi thẻ thông báo.
 pub fn plan_hub(input: &HubInput<'_>) -> HubOutcome {
     if !input.is_group {
         return HubOutcome::Send(
@@ -366,10 +369,11 @@ pub fn plan_hub(input: &HubInput<'_>) -> HubOutcome {
     if !mode.is_empty() && mode != "on" && mode != "off" {
         return HubOutcome::Send(HUB_USAGE.to_string());
     }
-    if !input.is_group_admin {
+    // Chỉ ĐỔI trạng thái mới cần admin bot (QTV nhóm không đủ).
+    // Câu từ chối phải khớp câu chuẩn ROLE_DENIED của router.
+    if !input.is_admin {
         return HubOutcome::Send(
-            "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ Anti."
-                .to_string(),
+            "🚫 Bạn không có quyền sử dụng lệnh này.".to_string(),
         );
     }
     let enabled = match mode.as_str() {
@@ -407,7 +411,7 @@ pub fn build_menu_text(is_enabled: &dyn Fn(&str) -> bool, prefix: &str) -> Strin
         ));
     }
     lines.push("━━━━━━━━━━━━━━━━━━".to_string());
-    lines.push("👑 CHỈ TRƯỞNG NHÓM / QTV BOX ĐƯỢC BẬT TẮT".to_string());
+    lines.push("👑 CHỈ ADMIN BOT ĐƯỢC BẬT TẮT".to_string());
     lines.push("Cách dùng các lệnh:".to_string());
     for item in MENU_ITEMS {
         let alias = if item.alias.is_empty() {
@@ -450,7 +454,7 @@ mod tests {
     fn input() -> HubInput<'static> {
         HubInput {
             is_group: true,
-            is_group_admin: true,
+            is_admin: true,
             bot_role: BotRole::Deputy,
             action: "link",
             mode: "",
@@ -516,15 +520,12 @@ mod tests {
     }
 
     #[test]
-    fn chi_qtv_box() {
+    fn chi_admin_bot() {
         let mut inp = input();
-        inp.is_group_admin = false;
+        inp.is_admin = false;
         assert_eq!(
             plan_hub(&inp),
-            HubOutcome::Send(
-                "🚫 Chỉ trưởng nhóm hoặc phó nhóm (QTV BOX) mới được bật/tắt chế độ Anti."
-                    .into()
-            )
+            HubOutcome::Send("🚫 Bạn không có quyền sử dụng lệnh này.".into())
         );
     }
 
