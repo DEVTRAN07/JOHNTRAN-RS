@@ -9,7 +9,9 @@
 //      full frame đã composite theo dispose/blend), sample còn ≤45
 //      frame, duration 35–65ms/frame (15–25 FPS), cache 50 khung.
 //   2. Decode nguồn (PNG/JPG/GIF/APNG/WebP; GIF/APNG/WebP động lấy đủ
-//      frame; video → ffmpeg lấy 1 frame ở 0.5s như Python).
+//      frame; video → ffmpeg trích nhiều frame trải đều theo thời
+//      lượng, khớp số frame khung (tối đa 45); lỗi thì fallback 1
+//      frame ở 0.5s như Python).
 //   3. Avatar: crop vuông giữa → resize 240 → cắt TRÒN (nhân alpha với
 //      mask ellipse). Nguồn động thì cắt tròn từng frame.
 //   4. Ghép từng frame khung lên frame avatar (avatar quay vòng) trên
@@ -18,8 +20,8 @@
 //      Số frame output được ĐẾM từ chunk ANMF trong bytes thật, không
 //      tin cờ tính sẵn.
 //
-// Chỉ dùng FFmpeg cho nguồn video (lấy 1 frame). Encode WebP động
-// thuần Rust, không qua FFmpeg. Không có thang profile/thang chất
+// Chỉ dùng FFmpeg cho nguồn video (trích nhiều frame; fallback 1
+// frame ở 0.5s). Encode WebP động thuần Rust, không qua FFmpeg. Không có thang profile/thang chất
 // lượng nhiều mức như JS — chỉ thử lại quality 45 → 30 và hạ nửa số
 // frame khi output vượt giới hạn 480 KiB của Zalo.
 
@@ -51,6 +53,20 @@ pub const WEBP_QUALITY: u8 = 45;
 pub const MAX_DECOR_FRAMES: usize = 45;
 /// Số khung tối đa trong cache frame (Python `MAX_CACHE_ENTRIES`).
 pub const MAX_DECOR_CACHE: usize = 50;
+/// Số frame video tối đa trích từ nguồn video (khớp số frame khung,
+/// không vượt quá giới hạn khung).
+pub const MAX_VIDEO_FRAMES: usize = MAX_DECOR_FRAMES;
+/// FPS trích video khi không đo được thời lượng (ffprobe lỗi/mất).
+const VIDEO_EXTRACT_FPS_FALLBACK: f64 = 10.0;
+/// Timeout trích nhiều frame video (phải giải mã toàn bộ video nên
+/// lâu hơn lấy 1 frame; quá hạn thì fallback 1 frame ở 0.5s).
+const VIDEO_EXTRACT_TIMEOUT_MS: u64 = 30_000;
+/// Timeout đo thời lượng video bằng ffprobe.
+const VIDEO_PROBE_TIMEOUT_MS: u64 = 5_000;
+/// Chiều rộng tối đa của frame video trích ra — bằng đúng kích thước
+/// avatar cuối (240px) để `circle_crop` khỏi phải resize lại
+/// (Lanczos3 trong debug rất chậm) và đỡ RAM/CPU khi decode.
+const VIDEO_EXTRACT_MAX_WIDTH: u32 = 240;
 
 /// Ảnh sticker đã ghép xong, sẵn sàng upload.
 #[derive(Debug, Clone)]
@@ -87,7 +103,8 @@ pub enum StickerCompositeError {
     /// Không mã hóa được WebP.
     #[error("Không mã hóa được sticker: {0}")]
     Encode(String),
-    /// Lỗi đường FFmpeg (chỉ dùng cho nguồn video: lấy 1 frame).
+    /// Lỗi đường FFmpeg (chỉ dùng cho nguồn video: trích nhiều frame,
+    /// fallback lấy 1 frame ở 0.5s).
     #[error("Không lấy được frame từ video: {0}")]
     Ffmpeg(String),
     /// Đã thử lại quality + hạ frame mà vẫn vượt giới hạn.
@@ -465,33 +482,164 @@ fn ffmpeg_bin() -> String {
         .unwrap_or_else(|| "ffmpeg".to_string())
 }
 
-/// Chạy ffmpeg với timeout (kênh + thread chờ, kill khi quá hạn).
-fn run_ffmpeg_timeout(args: &[String], timeout_ms: u64) -> Result<(), String> {
-    use std::sync::mpsc;
-    let (tx, rx) = mpsc::channel();
-    let args = args.to_vec();
-    std::thread::spawn(move || {
-        let res = std::process::Command::new(ffmpeg_bin())
-            .args(&args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = tx.send(res);
-    });
-    match rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(format!("ffmpeg thoát với mã {status}")),
-        Ok(Err(e)) => Err(format!("không chạy được ffmpeg: {e}")),
-        Err(_) => Err("ffmpeg quá 10 giây".to_string()),
+/// Chạy 1 process với timeout: poll `try_wait` mỗi 50ms, quá hạn thì
+/// kill tiến trình (không để ffmpeg giải mã video dài chạy mãi).
+/// `capture_stdout` = true thì trả stdout — chỉ dùng cho lệnh ra
+/// rất ít chữ (ffprobe đo duration); output lớn sẽ tắc pipe.
+fn run_process_timeout(
+    bin: &str,
+    args: &[String],
+    capture_stdout: bool,
+    timeout_ms: u64,
+) -> Result<(std::process::ExitStatus, String), String> {
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .stdout(if capture_stdout {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("không chạy được {bin}: {e}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = String::new();
+                if capture_stdout {
+                    if let Some(mut stdout) = child.stdout.take() {
+                        use std::io::Read;
+                        let _ = stdout.read_to_string(&mut out);
+                    }
+                }
+                return Ok((status, out));
+            }
+            Ok(None) => {
+                if start.elapsed() > std::time::Duration::from_millis(timeout_ms) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{bin} quá {} giây", timeout_ms / 1000));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("chờ {bin} lỗi: {e}")),
+        }
     }
 }
 
-/// Decode nguồn; không đọc được bằng `image` thì thử ffmpeg lấy 1
-/// frame ở 0.5s (Python `process_discord_decor`). Cần đường dẫn file
-/// nguồn trên đĩa (`source_path`) cho ffmpeg.
+/// Chạy ffmpeg với timeout (quá hạn thì kill tiến trình).
+fn run_ffmpeg_timeout(args: &[String], timeout_ms: u64) -> Result<(), String> {
+    match run_process_timeout(&ffmpeg_bin(), args, false, timeout_ms) {
+        Ok((status, _)) if status.success() => Ok(()),
+        Ok((status, _)) => Err(format!("ffmpeg thoát với mã {status}")),
+        Err(e) => Err(e),
+    }
+}
+
+/// Đường dẫn binary FFprobe (env FFPROBE_PATH, mặc định `ffprobe`).
+fn ffprobe_bin() -> String {
+    std::env::var("FFPROBE_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "ffprobe".to_string())
+}
+
+/// Đo thời lượng video (giây) bằng ffprobe. Trả None khi không chạy
+/// được ffprobe / không parse được (caller fallback FPS cố định).
+fn probe_video_duration(path: &Path) -> Option<f64> {
+    let args = vec![
+        "-v".to_string(),
+        "error".to_string(),
+        "-show_entries".to_string(),
+        "format=duration".to_string(),
+        "-of".to_string(),
+        "default=noprint_wrappers=1:nokey=1".to_string(),
+        path.to_string_lossy().to_string(),
+    ];
+    let (status, out) =
+        run_process_timeout(&ffprobe_bin(), &args, true, VIDEO_PROBE_TIMEOUT_MS).ok()?;
+    if !status.success() {
+        return None;
+    }
+    let d: f64 = out.trim().parse().ok()?;
+    if d.is_finite() && d > 0.0 {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+/// Trích `count` frame từ video, trải đều theo thời lượng (fps =
+/// count / duration; không đo được duration thì fps = 10). Frame
+/// trích ra thu nhỏ còn tối đa 240px bề ngang (= kích thước avatar
+/// cuối) để đỡ RAM/CPU. Trả ảnh RGBA theo thứ tự thời gian.
+fn extract_video_frames(path: &Path, count: usize) -> Result<Vec<RgbaImage>, String> {
+    if count == 0 {
+        return Err("số frame video cần trích bằng 0".to_string());
+    }
+    let fps = match probe_video_duration(path) {
+        Some(d) => (count as f64 / d).clamp(0.05, 60.0),
+        None => VIDEO_EXTRACT_FPS_FALLBACK,
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("stk-vid-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("tạo thư mục tạm lỗi: {e}"))?;
+    let pattern = dir.join("frame-%03d.png");
+    let vf = format!("fps={fps:.6},scale={VIDEO_EXTRACT_MAX_WIDTH}:-2");
+    let args = vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        path.to_string_lossy().to_string(),
+        "-vf".to_string(),
+        vf,
+        "-frames:v".to_string(),
+        count.to_string(),
+        pattern.to_string_lossy().to_string(),
+    ];
+    if let Err(e) = run_ffmpeg_timeout(&args, VIDEO_EXTRACT_TIMEOUT_MS) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("đọc thư mục frame tạm lỗi: {e}"))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x == "png").unwrap_or(false))
+        .collect();
+    entries.sort();
+    let mut frames = Vec::new();
+    for p in entries {
+        let bytes = std::fs::read(&p).map_err(|e| format!("đọc frame video lỗi: {e}"))?;
+        if let Ok(mut decoded) = decode_frames(&bytes) {
+            if let Some((img, _)) = decoded.drain(..).next() {
+                frames.push(img);
+            }
+        }
+        if frames.len() >= count {
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if frames.is_empty() {
+        return Err("ffmpeg không trích được frame nào từ video".to_string());
+    }
+    Ok(frames)
+}
+
+/// Decode nguồn; không đọc được bằng `image` thì thử ffmpeg trích
+/// nhiều frame video trải đều theo thời lượng (khớp số frame khung),
+/// lỗi thì fallback lấy 1 frame ở 0.5s (Python
+/// `process_discord_decor`). Cần đường dẫn file nguồn trên đĩa
+/// (`source_path`) cho ffmpeg. `video_frame_target` = số frame video
+/// muốn trích (bằng số frame khung, tối đa 45).
 fn decode_source(
     source: &[u8],
     source_path: Option<&Path>,
+    video_frame_target: usize,
 ) -> Result<Vec<(RgbaImage, u32)>, StickerCompositeError> {
     match decode_frames(source) {
         Ok(frames) if !frames.is_empty() => return Ok(frames),
@@ -502,6 +650,11 @@ fn decode_source(
             "không đọc được định dạng ảnh hoặc video được reply".to_string(),
         ));
     };
+    // Video: trích nhiều frame để giữ chuyển động; lỗi thì fallback
+    // 1 frame ở 0.5s như trước.
+    if let Ok(imgs) = extract_video_frames(path, video_frame_target.max(1)) {
+        return Ok(imgs.into_iter().map(|img| (img, 0)).collect());
+    }
     let out = std::env::temp_dir().join(format!("stk-vid-{}.png", std::process::id()));
     let args = vec![
         "-y".to_string(),
@@ -525,8 +678,9 @@ fn decode_source(
 
 /// Ghép khung Discord vào ảnh/sticker nguồn theo đúng pipeline Python
 /// (xem đầu file). `source_path` là file nguồn trên đĩa, chỉ dùng khi
-/// nguồn là video (ffmpeg lấy 1 frame). Chạy trong `spawn_blocking`
-/// vì decode/resize/encode là CPU nặng.
+/// nguồn là video (ffmpeg trích nhiều frame; fallback 1 frame ở
+/// 0.5s). Chạy trong `spawn_blocking` vì decode/resize/encode là CPU
+/// nặng.
 pub fn compose_sticker(
     source: &[u8],
     frame: &[u8],
@@ -544,7 +698,13 @@ pub fn compose_sticker(
     }
     let decor = get_decor_frames(decor_id, frame)?;
     let (decor_frames, durations) = (&decor.0, &decor.1);
-    let source_frames = decode_source(source, source_path)?;
+    // Video nguồn trích đúng số frame khung để chuyển động khớp 1:1
+    // (tối đa 45); ít hơn thì avatar quay vòng như trước.
+    let source_frames = decode_source(
+        source,
+        source_path,
+        decor_frames.len().min(MAX_VIDEO_FRAMES),
+    )?;
     // Cắt tròn avatar (từng frame nếu nguồn động), ghép từng frame khung
     // lên frame avatar (avatar quay vòng như Python).
     let avatars: Vec<RgbaImage> = source_frames
@@ -890,6 +1050,155 @@ mod tests {
         assert!(out.animated);
         assert_eq!(out.frame_count, 6);
         assert_eq!(count_webp_frames(&out.bytes), 6);
+    }
+
+    /// Có ffmpeg không (test video bỏ qua nếu thiếu — môi trường
+    /// không có ffmpeg vẫn chạy được test còn lại).
+    fn ffmpeg_available() -> bool {
+        std::process::Command::new(ffmpeg_bin())
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Dựng video MP4 `n` frame 200x200, 10fps, mỗi frame 1 màu đặc
+    /// (R = i*40 % 256). Trả (thư mục tạm, đường dẫn video), hoặc
+    /// None khi ffmpeg lỗi. Caller dọn thư mục.
+    fn video_file(n: u32) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("stk-vid-test-{stamp}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        for i in 0..n {
+            let px = Rgba([(i * 40 % 256) as u8, 200, 80, 255]);
+            std::fs::write(
+                dir.join(format!("frame-{i:03}.png")),
+                png_bytes(&solid_rgba(200, 200, px)),
+            )
+            .ok()?;
+        }
+        let out = dir.join("video.mp4");
+        let pattern = dir.join("frame-%03d.png");
+        let args: Vec<String> = vec![
+            "-y".to_string(),
+            "-framerate".to_string(),
+            "10".to_string(),
+            "-i".to_string(),
+            pattern.to_string_lossy().to_string(),
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-pix_fmt".to_string(),
+            "yuv420p".to_string(),
+            out.to_string_lossy().to_string(),
+        ];
+        let status = std::process::Command::new(ffmpeg_bin())
+            .args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some((dir, out))
+    }
+
+    #[test]
+    fn extract_video_frames_samples_across_duration() {
+        // Video 12 frame / 10fps = 1.2s; trích 6 frame phải trải đều
+        // (đầu và cuối khác màu rõ), ffprobe đo đúng ~1.2s.
+        if !ffmpeg_available() {
+            return;
+        }
+        let Some((dir, path)) = video_file(12) else {
+            return;
+        };
+        let dur = probe_video_duration(&path);
+        assert!(dur.is_some(), "ffprobe phải đo được duration");
+        assert!((dur.unwrap() - 1.2).abs() < 0.25, "duration={dur:?}");
+        let frames = extract_video_frames(&path, 6).unwrap();
+        assert_eq!(frames.len(), 6, "phải trích đúng 6 frame");
+        // Màu R frame đầu (i=0 → 0) và frame cuối (i=10 → 144) lệch
+        // rõ — H.264 lossy nên chỉ so gần đúng, ngưỡng 20.
+        let first = frames[0].get_pixel(100, 100);
+        let last = frames[5].get_pixel(100, 100);
+        assert!(
+            (first[0] as i16 - last[0] as i16).abs() > 20,
+            "frame đầu/cuối phải khác màu: đầu={first:?} cuối={last:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_source_keeps_motion_in_output() {
+        // Hồi quy lỗi user báo 2026-12-02: /stk reply vào video thì
+        // video mất hiệu ứng, kết quả tĩnh, chỉ khung động. Video
+        // 12 frame màu đổi dần + khung APNG vòng 6 frame → output 6
+        // frame, pixel giữa vòng tròn avatar phải đổi màu theo frame
+        // (khung vòng không che giữa nên giữa = màu video).
+        if !ffmpeg_available() {
+            return;
+        }
+        let Some((dir, path)) = video_file(12) else {
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let frame = apng_ring_bytes(6, 50);
+        let start = std::time::Instant::now();
+        let out = compose_sticker(&bytes, &frame, 910, Some(&path)).unwrap();
+        let elapsed = start.elapsed();
+        eprintln!(
+            "[stk-vid-test] compose video 12f + decor 6f: {elapsed:?}, frames={}, size={}B",
+            out.frame_count, out.size
+        );
+        assert!(out.animated, "output phải động");
+        assert_eq!(out.frame_count, 6, "frame output theo khung");
+        assert_eq!(count_webp_frames(&out.bytes), 6);
+        let decoded = decode_frames(&out.bytes).unwrap();
+        assert_eq!(decoded.len(), 6);
+        let centers: Vec<[u8; 3]> = decoded
+            .iter()
+            .map(|(img, _)| {
+                let p = img.get_pixel(144, 144);
+                [p[0], p[1], p[2]]
+            })
+            .collect();
+        // Ít nhất 1 cặp frame kề đổi màu R rõ (>20, H.264 + WebP
+        // lossy) — video còn chuyển động, không tĩnh như trước fix.
+        let moved = centers
+            .windows(2)
+            .any(|w| (w[0][0] as i16 - w[1][0] as i16).abs() > 20);
+        assert!(moved, "video phải giữ chuyển động, centers={centers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_extract_failure_returns_ffmpeg_error() {
+        // File rác (không phải video) có source_path: trích nhiều
+        // frame lỗi + fallback 1 frame lỗi → Err(Ffmpeg), không panic.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir()
+            .join(format!("stk-vid-test-bad-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.mp4");
+        std::fs::write(&bad, vec![0xABu8; 500]).unwrap();
+        let frame = apng_bytes(3, 50);
+        let out = compose_sticker(&[0xABu8; 500], &frame, 911, Some(&bad));
+        assert!(
+            matches!(out, Err(StickerCompositeError::Ffmpeg(_))),
+            "video rác phải lỗi Ffmpeg, có {out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
