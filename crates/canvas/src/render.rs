@@ -1746,8 +1746,9 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
     // /style: mẫu khác Aurora (menuStyle 2–6) thì vẽ theo style đó;
     // code Aurora bên dưới giữ nguyên 100%.
     let sid = crate::menu_style::menu_style_id(spec);
-    // "Aurora Flat" (menuStyle 7 / "flat": true): renderer riêng — KHÔNG
-    // qua render_menu_styled vì hàm đó random màu chữ ở mọi style.
+    // "Aurora Flat" (menuStyle 7 / "flat": true): renderer riêng —
+    // tự random màu chữ (random_text_colors, xem render_menu_flat),
+    // không qua render_menu_styled.
     // (Phải dùng flat_enabled, không chỉ sid == 7: "flat": true cũng
     // phải bật Flat cho menu như các họ card khác.)
     if crate::menu_style::flat_enabled(spec) {
@@ -2023,7 +2024,7 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
 // Số đếm lấy từ registry/spec như code gốc, không hardcode.
 // ---------------------------------------------------------------------------
 fn render_menu_flat(spec: &Value) -> Pixmap {
-    use crate::menu_style::{FLAT_ACCENT, FLAT_GREEN, FLAT_INK, FLAT_INK2, FLAT_MUTE, FLAT_SURFACE2};
+    use crate::menu_style::{FLAT_ACCENT, FLAT_GREEN, FLAT_MUTE, FLAT_SURFACE2};
     let fonts = Fonts::load();
     let w = WIDTH;
     let h = (w as f32 * 900.0 / 1280.0).round() as u32;
@@ -2032,9 +2033,14 @@ fn render_menu_flat(spec: &Value) -> Pixmap {
 
     let pad = s(24.0);
     let mut y = s(22.0);
-    let text = Rgba::from_hex(FLAT_INK, 1.0);
-    let muted = Rgba::from_hex(FLAT_MUTE, 1.0);
-    let ink2 = Rgba::from_hex(FLAT_INK2, 1.0);
+    // Màu chữ ngẫu nhiên mỗi lần render (bảng màu sáng RANDOM_TEXT_COLORS,
+    // nền Flat tối #0a0f1a nên đọc được): tiêu đề/tên nhóm/người gọi =
+    // primary, mô tả/phụ = secondary. Nền/panel/hairline/accent #62dcff
+    // (số đếm, pill, PREFIX/version) và icon giữ nguyên — chỉ TEXT đổi màu.
+    let tc = random_text_colors(render_seed());
+    let text = tc.primary;
+    let muted = tc.secondary;
+    let ink2 = tc.secondary;
     let accent = Rgba::from_hex(FLAT_ACCENT, 1.0);
 
     // Header: icon bot phẳng + JOHNTRAN-RS / DANH SÁCH TÍNH NĂNG; đồng hồ phải.
@@ -2188,7 +2194,13 @@ fn render_menu_flat(spec: &Value) -> Pixmap {
             true,
             &accent,
         );
-        draw_chevron(&mut pm, x + card_w - s(16.0), gy + card_h / 2.0, s(6.0), &muted);
+        draw_chevron(
+            &mut pm,
+            x + card_w - s(16.0),
+            gy + card_h / 2.0,
+            s(6.0),
+            &Rgba::from_hex(FLAT_MUTE, 1.0),
+        );
         col += 1;
         if col >= cols {
             col = 0;
@@ -5010,7 +5022,7 @@ fn render_search_grid(spec: &Value) -> Pixmap {
 fn render_stk_categories(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
-    let _tc = pal.randomize_text(render_seed());
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let cats = get_arr(spec, "categories");
     let cols = 3usize;
@@ -5029,7 +5041,7 @@ fn render_stk_categories(spec: &Value) -> Pixmap {
     let accent = pal.accent;
     // Tiêu đề gradient xanh-tím trong ảnh mẫu: tiny-skia không tô
     // gradient cho chữ nên dùng màu xanh-tím đặc gần nhất.
-    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+    let title_color = tc.accent;
 
     let total = get_i64(spec, "totalFrames", 200);
     let title = format!("BẢNG MỤC KHUNG AVATAR DISCORD ({total} KHUNG)");
@@ -5218,7 +5230,7 @@ fn render_stk_categories(spec: &Value) -> Pixmap {
 fn render_stk_category(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
-    let _tc = pal.randomize_text(render_seed());
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let frames = get_arr(spec, "frames");
     let per_page = 20usize;
@@ -5237,7 +5249,7 @@ fn render_stk_category(spec: &Value) -> Pixmap {
     let text = pal.ink;
     let muted = pal.mute;
     let accent = pal.accent;
-    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+    let title_color = tc.accent;
 
     let cat_id = get_i64(spec, "categoryId", 0);
     let name = get_str(spec, "categoryName").unwrap_or("");
@@ -5559,7 +5571,7 @@ fn render_now_playing(spec: &Value) -> Pixmap {
 fn render_stk_get_result(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
-    let _tc = pal.randomize_text(render_seed());
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let added = get_i64(spec, "added", 0);
     let total = get_i64(spec, "total", 200);
@@ -5576,7 +5588,7 @@ fn render_stk_get_result(spec: &Value) -> Pixmap {
     let text = pal.ink;
     let muted = pal.mute;
     let accent = pal.accent;
-    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+    let title_color = tc.accent;
     let title = format!("ĐÃ THÊM {added} KHUNG DISCORD MỚI");
     draw_text_centered_shadowed(
         &mut pm,
@@ -5653,7 +5665,7 @@ fn render_stk_get_result(spec: &Value) -> Pixmap {
 fn render_stk_top(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
-    let _tc = pal.randomize_text(render_seed());
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let total = get_i64(spec, "total", 0);
     let entries = get_arr(spec, "entries");
@@ -5667,7 +5679,7 @@ fn render_stk_top(spec: &Value) -> Pixmap {
     let text = pal.ink;
     let muted = pal.mute;
     let accent = pal.accent;
-    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+    let title_color = tc.accent;
     draw_text_centered_shadowed(
         &mut pm,
         &fonts,
@@ -5756,7 +5768,7 @@ fn render_stk_top(spec: &Value) -> Pixmap {
 fn render_stk_notice(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
-    let _tc = pal.randomize_text(render_seed());
+    let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let title = get_str(spec, "title").unwrap_or("THÔNG BÁO");
     let lines = get_arr(spec, "lines");
@@ -5771,7 +5783,7 @@ fn render_stk_notice(spec: &Value) -> Pixmap {
     let text = pal.ink;
     let muted = pal.mute;
     let accent = pal.accent;
-    let title_color = Rgba::from_hex("#9db4ff", 1.0);
+    let title_color = tc.accent;
     draw_text_centered_shadowed(
         &mut pm,
         &fonts,
@@ -9488,32 +9500,44 @@ mod tests {
         assert_eq!(png_size(&png), (750, 527));
     }
 
-    /// So sánh 2 ảnh PNG pixel-by-pixel, bỏ qua vùng đồng hồ (góc phải
-    /// trên, x 600..750, y 15..60) vì đồng hồ đổi theo phút — dùng cho
-    /// test ổn định màu của Flat (render 2 lần phải giống hệt nhau
-    /// ngoài vùng đồng hồ).
-    fn assert_same_pixels_except_clock(a: &[u8], b: &[u8]) {
-        let ia = image::load_from_memory(a).expect("decode a").to_rgba8();
-        let ib = image::load_from_memory(b).expect("decode b").to_rgba8();
-        assert_eq!(ia.dimensions(), ib.dimensions());
-        for (x, y, pa) in ia.enumerate_pixels() {
-            if (600..750).contains(&x) && (15..60).contains(&y) {
-                continue;
-            }
-            assert_eq!(
-                pa,
-                ib.get_pixel(x, y),
-                "pixel khác nhau tại ({x},{y})"
+    /// Màu trong bảng RANDOM_TEXT_COLORS xuất hiện trong vùng
+    /// (x0..x1, y0..y1) của ảnh PNG (chữ vẽ đặc → pixel lõi của nét
+    /// chữ khớp đúng hex; viền AA bị pha nên không tính).
+    fn palette_colors_in_region(
+        png: &[u8],
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> std::collections::HashSet<String> {
+        let img = image::load_from_memory(png).expect("decode png").to_rgba8();
+        let mut found = std::collections::HashSet::new();
+        for c in RANDOM_TEXT_COLORS {
+            let (r, g, b) = (
+                u8::from_str_radix(&c[1..3], 16).unwrap(),
+                u8::from_str_radix(&c[3..5], 16).unwrap(),
+                u8::from_str_radix(&c[5..7], 16).unwrap(),
             );
+            'scan: for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = img.get_pixel(x, y);
+                    if px[0] == r && px[1] == g && px[2] == b {
+                        found.insert(c.to_string());
+                        break 'scan;
+                    }
+                }
+            }
         }
+        found
     }
 
     /// "Aurora Flat" (menuStyle 7): menu 10 nhóm/81 lệnh render đúng khổ
-    /// 750x527, nền phẳng #0a0f1a, và render 2 lần giống hệt nhau ngoài
-    /// vùng đồng hồ (màu cố định — khác Aurora cũ đổi màu mỗi lần render,
-    /// xem test menu_render_nhieu_lan_doi_mau_chu).
+    /// 750x527, nền phẳng #0a0f1a; màu chữ tiêu đề random mỗi lần render
+    /// (1 trong 7 màu bảng RANDOM_TEXT_COLORS — như Aurora cũ, xem test
+    /// menu_render_nhieu_lan_doi_mau_chu). Nền/panel/accent giữ nguyên:
+    /// góc (0,0) vẫn #0a0f1a.
     #[test]
-    fn menu_flat_style7_render_750x527_va_on_dinh() {
+    fn menu_flat_style7_render_750x527_mau_chu_random() {
         let spec = json!({
             "type": "menu",
             "menuStyle": 7,
@@ -9546,15 +9570,34 @@ mod tests {
             "goc (0,0) phai la nen phang #0a0f1a, got {:?}",
             px
         );
-        let png2 = dispatch(&spec).expect("menu flat lan 2");
-        assert_same_pixels_except_clock(&png1, &png2);
+        // Vùng tiêu đề (x 70..400, y 15..60 — "JOHNTRAN-RS" + dòng phụ,
+        // không gồm đồng hồ góc phải): mỗi lần render đều có màu chữ
+        // trong bảng, và 10 lần render phải thấy ≥2 màu khác nhau.
+        let mut union: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let png = dispatch(&spec).expect("menu flat lap lai");
+            let found = palette_colors_in_region(&png, 70, 15, 400, 60);
+            assert!(
+                !found.is_empty(),
+                "tieu de menu Flat phai co mau chu trong bang RANDOM_TEXT_COLORS"
+            );
+            union.extend(found);
+        }
+        assert!(
+            union.len() >= 2,
+            "10 lan render menu Flat phai thay >= 2 mau tieu de khac nhau, got {union:?}"
+        );
         // "flat": true cũng bật Flat (đường dùng cho media/mybank/tutien).
         let mut spec_flat = spec.clone();
         let obj = spec_flat.as_object_mut().unwrap();
         obj.remove("menuStyle");
         obj.insert("flat".into(), json!(true));
         let png3 = dispatch(&spec_flat).expect("menu flat=true");
-        assert_same_pixels_except_clock(&png1, &png3);
+        assert_eq!(png_size(&png3), (750, 527));
+        assert!(
+            !palette_colors_in_region(&png3, 70, 15, 400, 60).is_empty(),
+            "\"flat\": true cung phai random mau chu tieu de trong bang"
+        );
     }
 
     /// Token style 7 + cờ bật Flat (menuStyle 7 / "flat": true); thiếu
@@ -9713,6 +9756,41 @@ mod tests {
         let png = dispatch(&spec).expect("stk-categories");
         // header 96 + 4 hàng × (74+12) + footer 66 = 506.
         assert_eq!(png_size(&png), (750, 506));
+    }
+
+    /// Tiêu đề /stk (bảng mục) random màu mỗi lần render: dải tiêu đề
+    /// (y 20..55) luôn có màu trong bảng RANDOM_TEXT_COLORS, và 10 lần
+    /// render phải thấy ≥2 màu tiêu đề khác nhau (trước đây cố định #9db4ff).
+    #[test]
+    fn stk_categories_tieu_de_mau_random_trong_bang() {
+        let cats: Vec<_> = (1..=10u32)
+            .map(|i| {
+                let (first, last) = ((i - 1) * 20 + 1, i * 20);
+                json!({"id": i, "name": format!("Mục {i}"), "first": first, "last": last,
+                       "examples": "Tai mèo, Tức giận, …"})
+            })
+            .collect();
+        let spec = json!({
+            "type": "stk-categories",
+            "totalFrames": 200,
+            "categories": cats,
+            "footerLeft": "Xem chi tiết mục: stk dis muc <1-10> (Ví dụ: stk dis muc 1)",
+            "footerRight": "Ghép khung: stk dis <1-200> (Ví dụ: stk dis 1)"
+        });
+        let mut union: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let png = dispatch(&spec).expect("stk-categories lap lai");
+            let found = palette_colors_in_region(&png, 0, 20, 750, 55);
+            assert!(
+                !found.is_empty(),
+                "tieu de /stk phai co mau chu trong bang RANDOM_TEXT_COLORS"
+            );
+            union.extend(found);
+        }
+        assert!(
+            union.len() >= 2,
+            "10 lan render /stk phai thay >= 2 mau tieu de khac nhau, got {union:?}"
+        );
     }
 
     #[test]

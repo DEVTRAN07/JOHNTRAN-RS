@@ -231,9 +231,10 @@ pub fn menu_style(id: u8) -> MenuStyle {
         // 7 — "Aurora Flat" (nâng cấp tại chỗ từ Aurora, user chốt
         // 2026-12-02 19:38): CÙNG hình học với Aurora (3 cột, thẻ 74px,
         // header Standard, footer kính mờ) nhưng nền/panel phẳng, viền
-        // hairline, màu chữ cố định theo vai trò, KHÔNG randomize_text.
+        // hairline; màu chữ random mỗi lần render (render_menu_flat tự
+        // random từ bảng màu sáng — nền/panel/hairline/accent giữ nguyên).
         // Renderer riêng `render_menu_flat` trong render.rs (không qua
-        // `render_menu_styled` vì hàm đó random màu chữ ở mọi style).
+        // `render_menu_styled`).
         7 => MenuStyle {
             id: 7,
             name: "Aurora Flat",

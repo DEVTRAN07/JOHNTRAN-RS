@@ -591,7 +591,7 @@ async fn send_reply(
     let mut send_upload_ms: u64 = 0;
     // Chữ riêng random màu (user chốt 08:41: random ở ALL text riêng —
     // port tập trung kiểu wrapApi của JS): mọi text đứng riêng đều thử
-    // gửi styled (màu Zalo ngẫu nhiên 1-4) trước; arm StyledText dưới
+    // gửi styled (màu ngẫu nhiên 1 trong 7 màu đậm) trước; arm StyledText dưới
     // đây fallback text thường khi Zalo từ chối nên tin vẫn tới nơi.
     // Caption kèm ảnh KHÔNG đụng (arm Attachment giữ text thuần).
     let reply = match reply {
@@ -636,27 +636,48 @@ async fn send_reply(
             unreachable!("text rieng da map sang StyledText")
         }
         // Chữ riêng (mọi text đứng riêng, không chỉ fallback render lỗi):
-        // gửi qua textProperties với 1 màu Zalo ngẫu nhiên (1-4). Hình dạng
-        // textProperties chưa verify live — Zalo từ chối thì fallback sang
-        // gửi text thường ngay trong arm này, tin vẫn tới nơi (chỉ không
-        // có màu), không im lặng.
+        // gửi qua textProperties với 1 màu ngẫu nhiên trong 7 màu đậm
+        // (dạng chuỗi đã chứng minh live qua /stk SUCCESS). Zalo từ chối
+        // thì fallback sang gửi text thường ngay trong arm này, tin vẫn
+        // tới nơi (chỉ không có màu), không im lặng.
         Reply::StyledText { text, mentions } => {
             // Gửi styled kèm mention người gọi (đã gắn ở tag_caller_reply);
             // Zalo từ chối (styled + mention chưa hỗ trợ) thì fallback
             // text thường NHƯNG vẫn kèm mention thật, không mất tag.
-            static STYLED_WITH_MENTIONS_SUPPORTED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(true);
-            static STYLED_PLAIN_SUPPORTED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(true);
-            let try_styled = if mentions.is_empty() {
-                STYLED_PLAIN_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
-            } else {
-                STYLED_WITH_MENTIONS_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+            // ROOT CAUSE lỗi live 2026-12-03 14:42 ("[send] styled text
+            // bị từ chối (timeout 30s)"): cờ AtomicBool cũ TẮT VĨNH VIỄN
+            // sau đúng 1 lần lỗi — kể cả timeout nhất thời do mạng/Zalo
+            // chậm — nên từ đó mọi text riêng đều gửi thường, user không
+            // bao giờ thấy màu random nữa cho tới khi restart bot. Sửa:
+            // chỉ cấm tạm (cooldown) rồi tự thử lại — lỗi server rõ ràng
+            // cấm 5 phút, timeout nhất thời chỉ cấm 10 giây. Timeout lần
+            // thử styled cũng rút 30s → 5s để fallback nhanh (tiêu chí
+            // reply <1s: lần gửi styled bình thường về trong <1s, chỉ
+            // khi Zalo treo mới chạm trần 5s này).
+            // Hằng số (ms): cấm 5 phút khi server từ chối, 10 giây khi timeout.
+            const STYLED_REJECT_COOLDOWN_MS: u64 = 5 * 60 * 1000;
+            const STYLED_TIMEOUT_COOLDOWN_MS: u64 = 10 * 1000;
+            static STYLED_WITH_MENTIONS_DISABLED_UNTIL_MS:
+                std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static STYLED_PLAIN_DISABLED_UNTIL_MS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let now_ms = || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
             };
+            let disabled_until = if mentions.is_empty() {
+                &STYLED_PLAIN_DISABLED_UNTIL_MS
+            } else {
+                &STYLED_WITH_MENTIONS_DISABLED_UNTIL_MS
+            };
+            let try_styled =
+                now_ms() >= disabled_until.load(std::sync::atomic::Ordering::Relaxed);
             let styled = if try_styled {
                 Some(
                     tokio::time::timeout(
-                        Duration::from_secs(30),
+                        Duration::from_secs(5),
                         api_timed(
                             "sendStyledMessage",
                             bot.send_styled_message_with_mentions_track(
@@ -678,16 +699,24 @@ async fn send_reply(
                     if let Some(ref err_res) = styled_err {
                         let reason = match err_res {
                             Ok(Err(e)) => {
-                                if mentions.is_empty() {
-                                    STYLED_PLAIN_SUPPORTED
-                                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                                } else {
-                                    STYLED_WITH_MENTIONS_SUPPORTED
-                                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                                }
+                                // Server từ chối rõ ràng: cấm tạm 5 phút
+                                // rồi tự thử lại (không tắt vĩnh viễn).
+                                disabled_until.store(
+                                    now_ms().saturating_add(STYLED_REJECT_COOLDOWN_MS),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                                 e.as_str()
                             }
-                            Err(_) => "timeout 30s",
+                            // Timeout là nhất thời (mạng/Zalo chậm), KHÔNG
+                            // phải bằng chứng styled không hỗ trợ: chỉ cấm
+                            // 10 giây để khỏi dồn lệnh khi server đang chậm.
+                            Err(_) => {
+                                disabled_until.store(
+                                    now_ms().saturating_add(STYLED_TIMEOUT_COOLDOWN_MS),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                "timeout 5s"
+                            }
                             Ok(Ok(_)) => "",
                         };
                         eprintln!(
@@ -883,42 +912,122 @@ async fn send_reply(
             mentions,
         } => {
             let path = file.to_string_lossy().to_string();
-            let r = tokio::time::timeout(
-                ATTACH_SEND_TIMEOUT,
-                api_timed(
-                    "sendAttachment",
-                    bot.send_attachment_with_caption_track(
-                        &job.thread_id,
-                        &path,
-                        &text,
-                        &mentions,
-                        job.is_group,
-                    Some(log_group_name.as_str()),
+            // THỬ NGHIỆM 2026-12-03 (file ORIGINAL, user duyệt 16:45):
+            // CHỈ /menu gửi file gốc thay vì ảnh inline — server không
+            // bao giờ trả oriUrl nên đường ảnh không giữ được chất
+            // lượng gốc. Gửi text trước (tag + JOHNTRAN + caption),
+            // rồi gửi file qua `send_file_original` (bong bóng file).
+            // Các lệnh khác giữ nguyên đường send_attachment cũ.
+            // Nhận diện /menu bằng token lệnh đầu tiên của tin gốc
+            // HOẶC tên file thẻ (`menu-<thread>-<ms>.jpg` — chỉ
+            // `run_menu` mới render với prefix "menu").
+            let is_menu_card = {
+                let first = job.text_trim.split_whitespace().next().unwrap_or("");
+                let name = first.strip_prefix('/').unwrap_or(first);
+                name.eq_ignore_ascii_case("menu")
+                    || file
+                        .file_name()
+                        .map(|n| n.to_string_lossy().starts_with("menu-"))
+                        .unwrap_or(false)
+            };
+            if is_menu_card {
+                // 1. Text trước (plain + mention thật). Lỗi thì log
+                // rồi vẫn gửi file — file mới là nội dung chính.
+                let text_r = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    api_timed(
+                        "sendMessageWithMentions",
+                        bot.send_message_with_mentions_track(
+                            &job.thread_id,
+                            &text,
+                            &mentions,
+                            job.is_group,
+                        ),
                     ),
-                ),
-            )
-            .await;
-            match r {
-                Ok(Ok(ids)) => (true, Some(ids)),
-                Ok(Err(e)) => {
-                    println!("[send] gửi file lỗi: {e}");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    report_attach_failure(bot, panel, job, &e).await;
-                    (false, None)
+                )
+                .await;
+                match text_r {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        println!("[send] gửi text /menu lỗi: {e}");
+                        panel.note_send_error();
+                    }
+                    Err(_) => {
+                        println!("[send] gửi text /menu lỗi: quá 30 giây");
+                        panel.note_send_error();
+                    }
                 }
-                Err(_) => {
-                    println!("[send] gửi file lỗi: quá 150 giây");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    report_attach_failure(
-                        bot,
-                        panel,
-                        job,
-                        "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
-                    )
-                    .await;
-                    (false, None)
+                // 2. File gốc (bong bóng file). Trả id tin file để
+                // hẹn thu hồi như card thường.
+                let r = tokio::time::timeout(
+                    ATTACH_SEND_TIMEOUT,
+                    api_timed(
+                        "sendFileOriginal",
+                        bot.send_file_original(&job.thread_id, &path, job.is_group),
+                    ),
+                )
+                .await;
+                match r {
+                    Ok(Ok(ids)) => (true, Some(ids)),
+                    Ok(Err(e)) => {
+                        println!("[send] gửi file gốc /menu lỗi: {e}");
+                        panel.note_send_error();
+                        shared_metrics().record_error();
+                        report_attach_failure(bot, panel, job, &e).await;
+                        (false, None)
+                    }
+                    Err(_) => {
+                        println!("[send] gửi file gốc /menu lỗi: quá 150 giây");
+                        panel.note_send_error();
+                        shared_metrics().record_error();
+                        report_attach_failure(
+                            bot,
+                            panel,
+                            job,
+                            "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
+                        )
+                        .await;
+                        (false, None)
+                    }
+                }
+            } else {
+                let r = tokio::time::timeout(
+                    ATTACH_SEND_TIMEOUT,
+                    api_timed(
+                        "sendAttachment",
+                        bot.send_attachment_with_caption_track(
+                            &job.thread_id,
+                            &path,
+                            &text,
+                            &mentions,
+                            job.is_group,
+                        Some(log_group_name.as_str()),
+                        ),
+                    ),
+                )
+                .await;
+                match r {
+                    Ok(Ok(ids)) => (true, Some(ids)),
+                    Ok(Err(e)) => {
+                        println!("[send] gửi file lỗi: {e}");
+                        panel.note_send_error();
+                        shared_metrics().record_error();
+                        report_attach_failure(bot, panel, job, &e).await;
+                        (false, None)
+                    }
+                    Err(_) => {
+                        println!("[send] gửi file lỗi: quá 150 giây");
+                        panel.note_send_error();
+                        shared_metrics().record_error();
+                        report_attach_failure(
+                            bot,
+                            panel,
+                            job,
+                            "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
+                        )
+                        .await;
+                        (false, None)
+                    }
                 }
             }
         }

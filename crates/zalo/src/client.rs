@@ -446,6 +446,150 @@ const STICKER_SIZE: i64 = 512;
 const MAX_STICKER_BYTES: u64 = 512 * 1024;
 const MAX_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
 
+/// Kích thước 1 chunk upload file (`asyncfile/upload`) — đúng
+/// `sharefile.chunk_size_file` mặc định của upstream (1 MiB).
+const ASYNCFILE_CHUNK_SIZE: usize = 1_048_576;
+/// Chờ event WS `file_done` tối đa 120s (đúng upstream
+/// `upload_attachment`: file/video chờ tối đa 120s rồi lỗi).
+const FILE_DONE_WAIT_SECS: u64 = 120;
+
+/// Dựng JSON params cho `asyncfile/upload` — đúng từng field TS
+/// `uploadAttachment` (zca-js, dùng chung cho mọi loại file, kể cả
+/// ảnh khi gửi dạng tài liệu): totalChunk, fileName, clientId,
+/// totalSize, imei, isE2EE 0, jxl 0, chunkId, nhóm -> grid, riêng ->
+/// toid. Y hệt `sticker_upload_params` nhưng có thêm `totalChunk`
+/// (sticker luôn 1 chunk nên hardcode 1 ở hàm kia). Hàm thuần để
+/// test được mapping mà không cần đăng nhập.
+fn asyncfile_upload_params(
+    file_name: &str,
+    total_size: u64,
+    total_chunk: u64,
+    imei: &str,
+    thread_id: &str,
+    is_group: bool,
+    client_id: i64,
+    chunk_id: i64,
+) -> Value {
+    let mut params = serde_json::json!({
+        "totalChunk": total_chunk,
+        "fileName": file_name,
+        "clientId": client_id,
+        "totalSize": total_size,
+        "imei": imei,
+        "isE2EE": 0,
+        "jxl": 0,
+        "chunkId": chunk_id,
+    });
+    if is_group {
+        params["grid"] = Value::String(thread_id.to_string());
+    } else {
+        params["toid"] = Value::String(thread_id.to_string());
+    }
+    params
+}
+
+/// Dựng URL upload file — đúng cách upstream `upload_attachment.rs`
+/// dựng: `{file_base}/{group|message}/asyncfile/upload?type=11|2&
+/// params=<AES đã encode URL>`. Hàm thuần.
+fn asyncfile_upload_url(file_base: &str, is_group: bool, encrypted_params: &str) -> String {
+    let path = if is_group {
+        "group/asyncfile/upload"
+    } else {
+        "message/asyncfile/upload"
+    };
+    let type_param = if is_group { "11" } else { "2" };
+    format!(
+        "{}/{}?type={}&params={}",
+        file_base.trim_end_matches('/'),
+        path,
+        type_param,
+        urlencoding::encode(encrypted_params)
+    )
+}
+
+/// Số chunk cần upload cho 1 file (ít nhất 1, kể cả file nhỏ hơn
+/// chunk — card JPEG q88 thường ~100-300KB nên luôn 1 chunk).
+fn asyncfile_chunk_count(total_size: u64, chunk_size: usize) -> u64 {
+    let chunk_size = chunk_size.max(1) as u64;
+    ((total_size + chunk_size - 1) / chunk_size).max(1)
+}
+
+/// Dựng JSON params cho `asyncfile/msg` — đúng từng field TS
+/// `sendMessage` nhánh video/others (zca-js `handleAttachment`):
+/// fileId, checksum (MD5 hex toàn file), checksumSha "", extention
+/// (ĐÚNG chính tả lỗi của Zalo — thiếu "s"), totalSize, fileName,
+/// clientId = clientFileId của upload, fType 1, fileCount 0,
+/// fdata "{}", fileUrl, zsource -1, ttl 0, nhóm -> grid, riêng ->
+/// toid. Hàm thuần để test được mapping mà không cần đăng nhập.
+fn asyncfile_msg_params(
+    file_id: &str,
+    checksum_md5: &str,
+    total_size: u64,
+    file_name: &str,
+    client_file_id: i64,
+    file_url: &str,
+    thread_id: &str,
+    is_group: bool,
+) -> Value {
+    let ext = match file_name.rfind('.') {
+        Some(dot) if dot + 1 < file_name.len() => file_name[dot + 1..].to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    let mut params = serde_json::json!({
+        "fileId": file_id,
+        "checksum": checksum_md5,
+        "checksumSha": "",
+        "extention": ext,
+        "totalSize": total_size,
+        "fileName": file_name,
+        "clientId": client_file_id,
+        "fType": 1,
+        "fileCount": 0,
+        "fdata": "{}",
+        "fileUrl": file_url,
+        "zsource": -1,
+        "ttl": 0,
+    });
+    if is_group {
+        params["grid"] = Value::String(thread_id.to_string());
+    } else {
+        params["toid"] = Value::String(thread_id.to_string());
+    }
+    params
+}
+
+/// Chọn URL file gốc để gửi: event WS `file_done` thắng, rồi
+/// `fileUrl` của chunk response — đúng upstream `resolve_file_url`.
+/// Cả hai đều rỗng thì Err to thay vì gửi URL rỗng (tin hỏng).
+fn resolve_asyncfile_url(
+    ws_data: Option<&Value>,
+    raw_file_url: Option<&str>,
+) -> Result<String, String> {
+    let from_ws = ws_data
+        .and_then(|d| d.get("fileUrl").or_else(|| d.get("file_url")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !from_ws.is_empty() {
+        return Ok(from_ws.to_string());
+    }
+    if let Some(url) = raw_file_url.filter(|u| !u.is_empty()) {
+        return Ok(url.to_string());
+    }
+    Err("Upload finished without a fileUrl (file_done event never arrived)".to_string())
+}
+
+/// Lấy msgId từ response gửi file — đúng upstream `extract_msg_id`
+/// (`msgId` hoặc `msg_id`, dạng số hoặc chuỗi số).
+fn extract_asyncfile_msg_id(response: &Value) -> Option<i64> {
+    response
+        .get("msgId")
+        .or_else(|| response.get("msg_id"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+}
+
 /// Dựng JSON params cho `uploadStickerImage` — đúng từng field JS
 /// (core/stickerService.js): totalChunk 1 (upload 1 chunk duy
 /// nhất), fileName, clientId = now(), totalSize, imei, isE2EE 0,
@@ -560,21 +704,29 @@ pub fn pick_sticker_original_url_field(uploaded: &Value) -> Option<(&'static str
 /// Lấy URL CDN từ kết quả `uploadStickerImage` — thứ tự ưu tiên
 /// ORIGINAL trước (quyết định của user: mọi ảnh bot gửi đều dạng gốc,
 /// không dùng HD, không dùng Thường):
-/// data.oriUrl || data.fileUrl || data.file_url || data.normalUrl ||
-/// data.hdUrl || data.thumbUrl || data.url || root.oriUrl ||
-/// root.fileUrl || root.file_url || root.normalUrl || root.hdUrl ||
-/// root.thumbUrl || root.url.
+/// data.oriUrl || data.fileUrl || data.file_url || data.url ||
+/// data.normalUrl || data.hdUrl || data.thumbUrl || root.oriUrl ||
+/// root.fileUrl || root.file_url || root.url || root.normalUrl ||
+/// root.hdUrl || root.thumbUrl.
 /// `oriUrl` là URL ảnh gốc Zalo trả về (không nén); `fileUrl` là
 /// fallback khi chunk response tự mang URL file trực tiếp (upstream
 /// `RawUploadResponse::file_url`: dùng khi event `file_done` không
-/// tới — thiếu nó là mất URL oan). `normalUrl` / `hdUrl` / `thumbUrl`
-/// chỉ là fallback khi server không trả URL gốc — trong đó normalUrl
-/// đứng trước hdUrl (đúng JS `processSticker`; hdUrl đã chứng minh
-/// flatten nền trắng ở live 19:04 ngày 2026-11-28).
-/// Cờ `is_original` trong params custom sticker GIỮ NGUYÊN 0 (JS gốc
-/// hardcode 0, không điều khiển chất lượng) — không động vào.
-/// Public để router (luồng /stk `ProcessStk`)
-/// dùng sau khi gọi `upload_sticker_image`.
+/// tới — thiếu nó là mất URL oan); `url` cũng là URL trực tiếp có thể
+/// mang file gốc nên đứng trong NHÓM GỐC, trước normalUrl/hdUrl (đúng
+/// hàm anh em `pick_sticker_original_url_field`). `normalUrl` /
+/// `hdUrl` / `thumbUrl` chỉ là fallback khi server không trả URL gốc —
+/// trong đó normalUrl đứng trước hdUrl (đúng JS `processSticker`;
+/// hdUrl đã chứng minh flatten nền trắng ở live 19:04 ngày 2026-11-28).
+/// GIỚI HẠN TRUNG THỰC (verify 2026-12-03): "original-first" ở đây
+/// chỉ có tác dụng KHI server trả URL gốc — mà log live
+/// `[upload-diag]` từ 2026-11-28 chứng minh server KHÔNG BAO GIỜ trả
+/// `oriUrl`/`fileUrl` cho `photo_original/upload` (type `RawResponse`
+/// của zca-js gốc còn không có field này), nên thực tế hàm luôn rơi
+/// về normalUrl/hdUrl. Đường ảnh KHÔNG THỂ ra ORIGINAL bằng cách
+/// chọn URL — chỉ đường file (`send_file_original`, `asyncfile`
+/// trả `fileUrl` trực tiếp) mới đưa được bytes gốc. Đừng "sửa" hàm
+/// này thành ưu tiên khác mà không có log live mới chứng minh server
+/// đã trả URL gốc.
 pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
     fn non_empty(v: Option<&Value>) -> Option<String> {
         v.and_then(|x| x.as_str())
@@ -586,10 +738,10 @@ pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
         "oriUrl",
         "fileUrl",
         "file_url",
+        "url",
         "normalUrl",
         "hdUrl",
         "thumbUrl",
-        "url",
     ] {
         if let Some(u) = data.and_then(|d| non_empty(d.get(key))) {
             return Some(u);
@@ -599,10 +751,10 @@ pub fn pick_sticker_cdn_url(uploaded: &Value) -> Option<String> {
         "oriUrl",
         "fileUrl",
         "file_url",
+        "url",
         "normalUrl",
         "hdUrl",
         "thumbUrl",
-        "url",
     ] {
         if let Some(u) = non_empty(uploaded.get(key)) {
             return Some(u);
@@ -640,6 +792,13 @@ pub fn build_sticker_url(cdn_url: &str, force_webp: bool) -> String {
 /// webp + jcp là CHUỖI JSON, nhóm -> grid + visibility 0, riêng
 /// -> toId, reply -> refMessage. Trả kèm client_id để wrapper
 /// điền cliMsgId fallback khi response thiếu (đúng JS).
+/// `properties.is_original` GIỮ 0 — ĐÃ KIỂM CHỨNG 2026-12-03 nó
+/// KHÔNG điều khiển chất lượng ảnh: không tồn tại trong zca-js
+/// (search_code `is_original` = 0 hit) lẫn Zalo-RS, và nó nằm
+/// trong `properties` của sticker (nguồn gốc sticker, cùng
+/// `ext.sSrcStr=@NGH_STICKER`), không phải cờ chất lượng của
+/// đường ảnh (đường ảnh vốn không có param chất lượng nào — xem
+/// `send_file_original`). Đừng lật thành 1 khi chưa có bằng chứng.
 /// Hàm thuần để test được mapping mà không cần đăng nhập.
 #[allow(clippy::too_many_arguments)]
 fn custom_sticker_params(
@@ -1858,7 +2017,7 @@ impl ZaloBot {
     /// hóa AES, type 11 nhóm / 2 riêng) — y hệt pattern
     /// `upload_attachment.rs` của upstream. Trả Value thô đã
     /// resolve (object `data` nếu có); caller lấy URL CDN bằng
-    /// helper thuần `pick_sticker_cdn_url` rồi gọi
+    /// helper thuần `pick_sticker_original_url_field` rồi gọi
     /// `send_custom_sticker_url`. Lỗi upstream/validation trả
     /// nguyên văn, không nuốt.
     pub async fn upload_sticker_image(
@@ -2020,6 +2179,222 @@ impl ZaloBot {
             }
         }
         Ok(result)
+    }
+
+    /// Gửi 1 file BẰNG ĐÚNG BYTES GỐC qua luồng file/tài liệu của Zalo
+    /// (`asyncfile/upload` + `asyncfile/msg`) — đường DUY NHẤT trong
+    /// protocol web đưa được file gốc tới người nhận mà không qua biến
+    /// thể nén của server (xem phân tích ở `pick_sticker_cdn_url`):
+    /// đường ảnh `photo_original` KHÔNG BAO GIỜ trả `oriUrl` (log live
+    /// `[upload-diag]` từ 2026-11-28; type `RawResponse` của zca-js
+    /// gốc còn không có field này), và không có param chất lượng nào
+    /// trong upload/send ảnh — chế độ Original là tính năng zCloud
+    /// của client chính thức (help.zalo.me), không chọn được qua API
+    /// web. Luồng file thì khác: `file_done` WS event (hoặc chunk
+    /// response) trả `fileUrl` TRỰC TIẾP tới file đã upload, và tin
+    /// `asyncfile/msg` gửi đúng URL đó — người nhận tải về đúng bytes
+    /// bot đã gửi (đây cũng là cách Zalo hướng dẫn để giữ ảnh gốc:
+    /// gửi dưới dạng Tài liệu).
+    ///
+    /// CHƯA NỐI VÀO CALLER NÀO (cố ý): đổi card sang đường này là đổi
+    /// UX — tin hiện dạng bong bóng file (tên + dung lượng + xem
+    /// trước) thay vì ảnh inline, và caption/mention KHÔNG đi kèm
+    /// được trong tin file (protocol file không có `desc`/`mentionInfo`
+    /// như ảnh — caller phải gửi text riêng trước, như upstream vẫn
+    /// làm với file đính kèm). Chỉ nối vào sau khi user duyệt đổi UX
+    /// + test live trên Mac. Hàm thuần dựng params (`asyncfile_*`) đã
+    /// có test hồi quy; phần mạng chỉ chạy được live (không có phiên
+    /// Zalo trên VM).
+    /// Trả `(msg_id, cli_msg_id)` như `send_attachment_with_caption_track`.
+    pub async fn send_file_original(
+        &self,
+        thread_id: &str,
+        file_path: &str,
+        is_group: bool,
+    ) -> Result<(i64, i64), String> {
+        let send_started = std::time::Instant::now();
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| format!("Không tìm thấy file cần gửi gốc: {e}"))?;
+        if bytes.is_empty() {
+            return Err("File rỗng.".to_string());
+        }
+        let file_name = Path::new(file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let total_size = bytes.len() as u64;
+        let checksum = zalo_rs::crypto::md5_hex(&bytes);
+        let client = self.api.api_client();
+        let file_base = client
+            .service_url("file", "/api")
+            .map_err(|e| e.to_string())?;
+        let client_id = now_ms();
+        let total_chunk = asyncfile_chunk_count(total_size, ASYNCFILE_CHUNK_SIZE);
+
+        // Upload từng chunk nối tiếp (card thường 1 chunk; giữ đơn giản
+        // như `upload_sticker_image`, không song song như upstream —
+        // file card nhỏ, song song không đáng thêm rủi ro race).
+        // Mỗi chunk: params AES + POST multipart `chunkContent`, y hệt
+        // pattern upload sticker / `upload_attachment` của upstream.
+        let base = session_base(client);
+        let http = zalo_rs::http::get_http(&base)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_static("https://chat.zalo.me"),
+        );
+        headers.insert(
+            reqwest::header::REFERER,
+            reqwest::header::HeaderValue::from_static("https://chat.zalo.me/"),
+        );
+        if let Ok(ua) = reqwest::header::HeaderValue::from_str(&client.ctx().user_agent) {
+            headers.insert(reqwest::header::USER_AGENT, ua);
+        }
+        let mut last_data: Option<Value> = None;
+        let mut last_file_id: Option<String> = None;
+        for (idx, chunk) in bytes.chunks(ASYNCFILE_CHUNK_SIZE).enumerate() {
+            let chunk_id = (idx + 1) as i64;
+            let params = asyncfile_upload_params(
+                &file_name,
+                total_size,
+                total_chunk,
+                &client.ctx().imei,
+                thread_id,
+                is_group,
+                client_id,
+                chunk_id,
+            );
+            let encrypted = client
+                .encode_aes(&params.to_string())
+                .ok_or_else(|| "Không mã hóa được thông tin upload file.".to_string())?;
+            let url = asyncfile_upload_url(&file_base, is_group, &encrypted);
+            let form = reqwest::multipart::Form::new().part(
+                "chunkContent",
+                reqwest::multipart::Part::bytes(chunk.to_vec())
+                    .file_name(file_name.clone())
+                    .mime_str("application/octet-stream")
+                    .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new())),
+            );
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                http.client
+                    .post(&url)
+                    .headers(headers.clone())
+                    .multipart(form)
+                    .send(),
+            )
+            .await
+            .map_err(|_| format!("Upload chunk {chunk_id} quá 30 giây"))?
+            .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("Upload failed with status {}", resp.status()));
+            }
+            let body = resp.bytes().await.map_err(|e| e.to_string())?;
+            let data = sticker_upload_response_value(&body, &client.ctx().secret_key)?;
+            // fileId "-1" = chunk server đã nhận từ lần POST trước
+            // (không mang id thật) — giữ id thật đã thấy ở chunk trước.
+            if let Some(fid) = data
+                .get("fileId")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .filter(|s| !s.is_empty() && s != "-1")
+            {
+                last_file_id = Some(fid);
+            }
+            last_data = Some(data);
+        }
+        let file_id = last_file_id
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Upload xong nhưng server không trả fileId.".to_string())?;
+
+        // Chờ event WS `file_done` cho file này: dispatcher của
+        // upstream stash event khi chưa có callback đăng ký (xem
+        // `ws/mod.rs::dispatch_file_done_callback`), nên poll stash
+        // là đủ — không cần đăng ký callback. Event có thể đã về
+        // trước khi vòng poll bắt đầu (stash giữ 300s). Hết 120s
+        // (như upstream) mà không có thì rơi về `fileUrl` của chunk
+        // response; cả hai đều rỗng thì lỗi to thay vì gửi URL rỗng.
+        let stash = client.ctx().file_done_stash.clone();
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(FILE_DONE_WAIT_SECS);
+        let mut ws_data: Option<Value> = None;
+        loop {
+            if let Some(d) = stash.take(&file_id) {
+                ws_data = Some(d);
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let raw_url = last_data.as_ref().and_then(|d| {
+            d.get("fileUrl")
+                .or_else(|| d.get("file_url"))
+                .and_then(|v| v.as_str())
+        });
+        let file_url = resolve_asyncfile_url(ws_data.as_ref(), raw_url)?;
+        // fileId từ event WS thắng (đúng upstream `resolve_file_url`).
+        let resolved_file_id = ws_data
+            .as_ref()
+            .and_then(|d| d.get("fileId").or_else(|| d.get("file_id")))
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or(file_id);
+        let client_file_id = last_data
+            .as_ref()
+            .and_then(|d| d.get("clientFileId"))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
+            .unwrap_or(client_id);
+
+        // Gửi tin file: đúng shape TS `handleAttachment` nhánh
+        // video/others (`/api/group|message/asyncfile/msg`, params
+        // mã hóa AES, `nretry=0`) — xem `asyncfile_msg_params`.
+        let params = asyncfile_msg_params(
+            &resolved_file_id,
+            &checksum,
+            total_size,
+            &file_name,
+            client_file_id,
+            &file_url,
+            thread_id,
+            is_group,
+        );
+        let path = if is_group {
+            "/api/group/asyncfile/msg"
+        } else {
+            "/api/message/asyncfile/msg"
+        };
+        let base_url = client.service_url("file", path).map_err(|e| e.to_string())?;
+        let url = client
+            .make_url(&base_url, &[("nretry", "0".to_string())], true)
+            .map_err(|e| e.to_string())?;
+        let response: Value = client
+            .post_encrypted(&url, &params)
+            .await
+            .map_err(|e| e.to_string())?;
+        let msg_id = extract_asyncfile_msg_id(&response)
+            .ok_or_else(|| "Thiếu msg_id trong response gửi file.".to_string())?;
+        let file_kb = total_size / 1024;
+        println!(
+            "[send-fileorig] ms={} file_kb={file_kb} is_group={is_group} thread={thread_id}",
+            send_started.elapsed().as_millis()
+        );
+        Ok((msg_id, client_file_id))
     }
 
     /// Gửi 1 file GIF ĐỘNG qua endpoint GIF riêng của Zalo
@@ -3171,12 +3546,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pick_sticker_cdn_url(&v).as_deref(), Some("https://n"));
-        // data không có thì xuống root; data.url sau thumbUrl.
+        // `url` trong data thuộc nhóm gốc (trước normalUrl — xem doc
+        // hàm); vòng data chạy trước vòng root nên data.url thắng
+        // cả root.thumbUrl.
         let v2: Value = serde_json::from_str(
             r#"{"data": {"url": "https://du"}, "thumbUrl": "https://rt"}"#,
         )
         .unwrap();
         assert_eq!(pick_sticker_cdn_url(&v2).as_deref(), Some("https://du"));
+        // `url` (URL gốc trực tiếp) thắng normalUrl/hdUrl.
+        let vu: Value = serde_json::from_str(
+            r#"{"data": {"url": "https://u", "normalUrl": "https://n", "hdUrl": "https://h"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pick_sticker_cdn_url(&vu).as_deref(), Some("https://u"));
         let v3: Value = serde_json::from_str(r#"{"hdUrl": "https://rh"}"#).unwrap();
         assert_eq!(pick_sticker_cdn_url(&v3).as_deref(), Some("https://rh"));
         // Không có gì -> None (caller báo lỗi như JS).
@@ -3249,6 +3632,129 @@ mod tests {
         assert_eq!(pick_sticker_cdn_url(&v3).as_deref(), Some("https://f"));
     }
 
+    // Đường file gốc (`send_file_original`): params đúng protocol
+    // (TS zca-js `uploadAttachment` + `handleAttachment` nhánh
+    // video/others). Chỉ test phần thuần; phần mạng chỉ chạy live.
+    #[test]
+    fn asyncfile_upload_params_group_vs_private() {
+        let p = asyncfile_upload_params("menu-1.jpg", 300_000, 1, "imei-1", "g1", true, 111, 1);
+        assert_eq!(p["totalChunk"], 1);
+        assert_eq!(p["fileName"], "menu-1.jpg");
+        assert_eq!(p["clientId"], 111);
+        assert_eq!(p["totalSize"], 300_000);
+        assert_eq!(p["imei"], "imei-1");
+        assert_eq!(p["isE2EE"], 0);
+        assert_eq!(p["jxl"], 0);
+        assert_eq!(p["chunkId"], 1);
+        assert_eq!(p["grid"], "g1");
+        assert!(p.get("toid").is_none());
+        // File 2.5 chunk -> 3 chunk, chunkId theo từng chunk.
+        let p2 = asyncfile_upload_params("a.jpg", 2_500_000, 3, "i", "u1", false, 222, 3);
+        assert_eq!(p2["totalChunk"], 3);
+        assert_eq!(p2["chunkId"], 3);
+        assert_eq!(p2["toid"], "u1");
+        assert!(p2.get("grid").is_none());
+    }
+
+    #[test]
+    fn asyncfile_upload_url_group_vs_private() {
+        assert_eq!(
+            asyncfile_upload_url("https://f/api", true, "E"),
+            "https://f/api/group/asyncfile/upload?type=11&params=E"
+        );
+        assert_eq!(
+            asyncfile_upload_url("https://f/api/", false, "E"),
+            "https://f/api/message/asyncfile/upload?type=2&params=E"
+        );
+    }
+
+    #[test]
+    fn asyncfile_chunk_count_ceil_min_1() {
+        assert_eq!(asyncfile_chunk_count(0, ASYNCFILE_CHUNK_SIZE), 1);
+        assert_eq!(asyncfile_chunk_count(1, ASYNCFILE_CHUNK_SIZE), 1);
+        assert_eq!(asyncfile_chunk_count(1_048_576, ASYNCFILE_CHUNK_SIZE), 1);
+        assert_eq!(asyncfile_chunk_count(1_048_577, ASYNCFILE_CHUNK_SIZE), 2);
+        assert_eq!(asyncfile_chunk_count(300_000, ASYNCFILE_CHUNK_SIZE), 1);
+    }
+
+    #[test]
+    fn asyncfile_msg_params_dung_shape_ts() {
+        // Đúng từng field TS nhánh video/others, kể cả chính tả lỗi
+        // `extention` và `checksumSha` rỗng.
+        let p = asyncfile_msg_params(
+            "fid-9",
+            "900150983cd24fb0d6963f7d28e17f72",
+            300_000,
+            "menu-1.JPG",
+            777,
+            "https://cdn/f/menu-1.jpg",
+            "g1",
+            true,
+        );
+        assert_eq!(p["fileId"], "fid-9");
+        assert_eq!(p["checksum"], "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(p["checksumSha"], "");
+        assert_eq!(p["extention"], "jpg"); // Đuôi viết hoa -> thường.
+        assert_eq!(p["totalSize"], 300_000);
+        assert_eq!(p["fileName"], "menu-1.JPG");
+        assert_eq!(p["clientId"], 777);
+        assert_eq!(p["fType"], 1);
+        assert_eq!(p["fileCount"], 0);
+        assert_eq!(p["fdata"], "{}");
+        assert_eq!(p["fileUrl"], "https://cdn/f/menu-1.jpg");
+        assert_eq!(p["zsource"], -1);
+        assert_eq!(p["ttl"], 0);
+        assert_eq!(p["grid"], "g1");
+        assert!(p.get("toid").is_none());
+        // Riêng -> toid; file không đuôi -> extention rỗng.
+        let p2 = asyncfile_msg_params("f", "c", 10, "card", 1, "https://u", "u1", false);
+        assert_eq!(p2["toid"], "u1");
+        assert_eq!(p2["extention"], "");
+    }
+
+    #[test]
+    fn resolve_asyncfile_url_uu_tien_ws_event() {
+        let ws = serde_json::json!({"fileUrl": "https://ws/f.jpg", "fileId": "9"});
+        assert_eq!(
+            resolve_asyncfile_url(Some(&ws), Some("https://chunk/f.jpg")).unwrap(),
+            "https://ws/f.jpg"
+        );
+        // Không có event -> fileUrl của chunk response.
+        assert_eq!(
+            resolve_asyncfile_url(None, Some("https://chunk/f.jpg")).unwrap(),
+            "https://chunk/f.jpg"
+        );
+        // Cả hai rỗng -> lỗi to, không gửi URL rỗng.
+        assert!(resolve_asyncfile_url(None, Some("")).is_err());
+        assert!(resolve_asyncfile_url(None, None).is_err());
+    }
+
+    #[test]
+    fn extract_asyncfile_msg_id_chap_chuoi_va_so() {
+        assert_eq!(
+            extract_asyncfile_msg_id(&serde_json::json!({"msgId": "9"})).unwrap(),
+            9
+        );
+        assert_eq!(
+            extract_asyncfile_msg_id(&serde_json::json!({"msg_id": 42})).unwrap(),
+            42
+        );
+        assert!(extract_asyncfile_msg_id(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn md5_hex_khop_vector_chuan() {
+        // md5("abc") — cùng vector upstream dùng trong test checksum.
+        assert_eq!(
+            zalo_rs::crypto::md5_hex(b"abc"),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(
+            zalo_rs::crypto::md5_hex(b""),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+    }
+
     // send_custom_sticker_url: params JSON đúng JS.
     #[test]
     fn custom_sticker_params_group_vs_private() {
@@ -3282,6 +3788,11 @@ mod tests {
         let props: Value =
             serde_json::from_str(p["properties"].as_str().unwrap()).unwrap();
         assert_eq!(props["type"], 3);
+        // `is_original` GIỮ 0 — đã kiểm chứng không phải cờ chất
+        // lượng (không có trong zca-js/Zalo-RS; xem doc
+        // `custom_sticker_params`): khóa lại để worker sau khỏi
+        // "sửa" mù thành 1.
+        assert_eq!(props["is_original"], 0);
         assert!(props["ext"].as_str().unwrap().contains("@NGH_STICKER"));
         // Chat riêng -> toId, không có grid/visibility/refMessage.
         let (p2, _) = custom_sticker_params(
@@ -3488,5 +3999,44 @@ mod tests {
             let c = ZaloBot::random_chat_color();
             assert!(EXPECTED.contains(&c), "màu {c} ngoài bảng");
         }
+    }
+
+    // Hồi quy lỗi live 2026-12-03 15:28 (text ngoài chat chưa bao giờ
+    // thấy màu random): `styled_text_properties` sinh ra cho MỌI tin
+    // phải là 1 trong 7 màu đậm trong bảng (đủ tương phản trên nền
+    // trắng) — không chỉ 1 mẫu cố định. Kiểm tra qua chuỗi properties
+    // thật (parse `st` = "c_hex"), 200 lần gửi.
+    #[test]
+    fn styled_text_properties_mau_nam_trong_bang_7_mau_dam() {
+        const EXPECTED: [&str; 7] = [
+            "1a56db", "b91c1c", "047857", "6d28d9", "b45309", "0e7490", "be185d",
+        ];
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let v = ZaloBot::styled_text_properties("@Tên\nJOHNTRAN\nNội dung test 🎵");
+            let s = v.as_str().expect("textProperties là chuỗi JSON");
+            let parsed: Value = serde_json::from_str(s).expect("chuỗi JSON hợp lệ");
+            let st = parsed["styles"][0]["st"]
+                .as_str()
+                .expect("st là chuỗi c_hex");
+            let hex = st.strip_prefix("c_").expect("st dạng c_hex");
+            assert!(
+                EXPECTED.contains(&hex),
+                "màu styled {hex} ngoài bảng 7 màu đậm"
+            );
+            // Đủ đậm để đọc trên nền chat trắng (độ sáng tương đối < 128).
+            let (r, g, b) = (
+                u32::from_str_radix(&hex[0..2], 16).unwrap(),
+                u32::from_str_radix(&hex[2..4], 16).unwrap(),
+                u32::from_str_radix(&hex[4..6], 16).unwrap(),
+            );
+            let lum = (r * 299 + g * 587 + b * 114) / 1000;
+            assert!(lum < 128, "màu {hex} quá sáng cho nền trắng (lum {lum})");
+            seen.insert(hex.to_string());
+        }
+        assert!(
+            seen.len() >= 2,
+            "200 lần sinh properties phải thấy >= 2 màu khác nhau, got {seen:?}"
+        );
     }
 }
