@@ -3,7 +3,7 @@
 Bot chat Zalo; runtime, listener, router và command handlers chạy bằng Rust, không cần Node.js.
 Người dùng nhắn lệnh trong nhóm Zalo; listener dùng hàng đợi có giới hạn và ACK sớm cho lệnh còn xử lý.
 
-- **74 lệnh** được đăng ký trong `COMMAND_REGISTRY`; gõ `/menu` trong nhóm để xem.
+- **76 lệnh** được đăng ký trong `COMMAND_REGISTRY`; gõ `/menu` trong nhóm để xem.
 - **Phiên bản bot: 1.0.0.** Tiền tố lệnh mặc định là `/`.
 - **Mục tiêu tốc độ:** lệnh nhẹ hướng đến phản hồi đầu tiên dưới 1 giây. Lệnh tải media, gọi AI hoặc chờ Zalo có thể mất lâu hơn; bot gửi ACK sớm khi handler chưa hoàn tất.
 
@@ -49,11 +49,11 @@ Zalo gửi tin nhắn đến → Bot nhận tin → Hiểu lệnh → Chạy l�
 Quyền có 3 mức: `0` là mọi người, `1` là hỗ trợ bot, `2` là quản trị bot.
 Đổi quyền trong `config.toml` (`admin_bot`, `support_bot`).
 
-## 74 lệnh theo nhóm
+## 76 lệnh theo nhóm
 
 | Nhóm trong registry | Số lệnh | Lệnh |
 |---|---:|---|
-| Hệ thống | 14 | `adc`, `admin`, `bot`, `events`, `jobs`, `add`, `reloadconfig`, `restart`, `spam`, `spamsticker`, `stats`, `style`, `theme`, `update` |
+| Hệ thống | 16 | `adc`, `admin`, `bot`, `events`, `jobs`, `add`, `prefix`, `reloadconfig`, `restart`, `setprefix`, `spam`, `spamsticker`, `stats`, `style`, `theme`, `update` |
 | Nhóm | 3 | `adduser`, `autokick`, `delmsg` |
 | Tiện ích | 16 | `afk`, `autodown`, `autosend`, `card`, `get`, `getavt`, `getlink`, `getvd`, `getvoice`, `id`, `infofb`, `menu`, `mybank`, `stk`, `tiktok`, `topchat` |
 | Anti | 23 | `anti` + 22 công tắc (`antilink`, `antispam`, `antirecall`...) |
@@ -72,7 +72,7 @@ Danh sách trên được lấy từ 74 mục trong `crates/commands/src/admin.r
 
 ### Vài lệnh hay dùng
 
-- `/menu` — xem đủ 73 lệnh dạng ảnh.
+- `/menu` — xem đủ 75 lệnh dạng ảnh.
 - `/scl Sơn Tùng` — tìm nhạc, trả số để chọn bài.
 - `/theme 1` — đổi ảnh nền cho các thẻ ảnh của bot (có 3 ảnh, gõ
   `1`, `2`, `3`, `random`, `next` hoặc `reset`).
@@ -91,7 +91,7 @@ Một workspace Cargo duy nhất. Mỗi phần là một crate riêng:
 | `apps/john-tran-supervisor/` | Người trông bot: bot tắt thì chạy lại; `/update` thì lấy code mới rồi chạy lại. |
 | `crates/zalo/` | Nói chuyện với Zalo: gửi tin, gửi ảnh, xóa tin, kick người. |
 | `crates/router/` | Hiểu lệnh: tách tên lệnh, kiểm tra quyền, chống spam. |
-| `crates/commands/` | 74 lệnh đã đăng ký; logic được dispatch qua các handler Rust. |
+| `crates/commands/` | 76 lệnh đã đăng ký; logic được dispatch qua các handler Rust. |
 | `crates/config/` | Đọc file `config.toml` và biến môi trường. |
 | `crates/store/` | Lưu dữ liệu: file JSON trên máy, hoặc Supabase nếu có cấu hình. |
 | `crates/cache/` | Nhớ tin nhắn vừa qua (để `/delmsg` và chống thu hồi tìm lại được). |
@@ -172,7 +172,7 @@ rồi khởi động lại bot.
 ## Trạng thái kỹ thuật
 
 - `Cargo.toml` khai báo **14 workspace members**: 2 ứng dụng và 12 crate.
-- Registry hiện có **74 lệnh**. Mười lệnh từng được chạy bằng binary riêng
+- Registry hiện có **76 lệnh**. Mười lệnh từng được chạy bằng binary riêng
   (`tiktok`, `infofb`, `getavt`, `getvd`, `getvoice`, `vdgirl`,
   `girl`, `hon`, `adc`, `getlink`) đều đã được nối trực tiếp vào
   handler Rust. Router không còn bộ dispatch spawn binary cho từng lệnh;

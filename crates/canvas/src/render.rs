@@ -2440,6 +2440,8 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "command", desc: "Quản lý lệnh theo cấu trúc menu mới", role: 2 },
             MenuCmd { name: "events", desc: "Bật/tắt sự kiện tự động", role: 2 },
             MenuCmd { name: "jobs", desc: "Theo dõi queue và worker", role: 1 },
+            MenuCmd { name: "prefix", desc: "Xem dấu lệnh (prefix) hiện tại của nhóm", role: 0 },
+            MenuCmd { name: "setprefix", desc: "Đổi dấu lệnh (prefix) của nhóm (chỉ admin bot)", role: 2 },
             MenuCmd { name: "stats", desc: "Thống kê hoạt động bot và cache", role: 0 },
             MenuCmd { name: "status", desc: "Bảng trạng thái bot và thiết bị", role: 0 },
             MenuCmd { name: "style", desc: "Chọn mẫu hiển thị menu và mẫu thông báo theo nhóm", role: 2 },
@@ -9687,10 +9689,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_cmds_for_khop_registry_73_lenh() {
-        // Bảng chip/badge phải khớp registry thật (74 lệnh trừ "menu" = 73):
+    fn menu_cmds_for_khop_registry_75_lenh() {
+        // Bảng chip/badge phải khớp registry thật (76 lệnh trừ "menu" = 75):
         // UTILITY 8 (có /mybank), GAME 5 (có /tt),
-        // BOT 8 (có /style), TOOLS 5, HIDDEN 8 (có ask/gif/meme/pin),
+        // BOT 10 (có /style + /prefix + /setprefix), TOOLS 5, HIDDEN 8 (có ask/gif/meme/pin),
         // ADMIN 8 (không có "menu" ảo).
         // Đổi registry thì sửa cả bảng này (xem menu_cmds_for).
         let slugs = [
@@ -9702,7 +9704,7 @@ mod tests {
             ("anti", 24),
             ("manager", 3),
             ("admin", 8),
-            ("bot", 8),
+            ("bot", 10),
             ("hidden", 8),
         ];
         let mut total = 0usize;
@@ -9720,7 +9722,7 @@ mod tests {
             dedup.dedup();
             assert_eq!(names.len(), dedup.len(), "nhóm {slug} trùng tên");
         }
-        assert_eq!(total, 73);
+        assert_eq!(total, 75);
         assert_eq!(menu_cmds_for("test").len(), 0);
         let has = |slug: &str, name: &str| {
             menu_cmds_for(slug).iter().any(|c| c.name == name)

@@ -1373,7 +1373,7 @@ fn settings_changing_command(text: &str, prefix: &str) -> bool {
     let name = rest.split_whitespace().next().unwrap_or("").to_lowercase();
     if matches!(
         name.as_str(),
-        "bot" | "anti" | "autokick" | "kick" | "tucam"
+        "bot" | "anti" | "autokick" | "kick" | "tucam" | "setprefix"
     ) {
         return true;
     }

@@ -616,7 +616,8 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
-        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get" => 2,
+        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get"
+        | "setprefix" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -1251,7 +1252,20 @@ impl Router {
         }
         let rest = text[thread_prefix.len()..].trim().to_string();
         if rest.is_empty() {
-            return Reply::None;
+            // Tin chỉ có mỗi dấu lệnh (vd `/`): trả ảnh stk khung của
+            // chủ nhân bot + hướng dẫn dùng bot (user chốt 18:53–18:55).
+            // Nhóm OFF thì im lặng hoàn toàn — chỉ chữ `prefix` trần
+            // (không dấu) mới lọt khi OFF, xem handle_plain_message_inner.
+            if is_group
+                && !commands::admin::is_group_bot_enabled(
+                    thread_data.as_ref().and_then(|d| d.bot_enabled),
+                )
+            {
+                return Reply::None;
+            }
+            return self
+                .handle_bare_prefix(thread_id, is_group, uid_from, &thread_prefix, &cfg)
+                .await;
         }
         let mut parts = rest.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_lowercase();
@@ -1467,6 +1481,16 @@ impl Router {
                     }
                     other => other,
                 }
+            }
+            // /prefix — báo dấu lệnh hiện tại của nhóm (thẻ Canvas).
+            // Cùng reply với tin nhắn trần chữ `prefix` (không dấu).
+            "prefix" => self.prefix_info_reply(&thread_prefix).await,
+            // /setprefix <ký tự> — đổi dấu lệnh của NHÓM, chỉ admin
+            // bot (role 2 như các công tắc on/off). Prefix lưu theo
+            // nhóm trong ThreadData (`prefix`), mặc định `/`.
+            "setprefix" => {
+                self.handle_setprefix(thread_id, uid_from, &args, &thread_prefix, &cfg)
+                    .await
             }
             "id" => {
                 let (sender_name, _, _) = self.requester_profile(uid_from).await;
@@ -3659,6 +3683,20 @@ impl Router {
             slow_group,
             commands::syscmds::log_snippet(text),
         );
+        // Tin chỉ có đúng chữ `prefix` (không phân biệt hoa/thường,
+        // KHÔNG cần dấu prefix): báo prefix hiện tại của nhóm. Đây là
+        // lệnh "khám phá" cho người không biết prefix là gì nên PHẢI
+        // lọt cả khi nhóm đang OFF (nhóm OFF mà không biết prefix thì
+        // không ai bật lại được) — đặt TRƯỚC chốt bật/tắt bên dưới.
+        // Chỉ khớp khi tin trim xong đúng 1 từ `prefix`.
+        if text.trim().eq_ignore_ascii_case("prefix") {
+            let data = self.thread_store.get_data(thread_id).await.ok();
+            let prefix = match data.and_then(|d| d.prefix).filter(|p| !p.is_empty()) {
+                Some(p) => p,
+                None => self.effective_config().await.prefix.clone(),
+            };
+            return self.prefix_info_reply(&prefix).await;
+        }
         // Chốt bật/tắt bot (JS: nhóm mặc định TẮT): nhóm chưa bật thì tin
         // thường không chạy điều hướng nhạc / nước đi game — im lặng.
         // (JSON store cache cả file trong RAM nên get_data ở đây rẻ sau
@@ -5208,6 +5246,214 @@ impl Router {
             .to_string();
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
         Ok((bytes, content_type))
+    }
+
+    /// Thẻ Canvas báo prefix hiện tại của nhóm — dùng chung cho
+    /// `/prefix` và tin nhắn trần chữ `prefix` (không cần dấu, không
+    /// phân biệt hoa/thường). KHÁC HẲN reply nhắn-chỉ-prefix (ảnh stk
+    /// khung của chủ nhân + hướng dẫn) để 2 trigger phân biệt được:
+    /// đây chỉ báo prefix, không kèm ảnh stk, không kèm hướng dẫn dài.
+    async fn prefix_info_reply(&self, prefix: &str) -> Reply {
+        let mut spec = commands::newcmds::media_card_spec(
+            "PREFIX NHÓM",
+            &format!("Prefix hiện tại của nhóm này là `{prefix}`"),
+            None,
+            "JOHNTRAN",
+            &format!("Gõ {prefix}menu để xem lệnh · Đổi prefix: {prefix}setprefix <ký tự> (admin)"),
+        );
+        // Huy hiệu giữa thẻ = chính dấu lệnh (mặc định "AFK" của
+        // media-card không hợp ở đây).
+        spec["emblem"] = serde_json::json!(prefix);
+        render_card_with_caption(
+            &spec,
+            format!("Prefix hiện tại là `{prefix}`"),
+            format!("Prefix hiện tại là `{prefix}`"),
+        )
+        .await
+    }
+
+    /// `/setprefix <ký tự mới>` — đổi dấu lệnh của NHÓM, chỉ admin
+    /// bot (role 2 như các công tắc on/off). Người thường → ROLE_DENIED.
+    /// Validate: đúng 1 ký tự, không phải chữ/số/khoảng trắng/ký tự
+    /// điều khiển; sai → báo cú pháp + prefix hiện tại. Trần không args
+    /// → báo cú pháp + prefix hiện tại. Đổi xong xác nhận bằng thẻ
+    /// Canvas kèm ví dụ dùng prefix MỚI. Lưu vào ThreadData.prefix
+    /// (per-group, JsonStore); listen.rs xóa SettingsCache ngay sau
+    /// lệnh (xem `settings_changing_command`).
+    async fn handle_setprefix(
+        &self,
+        thread_id: &str,
+        uid_from: &str,
+        args: &[String],
+        current_prefix: &str,
+        cfg: &Config,
+    ) -> Reply {
+        if !Self::is_admin(cfg, uid_from) {
+            return Reply::Text(ROLE_DENIED.to_string());
+        }
+        let usage = format!(
+            "Dùng: {current_prefix}setprefix <ký tự>\nPrefix hiện tại là `{current_prefix}`"
+        );
+        let Some(arg) = args.first() else {
+            return Reply::Text(usage);
+        };
+        if args.len() > 1 {
+            return Reply::Text(format!("{usage}\n⚠️ Chỉ nhập đúng 1 ký tự."));
+        }
+        let mut chars = arg.chars();
+        let valid = match (chars.next(), chars.next()) {
+            (Some(c), None) => !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control(),
+            _ => false,
+        };
+        if !valid {
+            return Reply::Text(format!(
+                "{usage}\n⚠️ Prefix phải là đúng 1 ký tự, không phải chữ, số hay khoảng trắng (vd: `!`, `#`, `$`)."
+            ));
+        }
+        let new_prefix = arg.clone();
+        let mut data = self
+            .thread_store
+            .get_data(thread_id)
+            .await
+            .unwrap_or_default();
+        data.prefix = Some(new_prefix.clone());
+        if self.thread_store.set_data(thread_id, &data).await.is_err() {
+            return Reply::Text(
+                "❌ Không lưu được prefix mới (lỗi ghi store). Thử lại sau.".to_string(),
+            );
+        }
+        let mut spec = commands::newcmds::media_card_spec(
+            "ĐÃ ĐỔI PREFIX",
+            &format!("Prefix mới của nhóm là `{new_prefix}`"),
+            None,
+            "JOHNTRAN",
+            &format!("Gõ {new_prefix}menu để xem lệnh · Prefix cũ `{current_prefix}` không còn dùng được"),
+        );
+        spec["emblem"] = serde_json::json!(new_prefix);
+        render_card_with_caption(
+            &spec,
+            format!("Đã đổi prefix thành `{new_prefix}` — gõ `{new_prefix}menu` để xem lệnh."),
+            format!("Đã đổi prefix thành `{new_prefix}` — gõ `{new_prefix}menu` để xem lệnh."),
+        )
+        .await
+    }
+
+    /// Tin chỉ có mỗi dấu lệnh hiện tại của nhóm (vd `/`, `!` sau khi
+    /// admin đổi bằng /setprefix — KHÔNG hardcode `/`): trả ẢNH stk
+    /// khung của CHỦ NHÂN bot (avatar tài khoản bot đăng nhập, lấy từ
+    /// session qua `bot.uid`, không hardcode uid) ghép 1 KHUNG NGẪU
+    /// NHIÊN (pick id thật qua `stk_random_frame_id()` như /stk random,
+    /// đi qua pipeline composite/finish_stk chung
+    /// `compose_sticker_with_transform`, tôn trọng random màu của nhóm)
+    /// + HƯỚNG DẪN sử dụng làm caption. Một tin duy nhất: ảnh đính kèm
+    /// + caption hướng dẫn (tag + JOHNTRAN do listen.rs gắn).
+    /// Avatar bot không lấy được → trả thẻ hướng dẫn (không ảnh) thay
+    /// vì im lặng; ghép/upload lỗi → báo text rõ ràng.
+    async fn handle_bare_prefix(
+        &self,
+        thread_id: &str,
+        _is_group: bool,
+        _uid_from: &str,
+        prefix: &str,
+        _cfg: &Config,
+    ) -> Reply {
+        let guide = format!(
+            "Đây là dấu lệnh của nhóm: `{prefix}`\n👉 Gõ `{prefix}menu` để xem toàn bộ lệnh\n👉 Gõ `prefix` để xem lại dấu lệnh này\n👉 Đổi dấu lệnh: `{prefix}setprefix <ký tự mới>` (chỉ admin)"
+        );
+        let Some(bot) = self.bot.lock().await.clone() else {
+            return self.prefix_guide_card(prefix, &guide).await;
+        };
+        let bot_uid = bot.uid.clone();
+        let (_bot_name, avatar_url, _) = self.requester_profile(&bot_uid).await;
+        if avatar_url.trim().is_empty() {
+            return self.prefix_guide_card(prefix, &guide).await;
+        }
+        let decoration_id = commands::autocmds::stk_random_frame_id();
+        let Some(decor) = commands::autocmds::stk_decoration(decoration_id) else {
+            return self.prefix_guide_card(prefix, &guide).await;
+        };
+        let Some(frame_url) = commands::autocmds::stk_frame_url(decoration_id) else {
+            return self.prefix_guide_card(prefix, &guide).await;
+        };
+        let source_bytes = match self
+            .download_avatar_bytes(&bot, &bot_uid, avatar_url.trim())
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => return Reply::Text(format!("⚠️ Không tải được avatar chủ nhân: {e}\n{guide}")),
+        };
+        let decor_dir = decor_cache_dir();
+        let decor_file = decor.file.to_string();
+        let frame_bytes = match fetch_decor_frame_bytes(
+            &self.http,
+            &decor_dir,
+            &decor_file,
+            &frame_url,
+            decoration_id,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => return Reply::Text(format!("❌ {e}\n{guide}")),
+        };
+        let recolor = self.stk_random_mau_enabled(thread_id).await;
+        let hue_shift = if recolor {
+            Some(media::sticker_composite::random_recolor_shift_degrees())
+        } else {
+            None
+        };
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let source_path =
+            std::env::temp_dir().join(format!("prefix-src-{decoration_id}-{ts}.bin"));
+        if let Err(e) = std::fs::write(&source_path, &source_bytes) {
+            return Reply::Text(format!("❌ Ghi file ảnh gốc lỗi: {e}\n{guide}"));
+        }
+        schedule_cleanup(source_path.clone());
+        let composited = match tokio::task::spawn_blocking(move || {
+            media::sticker_composite::compose_sticker_with_transform(
+                &source_bytes,
+                &frame_bytes,
+                decoration_id,
+                Some(&source_path),
+                hue_shift,
+                None,
+            )
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                return Reply::Text(format!("❌ Ghép khung #{decoration_id} lỗi: {e}\n{guide}"))
+            }
+            Err(e) => {
+                return Reply::Text(format!("❌ Lỗi xử lý ảnh khung #{decoration_id}: {e}\n{guide}"))
+            }
+        };
+        let path = std::env::temp_dir()
+            .join(format!("prefix-stk-{decoration_id}-{ts}.webp"));
+        if let Err(e) = std::fs::write(&path, &composited.bytes) {
+            return Reply::Text(format!("❌ Ghi file sticker lỗi: {e}\n{guide}"));
+        }
+        schedule_cleanup(path.clone());
+        Reply::Attachment { text: guide, file: path }
+    }
+
+    /// Thẻ hướng dẫn dùng bot (không ảnh stk) — fallback của
+    /// `handle_bare_prefix` khi bot chưa login / không lấy được avatar
+    /// hay khung: vẫn trả đủ nội dung hướng dẫn, không im lặng.
+    async fn prefix_guide_card(&self, prefix: &str, guide: &str) -> Reply {
+        let mut spec = commands::newcmds::media_card_spec(
+            "DẤU LỆNH CỦA NHÓM",
+            &format!("Prefix hiện tại là `{prefix}`"),
+            None,
+            "JOHNTRAN",
+            &format!("Gõ {prefix}menu để xem lệnh"),
+        );
+        spec["emblem"] = serde_json::json!(prefix);
+        render_card_with_caption(&spec, guide.to_string(), guide.to_string()).await
     }
 
     /// Chạy 1 lệnh stk — dùng chung cho đường "/stk" (có prefix) và
@@ -9732,9 +9978,10 @@ fn render_music_page(p: &Pending) -> String {
 /// 10 nhóm menu + số lệnh mỗi nhóm — đếm từ `collect_menu_groups`
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
-/// `c3e94d38^`), SPECIAL 8, BOT 8 (có /style + /add),
+/// `c3e94d38^`), SPECIAL 8, BOT 10 (có /style + /add + /prefix +
+/// /setprefix),
 /// TOOLS 5,
-/// tổng 73 = 74 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// tổng 75 = 76 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -10810,7 +11057,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_73_lenh_dung_thu_tu() {
+    fn menu_groups_du_75_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -10823,7 +11070,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 73);
+        assert_eq!(total, 75);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -10837,12 +11084,12 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 8,
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 10 (có /style + /add + /prefix + /setprefix), SPECIAL 8,
         // UTILITY 8 (có /mybank), TOOLS 5, GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
         assert_eq!(by_slug("tools"), 5);
         assert_eq!(by_slug("admin"), 8);
-        assert_eq!(by_slug("bot"), 8);
+        assert_eq!(by_slug("bot"), 10);
         assert_eq!(by_slug("hidden"), 8);
         assert_eq!(by_slug("public"), 8);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
@@ -11285,6 +11532,177 @@ mod tests {
             &router
                 .handle_command("g1", true, "admin1", "/bot status", &fields)
                 .await
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Text kèm trong Reply (Text / Attachment / Voice...): để test
+    /// prefix khẳng định được nội dung dù render card thành công (ảnh)
+    /// hay fallback text.
+    fn reply_text_of(r: &Reply) -> String {
+        match r {
+            Reply::Text(t)
+            | Reply::TextWithMentions { text: t, .. }
+            | Reply::Attachment { text: t, .. }
+            | Reply::AttachmentWithMentions { text: t, .. }
+            | Reply::AttachmentRecall { text: t, .. }
+            | Reply::AttachmentWithMentionsRecall { text: t, .. }
+            | Reply::StyledText { text: t, .. }
+            | Reply::Voice { text: t, .. } => t.clone(),
+            Reply::Attachments { text: t, .. } => t.clone(),
+            Reply::None => String::new(),
+        }
+    }
+
+    /// /prefix + /setprefix + 2 trigger trần (user chốt 18:49–18:55):
+    /// (a) `prefix`/`Prefix` trần → báo đúng prefix; (b) `/prefix` →
+    /// báo đúng; (c) nhắn chỉ prefix → reply KHÁC (a) — ảnh stk/hướng
+    /// dẫn thay vì chỉ báo prefix; (d) setprefix admin đổi được + lưu
+    /// per-group + lệnh chạy bằng prefix mới; (e) người thường →
+    /// ROLE_DENIED; (f) sai arg → lỗi cú pháp; (g) chưa đặt → mặc
+    /// định `/`; (h) nhóm OFF: `prefix` trần vẫn báo, lệnh thường im.
+    /// Mỗi lượt setprefix dùng uid admin riêng để khỏi dính cooldown 2s.
+    #[tokio::test]
+    async fn prefix_va_setprefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "router-prefix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec![
+            "admin1".to_string(),
+            "admin2".to_string(),
+            "admin3".to_string(),
+            "admin4".to_string(),
+            "admin5".to_string(),
+            "admin6".to_string(),
+        ];
+        let router = Router::new(cfg, store);
+        bat_bot(&router).await;
+        let fields = commands::EventFields::default();
+        let is_none = |r: &Reply| matches!(r, Reply::None);
+        let denied = |r: &Reply| {
+            matches!(r, Reply::Text(t) if t == "🚫 Bạn không có quyền sử dụng lệnh này.")
+        };
+
+        // (g) Chưa đặt → mặc định `/`: /prefix và `prefix` trần đều báo `/`.
+        let r = router
+            .handle_command("g1", true, "u1", "/prefix", &fields)
+            .await;
+        assert!(!is_none(&r));
+        assert!(
+            reply_text_of(&r).contains("Prefix hiện tại là `/`"),
+            "reply /prefix: {}",
+            reply_text_of(&r)
+        );
+        let r = router
+            .handle_plain_message("g1", true, "u1", "prefix", &fields)
+            .await;
+        assert!(reply_text_of(&r).contains("Prefix hiện tại là `/`"));
+        // (a) Không phân biệt hoa/thường; có thêm từ thì KHÔNG phải trigger.
+        let r = router
+            .handle_plain_message("g1", true, "u1", "Prefix", &fields)
+            .await;
+        assert!(reply_text_of(&r).contains("Prefix hiện tại là `/`"));
+        assert!(is_none(
+            &router
+                .handle_plain_message("g1", true, "u1", "prefix foo", &fields)
+                .await
+        ));
+        // (c) Nhắn chỉ prefix `/` → reply KHÁC (a): hướng dẫn + không
+        // chứa câu "Prefix hiện tại là" của (a). Chưa login bot nên về
+        // thẻ hướng dẫn (không ảnh stk) — ảnh stk thật test live Mac.
+        let r = router.handle_command("g1", true, "u1", "/", &fields).await;
+        assert!(!is_none(&r));
+        let t = reply_text_of(&r);
+        assert!(t.contains("dấu lệnh"), "bare prefix: {t}");
+        assert!(t.contains("`/menu`"), "bare prefix: {t}");
+        assert!(!t.contains("Prefix hiện tại là `/`"), "bare prefix: {t}");
+        // (e) Người thường /setprefix → ROLE_DENIED.
+        assert!(denied(
+            &router
+                .handle_command("g1", true, "u1", "/setprefix !", &fields)
+                .await
+        ));
+        // (f) Sai arg: trần, nhiều arg, 2 ký tự, chữ, số → lỗi cú pháp.
+        for (uid, text) in [
+            ("admin1", "/setprefix"),
+            ("admin2", "/setprefix ! #"),
+            ("admin3", "/setprefix !!"),
+            ("admin4", "/setprefix a"),
+            ("admin5", "/setprefix 5"),
+        ] {
+            let r = router.handle_command("g1", true, uid, text, &fields).await;
+            assert!(
+                reply_text_of(&r).contains("Dùng: /setprefix <ký tự>"),
+                "{text}: {}",
+                reply_text_of(&r)
+            );
+        }
+        // (d) Admin đổi được + lưu per-group: prefix mới `!`.
+        let r = router
+            .handle_command("g1", true, "admin6", "/setprefix !", &fields)
+            .await;
+        assert!(!is_none(&r));
+        assert!(
+            reply_text_of(&r).contains("Đã đổi prefix thành `!`"),
+            "setprefix: {}",
+            reply_text_of(&r)
+        );
+        let back = router
+            .thread_store
+            .get_data("g1")
+            .await
+            .expect("đọc ThreadData");
+        assert_eq!(back.prefix.as_deref(), Some("!"));
+        // Lệnh chạy bằng prefix MỚI: `!prefix` báo `!`, `/prefix` cũ im.
+        let r = router
+            .handle_command("g1", true, "u1", "!prefix", &fields)
+            .await;
+        assert!(reply_text_of(&r).contains("Prefix hiện tại là `!`"));
+        assert!(is_none(
+            &router.handle_command("g1", true, "u1", "/prefix", &fields).await
+        ));
+        // (j) Nhắn chỉ prefix MỚI `!` kích hoạt, nhắn chỉ `/` cũ thì không.
+        let r = router.handle_command("g1", true, "u1", "!", &fields).await;
+        assert!(reply_text_of(&r).contains("dấu lệnh"));
+        assert!(reply_text_of(&r).contains("`!menu`"));
+        assert!(is_none(
+            &router.handle_command("g1", true, "u1", "/", &fields).await
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (h) Nhóm OFF: chữ `prefix` trần vẫn báo prefix, lệnh thường
+    /// vẫn im lặng hoàn toàn (kể cả `/prefix` và nhắn chỉ `/`).
+    #[tokio::test]
+    async fn prefix_tran_van_bao_khi_nhom_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "router-prefix-off-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let router = Router::new(config::Config::default(), store);
+        let fields = commands::EventFields::default();
+        let is_none = |r: &Reply| matches!(r, Reply::None);
+        // Nhóm chưa bật (không có cờ bot_enabled) → OFF.
+        let r = router
+            .handle_plain_message("g1", true, "u1", "prefix", &fields)
+            .await;
+        assert!(reply_text_of(&r).contains("Prefix hiện tại là `/`"));
+        assert!(is_none(
+            &router.handle_command("g1", true, "u1", "/prefix", &fields).await
+        ));
+        assert!(is_none(
+            &router.handle_command("g1", true, "u1", "/", &fields).await
+        ));
+        assert!(is_none(
+            &router.handle_command("g1", true, "u1", "/menu", &fields).await
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
