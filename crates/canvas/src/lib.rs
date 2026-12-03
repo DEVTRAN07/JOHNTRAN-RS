@@ -13,6 +13,7 @@ pub mod avatar_cache;
 pub mod getqr;
 pub mod menu_icons;
 pub mod menu_style;
+pub mod mono_fonts;
 pub mod mybank;
 pub mod mybank_assets;
 pub mod profile_card;

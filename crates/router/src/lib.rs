@@ -81,27 +81,6 @@ pub enum Reply {
         mentions: Vec<SendMention>,
         recall_secs: u64,
     },
-    /// File ảnh kèm caption, gửi kèm TTL native của Zalo (`ttl_ms`,
-    /// MILLISECONDS — upstream `SendMessageOptions.ttl`): Zalo tự
-    /// render đồng hồ đếm ngược + viền nứt trên khung chat ("Tin nhắn
-    /// tự xóa") và tự xóa tin sau `ttl_ms`. /tựhủy dùng variant này;
-    /// listen.rs gửi qua `send_attachment_with_caption_ttl_track` và
-    /// vẫn hẹn `undo_message` cùng số giây làm dự phòng nếu server bỏ
-    /// qua ttl. Tag @người gọi gắn ở listen.rs → thành
-    /// `AttachmentWithMentionsTtl` trước khi gửi.
-    AttachmentTtl {
-        text: String,
-        file: PathBuf,
-        ttl_ms: i64,
-    },
-    /// Như `AttachmentTtl` nhưng đã gắn mentions (listen.rs chuyển từ
-    /// `AttachmentTtl` khi thêm tag @người gọi).
-    AttachmentWithMentionsTtl {
-        text: String,
-        file: PathBuf,
-        mentions: Vec<SendMention>,
-        ttl_ms: i64,
-    },
     /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
     /// (+ upload_voice_url), không gửi như file đính kèm như trước.
     /// `mentions`: mention người gọi do listen.rs gắn (tag G1–G2, quy tắc
@@ -565,14 +544,8 @@ fn resolve_alias(cmd: &str) -> &str {
         "vd" | "getvideo" => "getvd",
         "gvo" | "voice" => "getvoice",
         "gai" => "girl",
-        "giaadmin" => "giảadmin",
         "getdis" => "get",
         "kiss" | "hôn" => "hon",
-        "chữmờ" => "chumo",
-        "mở" => "mo",
-        "đoạtxá" => "doatxa",
-        "kickao" => "kickảo",
-        "giảgiảitán" => "giagiaitan",
         "uid" => "id",
         "fbinfo" | "fb" => "infofb",
         "pinterest" => "pin",
@@ -594,9 +567,6 @@ fn resolve_alias(cmd: &str) -> &str {
         "up" | "capnhat" => "update",
         "vdgai" => "vdgirl",
         "wel" => "welcome",
-        "vẽ" => "ve",
-        "xemtrộm" => "xemtrom",
-        "tựhủy" => "tuhuy",
         _ => cmd,
     }
 }
@@ -623,8 +593,7 @@ fn format_plays_short(plays: i64) -> String {
 /// Cooldown từng lệnh (giây) theo JS `command.config.cooldowns` —
 /// tra từ `plugins/commands/*.js` (bản JS cuối, commit c3e94d38^):
 /// status 8, stats/topchat/lyric/noi/spam/spamsticker/scl 5, card 5,
-/// ask 5 (lệnh mới — gọi API AI, không cho spam), ve 5 (lệnh mới —
-/// gọi API tạo ảnh, không cho spam), jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
+/// ask 5 (lệnh mới — gọi API AI, không cho spam), jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
 /// autosend/cmd/girl/hon/id/reloadconfig/restart/theme/vdgirl/welcome/style
 /// 2, bot + 22 toggle anti 1, getvd/getvoice/infofb/tiktok 10,
 /// update 30, menu/caro/noitu/sam/tlmn/stk 0.
@@ -636,12 +605,11 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
     match cmd {
         "status" => 8,
         "stats" | "topchat" | "lyric" | "noi" | "spam" | "spamsticker" | "scl"
-        | "music" | "nhac" | "card" | "ask" | "ve" => 5,
+        | "music" | "nhac" | "card" | "ask" => 5,
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
-        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get"
-        | "doatxa" | "xemtrom" | "tuhuy" | "chumo" | "mo" | "giảadmin" | "kickảo" | "giagiaitan" => 2,
+        | "welcome" | "style" | "gif" | "pin" | "meme" | "afk" | "mybank" | "add" | "get" => 2,
         "bot" => 1,
         "getvd" | "getvoice" | "infofb" | "tiktok" => 10,
         "update" => 30,
@@ -1158,207 +1126,6 @@ impl Router {
         ))
     }
 
-    /// Chèn dòng huy hiệu "Quản trị viên (GIẢ)" lên đầu text/caption của
-    /// Reply khi người gọi đang mang huy hiệu giả còn hạn trong nhóm
-    /// (lệnh /giảadmin — CHỈ HIỂN THỊ, không phải quyền thật).
-    /// - Chỉ áp dụng trong nhóm (`is_group`); chat riêng không có huy hiệu.
-    /// - Text rỗng thì giữ nguyên (không tạo tin chỉ có huy hiệu).
-    /// - Các mention cũ dời theo độ dài UTF-16 của dòng chèn (như
-    ///   `tag_caller_reply` dời mention khi prepend tag + JOHNTRAN) để
-    ///   span mention không lệch.
-    /// - Reply::None giữ nguyên.
-    /// Gọi ở `handle_command_timed` + `handle_plain_message` (2 điểm thoát
-    /// của router) nên mọi câu trả lời của bot cho người đang mang huy hiệu
-    /// đều hiện dòng này, sau dòng JOHNTRAN mà listen.rs gắn. `ThreadData`
-    /// đọc qua cache 30s nên chi phí ~0 (không thêm lượt API).
-    async fn with_fake_admin_badge(
-        &self,
-        thread_id: &str,
-        is_group: bool,
-        uid_from: &str,
-        reply: Reply,
-    ) -> Reply {
-        if !is_group {
-            return reply;
-        }
-        // Chỉ gắn cho đúng người đang mang huy hiệu còn hạn (không gắn
-        // nhầm cho người khác trong nhóm).
-        let holder = self
-            .thread_store
-            .get_data(thread_id)
-            .await
-            .ok()
-            .and_then(|d| d.fake_admin)
-            .filter(|st| commands::giaadmin::fake_admin_active(st));
-        let Some(st) = holder else {
-            return reply;
-        };
-        if st.uid != uid_from {
-            return reply;
-        }
-        let line = commands::giaadmin::FAKE_ADMIN_BADGE_LINE;
-        let shift = line.encode_utf16().count() as i64 + 1; // + "\n"
-        let prepend = |text: String| -> String {
-            if text.is_empty() {
-                text
-            } else {
-                format!("{line}\n{text}")
-            }
-        };
-        let shift_mentions = |mut mentions: Vec<SendMention>| -> Vec<SendMention> {
-            for m in mentions.iter_mut() {
-                m.pos += shift;
-            }
-            mentions
-        };
-        match reply {
-            Reply::Text(t) => Reply::Text(prepend(t)),
-            Reply::TextWithMentions { text, mentions } => {
-                if text.is_empty() {
-                    Reply::TextWithMentions { text, mentions }
-                } else {
-                    Reply::TextWithMentions {
-                        text: prepend(text),
-                        mentions: shift_mentions(mentions),
-                    }
-                }
-            }
-            Reply::Attachment { text, file } => Reply::Attachment {
-                text: prepend(text),
-                file,
-            },
-            Reply::AttachmentWithMentions {
-                text,
-                file,
-                mentions,
-            } => {
-                if text.is_empty() {
-                    Reply::AttachmentWithMentions {
-                        text,
-                        file,
-                        mentions,
-                    }
-                } else {
-                    Reply::AttachmentWithMentions {
-                        text: prepend(text),
-                        file,
-                        mentions: shift_mentions(mentions),
-                    }
-                }
-            }
-            Reply::Attachments {
-                text,
-                files,
-                mentions,
-            } => {
-                if text.is_empty() {
-                    Reply::Attachments {
-                        text,
-                        files,
-                        mentions,
-                    }
-                } else {
-                    Reply::Attachments {
-                        text: prepend(text),
-                        files,
-                        mentions: shift_mentions(mentions),
-                    }
-                }
-            }
-            Reply::AttachmentRecall {
-                text,
-                file,
-                recall_secs,
-            } => Reply::AttachmentRecall {
-                text: prepend(text),
-                file,
-                recall_secs,
-            },
-            Reply::AttachmentWithMentionsRecall {
-                text,
-                file,
-                mentions,
-                recall_secs,
-            } => {
-                if text.is_empty() {
-                    Reply::AttachmentWithMentionsRecall {
-                        text,
-                        file,
-                        mentions,
-                        recall_secs,
-                    }
-                } else {
-                    Reply::AttachmentWithMentionsRecall {
-                        text: prepend(text),
-                        file,
-                        mentions: shift_mentions(mentions),
-                        recall_secs,
-                    }
-                }
-            }
-            Reply::AttachmentTtl {
-                text,
-                file,
-                ttl_ms,
-            } => Reply::AttachmentTtl {
-                text: prepend(text),
-                file,
-                ttl_ms,
-            },
-            Reply::AttachmentWithMentionsTtl {
-                text,
-                file,
-                mentions,
-                ttl_ms,
-            } => {
-                if text.is_empty() {
-                    Reply::AttachmentWithMentionsTtl {
-                        text,
-                        file,
-                        mentions,
-                        ttl_ms,
-                    }
-                } else {
-                    Reply::AttachmentWithMentionsTtl {
-                        text: prepend(text),
-                        file,
-                        mentions: shift_mentions(mentions),
-                        ttl_ms,
-                    }
-                }
-            }
-            Reply::Voice {
-                text,
-                file,
-                mentions,
-            } => {
-                if text.is_empty() {
-                    Reply::Voice {
-                        text,
-                        file,
-                        mentions,
-                    }
-                } else {
-                    Reply::Voice {
-                        text: prepend(text),
-                        file,
-                        mentions: shift_mentions(mentions),
-                    }
-                }
-            }
-            Reply::StyledText { text, mentions } => {
-                if text.is_empty() {
-                    Reply::StyledText { text, mentions }
-                } else {
-                    Reply::StyledText {
-                        text: prepend(text),
-                        mentions: shift_mentions(mentions),
-                    }
-                }
-            }
-            Reply::None => Reply::None,
-        }
-    }
 
     /// Xử lý tin nhắn đã có prefix. Trả Reply để main gửi đi.
     /// `event_fields` là mentions/quote đã rút sẵn ở listen.rs — router
@@ -1436,10 +1203,7 @@ impl Router {
                 }
             }
         };
-        // Huy hiệu giả: người gọi đang mang thì dòng "👑 Quản trị viên
-        // (GIẢ)" lên đầu mọi câu trả lời của bot cho người đó.
-        self.with_fake_admin_badge(thread_id, is_group, uid_from, reply)
-            .await
+        reply
     }
 
     async fn handle_command_inner(
@@ -2101,261 +1865,6 @@ impl Router {
                 let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
                 render_card_or_fallback(&spec, "Không thể tạo thẻ AFK.".to_string()).await
             }
-            "giagiaitan" => {
-                // /giảgiảitán — GIẢ giải tán nhóm (đùa), role 0: mọi người
-                // dùng được. Thẻ 1 "Nhóm đã được giải tán" (ghi rõ ĐÙA
-                // trong thẻ) trả ngay qua Reply (<1s); thẻ 2 "Đùa thôi,
-                // nhóm vẫn còn đây" hẹn gửi sau 5s bằng tokio::spawn +
-                // sleep rồi gửi trực tiếp (tiền lệ /bot status gửi bảng
-                // QTV sau 2s) — không chặn lệnh khác. KHÔNG gọi bất kỳ
-                // API giải tán/xóa nhóm/xóa thành viên nào: chỉ 2 thẻ
-                // Canvas đùa. Tag + JOHNTRAN của thẻ 1 do listen.rs gắn
-                // (tag_caller_reply); thẻ 2 tự gắn caption
-                // "@Tên\nJOHNTRAN\n..." + mention thật (pos 0).
-                let (name_opt, _, _) = self.requester_profile(uid_from).await;
-                let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                let spec1 = commands::newcmds::giagiaitan_card_spec(&name, "dissolved");
-                if let Some(bot) = bot.clone() {
-                    let spec2 = commands::newcmds::giagiaitan_card_spec(&name, "joke");
-                    let tid = thread_id.to_string();
-                    let uid = uid_from.to_string();
-                    let name2 = name.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                        let file_name = format!(
-                            "card-ggt-{}.jpg",
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_millis())
-                                .unwrap_or(0)
-                        );
-                        match Router::render_jpeg_to_temp(file_name, spec2).await {
-                            Ok(path) => {
-                                schedule_cleanup(path.clone());
-                                let tag = format!("@{name2}");
-                                let caption = format!(
-                                    "{tag}\nJOHNTRAN\nĐùa thôi, nhóm vẫn còn đây 😂"
-                                );
-                                let mention_len = tag.encode_utf16().count() as i64;
-                                if let Err(e) = bot
-                                    .send_attachment_with_caption(
-                                        &tid,
-                                        path.to_str().unwrap_or(""),
-                                        &caption,
-                                        &[SendMention {
-                                            uid,
-                                            pos: 0,
-                                            len: mention_len,
-                                        }],
-                                        is_group,
-                                    )
-                                    .await
-                                {
-                                    eprintln!("[giagiaitan] gửi thẻ đùa thôi lỗi: {e}");
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[giagiaitan] render thẻ đùa thôi lỗi: {e}");
-                            }
-                        }
-                    });
-                }
-                render_card_or_fallback(
-                    &spec1,
-                    "💥 Nhóm đã được giải tán (ĐÙA thôi 😂 — nhóm vẫn còn đây).".to_string(),
-                )
-                .await
-            }
-            "giảadmin" => {
-                // /giảadmin — huy hiệu "Quản trị viên" GIẢ (chỉ hiển thị).
-                // Role 0: mọi người trong nhóm đều dùng được. Chỉ dùng
-                // trong nhóm (chat riêng bot không phản hồi lệnh).
-                // KHÔNG kiểm tra quyền admin thật ở đây — huy hiệu giả
-                // không cấp quyền, và không một check quyền nào đọc
-                // `ThreadData.fake_admin` (xem giaadmin.rs).
-                if !is_group {
-                    return Reply::Text(
-                        "Lệnh này chỉ dùng trong nhóm.".to_string(),
-                    );
-                }
-                // Mục tiêu: mention đầu tiên → tên trong mention (trống
-                // thì tra qua get_user_info); không có mention thì UID số
-                // gõ tay (vd /giảadmin 123456789). "off" / không args thì
-                // không cần mục tiêu.
-                let first_arg = args.first().map(|s| s.as_str()).unwrap_or("");
-                let target: Option<(String, String)> =
-                    if let Some(m) = ctx.mentions.first() {
-                        let name = if m.name.trim().is_empty() {
-                            self.requester_name(&m.uid).await
-                        } else {
-                            m.name.clone()
-                        };
-                        Some((m.uid.clone(), name))
-                    } else if !first_arg.is_empty()
-                        && first_arg.chars().all(|c| c.is_ascii_digit())
-                    {
-                        let uid = first_arg.to_string();
-                        let name = self.requester_name(&uid).await;
-                        Some((uid, name))
-                    } else if first_arg.eq_ignore_ascii_case("off") || first_arg.is_empty() {
-                        None
-                    } else {
-                        return Reply::Text(
-                            "Không tìm thấy người cần gắn — tag @tên hoặc gõ UID số, vd: /giảadmin @Lan"
-                                .to_string(),
-                        );
-                    };
-                let mut data = self
-                    .thread_store
-                    .get_data(thread_id)
-                    .await
-                    .unwrap_or_default();
-                let (spec, caption, changed) = commands::giaadmin::giaadmin_handle(
-                    &mut data,
-                    target.as_ref().map(|(u, n)| (u.as_str(), n.as_str())),
-                    &args,
-                );
-                if changed {
-                    if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
-                        return Reply::Text(format!(
-                            "❌ Không lưu được huy hiệu giả: {e}"
-                        ));
-                    }
-                }
-                // /style: nhóm chọn mẫu 7 "Aurora Flat" → thẻ giả admin
-                // (media-card) vẽ bản phẳng.
-                let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
-                render_card_with_caption(
-                    &spec,
-                    caption,
-                    "Không thể tạo thẻ giả admin.".to_string(),
-                )
-                .await
-            }
-            // /đoạtxá — đoạt xá trong-bot (standalone, KHÔNG gắn /tt).
-            // Role 0: mọi người trong nhóm đã bật bot đều dùng được.
-            // Mục tiêu: /đoạtxá @người (hoặc reply tin người đó).
-            // Mọi kết quả đều ra THẺ CANVAS (spec "doatxa"); tag +
-            // JOHNTRAN do listen.rs gắn thêm. Avatar lấy qua
-            // requester_profile (có cache 15 phút + đường local sẵn).
-            "doatxa" => {
-                let now = commands::doatxa::now_ms();
-                let mut data = self
-                    .thread_store
-                    .get_data(thread_id)
-                    .await
-                    .unwrap_or_default();
-                // Hết giờ tự trả lại: dọn vụ hết hạn ngay khi đọc.
-                let mut changed = commands::doatxa::prune_expired(&mut data, now);
-                // Không có mục tiêu → thẻ trạng thái (đang có vụ) hoặc
-                // thẻ hướng dẫn (chưa có vụ).
-                let target_uid: Option<String> = ctx
-                    .mentions
-                    .first()
-                    .map(|m| m.uid.clone())
-                    .or_else(|| ctx.quoted_uid.clone())
-                    .or_else(|| {
-                        args.first().filter(|a| {
-                            !a.is_empty() && a.chars().all(|c| c.is_ascii_digit())
-                        }).cloned()
-                    });
-                let Some(target_uid) = target_uid else {
-                    if let Some(st) = commands::doatxa::active_state(&data, now) {
-                        let spec = commands::doatxa::status_spec(st, now);
-                        if changed {
-                            let _ = self.thread_store.set_data(thread_id, &data).await;
-                        }
-                        return render_card_or_fallback(
-                            &spec,
-                            "Không thể tạo thẻ đoạt xá.".to_string(),
-                        )
-                        .await;
-                    }
-                    if changed {
-                        let _ = self.thread_store.set_data(thread_id, &data).await;
-                    }
-                    return render_card_or_fallback(
-                        &commands::doatxa::usage_spec(),
-                        "Không thể tạo thẻ đoạt xá.".to_string(),
-                    )
-                    .await;
-                };
-                // Tên + avatar người đoạt (cache) và người bị đoạt.
-                let (name_opt, _, possessor_avatar) =
-                    self.requester_profile(uid_from).await;
-                let possessor_name = name_opt.unwrap_or_else(|| uid_from.to_string());
-                let (victim_name_opt, _, victim_avatar) =
-                    self.requester_profile(&target_uid).await;
-                // Không đọc được hồ sơ → coi như không có trong nhóm.
-                let Some(victim_name) = victim_name_opt else {
-                    let spec = commands::doatxa::reject_spec(
-                        &commands::doatxa::DoatxaReject::NotInGroup,
-                    );
-                    if changed {
-                        let _ = self.thread_store.set_data(thread_id, &data).await;
-                    }
-                    return render_card_or_fallback(
-                        &spec,
-                        "Không tìm thấy người này trong nhóm.".to_string(),
-                    )
-                    .await;
-                };
-                // Kiểm tra tư cách thành viên nhóm khi group info có
-                // danh sách thành viên (mention/reply vốn đã ngầm chứng
-                // minh là thành viên; chỉ chặn khi danh sách có mà thiếu).
-                if !self.is_group_member(thread_id, &target_uid).await {
-                    let spec = commands::doatxa::reject_spec(
-                        &commands::doatxa::DoatxaReject::NotInGroup,
-                    );
-                    if changed {
-                        let _ = self.thread_store.set_data(thread_id, &data).await;
-                    }
-                    return render_card_or_fallback(
-                        &spec,
-                        "Người này không có trong nhóm.".to_string(),
-                    )
-                    .await;
-                }
-                match commands::doatxa::try_possess(
-                    &mut data,
-                    uid_from,
-                    &possessor_name,
-                    &target_uid,
-                    &victim_name,
-                    now,
-                ) {
-                    Ok(state) => {
-                        if let Err(e) = self.thread_store.set_data(thread_id, &data).await {
-                            // Lỗi hạ tầng (như /afk) — không phải từ chối
-                            // lệnh nên giữ text lỗi như tiền lệ.
-                            return Reply::Text(format!(
-                                "❌ Không lưu được trạng thái đoạt xá: {e}"
-                            ));
-                        }
-                        let spec = commands::doatxa::success_spec(
-                            &state,
-                            &possessor_avatar,
-                            &victim_avatar,
-                        );
-                        render_card_or_fallback(
-                            &spec,
-                            "Không thể tạo thẻ đoạt xá.".to_string(),
-                        )
-                        .await
-                    }
-                    Err(reason) => {
-                        if changed {
-                            let _ = self.thread_store.set_data(thread_id, &data).await;
-                        }
-                        let spec = commands::doatxa::reject_spec(&reason);
-                        render_card_or_fallback(
-                            &spec,
-                            "Không thể tạo thẻ đoạt xá.".to_string(),
-                        )
-                        .await
-                    }
-                }
-            }
             "ask" => {
                 // /ask — chat với AI (GPT + Gemini đua song song, bên
                 // nhanh nhất thắng — xem commands::ask). Role 0: mọi
@@ -2376,51 +1885,6 @@ impl Router {
                         .await
                     }
                 }
-            }
-            "ve" => {
-                // /vẽ — vẽ tranh theo mô tả bằng AI (OpenAI Images,
-                // dall-e-3 — xem commands::ve). Role 0: mọi người trong
-                // nhóm đã bật bot đều dùng được. Tạo ảnh thường mất
-                // 10–60s+, vượt COMMAND_TIMEOUT 25s của đường lệnh nên
-                // chạy task nền như pick nhạc (run_scl_pick): kiểm tra
-                // nhanh (thiếu mô tả/thiếu key) trả đồng bộ, còn lại
-                // spawn task riêng rồi trả Reply::None ngay — task tự
-                // gửi thẻ Canvas + câu lỗi qua bot khi xong, kèm tag
-                // người gọi như listen.rs vẫn làm ở đường đồng bộ.
-                // Reaction ⏳ trên tin lệnh lúc chờ, ✅/❌ khi xong
-                // (mẫu /stk). Tên người gọi lấy trước khi spawn
-                // (cache-first, tối đa 800ms khi chưa cache) để task
-                // nền gắn tag được.
-                if let Some(text) = commands::ve::ve_precheck(&cfg.ai, &args) {
-                    return Reply::Text(text);
-                }
-                let Some(bot) = self.bot.lock().await.clone() else {
-                    return Reply::Text("❌ Bot chưa đăng nhập Zalo.".to_string());
-                };
-                let caller_name = self.requester_name(uid_from).await;
-                let http = self.http.clone();
-                let ai = cfg.ai.clone();
-                let thread_id_owned = thread_id.to_string();
-                let uid_owned = uid_from.to_string();
-                let args_owned = args.clone();
-                let msg_id_owned = ctx.msg_id.clone();
-                let cli_msg_id_owned = ctx.cli_msg_id.clone();
-                tokio::spawn(async move {
-                    Self::run_ve(
-                        bot,
-                        http,
-                        ai,
-                        thread_id_owned,
-                        is_group,
-                        uid_owned,
-                        caller_name,
-                        args_owned,
-                        msg_id_owned,
-                        cli_msg_id_owned,
-                    )
-                    .await;
-                });
-                Reply::None
             }
             "mybank" => {
                 // /mybank — thẻ QR ngân hàng (nền theo mẫu + QR BIDV ghép
@@ -2468,66 +1932,6 @@ impl Router {
                 )
                 .await
             }
-            "chumo" => {
-                // /chữmờ — tin chữ mờ (thẻ Canvas che nội dung + mã xem).
-                // Role 0: mọi người trong nhóm đã bật bot đều dùng được.
-                // Caption do listen.rs gắn tag + JOHNTRAN lên đầu.
-                match commands::chumo::chumo_create(&ctx).await {
-                    commands::chumo::ChumoOutcome::Text(t) => Reply::Text(t),
-                    commands::chumo::ChumoOutcome::Card { spec, caption } => {
-                        render_card_with_caption(
-                            &spec,
-                            caption,
-                            commands::chumo::CHUMO_RENDER_FALLBACK.to_string(),
-                        )
-                        .await
-                    }
-                    // /chữmờ không bao giờ trả Reveal.
-                    commands::chumo::ChumoOutcome::Reveal { .. } => {
-                        Reply::Text(commands::chumo::CHUMO_USAGE.to_string())
-                    }
-                }
-            }
-            "mo" => {
-                // /mở — mở tin chữ mờ (gõ mã, hoặc reply tin chữ mờ).
-                // Role 0. Thẻ mở rõ tự thu hồi sau 30 giây (AttachmentRecall
-                // — listen.rs hẹn undo_message; tag + JOHNTRAN gắn ở đó).
-                match commands::chumo::chumo_open(&ctx).await {
-                    commands::chumo::ChumoOutcome::Text(t) => Reply::Text(t),
-                    commands::chumo::ChumoOutcome::Reveal { spec, caption } => {
-                        render_card_with_caption_recall(
-                            &spec,
-                            caption,
-                            commands::chumo::CHUMO_RENDER_FALLBACK.to_string(),
-                            commands::chumo::CHUMO_RECALL_SECS,
-                        )
-                        .await
-                    }
-                    // /mở không bao giờ trả Card mờ.
-                    commands::chumo::ChumoOutcome::Card { .. } => {
-                        Reply::Text(commands::chumo::MO_USAGE.to_string())
-                    }
-                }
-            }
-            "xemtrom" => {
-                // /xemtrộm — xem trước link phía server (OG + <title>),
-                // trả thẻ Canvas preview; lỗi/timeout/không có OG → 1
-                // dòng text ngắn. Dùng shared_client() trong bithuat
-                // (không tạo client mới); tag + JOHNTRAN do listen.rs
-                // gắn lên caption.
-                media_outcome_to_reply(thread_id, commands::bithuat::xemtrom_run(&args).await).await
-            }
-            "tuhuy" => {
-                // /tựhủy — thẻ tb tự hủy sau N giây (5–300), TTL native
-                // của Zalo (đồng hồ + viền nứt trên khung chat).
-                // Tên người gọi lấy như arm "afk" để vẽ lên thẻ; trả
-                // CmdReply::AttachmentTtl { ttl_ms }, listen.rs gửi kèm
-                // ttl rồi hẹn undo_message cùng số giây làm dự phòng
-                // (không chặn đường trả lời).
-                let (name_opt, _, _) = self.requester_profile(uid_from).await;
-                let ctx = ctx.with_sender_name(name_opt.unwrap_or_default());
-                cmd_reply_to_reply(commands::bithuat::tuhuy_run(&ctx).await)
-            }
             "hon" => {
                 let mention_uid = ctx.mentions.first().map(|m| m.uid.as_str());
                 let bot_ref = self.bot.lock().await.clone();
@@ -2547,105 +1951,6 @@ impl Router {
                 )
                 .await;
                 media_outcome_to_reply(thread_id, out).await
-            }
-            "kickảo" => {
-                // /kickảo — kick ĐÙA rồi mời lại (KHÔNG kick thật, không
-                // gọi API kick/xóa thành viên nào). Thẻ 1 trả ngay qua
-                // Reply (listen gắn tag người gọi + JOHNTRAN lên caption);
-                // thẻ 2 "mời lại" gửi sau 5s bằng task nền (mẫu
-                // send_rank_levelup), không chặn lệnh khác. Phân giải
-                // mục tiêu chỉ dùng mention có sẵn (không gọi API) nên
-                // thẻ 1 về ngay dưới 1s; chỉ khi tên mention rỗng mới
-                // tra tên qua requester_name (cache-first).
-                let Some(mention) = ctx.mentions.first() else {
-                    return Reply::Text(commands::newcmds::KICKAO_USAGE.to_string());
-                };
-                let target_uid = mention.uid.clone();
-                if target_uid == uid_from {
-                    return Reply::Text(
-                        "❌ Bạn không thể tự kick chính mình (dù chỉ là đùa)!".to_string(),
-                    );
-                }
-                let mut target_name = mention.name.trim().to_string();
-                if target_name.is_empty() {
-                    target_name = self.requester_name(&target_uid).await;
-                }
-                let caller_name = self.requester_name(uid_from).await;
-                let caller_uid = uid_from.to_string();
-                let thread_id_owned = thread_id.to_string();
-                let spec2 = commands::newcmds::kickao_card_spec(false, &target_name);
-                let (header, caller_mention) = Self::direct_tag_header(&caller_name, &caller_uid);
-                let caption2 = format!("{header}Đã mời @{target_name} quay lại nhóm rồi nhé 🎉");
-                let mentions2 = vec![caller_mention];
-                if let Some(bot) = self.bot.lock().await.clone() {
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(
-                            commands::newcmds::KICKAO_DELAY_SECS,
-                        ))
-                        .await;
-                        let render_started = Instant::now();
-                        let rendered_jpg = canvas::render_jpeg(&spec2);
-                        commands::metrics::note_render_ms(
-                            "kickao",
-                            render_started.elapsed().as_millis() as u64,
-                        );
-                        match rendered_jpg {
-                            Ok(jpg) => {
-                                let path = std::env::temp_dir().join(format!(
-                                    "card-kickao-{}.jpg",
-                                    SystemTime::now()
-                                        .duration_since(UNIX_EPOCH)
-                                        .map(|d| d.as_millis())
-                                        .unwrap_or(0)
-                                ));
-                                match std::fs::write(&path, &jpg) {
-                                    Ok(()) => {
-                                        schedule_cleanup(path.clone());
-                                        let _ = bot
-                                            .send_attachment_with_caption(
-                                                &thread_id_owned,
-                                                &path.to_string_lossy(),
-                                                &caption2,
-                                                &mentions2,
-                                                is_group,
-                                            )
-                                            .await;
-                                    }
-                                    Err(_) => {
-                                        let _ = bot
-                                            .send_message_with_mentions(
-                                                &thread_id_owned,
-                                                &caption2,
-                                                &mentions2,
-                                                is_group,
-                                            )
-                                            .await;
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                let _ = bot
-                                    .send_message_with_mentions(
-                                        &thread_id_owned,
-                                        &caption2,
-                                        &mentions2,
-                                        is_group,
-                                    )
-                                    .await;
-                            }
-                        }
-                    });
-                }
-                // /style: nhóm chọn mẫu 7 "Aurora Flat" → thẻ kick ảo
-                // (media-card) vẽ bản phẳng.
-                render_card_or_fallback(
-                    &commands::stylecmd::with_flat_for_group(
-                        commands::newcmds::kickao_card_spec(true, &target_name),
-                        thread_id,
-                    ),
-                    "Không thể tạo thẻ kick ảo.".to_string(),
-                )
-                .await
             }
             "adc" => {
                 // Role 2 như JS `adc.js` (registry role 2) — trước đây
@@ -3806,91 +3111,6 @@ impl Router {
         Self::send_scl_reply(&bot, &thread_id, is_group, reply).await;
     }
 
-    /// Chạy /ve trong task nền (spawn từ arm `"ve"`): tạo ảnh qua
-    /// OpenAI Images rồi tải bytes về → ghi file tạm → vẽ thẻ Canvas
-    /// `media-card` → tự gửi qua bot kèm tag người gọi. Không trả Reply
-    /// về cho dispatcher nữa — dispatcher đã trả `Reply::None` ngay lúc
-    /// spawn nên không bị `COMMAND_TIMEOUT` 25s drop giữa chừng (tạo
-    /// ảnh hợp lệ có thể mất 10–60s+). Tiến trình hiện bằng reaction
-    /// đồng hồ ⏳ trên tin lệnh lúc chờ, ✅ khi gửi xong thẻ, ❌ khi lỗi
-    /// (mẫu /stk — best-effort, không có msg id thì thôi).
-    async fn run_ve(
-        bot: Arc<ZaloBot>,
-        http: reqwest::Client,
-        ai: config::AiConfig,
-        thread_id: String,
-        is_group: bool,
-        uid_from: String,
-        caller_name: String,
-        args: Vec<String>,
-        msg_id: Option<String>,
-        cli_msg_id: Option<String>,
-    ) {
-        let started = Instant::now();
-        if let (Some(mid), Some(cid)) = (msg_id.as_deref(), cli_msg_id.as_deref()) {
-            let _ = bot
-                .add_reaction("⏳", mid, cid, &thread_id, is_group)
-                .await;
-        }
-        let outcome = commands::ve::ve_run(&http, &ai, &args).await;
-        let (reply, ok) = match outcome {
-            commands::ve::VeOutcome::Text(t) => (Reply::Text(t), false),
-            commands::ve::VeOutcome::Image {
-                bytes,
-                prompt,
-                model,
-            } => {
-                // Ghi ảnh gốc ra file tạm (đuôi theo magic bytes) để
-                // renderer Canvas đọc — renderer chỉ đọc file local.
-                let ext = commands::ve::image_ext_from_magic(&bytes).unwrap_or("png");
-                let millis = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let src_path =
-                    std::env::temp_dir().join(format!("ve-{thread_id}-{millis}.{ext}"));
-                let src_ok = tokio::fs::write(&src_path, &bytes).await.is_ok();
-                if !src_ok {
-                    (
-                        Reply::Text(
-                            "❌ Không lưu được ảnh đã vẽ để tạo thẻ, thử lại sau.".to_string(),
-                        ),
-                        false,
-                    )
-                } else {
-                    let spec = commands::ve::ve_card_spec(
-                        &prompt,
-                        &model,
-                        &src_path.to_string_lossy(),
-                    );
-                    let caption = format!("🎨 Đã vẽ xong — {model}");
-                    let rendered = render_card_with_caption(
-                        &spec,
-                        caption,
-                        "Không thể tạo thẻ vẽ tranh.".to_string(),
-                    )
-                    .await;
-                    // Ảnh gốc không còn cần sau khi render xong.
-                    schedule_cleanup(src_path);
-                    // Render lỗi thì helper trả Text fallback → ❌.
-                    let ok = !matches!(rendered, Reply::Text(_));
-                    (rendered, ok)
-                }
-            }
-        };
-        let reply = Self::tag_scl_reply(reply, &uid_from, &caller_name);
-        Self::send_scl_reply(&bot, &thread_id, is_group, reply).await;
-        println!(
-            "[ve] nhóm {thread_id} xong sau {}ms",
-            started.elapsed().as_millis()
-        );
-        if let (Some(mid), Some(cid)) = (msg_id.as_deref(), cli_msg_id.as_deref()) {
-            let icon = if ok { "✅" } else { "❌" };
-            let _ = bot
-                .add_reaction(icon, mid, cid, &thread_id, is_group)
-                .await;
-        }
-    }
 
     /// Reaction tiến trình trên tin ACK (best-effort, lỗi thì thôi):
     /// Zalo chỉ cho 1 reaction/tin nên mặt reaction ĐỔI theo bước, tin
@@ -3969,13 +3189,10 @@ impl Router {
                 }
             }
             Reply::AttachmentRecall { text, file, .. }
-            | Reply::AttachmentWithMentionsRecall { text, file, .. }
-            | Reply::AttachmentTtl { text, file, .. }
-            | Reply::AttachmentWithMentionsTtl { text, file, .. } => {
-                // Đường nền không hẹn thu hồi / không gắn ttl được
-                // (recall + ttl sống ở listen.rs) nên gửi như ảnh
-                // thường — thẻ now-playing không dùng các variant này
-                // (và /tựhủy cũng không đi đường nền).
+            | Reply::AttachmentWithMentionsRecall { text, file, .. } => {
+                // Đường nền không hẹn thu hồi (recall sống ở listen.rs)
+                // nên gửi như ảnh thường — thẻ now-playing không dùng
+                // các variant này.
                 let _ = bot
                     .send_attachment_with_caption(
                         thread_id,
@@ -4067,14 +3284,6 @@ impl Router {
             Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs } => {
                 let (text, mentions) = prepend(text, mentions);
                 Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs }
-            }
-            Reply::AttachmentTtl { text, file, ttl_ms } => {
-                let (text, mentions) = prepend(text, vec![]);
-                Reply::AttachmentWithMentionsTtl { text, file, mentions, ttl_ms }
-            }
-            Reply::AttachmentWithMentionsTtl { text, file, mentions, ttl_ms } => {
-                let (text, mentions) = prepend(text, mentions);
-                Reply::AttachmentWithMentionsTtl { text, file, mentions, ttl_ms }
             }
             Reply::Voice { text, file, mentions } => {
                 let (text, mentions) = prepend(text, mentions);
@@ -4333,10 +3542,7 @@ impl Router {
                 "⏱️ Tin này xử lý quá 90 giây nên bot đã dừng chờ để không nghẽn các tin khác. Thử lại sau ít phút.".to_string(),
             ),
         };
-        // Huy hiệu giả: như đường lệnh — người gửi đang mang thì dòng
-        // "👑 Quản trị viên (GIẢ)" lên đầu câu trả lời của bot.
-        self.with_fake_admin_badge(thread_id, is_group, uid_from, reply)
-            .await
+        reply
     }
 
     async fn handle_plain_message_inner(
@@ -9167,11 +8373,6 @@ fn cmd_reply_to_reply(r: commands::CmdReply) -> Reply {
             file,
             recall_secs,
         },
-        commands::CmdReply::AttachmentTtl { text, file, ttl_ms } => Reply::AttachmentTtl {
-            text,
-            file,
-            ttl_ms,
-        },
         // Voice (AAC): giữ nguyên dạng voice để listen.rs gửi qua
         // ZaloBot::send_voice (upload_voice_url + send_voice đã có
         // trong zalo) thay vì gửi như file đính kèm.
@@ -9208,9 +8409,9 @@ fn render_music_page(p: &Pending) -> String {
 /// 10 nhóm menu + số lệnh mỗi nhóm — đếm từ `collect_menu_groups`
 /// thật của registry (không hardcode): ADMIN 8 (số 9 cũ là số ảo —
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
-/// `c3e94d38^`), SPECIAL 13 (có /vẽ + /doatxa + /giảadmin + /kickảo + /giagiaitan), BOT 8 (có /style + /add),
-/// TOOLS 7 (có /xemtrom + /tuhuy),
-/// tổng 82 = 83 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// `c3e94d38^`), SPECIAL 8, BOT 8 (có /style + /add),
+/// TOOLS 5,
+/// tổng 73 = 74 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -9977,7 +9178,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_82_lenh_dung_thu_tu() {
+    fn menu_groups_du_73_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -9990,7 +9191,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 82);
+        assert_eq!(total, 73);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -10004,14 +9205,14 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 13
-        // (có /vẽ + /doatxa + /giảadmin + /kickảo + /giagiaitan), UTILITY 10 (có /mybank + /chumo + /mo), TOOLS 7 (có /xemtrom + /tuhuy), GAME 5 (có /tt).
+        // ADMIN 8 (số 9 cũ là số ảo), BOT 8 (có /style + /add), SPECIAL 8,
+        // UTILITY 8 (có /mybank), TOOLS 5, GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
-        assert_eq!(by_slug("tools"), 7);
+        assert_eq!(by_slug("tools"), 5);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 8);
-        assert_eq!(by_slug("hidden"), 13);
-        assert_eq!(by_slug("public"), 10);
+        assert_eq!(by_slug("hidden"), 8);
+        assert_eq!(by_slug("public"), 8);
         let slugs: Vec<&str> = groups.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(
             slugs,
@@ -10042,29 +9243,6 @@ mod tests {
                 assert_eq!(recall_secs, 8);
             }
             _ => panic!("AttachmentRecall phải map sang Reply::AttachmentRecall"),
-        }
-    }
-
-    #[test]
-    fn cmd_reply_attachment_ttl_map_sang_reply_ttl() {
-        // /tựhủy: CmdReply mang ttl_ms (Zalo tính bằng ms), router
-        // chuyển nguyên sang Reply để listen.rs gửi kèm ttl native.
-        let r = cmd_reply_to_reply(commands::CmdReply::AttachmentTtl {
-            text: String::new(),
-            file: std::path::PathBuf::from("/tmp/tuhuy.jpg"),
-            ttl_ms: 60_000,
-        });
-        match r {
-            Reply::AttachmentTtl {
-                text,
-                file,
-                ttl_ms,
-            } => {
-                assert!(text.is_empty());
-                assert_eq!(file, std::path::PathBuf::from("/tmp/tuhuy.jpg"));
-                assert_eq!(ttl_ms, 60_000);
-            }
-            _ => panic!("AttachmentTtl phải map sang Reply::AttachmentTtl"),
         }
     }
 
@@ -10336,23 +9514,9 @@ mod tests {
         assert_eq!(resolve_alias("loibaihat"), "lyric");
         assert_eq!(resolve_alias("tts"), "noi");
         assert_eq!(resolve_alias("doc"), "noi");
-        // Lệnh bí thuật batch 4 (w1): alias có dấu về tên gốc không dấu.
-        assert_eq!(resolve_alias("xemtrộm"), "xemtrom");
-        assert_eq!(resolve_alias("tựhủy"), "tuhuy");
         assert_eq!(resolve_alias("gai"), "girl");
-        assert_eq!(resolve_alias("giaadmin"), "giảadmin");
-        assert_eq!(resolve_alias("giảadmin"), "giảadmin");
-        assert_eq!(command_role("giảadmin"), 0);
-        assert_eq!(command_role("giaadmin"), 0);
-        assert_eq!(command_cooldown_secs("giảadmin"), 2);
         assert_eq!(resolve_alias("kiss"), "hon");
         assert_eq!(resolve_alias("hôn"), "hon");
-        assert_eq!(resolve_alias("kickao"), "kickảo");
-        assert_eq!(resolve_alias("kickảo"), "kickảo");
-        assert_eq!(resolve_alias("chữmờ"), "chumo");
-        assert_eq!(resolve_alias("chumo"), "chumo");
-        assert_eq!(resolve_alias("mở"), "mo");
-        assert_eq!(resolve_alias("mo"), "mo");
         assert_eq!(resolve_alias("nt"), "noitu");
         assert_eq!(resolve_alias("rs"), "restart");
         assert_eq!(resolve_alias("up"), "update");
@@ -10401,8 +9565,6 @@ mod tests {
         assert_eq!(resolve_alias("tienlen"), "tlmn");
         assert_eq!(resolve_alias("tienlenmiennam"), "tlmn");
         assert_eq!(resolve_alias("vdgai"), "vdgirl");
-        assert_eq!(resolve_alias("ve"), "ve");
-        assert_eq!(resolve_alias("vẽ"), "ve");
         // Lệnh không có alias thì giữ nguyên.
         assert_eq!(resolve_alias("tiktok"), "tiktok");
         assert_eq!(resolve_alias("status"), "status");
@@ -10530,47 +9692,11 @@ mod tests {
     }
 
     #[test]
-    fn ve_cooldown_5_giay() {
-        // /ve gọi API tạo ảnh nên cooldown 5s như /ask, chống spam.
-        assert_eq!(command_cooldown_secs("ve"), 5);
-        // Alias "vẽ" đã resolve về "ve" trước khi tới bảng cooldown.
-        assert_eq!(command_cooldown_secs("vẽ"), 0);
-    }
-
-    #[test]
     fn mybank_cooldown_2_giay_va_spec_dung() {
         // /mybank render local (không gọi mạng) nên cooldown 2s như
         // gif/pin/meme/afk.
         assert_eq!(command_cooldown_secs("mybank"), 2);
         assert_eq!(commands::mybank::mybank_spec()["type"], "mybank");
-    }
-
-    #[test]
-    fn chumo_mo_cooldown_2_giay_va_spec_dung() {
-        // /chữmờ + /mở render local (không gọi mạng) nên cooldown 2s
-        // như gif/pin/meme/afk/mybank.
-        assert_eq!(command_cooldown_secs("chumo"), 2);
-        assert_eq!(command_cooldown_secs("mo"), 2);
-        assert_eq!(
-            commands::chumo::chumo_card_spec("CM-AB12CD", "bí mật")["type"],
-            "chumo-card"
-        );
-        assert_eq!(
-            commands::chumo::chumo_reveal_spec("CM-AB12CD", "bí mật")["type"],
-            "chumo-reveal"
-        );
-    }
-
-    #[test]
-    fn bithuat_cooldown_2_giay_va_role_0() {
-        // /xemtrộm + /tựhủy (batch 4 bí thuật, w1): cooldown 2s như
-        // gif/pin/meme/afk/mybank; role 0 theo registry.
-        assert_eq!(command_cooldown_secs("xemtrom"), 2);
-        assert_eq!(command_cooldown_secs("tuhuy"), 2);
-        assert_eq!(command_role("xemtrom"), 0);
-        assert_eq!(command_role("tuhuy"), 0);
-        assert_eq!(command_role("xemtrộm"), 0);
-        assert_eq!(command_role("tựhủy"), 0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Lệnh mới: gif, pin, meme, afk, kickảo, giagiaitan.
+//! Lệnh mới: gif, pin, meme, afk.
 //!
 //! | Lệnh       | Alias       | Role | Cooldown | Nguồn |
 //! |------------|-------------|------|----------|--------------------------------|
@@ -6,10 +6,8 @@
 //! | pin  | pinterest   | 0    | 2s       | Trang tìm kiếm Pinterest (ảnh i.pinimg.com) → fallback DuckDuckGo `site:pinterest.com` |
 //! | meme | —           | 0    | 2s       | Imgflip `get_memes` → fallback meme-api.com |
 //! | afk  | —           | 2    | 2s       | Trạng thái lưu trong `ThreadData.afk` của nhóm |
-//! | kickảo | kickao    | 0    | 2s       | Không nguồn ngoài — 2 thẻ Canvas đùa, không gọi API kick |
-//! | giagiaitan | giảgiảitán | 0 | 2s    | Thuần hiển thị: 2 thẻ Canvas đùa, không gọi API Zalo nào |
 //!
-//! Quy tắc bot THUẦN CARD CANVAS: cả 6 lệnh đều trả thẻ Canvas
+//! Quy tắc bot THUẦN CARD CANVAS: cả 4 lệnh đều trả thẻ Canvas
 //! (`media-card`, theme Aurora) — kết quả tìm ảnh KHÔNG trả text trơn +
 //! ảnh rời; chỉ câu lỗi/hướng dẫn dùng (vd thiếu từ khóa, không tìm thấy)
 //! mới là text ngắn. Ảnh gửi dạng ORIGINAL: luôn ưu tiên URL gốc đầy đủ
@@ -50,16 +48,10 @@ pub const MEME_ALIASES: &[&str] = &[];
 pub const MEME_ROLE: u8 = 0;
 pub const AFK_ALIASES: &[&str] = &[];
 pub const AFK_ROLE: u8 = 2;
-pub const GIAGIAITAN_ALIASES: &[&str] = &["giảgiảitán"];
-pub const GIAGIAITAN_ROLE: u8 = 0;
-pub const KICKAO_ALIASES: &[&str] = &["kickao"];
-pub const KICKAO_ROLE: u8 = 0;
 
 pub const GIF_USAGE: &str = "Dùng: /gif <từ khóa> — vd: /gif mèo cute";
 pub const PIN_USAGE: &str = "Dùng: /pin <từ khóa> — vd: /pin phong cảnh anime";
 pub const AFK_USAGE: &str = "Dùng: /afk [lý do] — vd: /afk đang bận họp\nGỡ AFK: /afk off";
-pub const GIAGIAITAN_USAGE: &str = "Dùng: /giảgiảitán — giả giải tán nhóm (đùa), không giải tán thật";
-pub const KICKAO_USAGE: &str = "Dùng: /kickảo @người — vd: /kickảo @Quang";
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -879,71 +871,6 @@ pub fn afk_handle(data: &mut ThreadData, uid: &str, name: &str, args: &[String])
     (afk_card_spec(Some(&st), "set"), true)
 }
 
-/// Spec thẻ Canvas cho /giảgiảitán — GIẢ giải tán nhóm (đùa).
-/// - stage `"dissolved"`: thẻ "Nhóm đã được giải tán" — ghi rõ ĐÙA
-///   ngay trong thẻ (tiêu đề phụ + chân thẻ) để không ai tưởng nhóm
-///   mất thật; router trả thẻ này ngay qua Reply.
-/// - stage `"joke"`: thẻ "Đùa thôi, nhóm vẫn còn đây" — router hẹn
-///   gửi sau vài giây.
-/// Thuần hiển thị: chỉ vẽ 2 thẻ `media-card` theme Aurora, KHÔNG gọi
-/// bất kỳ API giải tán/xóa nhóm/xóa thành viên nào của Zalo.
-pub fn giagiaitan_card_spec(name: &str, stage: &str) -> Value {
-    match stage {
-        "joke" => media_card_spec(
-            "😂 Đùa thôi, nhóm vẫn còn đây!",
-            &format!(
-                "{name} chỉ đùa thôi — nhóm vẫn còn nguyên, không ai bị kick, không mất tin nhắn nào."
-            ),
-            None,
-            "GIẢ GIẢI TÁN · HẾT ĐÙA",
-            "JOHNTRAN · /giảgiảitán — chỉ là trò đùa, nhóm không hề bị giải tán.",
-        ),
-        _ => media_card_spec(
-            "💥 Nhóm đã được giải tán",
-            &format!(
-                "ĐÙA THÔI — {name} chỉ giả vờ giải tán nhóm, không ai bị xóa cả 😂"
-            ),
-            None,
-            "GIẢ GIẢI TÁN · ĐÙA",
-            "Chỉ là trò đùa — nhóm vẫn còn nguyên, chờ vài giây nhé…",
-        ),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// /kickảo — kick đùa 1 thành viên rồi mời lại (KHÔNG kick thật).
-// RÀNG BUỘC CỨNG: không xóa ai khỏi nhóm, không gọi bất kỳ API
-// kick/xóa thành viên nào — chỉ 2 thẻ Canvas đùa: thẻ 1 "đã kick",
-// thẻ 2 "đã mời quay lại" (router gửi sau KICKAO_DELAY_SECS bằng
-// task nền, không chặn lệnh khác). Cả 2 thẻ đều ghi rõ là ĐÙA.
-// ---------------------------------------------------------------------------
-
-/// Độ trễ giữa thẻ "đã kick" và thẻ "đã mời quay lại" (giây).
-pub const KICKAO_DELAY_SECS: u64 = 5;
-
-/// Spec thẻ Canvas cho /kickảo, dùng sẵn `media_card_spec` (type
-/// `"media-card"`, không `imagePath` → renderer vẽ thẻ không ảnh,
-/// nền Aurora 750x527). `kicked = true` → thẻ 1 "đã kick khỏi nhóm";
-/// `false` → thẻ 2 "đã mời quay lại". Cả 2 thẻ đều ghi rõ ĐÙA.
-pub fn kickao_card_spec(kicked: bool, target_name: &str) -> Value {
-    if kicked {
-        media_card_spec(
-            "ĐÃ KICK KHỎI NHÓM (ĐÙA)",
-            &format!("{target_name} vừa bị kick khỏi nhóm — chỉ là đùa thôi, đừng hoảng 😂"),
-            None,
-            "KICK ẢO",
-            "Không ai bị kick thật • JOHNTRAN",
-        )
-    } else {
-        media_card_spec(
-            "ĐÃ MỜI QUAY LẠI (ĐÙA)",
-            &format!("{target_name} đã được mời quay lại nhóm — đùa thôi mà 🤝"),
-            None,
-            "KICK ẢO",
-            "Không ai bị kick thật • JOHNTRAN",
-        )
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1137,45 +1064,4 @@ mod tests {
         assert!(spec["footer"].as_str().unwrap().contains("07:00 27/11/2026"));
     }
 
-    #[test]
-    fn giagiaitan_card_spec_2_the_deu_ghi_ro_la_dua() {
-        // Thẻ 1 (giải tán): phải ghi rõ ĐÙA để không ai tưởng nhóm mất thật.
-        let spec = giagiaitan_card_spec("Quang", "dissolved");
-        assert_eq!(spec["type"], "media-card");
-        assert!(spec["title"].as_str().unwrap().contains("giải tán"));
-        assert!(spec["subtitle"].as_str().unwrap().contains("ĐÙA THÔI"));
-        assert!(spec["subtitle"].as_str().unwrap().contains("Quang"));
-        assert!(spec["footer"].as_str().unwrap().contains("trò đùa"));
-        // Thẻ 2 (đùa thôi): khẳng định nhóm còn nguyên, không ai bị kick.
-        let spec = giagiaitan_card_spec("Quang", "joke");
-        assert_eq!(spec["type"], "media-card");
-        assert!(spec["title"].as_str().unwrap().contains("Đùa thôi"));
-        assert!(spec["subtitle"].as_str().unwrap().contains("còn nguyên"));
-        assert!(spec["subtitle"].as_str().unwrap().contains("không ai bị kick"));
-        assert!(spec["footer"].as_str().unwrap().contains("không hề bị giải tán"));
-        // Stage lạ → về thẻ giải tán (đùa) như mặc định.
-        let spec = giagiaitan_card_spec("Quang", "la");
-        assert!(spec["title"].as_str().unwrap().contains("giải tán"));
-    }
-
-    #[test]
-    fn kickao_card_spec_ghi_ro_dua_va_ten_muc_tieu() {
-        let kick = kickao_card_spec(true, "Quang");
-        assert_eq!(kick["type"], "media-card");
-        assert_eq!(kick["title"], "ĐÃ KICK KHỎI NHÓM (ĐÙA)");
-        assert!(kick["subtitle"].as_str().unwrap().contains("Quang"));
-        assert!(kick["subtitle"].as_str().unwrap().contains("đùa"));
-        assert!(kick["source"].as_str().unwrap().contains("KICK ẢO"));
-        assert!(kick["footer"]
-            .as_str()
-            .unwrap()
-            .contains("Không ai bị kick thật"));
-        assert!(kick.get("imagePath").is_none());
-        let back = kickao_card_spec(false, "Quang");
-        assert_eq!(back["type"], "media-card");
-        assert_eq!(back["title"], "ĐÃ MỜI QUAY LẠI (ĐÙA)");
-        assert!(back["subtitle"].as_str().unwrap().contains("Quang"));
-        assert!(back["subtitle"].as_str().unwrap().contains("đùa"));
-        assert!(back.get("imagePath").is_none());
-    }
 }

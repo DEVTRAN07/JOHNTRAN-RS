@@ -310,30 +310,6 @@ async fn report_attach_failure(
     }
 }
 
-/// Tên hiển thị của người gọi sau khi áp dụng hoán đổi đoạt xá của nhóm
-/// (/đoạtxá — xem commands::doatxa): uid đang trong vụ đoạt xá còn hiệu
-/// lực thì bot gọi người đó bằng tên đối tác (tên đã lưu lúc đoạt, không
-/// tra lại API). Đọc ThreadData qua cache 30s nên rẻ; đọc lỗi thì giữ
-/// tên gốc. Nối vào cả 3 điểm tag chính (đường lệnh, music-nav, tin
-/// thường) — các điểm báo lỗi hệ thống (queue overload...) giữ tên gốc.
-async fn swapped_display_name(
-    router: &Router,
-    thread_id: &str,
-    uid_from: &str,
-    own_name: &str,
-) -> String {
-    let data = match router.thread_store.get_data(thread_id).await {
-        Ok(d) => d,
-        Err(_) => return own_name.to_string(),
-    };
-    commands::doatxa::swapped_display_name(
-        &data,
-        uid_from,
-        own_name,
-        commands::doatxa::now_ms(),
-    )
-}
-
 /// Gắn tag @tên người gọi cho 1 Reply (quy tắc tag 2026-11-27: mọi câu
 /// trả lời của mọi lệnh đều @mention người gọi bằng mention thật qua API,
 /// không chỉ gõ chữ @Tên) + chữ JOHNTRAN đứng ngay dưới tag (quyết định
@@ -506,39 +482,6 @@ fn tag_caller_reply(reply: Reply, uid_from: &str, display_name: &str) -> Reply {
                 merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
             Reply::AttachmentWithMentionsRecall { text, file, mentions, recall_secs }
         }
-        Reply::AttachmentTtl { text, file, ttl_ms } => {
-            // /tựhủy: thẻ tự hủy native TTL — tag như Attachment,
-            // giữ ttl_ms để send_reply gửi kèm ttl Zalo.
-            if text.starts_with(&tag) {
-                Reply::AttachmentTtl {
-                    text: insert_johntran(&text, &tag).unwrap_or(text),
-                    file,
-                    ttl_ms,
-                }
-            } else {
-                let tagged = if text.trim().is_empty() {
-                    format!("{tag}\nJOHNTRAN")
-                } else {
-                    format!("{tag}\nJOHNTRAN\n{text}")
-                };
-                Reply::AttachmentWithMentionsTtl {
-                    text: tagged,
-                    file,
-                    mentions: vec![caller],
-                    ttl_ms,
-                }
-            }
-        }
-        Reply::AttachmentWithMentionsTtl {
-            text,
-            file,
-            mentions,
-            ttl_ms,
-        } => {
-            let (text, mentions) =
-                merge_caller(text, mentions, &tag, tag_len, caller, uid_from);
-            Reply::AttachmentWithMentionsTtl { text, file, mentions, ttl_ms }
-        }
         Reply::Voice { text, file, mentions } => {
             if text.trim().is_empty() && !mentions.iter().any(|m| m.uid == uid_from) {
                 // /getvoice: text rỗng → chỉ gửi tin tag trần rồi voice
@@ -607,9 +550,7 @@ fn reply_kind(reply: &Reply) -> &'static str {
         | Reply::AttachmentWithMentions { .. }
         | Reply::Attachments { .. }
         | Reply::AttachmentRecall { .. }
-        | Reply::AttachmentWithMentionsRecall { .. }
-        | Reply::AttachmentTtl { .. }
-        | Reply::AttachmentWithMentionsTtl { .. } => "card",
+        | Reply::AttachmentWithMentionsRecall { .. } => "card",
         Reply::Voice { .. } => "voice",
         Reply::Text(_)
         | Reply::TextWithMentions { .. }
@@ -684,8 +625,6 @@ async fn send_reply(
             | Reply::Attachments { .. }
             | Reply::AttachmentRecall { .. }
             | Reply::AttachmentWithMentionsRecall { .. }
-            | Reply::AttachmentTtl { .. }
-            | Reply::AttachmentWithMentionsTtl { .. }
             | Reply::Voice { .. }
     );
     let log_content = commands::syscmds::log_snippet(&job.text_trim);
@@ -1047,101 +986,6 @@ async fn send_reply(
                         &mentions,
                         job.is_group,
                     Some(log_group_name.as_str()),
-                    ),
-                ),
-            )
-            .await;
-            match r {
-                Ok(Ok(ids)) => (true, Some(ids)),
-                Ok(Err(e)) => {
-                    println!("[send] gửi file lỗi: {e}");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    report_attach_failure(bot, panel, job, &e).await;
-                    (false, None)
-                }
-                Err(_) => {
-                    println!("[send] gửi file lỗi: quá 150 giây");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    report_attach_failure(
-                        bot,
-                        panel,
-                        job,
-                        "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
-                    )
-                    .await;
-                    (false, None)
-                }
-            }
-        }
-        Reply::AttachmentTtl { text, file, ttl_ms } => {
-            // /tựhủy: như AttachmentRecall, nhưng gửi kèm ttl native
-            // của Zalo (milliseconds) để Zalo tự render đồng hồ đếm
-            // ngược + viền nứt trên khung chat và tự xóa tin — caller
-            // vẫn hẹn undo_message cùng số giây làm dự phòng (xem
-            // `recall_override` ở caller).
-            let path = file.to_string_lossy().to_string();
-            let r = tokio::time::timeout(
-                ATTACH_SEND_TIMEOUT,
-                api_timed(
-                    "sendAttachment",
-                    bot.send_attachment_with_caption_ttl_track(
-                        &job.thread_id,
-                        &path,
-                        &text,
-                        &[],
-                        job.is_group,
-                        Some(log_group_name.as_str()),
-                        ttl_ms,
-                    ),
-                ),
-            )
-            .await;
-            match r {
-                Ok(Ok(ids)) => (true, Some(ids)),
-                Ok(Err(e)) => {
-                    println!("[send] gửi file lỗi: {e}");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    report_attach_failure(bot, panel, job, &e).await;
-                    (false, None)
-                }
-                Err(_) => {
-                    println!("[send] gửi file lỗi: quá 150 giây");
-                    panel.note_send_error();
-                    shared_metrics().record_error();
-                    report_attach_failure(
-                        bot,
-                        panel,
-                        job,
-                        "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
-                    )
-                    .await;
-                    (false, None)
-                }
-            }
-        }
-        Reply::AttachmentWithMentionsTtl {
-            text,
-            file,
-            mentions,
-            ttl_ms,
-        } => {
-            // Như AttachmentTtl, nhưng caption đã gắn mention người gọi.
-            let path = file.to_string_lossy().to_string();
-            let r = tokio::time::timeout(
-                ATTACH_SEND_TIMEOUT,
-                api_timed(
-                    "sendAttachment",
-                    bot.send_attachment_with_caption_ttl_track(
-                        &job.thread_id,
-                        &path,
-                        &text,
-                        &mentions,
-                        job.is_group,
-                        Some(log_group_name.as_str()),
-                        ttl_ms,
                     ),
                 ),
             )
@@ -1720,8 +1564,7 @@ async fn process_plain_job(
         } else {
             router.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
         };
-        let display_name =
-            swapped_display_name(router, &job.thread_id, &job.uid_from, &own_name).await;
+        let display_name = own_name;
         tag_caller_reply(reply, &job.uid_from, &display_name)
     } else {
         reply
@@ -1998,13 +1841,7 @@ fn spawn_thread_worker(
                         } else {
                             router2.cached_user_name(&job.uid_from).await.unwrap_or_else(|| job.uid_from.clone())
                         };
-                        let display_name = swapped_display_name(
-                            &router2,
-                            &job.thread_id,
-                            &job.uid_from,
-                            &own_name,
-                        )
-                        .await;
+                        let display_name = own_name.clone();
                         tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
                         reply
@@ -2016,14 +1853,6 @@ fn spawn_thread_worker(
                         Reply::AttachmentRecall { recall_secs, .. }
                         | Reply::AttachmentWithMentionsRecall { recall_secs, .. } => {
                             Some(*recall_secs)
-                        }
-                        Reply::AttachmentTtl { ttl_ms, .. }
-                        | Reply::AttachmentWithMentionsTtl { ttl_ms, .. } => {
-                            // /tựhủy native TTL: undo làm DỰ PHÒNG cùng
-                            // số giây (ttl_ms → giây) nếu server bỏ qua
-                            // ttl; undo lỗi chỉ log debug (xem
-                            // `schedule_recall_after`).
-                            Some((*ttl_ms / 1000) as u64)
                         }
                         _ => None,
                     };
@@ -2192,13 +2021,7 @@ fn spawn_thread_worker(
                                 .await
                                 .unwrap_or_else(|| job.uid_from.clone())
                         };
-                        let display_name = swapped_display_name(
-                            &router2,
-                            &job.thread_id,
-                            &job.uid_from,
-                            &own_name,
-                        )
-                        .await;
+                        let display_name = own_name.clone();
                         tag_caller_reply(reply, &job.uid_from, &display_name)
                     } else {
                         reply
@@ -6597,9 +6420,7 @@ mod tests {
             | Reply::StyledText { text: t, .. }
             | Reply::Attachments { text: t, .. }
             | Reply::AttachmentRecall { text: t, .. }
-            | Reply::AttachmentWithMentionsRecall { text: t, .. }
-            | Reply::AttachmentTtl { text: t, .. }
-            | Reply::AttachmentWithMentionsTtl { text: t, .. } => t.clone(),
+            | Reply::AttachmentWithMentionsRecall { text: t, .. } => t.clone(),
             Reply::None => String::new(),
         }
     }

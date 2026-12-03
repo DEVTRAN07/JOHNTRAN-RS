@@ -784,7 +784,7 @@ pub struct CommandMeta {
     pub usage: &'static str,
 }
 
-/// Toàn bộ 83 lệnh của bot, sắp theo tên (a→z).
+/// Toàn bộ 74 lệnh của bot, sắp theo tên (a→z).
 pub static COMMAND_REGISTRY: &[CommandMeta] = &[
     CommandMeta {
         name: "adc",
@@ -1093,15 +1093,6 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         usage: "caro [solo|pvp|join|bxh|reset|on|off|help]",
     },
     CommandMeta {
-        name: "chumo",
-        aliases: &["chữmờ"],
-        version: "1.0.0",
-        role: 0,
-        category: "Tiện ích",
-        description: "Gửi tin chữ mờ (thẻ che nội dung, xem bằng /mở)",
-        usage: "chữmờ <nội dung>",
-    },
-    CommandMeta {
         name: "command",
         aliases: &["cmd"],
         version: "2.0.0",
@@ -1118,15 +1109,6 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         category: "Nhóm",
         description: "Xóa các tin nhắn gần nhất trong nhóm (của một thành viên, hoặc tin do bot gửi)",
         usage: "delmsg <N> [@tag] | delmsg bot [N]",
-    },
-    CommandMeta {
-        name: "doatxa",
-        aliases: &["đoạtxá"],
-        version: "1.0.0",
-        role: 0,
-        category: "Hành động",
-        description: "Đoạt xá người được tag — hoán đổi xưng hô trong 1 giờ",
-        usage: "đoạtxá [@tag]",
     },
     CommandMeta {
         name: "events",
@@ -1183,15 +1165,6 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         usage: "getvoice (reply video)",
     },
     CommandMeta {
-        name: "giagiaitan",
-        aliases: &["giảgiảitán"],
-        version: "1.0.0",
-        role: 0,
-        category: "Giải trí",
-        description: "Giả giải tán nhóm (đùa) — gửi thẻ giải tán rồi thẻ đùa thôi, không giải tán thật",
-        usage: "giảgiảitán",
-    },
-    CommandMeta {
         name: "gif",
         aliases: &[],
         version: "1.0.0",
@@ -1208,15 +1181,6 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         category: "Giải trí",
         description: "Xem ảnh ngẫu nhiên",
         usage: "girl",
-    },
-    CommandMeta {
-        name: "giảadmin",
-        aliases: &["giaadmin"],
-        version: "1.0.0",
-        role: 0,
-        category: "Hành động",
-        description: "Gắn huy hiệu Quản trị viên GIẢ (chỉ hiển thị, không có quyền thật) cho người được tag, trong 1 giờ",
-        usage: "giảadmin [@tag] | giảadmin off",
     },
     CommandMeta {
         name: "hon",
@@ -1255,15 +1219,6 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         usage: "jobs",
     },
     CommandMeta {
-        name: "kickảo",
-        aliases: &["kickao"],
-        version: "1.0.0",
-        role: 0,
-        category: "Hành động",
-        description: "Kick đùa thành viên khỏi nhóm rồi tự mời lại (chỉ là đùa, không kick thật)",
-        usage: "kickảo @người",
-    },
-    CommandMeta {
         name: "lyric",
         aliases: &["loibaihat", "lrc"],
         version: "2.1.0",
@@ -1289,15 +1244,6 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         category: "Tiện ích",
         description: "Hiển thị danh mục chức năng dạng Card",
         usage: "",
-    },
-    CommandMeta {
-        name: "mo",
-        aliases: &["mở"],
-        version: "1.0.0",
-        role: 0,
-        category: "Tiện ích",
-        description: "Mở tin chữ mờ (gõ mã hoặc reply tin chữ mờ)",
-        usage: "mở <mã> | mở (reply tin chữ mờ)",
     },
     CommandMeta {
         name: "mybank",
@@ -1480,15 +1426,6 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         usage: "tt [hd|hoso|linhcan|daohieu|diemdanh|on|off|join|out]",
     },
     CommandMeta {
-        name: "tuhuy",
-        aliases: &["tựhủy"],
-        version: "1.0.0",
-        role: 0,
-        category: "Tiện ích",
-        description: "Gửi tin nhắn tự hủy sau N giây (thẻ Canvas)",
-        usage: "tựhủy <giây 5-300> <nội dung>",
-    },
-    CommandMeta {
         name: "update",
         aliases: &["up", "capnhat"],
         version: "1.0.0",
@@ -1514,24 +1451,6 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         category: "Quản lý nhóm",
         description: "Quản lý lời chào thành viên mới bằng Canvas",
         usage: "welcome | welcome on|off | welcome test",
-    },
-    CommandMeta {
-        name: "ve",
-        aliases: &["vẽ"],
-        version: "1.0.0",
-        role: 0,
-        category: "AI",
-        description: "Vẽ tranh theo mô tả bằng AI (OpenAI Images)",
-        usage: "vẽ <mô tả>",
-    },
-    CommandMeta {
-        name: "xemtrom",
-        aliases: &["xemtrộm"],
-        version: "1.0.0",
-        role: 0,
-        category: "Tiện ích",
-        description: "Xem trước nội dung link (tiêu đề, mô tả, ảnh) mà không cần mở link",
-        usage: "xemtrộm <link>",
     },
 ];
 
@@ -1630,8 +1549,7 @@ pub static MENU_GROUPS: &[MenuGroup] = &[
 pub fn menu_group_by_name(name: &str) -> Option<&'static str> {
     match name {
         "id" | "infofb" => Some("info"),
-        "card" | "getavt" | "getlink" | "getvd" | "getvoice" | "tiktok" | "afk" | "mybank"
-        | "chumo" | "mo" => Some("public"),
+        "card" | "getavt" | "getlink" | "getvd" | "getvoice" | "tiktok" | "afk" | "mybank" => Some("public"),
         "scl" | "lyric" => Some("music"),
         "noitu" => Some("game"),
         "autodown" | "autosend" | "stk" => Some("tools"),
@@ -1639,7 +1557,7 @@ pub fn menu_group_by_name(name: &str) -> Option<&'static str> {
         "adduser" | "delmsg" => Some("manager"),
         "adc" | "admin" | "reloadconfig" | "restart" | "spam" | "spamsticker" | "theme" => Some("admin"),
         "bot" | "cmd" | "command" | "events" | "jobs" | "stats" | "status" | "mybot" | "style" | "add" => Some("bot"),
-        "girl" | "hon" | "noi" | "vdgirl" | "gif" | "meme" | "pin" | "giảadmin" | "kickảo" | "giagiaitan" => Some("hidden"),
+        "girl" | "hon" | "noi" | "vdgirl" | "gif" | "meme" | "pin" => Some("hidden"),
         _ => None,
     }
 }
@@ -2759,8 +2677,8 @@ mod cmd_events_admin_tests {
     // --- registry ---
 
     #[test]
-    fn registry_du_83_lenh_va_tim_dung() {
-        assert_eq!(COMMAND_REGISTRY.len(), 83);
+    fn registry_du_74_lenh_va_tim_dung() {
+        assert_eq!(COMMAND_REGISTRY.len(), 74);
         let names: Vec<&str> = COMMAND_REGISTRY.iter().map(|c| c.name).collect();
         let mut sorted = names.clone();
         sorted.sort();
@@ -2771,29 +2689,17 @@ mod cmd_events_admin_tests {
         assert_eq!(find_command("command").unwrap().name, "command");
         assert_eq!(find_command("tinhtrang").unwrap().name, "status");
         assert_eq!(find_command("RS").unwrap().name, "restart");
-        // /đoạtxá: tên ASCII + alias có dấu, role 0, nhóm Special.
-        assert_eq!(find_command("doatxa").unwrap().name, "doatxa");
-        assert_eq!(find_command("đoạtxá").unwrap().name, "doatxa");
-        assert_eq!(find_command("doatxa").unwrap().role, 0);
-        assert_eq!(find_command("doatxa").unwrap().category, "Hành động");
-        assert_eq!(
-            menu_group_for_command(find_command("doatxa").unwrap()),
-            Some("hidden")
-        );
         assert_eq!(find_command("hôn").unwrap().name, "hon");
         assert!(find_command("khong-co-lenh-nay").is_none());
         assert!(find_command("").is_none());
-        // /giảgiảitán: tên gốc không dấu "giagiaitan", alias giữ dấu,
-        // role 0 (mọi người dùng được), nhóm menu "hidden".
-        assert_eq!(find_command("giagiaitan").unwrap().name, "giagiaitan");
-        assert_eq!(find_command("giảgiảitán").unwrap().name, "giagiaitan");
-        assert_eq!(find_command("GIẢGIẢITÁN").unwrap().name, "giagiaitan");
-        assert_eq!(find_command("giagiaitan").unwrap().role, 0);
-        assert_eq!(find_command("giagiaitan").unwrap().category, "Giải trí");
-        assert_eq!(
-            menu_group_for_command(find_command("giagiaitan").unwrap()),
-            Some("hidden")
-        );
+        // 9 lệnh mới trong ngày 2026-12-02 đã xóa (doatxa, xemtrom,
+        // tuhuy, chumo, mo, giaadmin, kickao, giagiaitan, ve): không
+        // còn tra được tên/alias nào của chúng.
+        for dead in ["doatxa", "đoạtxá", "xemtrom", "xemtrộm", "tuhuy", "tựhủy",
+            "chumo", "chữmờ", "mo", "mở", "giaadmin", "giảadmin",
+            "kickao", "kickảo", "giagiaitan", "giảgiảitán", "ve", "vẽ"] {
+            assert!(find_command(dead).is_none(), "lệnh đã xóa vẫn tra được: {dead}");
+        }
         // scl/stk là 2 lệnh đặc biệt không có config chuẩn.
         assert_eq!(find_command("scl").unwrap().category, "Nhạc");
         assert_eq!(find_command("stk").unwrap().version, "2.0.0");
@@ -2803,29 +2709,10 @@ mod cmd_events_admin_tests {
         // /style: tìm được, role 2 (chỉ QTV Bot/Admin), nhóm menu "bot".
         assert_eq!(find_command("style").unwrap().role, 2);
         assert_eq!(find_command("style").unwrap().category, "Hệ thống");
-        // /giảadmin: tìm được cả tên có dấu lẫn alias không dấu, role 0,
-        // category "Hành động", nhóm menu "hidden" (như /hon).
-        assert_eq!(find_command("giảadmin").unwrap().name, "giảadmin");
-        assert_eq!(find_command("giaadmin").unwrap().name, "giảadmin");
-        assert_eq!(find_command("giảadmin").unwrap().role, 0);
-        assert_eq!(find_command("giảadmin").unwrap().category, "Hành động");
-        assert_eq!(
-            menu_group_for_command(find_command("giảadmin").unwrap()),
-            Some("hidden")
-        );
         // /mybank: tìm được, role 0, category "Tiện ích", nhóm menu "public".
         assert_eq!(find_command("mybank").unwrap().role, 0);
         assert_eq!(find_command("mybank").unwrap().category, "Tiện ích");
         assert_eq!(find_command("mybank").unwrap().usage, "mybank");
-        // /ve: tên chính "ve" (ASCII, quy ước repo), alias "vẽ" (hiển
-        // thị menu vẫn "vẽ"); tìm được cả 2 dạng, role 0, nhóm menu
-        // "hidden" (category AI như /ask).
-        assert_eq!(find_command("ve").unwrap().name, "ve");
-        assert_eq!(find_command("vẽ").unwrap().name, "ve");
-        assert_eq!(find_command("VẼ").unwrap().name, "ve");
-        assert_eq!(find_command("ve").unwrap().role, 0);
-        assert_eq!(find_command("ve").unwrap().category, "AI");
-        assert_eq!(find_command("ve").unwrap().usage, "vẽ <mô tả>");
         // /tt: lệnh game mới (GĐ1 Tu Tiên), alias "tt" của tiktok đã gỡ
         // để /tt không còn trỏ sang tiktok.
         assert_eq!(find_command("tt").unwrap().name, "tt");
@@ -2835,33 +2722,6 @@ mod cmd_events_admin_tests {
         assert_eq!(find_command("add").unwrap().role, 2);
         assert_eq!(find_command("add").unwrap().category, "Hệ thống");
         assert_eq!(find_command("add").unwrap().usage, "add theme <tên> | add word <từ> | add gif <url>");
-        // /kickảo: tìm được qua tên + alias không dấu, role 0,
-        // category "Giải trí", nhóm menu "hidden" (như gif/meme/pin).
-        assert_eq!(find_command("kickảo").unwrap().name, "kickảo");
-        assert_eq!(find_command("kickao").unwrap().name, "kickảo");
-        assert_eq!(find_command("kickảo").unwrap().role, 0);
-        assert_eq!(find_command("kickảo").unwrap().category, "Hành động");
-        assert_eq!(find_command("kickảo").unwrap().usage, "kickảo @người");
-        assert_eq!(
-            menu_group_for_command(find_command("kickảo").unwrap()),
-            Some("hidden")
-        );
-        // /chumo + /mo: tìm được, role 0, category "Tiện ích", nhóm
-        // menu "public"; alias có dấu "chữmờ"/"mở" tra được như "hôn".
-        assert_eq!(find_command("chumo").unwrap().role, 0);
-        assert_eq!(find_command("chumo").unwrap().category, "Tiện ích");
-        assert_eq!(find_command("chữmờ").unwrap().name, "chumo");
-        assert_eq!(find_command("mo").unwrap().role, 0);
-        assert_eq!(find_command("mo").unwrap().category, "Tiện ích");
-        assert_eq!(find_command("mở").unwrap().name, "mo");
-        assert_eq!(
-            menu_group_for_command(find_command("chumo").unwrap()),
-            Some("public")
-        );
-        assert_eq!(
-            menu_group_for_command(find_command("mo").unwrap()),
-            Some("public")
-        );
         // /get: tìm được, role 0 (subcommand qr cho mọi người; subcommand
         // dis role 2 kiểm tra quyền trong handler), category "Tiện ích".
         assert_eq!(find_command("get").unwrap().role, 0);
@@ -2870,15 +2730,6 @@ mod cmd_events_admin_tests {
             find_command("get").unwrap().usage,
             "get dis [số_lượng] | get qr <chữ/link>"
         );
-        // /xemtrom + /tuhuy (batch 4 bí thuật, worker w1): role 0,
-        // category "Tiện ích" → nhóm menu "tools"; alias có dấu vẫn tra
-        // được như "hôn" → "hon".
-        assert_eq!(find_command("xemtrom").unwrap().role, 0);
-        assert_eq!(find_command("xemtrom").unwrap().category, "Tiện ích");
-        assert_eq!(find_command("xemtrộm").unwrap().name, "xemtrom");
-        assert_eq!(find_command("tuhuy").unwrap().role, 0);
-        assert_eq!(find_command("tuhuy").unwrap().category, "Tiện ích");
-        assert_eq!(find_command("tựhủy").unwrap().name, "tuhuy");
     }
 
     #[test]
@@ -2917,19 +2768,7 @@ mod cmd_events_admin_tests {
             Some("hidden")
         );
         assert_eq!(
-            menu_group_for_command(find_command("kickảo").unwrap()),
-            Some("hidden")
-        );
-        assert_eq!(
             menu_group_for_command(find_command("ask").unwrap()),
-            Some("hidden")
-        );
-        assert_eq!(
-            menu_group_for_command(find_command("vẽ").unwrap()),
-            Some("hidden")
-        );
-        assert_eq!(
-            menu_group_for_command(find_command("giagiaitan").unwrap()),
             Some("hidden")
         );
         assert_eq!(
@@ -2943,15 +2782,6 @@ mod cmd_events_admin_tests {
         assert_eq!(
             menu_group_for_command(find_command("add").unwrap()),
             Some("bot")
-        );
-        // /xemtrom + /tuhuy: category "Tiện ích" → fallback tools.
-        assert_eq!(
-            menu_group_for_command(find_command("xemtrom").unwrap()),
-            Some("tools")
-        );
-        assert_eq!(
-            menu_group_for_command(find_command("tuhuy").unwrap()),
-            Some("tools")
         );
         assert_eq!(
             menu_group_for_command(find_command("caro").unwrap()),
@@ -2976,11 +2806,11 @@ mod cmd_events_admin_tests {
     }
 
     #[test]
-    fn collect_menu_groups_admin_thay_du_82_lenh() {
-        // 83 lệnh trừ "menu" (menuGroupForCommand trả null) = 82.
+    fn collect_menu_groups_admin_thay_du_73_lenh() {
+        // 74 lệnh trừ "menu" (menuGroupForCommand trả null) = 73.
         let groups = collect_menu_groups(true, false);
         let total: usize = groups.iter().map(|g| g.count).sum();
-        assert_eq!(total, 82);
+        assert_eq!(total, 73);
         let count = |slug: &str| {
             groups
                 .iter()
@@ -2989,20 +2819,20 @@ mod cmd_events_admin_tests {
                 .unwrap_or(0)
         };
         assert_eq!(count("info"), 2);
-        assert_eq!(count("public"), 10);
+        assert_eq!(count("public"), 8);
         assert_eq!(count("music"), 2);
         assert_eq!(count("game"), 5);
-        assert_eq!(count("tools"), 7);
+        assert_eq!(count("tools"), 5);
         assert_eq!(count("anti"), 24);
         assert_eq!(count("manager"), 3);
         assert_eq!(count("admin"), 8);
         assert_eq!(count("bot"), 8);
-        assert_eq!(count("hidden"), 13);
+        assert_eq!(count("hidden"), 8);
         assert_eq!(count("test"), 0);
         // Người thường chỉ thấy lệnh role 0.
         let pub_groups = collect_menu_groups(false, false);
         let pub_total: usize = pub_groups.iter().map(|g| g.count).sum();
-        assert!(pub_total < 82);
+        assert!(pub_total < 73);
         assert!(pub_groups.iter().all(|g| g
             .commands
             .iter()
@@ -3015,15 +2845,15 @@ mod cmd_events_admin_tests {
         assert!(text.starts_with("JOHNTRAN · COMMAND CENTER\n"));
         assert!(text.contains("📂 Anti · 24 lệnh · /anti"));
         assert!(text.contains("📂 Bot · 8 lệnh · /bot"));
-        assert!(text.contains("📂 Tools · 7 lệnh · /tools"));
-        assert!(text.ends_with("Tổng: 82 lệnh"));
+        assert!(text.contains("📂 Tools · 5 lệnh · /tools"));
+        assert!(text.ends_with("Tổng: 73 lệnh"));
     }
 
     #[test]
     fn cmd_folders_text_dung_format_js() {
         let text = cmd_folders_text("/", "JOHNTRAN", "1.0.0", true, false);
         assert!(text.contains("╭━━━〔 JOHNTRAN · TOÀN BỘ LỆNH 〕━━━╮"));
-        assert!(text.contains("│ 11 thư mục · 82 lệnh"));
+        assert!(text.contains("│ 11 thư mục · 73 lệnh"));
         assert!(text.contains("│ 〔🎵 Nhạc · 2〕"));
         assert!(text.contains(
             "│   • /scl <từ khóa | số thứ tự | next> — Tìm và tải nhạc từ SoundCloud"
@@ -3054,7 +2884,7 @@ mod cmd_events_admin_tests {
     fn cmd_step_cac_nhanh() {
         // list / folders / info / help.
         match cmd_step(&args(&["list"]), "/", "JOHNTRAN", "1.0.0", true, false) {
-            AdminStep::Reply(t) => assert!(t.contains("Tổng: 82 lệnh")),
+            AdminStep::Reply(t) => assert!(t.contains("Tổng: 73 lệnh")),
             other => panic!("sai bước: {other:?}"),
         }
         match cmd_step(&args(&["info", "lyric"]), "/", "JOHNTRAN", "1.0.0", true, false) {
