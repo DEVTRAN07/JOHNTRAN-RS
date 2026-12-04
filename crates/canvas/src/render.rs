@@ -545,6 +545,9 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         "anti-panel" | "anti_panel" => render_anti_panel(spec),
         // Thẻ VIP (vip.js renderVipCard).
         "vip" | "vip-card" | "vip_card" => render_vip_card(spec),
+        // Thẻ rank / level-up — mẫu 1 (discord-card-canvas): avatar +
+        // viền accent, tên accent, số LVL/RANK lớn, thanh XP.
+        "rank" | "rank-card" | "rank_card" => render_rank_card(spec),
         // Thẻ card generic (index.js renderCardToFile).
         "card" => render_card(spec),
         // Thẻ hồ sơ thành viên /card (profileCard.js).
@@ -4975,6 +4978,161 @@ fn render_vip_card(spec: &Value) -> Pixmap {
     pm
 }
 
+/// Thẻ rank / level-up — port mẫu 1 (discord-card-canvas, rank card
+/// 1000×250, chỉ lấy BỐ CỤC/ý tưởng, không copy code): avatar trái +
+/// viền accent, tên màu accent, số LVL/RANK lớn (60px mono đậm), thanh
+/// XP tiến độ. Màu Aurora Flat cố định (nền #0a0f1a, panel #101c2e,
+/// chữ mô tả #8fa3b8, JetBrains Mono cho nhãn/số); accent đổi theo
+/// palette (`RankPalette`: Cyan mặc định #62dcff / Orange #ff9f43 —
+/// giữ nguyên bố cục, chỉ đổi màu accent).
+/// Spec: { "type": "rank-card", "name", "level", "xp", "xpNeeded",
+///         "rank" (0 = chưa biết), "avatarPath" ("" = monogram),
+///         "levelUp" (true = nhãn "LEVEL UP!", false = "RANK"),
+///         "palette": "cyan" | "orange" }.
+fn render_rank_card(spec: &Value) -> Pixmap {
+    use crate::menu_style::{FLAT_INK2, FLAT_MUTE, RankPalette};
+    let fonts = Fonts::load();
+    let w = WIDTH;
+    let h = s(250.0) as u32;
+    let mut pm = new_pixmap(w, h);
+    flat_bg(&mut pm, w, h);
+    let accent = Rgba::from_hex(RankPalette::from_spec(spec).accent_hex(), 1.0);
+    let ink2 = Rgba::from_hex(FLAT_INK2, 1.0);
+    let muted = Rgba::from_hex(FLAT_MUTE, 1.0);
+
+    // Avatar trái + viền accent (ảnh thật khi có avatarPath, không thì
+    // monogram như mọi thẻ khác; viền vẽ lại bằng accent của palette
+    // vì draw_avatar tự vẽ viền cyan khi fallback).
+    let name = sanitize_glyphs(get_str(spec, "name").unwrap_or("Người dùng"));
+    let avatar_path = get_str(spec, "avatarPath").filter(|p| !p.is_empty());
+    let av_d = s(140.0);
+    let av_cx = s(24.0) + av_d / 2.0;
+    let av_cy = h as f32 / 2.0;
+    draw_avatar(&mut pm, &fonts, av_cx, av_cy, av_d, &name, avatar_path);
+    stroke_circle(
+        &mut pm,
+        av_cx,
+        av_cy,
+        av_d / 2.0,
+        &accent,
+        s(3.0),
+    );
+
+    // Nhãn + tên (tên màu accent, như mẫu 1).
+    let text_x = s(190.0);
+    let level_up = spec
+        .get("levelUp")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    draw_text_mono(
+        &mut pm,
+        &fonts,
+        if level_up { "LEVEL UP!" } else { "RANK" },
+        text_x,
+        s(72.0),
+        s(11.0),
+        true,
+        &accent,
+    );
+    draw_text_max(
+        &mut pm,
+        &fonts,
+        &name,
+        text_x,
+        s(108.0),
+        s(250.0),
+        s(26.0),
+        true,
+        &accent,
+    );
+
+    // Số LVL / RANK lớn (60px mono đậm) — 2 khối phải.
+    let level = get_i64(spec, "level", 1).max(1);
+    let rank = get_i64(spec, "rank", 0);
+    for (i, (label, num, num_color)) in [
+        ("LVL", level.to_string(), accent),
+        (
+            "RANK",
+            if rank > 0 {
+                format!("#{rank}")
+            } else {
+                "—".to_string()
+            },
+            if rank > 0 { accent } else { muted },
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bx = s(450.0) + i as f32 * s(150.0);
+        draw_text_mono(&mut pm, &fonts, label, bx, s(72.0), s(11.0), true, &muted);
+        draw_text_mono(&mut pm, &fonts, num, bx, s(126.0), s(60.0), true, num_color);
+    }
+
+    // Thanh XP tiến độ + dòng EXP mono.
+    let xp = get_i64(spec, "xp", 0).max(0);
+    let need = get_i64(spec, "xpNeeded", 0).max(0);
+    let bar_x = text_x;
+    let bar_w = w as f32 - s(24.0) - bar_x;
+    let bar_y = s(165.0);
+    let bar_h = s(12.0);
+    fill_rounded_rect(
+        &mut pm,
+        bar_x,
+        bar_y,
+        bar_w,
+        bar_h,
+        bar_h / 2.0,
+        &Rgba(255, 255, 255, 0.10),
+    );
+    let pct = if need > 0 {
+        (xp as f32 / need as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if pct > 0.0 {
+        fill_rounded_rect(
+            &mut pm,
+            bar_x,
+            bar_y,
+            (bar_w * pct).max(s(8.0)),
+            bar_h,
+            bar_h / 2.0,
+            &accent,
+        );
+    }
+    let exp_txt = if need > 0 {
+        format!("EXP {xp}/{need}")
+    } else {
+        format!("EXP {xp}")
+    };
+    draw_text_mono(&mut pm, &fonts, &exp_txt, bar_x, s(200.0), s(11.0), true, &ink2);
+    if need > 0 {
+        draw_text_mono_right(
+            &mut pm,
+            &fonts,
+            &format!("{}%", (pct * 100.0).round() as i64),
+            w as f32 - s(24.0),
+            s(200.0),
+            s(11.0),
+            true,
+            &muted,
+        );
+    }
+    // Chân phải, mono nhỏ.
+    draw_text_mono_right(
+        &mut pm,
+        &fonts,
+        "JOHNTRAN",
+        w as f32 - s(24.0),
+        s(236.0),
+        s(10.0),
+        true,
+        &muted,
+    );
+    pm
+}
+
 /// Thẻ card generic — JS index.js renderCardToFile.
 /// Spec: { chip, brand?, title, subtitle?, sections: [{ title, lines: [..] }],
 ///         footer? }.
@@ -5160,6 +5318,12 @@ fn draw_fallback_cover(pm: &mut Pixmap, fonts: &Fonts, x: f32, y: f32, size: f32
 /// Lưới tìm nhạc — JS renderSearchGrid.
 /// Spec: { query, tracks: [{ title, artist, duration?, views?, thumbnailPath? }],
 ///         page, totalPages, source?, prefix? }.
+/// Kết quả tìm nhạc /scl — dạng HÀNG (mẫu NDQ search-canvas.js, chỉ lấy
+/// BỐ CỤC/ý tưởng, không copy code): mỗi bài 1 hàng 130px — badge hạng
+/// xanh #4CAF50 + số thứ tự, thumb TRÒN 120px, vạch chia dọc, tiêu đề +
+/// nghệ sĩ + stats nối bằng " • ". Nhóm chọn mẫu 7 "Aurora Flat" thì
+/// nền/panel/màu chữ dùng token Flat cố định, còn lại giữ Aurora cũ
+/// (cùng bố cục hàng, chỉ đổi token).
 fn render_search_grid(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
@@ -5167,22 +5331,32 @@ fn render_search_grid(spec: &Value) -> Pixmap {
     let w = WIDTH;
     let tracks = get_arr(spec, "tracks");
     let per_page = 9usize;
-    let cols = 3usize;
-    let gap_x = s(16.0);
-    let gap_y = s(14.0);
     let pad = s(24.0);
-    let art = s(176.0);
-    let card_h = s(292.0);
+    let row_pitch = s(150.0);
+    let row_h = s(130.0);
+    let thumb_d = s(120.0);
     let header_h = s(112.0);
     let footer_h = s(106.0);
     let shown = tracks.len().min(per_page);
-    let rows = (shown + cols - 1) / cols;
-    let h = (header_h + rows as f32 * (card_h + gap_y) + footer_h) as u32;
+    let h = (header_h + shown as f32 * row_pitch + footer_h) as u32;
     let mut pm = new_pixmap(w, h);
-    paint_aurora_background(&mut pm, w, h);
-    let text = pal.ink;
-    let muted = pal.mute;
-    let accent = pal.accent;
+    // Token theo style: Flat (mẫu 7) → màu cố định; Aurora cũ → palette.
+    let flat = crate::menu_style::flat_enabled(spec);
+    let (text, muted, accent) = if flat {
+        use crate::menu_style::{FLAT_ACCENT, FLAT_INK, FLAT_MUTE};
+        flat_bg(&mut pm, w, h);
+        (
+            Rgba::from_hex(FLAT_INK, 1.0),
+            Rgba::from_hex(FLAT_MUTE, 1.0),
+            Rgba::from_hex(FLAT_ACCENT, 1.0),
+        )
+    } else {
+        paint_aurora_background(&mut pm, w, h);
+        (pal.ink, pal.mute, pal.accent)
+    };
+    // Màu tiêu đề header: Flat → accent cố định; Aurora cũ → accent
+    // randomize_text như trước.
+    let head_accent = if flat { accent } else { tc.accent };
 
     let query = get_str(spec, "query").unwrap_or("");
     let source = get_str(spec, "source").unwrap_or("SoundCloud");
@@ -5194,7 +5368,7 @@ fn render_search_grid(spec: &Value) -> Pixmap {
         s(44.0),
         s(9.0),
         true,
-        &tc.accent,
+        &head_accent,
     );
     draw_text_shadowed(
         &mut pm,
@@ -5221,99 +5395,140 @@ fn render_search_grid(spec: &Value) -> Pixmap {
         &muted,
     );
 
-    let card_w = (w as f32 - 2.0 * pad - (cols as f32 - 1.0) * gap_x) / cols as f32;
     for (i, t) in tracks.iter().take(per_page).enumerate() {
-        let col = i % cols;
-        let row = i / cols;
-        let x = pad + col as f32 * (card_w + gap_x);
-        let y = header_h + row as f32 * (card_h + gap_y);
-        panel_aurora(&mut pm, x, y, card_w, card_h, s(12.0), None);
-        // Ảnh bìa.
-        let thumb = get_str(t, "thumbnailPath");
-        let drew_thumb = thumb.map(|p| {
-            draw_cover_image(
-                &mut pm,
-                p,
-                x + s(8.0),
-                y + s(8.0),
-                art,
-                art,
-                Clip::RoundRect {
-                    x: x + s(8.0),
-                    y: y + s(8.0),
-                    w: art,
-                    h: art,
-                    r: s(10.0),
-                },
-            )
-        }).unwrap_or(false);
-        if !drew_thumb {
-            draw_fallback_cover(&mut pm, &fonts, x + s(8.0), y + s(8.0), art, i as u64 + 7);
+        let y = header_h + i as f32 * row_pitch;
+        let x = pad;
+        let row_w = w as f32 - 2.0 * pad;
+        if flat {
+            flat_panel(&mut pm, x, y, row_w, row_h, s(10.0));
+        } else {
+            panel_aurora(&mut pm, x, y, row_w, row_h, s(10.0), None);
         }
-        // Badge số thứ tự.
-        let idx = format!("{}", i + 1);
-        fill_circle(
+        // Badge hạng xanh + số thứ tự (góc trái hàng).
+        let badge_w = s(50.0);
+        let badge_h = s(40.0);
+        fill_rounded_rect(
             &mut pm,
-            x + s(24.0),
-            y + s(24.0),
-            s(13.0),
-            &Rgba::from_hex("#040d1d", 0.85),
-        );
-        stroke_circle(
-            &mut pm,
-            x + s(24.0),
-            y + s(24.0),
-            s(13.0),
-            &Rgba::from_hex("#62dcff", 0.7),
-            s(1.0),
+            x,
+            y,
+            badge_w,
+            badge_h,
+            s(10.0),
+            &Rgba::from_hex("#4CAF50", 1.0),
         );
         draw_text_centered(
             &mut pm,
             &fonts,
-            &idx,
-            x + s(24.0),
+            &format!("{}", i + 1),
+            x + badge_w / 2.0,
             y + s(28.0),
-            s(11.0),
+            s(24.0),
             true,
-            &tc.accent,
+            &Rgba::from_hex("#ffffff", 1.0),
         );
-        // Tiêu đề + nghệ sĩ.
-        let title = get_str(t, "title").unwrap_or("Không tên");
-        let title_lines = wrap_text_lines(&fonts, title, s(15.0), true, card_w - s(24.0));
-        let mut ty = y + art + s(34.0);
-        for ln in title_lines.iter().take(2) {
-            draw_text(&mut pm, &fonts, ln, x + s(12.0), ty, s(15.0), true, &text);
-            ty += s(20.0);
+        // Thumb tròn 120px + viền; thiếu ảnh thì vòng tròn phẳng + ♪.
+        let thumb_x = x + badge_w + s(15.0);
+        let thumb_y = y + s(5.0);
+        let thumb_cx = thumb_x + thumb_d / 2.0;
+        let thumb_cy = thumb_y + thumb_d / 2.0;
+        let thumb = get_str(t, "thumbnailPath");
+        let drew_thumb = thumb
+            .map(|p| {
+                draw_cover_image(
+                    &mut pm,
+                    p,
+                    thumb_x,
+                    thumb_y,
+                    thumb_d,
+                    thumb_d,
+                    Clip::Circle {
+                        cx: thumb_cx,
+                        cy: thumb_cy,
+                        r: thumb_d / 2.0,
+                    },
+                )
+            })
+            .unwrap_or(false);
+        if !drew_thumb {
+            fill_circle(
+                &mut pm,
+                thumb_cx,
+                thumb_cy,
+                thumb_d / 2.0,
+                &Rgba::from_hex("#16273f", 1.0),
+            );
+            draw_text_centered(
+                &mut pm,
+                &fonts,
+                "♪",
+                thumb_cx,
+                thumb_cy + s(14.0),
+                s(40.0),
+                true,
+                &accent,
+            );
         }
+        stroke_circle(
+            &mut pm,
+            thumb_cx,
+            thumb_cy,
+            thumb_d / 2.0,
+            &Rgba(255, 255, 255, 0.35),
+            s(1.0),
+        );
+        // Vạch chia dọc giữa thumb và text.
+        let div_x = thumb_x + thumb_d + s(20.0);
+        fill_rect(
+            &mut pm,
+            div_x,
+            thumb_y + s(15.0),
+            s(3.0),
+            s(90.0),
+            Rgba(255, 255, 255, 0.2),
+        );
+        // Tiêu đề + nghệ sĩ + stats nối bằng " • ".
+        let text_x = div_x + s(20.0);
+        let text_w = x + row_w - s(16.0) - text_x;
+        let title = get_str(t, "title").unwrap_or("Không tên");
+        draw_text_max(
+            &mut pm,
+            &fonts,
+            title,
+            text_x,
+            y + s(45.0),
+            text_w,
+            s(24.0),
+            true,
+            &text,
+        );
         let artist = get_str(t, "artist").unwrap_or("Không rõ");
         draw_text_max(
             &mut pm,
             &fonts,
             artist,
-            x + s(12.0),
-            ty + s(4.0),
-            card_w - s(24.0),
-            s(11.0),
+            text_x,
+            y + s(80.0),
+            text_w,
+            s(20.0),
             false,
             &muted,
         );
-        // Thanh stats: thời lượng + lượt nghe.
         let dur = get_str(t, "duration").unwrap_or("");
         let views = get_str(t, "views").unwrap_or("");
-        let stats = match (dur.is_empty(), views.is_empty()) {
-            (false, false) => format!("{dur} · {views}"),
-            (false, true) => dur.to_string(),
-            (true, false) => views.to_string(),
-            (true, true) => String::new(),
-        };
-        if !stats.is_empty() {
-            draw_text(
+        let likes = get_str(t, "likes").unwrap_or("");
+        let stats_parts: Vec<&str> = [dur, views, likes]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !stats_parts.is_empty() {
+            draw_text_mono_max(
                 &mut pm,
                 &fonts,
-                &stats,
-                x + s(12.0),
-                y + card_h - s(16.0),
-                s(10.0),
+                &stats_parts.join(" • "),
+                text_x,
+                y + s(115.0),
+                text_w,
+                s(14.0),
                 false,
                 &muted,
             );
@@ -5776,7 +5991,9 @@ fn render_now_playing(spec: &Value) -> Pixmap {
     let tc = pal.randomize_text(render_seed());
     let w = WIDTH;
     let cover = s(280.0);
-    let h = s(570.0) as u32;
+    // Cao 640 (cũ 570): thêm hàng stats dưới nghệ sĩ; TIME pill + panel
+    // dưới dời xuống để không đè nhau (bản cũ pill đã chạm panel).
+    let h = s(640.0) as u32;
     let mut pm = new_pixmap(w, h);
     paint_aurora_background(&mut pm, w, h);
     let text = pal.ink;
@@ -5836,6 +6053,42 @@ fn render_now_playing(spec: &Value) -> Pixmap {
         &Rgba::from_hex("#62dcff", 0.45),
         s(1.5),
     );
+    // Badge nguồn (mẫu NDQ music-canvas: icon nguồn góc thumb) — không
+    // có asset icon SoundCloud trong repo và đường render không được gọi
+    // mạng, nên vẽ huy hiệu tròn accent + 2 chữ cái đầu của nguồn
+    // ("SC" cho SoundCloud), góc dưới-phải thumb.
+    if let Some(source) = get_str(spec, "source").filter(|s| !s.trim().is_empty()) {
+        let code: String = source
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        if !code.is_empty() {
+            let badge_r = s(22.0);
+            let badge_cx = cx + cover / 2.0 - s(16.0);
+            let badge_cy = cy + cover - s(16.0);
+            fill_circle(&mut pm, badge_cx, badge_cy, badge_r, &pal.accent);
+            stroke_circle(
+                &mut pm,
+                badge_cx,
+                badge_cy,
+                badge_r,
+                &Rgba::from_hex("#040d1d", 0.9),
+                s(1.5),
+            );
+            draw_text_mono_centered(
+                &mut pm,
+                &fonts,
+                &code,
+                badge_cx,
+                badge_cy + s(4.0),
+                s(12.0),
+                true,
+                &Rgba::from_hex("#0a0f1a", 1.0),
+            );
+        }
+    }
     let title = get_str(spec, "title").unwrap_or("Không tên");
     let ty = cy + cover + s(44.0);
     for (i, ln) in wrap_text_lines(&fonts, title, s(26.0), true, w as f32 - s(80.0))
@@ -5865,6 +6118,26 @@ fn render_now_playing(spec: &Value) -> Pixmap {
         false,
         &muted,
     );
+    // Hàng stats nhỏ (mẫu NDQ music-canvas) — chỉ hiện stat nào API có
+    // số: router chỉ nhét "plays"/"likes" khi > 0, renderer nối bằng " • ".
+    let plays = get_str(spec, "plays").unwrap_or("");
+    let likes = get_str(spec, "likes").unwrap_or("");
+    let stats_parts: Vec<&str> = [plays, likes]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !stats_parts.is_empty() {
+        draw_text_mono_centered(
+            &mut pm,
+            &fonts,
+            &stats_parts.join(" • "),
+            cx,
+            ty + s(92.0),
+            s(13.0),
+            false,
+            &muted,
+        );
+    }
     let dur = get_str(spec, "duration").unwrap_or("");
     if !dur.is_empty() {
         let pill = format!("TIME  {dur}");
@@ -5872,7 +6145,7 @@ fn render_now_playing(spec: &Value) -> Pixmap {
         fill_rounded_rect(
             &mut pm,
             cx - pw / 2.0,
-            ty + s(84.0),
+            ty + s(112.0),
             pw,
             s(24.0),
             s(12.0),
@@ -5883,7 +6156,7 @@ fn render_now_playing(spec: &Value) -> Pixmap {
             &fonts,
             &pill,
             cx,
-            ty + s(100.0),
+            ty + s(128.0),
             s(11.0),
             true,
             &tc.accent,
@@ -10696,11 +10969,23 @@ mod tests {
             "duration": "4:12"
         });
         let png = dispatch(&spec).expect("now-playing");
-        assert_eq!(png_size(&png), (750, 570));
+        assert_eq!(png_size(&png), (750, 640));
+        // Có nguồn + stats: badge SC + hàng stats vẫn cùng kích thước.
+        let spec = json!({
+            "type": "music-nowplaying",
+            "title": "Chạy Ngay Đi",
+            "artist": "Sơn Tùng M-TP",
+            "duration": "4:12",
+            "source": "SoundCloud",
+            "plays": "1.2M lượt nghe",
+            "likes": "45K thích"
+        });
+        let png = dispatch(&spec).expect("now-playing có stats");
+        assert_eq!(png_size(&png), (750, 640));
     }
 
     /// now-playing với thumbnailPath: file ảnh local thật → vẽ cover
-    /// (vẫn 750x570); file không tồn tại → vẽ cover fallback, không lỗi.
+    /// (vẫn 750x640); file không tồn tại → vẽ cover fallback, không lỗi.
     #[test]
     fn now_playing_thumbnail_path_hop_le_va_loi() {
         // Dùng 1 PNG do chính renderer vẽ làm "ảnh bìa tải về".
@@ -10724,7 +11009,7 @@ mod tests {
             "thumbnailPath": thumb.to_string_lossy()
         });
         let png = dispatch(&spec).expect("now-playing có thumbnail thật");
-        assert_eq!(png_size(&png), (750, 570));
+        assert_eq!(png_size(&png), (750, 640));
         let spec_bad = json!({
             "type": "music-nowplaying",
             "title": "Chạy Ngay Đi",
@@ -10733,8 +11018,63 @@ mod tests {
             "thumbnailPath": dir.join("khong-co.png").to_string_lossy()
         });
         let png = dispatch(&spec_bad).expect("now-playing thumbnail lỗi phải fallback");
-        assert_eq!(png_size(&png), (750, 570));
+        assert_eq!(png_size(&png), (750, 640));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Thẻ rank mẫu 1: 750×250, Cyan mặc định; Orange đổi accent nhưng
+    /// cùng kích thước; rank 0 (chưa biết) + avatarPath hỏng vẫn vẽ
+    /// (monogram fallback), không lỗi.
+    #[test]
+    fn rank_card_renders_750x250_ca_hai_palette() {
+        for palette in ["cyan", "orange"] {
+            let spec = json!({
+                "type": "rank-card",
+                "name": "Quang Tran",
+                "level": 7,
+                "xp": 120,
+                "xpNeeded": 500,
+                "rank": 3,
+                "avatarPath": "",
+                "levelUp": true,
+                "palette": palette
+            });
+            let png = dispatch(&spec).expect("rank-card");
+            assert!(!png.is_empty(), "rank-card {palette} rỗng");
+            assert_eq!(png_size(&png), (750, 250), "rank-card {palette}");
+        }
+        // Thiếu palette → Cyan mặc định; rank 0 + avatar hỏng → fallback.
+        let spec = json!({
+            "type": "rank-card",
+            "name": "An",
+            "level": 1,
+            "xp": 0,
+            "xpNeeded": 100,
+            "rank": 0,
+            "avatarPath": "/tmp/khong-co-avatar.png",
+            "levelUp": false
+        });
+        let png = dispatch(&spec).expect("rank-card mặc định");
+        assert_eq!(png_size(&png), (750, 250));
+    }
+
+    /// Lưới /scl dạng HÀNG: 3 bài → cao 112 + 3×150 + 106 = 668.
+    #[test]
+    fn search_grid_rows_chieu_cao_theo_so_bai() {
+        let spec = json!({
+            "type": "music-grid",
+            "query": "see tình",
+            "source": "SoundCloud",
+            "page": 1,
+            "totalPages": 2,
+            "tracks": [
+                {"title": "Bài 1", "artist": "Ca sĩ A", "duration": "3:20", "views": "1234 lượt nghe", "likes": "56 thích"},
+                {"title": "Bài 2", "artist": "Ca sĩ B", "duration": "4:00", "views": "98M"},
+                {"title": "Bài 3", "artist": "Ca sĩ C", "duration": "2:30"}
+            ]
+        });
+        let png = dispatch(&spec).expect("music-grid hàng");
+        assert_eq!(png_size(&png), (750, 668));
     }
 
     #[test]

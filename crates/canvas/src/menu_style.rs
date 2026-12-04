@@ -35,6 +35,50 @@ pub const FLAT_ACCENT: &str = "#62dcff";
 pub const FLAT_GOLD: &str = "#f3c46b";
 pub const FLAT_GREEN: &str = "#3ddc97";
 
+// --- Palette accent cho thẻ rank (port mẫu 1, discord-card-canvas) --------
+// Mẫu rank có 2 biến thể màu (xanh/cam) cùng 1 bố cục — chỉ đổi màu
+// accent. Mặc định live là Cyan (#62dcff = FLAT_ACCENT); Orange là biến
+// thể cam của mẫu (#ff9f43). Không có cơ chế chọn palette theo nhóm sẵn
+// sạch (GroupStyle chỉ có menu_style/tb_style) nên palette đi theo spec
+// JSON (`"palette": "orange"`, thiếu → Cyan) + 1 hằng call-site ở router
+// (`RANK_CARD_PALETTE`) — xem `render_rank_card` trong render.rs.
+pub const RANK_PALETTE_ORANGE_HEX: &str = "#ff9f43";
+
+/// Palette accent của thẻ rank — chỉ đổi màu accent, giữ nguyên bố cục.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RankPalette {
+    /// Mặc định live: xanh cyan #62dcff (cùng FLAT_ACCENT).
+    Cyan,
+    /// Biến thể cam của mẫu 1: #ff9f43.
+    Orange,
+}
+
+impl RankPalette {
+    /// Đọc từ spec JSON: `"palette": "orange"` → Orange, còn lại → Cyan.
+    pub fn from_spec(spec: &Value) -> Self {
+        match spec.get("palette").and_then(|v| v.as_str()) {
+            Some(s) if s.eq_ignore_ascii_case("orange") => RankPalette::Orange,
+            _ => RankPalette::Cyan,
+        }
+    }
+
+    /// Mã hex của màu accent theo palette.
+    pub fn accent_hex(self) -> &'static str {
+        match self {
+            RankPalette::Cyan => FLAT_ACCENT,
+            RankPalette::Orange => RANK_PALETTE_ORANGE_HEX,
+        }
+    }
+
+    /// Tên palette để nhét vào spec JSON (`"palette": ...`).
+    pub fn as_spec_str(self) -> &'static str {
+        match self {
+            RankPalette::Cyan => "cyan",
+            RankPalette::Orange => "orange",
+        }
+    }
+}
+
 /// Viền hairline trắng 0.08 — thay viền cyan 0.20–0.54 của Aurora cũ.
 pub fn flat_hairline() -> Rgba {
     Rgba(255, 255, 255, 0.08)

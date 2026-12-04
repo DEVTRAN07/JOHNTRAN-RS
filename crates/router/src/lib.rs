@@ -3332,9 +3332,24 @@ impl Router {
                 "title": track.title,
                 "artist": track.artist,
                 "duration": music::models::format_duration(track.duration),
+                "source": "SoundCloud",
             }),
             thread_id,
         );
+        // Hàng stats nhỏ trên thẻ (mẫu NDQ music-canvas): chỉ nhét stat
+        // nào API có số (> 0) — renderer nối bằng " • ", thiếu thì ẩn.
+        if track.plays > 0 {
+            spec["plays"] = serde_json::json!(format!(
+                "{} lượt nghe",
+                format_plays_short(track.plays)
+            ));
+        }
+        if track.likes > 0 {
+            spec["likes"] = serde_json::json!(format!(
+                "{} thích",
+                format_plays_short(track.likes)
+            ));
+        }
         if let Some(thumb) = &thumb_path {
             spec["thumbnailPath"] = serde_json::json!(thumb.to_string_lossy());
         }
@@ -3698,30 +3713,63 @@ impl Router {
         }
     }
 
-    /// Spec thẻ VIP "Level up!" — đúng `renderVipCard` của rank.js
-    /// (theme success, icon 🎉, 2 rows: Level mới + Cách lên level).
-    fn rank_levelup_spec(new_level: i64, new_xp: i64) -> serde_json::Value {
+    /// Hằng call-site chọn palette thẻ rank (xem `RankPalette` trong
+    /// canvas/menu_style.rs): Cyan mặc định live; đổi thành
+    /// `RankPalette::Orange` để live dùng biến thể cam của mẫu 1 — cùng
+    /// 1 bố cục, chỉ đổi màu accent. Chưa nối vào /style hay cờ nhóm
+    /// (GroupStyle chỉ có menu_style/tb_style, không có cơ chế chọn
+    /// palette sẵn sạch) — đổi 1 hằng này là đổi cả 2 đường render.
+    const RANK_CARD_PALETTE: canvas::menu_style::RankPalette =
+        canvas::menu_style::RankPalette::Cyan;
+
+    /// Spec thẻ rank / level-up — mẫu 1 (discord-card-canvas): avatar +
+    /// viền accent, tên màu accent, số LVL/RANK lớn, thanh XP. Nội dung
+    /// giữ đúng dữ liệu rank.js cũ (level mới + EXP hiện tại/ngưỡng);
+    /// thêm hạng trong nhóm + avatar người lên level ("" = monogram).
+    fn rank_levelup_spec(
+        name: &str,
+        new_level: i64,
+        new_xp: i64,
+        rank: i64,
+        avatar_path: &str,
+    ) -> serde_json::Value {
         serde_json::json!({
-            "type": "vip",
-            "theme": "success",
-            "icon": "🎉",
-            "title": "Level up!",
-            "subtitle": format!("Chúc mừng @. đã lên level {new_level}"),
-            "rows": [
-                {
-                    "label": "Level mới",
-                    "lines": [
-                        format!("🏆 Level {new_level}"),
-                        format!("✨ EXP: {new_xp}/{}", Self::exp_for_level(new_level)),
-                    ],
-                },
-                {
-                    "label": "Cách lên level",
-                    "lines": ["💬 Chat trong nhóm để nhận EXP (30s/lần)"],
-                },
-            ],
-            "footer": "ᴶᴼᴴᴺ ᵀᴿᴬᴺ",
+            "type": "rank-card",
+            "name": name,
+            "level": new_level,
+            "xp": new_xp,
+            "xpNeeded": Self::exp_for_level(new_level),
+            "rank": rank,
+            "avatarPath": avatar_path,
+            "levelUp": true,
+            "palette": Self::RANK_CARD_PALETTE.as_spec_str(),
         })
+    }
+
+    /// Vị trí xếp hạng trong nhóm theo (level, xp): 1 + số người có
+    /// level cao hơn, hoặc cùng level nhưng xp cao hơn. Tính trên JSON
+    /// thô đã đọc (`rankLv_`/`rankXp_`), dùng level/xp MỚI của người
+    /// vừa lên level cho chính mình.
+    fn rank_position(raw: &serde_json::Value, uid: &str, level: i64, xp: i64) -> i64 {
+        let Some(obj) = raw.as_object() else {
+            return 1;
+        };
+        let mut ahead = 0i64;
+        for (k, v) in obj {
+            let Some(other_uid) = k.strip_prefix("rankLv_") else {
+                continue;
+            };
+            if other_uid == uid {
+                continue;
+            }
+            let other_lv = Self::raw_i64(Some(v)).max(1);
+            let other_xp =
+                Self::raw_i64(raw.get(format!("rankXp_{other_uid}").as_str())).max(0);
+            if other_lv > level || (other_lv == level && other_xp > xp) {
+                ahead += 1;
+            }
+        }
+        ahead + 1
     }
 
     /// Gửi thẻ level-up (chạy nền, không chặn đường tin thường).
@@ -3734,21 +3782,23 @@ impl Router {
         name: String,
         new_level: i64,
         new_xp: i64,
+        rank: i64,
+        avatar_path: String,
     ) {
         let (header, mention) = Self::direct_tag_header(&name, &uid);
         let caption = format!("{header}🎉 Chúc mừng bạn đã lên level {new_level}!");
         let mentions = vec![mention];
-        let spec = Self::rank_levelup_spec(new_level, new_xp);
+        let spec = Self::rank_levelup_spec(&name, new_level, new_xp, rank, &avatar_path);
         // Thẻ level-up gửi ở task nền (không nằm trong task lệnh nên
         // đồng hồ render không cộng vào lệnh nào — chỉ ghi aggregate
         // theo loại thẻ, xem `note_render_ms`).
         let render_started = Instant::now();
-        // perf3: JPEG thay PNG Best — thẻ VIP tổng encode+upload thắng
+        // perf3: JPEG thay PNG Best — thẻ rank tổng encode+upload thắng
         // ở cả 2 mức upload đã đo (như menu 750x527: 403ms vs 718ms
         // @4.7ms/KB, 1110ms vs 1764ms @13.3ms/KB), cùng q88 như mọi
         // thẻ JPEG khác (gửi ở task nền nên không chặn lệnh).
         let rendered_jpg = canvas::render_jpeg(&spec);
-        commands::metrics::note_render_ms("vip", render_started.elapsed().as_millis() as u64);
+        commands::metrics::note_render_ms("rank-card", render_started.elapsed().as_millis() as u64);
         match rendered_jpg {
             Ok(jpg) => {
                 let path = std::env::temp_dir().join(format!(
@@ -3798,7 +3848,7 @@ impl Router {
     /// tin của chính acc bot, mỗi người 30s mới được cộng 1 lần.
     /// Lưu đúng key JS (`rankExp_<uid>` / `rankLv_<uid>` / `rankXp_<uid>`)
     /// để dữ liệu rank cũ của nhóm dùng tiếp được.
-    /// Side effect — không đổi reply; lên level thì thẻ VIP gửi nền.
+    /// Side effect — không đổi reply; lên level thì thẻ rank gửi nền.
     /// Mọi lỗi đều nuốt lặng để không bao giờ làm hỏng đường tin thường.
     async fn rank_award(&self, thread_id: &str, uid_from: &str, text: &str, prefix: &str) {
         let content = text.trim();
@@ -3855,15 +3905,19 @@ impl Router {
             if let Err(e) = self.thread_store.store.flush().await {
                 println!("[rank] flush sau khi lên level lỗi: {e}");
             }
-            let (name_opt, _, _) = self.requester_profile(uid_from).await;
+            // Avatar lấy qua requester_profile (cache 15 phút; hàm này
+            // đã gọi sẵn ở nhánh này từ trước — không thêm round-trip
+            // mới; trống → thẻ rank vẽ monogram).
+            let (name_opt, _, avatar_path) = self.requester_profile(uid_from).await;
             let mut name = name_opt.unwrap_or_default();
             if !Self::usable_display_name(&name) {
                 name = self.requester_name(uid_from).await;
             }
+            let rank = Self::rank_position(&raw, uid_from, new_level, new_xp);
             let thread_id = thread_id.to_string();
             let uid = uid_from.to_string();
             tokio::spawn(Self::send_rank_levelup(
-                bot, thread_id, uid, name, new_level, new_xp,
+                bot, thread_id, uid, name, new_level, new_xp, rank, avatar_path,
             ));
         }
     }
@@ -3946,7 +4000,7 @@ impl Router {
                 return Reply::None;
             }
             // Rank/EXP (plugins/events/rank.js): tin thường đủ dài trong
-            // nhóm bật event_rank được cộng EXP; lên level thì thẻ VIP
+            // nhóm bật event_rank được cộng EXP; lên level thì thẻ rank
             // gửi nền. Side effect — không đổi reply; chạy trước AFK /
             // game / nav để cả nước đi game cũng được cộng EXP như JS
             // (chỉ lệnh mới bị trừ).
@@ -4434,16 +4488,19 @@ impl Router {
                     "artist": t.artist,
                     "duration": format_duration_sec(t.duration),
                     "views": format_plays_short(t.plays),
+                    "likes": if t.likes > 0 {
+                        format!("{} thích", format_plays_short(t.likes))
+                    } else {
+                        String::new()
+                    },
                     "thumbnailPath": thumbs[i].as_deref().unwrap_or(""),
                 })
             })
             .collect();
 
         // /style: nhóm chọn mẫu 7 "Aurora Flat" → nhét "flat": true vào
-        // spec lưới nhạc. LƯU Ý: cây Flat hiện chưa có renderer flat cho
-        // "music-grid" (render_search_grid không đọc flat_enabled) nên
-        // token này hôm nay chưa đổi hình — nó có sẵn để worker renderer
-        // sau bật flat cho lưới nhạc mà không phải sửa lại đường nối.
+        // spec lưới nhạc; render_search_grid đọc flat_enabled để vẽ
+        // nền/panel/màu chữ Flat (cùng bố cục hàng).
         let spec = commands::stylecmd::with_flat_for_group(
             serde_json::json!({
                 "type": "music-grid",
@@ -4815,9 +4872,10 @@ impl Router {
     }
 
     /// Spec cho renderer `music-grid` (canvas::render_search_grid):
-    /// 9 bài đầu trang 1, mỗi bài có title/artist/duration/views +
+    /// 9 bài đầu trang 1, mỗi bài có title/artist/duration/views/likes +
     /// `thumbnailPath` (file local đã tải; thiếu thì renderer vẽ cover
-    /// fallback). Thuần túy, test được không cần mạng.
+    /// fallback). Thuần túy, test được không cần mạng. Chỉ nhét stat nào
+    /// API có số: views/likes "" khi bằng 0 (renderer ẩn stat trống).
     fn search_grid_spec(
         query: &str,
         tracks: &[music::Track],
@@ -4840,6 +4898,11 @@ impl Router {
                     },
                     "views": if t.plays > 0 {
                         format!("{} lượt nghe", t.plays)
+                    } else {
+                        String::new()
+                    },
+                    "likes": if t.likes > 0 {
+                        format!("{} thích", t.likes)
                     } else {
                         String::new()
                     },
@@ -11624,28 +11687,53 @@ mod tests {
 
     #[test]
     fn rank_levelup_spec_dung_noi_dung_js() {
-        // rank.js renderVipCard: title "Level up!", subtitle chúc mừng,
-        // rows Level mới (🏆 + ✨ EXP x/y) và Cách lên level.
-        let spec = Router::rank_levelup_spec(2, 5);
-        assert_eq!(spec.get("type").and_then(|v| v.as_str()), Some("vip"));
+        // rank.js: lên level 2 với 5 EXP dư (ngưỡng level 2 = 264) —
+        // nay spec thẻ rank-card mang đúng dữ liệu đó + tên/hạng/avatar.
+        let spec = Router::rank_levelup_spec("Quang", 2, 5, 3, "/tmp/av.jpg");
         assert_eq!(
-            spec.get("title").and_then(|v| v.as_str()),
-            Some("Level up!")
+            spec.get("type").and_then(|v| v.as_str()),
+            Some("rank-card")
         );
-        let subtitle = spec
-            .get("subtitle")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        assert!(subtitle.contains("level 2"), "subtitle: {subtitle}");
-        let rows = spec.get("rows").and_then(|v| v.as_array()).unwrap();
-        assert_eq!(rows.len(), 2);
-        let first = rows[0].get("lines").and_then(|v| v.as_array()).unwrap();
-        let texts: Vec<&str> = first
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert!(texts.iter().any(|t| t.contains("🏆 Level 2")));
-        assert!(texts.iter().any(|t| t.contains("✨ EXP: 5/264")));
+        assert_eq!(spec.get("name").and_then(|v| v.as_str()), Some("Quang"));
+        assert_eq!(spec.get("level").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(spec.get("xp").and_then(|v| v.as_i64()), Some(5));
+        assert_eq!(spec.get("xpNeeded").and_then(|v| v.as_i64()), Some(264));
+        assert_eq!(spec.get("rank").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(
+            spec.get("avatarPath").and_then(|v| v.as_str()),
+            Some("/tmp/av.jpg")
+        );
+        assert_eq!(
+            spec.get("levelUp").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        // Palette mặc định live là Cyan.
+        assert_eq!(
+            spec.get("palette").and_then(|v| v.as_str()),
+            Some("cyan")
+        );
+    }
+
+    #[test]
+    fn rank_position_xep_theo_level_roi_xp() {
+        let raw = serde_json::json!({
+            "rankLv_u1": 5, "rankXp_u1": 10,
+            "rankLv_u2": 3, "rankXp_u2": 999,
+            "rankLv_u3": 3, "rankXp_u3": 50,
+            "rankLv_me": 3, "rankXp_me": 40
+        });
+        // Mình level 3 / xp 40: trên mình có u1 (lv 5), u2 (lv 3, xp
+        // 999) và u3 (lv 3, xp 50) → hạng 4.
+        assert_eq!(Router::rank_position(&raw, "me", 3, 40), 4);
+        // Lên lv 5 / xp 11: thắng u1 (lv 5, xp 10) → hạng 1; còn xp 9
+        // thì thua u1 → hạng 2.
+        assert_eq!(Router::rank_position(&raw, "me", 5, 11), 1);
+        assert_eq!(Router::rank_position(&raw, "me", 5, 9), 2);
+        assert_eq!(Router::rank_position(&raw, "me", 9, 0), 1);
+        assert_eq!(
+            Router::rank_position(&serde_json::json!({}), "me", 1, 0),
+            1
+        );
     }
 
     #[tokio::test]
@@ -13190,7 +13278,7 @@ mod tests {
                 source: "SoundCloud".to_string(),
                 source_url: None,
                 plays: 1234,
-                likes: 0,
+                likes: if i == 1 { 42 } else { 0 },
                 preview_url: None,
             })
             .collect();
@@ -13206,6 +13294,8 @@ mod tests {
         assert_eq!(spec["tracks"].as_array().unwrap().len(), 9, "chỉ 9 bài đầu");
         assert_eq!(spec["tracks"][0]["duration"], "3:20");
         assert_eq!(spec["tracks"][0]["views"], "1234 lượt nghe");
+        assert_eq!(spec["tracks"][0]["likes"], "42 thích");
+        assert_eq!(spec["tracks"][1]["likes"], "", "likes 0 thì ẩn");
         assert!(
             spec["tracks"][0].get("thumbnailPath").is_none(),
             "thiếu ảnh thì không có thumbnailPath"
