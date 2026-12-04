@@ -1184,6 +1184,33 @@ fn should_retry_empty_upload_112(err: &str) -> bool {
     err.contains("(code 112)")
 }
 
+/// Phân loại file đính kèm để chọn đường gửi: ảnh tĩnh → ORIGINAL
+/// (`send_file_original`), GIF động → `send_gif`, video/audio/file
+/// khác → `send_media_file_track`. Mọi phần mở rộng lạ/không có đuôi
+/// mặc định về ảnh tĩnh (an toàn: ORIGINAL gửi được mọi file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaSendKind {
+    StaticImage,
+    Gif,
+    Media,
+}
+
+/// Phân loại 1 đường dẫn file theo đuôi (không phân biệt hoa/thường).
+/// Hàm thuần để test được (không chạm mạng).
+pub fn media_send_kind(path: &Path) -> MediaSendKind {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "gif" => MediaSendKind::Gif,
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "mp3" | "m4a" | "aac" | "ogg"
+        | "wav" | "flac" => MediaSendKind::Media,
+        _ => MediaSendKind::StaticImage,
+    }
+}
+
 impl ZaloBot {
     pub fn api(&self) -> &ZaloApi {
         &self.api
@@ -1376,34 +1403,6 @@ impl ZaloBot {
         Ok((resp.msg_id, resp.cli_msg_id))
     }
 
-    pub async fn send_attachment(
-        &self,
-        thread_id: &str,
-        file: &str,
-        is_group: bool,
-    ) -> Result<i64, String> {
-        self.send_attachment_with_caption(thread_id, file, "", &[], is_group)
-            .await
-    }
-
-    /// Gửi file đính kèm kèm caption và danh sách mention (nếu là 1 ảnh
-    /// jpg/jpeg/png/webp thì caption + mentionInfo đi cùng ảnh trong 1 tin
-    /// nhắn duy nhất như Zalo JS).
-    pub async fn send_attachment_with_caption(
-        &self,
-        thread_id: &str,
-        file: &str,
-        caption: &str,
-        mentions: &[SendMention],
-        is_group: bool,
-    ) -> Result<i64, String> {
-        // Wrapper nội bộ không biết tên nhóm → log [send-attach] dùng ID số.
-        let (msg_id, _) = self
-            .send_attachment_with_caption_track(thread_id, file, caption, mentions, is_group, None)
-            .await?;
-        Ok(msg_id)
-    }
-
     /// Giờ VN HH:MM:SS lúc log — client crate không phụ thuộc crate
     /// `commands` (hướng phụ thuộc ngược) nên tính tại chỗ bằng
     /// SystemTime + offset UTC+7, cùng công thức với
@@ -1439,10 +1438,15 @@ impl ZaloBot {
         out
     }
 
-    /// Giống `send_attachment_with_caption` nhưng trả `(msg_id, cli_msg_id)` để
-    /// hỗ trợ tự thu hồi sau TTL.
-    /// cli_msg_id do upstream trả (pin mới) — dùng để hẹn thu hồi.
-    pub async fn send_attachment_with_caption_track(
+    /// Đường gửi media (video/audio/file khác, KHÔNG phải ảnh tĩnh):
+    /// giữ nguyên thân đường gửi ảnh cũ (upload qua
+    /// `send_message_options` + `AttachmentSource::Path`,
+    /// retry lỗi 112, log `[send-media]`) nhưng CHẶN ảnh tĩnh ngay
+    /// đầu hàm — ảnh tĩnh phải đi `send_file_original` (user chốt
+    /// xoá hẳn đường gửi HD 2026-12-03). Trả `(msg_id, cli_msg_id)`
+    /// để hỗ trợ tự thu hồi sau TTL; cli_msg_id do upstream trả
+    /// (pin mới) — dùng để hẹn thu hồi.
+    pub async fn send_media_file_track(
         &self,
         thread_id: &str,
         file: &str,
@@ -1451,6 +1455,23 @@ impl ZaloBot {
         is_group: bool,
         group_name: Option<&str>,
     ) -> Result<(i64, i64), String> {
+        // CHẶN ảnh tĩnh ở đây: ảnh tĩnh phải đi `send_file_original`
+        // (user chốt xoá hẳn đường gửi HD). Chỉ video/audio/file khác
+        // mới được qua đường media này (upstream `send_message_options`
+        // + `AttachmentSource::Path`).
+        let ext = Path::new(file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "heic" | "heif"
+        ) {
+            return Err(format!(
+                "send_media_file_track từ chối ảnh tĩnh .{ext}: ảnh tĩnh phải gửi qua send_file_original (file: {file})"
+            ));
+        }
         // Lỗi 112 (live 2026-12-03, /stk dis): upload 1 chunk duy nhất
         // mà chunk đầu lỗi mạng rồi retry bị server trả Duplicated →
         // upstream chỉ còn response tổng hợp KHÔNG mang URL/id nào,
@@ -1538,17 +1559,16 @@ impl ZaloBot {
         };
         match group_name.filter(|g| !g.is_empty() && *g != thread_id) {
             Some(name) => println!(
-                "[send-attach] ms={} file_kb={file_kb} is_group={is_group} nhom=\"{name}\" ({thread_id}) time={time_hms}{cap_part}",
+                "[send-media] ms={} file_kb={file_kb} is_group={is_group} nhom=\"{name}\" ({thread_id}) time={time_hms}{cap_part}",
                 send_started.elapsed().as_millis()
             ),
             None => println!(
-                "[send-attach] ms={} file_kb={file_kb} is_group={is_group} nhom={thread_id} time={time_hms}{cap_part}",
+                "[send-media] ms={} file_kb={file_kb} is_group={is_group} nhom={thread_id} time={time_hms}{cap_part}",
                 send_started.elapsed().as_millis()
             ),
         }
         Ok((resp.msg_id, resp.cli_msg_id))
     }
-
 
     pub async fn get_group_info(
         &self,
@@ -2196,16 +2216,16 @@ impl ZaloBot {
     /// bot đã gửi (đây cũng là cách Zalo hướng dẫn để giữ ảnh gốc:
     /// gửi dưới dạng Tài liệu).
     ///
-    /// CHƯA NỐI VÀO CALLER NÀO (cố ý): đổi card sang đường này là đổi
-    /// UX — tin hiện dạng bong bóng file (tên + dung lượng + xem
-    /// trước) thay vì ảnh inline, và caption/mention KHÔNG đi kèm
+    /// ĐÃ NỐI VÀO MỌI CALLER ẢNH TĨNH (2026-12-03, user chốt xoá hẳn
+    /// đường HD): mọi ảnh tĩnh trong bot đều qua đây — đường duy nhất
+    /// cho ảnh tĩnh. Tin hiện dạng bong bóng file (tên + dung lượng +
+    /// xem trước) thay vì ảnh inline, và caption/mention KHÔNG đi kèm
     /// được trong tin file (protocol file không có `desc`/`mentionInfo`
-    /// như ảnh — caller phải gửi text riêng trước, như upstream vẫn
-    /// làm với file đính kèm). Chỉ nối vào sau khi user duyệt đổi UX
-    /// + test live trên Mac. Hàm thuần dựng params (`asyncfile_*`) đã
-    /// có test hồi quy; phần mạng chỉ chạy được live (không có phiên
-    /// Zalo trên VM).
-    /// Trả `(msg_id, cli_msg_id)` như `send_attachment_with_caption_track`.
+    /// như ảnh — caller phải gửi text riêng trước). Hàm thuần dựng
+    /// params (`asyncfile_*`) đã có test hồi quy; phần mạng chỉ chạy
+    /// được live (không có phiên Zalo trên VM).
+    /// Trả `(msg_id, cli_msg_id)` như `send_media_file_track` — client_file_id
+    /// == cli_msg_id, dùng để hẹn thu hồi như đường card cũ.
     pub async fn send_file_original(
         &self,
         thread_id: &str,
@@ -2851,6 +2871,48 @@ mod tests {
         assert_eq!(dest.thread_type, Some(ThreadType::User));
         let v = serde_json::to_value(&dest).unwrap();
         assert_eq!(v["type"], "User");
+    }
+
+    #[test]
+    fn media_send_kind_anh_tinh_di_original() {
+        assert_eq!(
+            media_send_kind(Path::new("card.jpg")),
+            MediaSendKind::StaticImage
+        );
+        assert_eq!(
+            media_send_kind(Path::new("a/b/menu-1.png")),
+            MediaSendKind::StaticImage
+        );
+        assert_eq!(
+            media_send_kind(Path::new("x.webp")),
+            MediaSendKind::StaticImage
+        );
+    }
+
+    #[test]
+    fn media_send_kind_gif_di_endpoint_gif() {
+        assert_eq!(media_send_kind(Path::new("nhay.gif")), MediaSendKind::Gif);
+        assert_eq!(media_send_kind(Path::new("a.GIF")), MediaSendKind::Gif);
+    }
+
+    #[test]
+    fn media_send_kind_khong_duoi_ve_original_an_toan() {
+        assert_eq!(
+            media_send_kind(Path::new("file-khong-duoi")),
+            MediaSendKind::StaticImage
+        );
+        assert_eq!(
+            media_send_kind(Path::new("la.xyz")),
+            MediaSendKind::StaticImage
+        );
+    }
+
+    #[test]
+    fn media_send_kind_video_audio_giu_duong_media() {
+        assert_eq!(media_send_kind(Path::new("clip.mp4")), MediaSendKind::Media);
+        assert_eq!(media_send_kind(Path::new("nhac.mp3")), MediaSendKind::Media);
+        assert_eq!(media_send_kind(Path::new("voice.m4a")), MediaSendKind::Media);
+        assert_eq!(media_send_kind(Path::new("film.MOV")), MediaSendKind::Media);
     }
 
     #[test]

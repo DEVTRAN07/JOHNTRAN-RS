@@ -715,10 +715,27 @@ async fn send_text_only(
 /// Gửi 1 file ảnh kèm caption (dùng chung cho Attachment /
 /// AttachmentWithMentions / AttachmentRecall /
 /// AttachmentWithMentionsRecall):
+/// Lấy (msg_id, cli_msg_id) từ kết quả `send_gif` (Value dạng
+/// `{"msgId": ..., "cliMsgId": ...}`): mỗi field chấp nhận số
+/// nguyên hoặc chuỗi số. Trả None khi thiếu/sai kiểu — caller
+/// coi như gửi ok nhưng không có id để hẹn thu hồi.
+fn gif_reply_ids(v: &Value) -> Option<(i64, i64)> {
+    fn as_i64(v: &Value) -> Option<i64> {
+        match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+    let msg = as_i64(v.get("msgId")?)?;
+    let cli = as_i64(v.get("cliMsgId")?)?;
+    Some((msg, cli))
+}
+
 /// 1. Text đi trước: caption đầy đủ gửi ngay dạng text (không chờ
 ///    render/upload card) để user thấy nội dung <1s; card theo sau
 ///    với caption ngắn (tag + JOHNTRAN) để không lặp nội dung.
-/// 2. Card gửi bằng đường upload thường (hành vi cũ giữ nguyên).
+/// 2. Card gửi bằng file gốc `send_file_original` (không còn đường HD).
 /// Trả (gửi_ok, id tin CARD đã gửi, mốc tin text đầu).
 /// Recall chỉ arm trên id tin card (tin chính), KHÔNG arm trên tin
 /// text đi trước — đúng yêu cầu sub1s.
@@ -726,13 +743,13 @@ async fn send_single_attachment(
     bot: &ZaloBot,
     panel: &panel::PanelState,
     job: &Job,
-    log_group_name: &str,
+    _log_group_name: &str,
     text: &str,
     file: &std::path::Path,
     mentions: &[SendMention],
 ) -> (bool, Option<(i64, i64)>, Option<u64>) {
     let path = file.to_string_lossy().to_string();
-    let (first_text, short_caption, card_mentions) = split_first_text(text, mentions);
+    let (first_text, _, _) = split_first_text(text, mentions);
     let mut first_text_ms = None;
     if let Some(first) = first_text {
         let (ok, _, ms) = send_text_only(bot, panel, job, &first, mentions).await;
@@ -741,97 +758,39 @@ async fn send_single_attachment(
         }
         // Text đi trước lỗi thì vẫn gửi card (không mất reply).
     }
-    // THỬ NGHIỆM 2026-12-03 (file ORIGINAL, user duyệt 16:45):
-    // CHỈ /menu gửi file gốc thay vì ảnh inline — server không
-    // bao giờ trả oriUrl nên đường ảnh không giữ được chất
-    // lượng gốc. Text đã gửi trước ở trên (tag + JOHNTRAN +
-    // caption đầy đủ), giờ chỉ gửi file qua `send_file_original`
-    // (bong bóng file). Các lệnh khác giữ nguyên đường
-    // send_attachment cũ.
-    // Nhận diện /menu bằng token lệnh đầu tiên của tin gốc
-    // HOẶC tên file thẻ (`menu-<thread>-<ms>.jpg` — chỉ
-    // `run_menu` mới render với prefix "menu").
-    let is_menu_card = {
-        let first = job.text_trim.split_whitespace().next().unwrap_or("");
-        let name = first.strip_prefix('/').unwrap_or(first);
-        name.eq_ignore_ascii_case("menu")
-            || file
-                .file_name()
-                .map(|n| n.to_string_lossy().starts_with("menu-"))
-                .unwrap_or(false)
-    };
-    if is_menu_card {
-        // File gốc (bong bóng file). Trả id tin file để
-        // hẹn thu hồi như card thường.
-        let r = tokio::time::timeout(
-            ATTACH_SEND_TIMEOUT,
-            api_timed(
-                "sendFileOriginal",
-                bot.send_file_original(&job.thread_id, &path, job.is_group),
-            ),
-        )
-        .await;
-        match r {
-            Ok(Ok(ids)) => (true, Some(ids), first_text_ms),
-            Ok(Err(e)) => {
-                println!("[send] gửi file gốc /menu lỗi: {e}");
-                panel.note_send_error();
-                shared_metrics().record_error();
-                report_attach_failure(bot, panel, job, &e).await;
-                (false, None, first_text_ms)
-            }
-            Err(_) => {
-                println!("[send] gửi file gốc /menu lỗi: quá 150 giây");
-                panel.note_send_error();
-                shared_metrics().record_error();
-                report_attach_failure(
-                    bot,
-                    panel,
-                    job,
-                    "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
-                )
-                .await;
-                (false, None, first_text_ms)
-            }
+    // MỌI card đều gửi file gốc (2026-12-03, user chốt xoá hẳn đường
+    // HD): text đã gửi trước ở trên (tag + JOHNTRAN + caption đầy
+    // đủ), giờ chỉ gửi file qua `send_file_original` (bong bóng
+    // file). Trả id tin file để hẹn thu hồi như card thường.
+    let r = tokio::time::timeout(
+        ATTACH_SEND_TIMEOUT,
+        api_timed(
+            "sendFileOriginal",
+            bot.send_file_original(&job.thread_id, &path, job.is_group),
+        ),
+    )
+    .await;
+    match r {
+        Ok(Ok(ids)) => (true, Some(ids), first_text_ms),
+        Ok(Err(e)) => {
+            println!("[send] gửi file gốc lỗi: {e}");
+            panel.note_send_error();
+            shared_metrics().record_error();
+            report_attach_failure(bot, panel, job, &e).await;
+            (false, None, first_text_ms)
         }
-    } else {
-        let r = tokio::time::timeout(
-            ATTACH_SEND_TIMEOUT,
-            api_timed(
-                "sendAttachment",
-                bot.send_attachment_with_caption_track(
-                    &job.thread_id,
-                    &path,
-                    &short_caption,
-                    &card_mentions,
-                    job.is_group,
-                    Some(log_group_name),
-                ),
-            ),
-        )
-        .await;
-        match r {
-            Ok(Ok(ids)) => (true, Some(ids), first_text_ms),
-            Ok(Err(e)) => {
-                println!("[send] gửi file lỗi: {e}");
-                panel.note_send_error();
-                shared_metrics().record_error();
-                report_attach_failure(bot, panel, job, &e).await;
-                (false, None, first_text_ms)
-            }
-            Err(_) => {
-                println!("[send] gửi file lỗi: quá 150 giây");
-                panel.note_send_error();
-                shared_metrics().record_error();
-                report_attach_failure(
-                    bot,
-                    panel,
-                    job,
-                    "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
-                )
-                .await;
-                (false, None, first_text_ms)
-            }
+        Err(_) => {
+            println!("[send] gửi file gốc lỗi: quá 150 giây");
+            panel.note_send_error();
+            shared_metrics().record_error();
+            report_attach_failure(
+                bot,
+                panel,
+                job,
+                "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
+            )
+            .await;
+            (false, None, first_text_ms)
         }
     }
 }
@@ -1055,29 +1014,52 @@ async fn send_reply(
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| path.clone());
                     // Chỉ file đầu mang caption ngắn; file sau gửi kèm
-                    // caption rỗng (send_attachment cũng dùng "").
+                    // caption rỗng (đường media cũng dùng "").
                     let caption = if i == 0 { short_caption.as_str() } else { "" };
                     // Chỉ file đầu mang mention người gọi (đã gắn ở
                     // tag_caller_reply); file sau không tag lại.
                     let caption_mentions: &[SendMention] =
                         if i == 0 { &card_mentions } else { &[] };
-                    let r = tokio::time::timeout(
-                        ATTACH_SEND_TIMEOUT,
-                        bot.send_attachment_with_caption_track(
-                            &job.thread_id,
-                            &path,
-                            caption,
-                            caption_mentions,
-                            job.is_group,
-                        Some(log_group_name.as_str()),
-                        ),
-                    )
-                    .await;
+                    // Định tuyến theo loại file: ảnh tĩnh → ORIGINAL,
+                    // GIF động → send_gif, video/audio → media track.
+                    // Caption/mention chỉ có ý nghĩa ở đường media
+                    // (ảnh tĩnh đã gửi text đầy đủ trước).
+                    let send_one = async {
+                        match zalo::media_send_kind(file) {
+                            zalo::MediaSendKind::StaticImage => bot
+                                .send_file_original(&job.thread_id, &path, job.is_group)
+                                .await
+                                .map(Some),
+                            zalo::MediaSendKind::Gif => match bot
+                                .send_gif(&job.thread_id, &path, caption, job.is_group)
+                                .await
+                            {
+                                Ok(v) => Ok(gif_reply_ids(&v)),
+                                Err(e) => Err(e),
+                            },
+                            zalo::MediaSendKind::Media => bot
+                                .send_media_file_track(
+                                    &job.thread_id,
+                                    &path,
+                                    caption,
+                                    caption_mentions,
+                                    job.is_group,
+                                    Some(log_group_name.as_str()),
+                                )
+                                .await
+                                .map(Some),
+                        }
+                    };
+                    let r = tokio::time::timeout(ATTACH_SEND_TIMEOUT, send_one).await;
                     match r {
-                        Ok(Ok(ids)) => {
+                        Ok(Ok(Some(ids))) => {
                             if i == 0 {
                                 first_ids = Some(ids);
                             }
+                        }
+                        Ok(Ok(None)) => {
+                            // Gửi ok nhưng server không trả id để hẹn
+                            // thu hồi (vd GIF) — không coi là lỗi.
                         }
                         Ok(Err(e)) => {
                             println!("[send] gửi file {fname} lỗi: {e}");
@@ -3794,28 +3776,35 @@ async fn send_anti_notice_card(
             _ => (caption_text.to_string(), Vec::new()),
         }
     };
-    let sent = bot
-        .send_attachment_with_caption(
-            thread_id,
-            &path.to_string_lossy(),
-            &caption,
-            &mentions,
-            true,
-        )
+    // Text-first như mọi reply lệnh: caption đầy đủ (tag + JOHNTRAN +
+    // nội dung) gửi trước bằng text, thẻ ảnh gửi sau bằng file gốc
+    // ORIGINAL (đường HD `send_attachment_with_caption` đã xóa).
+    // Text gửi được thì notice đã tới tay — trả true dù ảnh lỗi để
+    // caller không gửi text trùng; text lỗi mới trả false để caller
+    // fallback text cũ.
+    if bot
+        .send_message_with_mentions(thread_id, &caption, &mentions, true)
         .await
-        .is_ok();
+        .is_err()
+    {
+        println!("[anti] gửi text notice lỗi");
+        return false;
+    }
+    if bot
+        .send_file_original(thread_id, &path.to_string_lossy(), true)
+        .await
+        .is_err()
+    {
+        println!("[anti] gửi thẻ notice lỗi (text đã gửi)");
+    }
     // JS xóa ảnh Canvas sau 60s.
     let cleanup_path = path.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(60));
         let _ = std::fs::remove_file(&cleanup_path);
     });
-    if sent {
-        remember_echo(rt, thread_id, &caption, now_ms).await;
-    } else {
-        println!("[anti] gửi thẻ notice lỗi");
-    }
-    sent
+    remember_echo(rt, thread_id, &caption, now_ms).await;
+    true
 }
 
 /// Thi hành các [`anti::AntiAction`] theo đúng thứ tự pipeline trả về:
@@ -3997,14 +3986,23 @@ async fn execute_anti_actions(
             } => match download_to_temp(&image_url, "photo").await {
                 Ok(path) => {
                     let p = path.to_string_lossy().to_string();
-                    // Gửi kèm caption (text giải thích ai thu hồi/lúc
-                    // nào) trong CÙNG 1 tin như Zalo JS — trước đây dùng
-                    // send_attachment nên `text` bị bỏ, nhóm chỉ thấy
-                    // ảnh hiện lại mà không biết ngữ cảnh.
-                    if let Err(e) = bot
-                        .send_attachment_with_caption(&tid, &p, &text, &[], true)
-                        .await
-                    {
+                    // Text giải thích (ai thu hồi/lúc nào) gửi TRƯỚC
+                    // dạng text riêng, ảnh khôi phục gửi sau qua
+                    // ORIGINAL (GIF động giữ send_gif).
+                    if let Err(e) = bot.send_message(&tid, &text, true).await {
+                        println!("[anti-recall] gửi text khôi phục lỗi: {e}");
+                    }
+                    let r = match zalo::media_send_kind(&path) {
+                        zalo::MediaSendKind::Gif => bot
+                            .send_gif(&tid, &p, "", true)
+                            .await
+                            .map(|_| ()),
+                        _ => bot
+                            .send_file_original(&tid, &p, true)
+                            .await
+                            .map(|_| ()),
+                    };
+                    if let Err(e) = r {
                         println!("[anti-recall] gửi ảnh khôi phục lỗi: {e}");
                     }
                     let _ = tokio::fs::remove_file(&path).await;
@@ -4082,7 +4080,17 @@ async fn execute_anti_actions(
             } => match download_to_temp(&file_url, &file_name_hint).await {
                 Ok(path) => {
                     let p = path.to_string_lossy().to_string();
-                    if let Err(e) = bot.send_attachment(&tid, &p, true).await {
+                    let r = match zalo::media_send_kind(&path) {
+                        zalo::MediaSendKind::Gif => bot
+                            .send_gif(&tid, &p, "", true)
+                            .await
+                            .map(|_| ()),
+                        _ => bot
+                            .send_file_original(&tid, &p, true)
+                            .await
+                            .map(|_| ()),
+                    };
+                    if let Err(e) = r {
                         println!("[anti-recall] gửi file khôi phục lỗi: {e}");
                     }
                     let _ = tokio::fs::remove_file(&path).await;
@@ -4775,16 +4783,17 @@ async fn handle_group_event(
                 ));
                 match std::fs::write(&path, &jpg) {
                     Ok(()) => {
-                        let sent = bot
-                            .send_attachment_with_caption(
-                                thread_id,
-                                &path.to_string_lossy(),
-                                &text,
-                                &mentions,
-                                true,
-                            )
+                        // Text (mention thật) gửi TRƯỚC, file ORIGINAL
+                        // gửi sau. Chỉ fallback text khi text chưa đi.
+                        let text_sent = bot
+                            .send_message_with_mentions(thread_id, &text, &mentions, true)
                             .await
                             .is_ok();
+                        let file_sent = bot
+                            .send_file_original(thread_id, &path.to_string_lossy(), true)
+                            .await
+                            .is_ok();
+                        let sent = text_sent || file_sent;
                         // JS xóa ảnh Canvas sau 60s.
                         let cleanup_path = path.clone();
                         std::thread::spawn(move || {
@@ -4954,11 +4963,25 @@ async fn run_autodown(
                 // file_done của Zalo có thể tới 120s): quá giờ hoặc lỗi
                 // thì báo rõ về nhóm thay vì treo mãi im lặng như trước
                 // (caption đã gửi, media không bao giờ tới).
-                match tokio::time::timeout(
-                    Duration::from_secs(150),
-                    bot.send_attachment(thread_id, &path, true),
-                )
-                .await
+                // Định tuyến theo loại file: ảnh tĩnh → ORIGINAL,
+                // GIF động → send_gif, video/audio → media track.
+                let send_one = async {
+                    match zalo::media_send_kind(&file) {
+                        zalo::MediaSendKind::StaticImage => bot
+                            .send_file_original(thread_id, &path, true)
+                            .await
+                            .map(|_| ()),
+                        zalo::MediaSendKind::Gif => bot
+                            .send_gif(thread_id, &path, "", true)
+                            .await
+                            .map(|_| ()),
+                        zalo::MediaSendKind::Media => bot
+                            .send_media_file_track(thread_id, &path, "", &[], true, None)
+                            .await
+                            .map(|_| ()),
+                    }
+                };
+                match tokio::time::timeout(Duration::from_secs(150), send_one).await
                 {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
@@ -6333,6 +6356,16 @@ mod tests {
         assert_eq!(restore_temp_gif_suffix(b"\x89PNG\r\n\x1a\n"), "");
         assert_eq!(restore_temp_gif_suffix(b""), "");
         assert_eq!(restore_temp_gif_suffix(b"GIF89"), "");
+    }
+
+    #[test]
+    fn gif_reply_ids_lay_duoc_ca_hai_id() {
+        let v = json!({"msgId": 123, "cliMsgId": 456});
+        assert_eq!(gif_reply_ids(&v), Some((123, 456)));
+        let v2 = json!({"msgId": "789", "cliMsgId": "101"});
+        assert_eq!(gif_reply_ids(&v2), Some((789, 101)));
+        let v3 = json!({"msgId": 1});
+        assert_eq!(gif_reply_ids(&v3), None);
     }
 
     #[test]

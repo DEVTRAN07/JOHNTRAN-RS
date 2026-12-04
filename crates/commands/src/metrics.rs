@@ -177,7 +177,7 @@ const MAX_EVENT_LOOP_SAMPLES: usize = 600;
 /// `upload_ms = 0` khi không đo tách được: upload file + POST send
 /// nằm chung trong 1 call upstream `send_message_options` (Zalo-RS)
 /// nên `send_ms` đã gồm cả upload (xem ghi chú ở
-/// `zalo::client::send_attachment_with_caption_track`); chỉ đường
+/// `zalo::client::send_media_file_track`); chỉ đường
 /// voice mới có upload tách riêng (`uploadVoice` rồi `sendVoice`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PipelineTiming {
@@ -747,7 +747,7 @@ impl Metrics {
     }
 
     /// Ghi nhận độ trễ 1 call API Zalo (`method` như `"sendMessage"`,
-    /// `"sendAttachment"`, `"addReaction"` — khớp JS
+    /// `"sendFileOriginal"`, `"addReaction"` — khớp JS
     /// `trackZaloApiLatency`). listen.rs đo quanh từng call ở đường
     /// gửi (`send_reply`/`send_voice_file`/`fire_reaction`).
     pub fn record_api_call(&self, method: &str, latency_ms: f64) {

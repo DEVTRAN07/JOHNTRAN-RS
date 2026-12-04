@@ -3452,25 +3452,19 @@ impl Router {
                     .await;
             }
             Reply::Attachment { text, file } => {
+                // Text trước, file ORIGINAL sau (không còn đường HD).
+                let _ = bot.send_message(thread_id, &text, is_group).await;
                 let _ = bot
-                    .send_attachment_with_caption(
-                        thread_id,
-                        &file.to_string_lossy(),
-                        &text,
-                        &[],
-                        is_group,
-                    )
+                    .send_file_original(thread_id, &file.to_string_lossy(), is_group)
                     .await;
             }
             Reply::AttachmentWithMentions { text, file, mentions } => {
+                // Text (mention thật) trước, file ORIGINAL sau.
                 let _ = bot
-                    .send_attachment_with_caption(
-                        thread_id,
-                        &file.to_string_lossy(),
-                        &text,
-                        &mentions,
-                        is_group,
-                    )
+                    .send_message_with_mentions(thread_id, &text, &mentions, is_group)
+                    .await;
+                let _ = bot
+                    .send_file_original(thread_id, &file.to_string_lossy(), is_group)
                     .await;
             }
             Reply::AttachmentWithFollowupText {
@@ -3481,38 +3475,39 @@ impl Router {
                 followup_mentions,
             } => {
                 // Đường nền không dùng variant này (chỉ /game entry qua
-                // listen.rs); phòng khi có: card trước, link sau.
+                // listen.rs); phòng khi có: text trước, file ORIGINAL
+                // sau, rồi tin followup (link web game) cuối cùng.
                 let _ = bot
-                    .send_attachment_with_caption(
-                        thread_id,
-                        &file.to_string_lossy(),
-                        &text,
-                        &mentions,
-                        is_group,
-                    )
+                    .send_message_with_mentions(thread_id, &text, &mentions, is_group)
+                    .await;
+                let _ = bot
+                    .send_file_original(thread_id, &file.to_string_lossy(), is_group)
                     .await;
                 let _ = bot
                     .send_message_with_mentions(thread_id, &followup, &followup_mentions, is_group)
                     .await;
             }
             Reply::Attachments { text, files, mentions } => {
-                let mut first = true;
+                // Text (mention thật) trước, từng file sau định tuyến
+                // theo loại: ảnh tĩnh → ORIGINAL, GIF → send_gif,
+                // video/audio → media track.
+                let _ = bot
+                    .send_message_with_mentions(thread_id, &text, &mentions, is_group)
+                    .await;
                 for file in &files {
-                    if first {
-                        let _ = bot
-                            .send_attachment_with_caption(
-                                thread_id,
-                                &file.to_string_lossy(),
-                                &text,
-                                &mentions,
-                                is_group,
-                            )
-                            .await;
-                        first = false;
-                    } else {
-                        let _ = bot
-                            .send_attachment(thread_id, &file.to_string_lossy(), is_group)
-                            .await;
+                    let p = file.to_string_lossy();
+                    match zalo::media_send_kind(file) {
+                        zalo::MediaSendKind::StaticImage => {
+                            let _ = bot.send_file_original(thread_id, &p, is_group).await;
+                        }
+                        zalo::MediaSendKind::Gif => {
+                            let _ = bot.send_gif(thread_id, &p, "", is_group).await;
+                        }
+                        zalo::MediaSendKind::Media => {
+                            let _ = bot
+                                .send_media_file_track(thread_id, &p, "", &[], is_group, None)
+                                .await;
+                        }
                     }
                 }
             }
@@ -3520,15 +3515,10 @@ impl Router {
             | Reply::AttachmentWithMentionsRecall { text, file, .. } => {
                 // Đường nền không hẹn thu hồi (recall sống ở listen.rs)
                 // nên gửi như ảnh thường — thẻ now-playing không dùng
-                // các variant này.
+                // các variant này. Text trước, file ORIGINAL sau.
+                let _ = bot.send_message(thread_id, &text, is_group).await;
                 let _ = bot
-                    .send_attachment_with_caption(
-                        thread_id,
-                        &file.to_string_lossy(),
-                        &text,
-                        &[],
-                        is_group,
-                    )
+                    .send_file_original(thread_id, &file.to_string_lossy(), is_group)
                     .await;
             }
             Reply::StyledText { text, .. } => {
@@ -3745,14 +3735,15 @@ impl Router {
                 match std::fs::write(&path, &jpg) {
                     Ok(()) => {
                         schedule_cleanup(path.clone());
+                        // Text (mention thật) gửi TRƯỚC, file ORIGINAL sau.
                         if let Err(e) = bot
-                            .send_attachment_with_caption(
-                                &thread_id,
-                                &path.to_string_lossy(),
-                                &caption,
-                                &mentions,
-                                true,
-                            )
+                            .send_message_with_mentions(&thread_id, &caption, &mentions, true)
+                            .await
+                        {
+                            println!("[rank] gửi text level-up lỗi: {e}");
+                        }
+                        if let Err(e) = bot
+                            .send_file_original(&thread_id, &path.to_string_lossy(), true)
                             .await
                         {
                             println!("[rank] gửi thẻ level-up lỗi: {e}");
@@ -4990,14 +4981,15 @@ impl Router {
                 match std::fs::write(&path, &jpg) {
                     Ok(()) => {
                         schedule_cleanup(path.clone());
+                        // Text (mention thật) gửi TRƯỚC, file ORIGINAL sau.
                         if let Err(e) = bot
-                            .send_attachment_with_caption(
-                                thread_id,
-                                &path.to_string_lossy(),
-                                &caption,
-                                &mentions,
-                                is_group,
-                            )
+                            .send_message_with_mentions(thread_id, &caption, &mentions, is_group)
+                            .await
+                        {
+                            println!("[welcome] gửi text goodbye test lỗi: {e}");
+                        }
+                        if let Err(e) = bot
+                            .send_file_original(thread_id, &path.to_string_lossy(), is_group)
                             .await
                         {
                             println!("[welcome] gửi thẻ goodbye test lỗi: {e}");
@@ -8122,10 +8114,10 @@ async fn send_autosend_gif(
         let p = path.to_string_lossy().to_string();
         // GIF phải đi endpoint `gif?` riêng của Zalo mới động
         // (đúng JS vendored `sendMessage.js` nhánh gif — thumbnail
-        // qua upthumb + 1 chunk + MD5). Gửi qua đường ảnh
-        // `photo_original` (send_attachment) bị server flatten thành
-        // ảnh tĩnh nên autosend trước đây chỉ ra ảnh tĩnh. Lỗi vẫn
-        // im lặng như cũ (không spam nhóm).
+        // qua upthumb + 1 chunk + MD5). Gửi qua đường ảnh thường
+        // (đã xoá, nay chỉ còn `send_file_original` cho ảnh tĩnh)
+        // bị server flatten thành ảnh tĩnh nên autosend trước đây
+        // chỉ ra ảnh tĩnh. Lỗi vẫn im lặng như cũ (không spam nhóm).
         let _ = bot.send_gif(thread_id, &p, "", is_group).await;
         schedule_cleanup(path);
     }
@@ -8303,8 +8295,12 @@ async fn send_autosend_gif(
                 continue;
             }
             schedule_cleanup(path.clone());
+            // Caption text gửi trước (nếu có), file ORIGINAL sau.
+            if !caption.is_empty() {
+                let _ = bot.send_message(&ev.thread_id, &caption, true).await;
+            }
             match bot
-                .send_attachment_with_caption(&ev.thread_id, &path.to_string_lossy(), &caption, &[], true)
+                .send_file_original(&ev.thread_id, &path.to_string_lossy(), true)
                 .await
             {
                 Ok(_) => sent += 1,
@@ -11825,9 +11821,9 @@ mod tests {
             | Reply::TextWithMentions { text: t, .. }
             | Reply::Attachment { text: t, .. }
             | Reply::AttachmentWithMentions { text: t, .. }
+            | Reply::AttachmentWithFollowupText { text: t, .. }
             | Reply::AttachmentRecall { text: t, .. }
             | Reply::AttachmentWithMentionsRecall { text: t, .. }
-            | Reply::AttachmentWithFollowupText { text: t, .. }
             | Reply::StyledText { text: t, .. }
             | Reply::Voice { text: t, .. } => t.clone(),
             Reply::Attachments { text: t, .. } => t.clone(),

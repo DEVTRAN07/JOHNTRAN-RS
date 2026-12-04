@@ -714,17 +714,18 @@ async fn deliver_timeout_now(
     dms: Vec<TimeoutDm>,
 ) {
     if !group_text.trim().is_empty() {
+        // Text (mention thật) gửi TRƯỚC, card bàn gửi sau qua ORIGINAL.
+        // Chỉ fallback text khi text chưa đi (card lỗi mà text đã tới
+        // thì không gửi lại).
+        let text_sent = bot
+            .send_message_with_mentions(&thread_id, &group_text, &group_mentions, true)
+            .await
+            .is_ok();
         let sent_card = match &group_spec {
             Some(spec) => match render_spec_to_temp(spec, "game-table") {
                 Some(path) => {
                     let r = bot
-                        .send_attachment_with_caption(
-                            &thread_id,
-                            &path.to_string_lossy(),
-                            &group_text,
-                            &group_mentions,
-                            true,
-                        )
+                        .send_file_original(&thread_id, &path.to_string_lossy(), true)
                         .await;
                     let _ = std::fs::remove_file(&path);
                     r.is_ok()
@@ -733,7 +734,7 @@ async fn deliver_timeout_now(
             },
             None => false,
         };
-        if !sent_card {
+        if !sent_card && !text_sent {
             if let Err(e) = bot.send_message(&thread_id, &group_text, true).await {
                 eprintln!("[game] gui thong bao het gio nhom {thread_id} loi: {e}");
             }
@@ -741,17 +742,16 @@ async fn deliver_timeout_now(
     }
     for (uid, text, spec) in dms {
         let target = private_target(&bot, &uid);
+        // Text gửi TRƯỚC, card bài gửi sau qua ORIGINAL.
+        let text_sent = bot
+            .send_message(&target, &text, false)
+            .await
+            .is_ok();
         let sent_card = match &spec {
             Some(spec) => match render_spec_to_temp(spec, "game-hand") {
                 Some(path) => {
                     let r = bot
-                        .send_attachment_with_caption(
-                            &target,
-                            &path.to_string_lossy(),
-                            &text,
-                            &[],
-                            false,
-                        )
+                        .send_file_original(&target, &path.to_string_lossy(), false)
                         .await;
                     let _ = std::fs::remove_file(&path);
                     r.is_ok()
@@ -760,7 +760,7 @@ async fn deliver_timeout_now(
             },
             None => false,
         };
-        if !sent_card {
+        if !sent_card && !text_sent {
             if let Err(e) = bot.send_message(&target, &text, false).await {
                 eprintln!("[game] gui DM het gio uid={uid} loi: {e}");
             }
@@ -1541,14 +1541,14 @@ async fn send_private_hand_card(
         _ => return send_private_hand(ctx, uid, msg).await,
     };
     let target = private_target(bot, uid);
+    // Text gửi TRƯỚC, card bài gửi sau qua ORIGINAL. Trả true nếu
+    // text hoặc file tới nơi.
+    let text_sent = send_private_hand(ctx, uid, msg).await;
     let r = bot
-        .send_attachment_with_caption(&target, &path.to_string_lossy(), msg, &[], false)
+        .send_file_original(&target, &path.to_string_lossy(), false)
         .await;
     let _ = std::fs::remove_file(&path);
-    if r.is_ok() {
-        return true;
-    }
-    send_private_hand(ctx, uid, msg).await
+    r.is_ok() || text_sent
 }
 
 /// Gửi bài riêng cho 1 người chơi (Zalo DM; nếu là tài khoản bot thì gửi vào Cloud của tôi / My Document).

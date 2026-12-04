@@ -245,7 +245,7 @@ impl PanelState {
         e.2 = n;
     }
 
-    /// Lỗi gửi tin qua Zalo (listen.rs gọi khi send_message/send_attachment lỗi).
+    /// Lỗi gửi tin qua Zalo (listen.rs gọi khi send_message/send_file_original lỗi).
     pub fn note_send_error(&self) {
         self.send_errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -510,6 +510,8 @@ impl PanelState {
 
     /// Gửi ảnh kèm caption + mention vào thread (sự kiện game §2b).
     /// `file` là đường dẫn file ảnh tạm (vd card Canvas đã render).
+    /// Text (caption + mention thật) gửi TRƯỚC, file ORIGINAL sau
+    /// (không còn đường HD). Trả msg_id của tin file.
     pub async fn send_attachment_caption(
         &self,
         thread_id: &str,
@@ -522,8 +524,13 @@ impl PanelState {
         let path = file
             .to_str()
             .ok_or_else(|| "Đường dẫn file không hợp lệ".to_string())?;
-        bot.send_attachment_with_caption(thread_id, path, caption, mentions, is_group)
-            .await
+        if !caption.is_empty() {
+            let _ = bot
+                .send_message_with_mentions(thread_id, caption, mentions, is_group)
+                .await;
+        }
+        let (msg_id, _) = bot.send_file_original(thread_id, path, is_group).await?;
+        Ok(msg_id)
     }
 
     /// Người này có phải QTV nhóm không (tra `get_group_info` như
@@ -574,16 +581,15 @@ impl PanelState {
             }
         };
         let path_str = path.to_string_lossy().to_string();
-        let r = bot
-            .send_attachment_with_caption_track(
-                thread_id,
-                &path_str,
-                caption,
-                mentions,
-                true,
-                None,
-            )
-            .await;
+        // Text (caption + mention thật) gửi TRƯỚC, file ORIGINAL sau.
+        let text_ok = if caption.is_empty() {
+            false
+        } else {
+            bot.send_message_with_mentions(thread_id, caption, mentions, true)
+                .await
+                .is_ok()
+        };
+        let r = bot.send_file_original(thread_id, &path_str, true).await;
         let _ = std::fs::remove_file(&path);
         match r {
             Ok(_) => {
@@ -592,7 +598,7 @@ impl PanelState {
             }
             Err(e) => {
                 eprintln!("[game] gui tin su kien ve nhom {thread_id} loi: {e}");
-                false
+                text_ok
             }
         }
     }
