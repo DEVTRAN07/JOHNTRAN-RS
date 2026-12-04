@@ -183,8 +183,10 @@ pub fn sanitize_glyphs(text: &str) -> String {
     out
 }
 
-/// Seed đổi mỗi lần render, dùng cho màu chữ ngẫu nhiên kiểu JS
-/// (`randomTextColor` trong theme.js dùng `ctx.__jtRenderSeed`).
+/// Seed theo thời gian (xorshift64*). Trước đây dùng cho màu chữ
+/// ngẫu nhiên; từ port TEMPLATE 2026-12-04 màu chữ đã cố định theo
+/// vai trò nên seed không còn đổi màu — giữ hàm cho call-site cũ
+/// (truyền seed vào các hàm màu nay xác định) và các dùng khác.
 pub fn render_seed() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now()
@@ -199,22 +201,23 @@ pub fn render_seed() -> u64 {
     x.wrapping_mul(0x2545f4914f6cdd1d)
 }
 
-/// Bảng màu chữ sáng cho màu chữ ngẫu nhiên (port JS `randomTextColor`):
-/// tất cả đều tương phản tốt trên nền Aurora tối.
+/// Màu chữ CỐ ĐỊNH theo vai trò — TEMPLATE §2/§10 (port 2026-12-04:
+/// bỏ random mỗi lần render). Giữ tên hàm + struct để không đổi
+/// call-site; `seed` giữ trong signature nhưng không còn ảnh hưởng
+/// màu (mọi lần render ra cùng 1 bộ màu).
 pub const RANDOM_TEXT_COLORS: [&str; 7] = [
     "#65e8ff", "#a1d9ff", "#8dffe8", "#c3a5ff", "#ffaddd", "#82b7ff", "#e6f7ff",
 ];
 
-/// Bảng màu chữ TỐI cho màu chữ ngẫu nhiên trên nền sáng (menu style 4
-/// Frosted Glass Welcome + style 5 Pastel Neumorphic): tất cả đều đủ đậm
-/// để đọc được trên nền pastel/kính mờ sáng (user chốt 08:41: random ở
-/// ALL style, style nền sáng dùng bảng màu tối riêng).
+/// Bảng màu chữ TỐI cũ (nền sáng) — giữ cho tham chiếu; hàm
+/// `random_text_colors_dark` nay trả bộ 3 tối cố định lấy từ bảng này.
 pub const RANDOM_TEXT_COLORS_DARK: [&str; 7] = [
     "#1a56db", "#b91c1c", "#047857", "#6d28d9", "#b45309", "#0e7490", "#be185d",
 ];
 
-/// 3 màu chữ ngẫu nhiên khác nhau cho 1 lần render: primary (chữ chính),
-/// secondary (chữ phụ/mờ), accent (tiêu đề/label accent).
+/// 3 màu chữ cố định cho 1 lần render: primary (chữ chính),
+/// secondary (chữ phụ/mờ), accent (tiêu đề/label accent) — theo
+/// TEMPLATE §2: INK #f4f9ff / INK2 #c7d6e8 / ACCENT #62dcff.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RandomTextColors {
     pub primary: Rgba,
@@ -222,50 +225,53 @@ pub struct RandomTextColors {
     pub accent: Rgba,
 }
 
-/// Chọn 3 màu khác nhau từ bảng `RANDOM_TEXT_COLORS` theo seed (xorshift64*).
-pub fn random_text_colors(seed: u64) -> RandomTextColors {
-    random_text_colors_from(&RANDOM_TEXT_COLORS, seed)
+/// Màu chữ cố định theo vai trò (TEMPLATE §2): INK / INK2 / ACCENT.
+/// `seed` không còn đổi màu — render 2 lần giống hệt nhau.
+pub fn random_text_colors(_seed: u64) -> RandomTextColors {
+    RandomTextColors {
+        primary: Rgba::from_hex("#f4f9ff", 1.0),
+        secondary: Rgba::from_hex("#c7d6e8", 1.0),
+        accent: Rgba::from_hex("#62dcff", 1.0),
+    }
 }
 
-/// Chọn 3 màu khác nhau từ bảng `RANDOM_TEXT_COLORS_DARK` (nền sáng:
-/// menu style 4/5) theo seed (xorshift64*).
-pub fn random_text_colors_dark(seed: u64) -> RandomTextColors {
-    random_text_colors_from(&RANDOM_TEXT_COLORS_DARK, seed)
+/// Màu chữ TỐI cố định cho nền sáng (menu style 4/5 cũ): 3 màu đậm
+/// khác nhau trong bảng tối, `seed` không còn đổi màu.
+pub fn random_text_colors_dark(_seed: u64) -> RandomTextColors {
+    RandomTextColors {
+        primary: Rgba::from_hex("#1a56db", 1.0),
+        secondary: Rgba::from_hex("#047857", 1.0),
+        accent: Rgba::from_hex("#0e7490", 1.0),
+    }
 }
 
-/// Chọn 3 màu khác nhau từ 1 bảng màu cho trước theo seed (xorshift64*).
-pub fn random_text_colors_from(palette: &[&str], seed: u64) -> RandomTextColors {
-    let mut x = seed ^ 0x2545f4914f6cdd1d;
-    let mut next = move || {
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        x = x.wrapping_mul(0x2545f4914f6cdd1d);
-        x
-    };
-    // Rejection sampling: 3 chỉ số khác nhau.
-    let mut idx = [0usize; 3];
-    for i in 0..3 {
-        loop {
-            let c = (next() % palette.len() as u64) as usize;
-            if !idx[..i].contains(&c) {
-                idx[i] = c;
-                break;
-            }
+/// Chọn 3 màu ĐẦU TIÊN khác nhau từ 1 bảng màu cho trước — xác định,
+/// không random theo seed (giữ signature cũ cho call-site còn dùng).
+pub fn random_text_colors_from(palette: &[&str], _seed: u64) -> RandomTextColors {
+    let mut picked: Vec<&str> = Vec::new();
+    for c in palette {
+        if !picked.contains(c) {
+            picked.push(c);
+        }
+        if picked.len() == 3 {
+            break;
         }
     }
+    while picked.len() < 3 {
+        picked.push(palette.first().copied().unwrap_or("#f4f9ff"));
+    }
     RandomTextColors {
-        primary: Rgba::from_hex(palette[idx[0]], 1.0),
-        secondary: Rgba::from_hex(palette[idx[1]], 1.0),
-        accent: Rgba::from_hex(palette[idx[2]], 1.0),
+        primary: Rgba::from_hex(picked[0], 1.0),
+        secondary: Rgba::from_hex(picked[1], 1.0),
+        accent: Rgba::from_hex(picked[2], 1.0),
     }
 }
 
 impl Palette {
-    /// Đổi màu chữ chính/phụ/mờ của palette sang 3 màu ngẫu nhiên khác nhau
-    /// (mỗi lần render 1 bộ mới) và trả bộ màu đó để dùng cho chữ accent.
-    /// Khung/nền/viền/accent thương hiệu/màu ngữ nghĩa (xanh lá/đỏ/vàng)
-    /// giữ nguyên — chỉ chữ đổi màu.
+    /// Đổi màu chữ chính/phụ/mờ của palette sang 3 màu CỐ ĐỊNH theo
+    /// vai trò (TEMPLATE §2 — không còn random theo seed) và trả bộ
+    /// màu đó để dùng cho chữ accent. Khung/nền/viền/accent thương
+    /// hiệu/màu ngữ nghĩa (xanh lá/đỏ/vàng) giữ nguyên — chỉ chữ đổi màu.
     pub fn randomize_text(&mut self, seed: u64) -> RandomTextColors {
         let tc = random_text_colors(seed);
         self.ink = tc.primary;
@@ -275,19 +281,10 @@ impl Palette {
     }
 }
 
-/// Port JS theme.randomTextColor: FNV-1a trên seed, 1 trong 7 màu.
-/// JS còn cộng render seed ngẫu nhiên mỗi lần vẽ nên màu đổi theo từng
-/// render; truyền seed đã chứa `render_seed()` để có cùng hành vi.
-pub fn random_text_color(seed: &str) -> Rgba {
-    let mut hash: u32 = 2166136261;
-    for b in seed.bytes() {
-        hash ^= b as u32;
-        hash = hash.wrapping_mul(16777619);
-    }
-    Rgba::from_hex(
-        RANDOM_TEXT_COLORS[(hash as usize) % RANDOM_TEXT_COLORS.len()],
-        1.0,
-    )
+/// Port JS theme.randomTextColor — nay trả ACCENT cố định #62dcff
+/// (TEMPLATE §2); `seed` giữ trong signature cho call-site cũ.
+pub fn random_text_color(_seed: &str) -> Rgba {
+    Rgba::from_hex("#62dcff", 1.0)
 }
 
 pub fn new_pixmap(w: u32, h: u32) -> Pixmap {
@@ -1086,6 +1083,9 @@ impl Default for BgOptions {
     }
 }
 
+/// Ribbon bezier cũ của nền Aurora — giữ lại cho tham chiếu, không
+/// còn gọi trên đường vẽ mới (TEMPLATE §10 cấm).
+#[allow(dead_code)]
 fn ribbon(pm: &mut Pixmap, w: f32, h: f32, y: f32, bend: f32, color: Rgba, line_width: f32) {
     let shader = match LinearGradient::new(
         Point::from_xy(0.0, y - h * 0.12),
@@ -1205,15 +1205,16 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruCache<K, V> {
     }
 }
 
-/// Nền Aurora với options mặc định (như status.js gọi paintBackground()).
+/// Nền card theo TEMPLATE §1 (khung 2 lớp phẳng) — tên cũ giữ nguyên
+/// để không đổi call-site.
 pub fn paint_aurora_background(pm: &mut Pixmap, w: u32, h: u32) {
     paint_aurora_background_opts(pm, w, h, &BgOptions::default());
 }
 
-/// Nền Aurora KHÔNG qua cache base — dùng cho `status` / `stats` /
-/// `jobs` (perf2): 3 thẻ này vẽ nền rồi ghi đè nhiều panel, không
+/// Nền card theo TEMPLATE §1, KHÔNG qua cache base — dùng cho `status` /
+/// `stats` / `jobs` (perf2): 3 thẻ này vẽ nền rồi ghi đè nhiều panel, không
 /// hưởng lợi từ cache mà còn giữ 1 base ít dùng trong LRU; vẽ trực
-/// tiếp bằng code cũ y hệt (ảnh resolve 1 lần).
+/// tiếp (ảnh theme resolve 1 lần).
 pub fn paint_aurora_background_nocache(pm: &mut Pixmap, w: u32, h: u32) {
     paint_aurora_background_opts_nocache(pm, w, h, &BgOptions::default());
 }
@@ -1262,10 +1263,10 @@ fn resized_bg_cache_len() -> usize {
     RESIZED_BG_CACHE.lock().map(|c| c.len()).unwrap_or(0)
 }
 
-/// Cache NỀN AURORA ĐÃ VẼ (perf2, phương án C): chỉ cache lớp nền,
-/// KHÔNG cache cả thẻ — màu chữ ngẫu nhiên (`render_seed()`),
-/// đồng hồ sống (`hcm_clock()`), avatar `(mtime, len)` đều vẽ tươi
-/// sau khi copy base, nên không bị đóng băng.
+/// Cache NỀN CARD ĐÃ VẼ (perf2, phương án C): chỉ cache lớp nền
+/// (shell phẳng TEMPLATE §1), KHÔNG cache cả thẻ — đồng hồ sống
+/// (`hcm_clock()`), avatar `(mtime, len)` đều vẽ tươi sau khi copy
+/// base, nên không bị đóng băng.
 ///
 /// Key = `(w, h, toàn bộ bit BgOptions, địa chỉ Arc ảnh theme đang
 /// active — 0 nếu fallback gradient)`. Ảnh xoay ngẫu nhiên thì key
@@ -1333,15 +1334,14 @@ pub fn paint_theme_photo_cover_with_photo(
     true
 }
 
-/// Port JS theme.paintBackground: ảnh photo full-bleed (cover crop) nếu có,
-/// không thì gradient fallback; veil navy; glow aurora; 3 ribbon bezier;
-/// 72 sao xác định; vignette; khung cyan mỏng.
-/// Nền Aurora, CÓ cache base (đường mặc định): chỉ dùng đường nhanh
-/// khi pixmap còn trống toàn 0 và đúng kích thước — mọi call-site
-/// hiện tại đều vẽ lên `new_pixmap` mới nên điều kiện này đúng; nếu
-/// pixmap đã có nội dung (blend lên nền cũ) thì vẽ lại trực tiếp bằng
-/// code cũ y hệt, giữ ngữ nghĩa blend cũ. Ảnh theme resolve MỘT lần
-/// rồi vẽ bằng đúng ảnh đó (biến thể `_photo`).
+/// Nền card theo TEMPLATE 1 mẫu duy nhất (§1): ảnh theme cover nếu
+/// có, không thì phẳng #0a0f1a + khung trong #101c2e inset 16.
+/// CÓ cache base (đường mặc định): chỉ dùng đường nhanh khi pixmap
+/// còn trống toàn 0 và đúng kích thước — mọi call-site hiện tại đều
+/// vẽ lên `new_pixmap` mới nên điều kiện này đúng; nếu pixmap đã có
+/// nội dung (blend lên nền cũ) thì vẽ lại trực tiếp, giữ ngữ nghĩa
+/// blend cũ. Ảnh theme resolve MỘT lần rồi vẽ bằng đúng ảnh đó
+/// (biến thể `_photo`).
 pub fn paint_aurora_background_opts(pm: &mut Pixmap, w: u32, h: u32, opts: &BgOptions) {
     let photo = active_theme_photo();
     let key: BgBaseKey = (
@@ -1392,8 +1392,15 @@ pub fn paint_aurora_background_opts(pm: &mut Pixmap, w: u32, h: u32, opts: &BgOp
     paint_aurora_background_opts_with_photo(pm, w, h, opts, photo.as_ref());
 }
 
-/// Biến thể `_photo` của `paint_aurora_background_opts`: vẽ nền bằng
-/// đúng ảnh đã resolve sẵn, không tự resolve lại.
+/// Nền card theo TEMPLATE 1 mẫu duy nhất (§1 — khung 2 lớp):
+/// ảnh theme cover toàn canvas (KHÔNG veil/glow/ribbon/sao/vignette)
+/// nếu có, không thì nền phẳng #0a0f1a; rồi khung trong #101c2e inset
+/// 16 (bo 16, hairline trắng 0.08) + khung ngoài hairline inset 5.
+/// Tên hàm giữ nguyên (`paint_aurora_background*`) để không đổi
+/// signature/call-site: mọi renderer thật đều vẽ trên shell này.
+/// `opts` giữ trong signature vì cache key vẫn dùng các bit của nó;
+/// nội dung veil/glow/sao cũ không còn vẽ nữa (code vẽ aurora cũ
+/// giữ lại ở `paint_fallback_gradient`/`ribbon` phía dưới, không gọi).
 pub fn paint_aurora_background_opts_with_photo(
     pm: &mut Pixmap,
     w: u32,
@@ -1401,89 +1408,50 @@ pub fn paint_aurora_background_opts_with_photo(
     opts: &BgOptions,
     photo: Option<&Arc<RgbaImage>>,
 ) {
+    let _ = opts;
     let wf = w as f32;
     let hf = h as f32;
-    // Layer 0: ảnh nền photo (cover crop) hoặc gradient fallback.
+    // Lớp ngoài: ảnh theme cover, không thì phẳng #0a0f1a.
     if !paint_theme_photo_cover_with_photo(pm, w, h, photo) {
-        paint_fallback_gradient(pm, wf, hf);
+        fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#0a0f1a", 1.0));
     }
-    // Layer 1: navy veil.
-    linear_gradient_rect(
+    // Lớp trong: khung #101c2e inset 16, bo 16, hairline trắng 0.08.
+    let hair = Rgba(255, 255, 255, 0.08);
+    fill_round_rect(
         pm,
-        0.0,
-        0.0,
-        wf,
-        hf,
-        0.0,
-        0.0,
-        0.0,
-        wf,
-        hf,
-        &[
-            (0.0, Rgba(2, 8, 20, opts.veil_alpha[0])),
-            (0.48, Rgba(3, 12, 29, opts.veil_alpha[1])),
-            (1.0, Rgba(2, 7, 18, opts.veil_alpha[2])),
-        ],
+        16.0,
+        16.0,
+        (wf - 32.0).max(1.0),
+        (hf - 32.0).max(1.0),
+        16.0,
+        Rgba::from_hex("#101c2e", 1.0),
     );
-    // Layer 2: glow aurora (JS dùng composite "screen"; tiny-skia không có
-    // screen nên dùng SourceOver với alpha đã nhân — gần đúng).
-    let strength = opts.aurora_strength.clamp(0.0, 1.0);
-    radial_glow(pm, wf * 0.13, hf * 0.08, wf * 0.58, Rgba(22, 214, 255, 0.56 * 0.42 * strength));
-    radial_glow(pm, wf * 0.83, hf * 0.17, wf * 0.52, Rgba(126, 94, 255, 0.52 * 0.34 * strength));
-    radial_glow(pm, wf * 0.50, hf * 0.98, wf * 0.66, Rgba(28, 255, 207, 0.36 * 0.28 * strength));
-    radial_glow(pm, wf * 0.96, hf * 0.78, wf * 0.34, Rgba(49, 157, 255, 0.45 * 0.26 * strength));
-    // Ribbons: nét bezier, gradient mờ hai đầu (JS còn shadowBlur — bỏ qua).
-    ribbon(pm, wf, hf, hf * 0.19, hf * 0.17, Rgba(36, 219, 255, 0.40 * 0.20 * strength), s(38.0));
-    ribbon(pm, wf, hf, hf * 0.34, hf * 0.13, Rgba(129, 112, 255, 0.38 * 0.15 * strength), s(30.0));
-    ribbon(pm, wf, hf, hf * 0.73, hf * 0.12, Rgba(35, 255, 210, 0.34 * 0.14 * strength), s(34.0));
-    // 72 sao xác định (alpha theo max(0.18, strength) như JS).
-    let star_floor = strength.max(0.18);
-    for i in 0..72i32 {
-        let x = ((i * 173 + 47) % w as i32) as f32;
-        let y = ((i * 97 + 31) % h as i32) as f32;
-        let radius = if i % 11 == 0 { s(1.25) } else { s(0.55) };
-        let color = if i % 3 == 0 {
-            Rgba(164, 244, 255, 0.42 * star_floor)
-        } else {
-            Rgba(223, 239, 255, 0.20 * star_floor)
-        };
-        fill_round_rect(pm, x - radius, y - radius, radius * 2.0, radius * 2.0, radius, color);
-    }
-    // Vignette.
-    let cx = wf * 0.5;
-    let cy = hf * 0.45;
-    if let Some(shader) = RadialGradient::new(
-        Point::from_xy(cx, cy),
-        Point::from_xy(cx, cy),
-        wf * 0.82,
-        vec![
-            GradientStop::new(0.0, Rgba(0, 0, 0, 0.0).color()),
-            GradientStop::new(0.14, Rgba(0, 0, 0, 0.0).color()),
-            GradientStop::new(1.0, Rgba(0, 5, 16, opts.vignette_alpha).color()),
-        ],
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) {
-        let mut paint = Paint::default();
-        paint.shader = shader;
-        paint.anti_alias = true;
-        if let Some(rect) = Rect::from_xywh(0.0, 0.0, wf, hf) {
-            pm.fill_rect(rect, &paint, Transform::identity(), None);
-        }
-    }
-    // Khung cyan mỏng duy nhất quanh khung hình (JS có shadowBlur — bỏ qua).
     stroke_round_rect(
         pm,
-        s(5.0),
-        s(5.0),
-        wf - s(10.0),
-        hf - s(10.0),
-        s(16.0),
-        Rgba::from_hex("#62dcff", 0.54),
-        s(1.0).max(1.0),
+        16.0,
+        16.0,
+        (wf - 32.0).max(1.0),
+        (hf - 32.0).max(1.0),
+        16.0,
+        hair,
+        1.0,
+    );
+    // Khung ngoài: hairline inset 5, bo 16.
+    stroke_round_rect(
+        pm,
+        5.0,
+        5.0,
+        (wf - 10.0).max(1.0),
+        (hf - 10.0).max(1.0),
+        16.0,
+        hair,
+        1.0,
     );
 }
 
+/// Gradient fallback cũ của nền Aurora — giữ lại cho tham chiếu,
+/// không còn gọi trên đường vẽ mới (TEMPLATE §10 cấm gradient nền).
+#[allow(dead_code)]
 fn paint_fallback_gradient(pm: &mut Pixmap, wf: f32, hf: f32) {
     linear_gradient_rect(
         pm,
@@ -1504,9 +1472,10 @@ fn paint_fallback_gradient(pm: &mut Pixmap, wf: f32, hf: f32) {
     );
 }
 
-/// Port JS theme.panel: gradient card + viền cardBorder + hairline trong +
-/// ray sáng dọc bên trái + dải accent trên cùng (khi strip = Some).
-/// JS chỉ vẽ strip khi accent != PALETTE.accent — caller tự quyết định.
+/// Panel nhóm theo TEMPLATE §1/§5: phẳng SURFACE2 #16273f + viền
+/// hairline trắng 0.08, KHÔNG gradient, KHÔNG ray sáng. `strip` (nếu
+/// có) thành vạch accent phẳng nhỏ trên cùng. Tên hàm + signature
+/// giữ nguyên để không đổi call-site.
 pub fn panel_aurora(
     pm: &mut Pixmap,
     x: f32,
@@ -1516,60 +1485,16 @@ pub fn panel_aurora(
     r: f32,
     strip: Option<Rgba>,
 ) {
-    linear_gradient_rect(
+    fill_round_rect(
         pm,
         x,
         y,
         w,
         h,
         r,
-        x,
-        y,
-        x + w,
-        y + h,
-        &[
-            (0.0, Rgba::from_hex("#122c4b", 0.38)),
-            (0.52, Rgba::from_hex("#18314f", 0.34)),
-            (1.0, Rgba::from_hex("#091a31", 0.42)),
-        ],
+        Rgba::from_hex("#16273f", 1.0),
     );
-    stroke_round_rect(
-        pm,
-        x,
-        y,
-        w,
-        h,
-        r,
-        Rgba::from_hex("#62dcff", 0.36),
-        s(0.95).max(1.0),
-    );
-    stroke_round_rect(
-        pm,
-        x + s(1.5),
-        y + s(1.5),
-        (w - s(3.0)).max(1.0),
-        (h - s(3.0)).max(1.0),
-        (r - s(1.5)).max(0.0),
-        Rgba(230, 246, 255, 0.075),
-        s(0.7).max(1.0),
-    );
-    // Ray sáng dọc bên trái (luôn dùng accent gốc #62dcff như JS).
-    linear_gradient_rect(
-        pm,
-        x + s(1.0),
-        y + s(13.0),
-        s(2.0),
-        (h - s(26.0)).max(s(12.0)),
-        s(1.0),
-        x + s(1.0),
-        y + s(13.0),
-        x + s(1.0),
-        y + h - s(13.0),
-        &[
-            (0.0, Rgba::from_hex("#62dcff", 0.92)),
-            (1.0, Rgba::from_hex("#62dcff", 0.14)),
-        ],
-    );
+    stroke_round_rect(pm, x, y, w, h, r, Rgba(255, 255, 255, 0.08), s(1.0).max(1.0));
     if let Some(c) = strip {
         fill_round_rect(
             pm,
@@ -2200,40 +2125,28 @@ mod tests {
     /// load ảnh sẽ ra kết quả sai ngẫu nhiên.
     static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Màu chữ random: 3 màu khác nhau, đều nằm trong bảng cho phép,
-    /// cùng seed cho cùng bộ màu, khác seed cho bộ màu khác nhau.
+    /// Màu chữ CỐ ĐỊNH theo vai trò (TEMPLATE §2): 3 màu khác nhau,
+    /// đúng INK / INK2 / ACCENT, cùng seed hay khác seed đều ra cùng
+    /// 1 bộ màu (render 2 lần giống hệt nhau).
     #[test]
     fn random_text_colors_ba_mau_khac_nhau_trong_bang() {
         let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
         let tc = random_text_colors(12345);
-        let colors = [hex(tc.primary), hex(tc.secondary), hex(tc.accent)];
-        for c in &colors {
-            assert!(
-                RANDOM_TEXT_COLORS.contains(&c.as_str()),
-                "màu {c} phải nằm trong bảng cho phép"
-            );
-        }
-        assert_ne!(colors[0], colors[1], "primary khác secondary");
-        assert_ne!(colors[0], colors[2], "primary khác accent");
-        assert_ne!(colors[1], colors[2], "secondary khác accent");
+        assert_eq!(hex(tc.primary), "#f4f9ff", "primary phải là INK");
+        assert_eq!(hex(tc.secondary), "#c7d6e8", "secondary phải là INK2");
+        assert_eq!(hex(tc.accent), "#62dcff", "accent phải là ACCENT");
         // Cùng seed → cùng bộ màu (deterministic).
         assert_eq!(tc, random_text_colors(12345));
-        // Khác seed → bộ màu đổi (quét nhiều seed, phải có hơn 1 bộ khác nhau).
-        let mut distinct = std::collections::HashSet::new();
+        // Khác seed → VẪN cùng bộ màu (màu cố định, không random).
         for s in 0..50u64 {
-            let t = random_text_colors(s);
-            distinct.insert((hex(t.primary), hex(t.secondary), hex(t.accent)));
+            assert_eq!(tc, random_text_colors(s), "seed {s} phải ra cùng bộ màu");
         }
-        assert!(
-            distinct.len() > 1,
-            "seed khác nhau phải cho bộ màu khác nhau"
-        );
     }
 
-    /// Màu chữ random nền sáng: 3 màu khác nhau, đều nằm trong bảng tối
-    /// cho phép, cùng seed cho cùng bộ màu, khác seed cho bộ màu khác nhau.
-    /// Mọi màu trong bảng tối đều đủ đậm để đọc trên nền sáng.
+    /// Màu chữ TỐI cố định cho nền sáng: 3 màu khác nhau, đều nằm
+    /// trong bảng tối cho phép, cùng seed hay khác seed đều ra cùng
+    /// 1 bộ màu. Mọi màu trong bảng tối đều đủ đậm để đọc trên nền sáng.
     #[test]
     fn random_text_colors_dark_ba_mau_khac_nhau_trong_bang() {
         let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
@@ -2258,15 +2171,10 @@ mod tests {
         assert_ne!(colors[0], colors[2], "primary khác accent");
         assert_ne!(colors[1], colors[2], "secondary khác accent");
         assert_eq!(tc, random_text_colors_dark(12345));
-        let mut distinct = std::collections::HashSet::new();
+        // Khác seed → vẫn cùng bộ màu (màu cố định, không random).
         for s in 0..50u64 {
-            let t = random_text_colors_dark(s);
-            distinct.insert((hex(t.primary), hex(t.secondary), hex(t.accent)));
+            assert_eq!(tc, random_text_colors_dark(s), "seed {s} phải ra cùng bộ màu");
         }
-        assert!(
-            distinct.len() > 1,
-            "seed khác nhau phải cho bộ màu khác nhau"
-        );
     }
 
     /// randomize_text đổi đúng ink/ink2/mute, giữ nguyên accent thương hiệu

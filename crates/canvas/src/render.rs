@@ -315,28 +315,10 @@ fn draw_text_mono_centered(
     );
 }
 
-/// Nền phẳng Flat + khung hairline — thay `paint_aurora_background_opts`
-/// (photo + 4 glow + 3 ribbon + sao + vignette + khung cyan).
+/// Nền phẳng Flat + khung 2 lớp TEMPLATE §1 — nay là
+/// `paint_aurora_background` (đã port sang shell phẳng, xem theme.rs).
 fn flat_bg(pm: &mut Pixmap, w: u32, h: u32) {
-    use crate::menu_style::FLAT_BG;
-    fill_rect(
-        pm,
-        0.0,
-        0.0,
-        w as f32,
-        h as f32,
-        Rgba::from_hex(FLAT_BG, 1.0),
-    );
-    stroke_rounded_rect(
-        pm,
-        s(5.0),
-        s(5.0),
-        w as f32 - s(10.0),
-        h as f32 - s(10.0),
-        s(16.0),
-        &crate::menu_style::flat_hairline(),
-        s(1.0),
-    );
+    crate::theme::paint_aurora_background(pm, w, h);
 }
 
 /// Panel phẳng Flat — thay `panel_aurora` (gradient + ray sáng dọc).
@@ -457,7 +439,9 @@ fn stroke_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: &Rgba, width:
     }
 }
 
-/// Tô tròn bằng gradient xuyên tâm (JS radial gradient).
+/// Tô tròn bằng gradient xuyên tâm (JS radial gradient). Giữ lại cho
+/// tham chiếu; không còn gọi trên đường vẽ mới (TEMPLATE §10).
+#[allow(dead_code)]
 fn fill_circle_gradient(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, stops: &[(f32, Rgba)]) {
     let sg = match RadialGradient::new(
         Point::from_xy(cx, cy),
@@ -643,6 +627,17 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // Best 1627ms) và JPEG cuối byte-identical với đường Best cũ.
         "tutien" => {
             let png = crate::tutien::render_tutien_spec(spec)?;
+            return match jpeg_quality {
+                Some(q) => png_bytes_to_jpeg(png, q.max(92)),
+                None => Ok(png),
+            };
+        }
+        // Shell thống nhất TEMPLATE 1 mẫu (`canvas::unified`):
+        // `spec.family` = tên họ (menu, scl-search, ...). Đường vẽ
+        // mẫu/tham chiếu sống của shell; các họ thật vẫn qua renderer
+        // riêng của chúng (nay cùng shell phẳng qua primitive chung).
+        "unified" => {
+            let png = crate::unified::render_unified(spec)?;
             return match jpeg_quality {
                 Some(q) => png_bytes_to_jpeg(png, q.max(92)),
                 None => Ok(png),
@@ -1902,19 +1897,10 @@ fn draw_avatar(pm: &mut Pixmap, fonts: &Fonts, cx: f32, cy: f32, d: f32, name: &
         }
     }
     if !drew {
-        // Fallback (chỉ Rust): gradient + initials.
+        // Fallback phẳng TEMPLATE §4: monogram trên vòng tròn phẳng
+        // SURFACE2 + viền accent (không gradient như trước).
         let r = d / 2.0;
-        fill_circle_gradient(
-            pm,
-            cx,
-            cy,
-            r,
-            &[
-                (0.0, Rgba::from_hex("#102b4b", 1.0)),
-                (0.55, Rgba::from_hex("#123b5b", 1.0)),
-                (1.0, Rgba::from_hex("#241d50", 1.0)),
-            ],
-        );
+        fill_circle(pm, cx, cy, r, &Rgba::from_hex("#16273f", 1.0));
         stroke_circle(
             pm,
             cx,
@@ -2034,19 +2020,10 @@ fn menu_icon_slug(slug: &str) -> &str {
     }
 }
 
-/// Icon bot: vòng tròn + chữ "J" — JS drawBotIcon.
+/// Icon bot: vòng tròn phẳng SURFACE2 + chữ "J" — TEMPLATE §4
+/// (không gradient như JS drawBotIcon cũ).
 fn draw_bot_icon(pm: &mut Pixmap, fonts: &Fonts, cx: f32, cy: f32, r: f32) {
-    fill_circle_gradient(
-        pm,
-        cx,
-        cy,
-        r,
-        &[
-            (0.0, Rgba::from_hex("#102b4b", 1.0)),
-            (0.55, Rgba::from_hex("#123b5b", 1.0)),
-            (1.0, Rgba::from_hex("#241d50", 1.0)),
-        ],
-    );
+    fill_circle(pm, cx, cy, r, &Rgba::from_hex("#16273f", 1.0));
     stroke_circle(
         pm,
         cx,
@@ -2086,17 +2063,16 @@ fn hcm_clock() -> String {
 ///         commands: [{ name, usage: "N lệnh", category: desc, slug }],
 ///         totalCommands }.
 fn render_menu_grid(spec: &Value) -> Pixmap {
-    // /style: mẫu khác Aurora (menuStyle 2–6) thì vẽ theo style đó;
-    // code Aurora bên dưới giữ nguyên 100%.
-    let sid = crate::menu_style::menu_style_id(spec);
-    // "Aurora Flat" (menuStyle 7 / "flat": true): renderer riêng —
-    // tự random màu chữ (random_text_colors, xem render_menu_flat),
-    // không qua render_menu_styled.
+    // TEMPLATE §1/§4: mặc định (không có menuStyle lưu sẵn) vẽ Flat
+    // (style 7); nhóm đã chọn mẫu 2–6 qua /style vẫn vẽ theo mẫu đó
+    // nhưng trên nền shell phẳng chung (menu_paint_bg).
+    // "Aurora Flat" (menuStyle 7 / "flat": true): renderer riêng.
     // (Phải dùng flat_enabled, không chỉ sid == 7: "flat": true cũng
     // phải bật Flat cho menu như các họ card khác.)
-    if crate::menu_style::flat_enabled(spec) {
+    if crate::menu_style::flat_enabled(spec) || spec.get("menuStyle").is_none() {
         return render_menu_flat(spec);
     }
+    let sid = crate::menu_style::menu_style_id(spec);
     if sid != 1 {
         return render_menu_styled(spec, sid);
     }
@@ -2376,10 +2352,9 @@ fn render_menu_flat(spec: &Value) -> Pixmap {
 
     let pad = s(24.0);
     let mut y = s(22.0);
-    // Màu chữ ngẫu nhiên mỗi lần render (bảng màu sáng RANDOM_TEXT_COLORS,
-    // nền Flat tối #0a0f1a nên đọc được): tiêu đề/tên nhóm/người gọi =
-    // primary, mô tả/phụ = secondary. Nền/panel/hairline/accent #62dcff
-    // (số đếm, pill, PREFIX/version) và icon giữ nguyên — chỉ TEXT đổi màu.
+    // Màu chữ CỐ ĐỊNH theo vai trò (TEMPLATE §2): tiêu đề/tên nhóm/
+    // người gọi = INK, mô tả/phụ = INK2. Nền/panel/hairline/accent
+    // #62dcff (số đếm, pill, PREFIX/version) và icon giữ nguyên.
     let tc = random_text_colors(render_seed());
     let text = tc.primary;
     let muted = tc.secondary;
@@ -2895,227 +2870,19 @@ fn hcm_datetime() -> String {
 }
 
 /// Vẽ nền theo mẫu.
+/// Nền menu theo TEMPLATE §1: mọi mẫu menu (kể cả style 2–6 chọn
+/// qua /style) nay vẽ trên cùng shell phẳng 2 lớp — nền #0a0f1a
+/// (hoặc ảnh theme cover) + khung trong #101c2e inset 16.
+/// `st` giữ trong signature cho call-site cũ; nền riêng từng mẫu
+/// (glow/gradient/sao/pastel) không còn vẽ nữa.
 fn menu_paint_bg(pm: &mut Pixmap, st: &MenuStyle, w: u32, h: u32) {
-    let wf = w as f32;
-    let hf = h as f32;
-    match st.bg {
-        MenuBg::Aurora => {
-            paint_aurora_background_opts(
-                pm,
-                w,
-                h,
-                &BgOptions {
-                    veil_alpha: [0.025, 0.04, 0.055],
-                    vignette_alpha: 0.055,
-                    aurora_strength: 0.22,
-                    ..Default::default()
-                },
-            );
-        }
-        MenuBg::Navy => {
-            // Ảnh theme làm nền nếu có, phủ voan navy mờ để giữ bản sắc
-            // + chữ nổi; không có ảnh thì nền cứng như cũ.
-            if paint_theme_photo_cover(pm, w, h) {
-                fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#0a1122", 0.55));
-            } else {
-                fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#0a1122", 1.0));
-            }
-            radial_glow(pm, wf * 0.15, hf * 0.10, wf * 0.50, Rgba::from_hex("#2b6cff", 0.20));
-            radial_glow(pm, wf * 0.85, hf * 0.90, wf * 0.50, Rgba::from_hex("#7a5cff", 0.16));
-        }
-        MenuBg::Hud => {
-            // Ảnh theme làm nền nếu có (quầng + gradient tối phủ lên trên
-            // để chữ nổi, kiểu demo 2: danh sách trên nền ảnh); không có
-            // ảnh thì vẽ nền tối + quầng (gợi ảnh) như cũ.
-            if !paint_theme_photo_cover(pm, w, h) {
-                fill_rect(pm, 0.0, 0.0, wf, hf, Rgba::from_hex("#070a13", 1.0));
-            }
-            radial_glow(pm, wf * 0.62, hf * 0.48, wf * 0.42, Rgba::from_hex("#6b4a2f", 0.42));
-            radial_glow(pm, wf * 0.30, hf * 0.30, wf * 0.36, Rgba::from_hex("#2b3a5c", 0.45));
-            radial_glow(pm, wf * 0.85, hf * 0.85, wf * 0.30, Rgba::from_hex("#1d2f55", 0.35));
-            linear_gradient_rect(
-                pm,
-                0.0,
-                0.0,
-                wf,
-                hf,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                hf,
-                &[
-                    (0.0, Rgba::from_hex("#05070d", 0.55)),
-                    (0.25, Rgba::from_hex("#05070d", 0.05)),
-                    (0.75, Rgba::from_hex("#05070d", 0.05)),
-                    (1.0, Rgba::from_hex("#05070d", 0.60)),
-                ],
-            );
-        }
-        MenuBg::Frost => {
-            if active_theme_photo().is_some() {
-                paint_aurora_background_opts(
-                    pm,
-                    w,
-                    h,
-                    &BgOptions {
-                        veil_alpha: [0.02, 0.03, 0.04],
-                        vignette_alpha: 0.03,
-                        aurora_strength: 0.10,
-                        ..Default::default()
-                    },
-                );
-            } else {
-                // Chưa có ảnh nền: gradient pastel hồng → lavender.
-                linear_gradient_rect(
-                    pm,
-                    0.0,
-                    0.0,
-                    wf,
-                    hf,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    hf,
-                    &[
-                        (0.0, Rgba::from_hex("#f6dfe0", 1.0)),
-                        (0.55, Rgba::from_hex("#efe3ee", 1.0)),
-                        (1.0, Rgba::from_hex("#dde8f7", 1.0)),
-                    ],
-                );
-            }
-            // Voan trắng làm mờ toàn cảnh → hiệu ứng kính mờ.
-            linear_gradient_rect(
-                pm,
-                0.0,
-                0.0,
-                wf,
-                hf,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                hf,
-                &[
-                    (0.0, Rgba(255, 255, 255, 0.30)),
-                    (1.0, Rgba(255, 255, 255, 0.22)),
-                ],
-            );
-        }
-        MenuBg::Pastel => {
-            // Ảnh theme làm nền nếu có, phủ gradient pastel MỜ để ảnh
-            // xuyên qua (kính mờ); không có ảnh thì gradient đục như cũ.
-            if paint_theme_photo_cover(pm, w, h) {
-                linear_gradient_rect(
-                    pm,
-                    0.0,
-                    0.0,
-                    wf,
-                    hf,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    hf,
-                    &[
-                        (0.0, Rgba::from_hex("#fbe9e7", 0.55)),
-                        (0.5, Rgba::from_hex("#f3e9f2", 0.55)),
-                        (1.0, Rgba::from_hex("#e3ecf7", 0.55)),
-                    ],
-                );
-            } else {
-                linear_gradient_rect(
-                    pm,
-                    0.0,
-                    0.0,
-                    wf,
-                    hf,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    hf,
-                    &[
-                        (0.0, Rgba::from_hex("#fbe9e7", 1.0)),
-                        (0.5, Rgba::from_hex("#f3e9f2", 1.0)),
-                        (1.0, Rgba::from_hex("#e3ecf7", 1.0)),
-                    ],
-                );
-            }
-            radial_glow(pm, wf * 0.12, hf * 0.12, wf * 0.40, Rgba::from_hex("#ffcdd2", 0.55));
-            radial_glow(pm, wf * 0.88, hf * 0.85, wf * 0.40, Rgba::from_hex("#bbdefb", 0.55));
-        }
-        MenuBg::Starry => {
-            // Ảnh theme làm nền nếu có, phủ gradient tím đậm MỜ để ảnh
-            // xuyên qua (kính mờ); không có ảnh thì gradient đục như cũ.
-            if paint_theme_photo_cover(pm, w, h) {
-                linear_gradient_rect(
-                    pm,
-                    0.0,
-                    0.0,
-                    wf,
-                    hf,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    hf,
-                    &[
-                        (0.0, Rgba::from_hex("#170b38", 0.60)),
-                        (1.0, Rgba::from_hex("#070412", 0.60)),
-                    ],
-                );
-            } else {
-                linear_gradient_rect(
-                    pm,
-                    0.0,
-                    0.0,
-                    wf,
-                    hf,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    hf,
-                    &[
-                        (0.0, Rgba::from_hex("#170b38", 1.0)),
-                        (1.0, Rgba::from_hex("#070412", 1.0)),
-                    ],
-                );
-            }
-            radial_glow(pm, wf * 0.15, hf * 0.10, wf * 0.50, Rgba::from_hex("#7a5cff", 0.30));
-            radial_glow(pm, wf * 0.85, hf * 0.90, wf * 0.45, Rgba::from_hex("#2b6cff", 0.25));
-            menu_stars(pm, wf, hf, 130, 0x9e3779b9);
-        }
-        MenuBg::Flat => {
-            // "Aurora Flat": nền phẳng + khung hairline — không photo,
-            // không glow/ribbon/sao/vignette/gradient. (Menu Flat vẽ qua
-            // render_menu_flat riêng; nhánh này để match exhaustive +
-            // để mọi đường qua menu_paint_bg đều vẽ đúng nền Flat.)
-            fill_rect(
-                pm,
-                0.0,
-                0.0,
-                wf,
-                hf,
-                Rgba::from_hex(crate::menu_style::FLAT_BG, 1.0),
-            );
-            stroke_round_rect(
-                pm,
-                5.0,
-                5.0,
-                wf - 10.0,
-                hf - 10.0,
-                16.0,
-                crate::menu_style::flat_hairline(),
-                1.0,
-            );
-        }
-    }
+    let _ = st;
+    paint_aurora_background(pm, w, h);
 }
 
-/// Sao xác định (seed cố định → mẫu render ổn định, không nhấp nháy mỗi lần).
+/// Sao xác định cũ (seed cố định → mẫu render ổn định). Giữ lại cho
+/// tham chiếu; không còn gọi trên đường vẽ mới (TEMPLATE §10 cấm sao).
+#[allow(dead_code)]
 fn menu_stars(pm: &mut Pixmap, w: f32, h: f32, count: usize, seed: u32) {
     let mut x = if seed == 0 { 0x2545f491 } else { seed };
     for _ in 0..count {
@@ -3942,14 +3709,10 @@ fn menu_layout_starry(
 fn render_menu_styled(spec: &Value, sid: u8) -> Pixmap {
     let fonts = Fonts::load();
     let mut st = crate::menu_style::menu_style(sid);
-    // Màu chữ ngẫu nhiên mỗi lần render (user chốt 08:41: random ở ALL
-    // style): nền tối → bảng màu sáng; nền sáng (style 4/5, dark=false)
-    // → bảng màu tối riêng để đọc được trên nền sáng.
-    let tc = if st.dark {
-        random_text_colors(render_seed())
-    } else {
-        random_text_colors_dark(render_seed())
-    };
+    // Màu chữ CỐ ĐỊNH theo vai trò (TEMPLATE §2): mọi style nay vẽ
+    // trên nền phẳng tối nên đều dùng bộ 3 sáng INK/INK2/ACCENT —
+    // kể cả style 4/5 vốn có nền sáng (nền sáng đã bỏ theo §1).
+    let tc = random_text_colors(render_seed());
     st.ink = tc.primary;
     st.mute = tc.secondary;
     let w = WIDTH;
@@ -5252,45 +5015,23 @@ fn render_card(spec: &Value) -> Pixmap {
 
 /// Cover fallback khi không có thumbnail — JS fallbackCover:
 /// gradient chéo + đĩa vinyl + "♫" + "JOHNTRAN / MUSIC".
+/// Cover dự phòng khi không có ảnh (media-card): phẳng SURFACE2 +
+/// đĩa vinyl phẳng + ký tự ♫ (TEMPLATE §8 — không gradient).
 fn draw_fallback_cover(pm: &mut Pixmap, fonts: &Fonts, x: f32, y: f32, size: f32, seed: u64) {
-    const SETS: [[&str; 2]; 6] = [
-        ["#102b4b", "#07182d"],
-        ["#241d50", "#102b4b"],
-        ["#123c5c", "#07182d"],
-        ["#0c2038", "#241d50"],
-        ["#102b4b", "#251d4d"],
-        ["#07182d", "#123c5c"],
-    ];
-    let set = SETS[(seed as usize) % SETS.len()];
-    linear_gradient_rect(
+    let _ = seed;
+    fill_round_rect(
         pm,
         x,
         y,
         size,
         size,
         s(12.0),
-        x,
-        y,
-        x + size,
-        y + size,
-        &[
-            (0.0, Rgba::from_hex(set[0], 1.0)),
-            (1.0, Rgba::from_hex(set[1], 1.0)),
-        ],
+        Rgba::from_hex("#16273f", 1.0),
     );
     // Đĩa vinyl: vòng tròn tối + lỗ giữa.
     let cx = x + size / 2.0;
     let cy = y + size / 2.0;
-    fill_circle_gradient(
-        pm,
-        cx,
-        cy,
-        size * 0.32,
-        &[
-            (0.0, Rgba::from_hex("#0a0f1e", 1.0)),
-            (1.0, Rgba::from_hex("#1a2338", 1.0)),
-        ],
-    );
+    fill_circle(pm, cx, cy, size * 0.32, &Rgba::from_hex("#0a0f1e", 1.0));
     stroke_circle(pm, cx, cy, size * 0.32, &Rgba::from_hex("#62dcff", 0.35), s(1.0));
     fill_circle(pm, cx, cy, size * 0.10, &Rgba::from_hex("#62dcff", 0.85));
     draw_text_centered(
@@ -6900,22 +6641,15 @@ fn render_theme_settings(spec: &Value) -> Pixmap {
                 );
             }
             None => {
-                linear_gradient_rect(
+                // Thumb thiếu ảnh: nền phẳng SURFACE2 (TEMPLATE §8).
+                fill_round_rect(
                     &mut pm,
                     x,
                     card_y,
                     card_w,
                     thumb_h,
                     s(12.0),
-                    x,
-                    card_y,
-                    x + card_w,
-                    card_y + thumb_h,
-                    &[
-                        (0.0, Rgba::from_hex("#07182d", 1.0)),
-                        (0.55, Rgba::from_hex("#123c5c", 1.0)),
-                        (1.0, Rgba::from_hex("#251d4d", 1.0)),
-                    ],
+                    Rgba::from_hex("#16273f", 1.0),
                 );
                 let wait = "ẢNH SẼ TẢI KHI BOT CÓ KẾT NỐI";
                 let ww = measure_text(&fonts, wait, s(8.0), true);
@@ -8160,7 +7894,8 @@ fn render_bot_groups(spec: &Value) -> Pixmap {
         bot_avatar,
     );
     draw_text_max(&mut pm, &fonts, "CÁC NHÓM ĐANG BẬT", pad, s(82.0), w as f32 - pad * 2.0 - s(58.0), s(29.0), true, &pal.ink);
-    foil(&mut pm, pad, s(96.0), s(128.0), &pal);
+    // Vạch accent phẳng dưới tiêu đề (TEMPLATE §5 — không gradient).
+    fill_rect(&mut pm, pad, s(96.0), s(128.0), 3.0, pal.accent);
     draw_text_max(&mut pm, &fonts, bot_name, pad, s(121.0), w as f32 - pad * 2.0 - s(58.0), s(13.0), true, &pal.ink2);
     panel_aurora(&mut pm, pad, s(137.0), w as f32 - pad * 2.0, s(31.0), s(8.0), Some(pal.green));
     crate::theme::label(
@@ -10161,44 +9896,33 @@ mod tests {
         assert!(h6 > h2, "6 check phải cao hơn 2 check ({h2} -> {h6})");
     }
 
-    /// Màu trong bảng RANDOM_TEXT_COLORS xuất hiện trong vùng
-    /// (x0..x1, y0..y1) của ảnh PNG (chữ vẽ đặc → pixel lõi của nét
-    /// chữ khớp đúng hex; viền AA bị pha nên không tính).
-    fn palette_colors_in_region(
-        png: &[u8],
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
-    ) -> std::collections::HashSet<String> {
+    /// Màu hex cố định có xuất hiện trong vùng (x0..x1, y0..y1) của
+    /// ảnh PNG không (chữ vẽ đặc → pixel lõi của nét chữ khớp đúng
+    /// hex; viền AA bị pha nên không tính).
+    fn has_color_in_region(png: &[u8], hex: &str, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
         let img = image::load_from_memory(png).expect("decode png").to_rgba8();
-        let mut found = std::collections::HashSet::new();
-        for c in RANDOM_TEXT_COLORS {
-            let (r, g, b) = (
-                u8::from_str_radix(&c[1..3], 16).unwrap(),
-                u8::from_str_radix(&c[3..5], 16).unwrap(),
-                u8::from_str_radix(&c[5..7], 16).unwrap(),
-            );
-            'scan: for y in y0..y1 {
-                for x in x0..x1 {
-                    let px = img.get_pixel(x, y);
-                    if px[0] == r && px[1] == g && px[2] == b {
-                        found.insert(c.to_string());
-                        break 'scan;
-                    }
+        let (r, g, b) = (
+            u8::from_str_radix(&hex[1..3], 16).unwrap(),
+            u8::from_str_radix(&hex[3..5], 16).unwrap(),
+            u8::from_str_radix(&hex[5..7], 16).unwrap(),
+        );
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = img.get_pixel(x, y);
+                if px[0] == r && px[1] == g && px[2] == b {
+                    return true;
                 }
             }
         }
-        found
+        false
     }
 
     /// "Aurora Flat" (menuStyle 7): menu 10 nhóm/81 lệnh render đúng khổ
-    /// 750x527, nền phẳng #0a0f1a; màu chữ tiêu đề random mỗi lần render
-    /// (1 trong 7 màu bảng RANDOM_TEXT_COLORS — như Aurora cũ, xem test
-    /// menu_render_nhieu_lan_doi_mau_chu). Nền/panel/accent giữ nguyên:
-    /// góc (0,0) vẫn #0a0f1a.
+    /// 750x527, nền phẳng #0a0f1a; màu chữ tiêu đề CỐ ĐỊNH theo vai trò
+    /// (TEMPLATE §2: INK #f4f9ff — render 10 lần vẫn cùng 1 màu).
+    /// Nền/panel/accent giữ nguyên: góc (0,0) vẫn #0a0f1a.
     #[test]
-    fn menu_flat_style7_render_750x527_mau_chu_random() {
+    fn menu_flat_style7_render_750x527_mau_chu_co_dinh() {
         let spec = json!({
             "type": "menu",
             "menuStyle": 7,
@@ -10232,22 +9956,15 @@ mod tests {
             px
         );
         // Vùng tiêu đề (x 70..400, y 15..60 — "JOHNTRAN-RS" + dòng phụ,
-        // không gồm đồng hồ góc phải): mỗi lần render đều có màu chữ
-        // trong bảng, và 10 lần render phải thấy ≥2 màu khác nhau.
-        let mut union: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // không gồm đồng hồ góc phải): 10 lần render đều phải có chữ
+        // INK #f4f9ff cố định (không đổi màu theo lần render).
         for _ in 0..10 {
             let png = dispatch(&spec).expect("menu flat lap lai");
-            let found = palette_colors_in_region(&png, 70, 15, 400, 60);
             assert!(
-                !found.is_empty(),
-                "tieu de menu Flat phai co mau chu trong bang RANDOM_TEXT_COLORS"
+                has_color_in_region(&png, "#f4f9ff", 70, 15, 400, 60),
+                "tieu de menu Flat phai co mau chu INK #f4f9ff co dinh"
             );
-            union.extend(found);
         }
-        assert!(
-            union.len() >= 2,
-            "10 lan render menu Flat phai thay >= 2 mau tieu de khac nhau, got {union:?}"
-        );
         // "flat": true cũng bật Flat (đường dùng cho media/mybank/tutien).
         let mut spec_flat = spec.clone();
         let obj = spec_flat.as_object_mut().unwrap();
@@ -10256,8 +9973,8 @@ mod tests {
         let png3 = dispatch(&spec_flat).expect("menu flat=true");
         assert_eq!(png_size(&png3), (750, 527));
         assert!(
-            !palette_colors_in_region(&png3, 70, 15, 400, 60).is_empty(),
-            "\"flat\": true cung phai random mau chu tieu de trong bang"
+            has_color_in_region(&png3, "#f4f9ff", 70, 15, 400, 60),
+            "\"flat\": true cung phai co mau chu INK #f4f9ff co dinh"
         );
     }
 
@@ -10420,11 +10137,11 @@ mod tests {
         assert_eq!(png_size(&png), (750, 506));
     }
 
-    /// Tiêu đề /stk (bảng mục) random màu mỗi lần render: dải tiêu đề
-    /// (y 20..55) luôn có màu trong bảng RANDOM_TEXT_COLORS, và 10 lần
-    /// render phải thấy ≥2 màu tiêu đề khác nhau (trước đây cố định #9db4ff).
+    /// Tiêu đề /stk (bảng mục) CỐ ĐỊNH theo vai trò (TEMPLATE §2):
+    /// dải tiêu đề (y 20..55) luôn có chữ ACCENT #62dcff, và 10 lần
+    /// render phải byte-identical (không đổi màu theo lần render).
     #[test]
-    fn stk_categories_tieu_de_mau_random_trong_bang() {
+    fn stk_categories_tieu_de_mau_co_dinh() {
         let cats: Vec<_> = (1..=10u32)
             .map(|i| {
                 let (first, last) = ((i - 1) * 20 + 1, i * 20);
@@ -10439,20 +10156,21 @@ mod tests {
             "footerLeft": "Xem chi tiết mục: stk dis muc <1-10> (Ví dụ: stk dis muc 1)",
             "footerRight": "Ghép khung: stk dis <1-200> (Ví dụ: stk dis 1)"
         });
-        let mut union: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut first: Option<Vec<u8>> = None;
         for _ in 0..10 {
             let png = dispatch(&spec).expect("stk-categories lap lai");
-            let found = palette_colors_in_region(&png, 0, 20, 750, 55);
             assert!(
-                !found.is_empty(),
-                "tieu de /stk phai co mau chu trong bang RANDOM_TEXT_COLORS"
+                has_color_in_region(&png, "#62dcff", 0, 20, 750, 55),
+                "tieu de /stk phai co mau chu ACCENT #62dcff co dinh"
             );
-            union.extend(found);
+            match &first {
+                None => first = Some(png),
+                Some(prev) => assert_eq!(
+                    prev, &png,
+                    "10 lan render /stk phai byte-identical (mau co dinh)"
+                ),
+            }
         }
-        assert!(
-            union.len() >= 2,
-            "10 lan render /stk phai thay >= 2 mau tieu de khac nhau, got {union:?}"
-        );
     }
 
     #[test]
@@ -11733,11 +11451,11 @@ mod tests {
         assert_eq!(seat_layout(4, false)[1], (22.0, 380.0, 230.0, 96.0));
     }
 
-    /// Màu chữ trong card đổi theo từng lần render: cùng 1 spec menu render
-    /// nhiều lần phải cho ra ít nhất 2 PNG khác nhau (chữ đổi màu).
-    /// Render 6 lần để xác suất trùng màu 3/3 ở mọi lần là không đáng kể.
+    /// Màu chữ CỐ ĐỊNH theo vai trò (TEMPLATE §2): cùng 1 spec menu render
+    /// nhiều lần phải cho ra cùng 1 màu tiêu đề INK #f4f9ff ở mọi lần
+    /// (không đổi màu theo lần render như trước).
     #[test]
-    fn menu_render_nhieu_lan_doi_mau_chu() {
+    fn menu_render_nhieu_lan_mau_chu_co_dinh() {
         let spec = json!({
             "type": "menu",
             "requesterName": "Quang Tran",
@@ -11749,15 +11467,14 @@ mod tests {
                 {"name": "Utility", "usage": "6 lệnh", "category": "Tiện ích dùng chung", "slug": "public"}
             ]
         });
-        let mut pngs = Vec::new();
         for _ in 0..6 {
-            pngs.push(dispatch(&spec).expect("menu"));
+            let png = dispatch(&spec).expect("menu");
+            assert_eq!(png_size(&png), (750, 527));
+            assert!(
+                has_color_in_region(&png, "#f4f9ff", 70, 15, 400, 60),
+                "render menu lap lai phai giu mau chu INK #f4f9ff co dinh"
+            );
         }
-        let first = &pngs[0];
-        assert!(
-            pngs.iter().any(|p| p != first),
-            "render cùng spec nhiều lần phải đổi màu chữ (PNG khác nhau)"
-        );
     }
 
     /// 2 mẫu tb của /style đều render ra PNG thật; tbStyle lạ → về

@@ -24,6 +24,7 @@ pub mod theme;
 pub mod tutien;
 pub mod tutien_assets;
 pub mod ui_core;
+pub mod unified;
 
 /// Vẽ theo spec JSON, trả PNG bytes — đường gọi in-process cho phase sau.
 pub fn render_png(spec: &serde_json::Value) -> Result<Vec<u8>, String> {

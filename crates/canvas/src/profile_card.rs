@@ -114,9 +114,9 @@ fn local_avatar_path(spec: &Value) -> Option<String> {
 }
 
 /// Vẽ avatar tròn 132px tại (ax, ay): ảnh local circle-crop nếu đọc được,
-/// không thì fallback JS — gradient chéo #1c6a85→#243454 + chữ cái đầu
-/// (màu randomTextColor(name + ":profile-initial")) — rồi vòng accent
-/// (r + 3, width 3) luôn vẽ đè lên trên như JS.
+/// không thì monogram phẳng TEMPLATE §4 — nền SURFACE2 đặc + chữ cái đầu
+/// màu ACCENT cố định — rồi vòng accent (r + 3, width 3) luôn vẽ đè lên
+/// trên như JS.
 fn draw_profile_avatar(
     pm: &mut Pixmap,
     fonts: &Fonts,
@@ -152,23 +152,15 @@ fn draw_profile_avatar(
         }
     }
     if !drew_photo {
-        // Gradient chéo như JS createLinearGradient(TL → BR).
+        // Monogram phẳng TEMPLATE §4: nền SURFACE2 đặc (không gradient).
         let mut tmp = new_pixmap(size.max(1.0) as u32, size.max(1.0) as u32);
-        linear_gradient_rect(
+        fill_rect(
             &mut tmp,
             0.0,
             0.0,
             size,
             size,
-            0.0,
-            0.0,
-            0.0,
-            size,
-            size,
-            &[
-                (0.0, Rgba::from_hex("#1c6a85", 1.0)),
-                (1.0, Rgba::from_hex("#243454", 1.0)),
-            ],
+            Rgba::from_hex("#16273f", 1.0),
         );
         if let Some(img) = image::RgbaImage::from_raw(
             size.max(1.0) as u32,
@@ -199,8 +191,7 @@ fn draw_profile_avatar(
             cx,
             cy,
             s(48.0),
-            // Chữ cái đầu avatar đổi màu theo từng lần render (seed thời gian),
-            // không cố định theo tên như trước.
+            // Chữ cái đầu avatar màu ACCENT cố định (TEMPLATE §2).
             random_text_color(&render_seed().to_string()),
         );
     }

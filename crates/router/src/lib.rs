@@ -14253,7 +14253,7 @@ mod tests {
 
     #[tokio::test]
     async fn stk_chi_tiet_muc_dung_anh_xem_truoc_that() {
-        // Chuẩn bị 20 file khung (PNG thật — vẽ bằng chính renderer
+        // Chuẩn bị 41 file khung (PNG thật — vẽ bằng chính renderer
         // Canvas) vào thư mục cache tạm, trỏ STK_DECOR_DIR tới đó:
         // chi tiết mục 1 phải ra thẻ Attachment 750x878 mà không
         // chạm mạng; caption đúng tên mục + khoảng khung.
@@ -14263,12 +14263,13 @@ mod tests {
         let _ = std::fs::create_dir_all(&decor_dir);
         let png = canvas::render_png(&serde_json::json!({
             "type": "stk-categories", "totalFrames": 200,
-            "categories": [{"id": 1, "name": "Anime & Biểu Cảm", "first": 1, "last": 20, "examples": "x"}],
+            "categories": [{"id": 1, "name": "Anime & Biểu Cảm", "first": 1, "last": 41, "examples": "x"}],
             "footerLeft": "a", "footerRight": "b"
         }))
         .expect("render PNG mẫu");
         assert!(png.len() > 100);
-        for id in 1..=20u32 {
+        // Renumber theo mục: mục 1 nay có 41 khung (1–41), không còn 20.
+        for id in 1..=41u32 {
             let d = commands::autocmds::stk_decoration(id).unwrap();
             std::fs::write(decor_dir.join(d.file), &png).expect("ghi khung mẫu");
         }

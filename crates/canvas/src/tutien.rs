@@ -142,22 +142,15 @@ fn draw_banner_band(pm: &mut Pixmap, ctx: &Ctx) {
             "center",
         );
     } else {
-        // Không có banner: dải gradient Aurora + tên game vẽ bằng renderer.
-        linear_gradient_rect(
+        // Không có banner: dải phẳng SURFACE2 + tên game (TEMPLATE §8 —
+        // không gradient khi thiếu art).
+        fill_rect(
             pm,
             0.0,
             0.0,
             w,
             BAND_H,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            BAND_H,
-            &[
-                (0.0, Rgba::from_hex("#102b4b", 1.0)),
-                (1.0, Rgba::from_hex("#030914", 1.0)),
-            ],
+            Rgba::from_hex("#16273f", 1.0),
         );
         draw_text(
             pm,
@@ -216,7 +209,8 @@ impl Ctx {
 
     /// `flat = true`: màu chữ CỐ ĐỊNH theo vai trò — KHÔNG gọi
     /// `randomize_text` (render 2 lần giống hệt nhau). `flat = false`
-    /// là Aurora cũ, giữ nguyên hành vi random.
+    /// là đường cũ (nay `randomize_text` cũng đã trả màu cố định
+    /// theo TEMPLATE §2 nên 2 đường chỉ còn khác label mono).
     pub fn new_flat(flat: bool) -> Self {
         let fonts = Fonts::load();
         let mut pal = aurora_palette();
@@ -318,46 +312,22 @@ fn label_mono(pm: &mut Pixmap, fonts: &Fonts, text: &str, x: f32, y: f32, size: 
     draw_text(pm, fonts, "JT-Mono-Bold", &spaced, x, y, size, color, align);
 }
 
+/// Tiêu đề có bóng đổ — chỉ giữ cho tiêu đề nằm trên ảnh banner art
+/// (TEMPLATE §3 cho phép `draw_text_shadowed` cho tiêu đề trên ảnh
+/// theme); không còn dùng cho tiêu đề trên nền phẳng.
+#[allow(dead_code)]
 fn title_shadow(pm: &mut Pixmap, ctx: &Ctx, text: &str, x: f32, y: f32, size: f32, color: Rgba) {
     draw_text_shadowed(pm, &ctx.fonts, "JT-Bold", text, x, y, size, color, "left", None);
 }
 
-/// Khung thẻ: nền Aurora + banner + chip + tiêu đề + gạch vàng. Trả y bắt đầu nội dung.
+/// Khung thẻ: nền phẳng + banner art + chip + tiêu đề + gạch vàng.
+/// Trả y bắt đầu nội dung.
+/// Nền Tu Tiên theo TEMPLATE 1 mẫu duy nhất (§1): mọi card Tu Tiên
+/// nay dùng `base_flat` (nền phẳng #0a0f1a + banner art thật + chip
+/// mono + tiêu đề không bóng đổ). `base` giữ tên/signature cũ và
+/// ủy quyền sang `base_flat` để 19 hàm render TT không đổi call-site.
 fn base(h: u32, chip: &str, title: &str, subtitle: &str) -> (Pixmap, Ctx, f32) {
-    let ctx = Ctx::new();
-    let mut pm = new_pixmap(TT_W, h);
-    paint_aurora_background(&mut pm, TT_W, h);
-    draw_banner_band(&mut pm, &ctx);
-    label(
-        &mut pm,
-        &ctx.fonts,
-        chip,
-        MARGIN,
-        338.0,
-        10.0,
-        ctx.tc.accent,
-        "left",
-    );
-    title_shadow(&mut pm, &ctx, title, MARGIN, 380.0, 33.0, ctx.pal.ink);
-    txt(
-        &mut pm,
-        &ctx,
-        subtitle,
-        MARGIN,
-        408.0,
-        14.0,
-        false,
-        ctx.pal.ink2,
-    );
-    fill_rect(
-        &mut pm,
-        MARGIN,
-        424.0,
-        120.0,
-        3.0,
-        Rgba::from_hex("#f3c46b", 0.9),
-    );
-    (pm, ctx, 448.0)
+    base_flat(h, chip, title, subtitle)
 }
 
 /// Như `base` nhưng style "Aurora Flat": nền phẳng #0a0f1a (không
@@ -1301,7 +1271,7 @@ pub fn render_dokiep(d: &DoKiep) -> Result<Vec<u8>, String> {
         fill_path(&mut pm, &p, Rgba::from_hex("#ffd94d", 0.95));
         stroke_path(&mut pm, &p, Rgba::from_hex("#fff3b0", 0.9), 1.5);
     }
-    radial_glow(&mut pm, bx, y + 60.0, 90.0, Rgba::from_hex("#ffd94d", 0.30));
+    // (TEMPLATE §10: bỏ glow loe — tia sét giữ màu vàng đặc.)
     txt_c(&mut pm, &ctx, &format!("{} đạo thiên lôi", d.strikes), MARGIN + CW / 2.0, y + 138.0, 14.0, false, ctx.pal.gold);
     y += 160.0;
     // Cảnh giới cũ -> mới
@@ -1614,10 +1584,9 @@ pub fn render_boss(b: &Boss) -> Result<Vec<u8>, String> {
     let h = 1000u32;
     let (mut pm, ctx, mut y) = base(h, "TU TIÊN · BOSS", "BOSS XUẤT HIỆN", &b.name);
     panel(&mut pm, MARGIN, y, CW, 210.0);
-    // Boss: bóng đen + 2 mắt đỏ phát sáng
+    // Boss: bóng đen + 2 mắt đỏ (TEMPLATE §10: bỏ glow đỏ loe).
     let ccx = MARGIN + 92.0;
     let ccy = y + 96.0;
-    radial_glow(&mut pm, ccx, ccy, 80.0, Rgba::from_hex("#ff2d55", 0.28));
     circle(&mut pm, ccx, ccy, 52.0, Rgba::from_hex("#1a0b1e", 1.0));
     ring(&mut pm, ccx, ccy, 52.0, ctx.pal.red, 2.0);
     circle(&mut pm, ccx - 18.0, ccy - 10.0, 7.0, Rgba::from_hex("#ff2d55", 1.0));
