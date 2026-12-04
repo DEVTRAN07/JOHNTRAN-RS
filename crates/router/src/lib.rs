@@ -612,7 +612,8 @@ fn format_plays_short(plays: i64) -> String {
 /// Cooldown từng lệnh (giây) theo JS `command.config.cooldowns` —
 /// tra từ `plugins/commands/*.js` (bản JS cuối, commit c3e94d38^):
 /// status 8, stats/topchat/lyric/noi/spam/spamsticker/scl 5, card 5,
-/// ask 5 (lệnh mới — gọi API AI, không cho spam), jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
+/// ask 5 (lệnh mới — gọi API AI, không cho spam), checkapi 5 (gọi API ngoài),
+/// jobs/delmsg/events/autodown 3, adc/adduser/admin/anti/autokick/
 /// autosend/cmd/girl/hon/id/reloadconfig/restart/theme/vdgirl/welcome/style
 /// 2, bot + 22 toggle anti 1, getvd/getvoice/infofb/tiktok 10,
 /// update 30, menu/caro/noitu/sam/tlmn/stk 0.
@@ -624,7 +625,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
     match cmd {
         "status" => 8,
         "stats" | "topchat" | "lyric" | "noi" | "spam" | "spamsticker" | "scl"
-        | "music" | "nhac" | "card" | "ask" => 5,
+        | "music" | "nhac" | "card" | "ask" | "checkapi" => 5,
         "jobs" | "delmsg" | "events" | "autodown" | "getavt" | "getlink" => 3,
         "adc" | "adduser" | "admin" | "anti" | "autokick" | "autosend" | "cmd"
         | "girl" | "hon" | "id" | "reloadconfig" | "restart" | "theme" | "vdgirl"
@@ -2109,6 +2110,31 @@ impl Router {
                             &spec,
                             caption,
                             "Không thể tạo thẻ hỏi AI.".to_string(),
+                        )
+                        .await
+                    }
+                }
+            }
+            "checkapi" => {
+                // /checkapi — kiểm tra sức khỏe API ngoài (xem
+                // commands::checkapi: 23 check + provider thêm, song
+                // song, timeout 5s/check). Role 0, cooldown 5s.
+                // Caption đầy đủ đi text-first (listen.rs tách ra gửi
+                // trước), thẻ theo sau chỉ còn tag + JOHNTRAN.
+                match commands::checkapi::checkapi_run(
+                    &self.http,
+                    &cfg.ai,
+                    &args,
+                    bot.as_deref(),
+                )
+                .await
+                {
+                    commands::checkapi::CheckApiOutcome::Text(t) => Reply::Text(t),
+                    commands::checkapi::CheckApiOutcome::Card { spec, caption } => {
+                        render_card_with_caption(
+                            &spec,
+                            caption,
+                            "Không thể tạo thẻ kiểm tra API.".to_string(),
                         )
                         .await
                     }
@@ -10256,8 +10282,8 @@ fn render_music_page(p: &Pending) -> String {
 /// không có lệnh admin thứ 9 nào, đã kiểm chứng tận gốc JS
 /// `c3e94d38^`), SPECIAL 8, BOT 10 (có /style + /add + /prefix +
 /// /setprefix),
-/// TOOLS 5,
-/// tổng 75 = 76 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// TOOLS 6 (có /checkapi),
+/// tổng 76 = 77 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -11333,7 +11359,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_75_lenh_dung_thu_tu() {
+    fn menu_groups_du_76_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -11346,7 +11372,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 75);
+        assert_eq!(total, 76);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -11361,9 +11387,9 @@ mod tests {
                 .unwrap_or(0)
         };
         // ADMIN 8 (số 9 cũ là số ảo), BOT 10 (có /style + /add + /prefix + /setprefix), SPECIAL 8,
-        // UTILITY 8 (có /mybank), TOOLS 5, GAME 5 (có /tt).
+        // UTILITY 8 (có /mybank), TOOLS 6 (có /checkapi), GAME 5 (có /tt).
         assert_eq!(by_slug("game"), 5);
-        assert_eq!(by_slug("tools"), 5);
+        assert_eq!(by_slug("tools"), 6);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 10);
         assert_eq!(by_slug("hidden"), 8);
@@ -11376,6 +11402,14 @@ mod tests {
                 "bot", "hidden"
             ]
         );
+    }
+
+    #[test]
+    fn checkapi_cooldown_5s_va_role_0() {
+        // /checkapi gọi API ngoài: cooldown 5s như /ask, role 0
+        // (mọi người trong nhóm đã bật bot đều dùng được).
+        assert_eq!(command_cooldown_secs("checkapi"), 5);
+        assert_eq!(command_role("checkapi"), 0);
     }
 
     #[test]

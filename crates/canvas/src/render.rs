@@ -577,6 +577,10 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         "media-card" | "media_card" => render_media_card(spec),
         // Thẻ hỏi AI (/ask) — câu hỏi + lời chào + câu trả lời AI.
         "ask-card" | "ask_card" => render_ask_card(spec),
+        // Thẻ kiểm tra API (/checkapi) — header + panel tổng 6 ô +
+        // từng nhóm, mỗi dòng 1 API (tên + badge + ms + ghi chú).
+        // Luôn Aurora Flat (không theo menuStyle của nhóm).
+        "checkapi-card" | "checkapi_card" => render_checkapi_card(spec),
         // Thẻ QR ngân hàng (/mybank) — nền theo mẫu đã chọn + QR BIDV
         // ghép lên bảng trắng (mybank.rs render trực tiếp theo spec).
         // perf3: JPEG encode trực tiếp từ Pixmap — khỏi vòng PNG Best
@@ -1299,6 +1303,342 @@ fn render_ask_card(spec: &Value) -> Pixmap {
         );
     }
     draw_text_right(&mut pm, &fonts, "JOHNTRAN", w as f32 - pad, fy, s(15.0), true, &pal.mute);
+    pm
+}
+
+/// Nhãn + màu badge theo trạng thái check (Flat: OK xanh lá,
+/// WARN vàng, FAIL đỏ Aurora, CHƯA CẤU HÌNH xám mute).
+fn checkapi_status_label_color(status: &str) -> (&'static str, Rgba) {
+    use crate::menu_style::{FLAT_GOLD, FLAT_GREEN, FLAT_MUTE};
+    match status {
+        "ok" => ("OK", Rgba::from_hex(FLAT_GREEN, 1.0)),
+        "warn" => ("WARN", Rgba::from_hex(FLAT_GOLD, 1.0)),
+        "nokey" => ("CHƯA CẤU HÌNH", Rgba::from_hex(FLAT_MUTE, 1.0)),
+        _ => ("FAIL", Rgba::from_hex("#ff7188", 1.0)),
+    }
+}
+
+/// Thẻ kiểm tra API (/checkapi) — Aurora Flat, bố cục theo thẻ mẫu
+/// user gửi (CHỈ lấy bố cục, không copy branding):
+/// header (icon + "KIỂM TRA API" + pill tỉ lệ sống góc phải trên) +
+/// panel tổng 6 ô (SỐNG/CẢNH BÁO/LỖI/KEY/TB/TỔNG) + từng nhóm, mỗi
+/// dòng 1 API (tên + badge OK/WARN/FAIL/CHƯA CẤU HÌNH + ms + ghi chú
+/// "lệnh dùng · chi tiết").
+/// Spec: { "type": "checkapi-card", "filter", "checks": [{ "group",
+/// "name", "usedBy", "status": "ok"|"warn"|"fail"|"nokey", "ms",
+/// "detail" }] }. Chiều cao động theo số check; nhóm theo thứ tự
+/// AI → Media → Zalo → Khác, trong nhóm giữ thứ tự spec.
+fn render_checkapi_card(spec: &Value) -> Pixmap {
+    use crate::menu_style::{FLAT_ACCENT, FLAT_GOLD, FLAT_GREEN, FLAT_INK, FLAT_INK2, FLAT_MUTE};
+    let fonts = Fonts::load();
+    let w = WIDTH;
+    let pad = s(24.0);
+    let content_w = w as f32 - pad * 2.0;
+    let ink = Rgba::from_hex(FLAT_INK, 1.0);
+    let ink2 = Rgba::from_hex(FLAT_INK2, 1.0);
+    let mute = Rgba::from_hex(FLAT_MUTE, 1.0);
+    let accent = Rgba::from_hex(FLAT_ACCENT, 1.0);
+    let green = Rgba::from_hex(FLAT_GREEN, 1.0);
+    let gold = Rgba::from_hex(FLAT_GOLD, 1.0);
+    let red = Rgba::from_hex("#ff7188", 1.0);
+
+    struct Row {
+        group: String,
+        name: String,
+        used_by: String,
+        status: String,
+        ms: u64,
+        detail: String,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for c in get_arr(spec, "checks") {
+        rows.push(Row {
+            group: get_str(c, "group").unwrap_or("Khác").to_string(),
+            name: sanitize_glyphs(get_str(c, "name").unwrap_or("?")),
+            used_by: sanitize_glyphs(get_str(c, "usedBy").unwrap_or("")),
+            status: get_str(c, "status").unwrap_or("fail").to_string(),
+            ms: get_i64(c, "ms", 0).max(0) as u64,
+            detail: sanitize_glyphs(get_str(c, "detail").unwrap_or("")),
+        });
+    }
+    let groups: [&str; 4] = ["AI", "Media", "Zalo", "Khác"];
+    let group_rows = |g: &str| -> Vec<&Row> {
+        rows.iter().filter(|r| r.group == g).collect()
+    };
+    let shown_groups: Vec<&str> = groups
+        .iter()
+        .copied()
+        .filter(|g| !group_rows(g).is_empty())
+        .collect();
+    let total = rows.len();
+    let ok_n = rows.iter().filter(|r| r.status == "ok").count();
+    let warn_n = rows.iter().filter(|r| r.status == "warn").count();
+    let fail_n = rows.iter().filter(|r| r.status == "fail").count();
+    let nokey_n = rows.iter().filter(|r| r.status == "nokey").count();
+    let avg_ms = if total > 0 {
+        rows.iter().map(|r| r.ms).sum::<u64>() / total as u64
+    } else {
+        0
+    };
+
+    // Đo chiều cao: header + panel tổng + mỗi nhóm (tiêu đề + panel
+    // rows) + chân trang.
+    let row_h = s(50.0);
+    let mut content_h = s(58.0); // header
+    content_h += s(64.0) + s(14.0); // panel tổng + khe
+    for g in &shown_groups {
+        content_h += s(28.0); // tiêu đề nhóm
+        content_h += s(12.0) + group_rows(g).len() as f32 * row_h + s(12.0); // panel nhóm
+        content_h += s(10.0); // khe giữa nhóm
+    }
+    content_h += s(26.0); // chân trang
+    content_h += s(16.0); // đệm dưới
+    let h = (content_h.max(s(230.0)) as u32).max(1);
+    let mut pm = new_pixmap(w, h);
+    flat_bg(&mut pm, w, h);
+
+    let mut y = s(22.0);
+    // Header: icon bot phẳng + tiêu đề + pill tỉ lệ sống góc phải.
+    let icon_r = s(22.0);
+    flat_bot_icon(&mut pm, &fonts, pad + icon_r, y + icon_r, icon_r);
+    draw_text(
+        &mut pm,
+        &fonts,
+        "KIỂM TRA API",
+        pad + s(54.0),
+        y + s(15.0),
+        s(22.0),
+        true,
+        &ink,
+    );
+    draw_text_mono(
+        &mut pm,
+        &fonts,
+        "JOHNTRAN-RS · /checkapi",
+        pad + s(54.0),
+        y + s(34.0),
+        s(10.5),
+        false,
+        &mute,
+    );
+    let pill_text = format!("{ok_n}/{total} SỐNG");
+    let pill_tw = measure_text_mono(&fonts, &pill_text, s(12.0), true);
+    let pill_w = pill_tw + s(20.0);
+    let pill_h = s(26.0);
+    let pill_x = w as f32 - pad - pill_w;
+    let pill_y = y + s(8.0);
+    fill_rounded_rect(
+        &mut pm,
+        pill_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        s(13.0),
+        &Rgba::from_hex(FLAT_ACCENT, 0.12),
+    );
+    stroke_rounded_rect(
+        &mut pm,
+        pill_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        s(13.0),
+        &Rgba::from_hex(FLAT_ACCENT, 0.65),
+        s(1.0),
+    );
+    draw_text_mono_centered(
+        &mut pm,
+        &fonts,
+        &pill_text,
+        pill_x + pill_w / 2.0,
+        pill_y + s(18.0),
+        s(12.0),
+        true,
+        &accent,
+    );
+    y += s(58.0);
+
+    // Panel tổng: 6 ô SỐNG / CẢNH BÁO / LỖI / KEY / TB / TỔNG.
+    let sum_h = s(64.0);
+    flat_panel(&mut pm, pad, y, content_w, sum_h, s(12.0));
+    let cells: [(&str, String, Rgba); 6] = [
+        ("SỐNG", ok_n.to_string(), green),
+        ("CẢNH BÁO", warn_n.to_string(), gold),
+        ("LỖI", fail_n.to_string(), red),
+        ("KEY", nokey_n.to_string(), mute),
+        ("TB", format!("{avg_ms}ms"), accent),
+        ("TỔNG", total.to_string(), ink),
+    ];
+    let cell_w = content_w / 6.0;
+    for (i, (label, value, color)) in cells.iter().enumerate() {
+        let cx = pad + cell_w * (i as f32 + 0.5);
+        draw_text_centered(
+            &mut pm,
+            &fonts,
+            value,
+            cx,
+            y + s(30.0),
+            s(20.0),
+            true,
+            color,
+        );
+        draw_text_mono_centered(
+            &mut pm,
+            &fonts,
+            label,
+            cx,
+            y + s(50.0),
+            s(9.5),
+            false,
+            &mute,
+        );
+    }
+    y += sum_h + s(14.0);
+
+    // Từng nhóm: tiêu đề + panel rows (mỗi dòng 1 API).
+    for g in &shown_groups {
+        let grows = group_rows(g);
+        let g_ok = grows.iter().filter(|r| r.status == "ok").count();
+        draw_text(
+            &mut pm,
+            &fonts,
+            &g.to_uppercase(),
+            pad,
+            y + s(18.0),
+            s(15.0),
+            true,
+            &ink2,
+        );
+        draw_text_mono_right(
+            &mut pm,
+            &fonts,
+            &format!("{g_ok}/{} sống", grows.len()),
+            w as f32 - pad,
+            y + s(18.0),
+            s(12.0),
+            false,
+            &accent,
+        );
+        y += s(28.0);
+        let panel_h = s(12.0) + grows.len() as f32 * row_h + s(12.0);
+        flat_panel(&mut pm, pad, y, content_w, panel_h, s(12.0));
+        let mut ry = y + s(12.0);
+        for (ri, r) in grows.iter().enumerate() {
+            if ri > 0 {
+                // Vạch hairline phân cách 2 dòng.
+                fill_rect(
+                    &mut pm,
+                    pad + s(14.0),
+                    ry,
+                    content_w - s(28.0),
+                    s(1.0),
+                    crate::menu_style::flat_hairline(),
+                );
+            }
+            let (badge, badge_color) = checkapi_status_label_color(&r.status);
+            let badge_tw = measure_text_mono(&fonts, badge, s(10.0), true);
+            let badge_w = badge_tw + s(16.0);
+            let badge_h = s(20.0);
+            let badge_x = w as f32 - pad - s(14.0) - badge_w;
+            let badge_y = ry + s(5.0);
+            let ms_text = format!("{}ms", r.ms);
+            let ms_w = measure_text_mono(&fonts, &ms_text, s(12.0), false);
+            let name_max = (badge_x - s(10.0) - ms_w - s(10.0)) - (pad + s(14.0));
+            draw_text_max(
+                &mut pm,
+                &fonts,
+                &r.name,
+                pad + s(14.0),
+                ry + s(20.0),
+                name_max.max(s(40.0)),
+                s(16.0),
+                true,
+                &ink,
+            );
+            draw_text_mono_right(
+                &mut pm,
+                &fonts,
+                &ms_text,
+                badge_x - s(10.0),
+                ry + s(20.0),
+                s(12.0),
+                false,
+                &ink2,
+            );
+            fill_rounded_rect(
+                &mut pm,
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                s(10.0),
+                &Rgba::from_hex(
+                    match r.status.as_str() {
+                        "ok" => FLAT_GREEN,
+                        "warn" => FLAT_GOLD,
+                        "nokey" => FLAT_MUTE,
+                        _ => "#ff7188",
+                    },
+                    0.16,
+                ),
+            );
+            stroke_rounded_rect(
+                &mut pm,
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                s(10.0),
+                &badge_color,
+                s(1.0),
+            );
+            draw_text_mono_centered(
+                &mut pm,
+                &fonts,
+                badge,
+                badge_x + badge_w / 2.0,
+                badge_y + s(14.0),
+                s(10.0),
+                true,
+                &badge_color,
+            );
+            let note = if r.used_by.is_empty() {
+                r.detail.clone()
+            } else if r.detail.is_empty() {
+                r.used_by.clone()
+            } else {
+                format!("{} · {}", r.used_by, r.detail)
+            };
+            draw_text_mono_max(
+                &mut pm,
+                &fonts,
+                &note,
+                pad + s(14.0),
+                ry + s(40.0),
+                content_w - s(28.0),
+                s(10.5),
+                false,
+                &mute,
+            );
+            ry += row_h;
+        }
+        y += panel_h + s(10.0);
+    }
+
+    // Chân trang: giờ kiểm tra + gợi ý lọc nhóm.
+    draw_text_mono_centered(
+        &mut pm,
+        &fonts,
+        &format!(
+            "Kiểm tra lúc {} · timeout 5s/check · /checkapi ai | media | zalo",
+            hcm_clock()
+        ),
+        w as f32 / 2.0,
+        h as f32 - s(16.0),
+        s(10.0),
+        false,
+        &mute,
+    );
     pm
 }
 
@@ -2389,6 +2729,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
         "tools" => &[
             MenuCmd { name: "autodown", desc: "Tự động tải media từ link", role: 0 },
             MenuCmd { name: "autosend", desc: "Tự động gửi tin 1 tiếng/lần", role: 1 },
+            MenuCmd { name: "checkapi", desc: "Kiểm tra sức khỏe các API ngoài mà bot dùng", role: 0 },
             MenuCmd { name: "get", desc: "Lấy khung Discord mới từ web Dis / tạo mã QR", role: 0 },
             MenuCmd { name: "stk", desc: "Tạo sticker từ 220 khung Discord", role: 0 },
             MenuCmd { name: "topchat", desc: "Top thành viên nhắn nhiều nhất", role: 0 },
@@ -9502,6 +9843,51 @@ mod tests {
         assert_eq!(png_size(&png), (750, 527));
     }
 
+    /// Thẻ /checkapi: Aurora Flat, nền phẳng #0a0f1a, chiều cao động
+    /// theo số check, đủ 4 trạng thái badge (OK/WARN/FAIL/CHƯA CẤU HÌNH).
+    #[test]
+    fn checkapi_card_renders_flat_theo_spec() {
+        let spec = json!({
+            "type": "checkapi-card",
+            "filter": "all",
+            "checks": [
+                {"group": "AI", "name": "OpenAI", "usedBy": "/ask", "status": "ok", "ms": 120, "detail": "200 OK"},
+                {"group": "AI", "name": "Gemini", "usedBy": "/ask", "status": "warn", "ms": 300, "detail": "HTTP 401"},
+                {"group": "AI", "name": "KLIPY", "usedBy": "/gif", "status": "nokey", "ms": 0, "detail": "NO KEY"},
+                {"group": "Media", "name": "SoundCloud", "usedBy": "/scl", "status": "fail", "ms": 5000, "detail": "TIMEOUT 5s"}
+            ]
+        });
+        let png = dispatch(&spec).expect("checkapi-card");
+        let (w, h) = png_size(&png);
+        assert_eq!(w, 750);
+        assert!(h > 300, "thẻ 4 check phải cao hơn 300px, thực tế {h}");
+        // Góc (0,0) phải là nền phẳng #0a0f1a.
+        let img = image::load_from_memory(&png).expect("decode png").to_rgba8();
+        let px = img.get_pixel(0, 0);
+        assert_eq!((px[0], px[1], px[2]), (0x0a, 0x0f, 0x1a));
+        // Alias snake_case vẽ cùng loại thẻ.
+        let spec2 = json!({"type": "checkapi_card", "filter": "ai", "checks": []});
+        let png2 = dispatch(&spec2).expect("checkapi_card");
+        assert_eq!(png_size(&png2).0, 750);
+    }
+
+    /// Thẻ /checkapi cao thêm khi thêm check (chiều cao động, không
+    /// cắt dòng khi đủ 23 check + provider thêm).
+    #[test]
+    fn checkapi_card_cao_dan_theo_so_check() {
+        let mk = |n: usize| {
+            let checks: Vec<Value> = (0..n)
+                .map(|i| {
+                    json!({"group": "Media", "name": format!("API{i}"), "usedBy": "/x", "status": "ok", "ms": 10, "detail": "200 OK"})
+                })
+                .collect();
+            json!({"type": "checkapi-card", "filter": "media", "checks": checks})
+        };
+        let h2 = png_size(&dispatch(&mk(2)).expect("2 check")).1;
+        let h6 = png_size(&dispatch(&mk(6)).expect("6 check")).1;
+        assert!(h6 > h2, "6 check phải cao hơn 2 check ({h2} -> {h6})");
+    }
+
     /// Màu trong bảng RANDOM_TEXT_COLORS xuất hiện trong vùng
     /// (x0..x1, y0..y1) của ảnh PNG (chữ vẽ đặc → pixel lõi của nét
     /// chữ khớp đúng hex; viền AA bị pha nên không tính).
@@ -9689,10 +10075,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_cmds_for_khop_registry_75_lenh() {
-        // Bảng chip/badge phải khớp registry thật (76 lệnh trừ "menu" = 75):
+    fn menu_cmds_for_khop_registry_76_lenh() {
+        // Bảng chip/badge phải khớp registry thật (77 lệnh trừ "menu" = 76):
         // UTILITY 8 (có /mybank), GAME 5 (có /tt),
-        // BOT 10 (có /style + /prefix + /setprefix), TOOLS 5, HIDDEN 8 (có ask/gif/meme/pin),
+        // BOT 10 (có /style + /prefix + /setprefix), TOOLS 6 (có /checkapi), HIDDEN 8 (có ask/gif/meme/pin),
         // ADMIN 8 (không có "menu" ảo).
         // Đổi registry thì sửa cả bảng này (xem menu_cmds_for).
         let slugs = [
@@ -9700,7 +10086,7 @@ mod tests {
             ("public", 8),
             ("music", 2),
             ("game", 5),
-            ("tools", 5),
+            ("tools", 6),
             ("anti", 24),
             ("manager", 3),
             ("admin", 8),
@@ -9722,7 +10108,7 @@ mod tests {
             dedup.dedup();
             assert_eq!(names.len(), dedup.len(), "nhóm {slug} trùng tên");
         }
-        assert_eq!(total, 75);
+        assert_eq!(total, 76);
         assert_eq!(menu_cmds_for("test").len(), 0);
         let has = |slug: &str, name: &str| {
             menu_cmds_for(slug).iter().any(|c| c.name == name)
@@ -9732,6 +10118,7 @@ mod tests {
         assert!(has("bot", "style"), "thiếu /style ở Bot");
         assert!(has("hidden", "ask") && has("hidden", "gif"));
         assert!(has("hidden", "meme") && has("hidden", "pin"));
+        assert!(has("tools", "checkapi"), "thiếu /checkapi ở Tools");
         assert!(!has("admin", "menu"), "nhóm admin không được có lệnh menu ảo");
         // Badge folder: public bắt đầu bằng afk (role 2) nên badge QTV BOT.
         assert_eq!(folder_role("public"), 2);
