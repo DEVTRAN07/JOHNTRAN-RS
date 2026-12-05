@@ -1,4 +1,4 @@
-//! /style — chọn bộ card Classic/NEXUS, 8 style NEXUS, 7 menu Classic và 2 mẫu thông báo THEO NHÓM.
+//! /style — chọn 7 mẫu menu và 2 mẫu thông báo THEO NHÓM.
 //!
 //! User chốt 2026-11-27 ~16:27–16:41 (xem style-spec.md):
 //! - `/style` (không args) → thẻ CARD Canvas picker: 7 mẫu menu + 2 mẫu tb
@@ -47,22 +47,15 @@ use crate::{CmdCtx, CmdReply};
 pub const DEFAULT_MENU_STYLE: u8 = 1;
 /// Mẫu tb mặc định: 2 = Minimalist Capsule 1 dòng.
 pub const DEFAULT_TB_STYLE: u8 = 2;
-/// Bộ card NEXUS tắt mặc định để không thay đổi card hiện tại.
-pub const DEFAULT_NEXUS_STYLE: u8 = 1;
-
 /// Hướng dẫn ngắn 1 dòng khi gõ sai cú pháp.
 pub const STYLE_USAGE: &str =
-    "Dùng /style để xem mẫu. NEXUS toàn bộ: /style menu nexus (hoặc /style pack nexus). Style NEXUS: /style nexus 1-8|random|next|reset. Classic: /style pack classic hoặc /style menu 1-7. Thông báo: /style tb 1|2.";
+    "Dùng /style để xem mẫu. Menu: /style menu 1-7|random|next|reset. Thông báo: /style tb 1|2.";
 
 /// Lựa chọn style của 1 nhóm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupStyle {
     pub menu_style: u8,
     pub tb_style: u8,
-    /// true = dùng bộ card NEXUS; false = giữ bộ card cũ.
-    pub nexus_pack: bool,
-    /// Preset 1..=8 của bộ NEXUS, độc lập với menu_style Classic.
-    pub nexus_style: u8,
 }
 
 impl Default for GroupStyle {
@@ -70,8 +63,6 @@ impl Default for GroupStyle {
         GroupStyle {
             menu_style: DEFAULT_MENU_STYLE,
             tb_style: DEFAULT_TB_STYLE,
-            nexus_pack: false,
-            nexus_style: DEFAULT_NEXUS_STYLE,
         }
     }
 }
@@ -144,17 +135,6 @@ pub fn read_group_style(dir: &Path, thread_id: &str) -> GroupStyle {
             .and_then(|x| x.as_u64())
             .map(|n| clamp_tb_style(n as u8))
             .unwrap_or(DEFAULT_TB_STYLE),
-        // File style cũ không có cardPack → mặc định Classic, giữ nguyên hành vi cũ.
-        nexus_pack: v
-            .get("cardPack")
-            .and_then(|x| x.as_str())
-            .map(|x| x.eq_ignore_ascii_case("nexus"))
-            .unwrap_or(false),
-        nexus_style: v
-            .get("nexusStyle")
-            .and_then(|x| x.as_u64())
-            .map(|n| canvas::menu_style::clamp_nexus_style(n as u8))
-            .unwrap_or(DEFAULT_NEXUS_STYLE),
     }
 }
 
@@ -177,8 +157,6 @@ pub fn write_group_style(dir: &Path, thread_id: &str, style: GroupStyle) -> Resu
     let body = json!({
         "menuStyle": style.menu_style,
         "tbStyle": style.tb_style,
-        "cardPack": if style.nexus_pack { "nexus" } else { "classic" },
-        "nexusStyle": canvas::menu_style::clamp_nexus_style(style.nexus_style),
         "updatedAt": iso_from_unix(now),
     });
     let write_result = (|| -> std::io::Result<()> {
@@ -232,33 +210,6 @@ pub fn normalize_menu_selection(input: &str, current: u8) -> Option<u8> {
 
 /// Chuẩn hóa lựa chọn tb: chỉ `"1"|"2"` (spec không có random/next/reset
 /// cho tb). `None` = không hợp lệ.
-/// Chuẩn hóa style NEXUS: 1..=8, random, next, reset.
-pub fn normalize_nexus_selection(input: &str, current: u8) -> Option<u8> {
-    let value = input.trim().to_lowercase();
-    if ["random", "rand", "ngau-nhien", "ngẫu nhiên"].contains(&value.as_str()) {
-        let n = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        return Some((n % 8) as u8 + 1);
-    }
-    if ["next", "tiep", "tiếp", "ke-tiep", "kế-tiếp"].contains(&value.as_str()) {
-        let cur = canvas::menu_style::clamp_nexus_style(current);
-        return Some(if cur >= 8 { 1 } else { cur + 1 });
-    }
-    if ["reset", "default"].contains(&value.as_str()) {
-        return Some(DEFAULT_NEXUS_STYLE);
-    }
-    if value.len() == 1 {
-        if let Some(n) = value.chars().next().and_then(|c| c.to_digit(10)) {
-            if (1..=8).contains(&n) {
-                return Some(n as u8);
-            }
-        }
-    }
-    None
-}
-
 /// Chuẩn hóa lựa chọn tb: chỉ "1" hoặc "2"; None = không hợp lệ.
 pub fn normalize_tb_selection(input: &str) -> Option<u8> {
     match input.trim() {
@@ -298,8 +249,6 @@ pub fn style_picker_spec(style: GroupStyle, notice: &str) -> Value {
         "type": "style-picker",
         "menuStyle": style.menu_style,
         "tbStyle": style.tb_style,
-        "cardPack": if style.nexus_pack { "nexus" } else { "classic" },
-        "nexusStyle": canvas::menu_style::clamp_nexus_style(style.nexus_style),
         "notice": notice,
     })
 }
@@ -320,11 +269,7 @@ pub fn with_flat_for_group(spec: Value, thread_id: &str) -> Value {
 /// tiến trình test (như `run_style_in_dir`).
 pub fn with_flat_for_group_in_dir(mut spec: Value, dir: &Path, thread_id: &str) -> Value {
     let style = read_group_style(dir, thread_id);
-    if style.nexus_pack {
-        spec["cardPack"] = json!("nexus");
-        spec["nexusStyle"] = json!(canvas::menu_style::clamp_nexus_style(style.nexus_style));
-        spec["flat"] = json!(true);
-    } else if style.menu_style == canvas::menu_style::MENU_STYLE_FLAT {
+    if style.menu_style == canvas::menu_style::MENU_STYLE_FLAT {
         spec["flat"] = json!(true);
     }
     spec
@@ -349,21 +294,6 @@ pub fn fallback_text(style: GroupStyle, notice: &str) -> String {
         ));
     }
     lines.push(String::new());
-    lines.push(format!(
-        "BỘ CARD: {}",
-        if style.nexus_pack { "NEXUS" } else { "CLASSIC (mặc định)" }
-    ));
-    for id in 1u8..=8 {
-        let (name, _) = canvas::menu_style::nexus_style_meta(id).unwrap_or(("?", "?"));
-        lines.push(format!(
-            "{}{}. {} — /style nexus {}",
-            if style.nexus_pack && id == style.nexus_style { "✓ " } else { "  " },
-            id,
-            name,
-            id
-        ));
-    }
-    lines.push("Đổi bộ: /style pack classic|nexus".to_string());
     lines.push(String::new());
     lines.push("THÔNG BÁO — 2 MẪU:".to_string());
     for id in 1u8..=2 {
@@ -468,64 +398,6 @@ pub async fn run_style_in_dir(ctx: &CmdCtx<'_>, dir: &Path) -> CmdReply {
 
     let (style, notice) = match first.as_deref() {
         None | Some("help") | Some("list") | Some("show") => (style, String::new()),
-        Some("pack") => {
-            let Some(input) = args.get(1).map(|s| s.to_lowercase()) else {
-                return CmdReply::Text(STYLE_USAGE.to_string());
-            };
-            let nexus_pack = match input.as_str() {
-                "nexus" | "new" | "n" => true,
-                "classic" | "legacy" | "old" | "cu" | "cũ" => false,
-                _ => return CmdReply::Text(STYLE_USAGE.to_string()),
-            };
-            let next = GroupStyle { nexus_pack, ..style };
-            if let Err(e) = write_group_style(&dir, ctx.thread_id, next) {
-                return CmdReply::Text(format!("❌ {e}"));
-            }
-            (
-                next,
-                format!(
-                    "✅ Đã chuyển sang bộ card {} cho nhóm này. Card cũ vẫn được giữ nguyên.",
-                    if nexus_pack { "JOHNTRAN NEXUS" } else { "CLASSIC" }
-                ),
-            )
-        }
-        Some("nexus") => {
-            let Some(input) = args.get(1) else {
-                return CmdReply::Text(STYLE_USAGE.to_string());
-            };
-            let Some(picked) = normalize_nexus_selection(input, style.nexus_style) else {
-                return CmdReply::Text(STYLE_USAGE.to_string());
-            };
-            let next = GroupStyle {
-                nexus_pack: true,
-                nexus_style: picked,
-                ..style
-            };
-            if let Err(e) = write_group_style(&dir, ctx.thread_id, next) {
-                return CmdReply::Text(format!("❌ {e}"));
-            }
-            let (name, _) = canvas::menu_style::nexus_style_meta(picked).unwrap_or(("?", "?"));
-            (
-                next,
-                format!("✅ Đã chọn NEXUS style {picked} · {name} cho nhóm này."),
-            )
-        }
-        Some("menu") if args.get(1).is_some_and(|v| v.eq_ignore_ascii_case("nexus")) => {
-            let next = GroupStyle {
-                nexus_pack: true,
-                ..style
-            };
-            if let Err(e) = write_group_style(&dir, ctx.thread_id, next) {
-                return CmdReply::Text(format!("❌ {e}"));
-            }
-            (
-                next,
-                format!(
-                    "✅ Đã bật JOHNTRAN NEXUS cho toàn bộ card của nhóm này · Style {}.",
-                    next.nexus_style
-                ),
-            )
-        }
         Some("menu") => {
             let Some(input) = args.get(1) else {
                 return CmdReply::Text(STYLE_USAGE.to_string());
@@ -535,7 +407,6 @@ pub async fn run_style_in_dir(ctx: &CmdCtx<'_>, dir: &Path) -> CmdReply {
             };
             let next = GroupStyle {
                 menu_style: picked,
-                nexus_pack: false,
                 ..style
             };
             if let Err(e) = write_group_style(&dir, ctx.thread_id, next) {
@@ -680,21 +551,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nexus_chon_du_8_style_va_random_next_reset() {
-        for n in 1u8..=8 {
-            assert_eq!(normalize_nexus_selection(&n.to_string(), 1), Some(n));
-        }
-        assert_eq!(normalize_nexus_selection("next", 8), Some(1));
-        assert_eq!(normalize_nexus_selection("next", 3), Some(4));
-        assert_eq!(normalize_nexus_selection("reset", 7), Some(1));
-        let random = normalize_nexus_selection("random", 1).unwrap();
-        assert!((1..=8).contains(&random));
-        for bad in ["", "0", "9", "wrong"] {
-            assert_eq!(normalize_nexus_selection(bad, 1), None);
-        }
-    }
-
     // ── normalize_tb_selection ──
 
     #[test]
@@ -733,15 +589,11 @@ mod tests {
         let legacy = read_group_style(&dir, "legacy");
         assert_eq!(legacy.menu_style, 5);
         assert_eq!(legacy.tb_style, 1);
-        assert!(!legacy.nexus_pack);
-        assert_eq!(legacy.nexus_style, DEFAULT_NEXUS_STYLE);
         // File đúng schema.
         let raw = std::fs::read_to_string(dir.join("111.json")).unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["menuStyle"], 4);
         assert_eq!(v["tbStyle"], 1);
-        assert_eq!(v["cardPack"], "classic");
-        assert_eq!(v["nexusStyle"], 1);
         assert!(v["updatedAt"].as_str().unwrap().ends_with('Z'));
         // File JSON hỏng → mặc định, không panic.
         std::fs::write(dir.join("111.json"), "{hong").unwrap();
@@ -786,8 +638,6 @@ mod tests {
         assert_eq!(spec["type"], "style-picker");
         assert_eq!(spec["menuStyle"], 3);
         assert_eq!(spec["tbStyle"], 1);
-        assert_eq!(spec["cardPack"], "classic");
-        assert_eq!(spec["nexusStyle"], 1);
         assert_eq!(spec["notice"], "✅ Đã chọn mẫu menu 3.");
     }
 
@@ -845,14 +695,6 @@ mod tests {
         let spec = with_flat_for_group_in_dir(json!({"type": "mybank"}), &dir, "222");
         assert!(spec.get("flat").is_none());
 
-        let mut nexus = read_group_style(&dir, "111");
-        nexus.nexus_pack = true;
-        nexus.nexus_style = 6;
-        write_group_style(&dir, "111", nexus).unwrap();
-        let spec = with_flat_for_group_in_dir(json!({"type": "mybank"}), &dir, "111");
-        assert_eq!(spec["flat"], true);
-        assert_eq!(spec["cardPack"], "nexus");
-        assert_eq!(spec["nexusStyle"], 6);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
