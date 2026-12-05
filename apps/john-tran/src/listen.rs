@@ -474,6 +474,35 @@ fn tag_caller_reply(reply: Reply, uid_from: &str, display_name: &str) -> Reply {
                 followup_mentions,
             }
         }
+        Reply::AttachmentWithFollowupAttachment {
+            text,
+            file,
+            mentions,
+            followup_text,
+            followup_file,
+            followup_mentions,
+        } => {
+            // Bare prefix: stk riêng (tin 1) + thẻ hướng dẫn (tin 2) —
+            // tag người gọi lên CẢ 2 tin như AttachmentWithFollowupText.
+            let (text, mentions) =
+                merge_caller(text, mentions, &tag, tag_len, caller.clone(), uid_from);
+            let (followup_text, followup_mentions) = merge_caller(
+                followup_text,
+                followup_mentions,
+                &tag,
+                tag_len,
+                caller,
+                uid_from,
+            );
+            Reply::AttachmentWithFollowupAttachment {
+                text,
+                file,
+                mentions,
+                followup_text,
+                followup_file,
+                followup_mentions,
+            }
+        }
         Reply::AttachmentRecall { text, file, recall_secs } => {
             // tb 1 của /style: thẻ tự hủy — tag như Attachment, giữ số
             // giây để listen.rs hẹn thu hồi sau khi gửi.
@@ -799,6 +828,7 @@ fn reply_kind(reply: &Reply) -> &'static str {
         | Reply::Attachments { .. }
         | Reply::AttachmentRecall { .. }
         | Reply::AttachmentWithMentionsRecall { .. }
+        | Reply::AttachmentWithFollowupAttachment { .. }
         | Reply::AttachmentWithFollowupText { .. } => "card",
         Reply::Voice { .. } => "voice",
         Reply::Text(_)
@@ -860,9 +890,14 @@ async fn send_reply(
         Reply::TextWithMentions { text, mentions } => Reply::StyledText { text, mentions },
         other => other,
     };
-    // Entry card game + tin link riêng (§2c): tách followup ra trước
-    // để match gửi bên dưới dùng lại arm AttachmentWithMentions;
-    // tin link gửi SAU khi card đã gửi xong (xem cuối hàm).
+    // Entry card game + tin link riêng (§2c) và bare prefix (stk + thẻ
+    // hướng dẫn): tách followup ra trước để match gửi bên dưới dùng lại
+    // arm AttachmentWithMentions; followup gửi SAU khi tin đầu đã gửi
+    // xong (xem cuối hàm).
+    enum Followup {
+        Text(String, Vec<SendMention>),
+        Attachment(String, std::path::PathBuf, Vec<SendMention>),
+    }
     let (reply, followup) = match reply {
         Reply::AttachmentWithFollowupText {
             text,
@@ -872,7 +907,22 @@ async fn send_reply(
             followup_mentions,
         } => (
             Reply::AttachmentWithMentions { text, file, mentions },
-            Some((followup, followup_mentions)),
+            Some(Followup::Text(followup, followup_mentions)),
+        ),
+        Reply::AttachmentWithFollowupAttachment {
+            text,
+            file,
+            mentions,
+            followup_text,
+            followup_file,
+            followup_mentions,
+        } => (
+            Reply::AttachmentWithMentions { text, file, mentions },
+            Some(Followup::Attachment(
+                followup_text,
+                followup_file,
+                followup_mentions,
+            )),
         ),
         other => (other, None),
     };
@@ -899,6 +949,7 @@ async fn send_reply(
             | Reply::Attachments { .. }
             | Reply::AttachmentRecall { .. }
             | Reply::AttachmentWithMentionsRecall { .. }
+            | Reply::AttachmentWithFollowupAttachment { .. }
             | Reply::AttachmentWithFollowupText { .. }
             | Reply::Voice { .. }
     );
@@ -1134,33 +1185,58 @@ async fn send_reply(
         Reply::AttachmentWithFollowupText { .. } => {
             unreachable!("followup da tach ra truoc match")
         }
+        Reply::AttachmentWithFollowupAttachment { .. } => {
+            unreachable!("followup da tach ra truoc match")
+        }
     };
-    // Tin link riêng (§2c): chỉ gửi khi card đã gửi xong (card trước,
-    // link sau). Lỗi/timeout thì log, không làm hỏng kết quả card.
-    if let Some((followup, followup_mentions)) = followup {
+    // Followup riêng: chỉ gửi khi tin đầu đã gửi xong (card trước,
+    // followup sau). Text thì gửi tin nhắn thường; attachment (thẻ
+    // hướng dẫn của bare prefix) thì gửi như 1 card độc lập (ảnh +
+    // caption trong 1 tin). Lỗi/timeout thì log, không làm hỏng kết
+    // quả tin đầu.
+    if let Some(followup) = followup {
         if send_ok {
-            let r = tokio::time::timeout(
-                Duration::from_secs(30),
-                api_timed(
-                    "sendMessageWithMentions",
-                    bot.send_message_with_mentions_track(
-                        &job.thread_id,
-                        &followup,
-                        &followup_mentions,
-                        job.is_group,
-                    ),
-                ),
-            )
-            .await;
-            match r {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    println!("[send] gui tin link game loi: {e}");
-                    panel.note_send_error();
+            match followup {
+                Followup::Text(followup, followup_mentions) => {
+                    let r = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        api_timed(
+                            "sendMessageWithMentions",
+                            bot.send_message_with_mentions_track(
+                                &job.thread_id,
+                                &followup,
+                                &followup_mentions,
+                                job.is_group,
+                            ),
+                        ),
+                    )
+                    .await;
+                    match r {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            println!("[send] gui tin link game loi: {e}");
+                            panel.note_send_error();
+                        }
+                        Err(_) => {
+                            println!("[send] gui tin link game loi: qua 30 giay");
+                            panel.note_send_error();
+                        }
+                    }
                 }
-                Err(_) => {
-                    println!("[send] gui tin link game loi: qua 30 giay");
-                    panel.note_send_error();
+                Followup::Attachment(followup_text, followup_file, followup_mentions) => {
+                    let (ok, _, _) = send_single_attachment(
+                        bot,
+                        panel,
+                        job,
+                        &log_group_name,
+                        &followup_text,
+                        &followup_file,
+                        &followup_mentions,
+                    )
+                    .await;
+                    if !ok {
+                        println!("[send] gui the huong dan bare prefix loi");
+                    }
                 }
             }
         }
@@ -6917,6 +6993,7 @@ mod tests {
             Reply::TextWithMentions { mentions, .. }
             | Reply::AttachmentWithMentions { mentions, .. }
             | Reply::AttachmentWithFollowupText { mentions, .. }
+            | Reply::AttachmentWithFollowupAttachment { mentions, .. }
             | Reply::Voice { mentions, .. }
             | Reply::StyledText { mentions, .. }
             | Reply::Attachments { mentions, .. } => mentions.clone(),
@@ -6931,6 +7008,7 @@ mod tests {
             | Reply::Attachment { text: t, .. }
             | Reply::AttachmentWithMentions { text: t, .. }
             | Reply::AttachmentWithFollowupText { text: t, .. }
+            | Reply::AttachmentWithFollowupAttachment { text: t, .. }
             | Reply::Voice { text: t, .. }
             | Reply::StyledText { text: t, .. }
             | Reply::Attachments { text: t, .. }
@@ -6986,6 +7064,53 @@ mod tests {
                 );
             }
             other => panic!("mong doi AttachmentWithFollowupText, nhan {:?}", other),
+        }
+    }
+
+    #[test]
+    fn tag_followup_attachment_gan_mention_ca_stk_lan_the_huong_dan() {
+        // Bare prefix (gui stk rieng): tin 1 stk caption ngan chua co
+        // tag -> prepend tag + JOHNTRAN; tin 2 the huong dan cung chua
+        // co tag -> prepend tag + JOHNTRAN (khong chi gan mention).
+        let r = tag_caller_reply(
+            Reply::AttachmentWithFollowupAttachment {
+                text: "🎲 Khung ngẫu nhiên #12".to_string(),
+                file: PathBuf::from("/tmp/stk.webp"),
+                mentions: vec![],
+                followup_text: "Dấu lệnh của nhóm này là `/`".to_string(),
+                followup_file: PathBuf::from("/tmp/card.jpg"),
+                followup_mentions: vec![],
+            },
+            "u1",
+            "Quang",
+        );
+        assert_eq!(
+            reply_text(&r),
+            "@Quang\nJOHNTRAN\n🎲 Khung ngẫu nhiên #12"
+        );
+        assert_eq!(
+            caller_mention(&r),
+            vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
+        );
+        match r {
+            Reply::AttachmentWithFollowupAttachment {
+                followup_text,
+                followup_mentions,
+                ..
+            } => {
+                assert_eq!(
+                    followup_text,
+                    "@Quang\nJOHNTRAN\nDấu lệnh của nhóm này là `/`"
+                );
+                assert_eq!(
+                    followup_mentions,
+                    vec![SendMention { uid: "u1".to_string(), pos: 0, len: 6 }]
+                );
+            }
+            other => panic!(
+                "mong doi AttachmentWithFollowupAttachment, nhan {:?}",
+                other
+            ),
         }
     }
 

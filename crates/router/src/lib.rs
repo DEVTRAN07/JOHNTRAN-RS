@@ -93,6 +93,20 @@ pub enum Reply {
         followup: String,
         followup_mentions: Vec<SendMention>,
     },
+    /// Ảnh stk khung chủ nhân (tin 1) + thẻ Canvas hướng dẫn chi tiết
+    /// (tin 2) — reply của tin chỉ có mỗi dấu lệnh (bare prefix).
+    /// listen.rs gửi stk trước, thẻ hướng dẫn sau (như
+    /// AttachmentWithFollowupText nhưng followup cũng là ảnh + caption
+    /// đầy đủ trong 1 tin, đúng format card 1 tin nhắn). `mentions` /
+    /// `followup_mentions`: tag người gọi trên từng tin.
+    AttachmentWithFollowupAttachment {
+        text: String,
+        file: PathBuf,
+        mentions: Vec<SendMention>,
+        followup_text: String,
+        followup_file: PathBuf,
+        followup_mentions: Vec<SendMention>,
+    },
     /// Voice note (file AAC) — listen.rs gửi qua ZaloBot::send_voice
     /// (+ upload_voice_url), không gửi như file đính kèm như trước.
     /// `mentions`: mention người gọi do listen.rs gắn (tag G1–G2, quy tắc
@@ -3528,6 +3542,30 @@ impl Router {
                     .send_message_with_mentions(thread_id, &followup, &followup_mentions, is_group)
                     .await;
             }
+            Reply::AttachmentWithFollowupAttachment {
+                text,
+                file,
+                mentions,
+                followup_text,
+                followup_file,
+                followup_mentions,
+            } => {
+                // Đường nền không dùng variant này (chỉ bare prefix qua
+                // listen.rs); phòng khi có: stk trước, thẻ hướng dẫn
+                // (text + file ORIGINAL) sau.
+                let _ = bot
+                    .send_message_with_mentions(thread_id, &text, &mentions, is_group)
+                    .await;
+                let _ = bot
+                    .send_file_original(thread_id, &file.to_string_lossy(), is_group)
+                    .await;
+                let _ = bot
+                    .send_message_with_mentions(thread_id, &followup_text, &followup_mentions, is_group)
+                    .await;
+                let _ = bot
+                    .send_file_original(thread_id, &followup_file.to_string_lossy(), is_group)
+                    .await;
+            }
             Reply::Attachments { text, files, mentions } => {
                 // Text (mention thật) trước, từng file sau định tuyến
                 // theo loại: ảnh tĩnh → ORIGINAL, GIF → send_gif,
@@ -3654,6 +3692,28 @@ impl Router {
                 // Huy hiệu chỉ gắn lên caption card; tin link giữ nguyên.
                 let (text, mentions) = prepend(text, mentions);
                 Reply::AttachmentWithFollowupText { text, file, mentions, followup, followup_mentions }
+            }
+            Reply::AttachmentWithFollowupAttachment {
+                text,
+                file,
+                mentions,
+                followup_text,
+                followup_file,
+                followup_mentions,
+            } => {
+                // Bare prefix: tag gắn lên CẢ caption stk lẫn thẻ hướng
+                // dẫn (khác tin link game chỉ gắn caption card).
+                let (text, mentions) = prepend(text, mentions);
+                let (followup_text, followup_mentions) =
+                    prepend(followup_text, followup_mentions);
+                Reply::AttachmentWithFollowupAttachment {
+                    text,
+                    file,
+                    mentions,
+                    followup_text,
+                    followup_file,
+                    followup_mentions,
+                }
             }
             Reply::Voice { text, file, mentions } => {
                 let (text, mentions) = prepend(text, mentions);
@@ -5654,6 +5714,122 @@ impl Router {
         .await
     }
 
+    /// Avatar của chính bot trong group info (object nhóm đã trích từ
+    /// `gridInfoMap[gid]` qua `bot_and_group_info`): `currentMems`
+    /// kèm avatar từng thành viên, KỂ CẢ bot — đường duy nhất lấy được
+    /// avatar chính mình khi `get_user_info` (friend/getprofiles/v2)
+    /// không trả self. Trả None khi thành viên / avatar vắng hoặc rỗng.
+    fn bot_avatar_from_group_info(
+        group_info: &serde_json::Value,
+        bot_uid: &str,
+    ) -> Option<String> {
+        let members = group_info.get("currentMems")?.as_array()?;
+        for m in members {
+            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id != bot_uid {
+                continue;
+            }
+            let avatar = m
+                .get("avatar")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !avatar.is_empty() {
+                return Some(avatar.to_string());
+            }
+            return None;
+        }
+        None
+    }
+
+    /// Avatar CHỦ NHÂN bot (uid = `bot.uid`, tài khoản Zalo bot đang
+    /// đăng nhập) để ghép stk khung cho tin bare prefix — 4 tầng, theo
+    /// thứ tự, tầng nào có bytes thì dừng:
+    /// 1. `requester_profile(bot_uid)` (friend/getprofiles/v2 — đường
+    ///    cũ; giữ vì Zalo có lúc vẫn trả self) + tải qua cache 5s.
+    /// 2. Nhóm: `currentMems` của `get_group_info` (cache 60s qua
+    ///    `bot_and_group_info`) — thành viên nào cũng có avatar, kể cả
+    ///    chính bot. Chỉ dùng khi đang ở nhóm.
+    /// 3. Bytes avatar đã cache trên RAM từ lần tải trước (kể cả hết
+    ///    hạn — avatar chủ nhân đổi hiếm, dùng stale còn hơn mất stk).
+    /// 4. Placeholder monogram (chữ cái đầu tên chủ nhân, nền Aurora)
+    ///    vẽ local — KHÔNG BAO GIỜ trả rỗng vì avatar: chỉ rỗng khi
+    ///    chính monogram cũng encode lỗi (cực hiếm), caller khi đó mới
+    ///    rơi về thẻ hướng dẫn cố định.
+    async fn bot_owner_avatar_bytes(
+        &self,
+        thread_id: &str,
+        is_group: bool,
+        bot: &ZaloBot,
+    ) -> Vec<u8> {
+        let bot_uid = bot.uid.clone();
+        let (name_opt, avatar_url, _) = self.requester_profile(&bot_uid).await;
+        if !avatar_url.trim().is_empty() {
+            if let Ok(b) = self
+                .download_avatar_bytes(bot, &bot_uid, avatar_url.trim())
+                .await
+            {
+                if !b.is_empty() {
+                    return b;
+                }
+            }
+        }
+        if is_group {
+            if let Some((_, Some(info))) = self.bot_and_group_info(thread_id).await {
+                if let Some(url) = Self::bot_avatar_from_group_info(&info, &bot_uid) {
+                    if let Ok(b) = self.download_avatar_bytes(bot, &bot_uid, &url).await {
+                        if !b.is_empty() {
+                            return b;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(b) = self.avatar_cache_get(&bot_uid, true).await {
+            if !b.is_empty() {
+                return b;
+            }
+        }
+        let initial = name_opt
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .next()
+            .unwrap_or('J');
+        canvas::theme::monogram_avatar_png(initial, 512).unwrap_or_default()
+    }
+
+    /// 1 khung ngẫu nhiên (pick id thật như /stk random) + bytes khung:
+    /// thử tối đa 2 khung khác nhau — khung đầu tải lỗi (CDN chập chờn
+    /// / khung đã gỡ) thì thử khung khác thay vì báo lỗi ngay. Trả None
+    /// khi cả 2 đều lỗi / không có decor / URL.
+    async fn bare_prefix_frame_bytes(&self) -> Option<(u32, Vec<u8>)> {
+        let decor_dir = decor_cache_dir();
+        for _ in 0..2 {
+            let decoration_id = commands::autocmds::stk_random_frame_id();
+            let Some(decor) = commands::autocmds::stk_decoration(decoration_id) else {
+                continue;
+            };
+            let Some(frame_url) = commands::autocmds::stk_frame_url(decoration_id) else {
+                continue;
+            };
+            let decor_file = decor.file.to_string();
+            if let Ok(b) = fetch_decor_frame_bytes(
+                &self.http,
+                &decor_dir,
+                &decor_file,
+                &frame_url,
+                decoration_id,
+            )
+            .await
+            {
+                return Some((decoration_id, b));
+            }
+        }
+        None
+    }
+
     /// Tin chỉ có mỗi dấu lệnh hiện tại của nhóm (vd `/`, `!` sau khi
     /// admin đổi bằng /setprefix — KHÔNG hardcode `/`): trả ẢNH stk
     /// khung của CHỦ NHÂN bot (avatar tài khoản bot đăng nhập, lấy từ
@@ -5661,56 +5837,52 @@ impl Router {
     /// NHIÊN (pick id thật qua `stk_random_frame_id()` như /stk random,
     /// đi qua pipeline composite/finish_stk chung
     /// `compose_sticker_with_transform`, tôn trọng random màu của nhóm)
-    /// + HƯỚNG DẪN sử dụng làm caption. Một tin duy nhất: ảnh đính kèm
-    /// + caption hướng dẫn (tag + JOHNTRAN do listen.rs gắn).
-    /// Avatar bot không lấy được → trả thẻ hướng dẫn (không ảnh) thay
-    /// vì im lặng; ghép/upload lỗi → báo text rõ ràng.
+    /// + HƯỚNG DẪN CHI TIẾT dạng thẻ Canvas (tin 2). GỬI STK RIÊNG
+    /// (user 2026-12-05): tin 1 = ảnh stk KHÔNG kèm text dài (chỉ dòng
+    /// ngắn ghi khung), tin 2 = thẻ hướng dẫn (ảnh + full caption
+    /// trong 1 tin); tag + JOHNTRAN do listen.rs gắn lên cả 2 tin.
+    /// ROOT CAUSE stk không hiện (user báo 2026-12-05 10:00): avatar
+    /// lấy qua `requester_profile(bot_uid)` → `get_user_info` gọi
+    /// friend/getprofiles/v2, endpoint này KHÔNG trả chính mình nên
+    /// avatar luôn rỗng → rơi về `prefix_guide_card` (thẻ cố định).
+    /// Nay avatar lấy qua `bot_owner_avatar_bytes` (friend profiles →
+    /// currentMems nhóm → cache bytes → monogram vẽ local) nên stk
+    /// luôn có ảnh; chỉ khi bot chưa login / monogram lỗi mới về thẻ
+    /// hướng dẫn. Ghép/tải khung lỗi → báo text rõ ràng.
     async fn handle_bare_prefix(
         &self,
         thread_id: &str,
-        _is_group: bool,
+        is_group: bool,
         _uid_from: &str,
         prefix: &str,
         _cfg: &Config,
     ) -> Reply {
+        // Hướng dẫn CHI TIẾT cho tin 2 (thẻ Canvas): prefix hiện tại,
+        // ví dụ gõ lệnh, `prefix` trần để xem lại, /setprefix chỉ admin,
+        // gợi ý /menu. Tag + JOHNTRAN do listen.rs gắn lên cả 2 tin.
         let guide = format!(
-            "Đây là dấu lệnh của nhóm: `{prefix}`\n👉 Gõ `{prefix}menu` để xem toàn bộ lệnh\n👉 Gõ `prefix` để xem lại dấu lệnh này\n👉 Đổi dấu lệnh: `{prefix}setprefix <ký tự mới>` (chỉ admin)"
+            "Đây là dấu lệnh của nhóm: `{prefix}`\n👉 Gõ `{prefix}menu` để xem toàn bộ lệnh của bot\n👉 Gõ `{prefix}stk dis 1` để ghép khung sticker cho avatar của bạn\n👉 Gõ `prefix` (không cần dấu) để xem lại dấu lệnh này bất cứ lúc nào\n👉 Đổi dấu lệnh: `{prefix}setprefix <ký tự mới>` — chỉ admin bot mới đổi được (vd: `{prefix}setprefix !`)\n💡 Mẹo: gõ `{prefix}menu` rồi chọn nhóm lệnh để xem nhanh từng lệnh"
         );
         let Some(bot) = self.bot.lock().await.clone() else {
             return self.prefix_guide_card(prefix, &guide).await;
         };
-        let bot_uid = bot.uid.clone();
-        let (_bot_name, avatar_url, _) = self.requester_profile(&bot_uid).await;
-        if avatar_url.trim().is_empty() {
+        // Avatar chủ nhân: 4 tầng fallback trong
+        // `bot_owner_avatar_bytes` (friend profiles → currentMems nhóm
+        // → cache bytes → monogram vẽ local) — KHÔNG còn rơi về thẻ cố
+        // định chỉ vì `requester_profile(bot_uid)` trả rỗng.
+        let source_bytes = self
+            .bot_owner_avatar_bytes(thread_id, is_group, &bot)
+            .await;
+        if source_bytes.is_empty() {
+            // Monogram cũng encode lỗi (cực hiếm) → thẻ hướng dẫn, không
+            // im lặng.
             return self.prefix_guide_card(prefix, &guide).await;
         }
-        let decoration_id = commands::autocmds::stk_random_frame_id();
-        let Some(decor) = commands::autocmds::stk_decoration(decoration_id) else {
-            return self.prefix_guide_card(prefix, &guide).await;
-        };
-        let Some(frame_url) = commands::autocmds::stk_frame_url(decoration_id) else {
-            return self.prefix_guide_card(prefix, &guide).await;
-        };
-        let source_bytes = match self
-            .download_avatar_bytes(&bot, &bot_uid, avatar_url.trim())
-            .await
-        {
-            Ok(b) => b,
-            Err(e) => return Reply::Text(format!("⚠️ Không tải được avatar chủ nhân: {e}\n{guide}")),
-        };
-        let decor_dir = decor_cache_dir();
-        let decor_file = decor.file.to_string();
-        let frame_bytes = match fetch_decor_frame_bytes(
-            &self.http,
-            &decor_dir,
-            &decor_file,
-            &frame_url,
-            decoration_id,
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(e) => return Reply::Text(format!("❌ {e}\n{guide}")),
+        let Some((decoration_id, frame_bytes)) = self.bare_prefix_frame_bytes().await
+        else {
+            return Reply::Text(format!(
+                "❌ Không tải được khung sticker. Thử lại sau.\n{guide}"
+            ));
         };
         let recolor = self.stk_random_mau_enabled(thread_id).await;
         let hue_shift = if recolor {
@@ -5745,7 +5917,9 @@ impl Router {
                 return Reply::Text(format!("❌ Ghép khung #{decoration_id} lỗi: {e}\n{guide}"))
             }
             Err(e) => {
-                return Reply::Text(format!("❌ Lỗi xử lý ảnh khung #{decoration_id}: {e}\n{guide}"))
+                return Reply::Text(format!(
+                    "❌ Lỗi xử lý ảnh khung #{decoration_id}: {e}\n{guide}"
+                ))
             }
         };
         let path = std::env::temp_dir()
@@ -5754,7 +5928,41 @@ impl Router {
             return Reply::Text(format!("❌ Ghi file sticker lỗi: {e}\n{guide}"));
         }
         schedule_cleanup(path.clone());
-        Reply::Attachment { text: guide, file: path }
+        // GỬI STK RIÊNG (user 2026-12-05): tin 1 = ảnh stk, caption chỉ
+        // còn dòng ngắn ghi khung (tag + JOHNTRAN do listen.rs gắn);
+        // tin 2 = thẻ Canvas hướng dẫn chi tiết (ảnh + full caption
+        // trong 1 tin, đúng format card 1 tin nhắn).
+        let stk_note = format!("🎲 Khung ngẫu nhiên #{decoration_id}");
+        let mut spec = commands::newcmds::media_card_spec(
+            "HƯỚNG DẪN DÙNG BOT",
+            &format!("Prefix hiện tại là `{prefix}`"),
+            None,
+            "JOHNTRAN",
+            &format!("Gõ {prefix}menu để xem lệnh · Đổi prefix: {prefix}setprefix <ký tự> (admin)"),
+        );
+        spec["emblem"] = serde_json::json!(prefix);
+        match render_card_with_caption(&spec, guide.clone(), guide.clone()).await {
+            Reply::Attachment {
+                text: card_text,
+                file: card_file,
+            } => Reply::AttachmentWithFollowupAttachment {
+                text: stk_note,
+                file: path,
+                mentions: vec![],
+                followup_text: card_text,
+                followup_file: card_file,
+                followup_mentions: vec![],
+            },
+            // Render thẻ lỗi → tin 2 thành text hướng dẫn (stk vẫn đi).
+            Reply::Text(fallback) => Reply::AttachmentWithFollowupText {
+                text: stk_note,
+                file: path,
+                mentions: vec![],
+                followup: fallback,
+                followup_mentions: vec![],
+            },
+            other => other,
+        }
     }
 
     /// Thẻ hướng dẫn dùng bot (không ảnh stk) — fallback của
@@ -11944,6 +12152,7 @@ mod tests {
             | Reply::Attachment { text: t, .. }
             | Reply::AttachmentWithMentions { text: t, .. }
             | Reply::AttachmentWithFollowupText { text: t, .. }
+            | Reply::AttachmentWithFollowupAttachment { text: t, .. }
             | Reply::AttachmentRecall { text: t, .. }
             | Reply::AttachmentWithMentionsRecall { text: t, .. }
             | Reply::StyledText { text: t, .. }
@@ -15125,7 +15334,7 @@ mod stk_fast_tests {
 
 #[cfg(test)]
 mod scl_media_cache_tests {
-    use super::{media_cache_copy_to_temp, scl_audio_cache_key};
+    use super::{media_cache_copy_to_temp, scl_audio_cache_key, Router};
     use media::cache::MediaCache;
     use std::time::Duration;
 
@@ -15206,5 +15415,42 @@ mod scl_media_cache_tests {
         );
         let _ = std::fs::remove_file(tmp);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bot_avatar_from_group_info_lay_avatar_chinh_bot_trong_current_mems() {
+        // Bare prefix: get_user_info (friend/getprofiles/v2) không trả
+        // chính mình nên avatar bot phải lấy từ currentMems nhóm.
+        let info = serde_json::json!({
+            "currentMems": [
+                {"id": "111", "dName": "A", "avatar": "https://x/a.jpg"},
+                {"id": "418669971689260834", "dName": "Wuang", "avatar": "https://cdn/a.png"},
+                {"id": "222", "dName": "B", "avatar": ""}
+            ]
+        });
+        assert_eq!(
+            Router::bot_avatar_from_group_info(&info, "418669971689260834"),
+            Some("https://cdn/a.png".to_string())
+        );
+        // Bot không có trong danh sách → None.
+        assert_eq!(
+            Router::bot_avatar_from_group_info(&info, "999"),
+            None
+        );
+        // Avatar bot rỗng → None (không lấy nhầm avatar người khác).
+        let empty = serde_json::json!({
+            "currentMems": [
+                {"id": "418669971689260834", "dName": "Wuang", "avatar": "  "}
+            ]
+        });
+        assert_eq!(
+            Router::bot_avatar_from_group_info(&empty, "418669971689260834"),
+            None
+        );
+        // Không có currentMems → None.
+        assert_eq!(
+            Router::bot_avatar_from_group_info(&serde_json::json!({}), "1"),
+            None
+        );
     }
 }

@@ -2043,6 +2043,41 @@ fn unpremultiply_rgba(pm: &Pixmap) -> Vec<u8> {
     rgba
 }
 
+/// Avatar monogram PNG vuông (nền SURFACE2 đặc + chữ cái đầu màu accent
+/// + vòng accent — đúng ngôn ngữ monogram của `draw_profile_avatar`):
+/// placeholder CUỐI cho ảnh stk khung của chủ nhân bot khi mọi đường lấy
+/// avatar thật đều thất bại (`get_user_info` không trả chính mình,
+/// `get_group_info` không có avatar, cache trống). Trả None chỉ khi
+/// encode PNG lỗi — caller khi đó mới rơi về thẻ hướng dẫn cố định.
+/// `size` kẹp 64..1024 (stk composite tự resize về 512).
+pub fn monogram_avatar_png(initial: char, size: u32) -> Option<Vec<u8>> {
+    let size = size.clamp(64, 1024);
+    let mut pm = new_pixmap(size, size);
+    let pal = aurora_palette();
+    let cx = size as f32 / 2.0;
+    let cy = size as f32 / 2.0;
+    let r = size as f32 / 2.0 - 2.0;
+    if let Some(path) = circle_path(cx, cy, r) {
+        fill_path(&mut pm, &path, Rgba::from_hex("#16273f", 1.0));
+    }
+    let fonts = Fonts::load();
+    let letter: String = initial.to_uppercase().collect();
+    draw_text_middle(
+        &mut pm,
+        &fonts,
+        "JT-Display-Bold",
+        &letter,
+        cx,
+        cy,
+        size as f32 * 0.45,
+        pal.accent,
+    );
+    if let Some(path) = circle_path(cx, cy, r) {
+        stroke_path(&mut pm, &path, pal.accent, (size as f32 * 0.012).max(2.0));
+    }
+    encode_png(&pm).ok()
+}
+
 pub fn encode_png(pm: &Pixmap) -> Result<Vec<u8>, String> {
     if cfg!(debug_assertions) {
         return pm.encode_png().map_err(|e| e.to_string());
@@ -2471,6 +2506,28 @@ mod tests {
             [p00[0], p00[1], p00[2], p00[3]],
             [orig00.red(), orig00.green(), orig00.blue(), orig00.alpha()]
         );
+    }
+
+    #[test]
+    fn monogram_avatar_png_ra_png_vuong_co_chu() {
+        // Placeholder cuối cho stk khung chủ nhân (bare prefix): PNG
+        // vuông đúng size yêu cầu, góc trong suốt (đĩa tròn), tâm đĩa
+        // là nền #16273f (không phải trong suốt).
+        let bytes = monogram_avatar_png('W', 256).expect("monogram");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']), "PNG magic");
+        use image::GenericImageView;
+        let decoded = image::load_from_memory(&bytes).expect("decode PNG");
+        assert_eq!(decoded.dimensions(), (256, 256));
+        let rgba = decoded.to_rgba8();
+        // Góc ngoài đĩa tròn phải trong suốt.
+        assert_eq!(rgba.get_pixel(0, 0)[3], 0, "goc phai trong suot");
+        // Tâm đĩa: nền monogram #16273f (22,39,63) — chữ accent có thể
+        // đè lên vài pixel tâm nên chỉ kiểm tra alpha đặc.
+        assert_eq!(rgba.get_pixel(128, 128)[3], 255, "tam dia phai dac");
+        // Size kẹp: yêu cầu 32 → 64 tối thiểu.
+        let small = monogram_avatar_png('J', 32).expect("monogram nho");
+        let decoded_small = image::load_from_memory(&small).expect("decode");
+        assert_eq!(decoded_small.dimensions(), (64, 64));
     }
 
     #[test]
