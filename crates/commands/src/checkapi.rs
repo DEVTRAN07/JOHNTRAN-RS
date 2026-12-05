@@ -95,7 +95,7 @@ impl CheckStatus {
         }
     }
 
-    /// Dấu + nhãn trong caption text-first.
+    /// Dấu + nhãn trong caption card.
     pub fn mark(self) -> &'static str {
         match self {
             CheckStatus::Ok => "✓ OK",
@@ -234,8 +234,7 @@ pub fn parse_filter(args: &[String]) -> Option<CheckFilter> {
 }
 
 /// Kết quả /checkapi: text ngắn (usage) hoặc thẻ Canvas + caption đầy đủ
-/// (caption đi text-first nhờ `split_first_text` ở listen.rs; thẻ theo
-/// sau chỉ còn tag + JOHNTRAN).
+/// (card gửi 1 tin duy nhất: ảnh + caption đầy đủ, xem listen.rs).
 #[derive(Debug, Clone)]
 pub enum CheckApiOutcome {
     Text(String),
@@ -745,8 +744,8 @@ pub async fn checkapi_run(
     CheckApiOutcome::Card { spec, caption }
 }
 
-/// Caption đầy đủ — đi text-first (listen.rs tách ra gửi trước, thẻ
-/// theo sau chỉ còn tag + JOHNTRAN). Không chứa tag (listen gắn).
+/// Caption đầy đủ — gửi kèm ảnh card trong cùng 1 tin (listen.rs).
+/// Không chứa tag (listen gắn).
 pub fn checks_text(checks: &[ApiCheck], summary: &CheckSummary, filter: CheckFilter) -> String {
     let mut lines: Vec<String> = Vec::new();
     let scope = match filter {

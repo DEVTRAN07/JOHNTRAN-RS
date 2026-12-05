@@ -2119,8 +2119,8 @@ impl Router {
                 // /checkapi — kiểm tra sức khỏe API ngoài (xem
                 // commands::checkapi: 23 check + provider thêm, song
                 // song, timeout 5s/check). Role 0, cooldown 5s.
-                // Caption đầy đủ đi text-first (listen.rs tách ra gửi
-                // trước), thẻ theo sau chỉ còn tag + JOHNTRAN.
+                // Caption đầy đủ gửi kèm thẻ trong cùng 1 tin
+                // (listen.rs: ảnh + caption, không tách text-first).
                 match commands::checkapi::checkapi_run(
                     &self.http,
                     &cfg.ai,

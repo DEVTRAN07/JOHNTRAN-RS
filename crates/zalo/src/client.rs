@@ -1452,14 +1452,23 @@ impl ZaloBot {
         out
     }
 
-    /// Đường gửi media (video/audio/file khác, KHÔNG phải ảnh tĩnh):
-    /// giữ nguyên thân đường gửi ảnh cũ (upload qua
-    /// `send_message_options` + `AttachmentSource::Path`,
-    /// retry lỗi 112, log `[send-media]`) nhưng CHẶN ảnh tĩnh ngay
-    /// đầu hàm — ảnh tĩnh phải đi `send_file_original` (user chốt
-    /// xoá hẳn đường gửi HD 2026-12-03). Trả `(msg_id, cli_msg_id)`
-    /// để hỗ trợ tự thu hồi sau TTL; cli_msg_id do upstream trả
-    /// (pin mới) — dùng để hẹn thu hồi.
+    /// Đường gửi media kèm caption + mention trong CÙNG 1 tin (ảnh
+    /// tĩnh / GIF / video / audio): upload qua `send_message_options`
+    /// + `AttachmentSource::Path` (ảnh tĩnh → upload `photo_original`
+    /// rồi tin ẢNH `[Ảnh]` kèm caption, đúng bot JS cũ), retry lỗi
+    /// 112, log `[send-media]`. Trả `(msg_id, cli_msg_id)` để hỗ trợ
+    /// tự thu hồi sau TTL; cli_msg_id do upstream trả (pin mới).
+    /// LỊCH SỬ: 2026-12-03 hàm này CHẶN ảnh tĩnh (user chốt xoá hẳn
+    /// đường HD, ảnh tĩnh bắt đi `send_file_original` để giữ bytes
+    /// gốc). 2026-12-05 user đổi lại: card phải về dạng cũ — 1 tin
+    /// duy nhất, ảnh nằm trên, caption đầy đủ nằm dưới — nên chặn
+    /// đó BỎ: ảnh tĩnh quay lại đường này. GIỚI HẠN TRUNG THỰC:
+    /// đường ảnh KHÔNG đảm bảo bytes gốc — log live 2026-11-28
+    /// chứng minh server không bao giờ trả `oriUrl`/`fileUrl` cho
+    /// `photo_original/upload` (chỉ normalUrl/hdUrl), nên ảnh tới
+    /// tay có thể là biến thể server đã xử lý; user đã chọn format
+    /// 1 tin ảnh+caption thay vì bytes gốc của đường file
+    /// (`send_file_original` vẫn còn cho các chỗ gửi dạng tài liệu).
     pub async fn send_media_file_track(
         &self,
         thread_id: &str,
@@ -1469,23 +1478,6 @@ impl ZaloBot {
         is_group: bool,
         group_name: Option<&str>,
     ) -> Result<(i64, i64), String> {
-        // CHẶN ảnh tĩnh ở đây: ảnh tĩnh phải đi `send_file_original`
-        // (user chốt xoá hẳn đường gửi HD). Chỉ video/audio/file khác
-        // mới được qua đường media này (upstream `send_message_options`
-        // + `AttachmentSource::Path`).
-        let ext = Path::new(file)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if matches!(
-            ext.as_str(),
-            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "heic" | "heif"
-        ) {
-            return Err(format!(
-                "send_media_file_track từ chối ảnh tĩnh .{ext}: ảnh tĩnh phải gửi qua send_file_original (file: {file})"
-            ));
-        }
         // Lỗi 112 (live 2026-12-03, /stk dis): upload 1 chunk duy nhất
         // mà chunk đầu lỗi mạng rồi retry bị server trả Duplicated →
         // upstream chỉ còn response tổng hợp KHÔNG mang URL/id nào,
@@ -2230,14 +2222,18 @@ impl ZaloBot {
     /// bot đã gửi (đây cũng là cách Zalo hướng dẫn để giữ ảnh gốc:
     /// gửi dưới dạng Tài liệu).
     ///
-    /// ĐÃ NỐI VÀO MỌI CALLER ẢNH TĨNH (2026-12-03, user chốt xoá hẳn
-    /// đường HD): mọi ảnh tĩnh trong bot đều qua đây — đường duy nhất
-    /// cho ảnh tĩnh. Tin hiện dạng bong bóng file (tên + dung lượng +
-    /// xem trước) thay vì ảnh inline, và caption/mention KHÔNG đi kèm
-    /// được trong tin file (protocol file không có `desc`/`mentionInfo`
-    /// như ảnh — caller phải gửi text riêng trước). Hàm thuần dựng
-    /// params (`asyncfile_*`) đã có test hồi quy; phần mạng chỉ chạy
-    /// được live (không có phiên Zalo trên VM).
+    /// ĐÃ TỪNG NỐI VÀO MỌI CALLER ẢNH TĨNH (2026-12-03, user chốt
+    /// xoá hẳn đường HD): mọi ảnh tĩnh trong bot đều qua đây — đường
+    /// duy nhất cho ảnh tĩnh. 2026-12-05 user đổi lại: card lệnh
+    /// quay về đường ảnh kèm caption (`send_media_file_track`, 1
+    /// tin duy nhất, ảnh trên + caption dưới như bot JS cũ) nên
+    /// đường này KHÔNG còn là đường card. Tin hiện dạng bong bóng
+    /// file (tên + dung lượng + xem trước) thay vì ảnh inline, và
+    /// caption/mention KHÔNG đi kèm được trong tin file (protocol
+    /// file không có `desc`/`mentionInfo` như ảnh — caller phải gửi
+    /// text riêng trước). Còn dùng ở: thẻ notice anti, thẻ chào
+    /// mừng, ảnh khôi phục anti-recall, media autodown — các chỗ
+    /// gửi dạng tài liệu, không phải reply lệnh.
     /// Trả `(msg_id, cli_msg_id)` như `send_media_file_track` — client_file_id
     /// == cli_msg_id, dùng để hẹn thu hồi như đường card cũ.
     pub async fn send_file_original(

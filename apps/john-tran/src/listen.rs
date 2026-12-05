@@ -536,48 +536,9 @@ fn tag_caller_reply(reply: Reply, uid_from: &str, display_name: &str) -> Reply {
         }
     }
 }
-/// Tách caption card thành (tin text gửi trước, caption ngắn cho card,
-/// mention giữ lại trên card) — thuần, có test dưới cuối file.
-/// - Caption nhóm dạng "@Tên\nJOHNTRAN\n<nội dung>": text đầu = toàn bộ
-///   caption (tag + JOHNTRAN + nội dung thật — KHÔNG chữ "đang xử lý"
-///   hay placeholder); caption card rút còn "@Tên\nJOHNTRAN", chỉ giữ
-///   mention nằm gọn trong dòng tag (mention trong nội dung không còn
-///   span đúng nên bỏ).
-/// - Caption không có tag đầu (chat riêng): text đầu = toàn bộ caption,
-///   caption card = "" (ảnh đứng một mình, không lặp nội dung).
-/// - Caption rỗng / chỉ còn tag+JOHNTRAN (không có nội dung thật):
-///   không tách — giữ nguyên caption + mentions như cũ.
-fn split_first_text(
-    text: &str,
-    mentions: &[SendMention],
-) -> (Option<String>, String, Vec<SendMention>) {
-    if text.trim().is_empty() {
-        return (None, text.to_string(), mentions.to_vec());
-    }
-    let mut lines = text.splitn(3, '\n');
-    let first = lines.next().unwrap_or("");
-    let second = lines.next();
-    let rest = lines.next();
-    let has_tag_header = first.starts_with('@') && matches!(second, Some("JOHNTRAN"));
-    match (has_tag_header, rest) {
-        (true, Some(body)) if !body.trim().is_empty() => {
-            let short = format!("{first}\nJOHNTRAN");
-            let first_len = first.encode_utf16().count() as i64;
-            let card_mentions: Vec<SendMention> = mentions
-                .iter()
-                .filter(|m| m.pos >= 0 && m.pos + m.len <= first_len)
-                .cloned()
-                .collect();
-            (Some(text.to_string()), short, card_mentions)
-        }
-        (true, _) => (None, text.to_string(), mentions.to_vec()),
-        (false, _) => (Some(text.to_string()), String::new(), vec![]),
-    }
-}
-
 /// Gửi 1 tin text đứng riêng (thử styled màu ngẫu nhiên trước, Zalo
 /// từ chối thì fallback text thường kèm mention — đúng hành vi arm
-/// `StyledText` cũ, chỉ tách ra để text-first của card dùng chung).
+/// `StyledText` cũ).
 /// Trả (gửi_ok, id đã gửi, mốc ms từ lúc nhận lệnh tới khi text gửi
 /// xong — `None` khi gửi lỗi).
 async fn send_text_only(
@@ -732,55 +693,58 @@ fn gif_reply_ids(v: &Value) -> Option<(i64, i64)> {
     Some((msg, cli))
 }
 
-/// 1. Text đi trước: caption đầy đủ gửi ngay dạng text (không chờ
-///    render/upload card) để user thấy nội dung <1s; card theo sau
-///    với caption ngắn (tag + JOHNTRAN) để không lặp nội dung.
-/// 2. Card gửi bằng file gốc `send_file_original` (không còn đường HD).
-/// Trả (gửi_ok, id tin CARD đã gửi, mốc tin text đầu).
-/// Recall chỉ arm trên id tin card (tin chính), KHÔNG arm trên tin
-/// text đi trước — đúng yêu cầu sub1s.
+/// Gửi 1 card trong DUY NHẤT 1 tin nhắn (khôi phục format bot JS cũ,
+/// user chốt 2026-12-05): ảnh card nằm trên, caption ĐẦY ĐỦ
+/// (`@Tên\nJOHNTRAN\n<nội dung>`, mention thật) nằm dưới trong cùng
+/// tin — qua `send_media_file_track` (upload `photo_original` +
+/// tin ảnh kèm caption, đúng đường ảnh /stk chạy tốt live).
+/// KHÔNG còn text-first: không tách caption gửi text riêng trước,
+/// không còn tin text + tin file riêng. Hệ quả: tin đầu tiên tới
+/// khi card render + upload xong (0.3–5.4s phía server), <1s KHÔNG
+/// còn là mục tiêu cho tin đầu tiên.
+/// Trả (gửi_ok, id tin CARD duy nhất đã gửi, mốc tin đầu = lúc card
+/// gửi xong — card chính là tin đầu tiên).
+/// Recall arm trên id tin card duy nhất này.
 async fn send_single_attachment(
     bot: &ZaloBot,
     panel: &panel::PanelState,
     job: &Job,
-    _log_group_name: &str,
+    log_group_name: &str,
     text: &str,
     file: &std::path::Path,
     mentions: &[SendMention],
 ) -> (bool, Option<(i64, i64)>, Option<u64>) {
     let path = file.to_string_lossy().to_string();
-    let (first_text, _, _) = split_first_text(text, mentions);
-    let mut first_text_ms = None;
-    if let Some(first) = first_text {
-        let (ok, _, ms) = send_text_only(bot, panel, job, &first, mentions).await;
-        if ok {
-            first_text_ms = ms;
-        }
-        // Text đi trước lỗi thì vẫn gửi card (không mất reply).
-    }
-    // MỌI card đều gửi file gốc (2026-12-03, user chốt xoá hẳn đường
-    // HD): text đã gửi trước ở trên (tag + JOHNTRAN + caption đầy
-    // đủ), giờ chỉ gửi file qua `send_file_original` (bong bóng
-    // file). Trả id tin file để hẹn thu hồi như card thường.
     let r = tokio::time::timeout(
         ATTACH_SEND_TIMEOUT,
         api_timed(
-            "sendFileOriginal",
-            bot.send_file_original(&job.thread_id, &path, job.is_group),
+            "sendMediaFile",
+            bot.send_media_file_track(
+                &job.thread_id,
+                &path,
+                text,
+                mentions,
+                job.is_group,
+                Some(log_group_name),
+            ),
         ),
     )
     .await;
     match r {
-        Ok(Ok(ids)) => (true, Some(ids), first_text_ms),
+        Ok(Ok(ids)) => (
+            true,
+            Some(ids),
+            Some(job.received.elapsed().as_millis() as u64),
+        ),
         Ok(Err(e)) => {
-            println!("[send] gửi file gốc lỗi: {e}");
+            println!("[send] gửi card (ảnh + caption) lỗi: {e}");
             panel.note_send_error();
             shared_metrics().record_error();
             report_attach_failure(bot, panel, job, &e).await;
-            (false, None, first_text_ms)
+            (false, None, None)
         }
         Err(_) => {
-            println!("[send] gửi file gốc lỗi: quá 150 giây");
+            println!("[send] gửi card (ảnh + caption) lỗi: quá 150 giây");
             panel.note_send_error();
             shared_metrics().record_error();
             report_attach_failure(
@@ -790,7 +754,7 @@ async fn send_single_attachment(
                 "quá thời gian chờ tải lên (150 giây), thử lại sau nhé",
             )
             .await;
-            (false, None, first_text_ms)
+            (false, None, None)
         }
     }
 }
@@ -846,15 +810,13 @@ fn reply_kind(reply: &Reply) -> &'static str {
 
 /// Gửi 1 Reply của router về đúng nhóm (dùng chung cho đường lệnh chạy
 /// trong task con và đường tin thường chạy nối tiếp trong worker).
-/// Trả về (gửi_ok, id đã gửi, mốc tin text đầu ms): id để hẹn tự thu
+/// Trả về (gửi_ok, id đã gửi, mốc tin đầu ms): id để hẹn tự thu
 /// hồi tin bot (tính năng nhánh) — dùng bản `_track` để lấy
-/// (msg_id, cli_msg_id) — LUÔN là id tin CARD (tin chính) khi reply
-/// là card, để recall chỉ arm trên card, không arm trên tin text đi
-/// trước; mốc tin text đầu (ms từ lúc nhận lệnh) để chứng minh phản
-/// hồi đầu <1s — `None` khi không có tin text đi trước.
-/// Text đi trước (sub1s): card thì caption đầy đủ gửi ngay dạng text
-/// trước khi upload card (user thấy nội dung <1s), card theo sau với
-/// caption ngắn (tag + JOHNTRAN) — xem `send_single_attachment`.
+/// (msg_id, cli_msg_id) — LUÔN là id tin CARD duy nhất khi reply
+/// là card (1 tin ảnh + caption đầy đủ, không còn tin text đi
+/// trước — xem `send_single_attachment`); mốc tin đầu (ms từ lúc
+/// nhận lệnh) = lúc tin đầu tiên gửi xong — card thì bằng lúc card
+/// gửi xong, `None` khi không gửi gì (Reply::None).
 /// Mỗi lần gửi qua API Zalo chặn 30s (file đính kèm chặn 150s —
 /// xem ATTACH_SEND_TIMEOUT): kết nối Zalo treo thì task này
 /// vẫn thoát (báo lỗi) thay vì kẹt worker nhóm vô hạn.
@@ -881,15 +843,15 @@ async fn send_reply(
     // upload rồi mới send; card đi chung 1 call upstream nên giữ 0 —
     // xem `PipelineTiming::upload_ms`).
     let mut send_upload_ms: u64 = 0;
-    // Mốc tin text đầu tiên tới tay user (ms từ lúc nhận lệnh) do
+    // Mốc tin đầu tiên tới tay user (ms từ lúc nhận lệnh) do
     // `match reply` dưới đây trả về cùng (gửi_ok, id đã gửi):
-    // card thì text caption gửi trước, text thường thì chính tin đó;
-    // `None` = không có tin text đi trước (caption rỗng / Reply::None).
+    // card thì chính tin card duy nhất (ảnh + caption đầy đủ),
+    // text thường thì chính tin đó; `None` = không gửi gì
+    // (Reply::None).
     // Chữ riêng random màu (user chốt 08:41: random ở ALL text riêng —
     // port tập trung kiểu wrapApi của JS): mọi text đứng riêng đều thử
     // gửi styled (màu ngẫu nhiên 1 trong 7 màu đậm) trước; `send_text_only`
     // fallback text thường khi Zalo từ chối nên tin vẫn tới nơi.
-    // Caption card cũng đi qua đó (text đi trước) nên vẫn giữ màu.
     let reply = match reply {
         Reply::Text(msg) => Reply::StyledText {
             text: msg,
@@ -951,15 +913,15 @@ async fn send_reply(
         // Chữ riêng (mọi text đứng riêng, không chỉ fallback render lỗi):
         // gửi qua textProperties với 1 màu ngẫu nhiên trong 7 màu đậm
         // (dạng chuỗi đã chứng minh live qua /stk SUCCESS); Zalo từ chối
-        // thì fallback sang gửi text thường ngay trong `send_text_only`
-        // (dùng chung với text đi trước của card), tin vẫn tới nơi.
+        // thì fallback sang gửi text thường ngay trong `send_text_only`,
+        // tin vẫn tới nơi.
         Reply::StyledText { text, mentions } => {
             send_text_only(bot, panel, job, &text, &mentions).await
         }
 
         Reply::Attachment { text, file } => {
-            // Text đi trước + card theo sau (caption ngắn) + thử đường
-            // cache ảnh tĩnh trước, lỗi thì đường upload thường.
+            // 1 tin duy nhất: ảnh card + caption đầy đủ trong cùng tin
+            // (xem `send_single_attachment`).
             send_single_attachment(
                 bot,
                 panel,
@@ -993,18 +955,11 @@ async fn send_reply(
                 }
                 (ok, ids, ms)
             } else {
-                // Text đi trước (như Attachment đơn) rồi mới gửi file
-                // đầu; caption file đầu rút ngắn, các file sau như cũ.
-                let (first_text, short_caption, card_mentions) =
-                    split_first_text(&text, &mentions);
+                // 1 tin duy nhất cho file đầu (như Attachment đơn):
+                // file đầu mang caption ĐẦY ĐỦ + mention thật trong
+                // cùng tin; các file sau như cũ (caption rỗng).
+                // Không còn text-first — xem `send_single_attachment`.
                 let mut first_text_ms = None;
-                if let Some(first) = first_text {
-                    let (ok, _, ms) =
-                        send_text_only(bot, panel, job, &first, &mentions).await;
-                    if ok {
-                        first_text_ms = ms;
-                    }
-                }
                 let mut first_ids = None;
                 let mut all_ok = true;
                 for (i, file) in files.iter().enumerate() {
@@ -1013,21 +968,27 @@ async fn send_reply(
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| path.clone());
-                    // Chỉ file đầu mang caption ngắn; file sau gửi kèm
-                    // caption rỗng (đường media cũng dùng "").
-                    let caption = if i == 0 { short_caption.as_str() } else { "" };
+                    // Chỉ file đầu mang caption đầy đủ; file sau gửi
+                    // kèm caption rỗng (đường media cũng dùng "").
+                    let caption = if i == 0 { text.as_str() } else { "" };
                     // Chỉ file đầu mang mention người gọi (đã gắn ở
                     // tag_caller_reply); file sau không tag lại.
                     let caption_mentions: &[SendMention] =
-                        if i == 0 { &card_mentions } else { &[] };
-                    // Định tuyến theo loại file: ảnh tĩnh → ORIGINAL,
-                    // GIF động → send_gif, video/audio → media track.
-                    // Caption/mention chỉ có ý nghĩa ở đường media
-                    // (ảnh tĩnh đã gửi text đầy đủ trước).
+                        if i == 0 { &mentions } else { &[] };
+                    // Định tuyến theo loại file: ảnh tĩnh / video /
+                    // audio → media track (ảnh kèm caption trong 1
+                    // tin), GIF động → send_gif.
                     let send_one = async {
                         match zalo::media_send_kind(file) {
                             zalo::MediaSendKind::StaticImage => bot
-                                .send_file_original(&job.thread_id, &path, job.is_group)
+                                .send_media_file_track(
+                                    &job.thread_id,
+                                    &path,
+                                    caption,
+                                    caption_mentions,
+                                    job.is_group,
+                                    Some(log_group_name.as_str()),
+                                )
                                 .await
                                 .map(Some),
                             zalo::MediaSendKind::Gif => match bot
@@ -1055,6 +1016,8 @@ async fn send_reply(
                         Ok(Ok(Some(ids))) => {
                             if i == 0 {
                                 first_ids = Some(ids);
+                                first_text_ms =
+                                    Some(job.received.elapsed().as_millis() as u64);
                             }
                         }
                         Ok(Ok(None)) => {
@@ -1114,7 +1077,7 @@ async fn send_reply(
             // Như Attachment, nhưng caller (sau send_reply) hẹn thu hồi
             // sau `recall_secs` giây (tb 1 của /style tự hủy 8s) thay vì
             // auto-recall chung — số giây đọc ở caller, arm này chỉ gửi.
-            // Recall arm trên id tin card trả về (không arm tin text).
+            // Recall arm trên id tin card duy nhất trả về.
             send_single_attachment(
                 bot,
                 panel,
@@ -2053,9 +2016,9 @@ fn spawn_thread_worker(
                         shared_metrics()
                             .record_first_response_start(&name, send_started_ms);
                         if send_ok {
-                            // Tin text đầu (đi trước card) mới là "phản
-                            // hồi đầu" user thấy — ghi mốc đó thay vì
-                            // lúc card gửi xong.
+                            // Tin đầu tiên tới tay user mới là "phản
+                            // hồi đầu" — card thì chính tin card duy
+                            // nhất (ảnh + caption), lúc card gửi xong.
                             let first_ms = first_text_ms.map(|v| v as f64).unwrap_or_else(
                                 || job.received.elapsed().as_secs_f64() * 1000.0,
                             );
@@ -7293,64 +7256,5 @@ mod tests {
         assert_eq!(final_reaction(true, false, false), Some("😢"));
         assert_eq!(final_reaction(true, true, true), Some("⏳"));
         assert_eq!(final_reaction(true, false, true), Some("😢"));
-    }
-
-    // Text đi trước (sub1s): tách caption card — mock mức hàm thuần
-    // (không gọi Zalo): text đầu phải là nội dung thật đầy đủ, caption
-    // card rút ngắn không lặp, mention trên card chỉ còn tag người gọi.
-    fn tag_mention() -> SendMention {
-        // "@An" = 3 UTF-16 units (pos 0, len 3) — đúng span dòng tag.
-        SendMention {
-            uid: "111".to_string(),
-            pos: 0,
-            len: 3,
-        }
-    }
-
-    #[test]
-    fn split_first_text_group_caption() {
-        let text = "@An\nJOHNTRAN\n📋 Danh sách lệnh";
-        let mentions = vec![
-            tag_mention(),
-            SendMention {
-                uid: "222".to_string(),
-                pos: 14,
-                len: 3,
-            },
-        ];
-        let (first, short, card_mentions) = split_first_text(text, &mentions);
-        // Text đầu = toàn bộ caption thật (không placeholder).
-        assert_eq!(first.as_deref(), Some(text));
-        // Caption card chỉ còn tag + JOHNTRAN, không lặp nội dung.
-        assert_eq!(short, "@An\nJOHNTRAN");
-        // Chỉ mention người gọi (nằm trong dòng tag) còn lại trên card.
-        assert_eq!(card_mentions, vec![tag_mention()]);
-    }
-
-    #[test]
-    fn split_first_text_no_body_means_no_split() {
-        // Caption chỉ có tag + JOHNTRAN (không có nội dung thật) thì
-        // không tách — tránh gửi thêm 1 tin tag trần vô nghĩa.
-        let text = "@An\nJOHNTRAN";
-        let mentions = vec![tag_mention()];
-        let (first, short, card_mentions) = split_first_text(text, &mentions);
-        assert_eq!(first, None);
-        assert_eq!(short, text);
-        assert_eq!(card_mentions, mentions);
-        // Caption rỗng cũng không tách.
-        let (first, short, _) = split_first_text("", &[]);
-        assert_eq!(first, None);
-        assert_eq!(short, "");
-    }
-
-    #[test]
-    fn split_first_text_dm_caption_empties_card_caption() {
-        // Chat riêng không có tag đầu: text đầu = toàn bộ caption,
-        // caption card = "" (ảnh đứng một mình, không lặp nội dung).
-        let text = "Kết quả: bài hát đã tìm thấy";
-        let (first, short, card_mentions) = split_first_text(text, &[]);
-        assert_eq!(first.as_deref(), Some(text));
-        assert_eq!(short, "");
-        assert!(card_mentions.is_empty());
     }
 }
