@@ -870,12 +870,21 @@ fn girl_cache_put(url: &str, bytes: Vec<u8>, ext: &'static str) {
 }
 
 /// Thử 1 nguồn ảnh girl (cache trước, rồi tải) — dùng cho race song song.
+/// Thứ tự: RAM cache (nhanh, TTL 1h) → disk cache `data/media_cache/`
+/// (API RIÊNG vòng 2: sống qua restart, ảnh đã tải thì không gọi Imgur
+/// nữa — như vdgirl/hon) → tải mới rồi ghi cả 2 cache.
 async fn try_girl_source(
     http: &reqwest::Client,
     url: &str,
 ) -> Result<(Vec<u8>, &'static str), String> {
     if let Some(cached) = girl_cache_get(url) {
         return Ok(cached);
+    }
+    if let Some(bytes) = media_disk_cache_get(url) {
+        if let Some(ext) = detect_image_ext(&bytes) {
+            girl_cache_put(url, bytes.clone(), ext);
+            return Ok((bytes, ext));
+        }
     }
     let (bytes, _, status) = http_get(
         http,
@@ -894,6 +903,7 @@ async fn try_girl_source(
     let ext = detect_image_ext(&bytes)
         .ok_or_else(|| "Nguồn không trả về ảnh JPEG, PNG hoặc WebP hợp lệ".to_string())?;
     girl_cache_put(url, bytes.clone(), ext);
+    media_disk_cache_put(url, &bytes);
     Ok((bytes, ext))
 }
 
@@ -1955,5 +1965,60 @@ mod tests {
             err.contains("Không tìm thấy file MP3"),
             "lỗi phải rõ ràng: {err}"
         );
+    }
+
+    #[test]
+    fn media_disk_cache_put_get_vong_tron() {
+        let dir = std::env::temp_dir().join(format!(
+            "media_disk_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "https://i.imgur.com/test-girl-anh.jpg";
+        assert_eq!(media_disk_cache_get_in(&dir, url), None);
+        // Bytes rỗng không ghi.
+        media_disk_cache_put_in(&dir, url, b"");
+        assert_eq!(media_disk_cache_get_in(&dir, url), None);
+        let bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        media_disk_cache_put_in(&dir, url, &bytes);
+        assert_eq!(media_disk_cache_get_in(&dir, url), Some(bytes));
+        // URL khác → miss.
+        assert_eq!(
+            media_disk_cache_get_in(&dir, "https://i.imgur.com/khac.jpg"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn try_girl_source_doc_disk_cache_khong_cham_mang() {
+        // /girl vòng 2: ảnh đã có trong disk cache thì trả luôn, không
+        // gọi Imgur (client trỏ host chết vẫn phải Ok).
+        let dir = std::env::temp_dir().join(format!(
+            "girl_disk_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = format!(
+            "https://i.imgur.com/girl-disk-{}.jpg",
+            std::process::id()
+        );
+        let bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        media_disk_cache_put_in(&dir, &url, &bytes);
+        let old = std::env::var("MEDIA_CACHE_DIR").ok();
+        std::env::set_var("MEDIA_CACHE_DIR", &dir);
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let got = try_girl_source(&client, &url).await;
+        match old {
+            Some(v) => std::env::set_var("MEDIA_CACHE_DIR", v),
+            None => std::env::remove_var("MEDIA_CACHE_DIR"),
+        }
+        let (out, ext) = got.expect("disk cache hit phải trả ảnh");
+        assert_eq!(ext, "jpg");
+        assert_eq!(out, bytes);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

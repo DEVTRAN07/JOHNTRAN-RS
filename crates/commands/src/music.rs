@@ -19,7 +19,7 @@
 
 use music::{MusicEngine, Track};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // ---------------------------------------------------------------- lyric ---
@@ -95,6 +95,113 @@ fn strip_lyric_lines(raw: &str) -> Vec<String> {
         .collect()
 }
 
+// ------------------------------------------------------- lyric disk cache ---
+//
+// API RIÊNG vòng 2: lời bài hát đã tra được lưu bền trên đĩa ở
+// `data/lyrics_cache/` (override bằng env `LYRICS_CACHE_DIR`), lần sau
+// cùng bài thì trả từ cache, không gọi LRCLIB nữa. Lời bài hát không đổi
+// theo thời gian nên cache KHÔNG hết hạn. Chỉ commit code — file cache
+// KHÔNG commit (`data/*` đã gitignore).
+//
+// Lần đầu vẫn gọi LRCLIB: không có nguồn lời local có license (vòng 1 đã
+// xác minh: dump LRCLIB ~19-20GB không license, dataset GitHub/HF không có
+// lời Việt có license, subtitle yt-dlp không ổn định). KHÔNG bịa DB lời
+// mới, KHÔNG dùng subtitle yt-dlp.
+
+/// Thư mục cache lời bài hát trên đĩa.
+pub fn lyrics_cache_dir() -> PathBuf {
+    std::env::var("LYRICS_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data/lyrics_cache"))
+}
+
+/// Key cache từ artist + title đã chuẩn hoá: chữ thường, ký tự không an
+/// toàn cho tên file → `_`, gom `_` lặp, cắt tối đa 120 ký tự.
+pub fn lyric_cache_key(title: &str, artist: &str) -> String {
+    let raw = format!("{}_{}", artist.trim(), title.trim()).to_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut last_underscore = true; // bỏ `_` ở đầu
+    for c in raw.chars() {
+        if c.is_alphanumeric() {
+            out.push(c);
+            last_underscore = false;
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.chars().count() > 120 {
+        out = out.chars().take(120).collect();
+        while out.ends_with('_') {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn lyric_cache_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.json"))
+}
+
+/// Đọc lời từ disk cache: file thiếu / hỏng / lời rỗng → None (caller
+/// tải lại từ LRCLIB).
+pub fn lyric_cache_get(dir: &Path, title: &str, artist: &str) -> Option<Vec<String>> {
+    let key = lyric_cache_key(title, artist);
+    if key.is_empty() {
+        return None;
+    }
+    let raw = std::fs::read(lyric_cache_path(dir, &key)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let lines: Vec<String> = v
+        .get("lines")?
+        .as_array()?
+        .iter()
+        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines)
+    }
+}
+
+/// Ghi lời vào disk cache — best-effort: tạo thư mục trước khi ghi
+/// (như fix adc), ghi qua file tạm + rename; lỗi đĩa thì bỏ qua im
+/// lặng (lần sau gọi lại LRCLIB).
+pub fn lyric_cache_put(dir: &Path, title: &str, artist: &str, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    let key = lyric_cache_key(title, artist);
+    if key.is_empty() {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let dest = lyric_cache_path(dir, &key);
+    let body = serde_json::json!({
+        "title": title.trim(),
+        "artist": artist.trim(),
+        "lines": lines,
+    });
+    let Ok(bytes) = serde_json::to_vec(&body) else {
+        return;
+    };
+    let tmp = dest.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Gọi LRCLIB một lần: trả Ok(Some(lines)) nếu có lời, Ok(None) nếu không
 /// khớp bài nào, Err nếu lỗi HTTP/mạng.
 async fn fetch_lyric_lines(
@@ -138,9 +245,11 @@ async fn fetch_lyric_lines(
 
 /// Tìm lời trên LRCLIB, port y hệt JS findLyrics: thử đúng tên bài +
 /// nghệ sĩ trước, rồi thử lại chỉ với tên bài (khi tên nghệ sĩ trên
-/// SoundCloud khác metadata của LRCLIB).
+/// SoundCloud khác metadata của LRCLIB). Mỗi cặp (title, artist) tra
+/// disk cache trước — trúng thì không gọi mạng; tải được thì lưu cache.
 async fn find_lyrics(
     client: &reqwest::Client,
+    cache_dir: &Path,
     title: &str,
     artist: &str,
 ) -> Result<Vec<String>, String> {
@@ -149,22 +258,27 @@ async fn find_lyrics(
     if title.is_empty() {
         return Err("Không xác định được tên bài hát để tìm lời.".to_string());
     }
-    let mut queries: Vec<String> = Vec::new();
-    let mut exact = format!("track_name={}", encode_component(title));
+    let mut pairs: Vec<(&str, &str)> = vec![(title, artist)];
     if !artist.is_empty() {
-        exact.push_str(&format!("&artist_name={}", encode_component(artist)));
-    }
-    queries.push(exact);
-    if !artist.is_empty() {
-        queries.push(format!("track_name={}", encode_component(title)));
+        pairs.push((title, ""));
     }
 
     let mut last_error: Option<String> = None;
-    for params in &queries {
+    for (t, a) in pairs {
+        if let Some(lines) = lyric_cache_get(cache_dir, t, a) {
+            return Ok(lines);
+        }
+        let mut params = format!("track_name={}", encode_component(t));
+        if !a.is_empty() {
+            params.push_str(&format!("&artist_name={}", encode_component(a)));
+        }
         let url = format!("{LRCLIB_SEARCH_API}?{params}");
         for _attempt in 0..=LRCLIB_RETRIES {
             match fetch_lyric_lines(client, &url).await {
-                Ok(Some(lines)) => return Ok(lines),
+                Ok(Some(lines)) => {
+                    lyric_cache_put(cache_dir, t, a, &lines);
+                    return Ok(lines);
+                }
                 Ok(None) => break, // Không khớp query này → thử query khác.
                 Err(e) => last_error = Some(e),
             }
@@ -199,12 +313,23 @@ pub fn format_lyric_message(title: &str, artist: &str, lines: &[String]) -> Stri
 /// Chạy lệnh /lyric. `pending_track` là bài SoundCloud vừa tìm gần nhất
 /// (lấy từ pending của engine, key = threadId:userId) — dùng khi người
 /// dùng gõ /lyric mà không nhập tên bài. Ok = tin nhắn lời bài hát,
-/// Err = câu lỗi y hệt bản JS.
+/// Err = câu lỗi y hệt bản JS. Cache đĩa mặc định `data/lyrics_cache/`.
 pub async fn run_lyric(
     client: &reqwest::Client,
     engine: &mut MusicEngine,
     pending_track: Option<&Track>,
     args: &[String],
+) -> Result<String, String> {
+    run_lyric_with_cache(client, engine, pending_track, args, &lyrics_cache_dir()).await
+}
+
+/// Như `run_lyric` nhưng dùng thư mục cache cho trước (router/test).
+pub async fn run_lyric_with_cache(
+    client: &reqwest::Client,
+    engine: &mut MusicEngine,
+    pending_track: Option<&Track>,
+    args: &[String],
+    cache_dir: &Path,
 ) -> Result<String, String> {
     if args.is_empty() {
         let Some(track) = pending_track else {
@@ -212,7 +337,7 @@ pub async fn run_lyric(
                 "Bạn chưa tìm bài nào gần đây. Dùng: /lyric <tên bài hát>".to_string(),
             );
         };
-        let lines = find_lyrics(client, &track.title, &track.artist).await?;
+        let lines = find_lyrics(client, cache_dir, &track.title, &track.artist).await?;
         return Ok(format_lyric_message(&track.title, &track.artist, &lines));
     }
 
@@ -221,7 +346,7 @@ pub async fn run_lyric(
 
     // Tìm thẳng trên LRCLIB trước để /lyric vẫn hoạt động ngay cả khi
     // SoundCloud đổi client_id hoặc API tìm nhạc đang gián đoạn.
-    match find_lyrics(client, &query, "").await {
+    match find_lyrics(client, cache_dir, &query, "").await {
         Ok(lines) => return Ok(format_lyric_message(&query, "", &lines)),
         Err(e) => errors.push(format!("LRCLIB: {e}")),
     }
@@ -232,7 +357,7 @@ pub async fn run_lyric(
         Ok(tracks) => {
             let mut lyric_errors: Vec<String> = Vec::new();
             for track in tracks.iter().take(5) {
-                match find_lyrics(client, &track.title, &track.artist).await {
+                match find_lyrics(client, cache_dir, &track.title, &track.artist).await {
                     Ok(lines) => {
                         return Ok(format_lyric_message(
                             &track.title,
@@ -589,6 +714,74 @@ mod tests {
         assert!(!msg2.contains('🎤'));
         let msg3 = format_lyric_message("Bài hát", "Không rõ", &lines);
         assert!(!msg3.contains('🎤'));
+    }
+
+    #[test]
+    fn lyric_cache_key_chuan_hoa() {
+        assert_eq!(lyric_cache_key("Hello", "Adele"), "adele_hello");
+        assert_eq!(
+            lyric_cache_key("  Hello World! ", "Adele"),
+            "adele_hello_world"
+        );
+        // Nghệ sĩ trống → chỉ còn tên bài (không `_` đầu).
+        assert_eq!(lyric_cache_key("Hello", ""), "hello");
+        // Ký tự không an toàn → `_`, gom `_` lặp, bỏ `_` cuối.
+        assert_eq!(lyric_cache_key("A/B: C?", "X&Y"), "x_y_a_b_c");
+        // Chữ Việt giữ nguyên (is_alphanumeric Unicode).
+        assert_eq!(lyric_cache_key("Sơn Tùng", "M-TP"), "m_tp_sơn_tùng");
+        // Rỗng cả hai → key rỗng (caller bỏ qua cache).
+        assert_eq!(lyric_cache_key("", ""), "");
+        // Key dài quá 120 ký tự thì cắt.
+        let long = "a".repeat(200);
+        assert!(lyric_cache_key(&long, "").chars().count() <= 120);
+    }
+
+    #[test]
+    fn lyric_cache_put_get_vong_tron() {
+        let dir = std::env::temp_dir()
+            .join(format!("lyric_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines = vec!["dòng một".to_string(), "dòng hai".to_string()];
+        // Miss trước khi put.
+        assert_eq!(lyric_cache_get(&dir, "Hello", "Adele"), None);
+        lyric_cache_put(&dir, "Hello", "Adele", &lines);
+        assert_eq!(
+            lyric_cache_get(&dir, "Hello", "Adele"),
+            Some(lines.clone())
+        );
+        // Key không phân biệt hoa/thường và khoảng trắng thừa.
+        assert_eq!(lyric_cache_get(&dir, "  HELLO ", "adele"), Some(lines));
+        // Bài khác → miss.
+        assert_eq!(lyric_cache_get(&dir, "Yellow", "Coldplay"), None);
+        // File hỏng → None (không panic).
+        std::fs::write(
+            dir.join(format!("{}.json", lyric_cache_key("Hello", "Adele"))),
+            b"{hong",
+        )
+        .unwrap();
+        assert_eq!(lyric_cache_get(&dir, "Hello", "Adele"), None);
+        // Lời rỗng không ghi.
+        lyric_cache_put(&dir, "Rong", "Ai do", &[]);
+        assert_eq!(lyric_cache_get(&dir, "Rong", "Ai do"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_lyrics_trung_cache_khong_cham_mang() {
+        // Cache hit phải trả lời mà không gọi HTTP: client trỏ vào
+        // host không tồn tại vẫn phải Ok.
+        let dir = std::env::temp_dir()
+            .join(format!("lyric_cache_hit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines = vec!["la la".to_string()];
+        lyric_cache_put(&dir, "Bai hat", "Ca si", &lines);
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let got = find_lyrics(&client, &dir, "Bai hat", "Ca si").await;
+        assert_eq!(got.unwrap(), lines);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

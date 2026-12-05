@@ -6,6 +6,13 @@
 //! được, không chặn bot, 708 khung, HTML tĩnh dễ parse: mỗi khung là
 //! 1 `<li>` chứa ảnh `a_<hash>.png` + tên + collection.
 //!
+//! Kiểm lại vòng 2 (2026-12-05, GitHub API `git/trees` recursive):
+//! Discord-decor chỉ có 200 file PNG + `menu.jpg`, tên file dạng
+//! `{id}_{slug}.png` — KHÔNG có hash Discord 32-hex (cần để so trùng
+//! với khung đã có + dựng URL CDN), KHÔNG có tên hiển thị, KHÔNG có
+//! collection (cần để gán mục mới), và không có khung nào mới hơn
+//! những khung bot đã có. Vì vậy GIỮ NGUYÊN elwey, không thay bằng repo.
+//!
 //! Ảnh elwey và Discord CDN
 //! (`cdn.discordapp.com/avatar-decoration-presets/<hash>.png`) byte
 //! giống hệt nhau, PNG 288×288 APNG 60 frame — tải từ CDN Discord
