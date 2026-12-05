@@ -205,6 +205,15 @@ pub struct ThreadData {
     // nữa (tránh migrate 2 lần làm lệch id vì bảng renumber là song ánh
     // 1–200). Option: dữ liệu cũ thiếu field → None.
     pub stk_top_renumbered: Option<bool>,
+    // Cờ migrate dedup khung trùng màu 2026-12-05: đếm /stk top tuần hiện
+    // tại đã đổi key id cũ (1–200, sau renumber 2026-12-03) → id mới
+    // 1–170 (xem autocmds::stk_migrate_top_counts) hay chưa. None =
+    // chưa migrate — router migrate lười lúc đọc/ghi rồi ghi lại cờ;
+    // Some(true) = đã migrate. BẮT BUỘC cờ riêng: bảng dedup KHÔNG
+    // song ánh và KHÔNG idempotent (migrate 2 lần lệch id, vd 17→15→1)
+    // nên không được dùng chung cờ `stk_top_renumbered` hay migrate lại.
+    // Option: dữ liệu cũ thiếu field → None.
+    pub stk_top_deduped: Option<bool>,
     // Công tắc random màu /stk của nhóm (`/stk random mau on|off`,
     // chỉ admin bot; mặc định TẮT để không đổi hành vi `/stk dis`
     // hiện tại — None = TẮT, KHÁC cờ game `!== false`). Chỉ chế độ
