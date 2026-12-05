@@ -1255,11 +1255,25 @@ fn is_photo_original_candidate(path: &Path) -> bool {
 /// - `"jcp": "{\"is_original\":1,\"isOriginal\":1}"`
 /// thay cho `"jcp": "{\"convertible\":\"jxl\"}"` của upstream.
 /// Mọi field khác giữ nguyên upstream: photoId, clientId (chuỗi),
-/// desc = caption, width/height (bỏ khi 0), rawUrl/hdUrl/thumbUrl
+/// desc = caption, width/height (bỏ khi 0), rawUrl/hdUrl
 /// (= `original_url()`: oriUrl nếu server trả, không thì hdUrl,
 /// cuối cùng normalUrl), hdSize, zsource -1, ttl 0, nhóm ->
 /// grid + oriUrl, riêng -> toid + normalUrl, mentionInfo chỉ khi
 /// nhóm + ảnh đơn mang desc (đúng TS `handleAttachment`).
+/// RIÊNG `thumbUrl` KHÔNG giữ thumb server trả về: Zalo hiển thị
+/// thumbUrl trong bong bóng chat, bấm vào mới tải rawUrl/oriUrl/
+/// hdUrl — nên card 750px vẫn MỜ trong khung chat dù cờ ORIGINAL
+/// đã bật và file gốc nét (user live 2026-12-05 18:57: "bấm vào
+/// mới thấy rõ"). Thumb server sinh ra là ảnh nhỏ; gửi luôn URL
+/// gốc (`original_url()`) làm thumbUrl để bong bóng chat tải
+/// thẳng ảnh full-res, nét ngay không cần bấm. Server đã lưu các
+/// URL này cho photoId này nên không thêm lượt upload nào; nếu
+/// không có URL gốc nào thì giữ thumb server trả về. Nội dung/
+/// format card không đổi; chỉ đổi URL xem trước trong params gửi.
+/// Chưa có bằng chứng live rằng server giữ nguyên thumbUrl ta
+/// gửi (thay vì thay bằng thumb nó tự sinh) — cần test live trên
+/// Mac sau khi lên main: /menu trong nhóm, xem nét ngay trong
+/// khung chat hay vẫn mờ.
 /// LƯU Ý TRUNG THỰC: upload (`photo_original/upload`) KHÔNG có
 /// param chất lượng và server không trả `oriUrl` — cờ gốc chỉ có
 /// ở bước SEND này; server dùng photoId + cờ để chọn bản gốc nó
@@ -1279,6 +1293,13 @@ fn photo_original_send_params(
     is_group: bool,
 ) -> Value {
     let original_url = img.original_url();
+    // Xem trước trong khung chat = thumbUrl (xem doc hàm): gửi URL
+    // gốc làm thumb để bong bóng chat nét ngay, không cần bấm vào.
+    let thumb_url = if original_url.is_empty() {
+        img.thumb_url.as_str()
+    } else {
+        original_url
+    };
     let mut p = serde_json::json!({
         "photoId": img.photo_id,
         "clientId": client_id.to_string(),
@@ -1287,7 +1308,7 @@ fn photo_original_send_params(
         "height": img.height,
         "rawUrl": original_url,
         "hdUrl": img.hd_url,
-        "thumbUrl": img.thumb_url,
+        "thumbUrl": thumb_url,
         "hdSize": img.total_size.to_string(),
         "zsource": -1,
         "ttl": 0,
@@ -3803,7 +3824,10 @@ mod tests {
         assert_eq!(p["oriUrl"], "https://cdn/h.jpg");
         assert!(p.get("normalUrl").is_none());
         assert_eq!(p["hdUrl"], "https://cdn/h.jpg");
-        assert_eq!(p["thumbUrl"], "https://cdn/t.jpg");
+        // Thumb xem trước trong khung chat = URL gốc (hdUrl), KHÔNG
+        // phải thumb nhỏ server trả (https://cdn/t.jpg) — nếu không
+        // card mờ trong chat dù file gốc nét (user live 2026-12-05).
+        assert_eq!(p["thumbUrl"], "https://cdn/h.jpg");
         assert_eq!(p["hdSize"], "123456");
         assert_eq!(p["width"], 800);
         assert_eq!(p["height"], 600);
@@ -3831,6 +3855,27 @@ mod tests {
         assert_eq!(p["normalUrl"], "https://cdn/h.jpg");
         assert!(p.get("oriUrl").is_none());
         assert!(p.get("mentionInfo").is_none());
+    }
+
+    #[test]
+    fn photo_original_send_params_thumb_theo_url_goc_va_fallback() {
+        // Server trả oriUrl: thumb = oriUrl (bản gốc thật), không
+        // phải thumb nhỏ server sinh.
+        let mut img = fake_uploaded_image();
+        img.ori_url = "https://cdn/o.jpg".to_string();
+        let p = photo_original_send_params(&img, 1, "", None, "555", true);
+        assert_eq!(p["thumbUrl"], "https://cdn/o.jpg");
+        assert_eq!(p["rawUrl"], "https://cdn/o.jpg");
+        assert_eq!(p["oriUrl"], "https://cdn/o.jpg");
+        // Không có URL gốc nào (ori/hd/normal đều rỗng): giữ thumb
+        // server trả về thay vì gửi thumb rỗng.
+        let mut img2 = fake_uploaded_image();
+        img2.ori_url = String::new();
+        img2.hd_url = String::new();
+        img2.normal_url = String::new();
+        let p2 = photo_original_send_params(&img2, 1, "", None, "555", true);
+        assert_eq!(p2["thumbUrl"], "https://cdn/t.jpg");
+        assert_eq!(p2["rawUrl"], "");
     }
 
     #[test]
