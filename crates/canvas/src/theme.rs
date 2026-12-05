@@ -1616,7 +1616,7 @@ fn find_font(cands: &[&str]) -> Option<Font> {
 /// Font mono nhúng trong binary: JetBrains Mono (OFL 1.1, đủ glyph tiếng
 /// Việt). DejaVu Sans Mono trên VM thiếu ~60 glyph hỏi/ngã (Ả Ắ Ấ Ế Ố Ổ
 /// Ở Ử Ỷ …) nên text mono tiếng Việt bị rụng chữ (vd "QUẢN" → "QUN").
-/// Style "Aurora Flat" (menu_style 7) vẽ label/số/chip bằng mono nên cần
+/// Các renderer Flat vẽ label/số/chip bằng mono nên cần
 /// font này để chữ Việt đúng trên mọi máy (kể cả máy không có Menlo).
 /// Font nhúng base64 trong `crate::mono_fonts` (push-files chỉ nhận file
 /// text UTF-8 nên không đẩy được file `.ttf` nhị phân); giấy phép OFL ở
