@@ -723,7 +723,7 @@ pub fn render_hoso(p: &Player, show_extra: bool) -> Result<Vec<u8>, String> {
 }
 
 /// Như `render_hoso` nhưng `flat = true` vẽ style "Aurora Flat"
-/// (menuStyle 7 / "flat": true): nền phẳng, banner thật giữ nguyên
+/// (`flat: true`): nền phẳng, banner thật giữ nguyên
 /// nhưng bỏ gradient fade dưới banner, panel phẳng + hairline, chip /
 /// section title / footer mono, "Lực chiến" + EXP mono, kv label mono
 /// mờ + value mono đậm. Bố cục/vị trí/kích thước giữ nguyên.
