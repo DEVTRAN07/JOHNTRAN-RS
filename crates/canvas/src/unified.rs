@@ -466,7 +466,7 @@ fn menu_draw(pm: &mut Pixmap, f: &Fonts, spec: &Value, y: f32) -> f32 {
         false,
         mute(),
     );
-    pill_fill(pm, f, CX1, y, "FLAT · STYLE 7", accent());
+    pill_fill(pm, f, CX1, y, "FLAT STYLE", accent());
     let mut yy = y + 40.0;
     let tile_w = (CW - 12.0) / 2.0;
     for (i, g) in groups.iter().enumerate() {
