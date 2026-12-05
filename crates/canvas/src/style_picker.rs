@@ -343,7 +343,7 @@ fn draw_nexus_tile(
     fill_round_rect(pm, x + 26.0, y + 27.0, 190.0, 9.0, 4.5, hex("#172c43", 0.9));
     fill_round_rect(pm, x + 26.0, y + 41.0, 78.0, 7.0, 3.5, accent);
     draw_text(pm, fonts, "JT-Bold", &format!("{id:02} · {name}"), x + 245.0, y + 25.0, 16.0, hex("#f4f8ff", 1.0), "left");
-    draw_text_max(pm, fonts, "JT-Regular", desc, x + 245.0, y + 43.0, 230.0, 11.0, hex("#a9bfd8", 1.0), "left", Some(230.0));
+    draw_text_max(pm, fonts, "JT-Regular", desc, x + 245.0, y + 43.0, 11.0, hex("#a9bfd8", 1.0), "left", Some(230.0));
     if selected {
         fill_round_rect(pm, x + w - 88.0, y + 5.0, 76.0, 17.0, 8.5, accent);
         draw_text(pm, fonts, "JT-Bold", "DANG DUNG", x + w - 50.0, y + 17.0, 8.5, hex("#061321", 1.0), "center");
