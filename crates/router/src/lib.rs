@@ -3043,6 +3043,12 @@ impl Router {
     /// 1 lần khi thiếu fileUrl). Tách từ `scl_pick_pipeline` để prefetch
     /// và pick dùng chung 1 đường chuẩn bị; lỗi trả đúng Reply như cũ
     /// (pipeline chỉ việc `return` nó).
+    ///
+    /// Trả `(url, tu_cache_dia)`: `tu_cache_dia = true` khi URL lấy từ
+    /// cache voiceUrl trên đĩa — caller (pipeline) biết để thử lại
+    /// đường tươi 1 lần nếu `send_voice` lỗi (URL đĩa có thể đã hết
+    /// hạn phía Zalo). `use_disk = false` thì bỏ qua cache đĩa (đường
+    /// thử lại sau khi URL đĩa lỗi).
     async fn scl_pick_voice_url(
         bot: &Arc<ZaloBot>,
         http: &reqwest::Client,
@@ -3053,14 +3059,49 @@ impl Router {
         track: &music::Track,
         quality: Option<i64>,
         ack_id: Option<i64>,
-    ) -> Result<String, Reply> {
+        use_disk: bool,
+    ) -> Result<(String, bool), Reply> {
         // Prefetch hit: voice đã upload sẵn từ lúc search — khỏi
         // resolve/tải/convert/upload, chỉ còn send_voice ở caller.
         if let Some(url) =
             Self::scl_prefetch_take_ready(prefetch, thread_id, &track.id, quality).await
         {
             println!("[scl-pick] prefetch hit id={}", track.id);
-            return Ok(url);
+            return Ok((url, false));
+        }
+        // VoiceUrl đã upload từ lần pick/search trước (cache đĩa,
+        // sống qua restart bot — xem `scl_voiceurl_cache_lookup`):
+        // pick lại cùng bài thì gửi ngay, khỏi resolve/tải/convert/
+        // upload. Hết hạn 24h (`SCL_VOICEURL_TTL`) thì coi như chưa có.
+        // `use_disk = false` (đường thử lại sau khi URL đĩa lỗi) thì
+        // bỏ qua cache đĩa.
+        if use_disk {
+            if let Some(url) = scl_voiceurl_cache_lookup(
+                media::cache::default_cache(),
+                &track.id,
+                quality,
+            ) {
+                println!("[scl-pick] voiceurl cache hit id={}", track.id);
+                return Ok((url, true));
+            }
+        }
+        // Prefetch đang chạy (Pending) thì CHỜ nó xong thay vì làm
+        // lại cùng việc song song (log live 2026-12-05 23:52: pick
+        // tải + convert + upload trùng với 3 prefetch, 4 ffmpeg
+        // chạy cùng lúc, pick xong sau 26.9s trong khi prefetch
+        // xong sau 19.5s). Hết chờ / prefetch lỗi thì rơi xuống
+        // đường cũ như chưa prefetch.
+        if let Some(url) = Self::scl_prefetch_wait_ready(
+            prefetch,
+            thread_id,
+            &track.id,
+            quality,
+            SCL_PREFETCH_WAIT_TIMEOUT,
+        )
+        .await
+        {
+            println!("[scl-pick] prefetch wait hit id={}", track.id);
+            return Ok((url, false));
         }
         let link = track.source_url.clone().unwrap_or_default();
         // Cache audio trên đĩa (mục 10b): chọn lại cùng bài + cùng chất
@@ -3244,7 +3285,17 @@ impl Router {
             }
         };
         match voice_url {
-            Ok(url) => Ok(url),
+            Ok(url) => {
+                // Ghi voiceUrl vừa upload vào cache đĩa để lần pick
+                // sau cùng bài gửi ngay (khỏi upload lại).
+                scl_voiceurl_cache_store(
+                    media::cache::default_cache(),
+                    &track.id,
+                    quality,
+                    &url,
+                );
+                Ok((url, false))
+            }
             Err(e) => {
                 Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
                 commands::metrics::shared_metrics().record_error();
@@ -3300,7 +3351,7 @@ impl Router {
             }
         };
         Self::scl_progress(bot, ack_id, thread_id, is_group, "🔍").await;
-        let voice_url = match Self::scl_pick_voice_url(
+        let (mut voice_url, tu_cache_dia) = match Self::scl_pick_voice_url(
             bot,
             http,
             engine,
@@ -3310,13 +3361,51 @@ impl Router {
             track,
             quality,
             ack_id,
+            true,
         )
         .await
         {
-            Ok(url) => url,
+            Ok((url, from_disk)) => (url, from_disk),
             Err(reply) => return reply,
         };
-        if let Err(e) = bot.send_voice(thread_id, &voice_url, None, is_group).await {
+        // Gửi voice 1 lần; URL lấy từ đĩa có thể đã hết hạn phía Zalo
+        // nên gửi lỗi thì chạy lại đường tươi 1 lần (bỏ qua cache đĩa)
+        // thay vì báo lỗi ngay — đường tươi trúng cache AAC nên chỉ tốn
+        // bước upload lại.
+        let mut send_err = bot
+            .send_voice(thread_id, &voice_url, None, is_group)
+            .await
+            .err();
+        if send_err.is_some() && tu_cache_dia {
+            println!(
+                "[scl-pick] send_voice bằng URL đĩa lỗi id={}, chạy lại đường tươi",
+                track.id
+            );
+            match Self::scl_pick_voice_url(
+                bot,
+                http,
+                engine,
+                prefetch_slot,
+                thread_id,
+                is_group,
+                track,
+                quality,
+                ack_id,
+                false,
+            )
+            .await
+            {
+                Ok((fresh_url, _)) => {
+                    voice_url = fresh_url;
+                    send_err = bot
+                        .send_voice(thread_id, &voice_url, None, is_group)
+                        .await
+                        .err();
+                }
+                Err(reply) => return reply,
+            }
+        }
+        if let Some(e) = send_err {
             Self::scl_progress(bot, ack_id, thread_id, is_group, "❌").await;
             commands::metrics::shared_metrics().record_error();
             return Reply::Text(format!(
@@ -11040,6 +11129,46 @@ const SCL_PREFETCH_TOP_N: usize = 3;
 const SCL_PREFETCH_TTL: Duration = Duration::from_secs(1800);
 /// Tối đa entry prefetch trong RAM (vượt thì đuổi entry cũ nhất).
 const SCL_PREFETCH_MAX_ENTRIES: usize = 64;
+/// Pick chờ prefetch Pending tối đa 25s: log live 2026-12-05 prefetch
+/// xong sau ~19.5s (pick cũ 26.9s vì làm trùng việc) — 25s phủ được
+/// case đó; quá thì pick chạy đường cũ, không kẹt vô hạn.
+const SCL_PREFETCH_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
+/// Khoảng thăm slot khi chờ prefetch (đủ nhanh để pick gửi ngay khi
+/// prefetch xong, đủ thưa để không quay lock liên tục).
+const SCL_PREFETCH_WAIT_POLL: Duration = Duration::from_millis(250);
+
+/// Kết quả nhìn nhanh 1 entry prefetch (không lấy/xóa).
+enum SclPrefetchPeek {
+    /// Đã có voiceUrl còn hạn, dùng được ngay.
+    Ready(String),
+    /// Đang resolve/tải/convert/upload ở nền.
+    Pending,
+    /// Prefetch đã lỗi — pick chạy đường cũ.
+    Failed,
+    /// Không có entry / hết hạn (Pending/Ready cũ) — như chưa prefetch.
+    Missing,
+}
+
+/// Nhìn nhanh entry prefetch theo key: Ready chỉ khi còn TTL và URL
+/// không rỗng; Pending hết TTL coi như Missing (task nền đã chết từ
+/// lâu, không chờ nữa).
+fn scl_prefetch_peek(map: &HashMap<String, SclPrefetchEntry>, key: &str) -> SclPrefetchPeek {
+    let Some(e) = map.get(key) else {
+        return SclPrefetchPeek::Missing;
+    };
+    match &e.state {
+        SclPrefetchState::Ready(url)
+            if e.fetched_at.elapsed() < SCL_PREFETCH_TTL && !url.is_empty() =>
+        {
+            SclPrefetchPeek::Ready(url.clone())
+        }
+        SclPrefetchState::Pending if e.fetched_at.elapsed() < SCL_PREFETCH_TTL => {
+            SclPrefetchPeek::Pending
+        }
+        SclPrefetchState::Failed => SclPrefetchPeek::Failed,
+        _ => SclPrefetchPeek::Missing,
+    }
+}
 
 /// Key prefetch theo nhóm + bài + chất lượng (pick khác quality thì
 /// không trúng — pick chạy đường cũ như chưa prefetch).
@@ -11171,7 +11300,7 @@ impl Router {
         key: String,
     ) {
         let started = Instant::now();
-        let result = Self::scl_prefetch_upload_one(
+        let mut result = Self::scl_prefetch_upload_one(
             &bot,
             &http,
             &music_slot,
@@ -11181,6 +11310,25 @@ impl Router {
             quality,
         )
         .await;
+        // Upload thiếu fileUrl (server không phát `file_done` trong
+        // 120s + chunk không có fileUrl) thì thử lại 1 lần sau 3s —
+        // cùng luật retry với đường pick (`scl_upload_thieu_file_url`);
+        // lần 2 trúng cache AAC nên chỉ tốn lại bước upload. Lỗi
+        // khác (vd "Upload rejected by server") thì Failed ngay để
+        // pick chạy đường cũ, không đốt thêm thời gian.
+        if let Err(e) = &result {
+            if Self::scl_upload_thieu_file_url(e) {
+                println!(
+                    "[scl-prefetch] upload thieu fileUrl id={} thu lai sau 3s",
+                    track.id
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                result = Self::scl_prefetch_upload_one(
+                    &bot, &http, &music_slot, &thread_id, is_group, &track, quality,
+                )
+                .await;
+            }
+        }
         let mut map = prefetch_slot.lock().await;
         match &result {
             Ok(url) => {
@@ -11190,6 +11338,14 @@ impl Router {
                     started.elapsed().as_millis(),
                     url.is_empty()
                 );
+                if !url.is_empty() {
+                    scl_voiceurl_cache_store(
+                        media::cache::default_cache(),
+                        &track.id,
+                        quality,
+                        url,
+                    );
+                }
                 map.insert(
                     key,
                     SclPrefetchEntry {
@@ -11337,15 +11493,76 @@ impl Router {
     ) -> Option<String> {
         let key = scl_prefetch_key(thread_id, track_id, quality)?;
         let mut map = slot.lock().await;
-        let entry = map.get(&key)?.clone();
-        match entry.state {
-            SclPrefetchState::Ready(url)
-                if entry.fetched_at.elapsed() < SCL_PREFETCH_TTL && !url.is_empty() =>
-            {
+        match scl_prefetch_peek(&map, &key) {
+            SclPrefetchPeek::Ready(url) => {
                 map.remove(&key);
                 Some(url)
             }
             _ => None,
+        }
+    }
+
+    /// Chờ prefetch Pending xong (tối đa `timeout`): pick gõ số ngay
+    /// sau khi card tới thì prefetch thường vẫn đang chạy — chờ nó
+    /// thay vì tải/convert/upload trùng (log live 2026-12-05 23:52:
+    /// pick làm trùng, 4 ffmpeg song song, pick 26.9s trong khi
+    /// prefetch xong 19.5s). Ready → lấy (xóa) rồi trả URL; Failed /
+    /// không có entry / hết chờ → None để caller chạy đường cũ.
+    /// Không giữ lock khi ngủ (thăm slot mỗi `SCL_PREFETCH_WAIT_POLL`).
+    async fn scl_prefetch_wait_ready(
+        slot: &SclPrefetchSlot,
+        thread_id: &str,
+        track_id: &str,
+        quality: Option<i64>,
+        timeout: Duration,
+    ) -> Option<String> {
+        let key = scl_prefetch_key(thread_id, track_id, quality)?;
+        // Nhìn lần đầu: Ready (prefetch vừa xong giữa `take_ready`
+        // và đây) thì lấy ngay; không Pending thì khỏi chờ.
+        {
+            let mut map = slot.lock().await;
+            match scl_prefetch_peek(&map, &key) {
+                SclPrefetchPeek::Ready(url) => {
+                    map.remove(&key);
+                    println!("[scl-pick] prefetch wait hit id={track_id} sau 0ms");
+                    return Some(url);
+                }
+                SclPrefetchPeek::Pending => {}
+                _ => return None,
+            }
+        }
+        let started = Instant::now();
+        println!("[scl-pick] prefetch wait id={track_id}");
+        loop {
+            tokio::time::sleep(SCL_PREFETCH_WAIT_POLL).await;
+            let mut map = slot.lock().await;
+            match scl_prefetch_peek(&map, &key) {
+                SclPrefetchPeek::Ready(url) => {
+                    map.remove(&key);
+                    println!(
+                        "[scl-pick] prefetch wait hit id={track_id} sau {}ms",
+                        started.elapsed().as_millis()
+                    );
+                    return Some(url);
+                }
+                SclPrefetchPeek::Failed => {
+                    println!("[scl-pick] prefetch wait loi id={track_id}");
+                    return None;
+                }
+                SclPrefetchPeek::Missing => {
+                    println!("[scl-pick] prefetch wait het han id={track_id}");
+                    return None;
+                }
+                SclPrefetchPeek::Pending => {}
+            }
+            drop(map);
+            if started.elapsed() >= timeout {
+                println!(
+                    "[scl-pick] prefetch wait timeout id={track_id} sau {}ms",
+                    started.elapsed().as_millis()
+                );
+                return None;
+            }
         }
     }
 }
@@ -11356,6 +11573,83 @@ fn scl_audio_cache_key(kind: &str, track_id: &str, quality: Option<i64>) -> Opti
         return None;
     }
     Some(format!("scl-{kind}:{id}:{}", quality.unwrap_or(128)))
+}
+
+/// Key cache đĩa cho voiceUrl đã upload: theo BÀI + chất lượng —
+/// KHÔNG theo nhóm (URL CDN Zalo dùng được ở mọi nhóm, khác key
+/// slot RAM `scl_prefetch_key` vốn theo nhóm + bài + chất lượng).
+fn scl_voiceurl_cache_key(
+    track_id: &str,
+    quality: Option<i64>,
+) -> Option<String> {
+    let id = track_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "scl-voiceurl:{}:{}",
+        id,
+        quality.unwrap_or(128)
+    ))
+}
+
+/// Hạn cache đĩa của voiceUrl: 24h — khớp cache mp3/aac (và TTL
+/// mặc định 24h của `MediaCache`); URL CDN Zalo bền nhưng không
+/// tin vô hạn. Quá hạn thì lookup trượt, pick chạy đường thường
+/// và upload lại.
+const SCL_VOICEURL_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Ghi voiceUrl vừa upload vào cache đĩa (`MediaCache` mặc định,
+/// sống qua restart bot — khác slot RAM chỉ sống trong tiến
+/// trình): giá trị là `"<expiry_unix_ms>\n<url>"`, hết hạn sau
+/// `SCL_VOICEURL_TTL` (24h — URL CDN Zalo bền nhưng không tin vô
+/// hạn). Lỗi ghi cache không chặn đường phát.
+fn scl_voiceurl_cache_store(
+    cache: &media::cache::MediaCache,
+    track_id: &str,
+    quality: Option<i64>,
+    url: &str,
+) {
+    let Some(key) = scl_voiceurl_cache_key(track_id, quality) else {
+        return;
+    };
+    let url = url.trim();
+    if url.is_empty() {
+        return;
+    }
+    let expiry_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        .saturating_add(SCL_VOICEURL_TTL.as_millis() as u64);
+    cache.store(&key, format!("{expiry_ms}\n{url}").as_bytes(), "text/plain");
+}
+
+/// Đọc voiceUrl từ cache đĩa: trúng và còn hạn 24h thì trả URL
+/// (pick gửi ngay, khỏi upload lại); trượt/hết hạn/sai định dạng
+/// thì None.
+fn scl_voiceurl_cache_lookup(
+    cache: &media::cache::MediaCache,
+    track_id: &str,
+    quality: Option<i64>,
+) -> Option<String> {
+    let key = scl_voiceurl_cache_key(track_id, quality)?;
+    let path = cache.lookup(&key)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (expiry, url) = raw.split_once('\n')?;
+    let expiry_ms: u64 = expiry.trim().parse().ok()?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if expiry_ms <= now_ms {
+        return None;
+    }
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    Some(url.to_string())
 }
 
 fn media_cache_copy_to_temp(
@@ -13249,6 +13543,191 @@ mod tests {
         );
         let marked5 = scl_prefetch_mark_pending(&mut map, "g1", &tracks, None);
         assert!(marked5.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scl_prefetch_wait_ready_hit_khi_pending_thanh_ready() {
+        // Pending rồi thành Ready giữa chừng: wait trả URL và xóa
+        // entry (dùng 1 lần như take_ready) — đây là đường pick gõ
+        // số ngay sau card trong khi prefetch vẫn đang chạy.
+        let slot: SclPrefetchSlot = Arc::new(Mutex::new(HashMap::new()));
+        let key = scl_prefetch_key("g1", "123", None).unwrap();
+        slot.lock().await.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Pending,
+                fetched_at: Instant::now(),
+            },
+        );
+        let slot_c = Arc::clone(&slot);
+        let key_c = key.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            slot_c.lock().await.insert(
+                key_c,
+                SclPrefetchEntry {
+                    state: SclPrefetchState::Ready("https://cdn/voice.aac".to_string()),
+                    fetched_at: Instant::now(),
+                },
+            );
+        });
+        let started = Instant::now();
+        let got =
+            Router::scl_prefetch_wait_ready(&slot, "g1", "123", None, Duration::from_secs(5))
+                .await;
+        assert_eq!(got.as_deref(), Some("https://cdn/voice.aac"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!slot.lock().await.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn scl_prefetch_wait_ready_failed_va_timeout() {
+        // Pending -> Failed: trả None nhanh, không chờ hết timeout.
+        let slot: SclPrefetchSlot = Arc::new(Mutex::new(HashMap::new()));
+        let key = scl_prefetch_key("g1", "123", None).unwrap();
+        slot.lock().await.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Pending,
+                fetched_at: Instant::now(),
+            },
+        );
+        let slot_c = Arc::clone(&slot);
+        let key_c = key.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            slot_c.lock().await.insert(
+                key_c,
+                SclPrefetchEntry {
+                    state: SclPrefetchState::Failed,
+                    fetched_at: Instant::now(),
+                },
+            );
+        });
+        let started = Instant::now();
+        assert_eq!(
+            Router::scl_prefetch_wait_ready(&slot, "g1", "123", None, Duration::from_secs(5))
+                .await,
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Pending mãi: hết timeout mới trả None.
+        let slot2: SclPrefetchSlot = Arc::new(Mutex::new(HashMap::new()));
+        let key2 = scl_prefetch_key("g1", "123", None).unwrap();
+        slot2.lock().await.insert(
+            key2,
+            SclPrefetchEntry {
+                state: SclPrefetchState::Pending,
+                fetched_at: Instant::now(),
+            },
+        );
+        let started = Instant::now();
+        assert_eq!(
+            Router::scl_prefetch_wait_ready(
+                &slot2,
+                "g1",
+                "123",
+                None,
+                Duration::from_millis(300)
+            )
+            .await,
+            None
+        );
+        assert!(started.elapsed() >= Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn scl_prefetch_wait_ready_khong_pending_tra_ngay() {
+        let slot: SclPrefetchSlot = Arc::new(Mutex::new(HashMap::new()));
+        // Không có entry → None ngay, không chờ.
+        let started = Instant::now();
+        assert_eq!(
+            Router::scl_prefetch_wait_ready(&slot, "g1", "123", None, Duration::from_secs(5))
+                .await,
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Failed sẵn → None ngay.
+        let key = scl_prefetch_key("g1", "123", None).unwrap();
+        slot.lock().await.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Failed,
+                fetched_at: Instant::now(),
+            },
+        );
+        let started = Instant::now();
+        assert_eq!(
+            Router::scl_prefetch_wait_ready(&slot, "g1", "123", None, Duration::from_secs(5))
+                .await,
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Ready sẵn (prefetch vừa xong trước khi wait chạy) → hit ngay.
+        slot.lock().await.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Ready("https://cdn/voice.aac".to_string()),
+                fetched_at: Instant::now(),
+            },
+        );
+        assert_eq!(
+            Router::scl_prefetch_wait_ready(&slot, "g1", "123", None, Duration::from_secs(5))
+                .await
+                .as_deref(),
+            Some("https://cdn/voice.aac")
+        );
+        assert!(!slot.lock().await.contains_key(&key));
+    }
+
+    #[test]
+    fn scl_voiceurl_cache_store_lookup_het_han() {
+        let root = std::env::temp_dir().join(format!(
+            "router-scl-vc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = media::cache::MediaCache::with_config(
+            root.clone(),
+            Duration::from_secs(3600),
+            1024 * 1024,
+        );
+        // Key theo bài/quality, KHÔNG theo nhóm (URL CDN dùng được
+        // mọi nhóm); id rỗng thì không có key.
+        assert_eq!(
+            scl_voiceurl_cache_key("123", None).as_deref(),
+            Some("scl-voiceurl:123:128")
+        );
+        assert_eq!(
+            scl_voiceurl_cache_key("123", Some(320)).as_deref(),
+            Some("scl-voiceurl:123:320")
+        );
+        assert_eq!(scl_voiceurl_cache_key("", None), None);
+        assert_eq!(scl_voiceurl_cache_key("  ", Some(320)), None);
+        // Chưa store thì trượt.
+        assert_eq!(scl_voiceurl_cache_lookup(&cache, "123", None), None);
+        // Store rồi lookup trúng; khác bài/quality thì trượt.
+        scl_voiceurl_cache_store(&cache, "123", None, "https://cdn/voice.aac");
+        assert_eq!(
+            scl_voiceurl_cache_lookup(&cache, "123", None).as_deref(),
+            Some("https://cdn/voice.aac")
+        );
+        assert_eq!(scl_voiceurl_cache_lookup(&cache, "124", None), None);
+        assert_eq!(
+            scl_voiceurl_cache_lookup(&cache, "123", Some(320)),
+            None
+        );
+        // Giá trị hết hạn (expiry quá khứ) / sai định dạng thì trượt.
+        let key = scl_voiceurl_cache_key("999", None).unwrap();
+        cache.store(&key, b"1\nhttps://cdn/cu.aac", "text/plain");
+        assert_eq!(scl_voiceurl_cache_lookup(&cache, "999", None), None);
+        let key2 = scl_voiceurl_cache_key("998", None).unwrap();
+        cache.store(&key2, b"khong-co-xuong-dong", "text/plain");
+        assert_eq!(scl_voiceurl_cache_lookup(&cache, "998", None), None);
+        // URL rỗng thì không store.
+        scl_voiceurl_cache_store(&cache, "997", None, "   ");
+        assert_eq!(scl_voiceurl_cache_lookup(&cache, "997", None), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn scl_test_track(i: i64) -> music::Track {
