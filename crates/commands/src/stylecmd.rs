@@ -52,7 +52,7 @@ pub const DEFAULT_NEXUS_STYLE: u8 = 1;
 
 /// Hướng dẫn ngắn 1 dòng khi gõ sai cú pháp.
 pub const STYLE_USAGE: &str =
-    "Dùng /style để xem mẫu. Bộ card: /style pack classic|nexus. Style NEXUS: /style nexus 1-8|random|next|reset. Menu cũ: /style menu 1-7|random|next|reset. Thông báo: /style tb 1|2.";
+    "Dùng /style để xem mẫu. NEXUS toàn bộ: /style menu nexus (hoặc /style pack nexus). Style NEXUS: /style nexus 1-8|random|next|reset. Classic: /style pack classic hoặc /style menu 1-7. Thông báo: /style tb 1|2.";
 
 /// Lựa chọn style của 1 nhóm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,6 +508,22 @@ pub async fn run_style_in_dir(ctx: &CmdCtx<'_>, dir: &Path) -> CmdReply {
             (
                 next,
                 format!("✅ Đã chọn NEXUS style {picked} · {name} cho nhóm này."),
+            )
+        }
+        Some("menu") if args.get(1).is_some_and(|v| v.eq_ignore_ascii_case("nexus")) => {
+            let next = GroupStyle {
+                nexus_pack: true,
+                ..style
+            };
+            if let Err(e) = write_group_style(&dir, ctx.thread_id, next) {
+                return CmdReply::Text(format!("❌ {e}"));
+            }
+            (
+                next,
+                format!(
+                    "✅ Đã bật JOHNTRAN NEXUS cho toàn bộ card của nhóm này · Style {}.",
+                    next.nexus_style
+                ),
             )
         }
         Some("menu") => {

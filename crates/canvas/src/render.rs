@@ -1734,7 +1734,10 @@ pub fn render_media_gif(spec: &Value, gif_path: &std::path::Path) -> Result<Vec<
     if let Some(obj) = base_spec.as_object_mut() {
         obj.remove("imagePath");
     }
-    let base = render_media_card(&base_spec);
+    let mut base = render_media_card(&base_spec);
+    if spec.get("cardPack").and_then(|v| v.as_str()) == Some("nexus") {
+        apply_nexus_frame(&mut base, crate::menu_style::nexus_style_id(spec));
+    }
 
     // Lấy mẫu đều khi GIF dài hơn cap.
     let idxs: Vec<usize> = if frames.len() <= MAX_GIF_FRAMES {
