@@ -28,10 +28,10 @@ use crate::theme::{
     stroke_round_rect,
 };
 
-/// Kích thước thẻ picker (1280 rộng; cao 1566 để đủ chỗ cho thumbnail
-/// thật 7 mẫu menu (3 hàng) + 2 mẫu tb — ô xem trước cao hơn bản placeholder cũ).
+/// Kích thước thẻ picker (1280 rộng; cao 2048 để hiển thị rõ thumbnail
+/// thật của 7 mẫu menu (3 hàng) + 2 mẫu thông báo).
 pub const PICKER_WIDTH: u32 = 1280;
-pub const PICKER_HEIGHT: u32 = 1566;
+pub const PICKER_HEIGHT: u32 = 2048;
 
 /// Tên + mô tả ngắn của 1 mẫu menu (dùng chung cho thẻ picker và text
 /// fallback khi render lỗi). `None` = số mẫu không hợp lệ.
@@ -46,16 +46,6 @@ pub fn menu_style_meta(id: u8) -> Option<(&'static str, &'static str)> {
         7 => ("Aurora Flat", "Nền phẳng · chữ cố định"),
         _ => return None,
     })
-}
-
-/// Tên + mô tả ngắn của 1 style NEXUS.
-pub fn nexus_style_meta(id: u8) -> Option<(&'static str, &'static str)> {
-    crate::menu_style::nexus_style_meta(id)
-}
-
-/// Clamp style NEXUS 1..=8.
-pub fn clamp_nexus_style(v: u8) -> u8 {
-    crate::menu_style::clamp_nexus_style(v)
 }
 
 /// Tên + mô tả ngắn của 1 mẫu tb./// Tên + mô tả ngắn của 1 mẫu tb.
@@ -228,7 +218,7 @@ fn draw_menu_tile(
     let mut pal = aurora_palette();
     let _tc = pal.randomize_text(render_seed());
     let w = 384.0;
-    let h = 260.0;
+    let h = 330.0;
     fill_round_rect(pm, x, y, w, h, 16.0, hex("#0d2036", 0.92));
     if selected {
         stroke_round_rect(pm, x, y, w, h, 16.0, pal.accent, 3.0);
@@ -237,7 +227,7 @@ fn draw_menu_tile(
     }
     // Thumbnail thật: render live mẫu menu này (750x527) rồi fit vào ô.
     let thumb = pixmap_to_rgba_image(&menu_pixmap(&menu_thumb_spec(id)));
-    draw_thumb(pm, &thumb, x + 12.0, y + 12.0, w - 24.0, 170.0);
+    draw_thumb(pm, &thumb, x + 12.0, y + 12.0, w - 24.0, 232.0);
     if selected {
         draw_selected_badge(pm, fonts, x, y, w);
     }
@@ -248,7 +238,7 @@ fn draw_menu_tile(
         "JT-Bold",
         &format!("{id} · {name}"),
         x + 16.0,
-        y + 212.0,
+        y + 272.0,
         21.0,
         pal.ink,
         "left",
@@ -260,7 +250,7 @@ fn draw_menu_tile(
         "JT-Regular",
         desc,
         x + 16.0,
-        y + 238.0,
+        y + 300.0,
         15.0,
         pal.mute,
         "left",
@@ -273,7 +263,7 @@ fn draw_tb_tile(pm: &mut Pixmap, fonts: &Fonts, id: u8, x: f32, y: f32, selected
     let mut pal = aurora_palette();
     let _tc = pal.randomize_text(render_seed());
     let w = 592.0;
-    let h = 172.0;
+    let h = 270.0;
     fill_round_rect(pm, x, y, w, h, 16.0, hex("#0d2036", 0.92));
     if selected {
         stroke_round_rect(pm, x, y, w, h, 16.0, pal.accent, 3.0);
@@ -282,7 +272,7 @@ fn draw_tb_tile(pm: &mut Pixmap, fonts: &Fonts, id: u8, x: f32, y: f32, selected
     }
     // Thumbnail thật: render live mẫu tb này rồi fit vào ô.
     let thumb = pixmap_to_rgba_image(&tb_pixmap(&tb_thumb_spec(id)));
-    draw_thumb(pm, &thumb, x + 12.0, y + 12.0, w - 24.0, 108.0);
+    draw_thumb(pm, &thumb, x + 12.0, y + 12.0, w - 24.0, 190.0);
     if selected {
         draw_selected_badge(pm, fonts, x, y, w);
     }
@@ -293,7 +283,7 @@ fn draw_tb_tile(pm: &mut Pixmap, fonts: &Fonts, id: u8, x: f32, y: f32, selected
         "JT-Bold",
         &format!("{id} · {name}"),
         x + 16.0,
-        y + 145.0,
+        y + 232.0,
         20.0,
         pal.ink,
         "left",
@@ -304,7 +294,7 @@ fn draw_tb_tile(pm: &mut Pixmap, fonts: &Fonts, id: u8, x: f32, y: f32, selected
         "JT-Regular",
         desc,
         x + 16.0,
-        y + 165.0,
+        y + 258.0,
         14.0,
         pal.mute,
         "left",
@@ -314,42 +304,6 @@ fn draw_tb_tile(pm: &mut Pixmap, fonts: &Fonts, id: u8, x: f32, y: f32, selected
 /// Vẽ thẻ picker /style từ spec JSON:
 /// `{ "type": "style-picker", "menuStyle": 1-7, "tbStyle": 1-2,
 ///    "notice": "..." }` — số ngoài khoảng → về mặc định (1 / 2).
-/// Vẽ một ô style NEXUS (màu accent, preview shell và trạng thái được chọn).
-fn draw_nexus_tile(
-    pm: &mut Pixmap,
-    fonts: &Fonts,
-    id: u8,
-    x: f32,
-    y: f32,
-    selected: bool,
-) {
-    let (name, desc) = nexus_style_meta(id).unwrap_or(("?", "?"));
-    let accent = hex(crate::menu_style::nexus_style_accent_hex(id), 1.0);
-    let w = 592.0;
-    let h = 54.0;
-    fill_round_rect(pm, x, y, w, h, 14.0, hex("#0d2036", 0.96));
-    stroke_round_rect(
-        pm,
-        x,
-        y,
-        w,
-        h,
-        14.0,
-        if selected { accent } else { hex("#29445f", 1.0) },
-        if selected { 2.5 } else { 1.0 },
-    );
-    fill_round_rect(pm, x + 12.0, y + 9.0, 4.0, h - 18.0, 2.0, accent);
-    fill_round_rect(pm, x + 26.0, y + 9.0, 120.0, 12.0, 6.0, hex("#172c43", 1.0));
-    fill_round_rect(pm, x + 26.0, y + 27.0, 190.0, 9.0, 4.5, hex("#172c43", 0.9));
-    fill_round_rect(pm, x + 26.0, y + 41.0, 78.0, 7.0, 3.5, accent);
-    draw_text(pm, fonts, "JT-Bold", &format!("{id:02} · {name}"), x + 245.0, y + 25.0, 16.0, hex("#f4f8ff", 1.0), "left");
-    draw_text_max(pm, fonts, "JT-Regular", desc, x + 245.0, y + 43.0, 11.0, hex("#a9bfd8", 1.0), "left", Some(230.0));
-    if selected {
-        fill_round_rect(pm, x + w - 88.0, y + 5.0, 76.0, 17.0, 8.5, accent);
-        draw_text(pm, fonts, "JT-Bold", "DANG DUNG", x + w - 50.0, y + 17.0, 8.5, hex("#061321", 1.0), "center");
-    }
-}
-
 pub fn render_style_picker(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
@@ -361,8 +315,6 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
 
     let menu_style = clamp_menu_style(spec_u8(spec, "menuStyle", 1));
     let tb_style = clamp_tb_style(spec_u8(spec, "tbStyle", 2));
-    let nexus_style = clamp_nexus_style(spec_u8(spec, "nexusStyle", 1));
-    let nexus_pack = spec_str(spec, "cardPack").eq_ignore_ascii_case("nexus");
     let notice = spec_str(spec, "notice");
 
     // Header.
@@ -381,7 +333,7 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         &mut pm,
         &fonts,
         "JT-Regular",
-        "Bộ Classic giữ nguyên · NEXUS có 8 style · theme nền chọn độc lập",
+        "7 mẫu menu · 2 mẫu thông báo · theme nền chọn độc lập",
         40.0,
         100.0,
         19.0,
@@ -420,7 +372,7 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
             &fonts,
             id,
             40.0 + col * (384.0 + 24.0),
-            164.0 + row * (260.0 + 16.0),
+            170.0 + row * (330.0 + 20.0),
             id == menu_style,
         );
     }
@@ -433,7 +385,7 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         "JT-Bold",
         "THÔNG BÁO — 2 MẪU",
         40.0,
-        996.0,
+        1230.0,
         22.0,
         pal.accent,
         "left",
@@ -444,7 +396,7 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         "JT-Regular",
         "/style tb [1 | 2]",
         1240.0,
-        996.0,
+        1230.0,
         17.0,
         pal.mute,
         "right",
@@ -455,50 +407,14 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
             &fonts,
             id,
             40.0 + i as f32 * (592.0 + 16.0),
-            1015.0,
+            1250.0,
             id == tb_style,
-        );
-    }
-
-    // NEXUS: tám preset mới, tách biệt hoàn toàn khỏi 7 mẫu menu Classic.
-    draw_text(
-        &mut pm,
-        &fonts,
-        "JT-Bold",
-        "JOHNTRAN NEXUS — 8 STYLE",
-        40.0,
-        1206.0,
-        22.0,
-        hex("#62dcff", 1.0),
-        "left",
-    );
-    draw_text(
-        &mut pm,
-        &fonts,
-        "JT-Regular",
-        "/style pack nexus  ·  /style nexus [1-8 | random | next | reset]",
-        1240.0,
-        1206.0,
-        15.0,
-        pal.mute,
-        "right",
-    );
-    for id in 1u8..=8 {
-        let col = ((id - 1) % 2) as f32;
-        let row = ((id - 1) / 2) as f32;
-        draw_nexus_tile(
-            &mut pm,
-            &fonts,
-            id,
-            40.0 + col * 608.0,
-            1224.0 + row * 58.0,
-            nexus_pack && id == nexus_style,
         );
     }
 
     // Footer: notice (sau khi đổi xong) hoặc hướng dẫn ngắn.
     let footer = if notice.is_empty() {
-        "Bộ Classic: /style pack classic · Bộ mới: /style pack nexus · /theme đổi nền riêng.".to_string()
+        "Chọn mẫu menu và thông báo · /theme đổi nền riêng.".to_string()
     } else {
         notice.to_string()
     };
@@ -508,7 +424,7 @@ pub fn render_style_picker(spec: &Value) -> Pixmap {
         "JT-Bold",
         &footer,
         640.0,
-        1546.0,
+        2032.0,
         18.0,
         if notice.is_empty() { pal.mute } else { pal.green },
         "center",
@@ -529,7 +445,7 @@ pub fn render_style_picker_png(spec: &Value) -> Result<Vec<u8>, String> {
 }
 
 /// Vẽ thẻ picker rồi encode JPEG q88 — đường gọi từ lệnh /style
-/// (perf3 2026-11-30: picker 1280x1566 JPEG tổng encode+upload thắng
+/// (perf3 2026-11-30: picker 1280x2048 JPEG tổng encode+upload thắng
 /// PNG Best ở cả 2 mức upload đã đo — 1886ms vs 4952ms @4.7ms/KB,
 /// 4890ms vs 9752ms @13.3ms/KB; cùng q88 như mọi thẻ JPEG khác).
 pub fn render_style_picker_jpeg(spec: &Value) -> Result<Vec<u8>, String> {
