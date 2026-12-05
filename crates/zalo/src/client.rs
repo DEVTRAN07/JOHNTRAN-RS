@@ -82,7 +82,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -1244,6 +1244,133 @@ fn is_photo_original_candidate(path: &Path) -> bool {
     matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp")
 }
 
+/// File video có gửi được dạng tin nhắn VIDEO inline (`send_video`,
+/// msgType 5) không: đúng tập đuôi mà upstream coi là video
+/// (`classify_extension` trong `upload_attachment.rs` của Zalo-RS pin
+/// bac9cc71: mp4/mov/webm → FileKind::Video). mkv/avi upstream xếp
+/// file thường nên giữ đường file đính kèm như cũ.
+pub fn is_video_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "mp4" | "mov" | "webm")
+}
+
+/// Đường dẫn binary ffmpeg — tôn trọng `FFMPEG_PATH` như
+/// `commands::media` / `music::soundcloud` (máy user có thể đặt
+/// ffmpeg-static / brew ffmpeg ngoài PATH).
+fn ffmpeg_bin() -> String {
+    std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_string())
+}
+
+/// Đường dẫn binary ffprobe — tôn trọng `FFPROBE_PATH`, mặc định
+/// "ffprobe" (đi kèm ffmpeg của Homebrew).
+fn ffprobe_bin() -> String {
+    std::env::var("FFPROBE_PATH").unwrap_or_else(|_| "ffprobe".to_string())
+}
+
+/// Parse JSON `ffprobe -show_format -show_streams` thành
+/// (duration giây, width, height) của stream video đầu tiên.
+/// Hàm thuần để test được. Parse lỗi / thiếu field → 0.
+fn parse_ffprobe_json(text: &str) -> (i64, i64, i64) {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return (0, 0, 0);
+    };
+    let mut width = 0i64;
+    let mut height = 0i64;
+    if let Some(streams) = v.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            if s.get("codec_type").and_then(|c| c.as_str()) == Some("video") {
+                width = s.get("width").and_then(|x| x.as_i64()).unwrap_or(0);
+                height = s.get("height").and_then(|x| x.as_i64()).unwrap_or(0);
+                break;
+            }
+        }
+    }
+    let duration = v
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| d.as_str())
+        .and_then(|d| d.parse::<f64>().ok())
+        .map(|d| d as i64)
+        .unwrap_or(0);
+    (duration, width, height)
+}
+
+/// Đo (duration, width, height) của 1 file video bằng ffprobe.
+/// Best-effort, timeout 10s: thiếu binary / lỗi / timeout → (0, 0, 0),
+/// caller dùng mặc định 1280x720 của upstream.
+async fn probe_video_file(file: &str) -> (i64, i64, i64) {
+    let path = file.to_string();
+    let probe = ffprobe_bin();
+    let run = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(probe)
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                "-select_streams",
+                "v:0",
+                &path,
+            ])
+            .output()
+    });
+    match tokio::time::timeout(Duration::from_secs(10), run).await {
+        Ok(Ok(Ok(out))) if out.status.success() => {
+            parse_ffprobe_json(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => (0, 0, 0),
+    }
+}
+
+/// Cắt 1 frame thumbnail (jpg 640px) từ file video bằng ffmpeg
+/// (giây thứ 1). Best-effort, timeout 20s: thiếu binary / lỗi /
+/// timeout → Err, caller fallback đường file đính kèm như cũ.
+async fn extract_video_thumb(file: &str) -> Result<PathBuf, String> {
+    let input = file.to_string();
+    let out = std::env::temp_dir().join(format!(
+        "jt-thumb-{}-{}.jpg",
+        std::process::id(),
+        now_ms()
+    ));
+    let out_arg = out.clone();
+    let ff = ffmpeg_bin();
+    let run = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(ff)
+            .args([
+                "-y",
+                "-ss",
+                "1",
+                "-i",
+                &input,
+                "-vframes",
+                "1",
+                "-vf",
+                "scale=640:-2",
+                &out_arg.to_string_lossy(),
+            ])
+            .output()
+    });
+    let done = tokio::time::timeout(Duration::from_secs(20), run).await;
+    let ok = matches!(&done, Ok(Ok(Ok(o))) if o.status.success());
+    if !ok {
+        let _ = std::fs::remove_file(&out);
+        return Err("ffmpeg cắt thumbnail lỗi/timeout".to_string());
+    }
+    match std::fs::metadata(&out) {
+        Ok(md) if md.len() > 0 => Ok(out),
+        _ => {
+            let _ = std::fs::remove_file(&out);
+            Err("ffmpeg cắt thumbnail ra file rỗng".to_string())
+        }
+    }
+}
+
 /// Dựng JSON params cho `photo_original/send` với chất lượng GỐC —
 /// y hệt nhánh Image của upstream `send_uploaded_attachments`
 /// (Zalo-RS pin bac9cc71) NGOẠI TRỪ 2 field chất lượng, lấy đúng
@@ -1735,6 +1862,25 @@ impl ZaloBot {
         is_group: bool,
         group_name: Option<&str>,
     ) -> Result<(i64, i64), String> {
+        self.send_media_file_track_thumb(
+            thread_id, file, caption, None, mentions, is_group, group_name,
+        )
+        .await
+    }
+
+    /// Như `send_media_file_track` nhưng cho phép caller đưa thumbnail
+    /// URL sẵn có (vd thumbnail trích từ trang của autodown) để đường
+    /// video dùng luôn, khỏi cắt frame bằng ffmpeg.
+    pub async fn send_media_file_track_thumb(
+        &self,
+        thread_id: &str,
+        file: &str,
+        caption: &str,
+        thumbnail_url: Option<&str>,
+        mentions: &[SendMention],
+        is_group: bool,
+        group_name: Option<&str>,
+    ) -> Result<(i64, i64), String> {
         // Ảnh tĩnh mang được caption → đường ORIGINAL mới; GIF /
         // video / audio / đuôi lạ giữ nguyên đường upstream cũ.
         if is_photo_original_candidate(Path::new(file)) {
@@ -1744,6 +1890,38 @@ impl ZaloBot {
                 )
                 .await;
         }
+        // Video (mp4/mov/webm) → tin nhắn VIDEO inline (`send_video`,
+        // msgType 5) thay vì file đính kèm `.mp4` (live 2026-12-05:
+        // autodown/vdgirl đến dạng file). Chỉ khi không có mention
+        // thật cần giữ (video message không mang mention_info — có
+        // mention thì giữ đường file để không mất tag người gọi).
+        // Lỗi đường video → fallback file đính kèm như cũ, không mất tin.
+        if is_video_file(Path::new(file)) && mentions.is_empty() {
+            match self
+                .send_video_file(thread_id, file, caption, thumbnail_url, is_group)
+                .await
+            {
+                Ok(ids) => return Ok(ids),
+                Err(e) => println!(
+                    "[send-video] gui video that bai ({e}), fallback gui file dinh kem"
+                ),
+            }
+        }
+        self.send_media_file_inner(thread_id, file, caption, mentions, is_group, group_name)
+            .await
+    }
+
+    /// Thân cũ của `send_media_file_track`: gửi file đính kèm qua
+    /// upstream `send_message_options` (retry lỗi 112, log [send-media]).
+    async fn send_media_file_inner(
+        &self,
+        thread_id: &str,
+        file: &str,
+        caption: &str,
+        mentions: &[SendMention],
+        is_group: bool,
+        group_name: Option<&str>,
+    ) -> Result<(i64, i64), String> {
         // Lỗi 112 (live 2026-12-03, /stk dis): upload 1 chunk duy nhất
         // mà chunk đầu lỗi mạng rồi retry bị server trả Duplicated →
         // upstream chỉ còn response tổng hợp KHÔNG mang URL/id nào,
@@ -2250,6 +2428,121 @@ impl ZaloBot {
             .await
             .map_err(|e| e.to_string())?;
         Ok(resp)
+    }
+
+    /// Gửi 1 file video local (mp4/mov/webm) dạng tin nhắn VIDEO inline
+    /// (msgType 5) thay vì file đính kèm — user báo live 2026-12-05:
+    /// video autodown/vdgirl đến dưới dạng file ".mp4" (tin text tên
+    /// file) vì đường cũ (`send_message_options` + Path) đi
+    /// `asyncfile/msg` (upstream `send_uploaded_attachments` gộp
+    /// Video/File chung 1 shape). Đường này: upload file qua
+    /// `upload_attachment` (upstream xếp mp4/mov/webm là Video, trả
+    /// `file_url` CDN) rồi gọi `send_video` với URL đó + thumbnail +
+    /// duration/width/height đo bằng ffprobe. Thumbnail: URL caller đưa
+    /// (vd thumbnail trích từ trang) nếu có, không thì cắt 1 frame
+    /// bằng ffmpeg rồi upload làm ảnh. Lỗi ở bất kỳ bước nào → Err để
+    /// caller fallback đường file đính kèm như cũ (video vẫn tới tay
+    /// user, chỉ không inline). Trả `(msg_id, 0)`: `send_video`
+    /// upstream không trả cliMsgId (như các đường `_track` khác, echo
+    /// tin tự gửi sẽ bổ sung id thật).
+    pub async fn send_video_file(
+        &self,
+        thread_id: &str,
+        file: &str,
+        caption: &str,
+        thumbnail_url: Option<&str>,
+        is_group: bool,
+    ) -> Result<(i64, i64), String> {
+        let client = self.api.api_client();
+        let uploaded = upload_attachment(
+            client,
+            vec![AttachmentSource::Path(file.to_string())],
+            thread_id,
+            thread_type(is_group),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let video_url = match uploaded.into_iter().next() {
+            Some(UploadAttachmentType::Video(v)) => v.file_url,
+            Some(UploadAttachmentType::File(f)) => f.file_url,
+            _ => String::new(),
+        };
+        if video_url.trim().is_empty() {
+            return Err("Upload video không trả về URL.".to_string());
+        }
+        // Thumbnail: URL caller đưa (thumbnail trích từ trang) → cắt
+        // frame bằng ffmpeg rồi upload làm ảnh → lỗi thì không gửi
+        // video (upstream chặn thumbnailUrl rỗng).
+        let thumb_url = match thumbnail_url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(u) => u.to_string(),
+            None => {
+                let thumb = extract_video_thumb(file).await?;
+                let url = self.upload_image_url(&thumb, thread_id, is_group).await;
+                let _ = std::fs::remove_file(&thumb);
+                url?
+            }
+        };
+        let (duration, width, height) = probe_video_file(file).await;
+        let (width, height) = if width > 0 && height > 0 {
+            (width, height)
+        } else {
+            (1280, 720)
+        };
+        let msg = if caption.trim().is_empty() {
+            None
+        } else {
+            Some(caption)
+        };
+        let resp = self
+            .send_video(
+                &video_url,
+                &thumb_url,
+                msg,
+                duration,
+                width,
+                height,
+                thread_id,
+                is_group,
+            )
+            .await?;
+        let msg_id = resp
+            .msg_id
+            .as_i64()
+            .or_else(|| resp.msg_id.as_str().and_then(|s| s.parse::<i64>().ok()))
+            .unwrap_or(0);
+        Ok((msg_id, 0))
+    }
+
+    /// Upload 1 file ảnh rồi trả URL CDN của nó (dùng làm thumbnail
+    /// video): đúng đường `send_photo_original_once` nhưng chỉ lấy URL,
+    /// không gửi tin. Lỗi trả nguyên văn.
+    async fn upload_image_url(
+        &self,
+        file: &Path,
+        thread_id: &str,
+        is_group: bool,
+    ) -> Result<String, String> {
+        let client = self.api.api_client();
+        let uploaded = upload_attachment(
+            client,
+            vec![AttachmentSource::Path(
+                file.to_string_lossy().to_string(),
+            )],
+            thread_id,
+            thread_type(is_group),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        match uploaded.into_iter().next() {
+            Some(UploadAttachmentType::Image(img)) => {
+                let url = img.original_url();
+                if url.trim().is_empty() {
+                    return Err("Upload thumbnail không trả về URL.".to_string());
+                }
+                Ok(url.to_string())
+            }
+            _ => Err("Upload thumbnail không trả về ảnh.".to_string()),
+        }
     }
 
     /// Gửi link (kèm preview) — cần cho anti-recall khôi phục link
@@ -3187,6 +3480,57 @@ mod tests {
             media_send_kind(Path::new("la.xyz")),
             MediaSendKind::StaticImage
         );
+    }
+
+    #[test]
+    fn is_video_file_chi_mp4_mov_webm() {
+        // Đúng tập upstream coi là Video (upload_attachment.rs):
+        // mp4/mov/webm đi đường video inline; mkv/avi/mp3/jpg giữ
+        // đường cũ (file đính kèm / audio / ORIGINAL).
+        assert!(is_video_file(Path::new("a.mp4")));
+        assert!(is_video_file(Path::new("a.MOV")));
+        assert!(is_video_file(Path::new("a.webm")));
+        assert!(!is_video_file(Path::new("a.mkv")));
+        assert!(!is_video_file(Path::new("a.avi")));
+        assert!(!is_video_file(Path::new("a.mp3")));
+        assert!(!is_video_file(Path::new("a.jpg")));
+        assert!(!is_video_file(Path::new("noext")));
+    }
+
+    #[test]
+    fn parse_ffprobe_json_lay_dung_kich_thuoc_va_thoi_luong() {
+        let json = r#"{
+            "streams": [
+                {"index": 0, "codec_type": "video", "width": 720, "height": 1280},
+                {"index": 1, "codec_type": "audio"}
+            ],
+            "format": {"duration": "26.400000"}
+        }"#;
+        assert_eq!(parse_ffprobe_json(json), (26, 720, 1280));
+        // Thiếu stream video / JSON hỏng → 0, không panic.
+        assert_eq!(
+            parse_ffprobe_json(r#"{"streams": [], "format": {}}"#),
+            (0, 0, 0)
+        );
+        assert_eq!(parse_ffprobe_json("khong phai json"), (0, 0, 0));
+    }
+
+    #[test]
+    fn send_video_options_giu_nguyen_video_thumb_kich_thuoc() {
+        let opts = send_video_options(
+            Some("caption"),
+            "https://cdn/v.mp4",
+            "https://cdn/t.jpg",
+            26,
+            720,
+            1280,
+        );
+        assert_eq!(opts.video_url, "https://cdn/v.mp4");
+        assert_eq!(opts.thumbnail_url, "https://cdn/t.jpg");
+        assert_eq!(opts.duration, Some(26));
+        assert_eq!(opts.width, Some(720));
+        assert_eq!(opts.height, Some(1280));
+        assert_eq!(opts.msg.as_deref(), Some("caption"));
     }
 
     #[test]

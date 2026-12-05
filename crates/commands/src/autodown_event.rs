@@ -503,10 +503,14 @@ pub enum AutodownStep {
     Reply(String),
     /// Gửi media: caption + file đính kèm trong thư mục tạm.
     /// Router gửi xong thì xóa cả `temp_dir`.
+    /// `thumbnail`: URL thumbnail trích từ trang (og:image / yt-dlp
+    /// `thumbnail` / TikTok cover) — đường gửi video dùng làm ảnh
+    /// bìa tin nhắn video; rỗng thì cắt frame bằng ffmpeg.
     SendMedia {
         text: String,
         file: PathBuf,
         temp_dir: PathBuf,
+        thumbnail: String,
     },
 }
 
@@ -1306,7 +1310,14 @@ async fn download_via_ytdlp(
     max_bytes: u64,
 ) -> Result<(Vec<u8>, String), YtdlpError> {
     let template = dir.join("ytdlp.%(ext)s");
-    let format = if is_video { "bv+ba/b" } else { "ba/b" };
+    // Video: cap 720p — đủ nét trong chat, tải + convert nhanh hơn
+    // hẳn best 1080p/4K (live 2026-12-05: tải TikTok 30–48s, phần lớn
+    // là tải/convert trước upload, upload chỉ ~3s). Audio giữ nguyên.
+    let format = if is_video {
+        "bv[height<=720]+ba/b[height<=720]"
+    } else {
+        "ba/b"
+    };
     let max_arg = format!("{}M", (max_bytes / 1_048_576).max(1));
     let fut = tokio::process::Command::new(yt_dlp_path)
         .args([
@@ -1395,9 +1406,12 @@ async fn download_via_ytdlp(
 }
 
 /// Chọn URL media trực tiếp từ `formats` của yt-dlp: ưu tiên format
-/// gộp (video+audio) có độ phân giải cao nhất; nếu không có thì
-/// video-only tốt nhất + audio-only tốt nhất (trả về cặp
-/// `(video_url, audio_url)`).
+/// gộp (video+audio) có độ phân giải cao nhất NHƯNG cap 720p (đủ nét
+/// trong chat, tải nhanh hơn hẳn best 1080p/4K — live 2026-12-05 tải
+/// TikTok 30–48s, phần lớn là tải/convert trước upload); nếu không có
+/// format nào ≤720p thì lấy format thấp nhất có thể (đỡ nặng nhất).
+/// Không có format gộp thì video-only tốt nhất (cùng luật cap) +
+/// audio-only tốt nhất (trả về cặp `(video_url, audio_url)`).
 fn pick_ytdlp_media(formats: &[Value]) -> (String, String) {
     fn codec(v: &Value, key: &str) -> String {
         as_trimmed_str(v.get(key))
@@ -1417,6 +1431,23 @@ fn pick_ytdlp_media(formats: &[Value]) -> (String, String) {
     fn url_of(v: &Value) -> String {
         as_trimmed_str(v.get("url"))
     }
+    /// Format ứng viên có tốt hơn format đang giữ không: dưới cap
+    /// (≤720p) luôn thắng trên cap; trong cùng nhóm thì dưới cap lấy
+    /// cao nhất, trên cap lấy thấp nhất (đỡ nặng), rồi file lớn hơn.
+    const MAX_HEIGHT: i64 = 720;
+    fn better(cur: &Option<&Value>, cand: &Value) -> bool {
+        let Some(c) = cur else {
+            return true;
+        };
+        let (ch, cs) = (height(c), size(c));
+        let (nh, ns) = (height(cand), size(cand));
+        match (ch <= MAX_HEIGHT, nh <= MAX_HEIGHT) {
+            (true, false) => false,
+            (false, true) => true,
+            (true, true) => (nh, ns) > (ch, cs),
+            (false, false) => nh < ch || (nh == ch && ns > cs),
+        }
+    }
     let mut best_combined: Option<&Value> = None;
     let mut best_video: Option<&Value> = None;
     let mut best_audio: Option<&Value> = None;
@@ -1426,21 +1457,16 @@ fn pick_ytdlp_media(formats: &[Value]) -> (String, String) {
         }
         let vc = codec(f, "vcodec");
         let ac = codec(f, "acodec");
-        let key = (height(f), size(f));
-        let better = |cur: &Option<&Value>| match cur {
-            None => true,
-            Some(c) => key > (height(c), size(c)),
-        };
         if has_codec(&vc) && has_codec(&ac) {
-            if better(&best_combined) {
+            if better(&best_combined, f) {
                 best_combined = Some(f);
             }
         } else if has_codec(&vc) {
-            if better(&best_video) {
+            if better(&best_video, f) {
                 best_video = Some(f);
             }
         } else if has_codec(&ac) {
-            if better(&best_audio) {
+            if better(&best_audio, f) {
                 best_audio = Some(f);
             }
         }
@@ -1776,6 +1802,7 @@ async fn download_and_send_inner(
         text: autodown_caption(info, size, &ext),
         file,
         temp_dir: dir.to_path_buf(),
+        thumbnail: info.thumbnail.clone(),
     })
 }
 
@@ -2413,7 +2440,7 @@ mod tests {
             title: "Clip hay".to_string(),
             author: "An".to_string(),
             duration: 10,
-            thumbnail: String::new(),
+            thumbnail: "https://cdn/t.jpg".to_string(),
             video_url: media_url.to_string(),
             audio_url: String::new(),
             page_url: "https://www.tiktok.com/@u/video/1".to_string(),
@@ -2431,10 +2458,16 @@ mod tests {
         .await;
         assert_eq!(out.len(), 1);
         match &out[0] {
-            AutodownStep::SendMedia { text, file, temp_dir } => {
+            AutodownStep::SendMedia {
+                text,
+                file,
+                temp_dir,
+                thumbnail,
+            } => {
                 assert!(text.contains("⬇️ AutoDown [tiktok]"));
                 assert!(text.contains("Clip hay"));
                 assert!(text.contains("👤 An"));
+                assert_eq!(thumbnail, "https://cdn/t.jpg");
                 assert_eq!(std::fs::read(file).unwrap(), b"VIDEO BYTES");
                 assert_eq!(st.active_downloads, 0, "slot đã trả sau vòng lặp");
                 cleanup_temp_dir(temp_dir);
@@ -2554,8 +2587,22 @@ mod tests {
             serde_json::json!({"format_id": "140", "url": "https://cdn.example/audio.m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 800}),
         ];
         let (video, audio) = pick_ytdlp_media(&formats);
-        assert_eq!(video, "https://cdn.example/1080v.mp4");
+        // Cap 720p: lấy video 720p thay vì 1080p như trước.
+        assert_eq!(video, "https://cdn.example/720v.mp4");
         assert_eq!(audio, "https://cdn.example/audio.m4a");
+    }
+
+    #[test]
+    fn ytdlp_pick_format_cap_720_khi_tat_ca_deu_cao_hon() {
+        // Không có format nào ≤720p → lấy format thấp nhất có thể
+        // (1080p thay vì 2160p) cho đỡ nặng.
+        let formats = vec![
+            serde_json::json!({"format_id": "137", "url": "https://cdn.example/1080.mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 1080, "filesize": 9000}),
+            serde_json::json!({"format_id": "138", "url": "https://cdn.example/2160.mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 2160, "filesize": 20000}),
+        ];
+        let (video, audio) = pick_ytdlp_media(&formats);
+        assert_eq!(video, "https://cdn.example/1080.mp4");
+        assert!(audio.is_empty());
     }
 
     #[test]
@@ -2708,7 +2755,12 @@ mod tests {
             .await
             .expect("403 phải fallback yt-dlp, không được lỗi");
         match step {
-            AutodownStep::SendMedia { text, file, temp_dir } => {
+            AutodownStep::SendMedia {
+                text,
+                file,
+                temp_dir,
+                ..
+            } => {
                 assert!(text.contains("AutoDown [tiktok]"), "caption: {text}");
                 assert_eq!(std::fs::read(&file).unwrap(), b"FAKEYTDLPBYTES");
                 assert_eq!(file.extension().and_then(|e| e.to_str()), Some("mp4"));

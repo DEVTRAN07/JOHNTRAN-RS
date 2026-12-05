@@ -4980,11 +4980,23 @@ struct AutodownHandle {
 
 async fn run_autodown(
     handle: &AutodownHandle,
-    bot: &ZaloBot,
+    bot: &Arc<ZaloBot>,
     thread_id: &str,
     text: &str,
     prefix: &str,
+    msg_id: Option<&str>,
+    cli_msg_id: Option<&str>,
 ) {
+    // Reaction 👀 ngay khi link được NHẬN (khớp pattern nền tảng hỗ
+    // trợ) để user biết bot đang tải — trước đây link tải 30–48s mà
+    // không có tín hiệu gì (live 2026-12-05, 2 link TikTok đều không
+    // có reaction). Chỉ react khi link khớp; link không khớp / tin
+    // lệnh thì không react gì. Dùng đúng cơ chế reaction clock có sẵn
+    // (1 reaction/tin, đổi mặt theo trạng thái).
+    let accepted = !commands::autodown_event::plan_supported_urls(text, prefix).is_empty();
+    if accepted {
+        fire_reaction(bot, "👀", msg_id, cli_msg_id, thread_id, true);
+    }
     // Đường concurrent: chỉ khóa state lúc đọc/ghi bảng nhỏ, KHÔNG giữ
     // lock xuyên suốt extract + tải file — trước đây 1 link đang tải
     // là autodown của MỌI nhóm đều đứng chờ (xem
@@ -5000,10 +5012,16 @@ async fn run_autodown(
     let steps =
         autodown_handle_event_concurrent(handle.state.as_ref(), &ctx, text, thread_id, true, true)
             .await;
+    // Kết quả để thả reaction cuối: ✅ khi có media gửi xong, 😢 khi
+    // lỗi (trích xuất/tải/gửi). Link trùng (dedup) → handler không
+    // trả bước nào, giữ nguyên 👀 ("đã thấy").
+    let mut media_ok = false;
+    let mut had_error = false;
     for step in steps {
         match step {
             AutodownStep::Ignore => {}
             AutodownStep::Reply(text) => {
+                had_error = true;
                 if let Err(e) = bot.send_message(thread_id, &text, true).await {
                     println!("[autodown] gửi lỗi: {e}");
                 }
@@ -5012,6 +5030,7 @@ async fn run_autodown(
                 text,
                 file,
                 temp_dir,
+                thumbnail,
             } => {
                 if !text.is_empty() {
                     if let Err(e) = bot.send_message(thread_id, &text, true).await {
@@ -5024,7 +5043,14 @@ async fn run_autodown(
                 // thì báo rõ về nhóm thay vì treo mãi im lặng như trước
                 // (caption đã gửi, media không bao giờ tới).
                 // Định tuyến theo loại file: ảnh tĩnh → ORIGINAL,
-                // GIF động → send_gif, video/audio → media track.
+                // GIF động → send_gif, video/audio → media track
+                // (video mp4/mov/webm đi tin nhắn VIDEO inline, kèm
+                // thumbnail trích từ trang nếu có).
+                let thumb = if thumbnail.trim().is_empty() {
+                    None
+                } else {
+                    Some(thumbnail.as_str())
+                };
                 let send_one = async {
                     match zalo::media_send_kind(&file) {
                         zalo::MediaSendKind::StaticImage => bot
@@ -5036,15 +5062,20 @@ async fn run_autodown(
                             .await
                             .map(|_| ()),
                         zalo::MediaSendKind::Media => bot
-                            .send_media_file_track(thread_id, &path, "", &[], true, None)
+                            .send_media_file_track_thumb(
+                                thread_id, &path, "", thumb, &[], true, None,
+                            )
                             .await
                             .map(|_| ()),
                     }
                 };
                 match tokio::time::timeout(Duration::from_secs(150), send_one).await
                 {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => {
+                        media_ok = true;
+                    }
                     Ok(Err(e)) => {
+                        had_error = true;
                         println!("[autodown] gửi media lỗi: {e}");
                         let _ = tokio::time::timeout(
                             Duration::from_secs(10),
@@ -5057,6 +5088,7 @@ async fn run_autodown(
                         .await;
                     }
                     Err(_) => {
+                        had_error = true;
                         println!("[autodown] gửi media lỗi: quá 150 giây");
                         let _ = tokio::time::timeout(
                             Duration::from_secs(10),
@@ -5072,6 +5104,16 @@ async fn run_autodown(
                 cleanup_temp_dir(&temp_dir);
             }
         }
+    }
+    if accepted {
+        if media_ok && !had_error {
+            fire_reaction(bot, "✅", msg_id, cli_msg_id, thread_id, true);
+        } else if had_error {
+            fire_reaction(bot, "😢", msg_id, cli_msg_id, thread_id, true);
+        }
+        // media_ok && had_error (1 link xong + 1 link lỗi trong cùng
+        // tin) → 😢: đã có media tới tay user nhưng tin lỗi đã giải
+        // thích link còn lại — mặt 😢 báo user biết có link lỗi.
     }
 }
 
@@ -6171,8 +6213,23 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
                                                     format!("{text_trim} {autodown_extra}")
                                                 };
                                                 let prefix2 = gs.prefix.clone();
+                                                // Truyền id tin link để thả
+                                                // reaction 👀/✅/😢 lên đúng
+                                                // tin đó (user 2026-12-05
+                                                // 19:01).
+                                                let mid2 = raw_msg_id.clone();
+                                                let cid2 = cli_msg_id.clone();
                                                 tokio::spawn(async move {
-                                                    run_autodown(&ad2, &bot2, &tid2, &text2, &prefix2).await;
+                                                    run_autodown(
+                                                        &ad2,
+                                                        &bot2,
+                                                        &tid2,
+                                                        &text2,
+                                                        &prefix2,
+                                                        mid2.as_deref(),
+                                                        cid2.as_deref(),
+                                                    )
+                                                    .await;
                                                 });
                                             }
                                             if gs.auto_kick.enabled {

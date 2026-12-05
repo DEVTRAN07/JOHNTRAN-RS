@@ -3511,20 +3511,39 @@ impl Router {
                     .await;
             }
             Reply::Attachment { text, file } => {
-                // Text trước, file ORIGINAL sau (không còn đường HD).
+                // Text trước, file sau. Video (mp4/mov/webm) → tin nhắn
+                // VIDEO inline thay vì file đính kèm .mp4 (live
+                // 2026-12-05: /vdgirl đến dạng file); ảnh tĩnh → file
+                // ORIGINAL như cũ.
                 let _ = bot.send_message(thread_id, &text, is_group).await;
-                let _ = bot
-                    .send_file_original(thread_id, &file.to_string_lossy(), is_group)
-                    .await;
+                let p = file.to_string_lossy();
+                if zalo::is_video_file(&file) {
+                    let _ = bot
+                        .send_media_file_track(thread_id, &p, "", &[], is_group, None)
+                        .await;
+                } else {
+                    let _ = bot
+                        .send_file_original(thread_id, &p, is_group)
+                        .await;
+                }
             }
             Reply::AttachmentWithMentions { text, file, mentions } => {
-                // Text (mention thật) trước, file ORIGINAL sau.
+                // Text (mention thật) trước, file sau. Video → VIDEO
+                // inline (mention đã gửi kèm text, file gửi không
+                // mention); ảnh tĩnh → file ORIGINAL như cũ.
                 let _ = bot
                     .send_message_with_mentions(thread_id, &text, &mentions, is_group)
                     .await;
-                let _ = bot
-                    .send_file_original(thread_id, &file.to_string_lossy(), is_group)
-                    .await;
+                let p = file.to_string_lossy();
+                if zalo::is_video_file(&file) {
+                    let _ = bot
+                        .send_media_file_track(thread_id, &p, "", &[], is_group, None)
+                        .await;
+                } else {
+                    let _ = bot
+                        .send_file_original(thread_id, &p, is_group)
+                        .await;
+                }
             }
             Reply::AttachmentWithFollowupText {
                 text,

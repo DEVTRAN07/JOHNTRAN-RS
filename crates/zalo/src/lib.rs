@@ -10,7 +10,7 @@ pub mod client;
 pub mod login;
 
 pub use client::{
-    expand_group_messages, is_zalo_media_url, media_send_kind, parse_message_event,
+    expand_group_messages, is_video_file, is_zalo_media_url, media_send_kind, parse_message_event,
     parse_recall_event, pick_sticker_original_url, AddUserToGroupResponse, DeleteMessageResponse,
     GetAllGroupsResponse, GetStickerCategoryDetailResponse, MediaSendKind, RecallInfo,
     RemoveUserFromGroupResponse, ScanUrlResponse, SendCardResponse, SendLinkResponse,
