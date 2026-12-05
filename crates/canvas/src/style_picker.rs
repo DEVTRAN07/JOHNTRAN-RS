@@ -350,7 +350,7 @@ fn draw_nexus_tile(
     }
 }
 
-pub fn render_style_picker(spec: &Value) -> Pixmap {pub fn render_style_picker(spec: &Value) -> Pixmap {
+pub fn render_style_picker(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
     let _tc = pal.randomize_text(render_seed());
