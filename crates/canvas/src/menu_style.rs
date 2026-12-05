@@ -18,13 +18,6 @@ use serde_json::Value;
 pub const MENU_STYLE_COUNT: u8 = 7;
 pub const MENU_STYLE_DEFAULT: u8 = 1;
 
-/// Bộ NEXUS độc lập với menu style Classic.
-pub const NEXUS_STYLE_COUNT: u8 = 8;
-pub const NEXUS_STYLE_DEFAULT: u8 = 1;
-const NEXUS_STYLE_ACCENTS: [&str; 8] = [
-    "#62DCFF", "#82B4FF", "#54D6A0", "#BDEBFF",
-    "#F3C46B", "#A78BFA", "#7DD3FC", "#53E0CF",
-];
 /// Id style "Aurora Flat" — nâng cấp tại chỗ từ Aurora (mặc định vẫn là 1).
 pub const MENU_STYLE_FLAT: u8 = 7;
 
@@ -92,59 +85,12 @@ pub fn flat_hairline() -> Rgba {
     Rgba(255, 255, 255, 0.08)
 }
 
-/// Clamp NEXUS style 1..=8; giá trị lỗi quay về mẫu 1.
-pub fn clamp_nexus_style(style: u8) -> u8 {
-    if (1..=NEXUS_STYLE_COUNT).contains(&style) {
-        style
-    } else {
-        NEXUS_STYLE_DEFAULT
-    }
-}
-
-/// Id style NEXUS đọc từ spec JSON; thiếu/sai → mẫu 1.
-pub fn nexus_style_id(spec: &Value) -> u8 {
-    spec.get("nexusStyle")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as u8)
-        .map(clamp_nexus_style)
-        .unwrap_or(NEXUS_STYLE_DEFAULT)
-}
-
-/// Màu accent theo preset NEXUS. Classic tiếp tục dùng cyan cũ.
-pub fn nexus_style_accent_hex(style: u8) -> &'static str {
-    NEXUS_STYLE_ACCENTS[(clamp_nexus_style(style) - 1) as usize]
-}
-
-pub fn nexus_style_accent(spec: &Value) -> Rgba {
-    if spec.get("cardPack").and_then(|v| v.as_str()) == Some("nexus") {
-        Rgba::from_hex(nexus_style_accent_hex(nexus_style_id(spec)), 1.0)
-    } else {
-        Rgba::from_hex(FLAT_ACCENT, 1.0)
-    }
-}
-
-/// Metadata của 8 style NEXUS.
-pub fn nexus_style_meta(style: u8) -> Option<(&'static str, &'static str)> {
-    Some(match style {
-        1 => ("Nexus Minimal", "Tối giản · cyan signature"),
-        2 => ("Glass Grid", "Lưới kính · xanh băng"),
-        3 => ("Cyber HUD", "HUD kỹ thuật · xanh mint"),
-        4 => ("Soft Frost", "Kính lạnh · nền sáng dịu"),
-        5 => ("Editorial", "Biên tập · vàng champagne"),
-        6 => ("Nebula", "Nebula · tím sâu"),
-        7 => ("Nexus Flat", "Phẳng · viền hairline"),
-        8 => ("Aurora", "Aurora · xanh ngọc"),
-        _ => return None,
-    })
-}
-
 /// true khi spec yêu cầu vẽ style "Aurora Flat":/// true khi spec yêu cầu vẽ style "Aurora Flat": `"menuStyle": 7` (cùng
 /// cơ chế chọn mẫu menu của /style) hoặc `"flat": true` (cho các họ card
 /// không mang menuStyle như media /scl, /mybank, /tt hoso). Thiếu cả hai
 /// → false = Aurora cũ (mặc định, giữ nguyên hành vi cũ).
 pub fn flat_enabled(spec: &Value) -> bool {
-    spec.get("cardPack").and_then(|v| v.as_str()) == Some("nexus")
-        || menu_style_id(spec) == MENU_STYLE_FLAT
+    menu_style_id(spec) == MENU_STYLE_FLAT
         || spec
             .get("flat")
             .and_then(|v| v.as_bool())
