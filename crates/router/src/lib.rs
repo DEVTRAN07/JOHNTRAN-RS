@@ -2107,7 +2107,7 @@ impl Router {
                 // /style: nhóm chọn mẫu 7 "Aurora Flat" → thẻ AFK
                 // (media-card) vẽ bản phẳng.
                 let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
-                render_card_or_fallback(&spec, "Không thể tạo thẻ AFK.".to_string()).await
+                render_card_or_fallback(thread_id, &spec, "Không thể tạo thẻ AFK.".to_string()).await
             }
             "ask" => {
                 // /ask — chat với AI (GPT + Gemini đua song song, bên
@@ -2121,7 +2121,7 @@ impl Router {
                 match commands::ask::ask_run(&self.http, &cfg.ai, &args, greeting).await {
                     commands::ask::AskOutcome::Text(t) => Reply::Text(t),
                     commands::ask::AskOutcome::Card { spec, caption } => {
-                        render_card_with_caption(
+                        render_card_with_caption(thread_id, 
                             &spec,
                             caption,
                             "Không thể tạo thẻ hỏi AI.".to_string(),
@@ -2148,7 +2148,7 @@ impl Router {
                 {
                     commands::checkapi::CheckApiOutcome::Text(t) => Reply::Text(t),
                     commands::checkapi::CheckApiOutcome::Card { spec, caption } => {
-                        render_card_with_caption(
+                        render_card_with_caption(thread_id, 
                             &spec,
                             caption,
                             "Không thể tạo thẻ kiểm tra API.".to_string(),
@@ -2193,7 +2193,7 @@ impl Router {
                         }
                     }
                 };
-                render_card_with_caption(
+                render_card_with_caption(thread_id, 
                     &commands::stylecmd::with_flat_for_group(
                         commands::mybank::mybank_spec_for(template),
                         thread_id,
@@ -2297,7 +2297,7 @@ impl Router {
                                 // Tải lại danh sách vào observer đang chạy
                                 // (không cần restart bot) rồi vẽ thẻ xác nhận.
                                 self.reload_anti_badwords().await;
-                                render_card_with_caption(
+                                render_card_with_caption(thread_id, 
                                     &commands::addword::add_word_spec(&raw, total),
                                     commands::addword::ADD_WORD_CAPTION.to_string(),
                                     commands::addword::ADD_WORD_RENDER_FALLBACK.to_string(),
@@ -2320,7 +2320,7 @@ impl Router {
                                 caption,
                                 preview,
                             } => {
-                                let reply = render_card_with_caption(
+                                let reply = render_card_with_caption(thread_id, 
                                     &spec,
                                     caption,
                                     "✅ Đã thêm GIF vào kho autosend.".to_string(),
@@ -4093,7 +4093,7 @@ impl Router {
                     let _ = self.thread_store.set_data(thread_id, &d).await;
                     let spec = commands::newcmds::afk_card_spec(st.as_ref(), "back");
                     let reply =
-                        render_card_or_fallback(&spec, "Bạn đã quay lại.".to_string()).await;
+                        render_card_or_fallback(thread_id, &spec, "Bạn đã quay lại.".to_string()).await;
                     // Đường tin thường không qua lớp gắn tag trung tâm của
                     // listen.rs (chỉ đường lệnh mới có) nên tag ngay đây.
                     let (name_opt, _, _) = self.requester_profile(uid_from).await;
@@ -4108,7 +4108,7 @@ impl Router {
                 {
                     let spec = commands::newcmds::afk_card_spec(Some(st), "notify");
                     let reply =
-                        render_card_or_fallback(&spec, "Admin đang AFK.".to_string()).await;
+                        render_card_or_fallback(thread_id, &spec, "Admin đang AFK.".to_string()).await;
                     let (name_opt, _, _) = self.requester_profile(uid_from).await;
                     return tag_reply_with_sender(
                         reply,
@@ -5645,7 +5645,7 @@ impl Router {
         // Huy hiệu giữa thẻ = chính dấu lệnh (mặc định "AFK" của
         // media-card không hợp ở đây).
         spec["emblem"] = serde_json::json!(prefix);
-        render_card_with_caption(
+        render_card_with_caption(thread_id, 
             &spec,
             format!("Prefix hiện tại là `{prefix}`"),
             format!("Prefix hiện tại là `{prefix}`"),
@@ -5711,7 +5711,7 @@ impl Router {
             &format!("Gõ {new_prefix}menu để xem lệnh · Prefix cũ `{current_prefix}` không còn dùng được"),
         );
         spec["emblem"] = serde_json::json!(new_prefix);
-        render_card_with_caption(
+        render_card_with_caption(thread_id, 
             &spec,
             format!("Đã đổi prefix thành `{new_prefix}` — gõ `{new_prefix}menu` để xem lệnh."),
             format!("Đã đổi prefix thành `{new_prefix}` — gõ `{new_prefix}menu` để xem lệnh."),
@@ -5946,7 +5946,7 @@ impl Router {
             &format!("Gõ {prefix}menu để xem lệnh · Đổi prefix: {prefix}setprefix <ký tự> (admin)"),
         );
         spec["emblem"] = serde_json::json!(prefix);
-        match render_card_with_caption(&spec, guide.clone(), guide.clone()).await {
+        match render_card_with_caption(thread_id, &spec, guide.clone(), guide.clone()).await {
             Reply::Attachment {
                 text: card_text,
                 file: card_file,
@@ -5982,7 +5982,7 @@ impl Router {
             &format!("Gõ {prefix}menu để xem lệnh"),
         );
         spec["emblem"] = serde_json::json!(prefix);
-        render_card_with_caption(&spec, guide.to_string(), guide.to_string()).await
+        render_card_with_caption(thread_id, &spec, guide.to_string(), guide.to_string()).await
     }
 
     /// Chạy 1 lệnh stk — dùng chung cho đường "/stk" (có prefix) và
@@ -6201,7 +6201,7 @@ impl Router {
                 let content = args[1..].join(" ");
                 match commands::getqr::getqr_validate(&content) {
                     Ok(content) => {
-                        render_card_with_caption(
+                        render_card_with_caption(thread_id, 
                             &commands::getqr::getqr_spec(&content),
                             commands::getqr::GETQR_CAPTION.to_string(),
                             commands::getqr::GETQR_RENDER_FALLBACK.to_string(),
@@ -9478,7 +9478,7 @@ async fn send_autosend_gif(
                 }
                 // Thẻ thông báo "Anti-Guard" (sendAntiToggleNotice của JS).
                 let spec = commands::admin::guard_notice_spec(enabled);
-                render_card_or_fallback(
+                render_card_or_fallback(thread_id, 
                     &spec,
                     commands::admin::guard_notice_fallback_text(enabled),
                 ).await
@@ -9507,7 +9507,7 @@ async fn send_autosend_gif(
                     .get_data(thread_id)
                     .await
                     .unwrap_or_default();
-                render_card_or_fallback(
+                render_card_or_fallback(thread_id, 
                     &spec,
                     commands::admin::events_status_text(&data, &cfg.prefix),
                 ).await
@@ -9519,7 +9519,7 @@ async fn send_autosend_gif(
                     .await
                     .unwrap_or_default();
                 let hosts = commands::admin::event_hosts(&data);
-                render_card_or_fallback(
+                render_card_or_fallback(thread_id, 
                     &spec,
                     commands::admin::events_hosts_text(&hosts, &cfg.prefix),
                 ).await
@@ -9558,7 +9558,7 @@ async fn send_autosend_gif(
                     &entries,
                     &cfg.name_bot,
                 );
-                render_card_or_fallback(
+                render_card_or_fallback(thread_id, 
                     &spec,
                     commands::admin::admin_update_fallback_text(
                         list,
@@ -9576,7 +9576,7 @@ async fn send_autosend_gif(
                     &support_entries,
                     &cfg.name_bot,
                 );
-                render_card_or_fallback(
+                render_card_or_fallback(thread_id, 
                     &spec,
                     commands::admin::admin_list_fallback_text(
                         &admin_entries,
@@ -9606,7 +9606,7 @@ async fn send_autosend_gif(
             }
             AdminStep::RenderAdminHelpCard { bot_name } => {
                 let spec = commands::admin::admin_help_spec(&bot_name);
-                render_card_or_fallback(
+                render_card_or_fallback(thread_id, 
                     &spec,
                     commands::admin::admin_help_fallback_text(&bot_name),
                 ).await
@@ -10018,8 +10018,8 @@ pub fn spawn_detached_self_updater(_repo_dir: &std::path::Path) -> Result<(), St
 /// Vẽ thẻ Canvas từ spec; lỗi ở bất kỳ bước nào thì gửi text dự phòng
 /// (đúng hành vi fallback của JS reply.card). Dùng cho thẻ events,
 /// admin, Anti-Guard. Async: render chạy trên blocking pool.
-async fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> Reply {
-    render_card_with_caption(spec, String::new(), fallback).await
+async fn render_card_or_fallback(thread_id: &str, spec: &serde_json::Value, fallback: String) -> Reply {
+    render_card_with_caption(thread_id, spec, String::new(), fallback).await
 }
 
 /// Render spec Canvas thành file PNG tạm rồi trả Attachment kèm
@@ -10027,10 +10027,12 @@ async fn render_card_or_fallback(spec: &serde_json::Value, fallback: String) -> 
 /// Lỗi render → text fallback (không crash). Dùng cho /ask: caption
 /// là lời chào theo vai trò — listen.rs gắn tag + JOHNTRAN lên đầu.
 async fn render_card_with_caption(
+    thread_id: &str,
     spec: &serde_json::Value,
     caption: String,
     fallback: String,
 ) -> Reply {
+    let spec = commands::stylecmd::with_flat_for_group(spec.clone(), thread_id);
     let file_name = format!(
         "card-{}.jpg",
         SystemTime::now()
@@ -10451,7 +10453,7 @@ async fn media_outcome_to_reply(thread_id: &str, out: commands::media::MediaOutc
         }
         commands::media::MediaOutcome::Card { spec } => {
             let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
-            render_card_or_fallback(&spec, "Không thể tạo thẻ Canvas.".to_string()).await
+            render_card_or_fallback(thread_id, &spec, "Không thể tạo thẻ Canvas.".to_string()).await
         }
         commands::media::MediaOutcome::AnimatedCard { spec, gif_path } => {
             let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);

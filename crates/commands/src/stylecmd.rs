@@ -935,8 +935,8 @@ mod tests {
             read_group_style(&dir, "123"),
             GroupStyle {
                 menu_style: 4,
-                tb_style: 2
-            ..GroupStyle::default()
+                tb_style: 2,
+                ..GroupStyle::default()
         }
         );
 
