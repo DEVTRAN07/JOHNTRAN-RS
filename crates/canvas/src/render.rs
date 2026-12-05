@@ -496,31 +496,6 @@ fn png_bytes_to_jpeg(png: Vec<u8>, quality: u8) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Viền NEXUS dùng chung cho toàn bộ card: accent theo preset + hairline kép.
-fn apply_nexus_frame(pm: &mut Pixmap, style: u8) {
-    let w = pm.width() as f32;
-    let h = pm.height() as f32;
-    if w < 48.0 || h < 48.0 { return; }
-    let accent = Rgba::from_hex(crate::menu_style::nexus_style_accent_hex(style), 0.88);
-    stroke_rounded_rect(pm, s(7.0), s(7.0), w - s(14.0), h - s(14.0), s(16.0), &accent, s(1.8));
-    stroke_rounded_rect(pm, s(12.0), s(12.0), w - s(24.0), h - s(24.0), s(13.0), &Rgba::from_hex("#EAF5FF", 0.10), s(0.8));
-    fill_rounded_rect(pm, s(24.0), s(9.0), s(92.0), s(19.0), s(9.0), &Rgba::from_hex("#071629", 0.96));
-    let fonts = Fonts::load();
-    draw_text_mono(pm, &fonts, &format!("NEXUS / {:02}", crate::menu_style::clamp_nexus_style(style)), s(31.0), s(22.0), s(8.0), true, &Rgba::from_hex(crate::menu_style::nexus_style_accent_hex(style), 1.0));
-    fill_rect(pm, w - s(76.0), s(7.0), s(50.0), s(2.5), accent);
-}
-
-/// Hậu xử lý các renderer trả PNG/JPEG bytes trực tiếp thay vì Pixmap.
-fn finalize_nexus_bytes(spec: &Value, bytes: Vec<u8>, jpeg_quality: Option<u8>) -> Result<Vec<u8>, String> {
-    if spec.get("cardPack").and_then(|v| v.as_str()) != Some("nexus") { return Ok(bytes); }
-    let image = image::load_from_memory(&bytes).map_err(|e| format!("NEXUS frame: không đọc được ảnh: {e}"))?.to_rgba8();
-    let (w, h) = image.dimensions();
-    let size = IntSize::from_wh(w, h).ok_or_else(|| "NEXUS frame: kích thước ảnh không hợp lệ".to_string())?;
-    let mut pm = Pixmap::from_vec(image.into_raw(), size).ok_or_else(|| "NEXUS frame: không tạo được Pixmap".to_string())?;
-    apply_nexus_frame(&mut pm, crate::menu_style::nexus_style_id(spec));
-    match jpeg_quality { Some(q) => encode_jpeg(&pm, q), None => encode_png(&pm) }
-}
-
 fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8>, String> {
     // Mục 6: giới hạn render đồng thời theo số nhân CPU — permit giữ
     // suốt lần vẽ (gồm cả encode JPEG/PNG cuối hàm).
@@ -530,7 +505,7 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         .and_then(|v| v.as_str())
         .unwrap_or("menu")
         .to_string();
-    let mut pm = match kind.as_str() {
+    let pm = match kind.as_str() {
         // Menu: lưới 10 thẻ danh mục (menu.js renderMenuGrid).
         "menu" | "menu_grid" => render_menu_grid(spec),
         // Thẻ folder: 1 danh mục (menu.js renderFolderCard).
@@ -543,7 +518,7 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // tiếp; arm này để canvas-render bin và test vẽ được picker.)
         // perf3: JPEG encode trực tiếp từ Pixmap — khỏi vòng PNG Best
         // -> decode -> JPEG (ra byte-identical với đường cũ, đã verify
-        // 2026-11-30; picker 1280x1566 (7 mẫu): 342ms thay vì 2299+268ms).
+        // 2026-11-30; picker 1280x2048 (7 mẫu): 342ms thay vì 2299+268ms).
         "style-picker" | "style_picker" => {
             return match jpeg_quality {
                 Some(q) => encode_jpeg(&crate::style_picker::render_style_picker(spec), q),
@@ -599,13 +574,18 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // -> decode -> JPEG (ra byte-identical, đã verify 2026-11-30;
         // thẻ 1080x2160: 211ms thay vì 3869+271ms).
         "mybank" => {
-            let t = spec.get("template").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
+            let t = spec
+                .get("template")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as u8;
             let flat = crate::menu_style::flat_enabled(spec);
-            let bytes = match jpeg_quality {
-                Some(q) => encode_jpeg(&crate::mybank::render_mybank_card_pixmap_styled(t, flat)?, q)?,
-                None => crate::mybank::render_mybank_card_template_styled(t, flat)?,
+            return match jpeg_quality {
+                Some(q) => encode_jpeg(
+                    &crate::mybank::render_mybank_card_pixmap_styled(t, flat)?,
+                    q,
+                ),
+                None => crate::mybank::render_mybank_card_template_styled(t, flat),
             };
-            return finalize_nexus_bytes(spec, bytes, jpeg_quality);
         }
         // Thẻ xác nhận /add word — từ cấm vừa thêm + tổng số từ cấm.
         "add-word-result" | "add_word_result" => render_add_word_card(spec),
@@ -615,11 +595,13 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // perf3: JPEG encode trực tiếp từ Pixmap — khỏi vòng PNG Best
         // -> decode -> JPEG (ra byte-identical, đã verify 2026-11-30).
         "get-qr" | "get_qr" => {
-            let bytes = match jpeg_quality {
-                Some(q) => encode_jpeg(&crate::getqr::render_getqr_card_pixmap(spec)?, q.max(92))?,
-                None => crate::getqr::render_getqr_card(spec)?,
+            return match jpeg_quality {
+                Some(q) => encode_jpeg(
+                    &crate::getqr::render_getqr_card_pixmap(spec)?,
+                    q.max(92),
+                ),
+                None => crate::getqr::render_getqr_card(spec),
             };
-            return finalize_nexus_bytes(spec, bytes, jpeg_quality);
         }
         // Khung Discord /stk: bảng mục + chi tiết 1 mục (ảnh mẫu user
         // 2026-11-27 — lưới mục 3 cột, lưới khung 5×4, theme Aurora).
@@ -643,8 +625,10 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // Best 1627ms) và JPEG cuối byte-identical với đường Best cũ.
         "tutien" => {
             let png = crate::tutien::render_tutien_spec(spec)?;
-            let bytes = match jpeg_quality { Some(q) => png_bytes_to_jpeg(png, q.max(92))?, None => png };
-            return finalize_nexus_bytes(spec, bytes, jpeg_quality);
+            return match jpeg_quality {
+                Some(q) => png_bytes_to_jpeg(png, q.max(92)),
+                None => Ok(png),
+            };
         }
         // Shell thống nhất TEMPLATE 1 mẫu (`canvas::unified`):
         // `spec.family` = tên họ (menu, scl-search, ...). Đường vẽ
@@ -652,14 +636,13 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // riêng của chúng (nay cùng shell phẳng qua primitive chung).
         "unified" => {
             let png = crate::unified::render_unified(spec)?;
-            let bytes = match jpeg_quality { Some(q) => png_bytes_to_jpeg(png, q.max(92))?, None => png };
-            return finalize_nexus_bytes(spec, bytes, jpeg_quality);
+            return match jpeg_quality {
+                Some(q) => png_bytes_to_jpeg(png, q.max(92)),
+                None => Ok(png),
+            };
         }
         other => return Err(format!("unknown canvas type: {other}")),
     };
-    if spec.get("cardPack").and_then(|v| v.as_str()) == Some("nexus") {
-        apply_nexus_frame(&mut pm, crate::menu_style::nexus_style_id(spec));
-    }
     match jpeg_quality {
         Some(q) => encode_jpeg(&pm, q),
         None => encode_png(&pm),
@@ -904,8 +887,8 @@ fn render_media_card_flat(spec: &Value) -> Pixmap {
     let subtitle = sanitize_glyphs(get_str(spec, "subtitle").unwrap_or(""));
     let source = sanitize_glyphs(get_str(spec, "source").unwrap_or(""));
     let footer = sanitize_glyphs(get_str(spec, "footer").unwrap_or(""));
-    let accent = crate::menu_style::nexus_style_accent(spec);
-    let accent_hex = crate::menu_style::nexus_style_accent_hex(crate::menu_style::nexus_style_id(spec));
+    let accent = Rgba::from_hex(crate::menu_style::FLAT_ACCENT, 1.0);
+    let accent_hex = crate::menu_style::FLAT_ACCENT;
 
     // Header: icon bot phẳng + tiêu đề; nguồn (badge) canh phải, mono.
     flat_bot_icon(&mut pm, &fonts, pad + s(20.0), s(38.0), s(20.0));
@@ -1735,9 +1718,6 @@ pub fn render_media_gif(spec: &Value, gif_path: &std::path::Path) -> Result<Vec<
         obj.remove("imagePath");
     }
     let mut base = render_media_card(&base_spec);
-    if spec.get("cardPack").and_then(|v| v.as_str()) == Some("nexus") {
-        apply_nexus_frame(&mut base, crate::menu_style::nexus_style_id(spec));
-    }
 
     // Lấy mẫu đều khi GIF dài hơn cap.
     let idxs: Vec<usize> = if frames.len() <= MAX_GIF_FRAMES {
@@ -2082,96 +2062,7 @@ fn hcm_clock() -> String {
 /// Spec: { requesterName, requesterAvatarPath?, botVersion, prefix,
 ///         commands: [{ name, usage: "N lệnh", category: desc, slug }],
 ///         totalCommands }.
-/// NEXUS command center: bố cục riêng, thay hẳn menu Classic khi chọn pack NEXUS.
-fn render_menu_nexus(spec: &Value) -> Pixmap {
-    let fonts = Fonts::load();
-    let w = WIDTH;
-    let (tiles, total) = menu_tiles(spec);
-    let rows = ((tiles.len() + 1) / 2).max(1);
-    let pad = s(24.0);
-    let gap = s(12.0);
-    let card_h = s(82.0);
-    let grid_top = s(188.0);
-    let grid_bottom = grid_top + rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
-    let footer_y = grid_bottom + s(14.0);
-    let h = (footer_y + s(64.0)).ceil() as u32;
-    let mut pm = new_pixmap(w, h);
-    let style_id = crate::menu_style::nexus_style_id(spec);
-    let accent = crate::menu_style::nexus_style_accent(spec);
-    paint_aurora_background_opts(
-        &mut pm, w, h,
-        &BgOptions {
-            veil_alpha: [0.06, 0.09, 0.13],
-            vignette_alpha: 0.12,
-            aurora_strength: match style_id { 3 | 6 | 8 => 0.58, 4 | 7 => 0.20, _ => 0.40 },
-            ..Default::default()
-        },
-    );
-
-    // Hero panel + HUD header.
-    fill_rounded_rect(&mut pm, pad, s(18.0), w as f32 - 2.0 * pad, s(124.0), s(20.0), &Rgba::from_hex("#071629", 0.90));
-    stroke_rounded_rect(&mut pm, pad, s(18.0), w as f32 - 2.0 * pad, s(124.0), s(20.0), &accent.a(0.62), s(1.4));
-    fill_rounded_rect(&mut pm, pad + s(18.0), s(18.0), s(116.0), s(3.0), s(1.5), &accent);
-    draw_text_mono(&mut pm, &fonts, "JOHNTRAN-RS  /  NEXUS INTERFACE", pad + s(20.0), s(48.0), s(9.0), true, &accent);
-    draw_text_shadowed(&mut pm, &fonts, "COMMAND CENTER", pad + s(20.0), s(83.0), s(27.0), true, &Rgba::from_hex("#F4F8FF", 1.0));
-    draw_text(&mut pm, &fonts, "A unified control surface for every bot command", pad + s(20.0), s(108.0), s(10.5), false, &Rgba::from_hex("#AFC2D9", 1.0));
-    let clock = hcm_clock();
-    let cw = measure_text_mono(&fonts, &clock, s(20.0), true);
-    draw_text_mono(&mut pm, &fonts, &clock, w as f32 - pad - s(20.0) - cw, s(61.0), s(20.0), true, &Rgba::from_hex("#F4F8FF", 1.0));
-    draw_text_mono(&mut pm, &fonts, &format!("STYLE {:02} / 08", style_id), w as f32 - pad - s(122.0), s(89.0), s(9.0), true, &accent);
-    fill_circle(&mut pm, w as f32 - pad - s(23.0), s(111.0), s(3.5), &Rgba::from_hex("#3DDC97", 1.0));
-    draw_text_right(&mut pm, &fonts, "SYSTEM ONLINE", w as f32 - pad - s(34.0), s(115.0), s(8.5), true, &Rgba::from_hex("#B7C9DD", 1.0));
-
-    draw_text_mono(&mut pm, &fonts, "COMMAND CATEGORIES", pad + s(2.0), s(169.0), s(10.0), true, &accent);
-    let counts = format!("{} MODULES  /  {} COMMANDS", tiles.len(), total);
-    draw_text_mono_right(&mut pm, &fonts, &counts, w as f32 - pad, s(169.0), s(9.0), false, &Rgba::from_hex("#AFC2D9", 1.0));
-
-    // Lưới 2 cột dạng glass tiles, có số, icon, mô tả và chip số lệnh.
-    let card_w = (w as f32 - 2.0 * pad - gap) / 2.0;
-    for (i, tile) in tiles.iter().enumerate() {
-        let col = i % 2;
-        let row = i / 2;
-        let x = pad + col as f32 * (card_w + gap);
-        let y = grid_top + row as f32 * (card_h + gap);
-        let tile_accent = if style_id == 5 && i % 2 == 1 {
-            Rgba::from_hex("#DFAE70", 1.0)
-        } else if style_id == 6 && i % 2 == 1 {
-            Rgba::from_hex("#62DCFF", 1.0)
-        } else { accent };
-        fill_rounded_rect(&mut pm, x, y, card_w, card_h, s(14.0), &Rgba::from_hex("#0B1C30", 0.92));
-        stroke_rounded_rect(&mut pm, x, y, card_w, card_h, s(14.0), &Rgba::from_hex("#D7ECFF", 0.15), s(1.0));
-        fill_rounded_rect(&mut pm, x, y + s(12.0), s(3.0), card_h - s(24.0), s(1.5), &tile_accent);
-        fill_circle(&mut pm, x + s(26.0), y + card_h / 2.0, s(15.0), &tile_accent.a(0.16));
-        draw_text_centered(&mut pm, &fonts, &format!("{:02}", i + 1), x + s(26.0), y + card_h / 2.0 + s(4.0), s(10.0), true, &tile_accent);
-        draw_category_icon(&mut pm, menu_icon_slug(&tile.slug), x + s(58.0), y + card_h / 2.0, s(18.0));
-        let pill = tile.usage.to_uppercase();
-        let pill_w = (measure_text_mono(&fonts, &pill, s(8.0), true) + s(14.0)).min(s(78.0));
-        let pill_x = x + card_w - pill_w - s(12.0);
-        fill_rounded_rect(&mut pm, pill_x, y + s(12.0), pill_w, s(17.0), s(8.5), &tile_accent.a(0.15));
-        draw_text_mono_centered(&mut pm, &fonts, &pill, pill_x + pill_w / 2.0, y + s(24.0), s(8.0), true, &tile_accent);
-        let title_max = (pill_x - (x + s(77.0)) - s(8.0)).max(s(80.0));
-        draw_text_max(&mut pm, &fonts, &tile.name.to_uppercase(), x + s(78.0), y + s(43.0), title_max, s(12.5), true, &Rgba::from_hex("#F3F7FC", 1.0));
-        draw_text_max(&mut pm, &fonts, &tile.category, x + s(78.0), y + s(62.0), card_w - s(100.0), s(9.0), false, &Rgba::from_hex("#A5B8CE", 1.0));
-        draw_chevron(&mut pm, x + card_w - s(10.0), y + card_h / 2.0, s(5.0), &tile_accent.a(0.9));
-    }
-
-    // Footer identity.
-    fill_rounded_rect(&mut pm, pad, footer_y, w as f32 - 2.0 * pad, s(48.0), s(12.0), &Rgba::from_hex("#071629", 0.94));
-    stroke_rounded_rect(&mut pm, pad, footer_y, w as f32 - 2.0 * pad, s(48.0), s(12.0), &Rgba::from_hex("#D7ECFF", 0.12), s(1.0));
-    let requester = get_str(spec, "requesterName").unwrap_or("Người dùng");
-    draw_avatar_flat(&mut pm, &fonts, pad + s(28.0), footer_y + s(24.0), s(32.0), requester, get_str(spec, "requesterAvatarPath"));
-    draw_text(&mut pm, &fonts, requester, pad + s(54.0), footer_y + s(21.0), s(11.5), true, &Rgba::from_hex("#F4F8FF", 1.0));
-    draw_text_mono(&mut pm, &fonts, &format!("{} MODULES AVAILABLE", tiles.len()), pad + s(54.0), footer_y + s(36.0), s(8.0), false, &Rgba::from_hex("#91A8C1", 1.0));
-    let signature = format!("{}  /  {}  /  NEXUS", get_str(spec, "prefix").unwrap_or("/"), version_display(get_str(spec, "botVersion").unwrap_or("1.0.0")));
-    draw_text_mono_right(&mut pm, &fonts, &signature, w as f32 - pad - s(14.0), footer_y + s(28.0), s(8.0), true, &accent);
-    pm
-}
-
 fn render_menu_grid(spec: &Value) -> Pixmap {
-    // NEXUS dùng bố cục Command Center riêng thay vì chỉ đổi màu accent.
-    if spec.get("cardPack").and_then(|v| v.as_str()) == Some("nexus") {
-        return render_menu_nexus(spec);
-    }
     // TEMPLATE §1/§4: mặc định (không có menuStyle lưu sẵn) vẽ Flat
     // (style 7); nhóm đã chọn mẫu 2–6 qua /style vẫn vẽ theo mẫu đó
     // nhưng trên nền shell phẳng chung (menu_paint_bg).
@@ -2472,7 +2363,7 @@ fn render_menu_flat(spec: &Value) -> Pixmap {
     let text = tc.primary;
     let muted = tc.secondary;
     let ink2 = tc.secondary;
-    let accent = crate::menu_style::nexus_style_accent(spec);
+    let accent = Rgba::from_hex(crate::menu_style::FLAT_ACCENT, 1.0);
 
     // Header: icon bot phẳng + JOHNTRAN-RS / DANH SÁCH TÍNH NĂNG; đồng hồ phải.
     let icon_r = s(22.0);
@@ -12055,8 +11946,8 @@ mod tests {
         let spec_pk = json!({"type": "style-picker", "menuStyle": 3, "tbStyle": 1});
         let direct = dispatch_jpeg(&spec_pk).expect("picker jpeg");
         assert!(is_jpeg(&direct), "picker phai ra JPEG");
-        // Picker cao 1566 (7 mẫu menu = 3 hàng tile) thay vì 1216 (6 mẫu).
-        assert_eq!(png_size(&direct), (1280, 1566));
+        // Picker cao 2048 (7 mẫu menu = 3 hàng tile) thay vì 1216 (6 mẫu).
+        assert_eq!(png_size(&direct), (1280, 2048));
         // tutien: JPEG hợp lệ, kích thước 750x1180 (menu).
         let spec_tt = json!({
             "type": "tutien", "kind": "menu", "title": "PHI THĂNG TIÊN GIỚI",
