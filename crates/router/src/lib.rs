@@ -1535,7 +1535,7 @@ impl Router {
             let (name_opt, avatar_url, avatar_path) =
                 self.requester_profile(uid_from).await;
             let name = name_opt.unwrap_or_else(|| uid_from.to_string());
-            return render_folder_menu(&cmd, uid_from, &name, &avatar_url, &avatar_path, &cfg)
+            return render_folder_menu(thread_id, &cmd, uid_from, &name, &avatar_url, &avatar_path, &cfg)
                 .await
                 .unwrap_or_else(|| {
                     Reply::Text("⚠️ Không có lệnh nào trong thư mục này.".to_string())
@@ -1645,7 +1645,7 @@ impl Router {
                 let name = name_opt.unwrap_or_else(|| uid_from.to_string());
                 if let Some(target) = args.first() {
                     if let Some(reply) = render_folder_menu(
-                        target, uid_from, &name, &avatar_url, &avatar_path, &cfg,
+                        thread_id, target, uid_from, &name, &avatar_url, &avatar_path, &cfg,
                     )
                     .await
                     {
@@ -1884,7 +1884,7 @@ impl Router {
                 // Áp dụng bộ card đã chọn của nhóm trước khi render.
                 let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
                 // Render trên blocking pool (không chặn executor async).
-                match Self::render_jpeg_to_temp(
+                match Self::render_jpeg_to_temp_for_group(
                     format!(
                         "status-{thread_id}-{}.jpg",
                         SystemTime::now()
@@ -1892,7 +1892,7 @@ impl Router {
                             .map(|d| d.as_millis())
                             .unwrap_or(0)
                     ),
-                    spec,
+                    spec, thread_id
                 )
                 .await
                 {
@@ -1914,7 +1914,7 @@ impl Router {
                         self.requester_profile(uid_from).await;
                     let name = name_opt.unwrap_or_else(|| uid_from.to_string());
                     if let Some(reply) = render_folder_menu(
-                        "music", uid_from, &name, &avatar_url, &avatar_path, &cfg,
+                        thread_id, "music", uid_from, &name, &avatar_url, &avatar_path, &cfg,
                     )
                     .await
                     {
@@ -4297,6 +4297,16 @@ impl Router {
     /// Đo thời gian vẽ (xem `note_render_ms`): wall time để có file
     /// thẻ, gồm cả cache hit (≈ 0ms — đúng bản chất "lệnh không phải
     /// trả chi phí vẽ"). Ghi cả khi lỗi (mẫu lỗi vẫn là thời gian thật).
+    /// Render card theo lựa chọn bộ/style của nhóm, trước khi tạo cache key.
+    async fn render_jpeg_to_temp_for_group(
+        file_name: String,
+        spec: serde_json::Value,
+        thread_id: &str,
+    ) -> Result<PathBuf, String> {
+        let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
+        Self::render_jpeg_to_temp(file_name, spec).await
+    }
+
     async fn render_jpeg_to_temp(
         file_name: String,
         spec: serde_json::Value,
@@ -4640,7 +4650,7 @@ impl Router {
     /// Canvas Aurora, render lỗi mới fallback text đứng riêng (dạng
     /// styled text màu ngẫu nhiên, 1 tin). Dùng cho
     /// `/scl` không args và `/scl` chỉ có quality (vd `/scl 320`).
-    async fn render_music_usage_reply(&self, prefix: &str) -> Reply {
+    async fn render_music_usage_reply(&self, thread_id: &str, prefix: &str) -> Reply {
         let spec = serde_json::json!({
             "type": "card",
             "title": "Nhạc • SoundCloud",
@@ -4661,7 +4671,7 @@ impl Router {
             "footer": "JOHNTRAN • MUSIC"
         });
         let fallback = music::command::usage_text("scl", "SoundCloud", prefix);
-        match Self::render_jpeg_to_temp(
+        match Self::render_jpeg_to_temp_for_group(
             format!(
                 "music-usage-{}.jpg",
                 SystemTime::now()
@@ -4669,7 +4679,7 @@ impl Router {
                     .map(|d| d.as_millis())
                     .unwrap_or(0)
             ),
-            spec,
+            spec, thread_id
         )
         .await
         {
@@ -4693,7 +4703,7 @@ impl Router {
         if rest.is_empty() {
             // `/scl`, `/scl 320`, `/scl -q 128`: không có query →
             // thẻ usage Canvas (JS `usage()`), không trả text thuần.
-            return self.render_music_usage_reply(&cfg.prefix).await;
+            return self.render_music_usage_reply(thread_id, &cfg.prefix).await;
         }
 
         // Nếu đã có pending và args là số/next/prev/out thì xử lý như nav.
@@ -6452,9 +6462,9 @@ impl Router {
             "frames": frames_json,
             "newCategories": new_cats_json,
         });
-        let path = match Self::render_jpeg_to_temp(
+        let path = match Self::render_jpeg_to_temp_for_group(
             format!("stk-get-{}.jpg", _now_ms()),
-            spec,
+            spec, thread_id
         )
         .await
         {
@@ -7505,9 +7515,9 @@ impl Router {
             String::new(),
         );
         timer.mark_card();
-        let path = match Self::render_jpeg_to_temp(
+        let path = match Self::render_jpeg_to_temp_for_group(
             format!("{timer_name}-{}.jpg", _now_ms()),
-            spec,
+            spec, thread_id
         )
         .await
         {
@@ -8178,9 +8188,9 @@ impl Router {
         // Thẻ bảng mục là card render — ngưỡng card (2s).
         timer.mark_card();
         let spec = Self::stk_categories_spec();
-        let path = match Self::render_jpeg_to_temp(
+        let path = match Self::render_jpeg_to_temp_for_group(
             format!("stk-cats-{}.jpg", _now_ms()),
-            spec,
+            spec, thread_id
         )
         .await
         {
@@ -8387,9 +8397,9 @@ impl Router {
             "footerLeft": "Ghép khung: stk dis <số> (Ví dụ: stk dis 1)",
             "footerRight": "Xem các mục khác: stk dis",
         });
-        let path = match Self::render_jpeg_to_temp(
+        let path = match Self::render_jpeg_to_temp_for_group(
             format!("stk-muc{category_id}-{ts}.jpg",),
-            spec,
+            spec, thread_id
         )
         .await
         {
@@ -9018,7 +9028,7 @@ async fn send_autosend_gif(
 
     /// Gửi thẻ thông báo sau khi đổi cờ anti (JS sendAntiToggleNotice):
     /// vẽ Canvas "card", lỗi thì gửi text dự phòng.
-    async fn send_anti_notice(&self, notice: &anti::ToggleNotice) -> Reply {
+    async fn send_anti_notice(&self, thread_id: &str, notice: &anti::ToggleNotice) -> Reply {
         // Anti thực thi thật (Plan::enforce): xóa tin vi phạm, cảnh
         // cáo, đủ 3 lần thì kick — chỉ khi nhóm đang BẬT bot và bot có
         // QTV trong nhóm. Không còn "chỉ quan sát" (chế độ quan sát
@@ -9039,7 +9049,7 @@ async fn send_autosend_gif(
             "footer": "JOHNTRAN • GROUP SECURITY"
         });
         // Render trên blocking pool (không chặn executor async).
-        match Self::render_jpeg_to_temp(
+        match Self::render_jpeg_to_temp_for_group(
             format!(
                 "anti-{}.jpg",
                 SystemTime::now()
@@ -9047,7 +9057,7 @@ async fn send_autosend_gif(
                     .map(|d| d.as_millis())
                     .unwrap_or(0)
             ),
-            spec,
+            spec, thread_id
         )
         .await
         {
@@ -9146,7 +9156,7 @@ async fn send_autosend_gif(
                 if let Err(e) = self.save_observation_settings(thread_id, &data).await {
                     return Reply::Text(format!("❌ Không lưu được thiết lập anti: {e}"));
                 }
-                self.send_anti_notice(&notice).await
+                self.send_anti_notice(thread_id, &notice).await
             }
         }
     }
@@ -9220,7 +9230,7 @@ async fn send_autosend_gif(
             "footer": "JOHNTRAN • ANTI-RECALL"
         });
         let fallback = format!("Tin đã thu hồi của {sender}: {shown}");
-        match Self::render_jpeg_to_temp(
+        match Self::render_jpeg_to_temp_for_group(
             format!(
                 "anti-recall-{}.jpg",
                 SystemTime::now()
@@ -9228,7 +9238,7 @@ async fn send_autosend_gif(
                     .map(|d| d.as_millis())
                     .unwrap_or(0)
             ),
-            spec,
+            spec, thread_id
         )
         .await
         {
@@ -9334,7 +9344,7 @@ async fn send_autosend_gif(
                 if let Err(e) = self.save_observation_settings(thread_id, &data).await {
                     return Reply::Text(format!("❌ Không lưu được thiết lập anti: {e}"));
                 }
-                self.send_anti_notice(&notice).await
+                self.send_anti_notice(thread_id, &notice).await
             }
         }
     }
@@ -10085,6 +10095,7 @@ async fn render_card_with_caption_recall(
 /// renderer vẽ ảnh thật khi cần).
 /// Async: render chạy trên blocking pool.
 async fn render_folder_menu(
+    thread_id: &str,
     slug_or_name: &str,
     uid_from: &str,
     requester_name: &str,
@@ -10205,7 +10216,7 @@ async fn render_folder_menu(
         len: tag.encode_utf16().count() as i64,
     }];
 
-    match Router::render_jpeg_to_temp(
+    match Router::render_jpeg_to_temp_for_group(
         format!(
             "folder-{}-{}.jpg",
             found.group.slug,
@@ -10214,7 +10225,7 @@ async fn render_folder_menu(
                 .map(|d| d.as_millis())
                 .unwrap_or(0)
         ),
-        spec,
+        spec, thread_id
     )
     .await
     {
@@ -10325,7 +10336,7 @@ impl Router {
             pos: 0,
             len: tag.encode_utf16().count() as i64,
         }];
-        match Self::render_jpeg_to_temp(
+        match Self::render_jpeg_to_temp_for_group(
             format!(
                 "anti-{}.jpg",
                 SystemTime::now()
@@ -10333,7 +10344,7 @@ impl Router {
                     .map(|d| d.as_millis())
                     .unwrap_or(0)
             ),
-            spec,
+            spec, thread_id
         )
         .await
         {
@@ -14785,7 +14796,7 @@ mod tests {
     #[tokio::test]
     async fn folder_menu_game_renders_card_with_command_list() {
         let cfg = Config::default();
-        let reply = render_folder_menu("game", "u1", "Tester", "", "", &cfg)
+        let reply = render_folder_menu("g1", "game", "u1", "Tester", "", "", &cfg)
             .await
             .expect("game folder must exist");
         match reply {
@@ -14827,7 +14838,7 @@ mod tests {
             "info", "public", "music", "game", "tools", "anti", "manager", "admin", "bot",
             "hidden",
         ] {
-            let reply = render_folder_menu(slug, "admin1", "Admin", "", "", &cfg)
+            let reply = render_folder_menu("g1", slug, "admin1", "Admin", "", "", &cfg)
                 .await
                 .unwrap_or_else(|| panic!("folder {slug} must exist"));
             match reply {
