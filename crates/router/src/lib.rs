@@ -1684,7 +1684,7 @@ impl Router {
             }
             // /prefix — báo dấu lệnh hiện tại của nhóm (thẻ Canvas).
             // Cùng reply với tin nhắn trần chữ `prefix` (không dấu).
-            "prefix" => self.prefix_info_reply(&thread_prefix).await,
+            "prefix" => self.prefix_info_reply(thread_id, &thread_prefix).await,
             // /setprefix <ký tự> — đổi dấu lệnh của NHÓM, chỉ admin
             // bot (role 2 như các công tắc on/off). Prefix lưu theo
             // nhóm trong ThreadData (`prefix`), mặc định `/`.
@@ -4047,7 +4047,7 @@ impl Router {
                 Some(p) => p,
                 None => self.effective_config().await.prefix.clone(),
             };
-            return self.prefix_info_reply(&prefix).await;
+            return self.prefix_info_reply(thread_id, &prefix).await;
         }
         // Chốt bật/tắt bot (JS: nhóm mặc định TẮT): nhóm chưa bật thì tin
         // thường không chạy điều hướng nhạc / nước đi game — im lặng.
@@ -5634,7 +5634,7 @@ impl Router {
     /// phân biệt hoa/thường). KHÁC HẲN reply nhắn-chỉ-prefix (ảnh stk
     /// khung của chủ nhân + hướng dẫn) để 2 trigger phân biệt được:
     /// đây chỉ báo prefix, không kèm ảnh stk, không kèm hướng dẫn dài.
-    async fn prefix_info_reply(&self, prefix: &str) -> Reply {
+    async fn prefix_info_reply(&self, thread_id: &str, prefix: &str) -> Reply {
         let mut spec = commands::newcmds::media_card_spec(
             "PREFIX NHÓM",
             &format!("Prefix hiện tại của nhóm này là `{prefix}`"),
@@ -5869,7 +5869,7 @@ impl Router {
             "Đây là dấu lệnh của nhóm: `{prefix}`\n👉 Gõ `{prefix}menu` để xem toàn bộ lệnh của bot\n👉 Gõ `{prefix}stk dis 1` để ghép khung sticker cho avatar của bạn\n👉 Gõ `prefix` (không cần dấu) để xem lại dấu lệnh này bất cứ lúc nào\n👉 Đổi dấu lệnh: `{prefix}setprefix <ký tự mới>` — chỉ admin bot mới đổi được (vd: `{prefix}setprefix !`)\n💡 Mẹo: gõ `{prefix}menu` rồi chọn nhóm lệnh để xem nhanh từng lệnh"
         );
         let Some(bot) = self.bot.lock().await.clone() else {
-            return self.prefix_guide_card(prefix, &guide).await;
+            return self.prefix_guide_card(thread_id, prefix, &guide).await;
         };
         // Avatar chủ nhân: 4 tầng fallback trong
         // `bot_owner_avatar_bytes` (friend profiles → currentMems nhóm
@@ -5881,7 +5881,7 @@ impl Router {
         if source_bytes.is_empty() {
             // Monogram cũng encode lỗi (cực hiếm) → thẻ hướng dẫn, không
             // im lặng.
-            return self.prefix_guide_card(prefix, &guide).await;
+            return self.prefix_guide_card(thread_id, prefix, &guide).await;
         }
         let Some((decoration_id, frame_bytes)) = self.bare_prefix_frame_bytes().await
         else {
@@ -5973,7 +5973,7 @@ impl Router {
     /// Thẻ hướng dẫn dùng bot (không ảnh stk) — fallback của
     /// `handle_bare_prefix` khi bot chưa login / không lấy được avatar
     /// hay khung: vẫn trả đủ nội dung hướng dẫn, không im lặng.
-    async fn prefix_guide_card(&self, prefix: &str, guide: &str) -> Reply {
+    async fn prefix_guide_card(&self, thread_id: &str, prefix: &str, guide: &str) -> Reply {
         let mut spec = commands::newcmds::media_card_spec(
             "DẤU LỆNH CỦA NHÓM",
             &format!("Prefix hiện tại là `{prefix}`"),
