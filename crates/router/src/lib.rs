@@ -5846,16 +5846,19 @@ impl Router {
     }
 
     /// Tin chỉ có mỗi dấu lệnh hiện tại của nhóm (vd `/`, `!` sau khi
-    /// admin đổi bằng /setprefix — KHÔNG hardcode `/`): trả ẢNH stk
-    /// khung của CHỦ NHÂN bot (avatar tài khoản bot đăng nhập, lấy từ
+    /// admin đổi bằng /setprefix — KHÔNG hardcode `/`): gửi STICKER
+    /// thật khung của CHỦ NHÂN bot (avatar tài khoản bot đăng nhập, lấy từ
     /// session qua `bot.uid`, không hardcode uid) ghép 1 KHUNG NGẪU
     /// NHIÊN (pick id thật qua `stk_random_frame_id()` như /stk random,
     /// đi qua pipeline composite/finish_stk chung
     /// `compose_sticker_with_transform`, tôn trọng random màu của nhóm)
-    /// + HƯỚNG DẪN CHI TIẾT dạng thẻ Canvas (tin 2). GỬI STK RIÊNG
-    /// (user 2026-12-05): tin 1 = ảnh stk KHÔNG kèm text dài (chỉ dòng
-    /// ngắn ghi khung), tin 2 = thẻ hướng dẫn (ảnh + full caption
-    /// trong 1 tin); tag + JOHNTRAN do listen.rs gắn lên cả 2 tin.
+    /// + HƯỚNG DẪN CHI TIẾT dạng thẻ Canvas (tin 2). GỬI STICKER RIÊNG
+    /// (user 2026-12-05 19:19): tin 1 = sticker thật, gửi ngay tại đây
+    /// bằng đúng đường /stk (`upload_sticker_image` →
+    /// `send_custom_sticker_url`) — KHÔNG trả file về listen.rs gửi
+    /// dạng ảnh qua `send_media_file_track` nữa; dòng "🎲 Khung ngẫu
+    /// nhiên #N" chuyển vào caption thẻ hướng dẫn (tin 2, ảnh + full
+    /// caption trong 1 tin); tag + JOHNTRAN do listen.rs gắn lên thẻ.
     /// ROOT CAUSE stk không hiện (user báo 2026-12-05 10:00): avatar
     /// lấy qua `requester_profile(bot_uid)` → `get_user_info` gọi
     /// friend/getprofiles/v2, endpoint này KHÔNG trả chính mình nên
@@ -5874,7 +5877,8 @@ impl Router {
     ) -> Reply {
         // Hướng dẫn CHI TIẾT cho tin 2 (thẻ Canvas): prefix hiện tại,
         // ví dụ gõ lệnh, `prefix` trần để xem lại, /setprefix chỉ admin,
-        // gợi ý /menu. Tag + JOHNTRAN do listen.rs gắn lên cả 2 tin.
+        // gợi ý /menu. Tag + JOHNTRAN do listen.rs gắn lên thẻ (sticker
+        // tin 1 không mang tag/caption).
         let guide = format!(
             "Đây là dấu lệnh của nhóm: `{prefix}`\n👉 Gõ `{prefix}menu` để xem toàn bộ lệnh của bot\n👉 Gõ `{prefix}stk dis 1` để ghép khung sticker cho avatar của bạn\n👉 Gõ `prefix` (không cần dấu) để xem lại dấu lệnh này bất cứ lúc nào\n👉 Đổi dấu lệnh: `{prefix}setprefix <ký tự mới>` — chỉ admin bot mới đổi được (vd: `{prefix}setprefix !`)\n💡 Mẹo: gõ `{prefix}menu` rồi chọn nhóm lệnh để xem nhanh từng lệnh"
         );
@@ -5943,10 +5947,57 @@ impl Router {
             return Reply::Text(format!("❌ Ghi file sticker lỗi: {e}\n{guide}"));
         }
         schedule_cleanup(path.clone());
-        // GỬI STK RIÊNG (user 2026-12-05): tin 1 = ảnh stk, caption chỉ
-        // còn dòng ngắn ghi khung (tag + JOHNTRAN do listen.rs gắn);
-        // tin 2 = thẻ Canvas hướng dẫn chi tiết (ảnh + full caption
-        // trong 1 tin, đúng format card 1 tin nhắn).
+        // GỬI STICKER THẬT (user 2026-12-05 19:19): tin 1 KHÔNG còn
+        // trả file về listen.rs gửi dạng ảnh qua `send_media_file_track`
+        // (đó là lý do prefix trần gửi ra ảnh thay vì sticker) mà gửi
+        // ngay tại đây bằng đúng đường /stk (`finish_stk`):
+        // `upload_sticker_image` → `send_custom_sticker_url`
+        // (288x288, cùng 1 URL cho cả 2 field). Sticker không mang
+        // caption nên dòng "🎲 Khung ngẫu nhiên #N" chuyển vào caption
+        // thẻ hướng dẫn (tin 2); tag + JOHNTRAN do listen.rs gắn lên
+        // thẻ. Upload/gửi lỗi → báo text rõ ràng + hướng dẫn, KHÔNG
+        // fallback lén sang gửi ảnh.
+        let path_str = path.to_string_lossy().to_string();
+        let uploaded = match tokio::time::timeout(
+            Duration::from_secs(30),
+            bot.upload_sticker_image(&path_str, thread_id, is_group),
+        )
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Reply::Text(format!("❌ Upload sticker lỗi: {e}\n{guide}")),
+            Err(_) => return Reply::Text(format!("❌ Upload sticker quá 30 giây.\n{guide}")),
+        };
+        let Some((_pick_field, file_url)) =
+            zalo::client::pick_sticker_original_url_field(&uploaded)
+        else {
+            return Reply::Text(format!(
+                "❌ Server không trả về URL sticker sau khi upload.\n{guide}"
+            ));
+        };
+        let sticker_url = sticker_send_url(&file_url);
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            bot.send_custom_sticker_url(
+                &sticker_url,
+                Some(&sticker_url),
+                thread_id,
+                is_group,
+                None,
+                composited.width as i64,
+                composited.height as i64,
+                0,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Reply::Text(format!("❌ Gửi sticker lỗi: {e}\n{guide}")),
+            Err(_) => return Reply::Text("❌ Gửi sticker quá 30 giây.\n{guide}".to_string()),
+        }
+        // Sticker đã gửi; chỉ còn thẻ Canvas hướng dẫn chi tiết (tin 2)
+        // — caption giữ dòng ghi khung ở đầu, tag + JOHNTRAN do
+        // listen.rs gắn.
         let stk_note = format!("🎲 Khung ngẫu nhiên #{decoration_id}");
         let mut spec = commands::newcmds::media_card_spec(
             "HƯỚNG DẪN DÙNG BOT",
@@ -5956,28 +6007,8 @@ impl Router {
             &format!("Gõ {prefix}menu để xem lệnh · Đổi prefix: {prefix}setprefix <ký tự> (admin)"),
         );
         spec["emblem"] = serde_json::json!(prefix);
-        match render_card_with_caption(thread_id, &spec, guide.clone(), guide.clone()).await {
-            Reply::Attachment {
-                text: card_text,
-                file: card_file,
-            } => Reply::AttachmentWithFollowupAttachment {
-                text: stk_note,
-                file: path,
-                mentions: vec![],
-                followup_text: card_text,
-                followup_file: card_file,
-                followup_mentions: vec![],
-            },
-            // Render thẻ lỗi → tin 2 thành text hướng dẫn (stk vẫn đi).
-            Reply::Text(fallback) => Reply::AttachmentWithFollowupText {
-                text: stk_note,
-                file: path,
-                mentions: vec![],
-                followup: fallback,
-                followup_mentions: vec![],
-            },
-            other => other,
-        }
+        let card_caption = format!("{stk_note}\n{guide}");
+        render_card_with_caption(thread_id, &spec, card_caption, guide.clone()).await
     }
 
     /// Thẻ hướng dẫn dùng bot (không ảnh stk) — fallback của
