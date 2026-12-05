@@ -4747,6 +4747,16 @@ impl Router {
         self.checkin_music(engine).await;
         match searched {
             Ok(tracks) => {
+                // Prefetch voice top 3 trang 1 kick-off NGAY khi search
+                // trả về (user 2026-12-05): chạy NỀN song song với lúc
+                // vẽ card + upload card (3–12s) thay vì chờ card gửi
+                // xong mới bắt đầu — gõ số mà prefetch đã xong thì pick
+                // gửi voice ngay (<1s). Chỉ đường /scl mới prefetch
+                // (/lyric gọi engine.search nội bộ thì không qua đây).
+                // Không chặn đường trả card; không có bot thì thôi.
+                // Dedup trong spawn: Pending/Ready còn hạn không spawn lại.
+                self.spawn_scl_prefetch(thread_id, is_group, &tracks, quality)
+                    .await;
                 // Ghi nhận 1 lần tìm nhạc cho /stats (hàng NHẠC TÌM):
                 // search đã chạy xong (kể cả 0 kết quả — vẫn là 1 lần tìm).
                 commands::metrics::shared_metrics().record_music_search();
@@ -4766,11 +4776,6 @@ impl Router {
                     .insert(Self::music_pending_key(thread_id, uid_from), pending);
                 let reply = self
                     .render_music_grid_reply(thread_id, &query, &tracks, 1, &cfg.prefix)
-                    .await;
-                // Prefetch voice top 3 trang 1 ở NỀN (sau khi có card,
-                // không chặn đường trả card): gõ số mà prefetch đã xong
-                // thì pick gửi voice ngay (<1s). Không có bot thì thôi.
-                self.spawn_scl_prefetch(thread_id, is_group, &tracks, quality)
                     .await;
                 reply
             }
@@ -11066,14 +11071,55 @@ fn scl_prefetch_prune(map: &mut HashMap<String, SclPrefetchEntry>) {
     }
 }
 
+/// Đánh dấu Pending cho top 3 trang 1 và trả danh sách (key, track) cần
+/// spawn task — phần ĐỒNG BỘ của `spawn_scl_prefetch`, tách riêng để test
+/// được mà không cần bot/mạng: gọi xong là slot đã Pending ngay (trước
+/// khi render/upload card), task nền chỉ việc chạy tiếp. Dedup như cũ:
+/// Pending/Ready còn hạn thì không đánh dấu lại (trả rỗng cho bài đó);
+/// Failed hoặc hết hạn thì đánh dấu lại để thử lại. Chỉ top 3, key/TTL/
+/// cap giữ nguyên (prune do caller chạy trước).
+fn scl_prefetch_mark_pending(
+    map: &mut HashMap<String, SclPrefetchEntry>,
+    thread_id: &str,
+    tracks: &[music::Track],
+    quality: Option<i64>,
+) -> Vec<(String, music::Track)> {
+    let mut to_spawn = Vec::new();
+    for track in tracks.iter().take(SCL_PREFETCH_TOP_N) {
+        let Some(key) = scl_prefetch_key(thread_id, &track.id, quality) else {
+            continue;
+        };
+        match map.get(&key) {
+            // Pending/Ready còn hạn: khỏi spawn lại.
+            Some(e)
+                if !matches!(e.state, SclPrefetchState::Failed)
+                    && e.fetched_at.elapsed() < SCL_PREFETCH_TTL =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        map.insert(
+            key.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Pending,
+                fetched_at: Instant::now(),
+            },
+        );
+        to_spawn.push((key, track.clone()));
+    }
+    to_spawn
+}
+
 impl Router {
-    /// Prefetch voice top 3 trang 1 sau khi trả card search (user
-    /// 2026-12-03 15:45): gõ tên bài là voice chờ sẵn, gõ số là gửi
-    /// ngay (<1s). Chạy NỀN, không chặn đường trả card; mỗi bài 1 task
-    /// riêng (resolve → tải → convert → upload voice trước, lấy
-    /// fileUrl rồi cache theo id). Chỉ top 3 để đỡ tốn băng thông/CPU.
-    /// Entry Pending/Ready còn hạn thì không spawn lại; Failed thì
-    /// lần search sau thử lại. Không có bot (chưa login) thì thôi.
+    /// Prefetch voice top 3 trang 1 ngay khi search trả về (user
+    /// 2026-12-05): gõ tên bài là voice chờ sẵn, gõ số là gửi
+    /// ngay (<1s). Chạy NỀN song song với vẽ card + upload card, không
+    /// chặn đường trả card; mỗi bài 1 task riêng (resolve → tải →
+    /// convert → upload voice trước, lấy fileUrl rồi cache theo id).
+    /// Chỉ top 3 để đỡ tốn băng thông/CPU. Entry Pending/Ready còn
+    /// hạn thì không spawn lại; Failed thì lần search sau thử lại.
+    /// Không có bot (chưa login) thì thôi.
     async fn spawn_scl_prefetch(
         &self,
         thread_id: &str,
@@ -11089,33 +11135,18 @@ impl Router {
         let prefetch_slot = Arc::clone(&self.scl_prefetch);
         let mut map = prefetch_slot.lock().await;
         scl_prefetch_prune(&mut map);
-        for track in tracks.iter().take(SCL_PREFETCH_TOP_N) {
-            let Some(key) = scl_prefetch_key(thread_id, &track.id, quality) else {
-                continue;
-            };
-            match map.get(&key) {
-                // Pending/Ready còn hạn: khỏi spawn lại.
-                Some(e)
-                    if !matches!(e.state, SclPrefetchState::Failed)
-                        && e.fetched_at.elapsed() < SCL_PREFETCH_TTL =>
-                {
-                    continue;
-                }
-                _ => {}
-            }
-            map.insert(
-                key.clone(),
-                SclPrefetchEntry {
-                    state: SclPrefetchState::Pending,
-                    fetched_at: Instant::now(),
-                },
-            );
+        // Đánh dấu Pending ĐỒNG BỘ trước khi spawn task (xem
+        // `scl_prefetch_mark_pending`): slot chuyển Pending ngay lúc
+        // search trả về, không chờ task nền nào — card vẽ/upload sau
+        // đó vẫn thấy prefetch đang chạy.
+        let to_spawn = scl_prefetch_mark_pending(&mut map, thread_id, tracks, quality);
+        drop(map);
+        for (key, track_c) in to_spawn {
             let bot_c = Arc::clone(&bot);
             let http_c = http.clone();
             let music_c = Arc::clone(&music_slot);
             let slot_c = Arc::clone(&prefetch_slot);
             let thread_c = thread_id.to_string();
-            let track_c = track.clone();
             tokio::spawn(async move {
                 Self::run_scl_prefetch(
                     bot_c, http_c, music_c, slot_c, thread_c, is_group, track_c, quality,
@@ -13152,6 +13183,72 @@ mod tests {
             )
             .await;
         assert!(router.scl_prefetch.lock().await.is_empty());
+    }
+
+    #[test]
+    fn scl_prefetch_mark_pending_dong_bo_ngay_khi_search_tra_ve() {
+        // Kick-off ĐỒNG BỘ (không cần bot/mạng): gọi mark là slot đã
+        // Pending ngay — đây là điểm `handle_music` gọi ngay khi
+        // `engine.search` trả về, TRƯỚC khi vẽ card + upload card,
+        // nên prefetch chạy song song với card thay vì chờ card xong.
+        let mut map: HashMap<String, SclPrefetchEntry> = HashMap::new();
+        let tracks: Vec<music::Track> =
+            (1..=5).map(scl_test_track).collect();
+        let marked = scl_prefetch_mark_pending(&mut map, "g1", &tracks, None);
+        // Chỉ top 3 trang 1 (track 4, 5 không prefetch).
+        assert_eq!(marked.len(), 3);
+        assert_eq!(map.len(), 3);
+        for (i, (key, track)) in marked.iter().enumerate() {
+            assert_eq!(track.id, format!("t{}", i + 1));
+            assert_eq!(
+                key,
+                &scl_prefetch_key("g1", &track.id, None).unwrap()
+            );
+            assert!(matches!(
+                map.get(key).map(|e| &e.state),
+                Some(SclPrefetchState::Pending)
+            ));
+        }
+        // Gọi lại cùng query: Pending còn hạn → KHÔNG đánh dấu lại
+        // (không double-spawn khi handler chạy 2 lần).
+        let marked2 = scl_prefetch_mark_pending(&mut map, "g1", &tracks, None);
+        assert!(marked2.is_empty());
+        assert_eq!(map.len(), 3);
+        // Failed thì lần search sau thử lại.
+        let key1 = scl_prefetch_key("g1", "t1", None).unwrap();
+        map.insert(
+            key1.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Failed,
+                fetched_at: Instant::now(),
+            },
+        );
+        let marked3 = scl_prefetch_mark_pending(&mut map, "g1", &tracks, None);
+        assert_eq!(marked3.len(), 1);
+        assert_eq!(marked3[0].0, key1);
+        assert!(matches!(
+            map.get(&key1).map(|e| &e.state),
+            Some(SclPrefetchState::Pending)
+        ));
+        // Ready hết TTL thì đánh dấu lại; Ready còn hạn thì không.
+        map.insert(
+            key1.clone(),
+            SclPrefetchEntry {
+                state: SclPrefetchState::Ready("https://cdn/voice.aac".to_string()),
+                fetched_at: Instant::now() - SCL_PREFETCH_TTL - Duration::from_secs(1),
+            },
+        );
+        let marked4 = scl_prefetch_mark_pending(&mut map, "g1", &tracks, None);
+        assert_eq!(marked4.len(), 1);
+        map.insert(
+            key1,
+            SclPrefetchEntry {
+                state: SclPrefetchState::Ready("https://cdn/voice.aac".to_string()),
+                fetched_at: Instant::now(),
+            },
+        );
+        let marked5 = scl_prefetch_mark_pending(&mut map, "g1", &tracks, None);
+        assert!(marked5.is_empty());
     }
 
     fn scl_test_track(i: i64) -> music::Track {
