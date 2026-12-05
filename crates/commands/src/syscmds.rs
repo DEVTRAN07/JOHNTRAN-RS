@@ -690,8 +690,8 @@ pub fn menu_caption(requester_name: &str, role: &str) -> String {
 }
 
 /// Nhét mẫu menu của nhóm vào spec menu — worker canvas (`render.rs`,
-/// `render_menu_grid`) đọc field `"menuStyle"` (1–7, mặc định 1) để chọn
-/// 1 trong 7 mẫu vẽ. Số ngoài khoảng → clamp về 1 (Aurora hiện tại).
+/// `render_menu_grid`) đọc field `"menuStyle"` (1–6, mặc định 1) để chọn
+/// một trong sáu mẫu vẽ. Số ngoài khoảng → clamp về 1 (Aurora hiện tại).
 /// `run_menu` gọi hàm này sau `menu_spec` để chữ ký `menu_spec` (đã chốt
 /// trên main) không đổi.
 pub fn with_menu_style(mut spec: Value, menu_style: u8) -> Value {
@@ -2586,9 +2586,9 @@ mod tests {
         let spec = with_menu_style(spec, 5);
         assert_eq!(spec["menuStyle"], 5);
         assert_eq!(spec["type"], "menu");
-        // Mẫu 7 "Aurora Flat" cũng đi qua đúng đường này.
+        // Mẫu 7 đã bị loại: giá trị ngoài phạm vi quay về Aurora (1).
         let spec = with_menu_style(menu_spec("JOHNTRAN", "", "", "1.0.0", "/", &groups, 0), 7);
-        assert_eq!(spec["menuStyle"], 7);
+        assert_eq!(spec["menuStyle"], 1);
         // Số ngoài khoảng → clamp về 1 (Aurora hiện tại).
         let spec = with_menu_style(menu_spec("JOHNTRAN", "", "", "1.0.0", "/", &groups, 0), 9);
         assert_eq!(spec["menuStyle"], 1);
