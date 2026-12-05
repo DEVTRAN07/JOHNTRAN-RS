@@ -1812,6 +1812,33 @@ async fn process_plain_job(
     }
 }
 
+/// Prefix hiệu lực của nhóm lúc này: prefix riêng trong store, fallback
+/// `keep` khi store trả rỗng (phòng thủ — thực tế không rỗng vì
+/// `load_group_settings` mặc định về prefix toàn cục). Đọc qua
+/// SettingsCache — hit map RAM nên rẻ, gọi mỗi tin được; sau
+/// /setprefix thì cache đã invalidate nên lần đọc tới thấy prefix mới
+/// ngay thay vì chờ TTL 60s.
+async fn load_effective_prefix(
+    settings: &SettingsCache,
+    router: &Router,
+    thread_id: &str,
+    keep: &str,
+) -> String {
+    let fresh = settings.get(router, thread_id).await.prefix;
+    if fresh.is_empty() {
+        keep.to_string()
+    } else {
+        fresh
+    }
+}
+
+/// Tin này có đi nhánh lệnh (kèm reaction 👀/✅) không: chỉ khi text
+/// bắt đầu bằng prefix HIỆN TẠI của nhóm. Dùng chung cho worker
+/// (phân loại) và test hồi quy.
+fn is_prefixed_command(text: &str, prefix: &str) -> bool {
+    !prefix.is_empty() && text.starts_with(prefix)
+}
+
 fn spawn_thread_worker(
     router: Arc<Router>,
     bot: Arc<ZaloBot>,
@@ -1829,15 +1856,11 @@ fn spawn_thread_worker(
         // Không dùng prefix toàn cục lúc khởi động nữa: nhóm đổi prefix
         // riêng hoặc /reloadconfig đổi prefix toàn cục đều có hiệu lực
         // mà không cần restart bot.
-        let mut prefix = settings
-            .get(&router, &thread_id)
-            .await
-            .prefix
-            .clone();
-        if prefix.is_empty() {
-            prefix = fallback_prefix.clone();
-        }
-        let mut prefix_loaded_at = Instant::now();
+        // Prefix hiệu lực đọc qua load_effective_prefix (SettingsCache):
+        // sau /setprefix thì cache đã invalidate nên tin tiếp theo thấy
+        // prefix mới ngay, không chờ TTL 60s.
+        let mut prefix =
+            load_effective_prefix(&settings, &router, &thread_id, &fallback_prefix).await;
 
         // Consumer tin thường chạy tách khỏi worker dispatch lệnh có prefix.
         // Queue riêng vẫn là FIFO để nước đi Caro/Nối Từ/Sâm/Tiến Lên không đảo.
@@ -1869,14 +1892,14 @@ fn spawn_thread_worker(
             shared_metrics().runtime_command_job_dequeued();
             // Ghi dấu lúc lấy ra khỏi hàng đợi (log latency tách queue_ms).
             job.dequeued_at = Instant::now();
-            if prefix_loaded_at.elapsed() > SETTINGS_TTL {
-                let fresh = settings.get(&router, &thread_id).await.prefix;
-                if !fresh.is_empty() {
-                    prefix = fresh;
-                }
-                prefix_loaded_at = Instant::now();
-            }
-            if job.text_trim.starts_with(&prefix) {
+            // Đọc lại prefix mỗi tin (rẻ: hit map RAM của SettingsCache
+            // khi TTL chưa hết). Nếu chỉ refresh theo TTL 60s thì trong
+            // 60s sau /setprefix, lệnh prefix CŨ vẫn vào nhánh lệnh (thả
+            // 👀 rồi router từ chối vì prefix mới) còn lệnh prefix MỚI
+            // rớt sang đường tin thường — chạy nhưng KHÔNG có reaction
+            // (đường đó không thả reaction).
+            prefix = load_effective_prefix(&settings, &router, &thread_id, &prefix).await;
+            if is_prefixed_command(&job.text_trim, &prefix) {
                 // Handler chạy ở task riêng: lệnh API/media chậm không
                 // chặn vòng nhận event. Thứ tự trả lời giữa các lệnh độc lập
                 // có thể đảo — game/nav vẫn giữ thứ tự vì chạy nối tiếp.
@@ -7378,5 +7401,78 @@ mod tests {
         assert_eq!(final_reaction(true, false, false), Some("😢"));
         assert_eq!(final_reaction(true, true, true), Some("⏳"));
         assert_eq!(final_reaction(true, false, true), Some("😢"));
+    }
+
+    #[tokio::test]
+    async fn reaction_theo_prefix_moi_sau_setprefix() {
+        // Regression (user 2026-12-05 19:13): sau /setprefix, lệnh
+        // prefix CŨ vẫn được thả reaction còn lệnh prefix MỚI thì
+        // không. Nguyên nhân: worker giữ biến `prefix` cục bộ chỉ
+        // refresh theo TTL 60s, trong khi SettingsCache đã invalidate
+        // ngay sau setprefix — nhánh lệnh (nơi duy nhất thả reaction)
+        // phân loại sai trong 60s đó: `/menu` vào nhánh lệnh (thả 👀
+        // rồi router từ chối vì prefix mới), `!menu` rớt sang đường
+        // tin thường (chạy nhưng không có reaction). Fix: worker đọc
+        // lại prefix mỗi tin qua `load_effective_prefix`. Test mô
+        // phỏng đúng vòng đời đó: seed "/" → setprefix "!" →
+        // invalidate như nhánh lệnh làm → refresh → phân loại lại.
+        let dir = std::env::temp_dir().join(format!(
+            "listen-reactprefix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("store.json");
+        let store = Arc::new(store::Store::new_json(db.to_string_lossy().as_ref()));
+        let mut cfg = config::Config::default();
+        cfg.admin_bot = vec!["admin1".to_string()];
+        let router = Router::new(cfg, store);
+        let mut data = store::ThreadData::default();
+        data.bot_enabled = Some(true);
+        router
+            .thread_store
+            .set_data("g1", &data)
+            .await
+            .expect("ghi cờ bật");
+        let fields = commands::EventFields::default();
+        let settings = SettingsCache::new("/".to_string());
+
+        // Ban đầu prefix "/" — chỉ lệnh "/" vào nhánh lệnh.
+        let mut prefix = load_effective_prefix(&settings, &router, "g1", "/").await;
+        assert_eq!(prefix, "/");
+        assert!(is_prefixed_command("/menu", &prefix));
+        assert!(!is_prefixed_command("!menu", &prefix));
+
+        // Admin đổi prefix sang "!" (router lưu vào store).
+        let r = router
+            .handle_command("g1", true, "admin1", "/setprefix !", &fields)
+            .await;
+        assert!(
+            matches!(&r, Reply::Text(t) | Reply::Attachment { text: t, .. } if t.contains("Đã đổi prefix thành `!`")),
+            "setprefix: {r:?}"
+        );
+        // Nhánh lệnh invalidate cache ngay sau lệnh đổi thiết lập.
+        settings.invalidate("g1");
+
+        // Tin tiếp theo phải thấy prefix mới ngay (không chờ TTL 60s):
+        // lệnh mới vào nhánh lệnh (có reaction), lệnh cũ không vào
+        // nhánh lệnh nữa (không reaction) và router cũng không chạy nó.
+        prefix = load_effective_prefix(&settings, &router, "g1", &prefix).await;
+        assert_eq!(prefix, "!");
+        assert!(is_prefixed_command("!menu", &prefix));
+        assert!(!is_prefixed_command("/menu", &prefix));
+        let r = router
+            .handle_command("g1", true, "u1", "!prefix", &fields)
+            .await;
+        assert!(
+            matches!(&r, Reply::Text(t) | Reply::Attachment { text: t, .. } if t.contains("Prefix hiện tại là `!`")),
+            "!prefix: {r:?}"
+        );
+        assert!(matches!(
+            router
+                .handle_command("g1", true, "u1", "/prefix", &fields)
+                .await,
+            Reply::None
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
