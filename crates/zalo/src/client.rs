@@ -96,7 +96,8 @@ use zalo_rs::api::send_video::SendVideoOptions;
 use zalo_rs::api::send_voice::SendVoiceOptions;
 use zalo_rs::api::undo::UndoPayload;
 use zalo_rs::api::upload_attachment::{
-    AttachmentSource, UploadAttachmentResponse, UploadAttachmentType,
+    upload_attachment, AttachmentSource, UploadAttachmentImageResponse,
+    UploadAttachmentResponse, UploadAttachmentType,
 };
 use zalo_rs::context::ContextBase;
 use zalo_rs::models::r#enum::ThreadType;
@@ -1199,9 +1200,11 @@ fn should_retry_empty_upload_112(err: &str) -> bool {
 }
 
 /// Phân loại file đính kèm để chọn đường gửi: ảnh tĩnh → ORIGINAL
-/// (`send_file_original`), GIF động → `send_gif`, video/audio/file
-/// khác → `send_media_file_track`. Mọi phần mở rộng lạ/không có đuôi
-/// mặc định về ảnh tĩnh (an toàn: ORIGINAL gửi được mọi file).
+/// (card: `send_media_file_track` với cờ `is_original` ở bước
+/// `photo_original/send`; chỗ khác: `send_file_original` dạng tài
+/// liệu), GIF động → `send_gif`, video/audio/file khác →
+/// `send_media_file_track`. Mọi phần mở rộng lạ/không có đuôi mặc
+/// định về ảnh tĩnh (an toàn: ORIGINAL gửi được mọi file).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaSendKind {
     StaticImage,
@@ -1223,6 +1226,93 @@ pub fn media_send_kind(path: &Path) -> MediaSendKind {
         | "wav" | "flac" => MediaSendKind::Media,
         _ => MediaSendKind::StaticImage,
     }
+}
+
+/// File này có đi được đường ảnh ORIGINAL (`photo_original/send`
+/// với cờ `is_original`, xem `photo_original_send_params`) không:
+/// đúng tập đuôi mà upstream coi là ảnh mang được caption
+/// (`can_carry_text_as_desc`: jpg/jpeg/png/webp — y hệt JS
+/// `canBeDesc`). Đuôi lạ (bmp, không đuôi, ...) KHÔNG đi đường
+/// này: upstream xếp chúng vào file thường (`asyncfile`), đổi
+/// đường sẽ đổi dạng tin. Hàm thuần để test được.
+fn is_photo_original_candidate(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp")
+}
+
+/// Dựng JSON params cho `photo_original/send` với chất lượng GỐC —
+/// y hệt nhánh Image của upstream `send_uploaded_attachments`
+/// (Zalo-RS pin bac9cc71) NGOẠI TRỪ 2 field chất lượng, lấy đúng
+/// cơ chế bot JS cũ đã chạy (vendored zalo-client 3.0.0,
+/// `vendor/zalo-client/dist/api/sendMessage.js`:
+/// `photoQualityMetadata(true)` + `isCanvasImageAttachment` —
+/// test `tests/canvasOriginalPhoto.test.js`):
+/// - top-level `"is_original": 1`
+/// - `"jcp": "{\"is_original\":1,\"isOriginal\":1}"`
+/// thay cho `"jcp": "{\"convertible\":\"jxl\"}"` của upstream.
+/// Mọi field khác giữ nguyên upstream: photoId, clientId (chuỗi),
+/// desc = caption, width/height (bỏ khi 0), rawUrl/hdUrl/thumbUrl
+/// (= `original_url()`: oriUrl nếu server trả, không thì hdUrl,
+/// cuối cùng normalUrl), hdSize, zsource -1, ttl 0, nhóm ->
+/// grid + oriUrl, riêng -> toid + normalUrl, mentionInfo chỉ khi
+/// nhóm + ảnh đơn mang desc (đúng TS `handleAttachment`).
+/// LƯU Ý TRUNG THỰC: upload (`photo_original/upload`) KHÔNG có
+/// param chất lượng và server không trả `oriUrl` — cờ gốc chỉ có
+/// ở bước SEND này; server dùng photoId + cờ để chọn bản gốc nó
+/// đã lưu lúc upload. Chưa có bằng chứng live dạng byte (so
+/// sánh bytes tải về) rằng server tôn trọng cờ — cần test live
+/// trên Mac sau khi lên main. Đừng nhầm với
+/// `properties.is_original` của sticker (xem
+/// `custom_sticker_params`): đó là field khác, không điều khiển
+/// chất lượng ảnh.
+/// Hàm thuần để test được mapping mà không cần đăng nhập.
+fn photo_original_send_params(
+    img: &UploadAttachmentImageResponse,
+    client_id: i64,
+    desc: &str,
+    mention_info: Option<&Value>,
+    thread_id: &str,
+    is_group: bool,
+) -> Value {
+    let original_url = img.original_url();
+    let mut p = serde_json::json!({
+        "photoId": img.photo_id,
+        "clientId": client_id.to_string(),
+        "desc": desc,
+        "width": img.width,
+        "height": img.height,
+        "rawUrl": original_url,
+        "hdUrl": img.hd_url,
+        "thumbUrl": img.thumb_url,
+        "hdSize": img.total_size.to_string(),
+        "zsource": -1,
+        "ttl": 0,
+        "is_original": 1,
+        "jcp": "{\"is_original\":1,\"isOriginal\":1}",
+    });
+    if img.width == 0 || img.height == 0 {
+        if let Some(o) = p.as_object_mut() {
+            o.remove("width");
+            o.remove("height");
+        }
+    }
+    if is_group {
+        p["grid"] = Value::String(thread_id.to_string());
+        p["oriUrl"] = Value::String(original_url.to_string());
+    } else {
+        p["toid"] = Value::String(thread_id.to_string());
+        p["normalUrl"] = Value::String(original_url.to_string());
+    }
+    if is_group {
+        if let Some(m) = mention_info {
+            p["mentionInfo"] = m.clone();
+        }
+    }
+    p
 }
 
 impl ZaloBot {
@@ -1452,23 +1542,169 @@ impl ZaloBot {
         out
     }
 
+    /// Gửi 1 ảnh tĩnh kèm caption qua `photo_original/send` với cờ
+    /// ORIGINAL (`is_original: 1` + `jcp` is_original, xem
+    /// `photo_original_send_params`): upload qua upstream
+    /// `upload_attachment` (trả photoId + URL + kích thước), rồi
+    /// tự POST `photo_original/send` qua `post_encrypted` như
+    /// `send_custom_sticker_url` làm với `photo_url` — KHÔNG qua
+    /// `send_message_options` của upstream vì lib pin bac9cc71
+    /// hardcode `jcp: {"convertible":"jxl"}` và không bao giờ gửi
+    /// `is_original` (đó là lý do mọi ảnh bot gửi từ lúc port Rust
+    /// đều ra HD — cơ chế gốc của bot JS cũ bị rớt khi port).
+    /// Giữ nguyên format 1 tin: ảnh trên + caption đầy đủ dưới +
+    /// mention thật (nhóm). Retry lỗi 112 như đường cũ (tối đa 1
+    /// lần, nghỉ 500ms); log `[send-media]` kèm `orig=1`.
+    /// Trả `(msg_id, cli_msg_id)` như `send_media_file_track` —
+    /// cli_msg_id = clientId đã gửi (Zalo chỉ trả `{msgId}`, đúng
+    /// JS `sendMessage.js`: tự gắn cliMsgId = clientId).
+    /// Mention ở chat riêng lỗi to như upstream ("Mentions are only
+    /// supported in group threads") thay vì lặng lẽ bỏ.
+    async fn send_photo_original_track(
+        &self,
+        thread_id: &str,
+        file: &str,
+        caption: &str,
+        mentions: &[SendMention],
+        is_group: bool,
+        group_name: Option<&str>,
+    ) -> Result<(i64, i64), String> {
+        if !is_group && !mentions.is_empty() {
+            return Err("Mentions are only supported in group threads".to_string());
+        }
+        let send_started = std::time::Instant::now();
+        let mention_info = if mentions.is_empty() {
+            None
+        } else {
+            Some(mention_info_value(mentions))
+        };
+        let mut last_err: Option<String> = None;
+        for attempt in 0..2 {
+            match self
+                .send_photo_original_once(
+                    thread_id,
+                    file,
+                    caption,
+                    mention_info.as_ref(),
+                    is_group,
+                )
+                .await
+            {
+                Ok(ids) => {
+                    let file_kb = std::fs::metadata(file).map(|m| m.len() / 1024).unwrap_or(0);
+                    let time_hms = Self::vn_hms_now();
+                    let cap = Self::snippet_200(caption);
+                    let cap_part = if cap.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" caption=\"{cap}\"")
+                    };
+                    match group_name.filter(|g| !g.is_empty() && *g != thread_id) {
+                        Some(name) => println!(
+                            "[send-media] orig=1 ms={} file_kb={file_kb} is_group={is_group} nhom=\"{name}\" ({thread_id}) time={time_hms}{cap_part}",
+                            send_started.elapsed().as_millis()
+                        ),
+                        None => println!(
+                            "[send-media] orig=1 ms={} file_kb={file_kb} is_group={is_group} nhom={thread_id} time={time_hms}{cap_part}",
+                            send_started.elapsed().as_millis()
+                        ),
+                    }
+                    return Ok(ids);
+                }
+                Err(e) => {
+                    if should_retry_empty_upload_112(&e) && attempt == 0 {
+                        eprintln!(
+                            "[stk-send] gui anh ORIGINAL loi 112, thu lai toan bo lan 2 sau 500ms"
+                        );
+                        last_err = Some(e);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "Gửi ảnh gốc thất bại.".to_string()))
+    }
+
+    /// Một lần upload + gửi ảnh ORIGINAL (không retry): upload qua
+    /// upstream rồi POST `photo_original/send` với params
+    /// `photo_original_send_params`. Lỗi trả nguyên văn để caller
+    /// quyết retry (chỉ lỗi 112 được thử lại).
+    async fn send_photo_original_once(
+        &self,
+        thread_id: &str,
+        file: &str,
+        caption: &str,
+        mention_info: Option<&Value>,
+        is_group: bool,
+    ) -> Result<(i64, i64), String> {
+        let client = self.api.api_client();
+        let uploaded = upload_attachment(
+            client,
+            vec![AttachmentSource::Path(file.to_string())],
+            thread_id,
+            thread_type(is_group),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let img = match uploaded.into_iter().next() {
+            Some(UploadAttachmentType::Image(img)) => img,
+            _ => {
+                return Err(
+                    "Upload ảnh không trả về ảnh (file không phải jpg/jpeg/png/webp)."
+                        .to_string(),
+                );
+            }
+        };
+        let client_id = now_ms();
+        let params = photo_original_send_params(
+            &img,
+            client_id,
+            caption,
+            mention_info,
+            thread_id,
+            is_group,
+        );
+        let path = if is_group {
+            "/api/group/photo_original/send"
+        } else {
+            "/api/message/photo_original/send"
+        };
+        let base_url = client.service_url("file", path).map_err(|e| e.to_string())?;
+        let url = client
+            .make_url(&base_url, &[("nretry", "0".to_string())], true)
+            .map_err(|e| e.to_string())?;
+        let result: Value = client
+            .post_encrypted(&url, &params)
+            .await
+            .map_err(|e| e.to_string())?;
+        let msg_id = extract_asyncfile_msg_id(&result)
+            .ok_or_else(|| "Gửi ảnh gốc: server không trả msgId.".to_string())?;
+        Ok((msg_id, client_id))
+    }
+
     /// Đường gửi media kèm caption + mention trong CÙNG 1 tin (ảnh
-    /// tĩnh / GIF / video / audio): upload qua `send_message_options`
-    /// + `AttachmentSource::Path` (ảnh tĩnh → upload `photo_original`
-    /// rồi tin ẢNH `[Ảnh]` kèm caption, đúng bot JS cũ), retry lỗi
-    /// 112, log `[send-media]`. Trả `(msg_id, cli_msg_id)` để hỗ trợ
-    /// tự thu hồi sau TTL; cli_msg_id do upstream trả (pin mới).
+    /// tĩnh / GIF / video / audio): ảnh tĩnh jpg/jpeg/png/webp đi
+    /// đường ORIGINAL mới (`send_photo_original_track`: upload
+    /// `photo_original` + `photo_original/send` với cờ
+    /// `is_original`, đúng cơ chế bot JS cũ); GIF / video / audio
+    /// đi `send_message_options` + `AttachmentSource::Path` như cũ.
+    /// Retry lỗi 112, log `[send-media]`. Trả `(msg_id,
+    /// cli_msg_id)` để hỗ trợ tự thu hồi sau TTL.
     /// LỊCH SỬ: 2026-12-03 hàm này CHẶN ảnh tĩnh (user chốt xoá hẳn
     /// đường HD, ảnh tĩnh bắt đi `send_file_original` để giữ bytes
     /// gốc). 2026-12-05 user đổi lại: card phải về dạng cũ — 1 tin
     /// duy nhất, ảnh nằm trên, caption đầy đủ nằm dưới — nên chặn
-    /// đó BỎ: ảnh tĩnh quay lại đường này. GIỚI HẠN TRUNG THỰC:
-    /// đường ảnh KHÔNG đảm bảo bytes gốc — log live 2026-11-28
-    /// chứng minh server không bao giờ trả `oriUrl`/`fileUrl` cho
-    /// `photo_original/upload` (chỉ normalUrl/hdUrl), nên ảnh tới
-    /// tay có thể là biến thể server đã xử lý; user đã chọn format
-    /// 1 tin ảnh+caption thay vì bytes gốc của đường file
-    /// (`send_file_original` vẫn còn cho các chỗ gửi dạng tài liệu).
+    /// đó BỎ: ảnh tĩnh quay lại đường này. 2026-12-05 (fix
+    /// ORIGINAL): kết luận cũ "đường ảnh KHÔNG THỂ ra ORIGINAL"
+    /// SAI — đội trước chỉ kiểm tra `properties.is_original` của
+    /// sticker + upstream zca-js, bỏ sót cờ top-level
+    /// `is_original` trong `photo_original/send` mà bot JS cũ đã
+    /// gửi (vendored zalo-client 3.0.0). Ảnh tĩnh nay gửi với cờ
+    /// đó; `send_file_original` vẫn còn cho các chỗ gửi dạng tài
+    /// liệu (không caption). CHƯA CHỨNG MINH LIVE dạng byte rằng
+    /// server tôn trọng cờ — test trên Mac sau khi lên main.
     pub async fn send_media_file_track(
         &self,
         thread_id: &str,
@@ -1478,6 +1714,15 @@ impl ZaloBot {
         is_group: bool,
         group_name: Option<&str>,
     ) -> Result<(i64, i64), String> {
+        // Ảnh tĩnh mang được caption → đường ORIGINAL mới; GIF /
+        // video / audio / đuôi lạ giữ nguyên đường upstream cũ.
+        if is_photo_original_candidate(Path::new(file)) {
+            return self
+                .send_photo_original_track(
+                    thread_id, file, caption, mentions, is_group, group_name,
+                )
+                .await;
+        }
         // Lỗi 112 (live 2026-12-03, /stk dis): upload 1 chunk duy nhất
         // mà chunk đầu lỗi mạng rồi retry bị server trả Duplicated →
         // upstream chỉ còn response tổng hợp KHÔNG mang URL/id nào,
@@ -3514,6 +3759,104 @@ mod tests {
         ));
         assert!(!should_retry_empty_upload_112("Lỗi không xác định (code 1)"));
         assert!(!should_retry_empty_upload_112(""));
+    }
+
+    fn fake_uploaded_image() -> UploadAttachmentImageResponse {
+        UploadAttachmentImageResponse {
+            normal_url: "https://cdn/n.jpg".to_string(),
+            ori_url: String::new(),
+            photo_id: "123".to_string(),
+            finished: Value::Null,
+            hd_url: "https://cdn/h.jpg".to_string(),
+            thumb_url: "https://cdn/t.jpg".to_string(),
+            client_file_id: 7,
+            chunk_id: 1,
+            file_type: "image".to_string(),
+            width: 800,
+            height: 600,
+            total_size: 123456,
+            hd_size: 123456,
+        }
+    }
+
+    #[test]
+    fn photo_original_send_params_gui_co_original_thay_vi_jxl() {
+        // Nhóm: cờ gốc + jcp is_original (đúng JS fork), KHÔNG còn
+        // jcp convertible:jxl của upstream; desc + oriUrl + grid +
+        // mentionInfo đầy đủ, không có toid/normalUrl.
+        let img = fake_uploaded_image();
+        let mention = mention_info_value(&[SendMention {
+            uid: "1".to_string(),
+            pos: 0,
+            len: 5,
+        }]);
+        let p = photo_original_send_params(&img, 99, "@A\nJOHNTRAN\nx", Some(&mention), "555", true);
+        assert_eq!(p["is_original"], 1);
+        assert_eq!(p["jcp"], "{\"is_original\":1,\"isOriginal\":1}");
+        assert_eq!(p["photoId"], "123");
+        assert_eq!(p["clientId"], "99");
+        assert_eq!(p["desc"], "@A\nJOHNTRAN\nx");
+        assert_eq!(p["grid"], "555");
+        assert!(p.get("toid").is_none());
+        // Server không trả oriUrl -> original_url() = hdUrl.
+        assert_eq!(p["rawUrl"], "https://cdn/h.jpg");
+        assert_eq!(p["oriUrl"], "https://cdn/h.jpg");
+        assert!(p.get("normalUrl").is_none());
+        assert_eq!(p["hdUrl"], "https://cdn/h.jpg");
+        assert_eq!(p["thumbUrl"], "https://cdn/t.jpg");
+        assert_eq!(p["hdSize"], "123456");
+        assert_eq!(p["width"], 800);
+        assert_eq!(p["height"], 600);
+        assert_eq!(p["mentionInfo"], mention);
+        assert_eq!(p["zsource"], -1);
+        assert_eq!(p["ttl"], 0);
+    }
+
+    #[test]
+    fn photo_original_send_params_chat_rieng_khong_mention_khong_oriurl() {
+        // Riêng: toid + normalUrl, không grid/oriUrl/mentionInfo kể
+        // cả khi caller truyền mention (upstream cũng chỉ gắn
+        // mentionInfo ở nhóm).
+        let img = fake_uploaded_image();
+        let mention = mention_info_value(&[SendMention {
+            uid: "1".to_string(),
+            pos: 0,
+            len: 5,
+        }]);
+        let p = photo_original_send_params(&img, 100, "cap", Some(&mention), "777", false);
+        assert_eq!(p["is_original"], 1);
+        assert_eq!(p["jcp"], "{\"is_original\":1,\"isOriginal\":1}");
+        assert_eq!(p["toid"], "777");
+        assert!(p.get("grid").is_none());
+        assert_eq!(p["normalUrl"], "https://cdn/h.jpg");
+        assert!(p.get("oriUrl").is_none());
+        assert!(p.get("mentionInfo").is_none());
+    }
+
+    #[test]
+    fn photo_original_send_params_bo_kich_thuoc_khi_0() {
+        // Upload không đo được kích thước: bỏ width/height thay vì
+        // gửi 0x0 (y hệt upstream).
+        let mut img = fake_uploaded_image();
+        img.width = 0;
+        img.height = 0;
+        let p = photo_original_send_params(&img, 1, "", None, "555", true);
+        assert!(p.get("width").is_none());
+        assert!(p.get("height").is_none());
+        assert!(p.get("mentionInfo").is_none());
+        assert_eq!(p["is_original"], 1);
+    }
+
+    #[test]
+    fn is_photo_original_candidate_chi_anh_tinh_mang_caption() {
+        assert!(is_photo_original_candidate(Path::new("/tmp/card.png")));
+        assert!(is_photo_original_candidate(Path::new("/tmp/photo.JPG")));
+        assert!(is_photo_original_candidate(Path::new("/tmp/a.jpeg")));
+        assert!(is_photo_original_candidate(Path::new("/tmp/a.webp")));
+        assert!(!is_photo_original_candidate(Path::new("/tmp/a.gif")));
+        assert!(!is_photo_original_candidate(Path::new("/tmp/a.mp4")));
+        assert!(!is_photo_original_candidate(Path::new("/tmp/a.bmp")));
+        assert!(!is_photo_original_candidate(Path::new("/tmp/noext")));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 // zalo — wrapper mỏng quanh crate upstream `zalo-rs` (git DEVTRAN07/Zalo-rs).
 // Không bịa API: chỉ re-export và bọc API thật đã kiểm chứng từ source upstream.
 //   client.rs — ZaloBot: listen / send_message / send_file_original /
-//               send_media_file_track (video/audio) / get_* / keep_alive,
+//               send_media_file_track (ảnh tĩnh ORIGINAL / video /
+//               audio) / get_* / keep_alive,
 //               parse_message_event, add_user_to_group / get_all_groups.
 //   login.rs  — ZaloBot::login_cookie / login_qr (cookie → QR, lưu account+cookie).
 
