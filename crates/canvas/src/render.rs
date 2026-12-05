@@ -877,7 +877,7 @@ fn render_media_card(spec: &Value) -> Pixmap {
 // chân trang mono, màu chữ cố định (không randomize_text).
 // ---------------------------------------------------------------------------
 fn render_media_card_flat(spec: &Value) -> Pixmap {
-    use crate::menu_style::{FLAT_ACCENT, FLAT_INK, FLAT_INK2, FLAT_MUTE, FLAT_SURFACE2};
+    use crate::menu_style::{FLAT_INK, FLAT_INK2, FLAT_MUTE, FLAT_SURFACE2};
     let fonts = Fonts::load();
     let w = WIDTH;
     let h = (w as f32 * 900.0 / 1280.0).round() as u32;
@@ -889,6 +889,8 @@ fn render_media_card_flat(spec: &Value) -> Pixmap {
     let subtitle = sanitize_glyphs(get_str(spec, "subtitle").unwrap_or(""));
     let source = sanitize_glyphs(get_str(spec, "source").unwrap_or(""));
     let footer = sanitize_glyphs(get_str(spec, "footer").unwrap_or(""));
+    let accent = crate::menu_style::nexus_style_accent(spec);
+    let accent_hex = crate::menu_style::nexus_style_accent_hex(crate::menu_style::nexus_style_id(spec));
 
     // Header: icon bot phẳng + tiêu đề; nguồn (badge) canh phải, mono.
     flat_bot_icon(&mut pm, &fonts, pad + s(20.0), s(38.0), s(20.0));
@@ -913,7 +915,7 @@ fn render_media_card_flat(spec: &Value) -> Pixmap {
             s(110.0),
             s(15.0),
             true,
-            &Rgba::from_hex(FLAT_ACCENT, 1.0),
+            &accent,
         );
     }
 
@@ -976,7 +978,7 @@ fn render_media_card_flat(spec: &Value) -> Pixmap {
                 cx,
                 cy - s(52.0),
                 s(58.0),
-                &Rgba::from_hex(FLAT_ACCENT, 0.8),
+                &Rgba::from_hex(accent_hex, 0.8),
                 s(2.0),
             );
             draw_text_centered(
@@ -987,7 +989,7 @@ fn render_media_card_flat(spec: &Value) -> Pixmap {
                 cy - s(34.0),
                 s(40.0),
                 true,
-                &Rgba::from_hex(FLAT_ACCENT, 1.0),
+                &accent,
             );
             if !subtitle.is_empty() {
                 let lines = wrap_text_lines(&fonts, &subtitle, s(20.0), false, MEDIA_IMG_W - s(80.0));
@@ -2345,7 +2347,7 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
 // Số đếm lấy từ registry/spec như code gốc, không hardcode.
 // ---------------------------------------------------------------------------
 fn render_menu_flat(spec: &Value) -> Pixmap {
-    use crate::menu_style::{FLAT_ACCENT, FLAT_GREEN, FLAT_MUTE, FLAT_SURFACE2};
+    use crate::menu_style::{FLAT_GREEN, FLAT_MUTE, FLAT_SURFACE2};
     let fonts = Fonts::load();
     let w = WIDTH;
     let h = (w as f32 * 900.0 / 1280.0).round() as u32;
@@ -2363,7 +2365,7 @@ fn render_menu_flat(spec: &Value) -> Pixmap {
     let text = tc.primary;
     let muted = tc.secondary;
     let ink2 = tc.secondary;
-    let accent = Rgba::from_hex(FLAT_ACCENT, 1.0);
+    let accent = crate::menu_style::nexus_style_accent(spec);
 
     // Header: icon bot phẳng + JOHNTRAN-RS / DANH SÁCH TÍNH NĂNG; đồng hồ phải.
     let icon_r = s(22.0);

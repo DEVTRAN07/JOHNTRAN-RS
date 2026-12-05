@@ -151,6 +151,8 @@ pub(crate) async fn render_png_temp(
     thread_id: &str,
     spec: serde_json::Value,
 ) -> Result<PathBuf, String> {
+    // Apply group card selection before deriving the render cache key.
+    let spec = crate::stylecmd::with_flat_for_group(spec, thread_id);
     let prefix = prefix.to_string();
     let thread_id = thread_id.to_string();
     // Đo thời gian vẽ (xem `metrics::note_render_ms`): wall time để

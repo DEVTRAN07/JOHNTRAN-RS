@@ -1881,6 +1881,8 @@ impl Router {
                 if let Some(ms) = latency_ms {
                     spec["latencyMs"] = serde_json::json!(ms);
                 }
+                // Áp dụng bộ card đã chọn của nhóm trước khi render.
+                let spec = commands::stylecmd::with_flat_for_group(spec, thread_id);
                 // Render trên blocking pool (không chặn executor async).
                 match Self::render_jpeg_to_temp(
                     format!(
