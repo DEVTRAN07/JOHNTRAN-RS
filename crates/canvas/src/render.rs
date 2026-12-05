@@ -181,12 +181,9 @@ fn measure_text(fonts: &Fonts, text: &str, size: f32, bold: bool) -> f32 {
     crate::theme::measure_text(fonts, fam(bold), text, size)
 }
 
-// --- "Aurora Flat" (style 7, menu_style::MENU_STYLE_FLAT) -----------------
-// Nâng cấp tại chỗ từ card Aurora (user chốt 2026-12-02 19:38, xem
-// ~/workspace/jt-uxui-upgrade/DESIGN.md): nền/panel phẳng, viền hairline
-// trắng 0.08, màu chữ CỐ ĐỊNH theo vai trò (không randomize_text), nhịp
-// 2 font sans đậm + JetBrains Mono nhúng sẵn. Aurora cũ (style 1) giữ
-// nguyên bên dưới — các helper này chỉ dùng trong nhánh Flat.
+// --- Helpers cho biến thể card Flat (`flat: true`) -----------------------
+// Nền/panel phẳng, viền hairline trắng 0.08 và nhịp 2 font sans + mono.
+// Đây là cờ render nội bộ cho một số card, không phải mẫu menu /style.
 fn measure_text_mono(fonts: &Fonts, text: &str, size: f32, bold: bool) -> f32 {
     crate::theme::measure_text(
         fonts,
@@ -513,12 +510,12 @@ fn dispatch_with_format(spec: &Value, jpeg_quality: Option<u8>) -> Result<Vec<u8
         // Thẻ thông báo (tb) của /style: 1 = Thẻ RTF Hiện Đại (đa tầng,
         // tự hủy 8s), 2 = Minimalist Capsule (1 dòng, mặc định).
         "tb" | "notification" | "tb-card" | "tb_card" => render_tb(spec),
-        // Thẻ picker /style — 7 mẫu menu + 2 mẫu tb, ảnh mẫu thật live.
+        // Thẻ picker /style — 6 mẫu menu + 2 mẫu tb, ảnh mẫu thật live.
         // (Lệnh /style gọi style_picker::render_style_picker_jpeg trực
         // tiếp; arm này để canvas-render bin và test vẽ được picker.)
         // perf3: JPEG encode trực tiếp từ Pixmap — khỏi vòng PNG Best
         // -> decode -> JPEG (ra byte-identical với đường cũ, đã verify
-        // 2026-11-30; picker 1280x2048 (7 mẫu): 342ms thay vì 2299+268ms).
+        // 2026-11-30; picker 1280x1566 (6 mẫu): 342ms thay vì 2299+268ms).
         "style-picker" | "style_picker" => {
             return match jpeg_quality {
                 Some(q) => encode_jpeg(&crate::style_picker::render_style_picker(spec), q),
@@ -691,7 +688,7 @@ fn cover_resize(img: &image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
 /// Thẻ media-card: nền Aurora + header (icon bot + tiêu đề + nguồn) +
 /// ảnh cover (hoặc huy hiệu AFK) + phụ đề + chân trang.
 fn render_media_card(spec: &Value) -> Pixmap {
-    // "Aurora Flat" (menuStyle 7 / "flat": true) — nền phẳng, màu cố định.
+    // Biến thể nền phẳng cho card khi spec bật rõ `flat: true`.
     if crate::menu_style::flat_enabled(spec) {
         return render_media_card_flat(spec);
     }
@@ -2063,12 +2060,8 @@ fn hcm_clock() -> String {
 ///         commands: [{ name, usage: "N lệnh", category: desc, slug }],
 ///         totalCommands }.
 fn render_menu_grid(spec: &Value) -> Pixmap {
-    // TEMPLATE §1/§4: mặc định (không có menuStyle lưu sẵn) vẽ Flat
-    // (style 7); nhóm đã chọn mẫu 2–6 qua /style vẫn vẽ theo mẫu đó
-    // nhưng trên nền shell phẳng chung (menu_paint_bg).
-    // "Aurora Flat" (menuStyle 7 / "flat": true): renderer riêng.
-    // (Phải dùng flat_enabled, không chỉ sid == 7: "flat": true cũng
-    // phải bật Flat cho menu như các họ card khác.)
+    // Không có menuStyle thì giữ renderer Flat mặc định; spec bật
+    // `flat: true` cũng có thể yêu cầu renderer này một cách tường minh.
     if crate::menu_style::flat_enabled(spec) || spec.get("menuStyle").is_none() {
         return render_menu_flat(spec);
     }
@@ -2337,7 +2330,7 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
 }
 
 // ---------------------------------------------------------------------------
-// MENU "Aurora Flat" (menuStyle 7) — CÙNG hình học với render_menu_grid
+// MENU Flat mặc định / biến thể `flat: true` — CÙNG hình học với render_menu_grid
 // (header/footer, lưới 3 cột, thẻ 74px, pill số lệnh, chevron), chỉ đổi:
 // nền phẳng #0a0f1a + khung hairline, tile phẳng + hairline, màu chữ cố
 // định theo vai trò (không randomize_text), subtitle/đồng hồ/đếm/pill/
@@ -5074,9 +5067,8 @@ fn draw_fallback_cover(pm: &mut Pixmap, fonts: &Fonts, x: f32, y: f32, size: f32
 /// Kết quả tìm nhạc /scl — dạng HÀNG (mẫu NDQ search-canvas.js, chỉ lấy
 /// BỐ CỤC/ý tưởng, không copy code): mỗi bài 1 hàng 130px — badge hạng
 /// xanh #4CAF50 + số thứ tự, thumb TRÒN 120px, vạch chia dọc, tiêu đề +
-/// nghệ sĩ + stats nối bằng " • ". Nhóm chọn mẫu 7 "Aurora Flat" thì
-/// nền/panel/màu chữ dùng token Flat cố định, còn lại giữ Aurora cũ
-/// (cùng bố cục hàng, chỉ đổi token).
+/// nghệ sĩ + stats nối bằng " • ". Spec có `flat: true` thì dùng token
+/// Flat cố định, còn lại giữ Aurora cũ (cùng bố cục hàng, chỉ đổi token).
 fn render_search_grid(spec: &Value) -> Pixmap {
     let fonts = Fonts::load();
     let mut pal = aurora_palette();
@@ -5093,7 +5085,7 @@ fn render_search_grid(spec: &Value) -> Pixmap {
     let shown = tracks.len().min(per_page);
     let h = (header_h + shown as f32 * row_pitch + footer_h) as u32;
     let mut pm = new_pixmap(w, h);
-    // Token theo style: Flat (mẫu 7) → màu cố định; Aurora cũ → palette.
+    // Token theo spec: flat:true → màu cố định; mặc định → palette.
     let flat = crate::menu_style::flat_enabled(spec);
     let (text, muted, accent) = if flat {
         use crate::menu_style::{FLAT_ACCENT, FLAT_INK, FLAT_MUTE};
@@ -9929,7 +9921,7 @@ mod tests {
         false
     }
 
-    /// "Aurora Flat" (menuStyle 7): menu 10 nhóm/81 lệnh render đúng khổ
+    /// Flat renderer theo `flat: true`: menu 10 nhóm/81 lệnh render đúng khổ
     /// 750x527, nền phẳng #0a0f1a; màu chữ tiêu đề NGẪU NHIÊN theo seed
     /// (user 2026-12-05 19:05) — header "JOHNTRAN-RS" luôn accent
     /// #62dcff bold, tên nhóm/phụ đổi màu theo lần render trong bảng
@@ -9938,7 +9930,7 @@ mod tests {
     fn menu_flat_style7_render_750x527_mau_chu_random() {
         let spec = json!({
             "type": "menu",
-            "menuStyle": 7,
+            "flat": true,
             "requesterName": "Wuang",
             "botVersion": "v1.0.0",
             "prefix": "/",
@@ -9999,21 +9991,19 @@ mod tests {
         );
     }
 
-    /// Token style 7 + cờ bật Flat (menuStyle 7 / "flat": true); thiếu
-    /// cả hai → Aurora cũ (mặc định 1).
+    /// Chỉ còn sáu mẫu menu; giá trị legacy 7 quay về Aurora (1).
+    /// Biến thể Flat chỉ bật khi spec có cờ nội bộ rõ ràng `flat: true`.
     #[test]
-    fn menu_style_7_aurora_flat_tokens_va_co_bat() {
-        let st = crate::menu_style::menu_style(7);
-        assert_eq!(st.name, "Aurora Flat");
-        assert_eq!(st.cols, 3);
-        assert_eq!(st.card_h, 74.0);
-        assert_eq!(crate::menu_style::MENU_STYLE_COUNT, 7);
-        assert!(crate::menu_style::flat_enabled(&json!({"menuStyle": 7})));
+    fn menu_style_limit_is_six_and_flat_flag_is_explicit() {
+        assert_eq!(crate::menu_style::MENU_STYLE_COUNT, 6);
+        assert_eq!(crate::menu_style::menu_style_id(&json!({})), 1);
+        assert_eq!(crate::menu_style::menu_style_id(&json!({"menuStyle": 6})), 6);
+        assert_eq!(crate::menu_style::menu_style_id(&json!({"menuStyle": 7})), 1);
+        assert_eq!(crate::menu_style::menu_style(7).id, 1);
+        assert!(!crate::menu_style::flat_enabled(&json!({"menuStyle": 7})));
         assert!(crate::menu_style::flat_enabled(&json!({"flat": true})));
         assert!(!crate::menu_style::flat_enabled(&json!({})));
         assert!(!crate::menu_style::flat_enabled(&json!({"menuStyle": 1})));
-        assert_eq!(crate::menu_style::menu_style_id(&json!({})), 1);
-        assert_eq!(crate::menu_style::menu_style_id(&json!({"menuStyle": 7})), 7);
     }
 
     /// Media-card Flat (như /scl): có ảnh bìa thật + AFK không ảnh đều
@@ -10035,9 +10025,9 @@ mod tests {
         let png2 = dispatch(&spec).expect("media flat lan 2");
         assert_eq!(png1, png2, "media Flat render 2 lần phải giống hệt nhau");
         let _ = std::fs::remove_file(&path);
-        // AFK không ảnh, bật bằng menuStyle 7.
+        // AFK không ảnh, bật Flat bằng cờ nội bộ rõ ràng.
         let spec = json!({
-            "type": "media-card", "menuStyle": 7,
+            "type": "media-card", "flat": true,
             "title": "Quang đã bật AFK", "subtitle": "Lý do: đang bận họp",
             "source": "AFK", "footer": "AFK từ 07:00"
         });
@@ -11947,8 +11937,8 @@ mod tests {
         let spec_pk = json!({"type": "style-picker", "menuStyle": 3, "tbStyle": 1});
         let direct = dispatch_jpeg(&spec_pk).expect("picker jpeg");
         assert!(is_jpeg(&direct), "picker phai ra JPEG");
-        // Picker cao 2048 (7 mẫu menu = 3 hàng tile) thay vì 1216 (6 mẫu).
-        assert_eq!(png_size(&direct), (1280, 2048));
+        // Picker cao 1566 với 6 mẫu menu và 2 mẫu thông báo.
+        assert_eq!(png_size(&direct), (1280, 1566));
         // tutien: JPEG hợp lệ, kích thước 750x1180 (menu).
         let spec_tt = json!({
             "type": "tutien", "kind": "menu", "title": "PHI THĂNG TIÊN GIỚI",
