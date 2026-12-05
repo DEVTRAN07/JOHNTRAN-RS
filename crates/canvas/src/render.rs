@@ -9927,7 +9927,7 @@ mod tests {
     /// #62dcff bold, tên nhóm/phụ đổi màu theo lần render trong bảng
     /// Aurora. Nền/panel giữ nguyên: góc (0,0) vẫn #0a0f1a.
     #[test]
-    fn menu_flat_style7_render_750x527_mau_chu_random() {
+    fn menu_flat_explicit_flag_render_750x527_mau_chu_random() {
         let spec = json!({
             "type": "menu",
             "flat": true,
