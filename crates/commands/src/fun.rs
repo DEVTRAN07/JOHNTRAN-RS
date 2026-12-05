@@ -2710,9 +2710,8 @@ pub async fn tutien(ctx: &CmdCtx<'_>) -> CmdReply {
         tutien_cmd::TuTienReply::None => return CmdReply::None,
         tutien_cmd::TuTienReply::Card(spec) => spec,
     };
-    // /style: nhóm chọn mẫu 7 "Aurora Flat" → nhét "flat": true vào spec;
-    // renderer tutien chỉ đọc cờ này ở kind "hoso" (render_hoso_styled),
-    // các kind khác bỏ qua field lạ nên không đổi hành vi.
+    // Renderer Tu Tiên chỉ dùng biến thể Flat khi spec yêu cầu rõ `flat: true`;
+    // lựa chọn mẫu menu của nhóm không tự thay đổi layout card.
     let spec = crate::stylecmd::with_flat_for_group(spec, ctx.thread_id);
     // Câu kèm thẻ: spec["caption"] (số thật theo từng lệnh) — tag +
     // JOHNTRAN do listen.rs gắn thêm, adapter chỉ trả nội dung.
