@@ -206,12 +206,13 @@ fn cookies_from_response(resp: &reqwest::Response) -> String {
 
 /// Chuẩn hóa `itemStruct` trong `__UNIVERSAL_DATA_FOR_REHYDRATION__`
 /// thành `TikTokInfo`: `desc` → title, `author.nickname`,
-/// `video.duration` (giây), video = `playAddr` rồi `downloadAddr`,
-/// nhạc = `music.playUrl`, thumbnail = `cover` rồi `originCover`.
+/// `video.duration` (giây), video = `downloadAddr` (không watermark)
+/// rồi `playAddr` (có watermark), nhạc = `music.playUrl`,
+/// thumbnail = `cover` rồi `originCover`.
 /// Thiếu cả video lẫn nhạc thì lỗi (như `normalizeVideoData` cũ).
 pub fn normalize_rehydration_item(item: &Value) -> Result<TikTokInfo, String> {
     let video = item.get("video");
-    let video_url = [video.and_then(|v| v.get("playAddr")), video.and_then(|v| v.get("downloadAddr"))]
+    let video_url = [video.and_then(|v| v.get("downloadAddr")), video.and_then(|v| v.get("playAddr"))]
         .into_iter()
         .map(as_trimmed_str)
         .find(|s| !s.is_empty())
@@ -916,8 +917,8 @@ mod tests {
                                 "duration": 18,
                                 "cover": "https://cdn/c.jpg",
                                 "originCover": "https://cdn/o.jpg",
-                                "playAddr": video_url,
-                                "downloadAddr": "https://cdn/wm.mp4"
+                                "playAddr": "https://cdn/wm.mp4",
+                                "downloadAddr": video_url
                             },
                             "author": {"nickname": "Zach King", "uniqueId": "zachking"},
                             "music": {"title": "Zach Kings Magic Broomstick", "playUrl": music_url}
@@ -956,8 +957,14 @@ mod tests {
     fn parse_rehydration_html_thieu_script_thi_loi_de_fallback() {
         let err = parse_rehydration_html("<html><body>challenge</body></html>").unwrap_err();
         assert!(err.contains("không trả dữ liệu video"), "{err}");
-        // playAddr rỗng → rơi xuống downloadAddr; cả 2 rỗng + không nhạc → lỗi.
-        let mut item = json!({"video": {"playAddr": "", "downloadAddr": "https://cdn/wm.mp4"}});
+        // downloadAddr rỗng → rơi xuống playAddr; cả 2 rỗng + không nhạc → lỗi.
+        let mut item = json!({"video": {"playAddr": "https://cdn/play.mp4", "downloadAddr": ""}});
+        assert_eq!(
+            normalize_rehydration_item(&item).unwrap().video_url,
+            "https://cdn/play.mp4"
+        );
+        // playAddr rỗng → vẫn lấy downloadAddr (ưu tiên không watermark).
+        item = json!({"video": {"playAddr": "", "downloadAddr": "https://cdn/wm.mp4"}});
         assert_eq!(
             normalize_rehydration_item(&item).unwrap().video_url,
             "https://cdn/wm.mp4"
