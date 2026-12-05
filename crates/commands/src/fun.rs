@@ -1834,19 +1834,77 @@ fn noitu_apply_effects(effects: &[noitu_cmd::NoituEffect], thread_id: &str) {
 }
 
 pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
-    // Game đã lên web (§2): nước đi bằng tin nhắn thường im lặng;
-    // lệnh gameplay trong nhóm → entry card + tin link riêng (§2c).
-    // on/off/reset/tra cứu/gc/bxh ở lại chat.
-    if ctx.plain_game_move {
+    noitu_impl(ctx, ctx.args.clone(), false).await
+}
+
+/// `/ghepchu` — Ghép Chữ: JS chỉ có mode `gc` của `/noitu`
+/// (`plugins/commands/noitu.js`: `nt gc`), chưa từng có lệnh riêng.
+/// Đăng ký lệnh riêng vì user gõ `/ghepchu` (live 2026-12-05:
+/// "⚠️ Lệnh không tồn tại!"). Chạy đúng flow `gc` trong chat, không
+/// lên web (chưa có `/game/ghepchu`): bare → hướng dẫn; `choi`/`gc`/
+/// `start` → bắt đầu ván; còn lại chuyển thẳng sang handler noitu
+/// (`skip`/`stop`/`bxh`/`check`/... y như `/nt <args>`).
+pub async fn ghepchu(ctx: &CmdCtx<'_>) -> CmdReply {
+    let first = ctx
+        .args
+        .first()
+        .map(|a| a.to_lowercase())
+        .unwrap_or_default();
+    match first.as_str() {
+        "" | "hd" | "help" | "guide" => {
+            let enabled = game_flag_enabled(ctx, GameFlag::Noitu).await;
+            text(ghepchu_guide_text(&ctx.config.prefix, enabled))
+        }
+        "gc" | "choi" | "start" => noitu_impl(ctx, vec!["gc".to_string()], true).await,
+        _ => noitu_impl(ctx, ctx.args.clone(), true).await,
+    }
+}
+
+/// Hướng dẫn Ghép Chữ — luật y hệt JS `startGhepChu` + engine
+/// (`ROUND_SECONDS` 90s, `CORRECT_POINTS` +10, `SKIP_PENALTY` −5s).
+fn ghepchu_guide_text(prefix: &str, enabled: bool) -> String {
+    let status = if enabled { "🟢 BẬT" } else { "🔴 TẮT" };
+    [
+        "🎮 GHÉP CHỮ — XẾP CHỮ THÀNH TỪ".to_string(),
+        format!("💤 Trạng thái: {status}"),
+        String::new(),
+        "🔤 Xếp các chữ cái xáo trộn thành từ tiếng Việt có nghĩa.".to_string(),
+        "⏱️ Mỗi ván 90 giây · ✅ Đúng +10 điểm.".to_string(),
+        "⏭️ Gõ skip để bỏ qua (−5 giây) · 🛑 Gõ stop để dừng ván.".to_string(),
+        "💡 Chữ cái VIẾT HOA là chữ cái đầu tiên của từ cần tìm!".to_string(),
+        "👉 Gõ đáp án trực tiếp vào chat.".to_string(),
+        String::new(),
+        format!("▶️ Gõ {prefix}ghepchu choi để bắt đầu (hoặc {prefix}nt gc)."),
+        "📚 Từ điển local: vntk/dictionary (MIT)".to_string(),
+    ]
+    .join("\n")
+}
+
+async fn noitu_impl(ctx: &CmdCtx<'_>, args: Vec<String>, is_ghepchu: bool) -> CmdReply {
+    // Ghép Chữ chưa lên web (không có `/game/ghepchu`): đáp án gõ
+    // trực tiếp trong chat vẫn phải chạy (JS `handleGhepChuText`) —
+    // các game đã lên web thì nước đi bằng tin nhắn thường im lặng.
+    let ghepchu_active = {
+        let g = lock_recover(games());
+        g.ghepchu.is_busy(ctx.thread_id, now_ms() as i64)
+    };
+    if ctx.plain_game_move && !ghepchu_active {
         return CmdReply::None;
     }
     // Game đang tắt trong nhóm → KHÔNG đưa link web, để engine trả câu
     // "đang tắt" trong chat như cũ (test noitu_on_off_... bắt hành vi này).
+    // Ghép Chữ không có web entry; đáp án gc trong chat cũng không.
     let enabled = game_flag_enabled(ctx, GameFlag::Noitu).await;
-    if ctx.is_group && !game_stays_in_chat("noitu", &ctx.args) && enabled {
+    if ctx.is_group
+        && !is_ghepchu
+        && !(ctx.plain_game_move && ghepchu_active)
+        && !game_stays_in_chat("noitu", &args)
+        && enabled
+    {
         return game_entry_reply(ctx, "noitu").await;
     }
-    let args: Vec<String> = ctx.args.clone();
+    // Game đã lên web (§2): lệnh gameplay trong nhóm → entry card +
+    // tin link riêng (§2c). on/off/reset/tra cứu/gc/bxh ở lại chat.
     // on/off: delegate thẳng cho handler — nó kiểm tra admin bot, off
     // hủy mọi ván đang chạy và trả đúng câu báo JS ("✅ Đã bật..." /
     // "🚫 Đã tắt..."); adapter chỉ lưu cờ thật vào ThreadData qua
@@ -1858,6 +1916,12 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
         .unwrap_or_default();
     let is_command = args.is_empty()
         || NOITU_COMMAND_ACTIONS.contains(&action.as_str());
+    // Tính trước khi `args` bị move vào `NoituInput` (dùng ở cuối hàm).
+    let is_help = args.is_empty()
+        || args
+            .first()
+            .map(|a| a.as_str())
+            .is_some_and(|a| a == "help" || a == "guide");
     // `nt check`: tra từ điển local trước (JS `checkNoituWord`); có nghĩa
     // thì trả thẳng, không có / lỗi mạng thì rơi xuống handler tra offline
     // (kho nghĩa curated + kho dự phòng + pool đã nạp).
@@ -1890,8 +1954,8 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
         let mut handler = lock_recover(noitu_cmd::noitu_handler());
         let mut stats = lock_recover(game_stats::persistent_game_stats());
         let mut g = lock_recover(games());
-        let via_incoming =
-            !is_command && handler.is_noitu_message(&g, ctx.thread_id, ctx.uid_from);
+        let via_incoming = (!is_command || (ctx.plain_game_move && ghepchu_active))
+            && handler.is_noitu_message(&g, ctx.thread_id, ctx.uid_from);
         if via_incoming {
             handler.handle_incoming(
                 &mut g,
@@ -2046,12 +2110,6 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
         // JS `return false` — lệnh không làm gì thì không gửi gì.
         return CmdReply::None;
     }
-    let is_help = ctx.args.is_empty()
-        || ctx
-            .args
-            .first()
-            .map(|a| a.as_str())
-            .is_some_and(|a| a == "help" || a == "guide");
     if is_help {
         let spec = serde_json::json!({
             "type": "noitu-guide",
@@ -3177,6 +3235,57 @@ mod tests {
         let ctx = ctx_for_test_dm(thread, "u1", vec!["lose".to_string()], false);
         let t = reply_text(noitu(&ctx).await);
         assert!(t.contains("chủ động chịu thua"), "lose phải chịu thua solo: {t}");
+    }
+
+    // ── Ghép Chữ (/ghepchu) ──
+
+    #[tokio::test]
+    async fn ghepchu_bare_tra_huong_dan() {
+        let ctx = ctx_for_test("t-gc-guide", "u1", vec![], false);
+        let t = reply_text(ghepchu(&ctx).await);
+        assert!(t.contains("GHÉP CHỮ"), "bare phải trả hướng dẫn: {t}");
+        assert!(
+            t.contains("/ghepchu choi"),
+            "hướng dẫn phải chỉ cách bắt đầu: {t}"
+        );
+        // Không được "Lệnh không tồn tại!" (bug live 2026-12-05).
+        assert!(!t.contains("không tồn tại"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn ghepchu_choi_mo_van_va_dap_an_thuong() {
+        let thread = "t-gc-play";
+        // Bắt đầu ván qua /ghepchu choi trong nhóm (không đi entry web).
+        let ctx = ctx_for_test(thread, "u1", vec!["choi".to_string()], false);
+        let (caption, _file) = reply_attachment(ghepchu(&ctx).await);
+        assert!(caption.contains("Ghép Chữ"), "choi phải mở ván: {caption}");
+        // Lấy đáp án từ session rồi gõ trực tiếp (tin nhắn thường).
+        let answer = {
+            let g = lock_recover(games());
+            let s = g.ghepchu.get(thread).expect("phải có session gc");
+            s.puzzle
+                .as_ref()
+                .expect("phải có câu đố")
+                .answer
+                .clone()
+        };
+        let mut ctx = ctx_for_test(
+            thread,
+            "u1",
+            answer.split_whitespace().map(str::to_string).collect(),
+            false,
+        );
+        ctx.plain_game_move = true;
+        let reply = noitu(&ctx).await;
+        assert!(
+            !matches!(reply, CmdReply::None),
+            "đáp án trong chat khi ván gc đang chạy không được im lặng"
+        );
+        let caption = reply_caption(reply);
+        assert!(
+            caption.contains("Chính xác") && caption.contains("+10 điểm"),
+            "đáp án đúng phải được chấm +10: {caption}"
+        );
     }
 
     // ── Sâm ──

@@ -650,7 +650,7 @@ fn command_cooldown_secs(cmd: &str) -> u64 {
         "update" => 30,
         _ => {
             // 22 toggle anti cooldown 1s; còn lại (menu, caro, noitu,
-            // sam, tlmn, stk, upt, lệnh lạ) cooldown 0.
+            // ghepchu, sam, tlmn, stk, upt, lệnh lạ) cooldown 0.
             if anti::feature(cmd).is_some() {
                 1
             } else {
@@ -1624,7 +1624,7 @@ impl Router {
         // (caro/noitu/sam/tlmn) để lệnh khác không phải trả thêm 1 lượt
         // `get_user_info` — `fun::*` chỉ dùng `sender_name` cho game.
         // Đường tin thường (`handle_plain_message`) điền tương tự.
-        if matches!(cmd.as_str(), "caro" | "noitu" | "sam" | "tlmn" | "tt") {
+        if matches!(cmd.as_str(), "caro" | "noitu" | "ghepchu" | "sam" | "tlmn" | "tt") {
             let (name_opt, _, _) = self.requester_profile(uid_from).await;
             ctx = ctx.with_sender_name(name_opt.unwrap_or_default());
         }
@@ -2818,11 +2818,12 @@ impl Router {
                 );
                 self.apply_auto_step(thread_id, is_group, step, &cfg).await
             }
-            // 5 lệnh game — role 0, cooldown 0 theo JS. Adapter mỏng ở
+            // 6 lệnh game — role 0, cooldown 0 theo JS. Adapter mỏng ở
             // commands::fun tự định tuyến lệnh/tin nhắn thường bên trong
             // (nước đi bằng tin nhắn thường đi qua handle_plain_message).
             "caro" => cmd_reply_to_reply(commands::fun::caro(&ctx).await),
             "noitu" => cmd_reply_to_reply(commands::fun::noitu(&ctx).await),
+            "ghepchu" => cmd_reply_to_reply(commands::fun::ghepchu(&ctx).await),
             "sam" => cmd_reply_to_reply(commands::fun::sam(&ctx).await),
             "tlmn" => cmd_reply_to_reply(commands::fun::tlmn(&ctx).await),
             "tt" => cmd_reply_to_reply(commands::fun::tutien(&ctx).await),
@@ -10644,7 +10645,7 @@ fn render_music_page(p: &Pending) -> String {
 /// `c3e94d38^`), SPECIAL 8, BOT 10 (có /style + /add + /prefix +
 /// /setprefix),
 /// TOOLS 6 (có /checkapi),
-/// tổng 76 = 77 lệnh registry trừ `menu` (không thuộc nhóm nào).
+/// tổng 77 = 78 lệnh registry trừ `menu` (không thuộc nhóm nào).
 /// Nhóm Test 0 lệnh nên không đưa vào. Thứ tự xếp theo
 /// MENU_PRIORITY của syscmds (info → hidden) như renderer JS.
 fn menu_groups() -> Vec<commands::syscmds::MenuGroup> {
@@ -11720,7 +11721,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_du_76_lenh_dung_thu_tu() {
+    fn menu_groups_du_77_lenh_dung_thu_tu() {
         let groups = menu_groups();
         assert_eq!(groups.len(), 10);
         let total: u32 = groups
@@ -11733,7 +11734,7 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 76);
+        assert_eq!(total, 77);
         let by_slug = |slug: &str| {
             groups
                 .iter()
@@ -11748,8 +11749,8 @@ mod tests {
                 .unwrap_or(0)
         };
         // ADMIN 8 (số 9 cũ là số ảo), BOT 10 (có /style + /add + /prefix + /setprefix), SPECIAL 8,
-        // UTILITY 8 (có /mybank), TOOLS 6 (có /checkapi), GAME 5 (có /tt).
-        assert_eq!(by_slug("game"), 5);
+        // UTILITY 8 (có /mybank), TOOLS 6 (có /checkapi), GAME 6 (có /tt + /ghepchu).
+        assert_eq!(by_slug("game"), 6);
         assert_eq!(by_slug("tools"), 6);
         assert_eq!(by_slug("admin"), 8);
         assert_eq!(by_slug("bot"), 10);

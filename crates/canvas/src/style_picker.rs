@@ -91,9 +91,9 @@ fn hex(hex: &str, a: f32) -> Rgba {
 }
 
 /// 10 nhóm thật của /menu (y hệt spec render mẫu menu-style-*.png và
-/// `menu_groups()` trong router): INFO 2, UTILITY 8, MUSIC 2, GAME 5,
-/// TOOLS 6 (có /checkapi), ANTI 24, GROUP 3, ADMIN 8, BOT 10, SPECIAL 8 = 76 lệnh
-/// (77 lệnh registry trừ "menu" không thuộc nhóm nào — khớp
+/// `menu_groups()` trong router): INFO 2, UTILITY 8, MUSIC 2, GAME 6,
+/// TOOLS 6 (có /checkapi), ANTI 24, GROUP 3, ADMIN 8, BOT 10, SPECIAL 8 = 77 lệnh
+/// (78 lệnh registry trừ "menu" không thuộc nhóm nào — khớp
 /// `collect_menu_groups` admin và test `menu_groups_du_75_lenh`).
 /// /mybank thuộc Utility (public, role 0,
 /// category "Tiện ích"); /tt thuộc Game (role 0, category "Game").
@@ -106,7 +106,7 @@ fn menu_groups_json() -> Value {
         {"name":"Info","usage":"2 lệnh","category":"Thông tin tài khoản & hướng dẫn","slug":"info"},
         {"name":"Utility","usage":"8 lệnh","category":"Tiện ích dùng chung cho mọi người","slug":"public"},
         {"name":"Music","usage":"2 lệnh","category":"Tìm kiếm và nghe nhạc","slug":"music"},
-        {"name":"Game","usage":"5 lệnh","category":"Game và hoạt động giải trí","slug":"game"},
+        {"name":"Game","usage":"6 lệnh","category":"Game và hoạt động giải trí","slug":"game"},
         {"name":"Tools","usage":"6 lệnh","category":"Công cụ tự động và xử lý tác vụ","slug":"tools"},
         {"name":"Anti","usage":"24 lệnh","category":"Bảo vệ nhóm và chống spam","slug":"anti"},
         {"name":"Group","usage":"3 lệnh","category":"Quản lý thành viên và tin nhắn","slug":"manager"},
@@ -127,7 +127,7 @@ fn menu_thumb_spec(style_id: u8) -> Value {
         "prefix": "/",
         "page": 1,
         "commands": menu_groups_json(),
-        "totalCommands": 76,
+        "totalCommands": 77,
         "menuStyle": style_id,
     })
 }
@@ -478,9 +478,9 @@ mod tests {
     }
 
     #[test]
-    fn menu_groups_json_khop_registry_76_lenh() {
-        // Khóa số đếm theo registry thật (77 lệnh trừ "menu" = 76):
-        // UTILITY 8 (có /mybank), GAME 5 (có /tt), TOOLS 6 (có /checkapi),
+    fn menu_groups_json_khop_registry_77_lenh() {
+        // Khóa số đếm theo registry thật (78 lệnh trừ "menu" = 77):
+        // UTILITY 8 (có /mybank), GAME 6 (có /tt + /ghepchu), TOOLS 6 (có /checkapi),
         // ADMIN 8, BOT 10 (có /style + /prefix + /setprefix), SPECIAL 8 — khớp
         // collect_menu_groups admin và menu_groups() trong router. Đổi
         // registry thì sửa cả bảng này.
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(count("info"), 2);
         assert_eq!(count("public"), 8);
         assert_eq!(count("music"), 2);
-        assert_eq!(count("game"), 5);
+        assert_eq!(count("game"), 6);
         assert_eq!(count("tools"), 6);
         assert_eq!(count("anti"), 24);
         assert_eq!(count("manager"), 3);
@@ -515,10 +515,10 @@ mod tests {
                     .unwrap_or(0)
             })
             .sum();
-        assert_eq!(total, 76);
+        assert_eq!(total, 77);
         // totalCommands trong spec thumbnail phải bằng tổng các nhóm.
         let spec = menu_thumb_spec(1);
-        assert_eq!(spec.get("totalCommands").and_then(|t| t.as_u64()), Some(76));
+        assert_eq!(spec.get("totalCommands").and_then(|t| t.as_u64()), Some(77));
     }
 
     #[test]

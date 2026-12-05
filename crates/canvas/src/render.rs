@@ -2703,6 +2703,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
         ],
         "game" => &[
             MenuCmd { name: "caro", desc: "Cờ Caro 16x16: đấu AI hoặc PvP", role: 0 },
+            MenuCmd { name: "ghepchu", desc: "Game ghép chữ từ các chữ cái xáo trộn", role: 0 },
             MenuCmd { name: "noitu", desc: "Game nối từ theo lượt trong nhóm", role: 0 },
             MenuCmd { name: "sam", desc: "Sâm Lốc 2–4 người, 10 lá mỗi người", role: 0 },
             MenuCmd { name: "tlmn", desc: "Tiến Lên Miền Nam 2–4 người", role: 0 },
@@ -10085,9 +10086,9 @@ mod tests {
     }
 
     #[test]
-    fn menu_cmds_for_khop_registry_76_lenh() {
-        // Bảng chip/badge phải khớp registry thật (77 lệnh trừ "menu" = 76):
-        // UTILITY 8 (có /mybank), GAME 5 (có /tt),
+    fn menu_cmds_for_khop_registry_77_lenh() {
+        // Bảng chip/badge phải khớp registry thật (78 lệnh trừ "menu" = 77):
+        // UTILITY 8 (có /mybank), GAME 6 (có /tt + /ghepchu),
         // BOT 10 (có /style + /prefix + /setprefix), TOOLS 6 (có /checkapi), HIDDEN 8 (có ask/gif/meme/pin),
         // ADMIN 8 (không có "menu" ảo).
         // Đổi registry thì sửa cả bảng này (xem menu_cmds_for).
@@ -10095,7 +10096,7 @@ mod tests {
             ("info", 2),
             ("public", 8),
             ("music", 2),
-            ("game", 5),
+            ("game", 6),
             ("tools", 6),
             ("anti", 24),
             ("manager", 3),
@@ -10118,7 +10119,7 @@ mod tests {
             dedup.dedup();
             assert_eq!(names.len(), dedup.len(), "nhóm {slug} trùng tên");
         }
-        assert_eq!(total, 76);
+        assert_eq!(total, 77);
         assert_eq!(menu_cmds_for("test").len(), 0);
         let has = |slug: &str, name: &str| {
             menu_cmds_for(slug).iter().any(|c| c.name == name)

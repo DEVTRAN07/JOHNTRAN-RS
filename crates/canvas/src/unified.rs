@@ -1514,14 +1514,14 @@ fn sam_draw(pm: &mut Pixmap, f: &Fonts, spec: &Value, y: f32) -> f32 {
 }
 
 // --- menu biến thể (user chọn 2026-12-04 12:28) -------------------------
-// Dữ liệu thật từ registry (router menu_groups): 10 nhóm, tổng 76 lệnh
-// hiển thị (77 registry trừ "menu"); checkapi thuộc Tools (5→6).
+// Dữ liệu thật từ registry (router menu_groups): 10 nhóm, tổng 77 lệnh
+// hiển thị (78 registry trừ "menu"); checkapi thuộc Tools (5→6).
 // A = list dọc có mô tả · B = tile 3 cột + mô tả · C1/C2 = 2 trang.
 
 /// Dòng strip chung: "N DANH MỤC · M LỆNH KHẢ DỤNG" + pill phải.
 fn menu_var_strip(pm: &mut Pixmap, f: &Fonts, spec: &Value, y: f32, pill_text: &str) {
     let groups = ga(spec, "groups");
-    let total = gi(spec, "total", 76);
+    let total = gi(spec, "total", 77);
     tm(
         pm,
         f,
