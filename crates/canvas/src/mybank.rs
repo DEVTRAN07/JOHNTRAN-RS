@@ -368,7 +368,7 @@ pub fn render_mybank_card_template(template: u8) -> Result<Vec<u8>, String> {
 }
 
 /// Như `render_mybank_card_template` nhưng `flat = true` vẽ style
-/// "Aurora Flat" (menuStyle 7 / "flat": true): viền hairline + mono.
+/// Biến thể Flat (`flat: true`): viền hairline + mono.
 /// Mặc định (flat = false) là Aurora cũ.
 pub fn render_mybank_card_template_styled(
     template: u8,
