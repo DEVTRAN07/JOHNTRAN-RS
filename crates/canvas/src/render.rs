@@ -2096,6 +2096,8 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
     let muted = pal.mute;
 
     // Header: icon bot + JOHNTRAN-RS / DANH SÁCH TÍNH NĂNG; đồng hồ phải.
+    // "JOHNTRAN-RS" luôn accent #62dcff bold để nhấn mạnh brand
+    // (user 2026-12-05 19:05); tên nhóm/tiêu đề dùng màu random theo seed.
     let icon_r = s(22.0);
     draw_bot_icon(&mut pm, &fonts, pad + icon_r, y + icon_r, icon_r);
     draw_text_shadowed(
@@ -2106,7 +2108,7 @@ fn render_menu_grid(spec: &Value) -> Pixmap {
         y + s(15.0),
         s(22.0),
         true,
-        &text,
+        &pal.accent,
     );
     draw_text(
         &mut pm,
@@ -2352,9 +2354,11 @@ fn render_menu_flat(spec: &Value) -> Pixmap {
 
     let pad = s(24.0);
     let mut y = s(22.0);
-    // Màu chữ CỐ ĐỊNH theo vai trò (TEMPLATE §2): tiêu đề/tên nhóm/
-    // người gọi = INK, mô tả/phụ = INK2. Nền/panel/hairline/accent
+    // Màu chữ NGẪU NHIÊN theo seed (user 2026-12-05 19:05): tiêu đề/
+    // tên nhóm/người gọi = primary, mô tả/phụ = secondary — mỗi lần
+    // render ra bộ màu khác nhau trong bảng Aurora. Accent thương hiệu
     // #62dcff (số đếm, pill, PREFIX/version) và icon giữ nguyên.
+    // Riêng "JOHNTRAN-RS" header luôn accent #62dcff bold để nhấn mạnh brand.
     let tc = random_text_colors(render_seed());
     let text = tc.primary;
     let muted = tc.secondary;
@@ -2372,7 +2376,7 @@ fn render_menu_flat(spec: &Value) -> Pixmap {
         y + s(15.0),
         s(22.0),
         true,
-        &text,
+        &accent,
     );
     draw_text_mono(
         &mut pm,
@@ -3073,7 +3077,8 @@ fn menu_header_welcome(
         true,
         &st.ink,
     );
-    // "JOHNTRAN-RS" nhỏ dưới WELCOME.
+    // "JOHNTRAN-RS" nhỏ dưới WELCOME — luôn accent #62dcff để nhấn mạnh
+    // brand (user 2026-12-05 19:05).
     draw_text(
         pm,
         fonts,
@@ -3082,7 +3087,7 @@ fn menu_header_welcome(
         y + s(62.0),
         s(11.0),
         true,
-        &st.mute,
+        &Rgba::from_hex(crate::menu_style::FLAT_ACCENT, 1.0),
     );
     y + s(74.0)
 }
@@ -3108,6 +3113,8 @@ fn menu_header_pastel(
         true,
         &st.ink,
     );
+    // "JOHNTRAN-RS" nhỏ dưới tên người gọi — luôn accent #62dcff để
+    // nhấn mạnh brand (user 2026-12-05 19:05).
     draw_text(
         pm,
         fonts,
@@ -3116,7 +3123,7 @@ fn menu_header_pastel(
         y + s(56.0),
         s(11.0),
         true,
-        &st.mute,
+        &Rgba::from_hex(crate::menu_style::FLAT_ACCENT, 1.0),
     );
     y + s(68.0)
 }
@@ -3135,7 +3142,10 @@ fn menu_header_demo1(
     // Chỉ có 1 /menu duy nhất — không có "/menu [số]".
     let hint = "PREFIX / · v1.0.0";
     let hint_w = measure_text(fonts, hint, s(10.0), false);
-    draw_text(pm, fonts, "JOHNTRAN-RS", pad, y + s(14.0), s(11.0), true, &st.ink);
+    // "JOHNTRAN-RS" luôn accent #62dcff bold 13 để nhấn mạnh brand
+    // (user 2026-12-05 19:05); dòng giữa dùng màu random theo seed.
+    let brand = Rgba::from_hex(crate::menu_style::FLAT_ACCENT, 1.0);
+    draw_text(pm, fonts, "JOHNTRAN-RS", pad, y + s(14.0), s(13.0), true, &brand);
     draw_text_centered(
         pm,
         fonts,
@@ -3709,9 +3719,10 @@ fn menu_layout_starry(
 fn render_menu_styled(spec: &Value, sid: u8) -> Pixmap {
     let fonts = Fonts::load();
     let mut st = crate::menu_style::menu_style(sid);
-    // Màu chữ CỐ ĐỊNH theo vai trò (TEMPLATE §2): mọi style nay vẽ
-    // trên nền phẳng tối nên đều dùng bộ 3 sáng INK/INK2/ACCENT —
-    // kể cả style 4/5 vốn có nền sáng (nền sáng đã bỏ theo §1).
+    // Màu chữ NGẪU NHIÊN theo seed (user 2026-12-05 19:05): mọi style
+    // nay vẽ trên nền phẳng tối nên đều dùng bộ 3 sáng random từ bảng
+    // Aurora — kể cả style 4/5 vốn có nền sáng (nền sáng đã bỏ theo §1).
+    // Accent thương hiệu #62dcff (pill/số đếm) giữ nguyên.
     let tc = random_text_colors(render_seed());
     st.ink = tc.primary;
     st.mute = tc.secondary;
@@ -9918,11 +9929,12 @@ mod tests {
     }
 
     /// "Aurora Flat" (menuStyle 7): menu 10 nhóm/81 lệnh render đúng khổ
-    /// 750x527, nền phẳng #0a0f1a; màu chữ tiêu đề CỐ ĐỊNH theo vai trò
-    /// (TEMPLATE §2: INK #f4f9ff — render 10 lần vẫn cùng 1 màu).
-    /// Nền/panel/accent giữ nguyên: góc (0,0) vẫn #0a0f1a.
+    /// 750x527, nền phẳng #0a0f1a; màu chữ tiêu đề NGẪU NHIÊN theo seed
+    /// (user 2026-12-05 19:05) — header "JOHNTRAN-RS" luôn accent
+    /// #62dcff bold, tên nhóm/phụ đổi màu theo lần render trong bảng
+    /// Aurora. Nền/panel giữ nguyên: góc (0,0) vẫn #0a0f1a.
     #[test]
-    fn menu_flat_style7_render_750x527_mau_chu_co_dinh() {
+    fn menu_flat_style7_render_750x527_mau_chu_random() {
         let spec = json!({
             "type": "menu",
             "menuStyle": 7,
@@ -9957,14 +9969,22 @@ mod tests {
         );
         // Vùng tiêu đề (x 70..400, y 15..60 — "JOHNTRAN-RS" + dòng phụ,
         // không gồm đồng hồ góc phải): 10 lần render đều phải có chữ
-        // INK #f4f9ff cố định (không đổi màu theo lần render).
+        // accent #62dcff (header brand luôn nhấn mạnh), và 10 lần
+        // render KHÔNG được byte-identical (màu random đổi theo seed).
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        seen.insert(png1);
         for _ in 0..10 {
             let png = dispatch(&spec).expect("menu flat lap lai");
             assert!(
-                has_color_in_region(&png, "#f4f9ff", 70, 15, 400, 60),
-                "tieu de menu Flat phai co mau chu INK #f4f9ff co dinh"
+                has_color_in_region(&png, "#62dcff", 70, 15, 400, 60),
+                "tieu de menu Flat phai co header JOHNTRAN-RS accent #62dcff"
             );
+            seen.insert(png);
         }
+        assert!(
+            seen.len() > 1,
+            "10 lan render menu Flat phai co hon 1 mau (random theo seed)"
+        );
         // "flat": true cũng bật Flat (đường dùng cho media/mybank/tutien).
         let mut spec_flat = spec.clone();
         let obj = spec_flat.as_object_mut().unwrap();
@@ -9973,8 +9993,8 @@ mod tests {
         let png3 = dispatch(&spec_flat).expect("menu flat=true");
         assert_eq!(png_size(&png3), (750, 527));
         assert!(
-            has_color_in_region(&png3, "#f4f9ff", 70, 15, 400, 60),
-            "\"flat\": true cung phai co mau chu INK #f4f9ff co dinh"
+            has_color_in_region(&png3, "#62dcff", 70, 15, 400, 60),
+            "\"flat\": true cung phai co header JOHNTRAN-RS accent #62dcff"
         );
     }
 
@@ -10137,11 +10157,11 @@ mod tests {
         assert_eq!(png_size(&png), (750, 506));
     }
 
-    /// Tiêu đề /stk (bảng mục) CỐ ĐỊNH theo vai trò (TEMPLATE §2):
-    /// dải tiêu đề (y 20..55) luôn có chữ ACCENT #62dcff, và 10 lần
-    /// render phải byte-identical (không đổi màu theo lần render).
+    /// Tiêu đề /stk (bảng mục) NGẪU NHIÊN theo seed (user 2026-12-05
+    /// 19:05): dải tiêu đề (y 20..55) luôn có chữ màu trong bảng Aurora
+    /// (title dùng tc.accent), và 10 lần render KHÔNG được byte-identical.
     #[test]
-    fn stk_categories_tieu_de_mau_co_dinh() {
+    fn stk_categories_tieu_de_mau_random() {
         let cats: Vec<_> = (1..=10u32)
             .map(|i| {
                 let (first, last) = ((i - 1) * 20 + 1, i * 20);
@@ -10156,21 +10176,23 @@ mod tests {
             "footerLeft": "Xem chi tiết mục: stk dis muc <1-10> (Ví dụ: stk dis muc 1)",
             "footerRight": "Ghép khung: stk dis <1-168> (Ví dụ: stk dis 1)"
         });
-        let mut first: Option<Vec<u8>> = None;
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for _ in 0..10 {
             let png = dispatch(&spec).expect("stk-categories lap lai");
+            // Tiêu đề phải có chữ màu trong bảng Aurora cho phép.
+            let has_palette = crate::theme::RANDOM_TEXT_COLORS
+                .iter()
+                .any(|c| has_color_in_region(&png, c, 0, 20, 750, 55));
             assert!(
-                has_color_in_region(&png, "#62dcff", 0, 20, 750, 55),
-                "tieu de /stk phai co mau chu ACCENT #62dcff co dinh"
+                has_palette,
+                "tieu de /stk phai co mau chu trong bang Aurora"
             );
-            match &first {
-                None => first = Some(png),
-                Some(prev) => assert_eq!(
-                    prev, &png,
-                    "10 lan render /stk phai byte-identical (mau co dinh)"
-                ),
-            }
+            seen.insert(png);
         }
+        assert!(
+            seen.len() > 1,
+            "10 lan render /stk phai co hon 1 mau (random theo seed)"
+        );
     }
 
     #[test]
@@ -11451,11 +11473,12 @@ mod tests {
         assert_eq!(seat_layout(4, false)[1], (22.0, 380.0, 230.0, 96.0));
     }
 
-    /// Màu chữ CỐ ĐỊNH theo vai trò (TEMPLATE §2): cùng 1 spec menu render
-    /// nhiều lần phải cho ra cùng 1 màu tiêu đề INK #f4f9ff ở mọi lần
-    /// (không đổi màu theo lần render như trước).
+    /// Màu chữ NGẪU NHIÊN theo seed (user 2026-12-05 19:05): cùng 1
+    /// spec menu render nhiều lần — header "JOHNTRAN-RS" luôn accent
+    /// #62dcff bold, còn tên nhóm/phụ đổi màu trong bảng Aurora theo
+    /// lần render (không còn cố định 1 màu).
     #[test]
-    fn menu_render_nhieu_lan_mau_chu_co_dinh() {
+    fn menu_render_nhieu_lan_mau_chu_random() {
         let spec = json!({
             "type": "menu",
             "requesterName": "Quang Tran",
@@ -11467,14 +11490,20 @@ mod tests {
                 {"name": "Utility", "usage": "6 lệnh", "category": "Tiện ích dùng chung", "slug": "public"}
             ]
         });
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for _ in 0..6 {
             let png = dispatch(&spec).expect("menu");
             assert_eq!(png_size(&png), (750, 527));
             assert!(
-                has_color_in_region(&png, "#f4f9ff", 70, 15, 400, 60),
-                "render menu lap lai phai giu mau chu INK #f4f9ff co dinh"
+                has_color_in_region(&png, "#62dcff", 70, 15, 400, 60),
+                "render menu lap lai phai co header JOHNTRAN-RS accent #62dcff"
             );
+            seen.insert(png);
         }
+        assert!(
+            seen.len() > 1,
+            "6 lan render menu phai co hon 1 mau (random theo seed)"
+        );
     }
 
     /// 2 mẫu tb của /style đều render ra PNG thật; tbStyle lạ → về

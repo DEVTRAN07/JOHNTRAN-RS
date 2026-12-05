@@ -19,9 +19,11 @@ use crate::menu_style::{
 };
 use crate::theme::{
     circle_path, draw_text, draw_text_max, encode_png, fill_path, fill_rect, fill_round_rect,
-    measure_text, new_pixmap, stroke_path, stroke_round_rect, wrap_text_lines, Fonts, Rgba,
+    measure_text, new_pixmap, random_text_colors, render_seed, stroke_path, stroke_round_rect,
+    wrap_text_lines, Fonts, RandomTextColors, Rgba,
 };
 use serde_json::Value;
+use std::cell::Cell;
 use tiny_skia::Pixmap;
 
 // --- Kích thước khung (TEMPLATE §1/§4/§7) -------------------------------
@@ -35,11 +37,29 @@ const FOOT_EXTRA: f32 = 120.0; // BODY_TOP + body_h + FOOT_EXTRA = cao card
 const NOFOOT_EXTRA: f32 = 32.0; // card không footer (tb)
 
 // --- Màu ---------------------------------------------------------------
+// Bộ 3 màu chữ của lần render unified hiện tại — NGẪU NHIÊN theo seed
+// (user 2026-12-05 19:05: màu random phải thấy được trên card).
+// Đặt ở đầu `render_unified`; `ink()`/`ink2()` đọc từ đây. Mặc định
+// (không qua `render_unified`, vd test gọi helper trực tiếp) là bộ
+// cố định TEMPLATE §2. `accent()` KHÔNG random — luôn #62dcff thương
+// hiệu (thanh tiến độ, pill, ring, badge giữ nguyên).
+thread_local! {
+    static TEXT_COLORS: Cell<Option<RandomTextColors>> = const { Cell::new(None) };
+}
+
 fn ink() -> Rgba {
-    Rgba::from_hex(FLAT_INK, 1.0)
+    TEXT_COLORS.with(|c| {
+        c.get()
+            .map(|tc| tc.primary)
+            .unwrap_or_else(|| Rgba::from_hex(FLAT_INK, 1.0))
+    })
 }
 fn ink2() -> Rgba {
-    Rgba::from_hex(FLAT_INK2, 1.0)
+    TEXT_COLORS.with(|c| {
+        c.get()
+            .map(|tc| tc.secondary)
+            .unwrap_or_else(|| Rgba::from_hex(FLAT_INK2, 1.0))
+    })
 }
 fn mute() -> Rgba {
     Rgba::from_hex(FLAT_MUTE, 1.0)
@@ -409,7 +429,8 @@ fn header(pm: &mut Pixmap, f: &Fonts, spec: &Value) {
     let name = if name.is_empty() { "Người dùng" } else { name };
     avatar(pm, f, 62.0, 62.0, 44.0, name);
     tmax(pm, f, name, 96.0, 60.0, 460.0, 22.0, true, ink());
-    tm(pm, f, &spaced("JOHNTRAN"), 96.0, 80.0, 11.0, true, accent());
+    // "JOHNTRAN" nhấn mạnh: accent #62dcff bold, 13px (user 2026-12-05 19:05).
+    tm(pm, f, &spaced("JOHNTRAN"), 96.0, 80.0, 13.0, true, accent());
     let chip = gs(spec, "chip");
     if !chip.is_empty() {
         pill(pm, f, CX1, 48.0, chip, accent(), accent().a(0.6));
@@ -1797,6 +1818,8 @@ fn family_draw(family: &str, pm: &mut Pixmap, f: &Fonts, spec: &Value, y: f32) -
 /// Vẽ 1 card theo TEMPLATE 1 mẫu duy nhất. `spec.family` = tên họ
 /// (menu, scl-search, ...). Trả PNG bytes.
 pub fn render_unified(spec: &Value) -> Result<Vec<u8>, String> {
+    // Màu chữ random cho lần render này (xem TEXT_COLORS ở trên).
+    TEXT_COLORS.with(|c| c.set(Some(random_text_colors(render_seed()))));
     let family = gs(spec, "family");
     let family = if family.is_empty() { "menu" } else { family };
     let no_footer = family == "tb";
@@ -1824,7 +1847,9 @@ mod tests {
     }
 
     /// Shell thống nhất: menu mẫu render đúng khổ 750, nền phẳng
-    /// #0a0f1a ở góc, 2 lần render byte-identical (màu cố định §2).
+    /// #0a0f1a ở góc. Màu chữ nay random theo seed (user 2026-12-05
+    /// 19:05) nên 2 lần render KHÔNG còn byte-identical — chỉ assert
+    /// khổ + nền, không assert bằng byte.
     #[test]
     fn unified_menu_renders_750_va_on_dinh() {
         let spec = json!({
@@ -1838,7 +1863,7 @@ mod tests {
         let png1 = render_unified(&spec).expect("unified menu");
         assert_eq!(png_size(&png1).0, 750);
         let png2 = render_unified(&spec).expect("unified menu lan 2");
-        assert_eq!(png1, png2, "render_unified 2 lần phải giống hệt nhau");
+        assert_eq!(png_size(&png2).0, 750);
         let img = image::load_from_memory(&png1).expect("decode png").to_rgba8();
         let px = img.get_pixel(0, 0);
         assert_eq!((px[0], px[1], px[2]), (0x0a, 0x0f, 0x1a));

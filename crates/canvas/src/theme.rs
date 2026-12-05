@@ -183,10 +183,10 @@ pub fn sanitize_glyphs(text: &str) -> String {
     out
 }
 
-/// Seed theo thời gian (xorshift64*). Trước đây dùng cho màu chữ
-/// ngẫu nhiên; từ port TEMPLATE 2026-12-04 màu chữ đã cố định theo
-/// vai trò nên seed không còn đổi màu — giữ hàm cho call-site cũ
-/// (truyền seed vào các hàm màu nay xác định) và các dùng khác.
+/// Seed theo thời gian (xorshift64*), đổi mỗi lần render — dùng để
+/// chọn màu chữ ngẫu nhiên (khôi phục 2026-12-05 theo yêu cầu user:
+/// màu random phải thấy được trên card; port TEMPLATE 2026-12-04
+/// đã làm màu cố định nên seed từng bị bỏ qua, nay dùng lại).
 pub fn render_seed() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now()
@@ -201,23 +201,23 @@ pub fn render_seed() -> u64 {
     x.wrapping_mul(0x2545f4914f6cdd1d)
 }
 
-/// Màu chữ CỐ ĐỊNH theo vai trò — TEMPLATE §2/§10 (port 2026-12-04:
-/// bỏ random mỗi lần render). Giữ tên hàm + struct để không đổi
-/// call-site; `seed` giữ trong signature nhưng không còn ảnh hưởng
-/// màu (mọi lần render ra cùng 1 bộ màu).
+/// Bảng màu chữ ngẫu nhiên Aurora — 7 màu sáng, đọc tốt trên nền
+/// tối #0a0f1a/#101c2e. Mỗi lần render chọn 3 màu khác nhau từ bảng
+/// này theo seed (xem `random_text_colors`).
 pub const RANDOM_TEXT_COLORS: [&str; 7] = [
     "#65e8ff", "#a1d9ff", "#8dffe8", "#c3a5ff", "#ffaddd", "#82b7ff", "#e6f7ff",
 ];
 
-/// Bảng màu chữ TỐI cũ (nền sáng) — giữ cho tham chiếu; hàm
-/// `random_text_colors_dark` nay trả bộ 3 tối cố định lấy từ bảng này.
+/// Bảng màu chữ TỐI (nền sáng) — mỗi lần render chọn 3 màu theo seed
+/// từ bảng này (xem `random_text_colors_dark`); mọi màu đều đủ đậm
+/// để đọc trên nền sáng.
 pub const RANDOM_TEXT_COLORS_DARK: [&str; 7] = [
     "#1a56db", "#b91c1c", "#047857", "#6d28d9", "#b45309", "#0e7490", "#be185d",
 ];
 
-/// 3 màu chữ cố định cho 1 lần render: primary (chữ chính),
-/// secondary (chữ phụ/mờ), accent (tiêu đề/label accent) — theo
-/// TEMPLATE §2: INK #f4f9ff / INK2 #c7d6e8 / ACCENT #62dcff.
+/// 3 màu chữ cho 1 lần render: primary (chữ chính), secondary
+/// (chữ phụ/mờ), accent (tiêu đề/label accent) — 3 màu KHÁC NHAU,
+/// chọn theo seed từ bảng Aurora (xem `random_text_colors`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RandomTextColors {
     pub primary: Rgba,
@@ -225,29 +225,56 @@ pub struct RandomTextColors {
     pub accent: Rgba,
 }
 
-/// Màu chữ cố định theo vai trò (TEMPLATE §2): INK / INK2 / ACCENT.
-/// `seed` không còn đổi màu — render 2 lần giống hệt nhau.
-pub fn random_text_colors(_seed: u64) -> RandomTextColors {
+/// 1 bước xorshift64* — trộn seed để chọn màu (cùng họ với `render_seed`).
+fn xorshift_step(mut x: u64) -> u64 {
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    x.wrapping_mul(0x2545f4914f6cdd1d)
+}
+
+/// Chọn 3 màu KHÁC NHAU từ `palette` theo seed (Fisher–Yates rút gọn
+/// trên chỉ số). Xác định theo seed (cùng seed → cùng bộ 3), seed
+/// khác nhau thường ra bộ 3 khác nhau — màu chữ random mỗi lần render
+/// (user 2026-12-05 19:05), vẫn trong bảng màu Aurora cho phép.
+/// `palette` phải có ít nhất 3 màu (bảng 7 màu dùng trong crate này).
+fn pick_text_colors(seed: u64, palette: &[&str]) -> RandomTextColors {
+    debug_assert!(palette.len() >= 3, "pick_text_colors cần bảng >= 3 màu");
+    let n = palette.len();
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut x = seed ^ 0x9e3779b97f4a7c15;
+    for i in 0..3 {
+        x = xorshift_step(x);
+        let j = i + (x % (n - i) as u64) as usize;
+        idx.swap(i, j);
+    }
+    let at = |k: usize| palette[idx[k]];
     RandomTextColors {
-        primary: Rgba::from_hex("#f4f9ff", 1.0),
-        secondary: Rgba::from_hex("#c7d6e8", 1.0),
-        accent: Rgba::from_hex("#62dcff", 1.0),
+        primary: Rgba::from_hex(at(0), 1.0),
+        secondary: Rgba::from_hex(at(1), 1.0),
+        accent: Rgba::from_hex(at(2), 1.0),
     }
 }
 
-/// Màu chữ TỐI cố định cho nền sáng (menu style 4/5 cũ): 3 màu đậm
-/// khác nhau trong bảng tối, `seed` không còn đổi màu.
-pub fn random_text_colors_dark(_seed: u64) -> RandomTextColors {
-    RandomTextColors {
-        primary: Rgba::from_hex("#1a56db", 1.0),
-        secondary: Rgba::from_hex("#047857", 1.0),
-        accent: Rgba::from_hex("#0e7490", 1.0),
-    }
+/// 3 màu chữ ngẫu nhiên theo seed từ bảng Aurora sáng: primary /
+/// secondary / accent là 3 màu khác nhau, đủ sáng trên nền tối.
+/// Cùng seed → cùng bộ màu; khác seed → thường ra bộ màu khác.
+pub fn random_text_colors(seed: u64) -> RandomTextColors {
+    pick_text_colors(seed, &RANDOM_TEXT_COLORS)
 }
 
-/// Chọn 3 màu ĐẦU TIÊN khác nhau từ 1 bảng màu cho trước — xác định,
-/// không random theo seed (giữ signature cũ cho call-site còn dùng).
-pub fn random_text_colors_from(palette: &[&str], _seed: u64) -> RandomTextColors {
+/// 3 màu chữ ngẫu nhiên theo seed từ bảng tối (nền sáng): 3 màu
+/// khác nhau, đều đủ đậm để đọc trên nền pastel/kính mờ sáng.
+pub fn random_text_colors_dark(seed: u64) -> RandomTextColors {
+    pick_text_colors(seed, &RANDOM_TEXT_COLORS_DARK)
+}
+
+/// Chọn 3 màu khác nhau từ 1 bảng màu cho trước theo seed. Bảng ngắn
+/// (< 3 màu) thì giữ hành vi cũ: 3 màu đầu, thiếu thì lặp màu đầu.
+pub fn random_text_colors_from(palette: &[&str], seed: u64) -> RandomTextColors {
+    if palette.len() >= 3 {
+        return pick_text_colors(seed, palette);
+    }
     let mut picked: Vec<&str> = Vec::new();
     for c in palette {
         if !picked.contains(c) {
@@ -268,10 +295,10 @@ pub fn random_text_colors_from(palette: &[&str], _seed: u64) -> RandomTextColors
 }
 
 impl Palette {
-    /// Đổi màu chữ chính/phụ/mờ của palette sang 3 màu CỐ ĐỊNH theo
-    /// vai trò (TEMPLATE §2 — không còn random theo seed) và trả bộ
-    /// màu đó để dùng cho chữ accent. Khung/nền/viền/accent thương
-    /// hiệu/màu ngữ nghĩa (xanh lá/đỏ/vàng) giữ nguyên — chỉ chữ đổi màu.
+    /// Đổi màu chữ chính/phụ/mờ của palette sang 3 màu NGẪU NHIÊN theo
+    /// seed (bảng Aurora) và trả bộ màu đó để dùng cho chữ accent.
+    /// Khung/nền/viền/accent thương hiệu/màu ngữ nghĩa (xanh lá/đỏ/vàng)
+    /// giữ nguyên — chỉ chữ đổi màu.
     pub fn randomize_text(&mut self, seed: u64) -> RandomTextColors {
         let tc = random_text_colors(seed);
         self.ink = tc.primary;
@@ -281,10 +308,17 @@ impl Palette {
     }
 }
 
-/// Port JS theme.randomTextColor — nay trả ACCENT cố định #62dcff
-/// (TEMPLATE §2); `seed` giữ trong signature cho call-site cũ.
-pub fn random_text_color(_seed: &str) -> Rgba {
-    Rgba::from_hex("#62dcff", 1.0)
+/// Port JS theme.randomTextColor — nay chọn 1 màu trong bảng Aurora
+/// theo hash của `seed` (mỗi lần render ra màu khác nhau).
+pub fn random_text_color(seed: &str) -> Rgba {
+    // FNV-1a 64-bit trên chuỗi seed.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in seed.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let idx = (xorshift_step(h) % RANDOM_TEXT_COLORS.len() as u64) as usize;
+    Rgba::from_hex(RANDOM_TEXT_COLORS[idx], 1.0)
 }
 
 pub fn new_pixmap(w: u32, h: u32) -> Pixmap {
@@ -2160,56 +2194,76 @@ mod tests {
     /// load ảnh sẽ ra kết quả sai ngẫu nhiên.
     static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Màu chữ CỐ ĐỊNH theo vai trò (TEMPLATE §2): 3 màu khác nhau,
-    /// đúng INK / INK2 / ACCENT, cùng seed hay khác seed đều ra cùng
-    /// 1 bộ màu (render 2 lần giống hệt nhau).
+    /// Màu chữ NGẪU NHIÊN theo seed (user 2026-12-05 19:05): 3 màu
+    /// khác nhau, đều trong bảng Aurora cho phép; cùng seed → cùng
+    /// bộ màu (deterministic), khác seed → bộ màu thay đổi.
     #[test]
     fn random_text_colors_ba_mau_khac_nhau_trong_bang() {
         let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
-        let tc = random_text_colors(12345);
-        assert_eq!(hex(tc.primary), "#f4f9ff", "primary phải là INK");
-        assert_eq!(hex(tc.secondary), "#c7d6e8", "secondary phải là INK2");
-        assert_eq!(hex(tc.accent), "#62dcff", "accent phải là ACCENT");
-        // Cùng seed → cùng bộ màu (deterministic).
-        assert_eq!(tc, random_text_colors(12345));
-        // Khác seed → VẪN cùng bộ màu (màu cố định, không random).
-        for s in 0..50u64 {
-            assert_eq!(tc, random_text_colors(s), "seed {s} phải ra cùng bộ màu");
+        for s in [0u64, 1, 12345, 999_999] {
+            let tc = random_text_colors(s);
+            let colors = [hex(tc.primary), hex(tc.secondary), hex(tc.accent)];
+            for c in &colors {
+                assert!(
+                    RANDOM_TEXT_COLORS.contains(&c.as_str()),
+                    "màu {c} phải nằm trong bảng Aurora cho phép"
+                );
+            }
+            assert_ne!(colors[0], colors[1], "primary khác secondary (seed {s})");
+            assert_ne!(colors[0], colors[2], "primary khác accent (seed {s})");
+            assert_ne!(colors[1], colors[2], "secondary khác accent (seed {s})");
+            // Cùng seed → cùng bộ màu (deterministic).
+            assert_eq!(tc, random_text_colors(s));
         }
+        // Khác seed → bộ màu THAY ĐỔI (random thật, không còn cố định):
+        // trong 50 seed phải có hơn 1 bộ 3 khác nhau.
+        let trios: std::collections::HashSet<(String, String, String)> = (0..50u64)
+            .map(|s| {
+                let tc = random_text_colors(s);
+                (hex(tc.primary), hex(tc.secondary), hex(tc.accent))
+            })
+            .collect();
+        assert!(trios.len() > 1, "50 seed phải ra hơn 1 bộ màu, got {}", trios.len());
     }
 
-    /// Màu chữ TỐI cố định cho nền sáng: 3 màu khác nhau, đều nằm
-    /// trong bảng tối cho phép, cùng seed hay khác seed đều ra cùng
-    /// 1 bộ màu. Mọi màu trong bảng tối đều đủ đậm để đọc trên nền sáng.
+    /// Màu chữ TỐI ngẫu nhiên theo seed (nền sáng): 3 màu khác nhau,
+    /// đều nằm trong bảng tối cho phép, đủ đậm để đọc trên nền sáng;
+    /// cùng seed → cùng bộ màu, khác seed → bộ màu thay đổi.
     #[test]
     fn random_text_colors_dark_ba_mau_khac_nhau_trong_bang() {
         let _theme_guard = THEME_TEST_LOCK.lock().unwrap();
         let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
-        let tc = random_text_colors_dark(12345);
-        let colors = [hex(tc.primary), hex(tc.secondary), hex(tc.accent)];
-        for c in &colors {
-            assert!(
-                RANDOM_TEXT_COLORS_DARK.contains(&c.as_str()),
-                "màu {c} phải nằm trong bảng tối cho phép"
-            );
-            // Độ sáng tương đối thấp: đọc được trên nền pastel/kính mờ sáng.
-            let (r, g, b) = (
-                u32::from_str_radix(&c[1..3], 16).unwrap(),
-                u32::from_str_radix(&c[3..5], 16).unwrap(),
-                u32::from_str_radix(&c[5..7], 16).unwrap(),
-            );
-            let lum = (r * 299 + g * 587 + b * 114) / 1000;
-            assert!(lum < 128, "màu {c} quá sáng cho nền sáng (lum {lum})");
+        for s in [0u64, 1, 12345, 999_999] {
+            let tc = random_text_colors_dark(s);
+            let colors = [hex(tc.primary), hex(tc.secondary), hex(tc.accent)];
+            for c in &colors {
+                assert!(
+                    RANDOM_TEXT_COLORS_DARK.contains(&c.as_str()),
+                    "màu {c} phải nằm trong bảng tối cho phép"
+                );
+                // Độ sáng tương đối thấp: đọc được trên nền pastel/kính mờ sáng.
+                let (r, g, b) = (
+                    u32::from_str_radix(&c[1..3], 16).unwrap(),
+                    u32::from_str_radix(&c[3..5], 16).unwrap(),
+                    u32::from_str_radix(&c[5..7], 16).unwrap(),
+                );
+                let lum = (r * 299 + g * 587 + b * 114) / 1000;
+                assert!(lum < 128, "màu {c} quá sáng cho nền sáng (lum {lum})");
+            }
+            assert_ne!(colors[0], colors[1], "primary khác secondary (seed {s})");
+            assert_ne!(colors[0], colors[2], "primary khác accent (seed {s})");
+            assert_ne!(colors[1], colors[2], "secondary khác accent (seed {s})");
+            assert_eq!(tc, random_text_colors_dark(s));
         }
-        assert_ne!(colors[0], colors[1], "primary khác secondary");
-        assert_ne!(colors[0], colors[2], "primary khác accent");
-        assert_ne!(colors[1], colors[2], "secondary khác accent");
-        assert_eq!(tc, random_text_colors_dark(12345));
-        // Khác seed → vẫn cùng bộ màu (màu cố định, không random).
-        for s in 0..50u64 {
-            assert_eq!(tc, random_text_colors_dark(s), "seed {s} phải ra cùng bộ màu");
-        }
+        // Khác seed → bộ màu thay đổi.
+        let trios: std::collections::HashSet<(String, String, String)> = (0..50u64)
+            .map(|s| {
+                let tc = random_text_colors_dark(s);
+                (hex(tc.primary), hex(tc.secondary), hex(tc.accent))
+            })
+            .collect();
+        assert!(trios.len() > 1, "50 seed phải ra hơn 1 bộ màu, got {}", trios.len());
     }
 
     /// randomize_text đổi đúng ink/ink2/mute, giữ nguyên accent thương hiệu
