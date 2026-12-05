@@ -37,22 +37,22 @@ impl Default for PrivacyConfig {
 #[derive(Debug, Clone)]
 pub struct ServicesConfig {
     pub media_downloader_url: String,
-    pub tiktok_api_url: String,
+    /// Base URL service JT-API riêng (`apps/jt-api`, cổng mặc định
+    /// 8001); trống = chưa cấu hình (checkapi báo CHƯA CẤU HÌNH).
+    pub jt_api_base_url: String,
     pub facebook_api_url: String,
     /// Token Graph API. Trong config.toml key thật là `facebook_access_token`
     /// (parser chấp nhận cả `facebook_api_token` làm alias).
     pub facebook_api_token: String,
-    pub dpaste_url: String,
 }
 
 impl Default for ServicesConfig {
     fn default() -> Self {
         Self {
             media_downloader_url: String::new(),
-            tiktok_api_url: String::new(),
+            jt_api_base_url: String::new(),
             facebook_api_url: "https://graph.facebook.com/v19.0".to_string(),
             facebook_api_token: String::new(),
-            dpaste_url: "https://dpaste.com/api/v2/".to_string(),
         }
     }
 }
@@ -633,12 +633,13 @@ fn apply_env_value(cfg: &mut Config, path: &[String], raw: &str) {
         ("services", "media_downloader_url", 2) => {
             cfg.services.media_downloader_url = unquote(raw)
         }
-        ("services", "tiktok_api_url", 2) => cfg.services.tiktok_api_url = unquote(raw),
+        ("services", "jt_api_base_url", 2) => {
+            cfg.services.jt_api_base_url = unquote(raw)
+        }
         ("services", "facebook_api_url", 2) => cfg.services.facebook_api_url = unquote(raw),
         ("services", "facebook_api_token" | "facebook_access_token", 2) => {
             cfg.services.facebook_api_token = unquote(raw)
         }
-        ("services", "dpaste_url", 2) => cfg.services.dpaste_url = unquote(raw),
         ("music", "max_results", 2) => {
             cfg.music.max_results = parse_u32_env(raw, cfg.music.max_results)
         }
@@ -1190,12 +1191,13 @@ fn apply_toml_scalar(cfg: &mut Config, section: &str, key: &str, val: &TomlValue
         ("services", "media_downloader_url") => {
             cfg.services.media_downloader_url = toml_str(val)
         }
-        ("services", "tiktok_api_url") => cfg.services.tiktok_api_url = toml_str(val),
+        ("services", "jt_api_base_url") => {
+            cfg.services.jt_api_base_url = toml_str(val)
+        }
         ("services", "facebook_api_url") => cfg.services.facebook_api_url = toml_str(val),
         ("services", "facebook_api_token" | "facebook_access_token") => {
             cfg.services.facebook_api_token = toml_str(val)
         }
-        ("services", "dpaste_url") => cfg.services.dpaste_url = toml_str(val),
         ("music", "max_results") => {
             cfg.music.max_results = toml_u64(val, cfg.music.max_results as u64) as u32
         }
@@ -1562,14 +1564,13 @@ pub fn load(path: &str) -> Config {
                 ("services", "media_downloader_url") => {
                     cfg.services.media_downloader_url = strip_quotes(val)
                 }
-                ("services", "tiktok_api_url") => cfg.services.tiktok_api_url = strip_quotes(val),
-                ("services", "facebook_api_url") => {
-                    cfg.services.facebook_api_url = strip_quotes(val)
+                ("services", "jt_api_base_url") => {
+                    cfg.services.jt_api_base_url = strip_quotes(val)
                 }
+                ("services", "facebook_api_url") => cfg.services.facebook_api_url = strip_quotes(val),
                 ("services", "facebook_api_token" | "facebook_access_token") => {
                     cfg.services.facebook_api_token = strip_quotes(val)
                 }
-                ("services", "dpaste_url") => cfg.services.dpaste_url = strip_quotes(val),
                 ("music", "max_results") => {
                     cfg.music.max_results = parse_u32(val, cfg.music.max_results)
                 }
@@ -1749,20 +1750,16 @@ mod tests {
             "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
         );
         assert!(!cfg.privacy.allow_all_hosts);
-        assert_eq!(cfg.privacy.allowed_hosts.len(), 51);
+        assert_eq!(cfg.privacy.allowed_hosts.len(), 45);
         assert!(cfg.privacy.allowed_hosts.contains(&"soundcloud.com".to_string()));
-        assert!(cfg
-            .privacy
-            .allowed_hosts
-            .contains(&"dict.minhqnd.com".to_string()));
+        // dict.minhqnd.com đã gỡ: /ghepchu dùng từ điển local từ 2026-12-05.
         assert_eq!(cfg.services.media_downloader_url, "");
-        assert_eq!(cfg.services.tiktok_api_url, "");
+        assert_eq!(cfg.services.jt_api_base_url, "");
         assert_eq!(
             cfg.services.facebook_api_url,
             "https://graph.facebook.com/v19.0"
         );
         assert_eq!(cfg.services.facebook_api_token, "");
-        assert_eq!(cfg.services.dpaste_url, "https://dpaste.com/api/v2/");
         assert_eq!(cfg.music.max_results, 5);
         assert_eq!(cfg.music.cache_ttl, 300_000);
         assert_eq!(cfg.music.soundcloud_client_id, "");

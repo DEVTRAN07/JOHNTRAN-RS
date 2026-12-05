@@ -8,6 +8,7 @@
 
 mod health;
 mod listen;
+mod paste;
 mod self_update;
 mod update_report;
 

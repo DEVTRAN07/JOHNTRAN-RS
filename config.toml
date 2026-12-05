@@ -76,9 +76,6 @@ allowed_hosts = [ # host/suffix được phép (vd: soundcloud.com khớp cả a
   "soundcloud.cloud",
   "api-v2.soundcloud.com",
   "translate.google.com",
-  "www.tikwm.com",
-  "tikwm.com",
-  "api.tikwm.com",
   "thoitietmiennam.edu.vn", # Nguồn ảnh nền Aurora trong thư mục theme/
   "tiktok.com",
   "vm.tiktok.com",
@@ -89,7 +86,6 @@ allowed_hosts = [ # host/suffix được phép (vd: soundcloud.com khớp cả a
   "tiktokcdn.com",
   "youtube.com",
   "youtu.be",
-  "noembed.com",
   "raw.githubusercontent.com",
   "googlevideo.com",
   "facebook.com",
@@ -107,7 +103,6 @@ allowed_hosts = [ # host/suffix được phép (vd: soundcloud.com khớp cả a
   "pinimg.com",
   "i.pinimg.com",
   "drive.google.com",
-  "dpaste.com",
   "googleusercontent.com",
   "stickers.zaloapp.com",
   "zalo.me",
@@ -121,7 +116,6 @@ allowed_hosts = [ # host/suffix được phép (vd: soundcloud.com khớp cả a
   "lrclib.net",
   "cloudflare-dns.com",
   "dns.google",
-  "dict.minhqnd.com",
 ]
 
 # ===== DỊCH VỤ NGOÀI (chỉ chạy khi admin tự cấu hình endpoint) =====
@@ -129,17 +123,15 @@ allowed_hosts = [ # host/suffix được phép (vd: soundcloud.com khớp cả a
 [services]
 # --- Tải media (autodown) ---
 media_downloader_url = "" # endpoint tải media genergic (autodown)
-# --- TikTok/Douyin ---
-tiktok_api_url = "" # endpoint lấy VIDEO tiktok/douyin (autodown). ĐỂ TRỐNG = dùng tikwm.com mặc định
+jt_api_base_url = "" # base URL service JT-API riêng (apps/jt-api, cổng mặc định 8001); trống = chưa cấu hình
 # --- Facebook (cardfb) ---
 facebook_api_url = "https://graph.facebook.com/v19.0" # endpoint Graph API cho /cardfb
 facebook_access_token = "" # token Graph API (lấy ở developers.facebook.com). ĐỂ TRỐNG = /cardfb báo cách bật. Set via env SERVICES__FACEBOOK_ACCESS_TOKEN or paste locally (do not commit)
 # --- Tiện ích ---
-dpaste_url = "https://dpaste.com/api/v2/" # paste text trực tuyến (adc)
 
-# ===== ĐỌC GIỌNG NÓI (/noi — Google TTS miễn phí) + CHAT AI (/ask) =====
+# ===== ĐỌC GIỌNG NÓI (/noi — say local macOS, fallback Google TTS) + CHAT AI (/ask) =====
 [ai]
-tts_enabled = true # bật lệnh /noi đọc giọng nói bằng Google TTS (miễn phí)
+tts_enabled = true # bật lệnh /noi: ưu tiên giọng Việt local của lệnh say (macOS, có sẵn, không cài thêm); máy chưa có giọng Việt thì fallback Google TTS (miễn phí)
 # /ask — chat với AI (GPT + Gemini đua song song, model nhanh nhất thắng).
 # KEY KHÔNG GHI VÀO FILE NÀY — ghi vào file .env cạnh config.toml
 # (OPENAI_API_KEY, GEMINI_API_KEY), file .env đã bị chặn commit.

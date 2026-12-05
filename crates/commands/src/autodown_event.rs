@@ -9,9 +9,11 @@
 //!
 //! Trình tải chính là yt-dlp (binary ngoài, 1000+ trang): trích media
 //! trực tiếp qua `yt-dlp --dump-json`, fallback extractor cũ theo
-//! nền tảng khi yt-dlp lỗi (TikTok: tikwm; còn lại: og-meta/page-scan).
-//! Máy chạy bot cần cài yt-dlp (`brew install yt-dlp` trên Mac);
-//! thiếu binary thì autodown báo rõ về nhóm thay vì lỗi chung chung.
+//! nền tảng khi yt-dlp lỗi (TikTok: gọi thẳng trang TikTok — xem
+//! [`crate::tiktok::fetch_video_info_direct`]; còn lại:
+//! og-meta/page-scan). Máy chạy bot cần cài yt-dlp
+//! (`brew install yt-dlp` trên Mac); thiếu binary thì autodown báo rõ
+//! về nhóm thay vì lỗi chung chung.
 //!
 //! Luồng đúng bản JS (kể cả thứ tự kiểm tra trong vòng lặp từng URL):
 //! 1. Bỏ qua tin không phải nhóm, nhóm tắt autodown, config global tắt,
@@ -26,8 +28,8 @@
 //!    nhắn vào (như `eventErrorSent` của JS).
 //!
 //! Tái dùng code có sẵn, không viết lại:
-//! - TikTok: trích xuất qua [`crate::tiktok::fetch_video_info`]
-//!   (chuỗi endpoint tikwm + chuẩn hóa của `run_tiktok`); chỉ phần tải
+//! - TikTok: trích xuất qua [`crate::tiktok::fetch_video_info_direct`]
+//!   (gọi thẳng trang TikTok + chuẩn hóa của `run_tiktok`); chỉ phần tải
 //!   + caption là riêng vì JS autodown gửi 1 file với caption
 //!   `⬇️ AutoDown [platform]` khác hẳn caption lệnh /tiktok (gửi 2 file
 //!   video + nhạc). Không gọi `run_tiktok` trực tiếp vì nó trả caption
@@ -52,10 +54,11 @@
 //! - Info-cache có giới hạn 2000 entry (JS không giới hạn): khi đầy thì
 //!   dọn entry hết hạn trước, rồi entry cũ nhất — tránh tăng bộ nhớ vô
 //!   hạn ở bot nhiều người dùng.
-//! - `source` của TikTok là base tikwm đã thử thành công (như JS);
-//!   `author` TikTok thiếu → "Không rõ" (từ `normalize_video_data`)
-//!   được coi như không có tác giả, dòng `👤` bị bỏ như JS (JS mặc
-//!   định tác giả = "TikTok" = tên nền tảng nên dòng cũng bị bỏ).
+//! - `source` của TikTok là `"tiktok.com"` (gọi thẳng nền tảng);
+//!   `author` TikTok thiếu → "Không rõ" (từ
+//!   `normalize_rehydration_item`) được coi như không có tác giả,
+//!   dòng `👤` bị bỏ như JS (JS mặc định tác giả = "TikTok" = tên nền
+//!   tảng nên dòng cũng bị bỏ).
 //!
 //! Router/listen nối dây (xem thêm báo cáo):
 //! - Giữ 1 [`AutodownEventState`] trong Router (state sống xuyên suốt
@@ -69,7 +72,7 @@
 //!   [`AutodownEventState::stats`].
 
 use crate::autocmds::{AutodownConfig, AutodownStats};
-use crate::tiktok::{api_chain, fetch_video_info, is_http_url};
+use crate::tiktok::{fetch_video_info_direct, is_http_url};
 use media::cache::MediaCache;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
@@ -473,8 +476,12 @@ pub fn safe_filename(s: &str, fallback: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
     pub platform: Platform,
-    /// Nguồn trích xuất: `"yt-dlp"` / base tikwm / `"og-meta"` / `"page-scan"`.
+    /// Nguồn trích xuất: `"yt-dlp"` / `"tiktok.com"` / `"og-meta"` / `"page-scan"`.
     pub source: String,
+    /// Cookie trang TikTok trả về (chỉ đường gọi thẳng TikTok có):
+    /// tải video CDN phải gửi kèm, không có → 403. Các nguồn khác
+    /// để rỗng.
+    pub cookies: String,
     pub title: String,
     pub author: String,
     pub duration: i64,
@@ -511,8 +518,6 @@ pub struct AutodownEventCtx<'a> {
     pub media_cache: &'a MediaCache,
     /// Allowlist host (`config.privacy.allowed_hosts`; rỗng = cho tất cả).
     pub allowed_hosts: &'a [String],
-    /// Endpoint tikwm trong config (`services.tiktok_api_url`, "" = mặc định).
-    pub tiktok_api_url: &'a str,
     /// Cookie Facebook/Instagram (`config.media.facebook_cookies`, "" = không có).
     pub facebook_cookies: &'a str,
     /// Đường dẫn binary yt-dlp (`config.autodown.yt_dlp_path`,
@@ -1049,17 +1054,13 @@ fn page_headers() -> Vec<(&'static str, String)> {
 // ===========================================================================
 
 /// Port JS `extractTikTok`: thử bản URL gốc rồi bản đã lược tracking
-/// param; mỗi bản thử lần lượt từng base tikwm (để biết base nào
-/// thành công — JS ghi `source: base`). Lỗi gom lại như JS
-/// (`TikTok extraction failed (...)`, cắt 220 ký tự).
-/// Mọi cặp (candidate, base) chạy SONG SONG, lấy cái thành công đầu
-/// tiên (trước đây tuần tự: 2 candidate × N base × 45s).
-async fn extract_tiktok(
-    http: &reqwest::Client,
-    url: &str,
-    api_url: &str,
-) -> Result<MediaInfo, String> {
-    let bases = api_chain(api_url);
+/// param; mỗi bản gọi thẳng trang TikTok
+/// ([`crate::tiktok::fetch_video_info_direct`]) — không qua API trung
+/// gian. Lỗi gom lại như JS (`TikTok extraction failed (...)`, cắt
+/// 220 ký tự). Các candidate chạy SONG SONG, lấy cái thành công đầu
+/// tiên. Cookie trang trả về được giữ trong `MediaInfo.cookies` để
+/// bước tải video CDN gửi kèm (không có → 403).
+async fn extract_tiktok(http: &reqwest::Client, url: &str) -> Result<MediaInfo, String> {
     let mut candidates: Vec<String> = vec![normalize_url(url)];
     let cleaned = strip_tiktok_tracking_params(url);
     if cleaned != candidates[0] {
@@ -1067,26 +1068,24 @@ async fn extract_tiktok(
     }
     let mut set = tokio::task::JoinSet::new();
     for candidate in &candidates {
-        for base in &bases {
-            let client = http.clone();
-            let candidate = candidate.clone();
-            let base = base.clone();
-            set.spawn(async move {
-                match fetch_video_info(&client, &candidate, std::slice::from_ref(&base)).await {
-                    Ok(info) => Ok((candidate, base, info)),
-                    Err(e) => Err(e),
-                }
-            });
-        }
+        let client = http.clone();
+        let candidate = candidate.clone();
+        set.spawn(async move {
+            match fetch_video_info_direct(&client, &candidate).await {
+                Ok((info, cookies)) => Ok((candidate, info, cookies)),
+                Err(e) => Err(e),
+            }
+        });
     }
     let mut errors: Vec<String> = Vec::new();
     while let Some(res) = set.join_next().await {
         match res {
-            Ok(Ok((candidate, base, info))) => {
+            Ok(Ok((candidate, info, cookies))) => {
                 set.abort_all();
                 return Ok(MediaInfo {
                     platform: Platform::TikTok,
-                    source: base,
+                    source: "tiktok.com".to_string(),
+                    cookies,
                     title: info.title,
                     author: info.author,
                     duration: info.duration,
@@ -1140,6 +1139,7 @@ async fn extract_og_media(
     Ok(MediaInfo {
         platform,
         source: "og-meta".to_string(),
+        cookies: String::new(),
         title: if title.is_empty() {
             format!("{} media", platform.as_str())
         } else {
@@ -1154,9 +1154,10 @@ async fn extract_og_media(
     })
 }
 
-/// Port JS `extractYouTube`: oembed → noembed (chỉ lấy title/author/
+/// Port JS `extractYouTube`: oEmbed gốc của YouTube (chỉ lấy title/author/
 /// thumbnail, lỗi nuốt lặng) → quét trang tìm link googlevideo trực
 /// tiếp → og:video. Không lấy được media thì lỗi như JS.
+/// (Đã bỏ noembed: trung gian thừa, oEmbed gốc trả đủ 3 trường này.)
 async fn extract_youtube(
     http: &reqwest::Client,
     url: &str,
@@ -1169,29 +1170,13 @@ async fn extract_youtube(
         "https://www.youtube.com/oembed?url={}&format=json",
         encode_component(url)
     );
-    // oembed + noembed chạy SONG SONG (trước đây tuần tự 20s+20s):
-    // lấy oembed trước, không có thì lấy noembed.
-    let noembed_url = format!(
-        "https://noembed.com/embed?url={}",
-        encode_component(url)
-    );
-    let (oembed_res, noembed_res) = tokio::join!(
-        fetch_json(http, &oembed_url, &[], OEMBED_TIMEOUT),
-        fetch_json(http, &noembed_url, &[], OEMBED_TIMEOUT)
-    );
-    if let Ok(o) = oembed_res {
+    // Chỉ gọi oEmbed gốc của YouTube (noembed đã bỏ: trung gian thừa,
+    // oEmbed gốc trả đủ title/author/thumbnail; lỗi thì giữ mặc định
+    // rồi quét trang như trước).
+    if let Ok(o) = fetch_json(http, &oembed_url, &[], OEMBED_TIMEOUT).await {
         title = as_trimmed_str(o.get("title")).if_empty(title);
         author = as_trimmed_str(o.get("author_name")).if_empty(author);
         thumbnail = as_trimmed_str(o.get("thumbnail_url"));
-    }
-    if title == "YouTube video" {
-        if let Ok(n) = noembed_res {
-            title = as_trimmed_str(n.get("title")).if_empty(title);
-            author = as_trimmed_str(n.get("author_name")).if_empty(author);
-            if thumbnail.is_empty() {
-                thumbnail = as_trimmed_str(n.get("thumbnail_url"));
-            }
-        }
     }
     if host_allowed(url, allowed_hosts) {
         // Lỗi ở bước quét trang được nuốt lặng như JS (try/catch {}).
@@ -1204,6 +1189,7 @@ async fn extract_youtube(
                 return Ok(MediaInfo {
                     platform: Platform::Youtube,
                     source: "page-scan".to_string(),
+                    cookies: String::new(),
                     title: title.clone(),
                     author: author.clone(),
                     duration: 0,
@@ -1221,6 +1207,7 @@ async fn extract_youtube(
                 return Ok(MediaInfo {
                     platform: Platform::Youtube,
                     source: "og-meta".to_string(),
+                    cookies: String::new(),
                     title: title.clone(),
                     author: author.clone(),
                     duration: 0,
@@ -1489,6 +1476,7 @@ fn parse_ytdlp_json(v: &Value, platform: Platform, page_url: &str) -> Option<Med
     Some(MediaInfo {
         platform,
         source: "yt-dlp".to_string(),
+        cookies: String::new(),
         title: if title.is_empty() {
             format!("{} video", platform.as_str())
         } else {
@@ -1524,7 +1512,7 @@ async fn extract_with_ytdlp(
 /// Thứ tự: yt-dlp trước (trình tải chính); thiếu binary thì báo rõ
 /// (không fallback — extractor cũ cũng sẽ lỗi và che mất nguyên nhân);
 /// yt-dlp chạy lỗi thì fallback extractor cũ theo nền tảng
-/// (TikTok: tikwm; còn lại: og-meta/page-scan).
+/// (TikTok: gọi thẳng trang TikTok; còn lại: og-meta/page-scan).
 async fn extract_by_platform(
     ctx: &AutodownEventCtx<'_>,
     platform: Platform,
@@ -1541,7 +1529,7 @@ async fn extract_by_platform(
         }
     }
     match platform {
-        Platform::TikTok => extract_tiktok(ctx.http, url, ctx.tiktok_api_url).await,
+        Platform::TikTok => extract_tiktok(ctx.http, url).await,
         Platform::Facebook | Platform::Instagram => {
             extract_og_media(
                 ctx.http,
@@ -1694,7 +1682,7 @@ async fn download_and_send_inner(
     {
         Some(b) if !b.is_empty() => (b, String::new()),
         _ => {
-            let headers: Vec<(&str, String)> = vec![
+            let mut headers: Vec<(&str, String)> = vec![
                 ("User-Agent", PAGE_UA.to_string()),
                 (
                     "Referer",
@@ -1705,6 +1693,11 @@ async fn download_and_send_inner(
                     },
                 ),
             ];
+            // Video CDN TikTok cần cookie trang trả về lúc trích xuất
+            // (không có → 403); các nguồn khác để trống nên không gửi.
+            if !info.cookies.trim().is_empty() {
+                headers.push(("Cookie", info.cookies.trim().to_string()));
+            }
             // Tải trực tiếp URL CDN đã trích; lỗi (thường HTTP 403: URL
             // hết hạn / CDN chặn hotlink) thì tải lại bằng chính yt-dlp
             // từ trang gốc — yt-dlp tự trích URL mới nên qua được.
@@ -1953,7 +1946,6 @@ mod tests {
             http,
             media_cache: cache,
             allowed_hosts: &[],
-            tiktok_api_url: "",
             facebook_cookies: "",
             yt_dlp_path: "yt-dlp",
             prefix: "/",
@@ -2148,7 +2140,8 @@ mod tests {
     fn autodown_caption_dung_tung_dong_js() {
         let info = MediaInfo {
             platform: Platform::TikTok,
-            source: "https://www.tikwm.com/api".to_string(),
+            source: "tiktok.com".to_string(),
+            cookies: String::new(),
             title: "Clip hay".to_string(),
             author: "An".to_string(),
             duration: 42,
@@ -2159,7 +2152,7 @@ mod tests {
         };
         assert_eq!(
             autodown_caption(&info, 2_097_152, "mp4"),
-            "⬇️ AutoDown [tiktok]\nClip hay\n👤 An\n📦 2.00MB • MP4 • https://www.tikwm.com/api"
+            "⬇️ AutoDown [tiktok]\nClip hay\n👤 An\n📦 2.00MB • MP4 • tiktok.com"
         );
         // Tác giả trùng nền tảng hoặc "Không rõ" → bỏ dòng 👤.
         let mut no_author = info.clone();
@@ -2241,6 +2234,7 @@ mod tests {
         let info = MediaInfo {
             platform: Platform::Youtube,
             source: "og-meta".to_string(),
+            cookies: String::new(),
             title: "Y".to_string(),
             author: "youtube".to_string(),
             duration: 0,
@@ -2414,7 +2408,8 @@ mod tests {
         let mut st = AutodownEventState::default();
         let info = MediaInfo {
             platform: Platform::TikTok,
-            source: "https://www.tikwm.com/api".to_string(),
+            source: "tiktok.com".to_string(),
+            cookies: String::new(),
             title: "Clip hay".to_string(),
             author: "An".to_string(),
             duration: 10,
@@ -2471,7 +2466,8 @@ mod tests {
                 &key,
                 MediaInfo {
                     platform: Platform::TikTok,
-                    source: "https://www.tikwm.com/api".to_string(),
+                    source: "tiktok.com".to_string(),
+                    cookies: String::new(),
                     title: "Clip hay".to_string(),
                     author: "An".to_string(),
                     duration: 10,
@@ -2611,7 +2607,6 @@ mod tests {
             http: &http,
             media_cache: &cache,
             allowed_hosts: &[],
-            tiktok_api_url: "",
             facebook_cookies: "",
             yt_dlp_path: "/khong/co/yt-dlp",
             prefix: "/",
@@ -2675,6 +2670,7 @@ mod tests {
         MediaInfo {
             platform: Platform::TikTok,
             source: "yt-dlp".to_string(),
+            cookies: String::new(),
             title: "Clip hay".to_string(),
             author: "An".to_string(),
             duration: 42,
@@ -2704,7 +2700,6 @@ mod tests {
             http: &http,
             media_cache: &cache,
             allowed_hosts: &[],
-            tiktok_api_url: "",
             facebook_cookies: "",
             yt_dlp_path: fake.to_str().unwrap(),
             prefix: "/",
@@ -2740,7 +2735,6 @@ mod tests {
             http: &http,
             media_cache: &cache,
             allowed_hosts: &[],
-            tiktok_api_url: "",
             facebook_cookies: "",
             yt_dlp_path: "/khong/co/yt-dlp",
             prefix: "/",
@@ -2771,7 +2765,6 @@ mod tests {
             http: &http,
             media_cache: &cache,
             allowed_hosts: &[],
-            tiktok_api_url: "",
             facebook_cookies: "",
             yt_dlp_path: fake.to_str().unwrap(),
             prefix: "/",
@@ -2813,7 +2806,6 @@ mod tests {
             http: &http,
             media_cache: &cache,
             allowed_hosts: &[],
-            tiktok_api_url: "",
             facebook_cookies: "",
             yt_dlp_path: fake.to_str().unwrap(),
             prefix: "/",

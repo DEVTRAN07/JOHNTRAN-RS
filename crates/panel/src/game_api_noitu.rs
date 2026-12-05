@@ -7,7 +7,7 @@
 //!   `data/game_stats.json`) — KHÔNG dùng `mem_noitu_stats()`.
 //! - Solo bot bí → `commands::dict::find_dynamic_reply` rồi
 //!   `complete_solo_bot_reply` (như fun.rs).
-//! - `check` thử `commands::dict::lookup_term` trước (API) rồi handler offline.
+//! - `check` thử `commands::dict::lookup_term` trước (local) rồi handler offline.
 //! - Lazy expiry khi poll/action: solo `solo_turn_expired` →
 //!   `handle_solo_timeout`; quick `expire` → `handle_quick_timeout`
 //!   (cả 2 idempotent vì status → Ended); cộng thêm spawn timer nền kiểu
@@ -237,7 +237,7 @@ async fn lazy_expire(ps: &Arc<PanelState>, thread_id: &str) {
     }
 }
 
-/// Lượt bot solo bí trong kho curated: tra API động rồi hoàn tất lượt
+/// Lượt bot solo bí trong kho curated: tra từ điển local rồi hoàn tất lượt
 /// bot (như fun.rs). Không có cụm thì người thắng Bot (+5⭐).
 async fn complete_dynamic_reply_if_needed(
     out: NoituOutput,
@@ -497,7 +497,7 @@ pub async fn handle_action(
             "Nối Từ đang tắt trong nhóm này. Admin dùng /nt on trong chat để bật lại.",
         );
     }
-    // check: thử API từ điển trước (như fun.rs), rồi handler offline.
+    // check: thử từ điển local trước (như fun.rs), rồi handler offline.
     if action == "check" {
         let term = args.join(" ");
         if term.trim().is_empty() {

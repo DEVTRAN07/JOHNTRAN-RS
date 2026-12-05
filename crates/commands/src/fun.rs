@@ -12,10 +12,10 @@
 //! trong games + render ở adapter dưới đây), card bài riêng DM, tag
 //! người đến lượt trên caption Tiến Lên (JS `buildTurnMentionCaption`).
 //! ĐÃ nối: Ghép Chữ (`nt gc` — state machine `games::ghepchu`, thẻ Canvas
-//! `ghepchu`, câu đố từ API `dict.minhqnd.com` qua `crate::dict` rồi rơi
-//! về kho dự phòng 30 từ), tra nghĩa từ điển Nối Từ online (`nt check`
-//! tra API trước rồi handler tra offline; `nt words` nạp pool nền),
-//! lượt bot solo bí thì tra API động (`findDynamicReply`, 700ms).
+//! `ghepchu`, câu đố từ từ điển local qua `crate::dict` rồi rơi
+//! về kho dự phòng 30 từ), tra nghĩa từ điển Nối Từ local (`nt check`
+//! tra local trước rồi handler tra offline; `nt words` nạp pool nền),
+//! lượt bot solo bí thì tra từ điển local (`find_dynamic_reply`).
 //! Điểm Nối Từ + sao Caro bền qua restart (`PersistentGameStats`,
 //! file `data/game_stats.json`, migrate 1 lần từ `data/store.json`).
 //! CHƯA nối: canvas (các game khác vẫn gửi text thay cho card ảnh), ví xu Users thật
@@ -1786,7 +1786,7 @@ pub async fn caro(ctx: &CmdCtx<'_>) -> CmdReply {
 //   `GhepchuNeedsPuzzle` (API trước, kho dự phòng sau); `nt check` tra
 //   API trước rồi handler tra offline; `nt words` nạp pool nền rồi báo
 //   số từ; hết 90s thì timer nền gửi thẻ kết quả (`ScheduleGhepchuExpiry`).
-//   Lượt bot solo bí trong kho curated thì adapter tra API động
+//   Lượt bot solo bí trong kho curated thì adapter tra từ điển local
 //   (`SoloBotNeedsDynamicReply` → `complete_solo_bot_reply`).
 
 /// Action lệnh mà `NoituHandler::handle_command` xử lý (xem các nhánh của nó).
@@ -1806,7 +1806,7 @@ const NOITU_COMMAND_ACTIONS: &[&str] = &[
 /// - CancelSoloTurn/CancelQuickExpiry/CancelGhepchuExpiry: không có
 ///   timer thật ở đường này (timer tự vô hiệu khi ván đã kết thúc).
 /// - GhepchuNeedsPuzzle/SoloBotNeedsDynamicReply: không áp dụng ở đây —
-///   adapter xử lý trực tiếp trong `noitu` (chuẩn bị câu đố / tra API
+///   adapter xử lý trực tiếp trong `noitu` (chuẩn bị câu đố / tra local
 ///   động) trước khi trả `CmdReply`.
 /// - SetGameEnabled: không áp dụng ở đây — adapter lưu cờ vào
 ///   ThreadData ở đường lệnh (`noitu`, qua `save_game_flag`); timer
@@ -1858,7 +1858,7 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
         .unwrap_or_default();
     let is_command = args.is_empty()
         || NOITU_COMMAND_ACTIONS.contains(&action.as_str());
-    // `nt check`: tra API từ điển trước (JS `checkNoituWord`); có nghĩa
+    // `nt check`: tra từ điển local trước (JS `checkNoituWord`); có nghĩa
     // thì trả thẳng, không có / lỗi mạng thì rơi xuống handler tra offline
     // (kho nghĩa curated + kho dự phòng + pool đã nạp).
     if action == "check" {
@@ -1872,7 +1872,7 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
             }
         }
     }
-    // `nt words`: nạp thêm pool API ở chế độ nền rồi báo số từ (JS
+    // `nt words`: nạp thêm pool local ở chế độ nền rồi báo số từ (JS
     // `refreshApiWordPool` chạy nền trước khi trả stats).
     if action == "words" {
         tokio::spawn(crate::dict::refresh_api_pool());
@@ -1924,7 +1924,7 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
         }
     };
     // Ghép Chữ cần câu đố (mở ván / trả lời đúng / bỏ qua): chuẩn bị
-    // câu đố đồng bộ (pool API → kho dự phòng) rồi đưa vào ván; token
+    // câu đố đồng bộ (pool local → kho dự phòng) rồi đưa vào ván; token
     // phải khớp phiên hiện tại, không thì ván đã bị thay — giữ nguyên
     // output cũ (handler đã trả text chờ, không gửi thẻ sai ván).
     if let Some((token, caption)) = out.effects.iter().find_map(|e| match e {
@@ -1961,7 +1961,7 @@ pub async fn noitu(ctx: &CmdCtx<'_>) -> CmdReply {
             out = completed;
         }
     }
-    // Lượt bot solo bí trong kho curated: tra API động (JS
+    // Lượt bot solo bí trong kho curated: tra từ điển local (JS
     // `findDynamicReply` + `getPhraseMeaning`, 700ms); có cụm có nghĩa
     // thì đánh nước đó, không thì người thắng Bot (+5⭐).
     if let Some(need) = out.effects.iter().find_map(|e| match e {

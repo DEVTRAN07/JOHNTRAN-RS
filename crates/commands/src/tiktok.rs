@@ -5,10 +5,25 @@
 //! |--------|---------|------|----------|---------------------------------------|
 //! | tiktok | tt, tik | 0    | 10s      | plugins/commands/tiktok.js, core/tiktok.js |
 //!
-//! Luồng đúng bản JS: lấy metadata qua API tikwm (endpoint trong config
-//! `services.tiktok_api_url` trước, rồi 2 endpoint dự phòng) → tải video
-//! (timeout 180s, thử lại 1 lần) + nhạc gốc (timeout 120s, thử lại 1 lần)
-//! → gửi 1 tin kèm cả 2 file (video.mp4 + audio.mp3/m4a/...).
+//! Luồng mới (API RIÊNG — bỏ TikWM, 2026-12-05): gọi THẲNG nền tảng
+//! TikTok bằng reqwest, không qua API trung gian:
+//!   1. GET trang video (`https://www.tiktok.com/@user/video/<id>`)
+//!      với User-Agent trình duyệt → HTML chứa script
+//!      `__UNIVERSAL_DATA_FOR_REHYDRATION__` với đầy đủ
+//!      `itemStruct` (video.playAddr, music.playUrl, tác giả, mô tả,
+//!      thời lượng, cover). Không cần signature/cookie để lấy trang.
+//!   2. Tải video/nhạc trực tiếp từ URL CDN trong `itemStruct` — URL
+//!      video cần cookie trang vừa trả (`tt_chain_token`, `ttwid`,
+//!      ...) + `Referer: https://www.tiktok.com/`, không có thì CDN
+//!      trả 403 "Access Denied" (đã kiểm chứng 2026-12-05 trên VM:
+//!      trang 200 + `playAddr` có đủ, video không cookie → 403, có
+//!      cookie → 200 MP4 thật; nhạc tải được cả khi không cookie).
+//!   3. Chỉ khi gọi thẳng lỗi (trang challenge / không có dữ liệu /
+//!      tải lỗi) mới fallback sang yt-dlp — binary ĐÃ là dependency
+//!      sẵn của bot (`config.autodown.yt_dlp_path`, máy chạy bot cần
+//!      `brew install yt-dlp`), không thêm binary/service mới nào.
+//!      Fallback tải bằng chính yt-dlp (nó tự xử lý cookie/header
+//!      của CDN TikTok).
 //! Câu trả lời giữ y hệt bản JS (kể cả câu lỗi).
 //!
 //! Khác biệt có chủ ý so với bản JS:
@@ -27,6 +42,10 @@
 //!     `music_url` / `music_info.play` — không dùng để khớp JS.
 //!   - JS không giới hạn dung lượng tải về cho lệnh này (chỉ timeout) nên
 //!     bản Rust cũng không đặt giới hạn dung lượng.
+//!   - TikWM (`https://www.tikwm.com/api`, API trung gian) đã XÓA hẳn:
+//!     không còn endpoint nào trong code/config, `services.tiktok_api_url`
+//!     cũng xóa theo. Endpoint `api16-.../aweme/v1/feed/` của TikTok
+//!     thử cùng ngày trả 429 rate-limit nên không dùng — trang web đủ.
 //!
 //! Router nối dây trực tiếp qua `commands::tiktok::run_tiktok`.
 //! Kết quả `Media` được map sang `Reply::Attachments`; listener gửi
@@ -49,16 +68,8 @@ pub const TIKTOK_ALIASES: &[&str] = &["tik"]; // "tt" đã nhường cho game Tu
 pub const TIKTOK_ROLE: u8 = 0;
 pub const TIKTOK_COOLDOWN_SECS: u64 = 10;
 
-/// Endpoint mặc định của core/tiktok.js.
-pub const DEFAULT_TIKWM_API: &str = "https://www.tikwm.com/api";
-/// Chuỗi endpoint dự phòng của core/tiktok.js (đã gồm endpoint mặc định).
-pub const FALLBACK_TIKWM_APIS: &[&str] = &[
-    "https://www.tikwm.com/api",
-    "https://api.tikwm.com/api",
-];
-
 const TIKTOK_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36";
-/// Timeout lấy metadata (JS: axios timeout 45000).
+/// Timeout lấy trang video TikTok (trang ~400KB, không cần signature).
 const INFO_TIMEOUT: Duration = Duration::from_secs(45);
 /// Timeout tải video (JS: queuedGetBuffer timeout 180000).
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(180);
@@ -66,6 +77,18 @@ const VIDEO_TIMEOUT: Duration = Duration::from_secs(180);
 const MUSIC_TIMEOUT: Duration = Duration::from_secs(120);
 /// Số lần thử lại khi tải media lỗi (JS: retries 1 → tổng 2 lần gọi).
 const DOWNLOAD_RETRIES: usize = 1;
+/// Timeout chạy yt-dlp 1 lần (như autodown `YT_DLP_TIMEOUT`).
+const YT_DLP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Thông báo khi máy chạy bot chưa cài yt-dlp — trả về nhóm để user
+/// biết phải làm gì (cùng câu chữ với autodown).
+pub const YT_DLP_MISSING_MSG: &str =
+    "chưa cài yt-dlp trên máy chạy bot — cài bằng `brew install yt-dlp` rồi restart bot";
+
+/// Script JSON trong HTML trang video TikTok chứa `itemStruct`.
+const REHYDRATION_OPEN: &str =
+    "<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" type=\"application/json\">";
+const REHYDRATION_CLOSE: &str = "</script>";
 
 /// Đuôi nhạc cho phép (JS `audioExtensionFromUrl`); còn lại → "mp3".
 const AUDIO_EXTS: &[&str] = &["mp3", "m4a", "aac", "wav", "ogg", "opus"];
@@ -132,43 +155,10 @@ pub fn is_tiktok_url(url: &str) -> bool {
     l.contains("vm.tiktok.com") || l.contains("vt.tiktok.com")
 }
 
-/// Mã hóa 1 thành phần query như JS `encodeURIComponent` (cùng cách làm
-/// của music.rs).
-fn encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 /// Cắt chuỗi còn tối đa `n` ký tự (JS `.slice(0, n)` cắt theo UTF-16;
 /// cắt theo char an toàn hơn với emoji, xem ghi chú đầu file).
 fn truncate_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
-}
-
-/// Chuỗi endpoint thử lần lượt: endpoint trong config (nếu admin tự cấu
-/// hình, chuỗi rỗng = không cấu hình) trước, rồi các bản dự phòng —
-/// đúng `apiChain()` của core/tiktok.js, đã khử trùng.
-pub fn api_chain(configured: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let configured = configured.trim();
-    if !configured.is_empty() {
-        out.push(configured.to_string());
-    }
-    for base in FALLBACK_TIKWM_APIS {
-        if !out.iter().any(|b| b == base) {
-            out.push(base.to_string());
-        }
-    }
-    out
 }
 
 fn as_trimmed_str(v: Option<&Value>) -> String {
@@ -186,30 +176,61 @@ fn as_f64(v: Option<&Value>) -> f64 {
     }
 }
 
-/// Port JS `normalizeVideoData` (core/tiktok.js):
-/// videoUrl = hdplay → play → wmplay (chuỗi không rỗng đầu tiên);
-/// musicUrl = `data.music`; thiếu cả 2 thì lỗi như JS.
-pub fn normalize_video_data(data: &Value) -> Result<TikTokInfo, String> {
-    let video_url = ["hdplay", "play", "wmplay"]
+/// Ghép các header `Set-Cookie` của 1 response thành 1 chuỗi `Cookie`
+/// (`name=value; name2=value2`) để gửi kèm khi tải media từ CDN
+/// TikTok. Chỉ lấy phần trước dấu `;` đầu tiên của mỗi cookie.
+pub fn cookie_header_from_set_cookie(values: &[&str]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for v in values {
+        if let Some(pair) = v.split(';').next() {
+            let pair = pair.trim();
+            if !pair.is_empty() {
+                parts.push(pair.to_string());
+            }
+        }
+    }
+    parts.join("; ")
+}
+
+/// Lấy chuỗi `Cookie` từ các header `Set-Cookie` của response trang
+/// TikTok (reqwest không bật `cookie_store` nên gom tay).
+fn cookies_from_response(resp: &reqwest::Response) -> String {
+    let values: Vec<&str> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
         .iter()
-        .map(|k| as_trimmed_str(data.get(*k)))
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    cookie_header_from_set_cookie(&values)
+}
+
+/// Chuẩn hóa `itemStruct` trong `__UNIVERSAL_DATA_FOR_REHYDRATION__`
+/// thành `TikTokInfo`: `desc` → title, `author.nickname`,
+/// `video.duration` (giây), video = `playAddr` rồi `downloadAddr`,
+/// nhạc = `music.playUrl`, thumbnail = `cover` rồi `originCover`.
+/// Thiếu cả video lẫn nhạc thì lỗi (như `normalizeVideoData` cũ).
+pub fn normalize_rehydration_item(item: &Value) -> Result<TikTokInfo, String> {
+    let video = item.get("video");
+    let video_url = [video.and_then(|v| v.get("playAddr")), video.and_then(|v| v.get("downloadAddr"))]
+        .into_iter()
+        .map(as_trimmed_str)
         .find(|s| !s.is_empty())
         .unwrap_or_default();
-    let music_url = as_trimmed_str(data.get("music"));
+    let music_url = as_trimmed_str(item.get("music").and_then(|m| m.get("playUrl")));
     if video_url.is_empty() && music_url.is_empty() {
         return Err("TikTok không trả về link video hoặc âm thanh khả dụng.".to_string());
     }
-    let title = as_trimmed_str(data.get("title"));
-    let author = data
+    let title = as_trimmed_str(item.get("desc"));
+    let author = item
         .get("author")
         .and_then(|a| a.get("nickname"))
         .map(|n| as_trimmed_str(Some(n)))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Không rõ".to_string());
-    let duration = as_f64(data.get("duration")) as i64;
-    let thumbnail = ["cover", "origin_cover"]
-        .iter()
-        .map(|k| as_trimmed_str(data.get(*k)))
+    let duration = as_f64(video.and_then(|v| v.get("duration"))) as i64;
+    let thumbnail = [video.and_then(|v| v.get("cover")), video.and_then(|v| v.get("originCover"))]
+        .into_iter()
+        .map(as_trimmed_str)
         .find(|s| !s.is_empty())
         .unwrap_or_default();
     Ok(TikTokInfo {
@@ -224,6 +245,27 @@ pub fn normalize_video_data(data: &Value) -> Result<TikTokInfo, String> {
         music_url,
         thumbnail,
     })
+}
+
+/// Trích `itemStruct` từ HTML trang video TikTok: tìm script
+/// `__UNIVERSAL_DATA_FOR_REHYDRATION__`, parse JSON, đi theo đường
+/// `__DEFAULT_SCOPE__` → `webapp.video-detail` → `itemInfo` →
+/// `itemStruct`. Trang challenge / thiếu script → lỗi để caller
+/// fallback sang yt-dlp.
+pub fn parse_rehydration_html(html: &str) -> Result<TikTokInfo, String> {
+    let start = html.find(REHYDRATION_OPEN).ok_or_else(|| {
+        "Trang TikTok không trả dữ liệu video (có thể bị chặn/challenge).".to_string()
+    })?;
+    let json_start = start + REHYDRATION_OPEN.len();
+    let end = html[json_start..]
+        .find(REHYDRATION_CLOSE)
+        .ok_or_else(|| "Trang TikTok trả dữ liệu video không đầy đủ.".to_string())?;
+    let data: Value = serde_json::from_str(&html[json_start..json_start + end])
+        .map_err(|e| format!("Dữ liệu video TikTok lỗi: {e}"))?;
+    let item = data
+        .pointer("/__DEFAULT_SCOPE__/webapp.video-detail/itemInfo/itemStruct")
+        .ok_or_else(|| "Trang TikTok không có thông tin video.".to_string())?;
+    normalize_rehydration_item(item)
 }
 
 /// Port JS `audioExtensionFromUrl`: đuôi của URL nhạc, chỉ nhận đuôi
@@ -291,102 +333,64 @@ pub fn cleanup_temp_dir(dir: &Path) {
 }
 
 // ---------------------------------------------------------------------------
-// Gọi API tikwm + tải media
+// Gọi thẳng TikTok (đường chính) + fallback yt-dlp
 // ---------------------------------------------------------------------------
 
-/// Port JS `getVideoInfo`: thử lần lượt từng endpoint cho tới khi có kết
-/// quả. Lỗi từng endpoint được gom lại như JS (`errors.join(" | ")`,
-/// cắt 180 ký tự ở thông báo cuối). Các endpoint chạy SONG SONG, lấy
-/// cái thành công đầu tiên (trước đây tuần tự 45s/base → worst 135s;
-/// nay worst ~45s).
-pub async fn fetch_video_info(
+/// GET trang video TikTok với User-Agent trình duyệt rồi trích
+/// `itemStruct` từ `__UNIVERSAL_DATA_FOR_REHYDRATION__`. Trả kèm
+/// chuỗi `Cookie` gom từ `Set-Cookie` của response — tải video CDN
+/// phải gửi kèm cookie này (không có → 403). Link ngắn
+/// (vm/vt.tiktok.com) tự redirect tới trang chính nhờ reqwest.
+pub async fn fetch_video_info_direct(
     http: &reqwest::Client,
     url: &str,
-    api_bases: &[String],
-) -> Result<TikTokInfo, String> {
-    let mut set = tokio::task::JoinSet::new();
-    for base in api_bases {
-        let client = http.clone();
-        let base = base.clone();
-        let url = url.to_string();
-        set.spawn(async move {
-            let endpoint = format!("{base}/?url={}&hd=1", encode_component(&url));
-            let attempt = async {
-                let resp = client
-                    .get(&endpoint)
-                    .header("User-Agent", TIKTOK_UA)
-                    .header("Accept", "application/json")
-                    .timeout(INFO_TIMEOUT)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let status = resp.status();
-                if !status.is_success() {
-                    return Err(format!("HTTP {status}"));
-                }
-                // `.json()` cần feature `json` mà commands không bật
-                // (chỉ rustls-tls + gzip) nên đọc text rồi parse tay — như
-                // autocmds.rs đã làm; không dựa vào feature unification.
-                let text = resp.text().await.map_err(|e| e.to_string())?;
-                let body: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-                let code_ok = matches!(
-                    body.get("code").and_then(|c| c.as_i64()),
-                    Some(0) | Some(200)
-                );
-                match (code_ok, body.get("data")) {
-                    (true, Some(data)) if !data.is_null() => normalize_video_data(data),
-                    _ => Err(body
-                        .get("msg")
-                        .and_then(|m| m.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("không có dữ liệu")
-                        .to_string()),
-                }
-            };
-            match attempt.await {
-                Ok(info) => Ok(info),
-                // JS: normalize lỗi cũng chỉ là lỗi của endpoint đó.
-                Err(e) => Err(format!("{base}: {e}")),
-            }
-        });
+) -> Result<(TikTokInfo, String), String> {
+    let resp = http
+        .get(url)
+        .header("User-Agent", TIKTOK_UA)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .timeout(INFO_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("TikTok trả HTTP {status}"));
     }
-    let mut errors: Vec<String> = Vec::new();
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(info)) => {
-                set.abort_all();
-                return Ok(info);
-            }
-            Ok(Err(e)) => errors.push(e),
-            Err(_) => {}
-        }
-    }
-    Err(format!(
-        "Không tải được TikTok ({})",
-        truncate_chars(&errors.join(" | "), 180)
-    ))
+    let cookies = cookies_from_response(&resp);
+    let html = resp.text().await.map_err(|e| e.to_string())?;
+    parse_rehydration_html(&html).map(|info| (info, cookies))
 }
 
 /// Tải 1 URL thành bytes, thử lại `retries` lần khi lỗi (tổng
 /// `retries + 1` lần gọi — JS: retries 1). Trả lỗi của lần thử cuối.
 /// `max_bytes` > 0 thì đọc theo chunk và lỗi sớm khi vượt cap (trước
 /// đây `resp.bytes()` nạp toàn bộ body rồi mới biết quá lớn).
+/// `cookie` rỗng → không gửi header `Cookie`; `referer` rỗng → không
+/// gửi header `Referer` (video CDN TikTok cần cả 2).
 async fn download_bytes(
     http: &reqwest::Client,
     url: &str,
     timeout: Duration,
     retries: usize,
     max_bytes: u64,
+    cookie: &str,
+    referer: &str,
 ) -> Result<Vec<u8>, String> {
     let mut last_err = String::new();
     for _ in 0..=retries {
         let attempt = async {
-            let mut resp = http
-                .get(url)
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut req = http.get(url).timeout(timeout);
+            if !cookie.is_empty() {
+                req = req.header(reqwest::header::COOKIE, cookie);
+            }
+            if !referer.is_empty() {
+                req = req.header(reqwest::header::REFERER, referer);
+            }
+            let mut resp = req.send().await.map_err(|e| e.to_string())?;
             let status = resp.status();
             if !status.is_success() {
                 return Err(format!("HTTP {status}"));
@@ -408,20 +412,218 @@ async fn download_bytes(
     Err(last_err)
 }
 
+// --- fallback yt-dlp (chỉ khi gọi thẳng lỗi) ---
+
+/// Chạy `yt-dlp --dump-json --no-playlist <url>` 1 lần, trả JSON.
+/// `--no-warnings` để stdout là JSON sạch (như autodown).
+async fn run_ytdlp_dump_json(yt_dlp_path: &str, url: &str) -> Result<Value, String> {
+    let fut = tokio::process::Command::new(yt_dlp_path)
+        .args(["--dump-json", "--no-playlist", "--no-warnings", url])
+        .output();
+    let out = match tokio::time::timeout(YT_DLP_TIMEOUT, fut).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(YT_DLP_MISSING_MSG.to_string());
+        }
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => return Err("yt-dlp quá thời gian 90s".to_string()),
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        return Err(if last.is_empty() {
+            format!("yt-dlp lỗi (exit {})", out.status)
+        } else {
+            truncate_chars(last, 200)
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    serde_json::from_str(trimmed)
+        .or_else(|_| {
+            let first = trimmed.lines().next().unwrap_or("");
+            serde_json::from_str(first)
+        })
+        .map_err(|e| format!("yt-dlp trả JSON lỗi: {e}"))
+}
+
+/// Chọn URL media trực tiếp từ `formats` của yt-dlp (cùng tiêu chí
+/// với `pick_ytdlp_media` của autodown): format gộp (video+audio)
+/// có độ phân giải cao nhất; không có thì video-only tốt nhất +
+/// audio-only tốt nhất.
+fn pick_ytdlp_media(formats: &[Value]) -> (String, String) {
+    fn codec(v: &Value, key: &str) -> String {
+        as_trimmed_str(v.get(key))
+    }
+    fn has_codec(c: &str) -> bool {
+        !c.is_empty() && c != "none"
+    }
+    fn height(v: &Value) -> i64 {
+        v.get("height").and_then(|x| x.as_i64()).unwrap_or(0)
+    }
+    fn size(v: &Value) -> i64 {
+        v.get("filesize")
+            .and_then(|x| x.as_i64())
+            .or_else(|| v.get("filesize_approx").and_then(|x| x.as_i64()))
+            .unwrap_or(0)
+    }
+    fn url_of(v: &Value) -> String {
+        as_trimmed_str(v.get("url"))
+    }
+    let mut best_combined: Option<&Value> = None;
+    let mut best_video: Option<&Value> = None;
+    let mut best_audio: Option<&Value> = None;
+    for f in formats {
+        if url_of(f).is_empty() {
+            continue;
+        }
+        let vc = codec(f, "vcodec");
+        let ac = codec(f, "acodec");
+        let key = (height(f), size(f));
+        let better = |cur: &Option<&Value>| match cur {
+            None => true,
+            Some(c) => key > (height(c), size(c)),
+        };
+        if has_codec(&vc) && has_codec(&ac) {
+            if better(&best_combined) {
+                best_combined = Some(f);
+            }
+        } else if has_codec(&vc) {
+            if better(&best_video) {
+                best_video = Some(f);
+            }
+        } else if has_codec(&ac) {
+            if better(&best_audio) {
+                best_audio = Some(f);
+            }
+        }
+    }
+    if let Some(f) = best_combined {
+        return (url_of(f), String::new());
+    }
+    (
+        best_video.map(url_of).unwrap_or_default(),
+        best_audio.map(url_of).unwrap_or_default(),
+    )
+}
+
+/// Chuẩn hóa JSON `yt-dlp --dump-json` của 1 video TikTok thành
+/// `TikTokInfo`: title, uploader → author, duration, `formats` →
+/// video/nhạc; không có `formats` thì dùng URL trực tiếp `url`.
+pub fn normalize_ytdlp_json(v: &Value) -> Result<TikTokInfo, String> {
+    let title = as_trimmed_str(v.get("title"));
+    let author = [v.get("uploader"), v.get("channel"), v.get("uploader_id")]
+        .into_iter()
+        .map(as_trimmed_str)
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| "Không rõ".to_string());
+    let duration = as_f64(v.get("duration")) as i64;
+    let thumbnail = as_trimmed_str(v.get("thumbnail"));
+    let (video_url, music_url) = match v.get("formats").and_then(|f| f.as_array()) {
+        Some(formats) if !formats.is_empty() => pick_ytdlp_media(formats),
+        _ => (as_trimmed_str(v.get("url")), String::new()),
+    };
+    if video_url.is_empty() && music_url.is_empty() {
+        return Err("TikTok không trả về link video hoặc âm thanh khả dụng.".to_string());
+    }
+    Ok(TikTokInfo {
+        title: if title.is_empty() {
+            "TikTok video".to_string()
+        } else {
+            title
+        },
+        author,
+        duration,
+        video_url,
+        music_url,
+        thumbnail,
+    })
+}
+
+/// Lấy metadata TikTok qua yt-dlp (fallback khi gọi thẳng lỗi).
+async fn fetch_video_info_ytdlp(yt_dlp_path: &str, url: &str) -> Result<TikTokInfo, String> {
+    let json = run_ytdlp_dump_json(yt_dlp_path, url).await?;
+    normalize_ytdlp_json(&json)
+}
+
+/// Tải 1 file bằng chính yt-dlp (`yt-dlp -f <format> -o <dir>/<prefix>.%(ext)s
+/// <url>`): dùng khi URL CDN TikTok cần cookie/header mà chỉ yt-dlp
+/// tự xử lý được. Trả đường dẫn file thật vừa tải.
+async fn download_via_ytdlp(
+    yt_dlp_path: &str,
+    url: &str,
+    dir: &Path,
+    prefix: &str,
+    format: &str,
+    timeout: Duration,
+) -> Result<PathBuf, String> {
+    let template = dir.join(format!("{prefix}.%(ext)s"));
+    let fut = tokio::process::Command::new(yt_dlp_path)
+        .args([
+            "--no-playlist",
+            "--no-warnings",
+            "-f",
+            format,
+            "-o",
+            &template.to_string_lossy(),
+            url,
+        ])
+        .output();
+    let out = match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(YT_DLP_MISSING_MSG.to_string());
+        }
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => {
+            return Err(format!("yt-dlp tải quá thời gian {}s", timeout.as_secs()));
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        return Err(if last.is_empty() {
+            format!("yt-dlp lỗi (exit {})", out.status)
+        } else {
+            truncate_chars(last, 200)
+        });
+    }
+    let mut found: Option<PathBuf> = None;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&format!("{prefix}.")) {
+                found = Some(e.path());
+                break;
+            }
+        }
+    }
+    found.ok_or_else(|| "yt-dlp chạy xong nhưng không thấy file tải về".to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Điểm vào lệnh
 // ---------------------------------------------------------------------------
 
-/// Chạy lệnh /tiktok. `api_url` là `config.services.tiktok_api_url`
-/// (chuỗi rỗng = không cấu hình, dùng endpoint mặc định).
+/// Chạy lệnh /tiktok. `yt_dlp_path` là `config.autodown.yt_dlp_path`
+/// (chỉ dùng khi gọi thẳng TikTok lỗi — fallback).
 /// Trả text hướng dẫn/lỗi y hệt JS, hoặc `Media` với caption + file
 /// video/nhạc để router gửi trong 1 tin.
 pub async fn run_tiktok(
     http: &reqwest::Client,
     args: &[String],
-    api_url: &str,
+    yt_dlp_path: &str,
 ) -> TiktokOutcome {
-    run_tiktok_with_cache(http, args, api_url, default_cache()).await
+    run_tiktok_with_cache(http, args, yt_dlp_path, default_cache()).await
 }
 
 /// Như `run_tiktok` nhưng dùng cache truyền vào (để test/router tự
@@ -429,7 +631,7 @@ pub async fn run_tiktok(
 pub async fn run_tiktok_with_cache(
     http: &reqwest::Client,
     args: &[String],
-    api_url: &str,
+    yt_dlp_path: &str,
     cache: &MediaCache,
 ) -> TiktokOutcome {
     let url = args.first().map(|s| s.trim()).unwrap_or("");
@@ -451,7 +653,7 @@ pub async fn run_tiktok_with_cache(
     // Bản Rust: lỗi giữa chừng tự dọn ở đây; thành công thì router dọn
     // sau khi gửi (file phải sống qua lúc hàm trả về).
     let dir = make_temp_dir();
-    match run_inner(http, url, api_url, &dir, cache).await {
+    match run_inner(http, url, yt_dlp_path, &dir, cache).await {
         Ok(outcome) => outcome,
         Err(e) => {
             cleanup_temp_dir(&dir);
@@ -466,19 +668,46 @@ pub async fn run_tiktok_with_cache(
 /// Phần chính trong khối try của JS. `Err` = lỗi rơi vào catch chung
 /// ("❌ Tải TikTok thất bại: ..."); `Ok(Text)` = các `return sendMessage`
 /// trực tiếp của JS (không qua catch).
+/// Đường chính: gọi thẳng TikTok; lỗi ở bất kỳ bước nào (trang
+/// challenge, tải video 403, ...) → fallback yt-dlp.
 async fn run_inner(
     http: &reqwest::Client,
     url: &str,
-    api_url: &str,
+    yt_dlp_path: &str,
     dir: &Path,
     cache: &MediaCache,
 ) -> Result<TiktokOutcome, String> {
-    let bases = api_chain(api_url);
-    let info = fetch_video_info(http, url, &bases).await?;
+    match fetch_video_info_direct(http, url).await {
+        Ok((info, cookies)) => match run_direct(http, &info, &cookies, url, dir, cache).await {
+            Ok(outcome) => Ok(outcome),
+            Err(direct_err) => {
+                println!(
+                    "[tiktok] tải trực tiếp lỗi ({direct_err}), fallback yt-dlp"
+                );
+                run_ytdlp_fallback(yt_dlp_path, url, dir).await
+            }
+        },
+        Err(direct_err) => {
+            println!("[tiktok] gọi thẳng TikTok lỗi ({direct_err}), fallback yt-dlp");
+            run_ytdlp_fallback(yt_dlp_path, url, dir).await
+        }
+    }
+}
 
-    // VIDEO + NHẠC tải SONG SONG (trước đây tải video xong mới tải nhạc
-    // → tổng = video + nhạc; nay tổng ≈ max(video, nhạc)). Giữ đúng ngữ
-    // nghĩa lỗi cũ: lỗi tải video → Err chung; nhạc rỗng thì bỏ qua lặng.
+/// Đường chính: tải video + nhạc trực tiếp từ URL CDN trong
+/// `itemStruct`, gửi kèm cookie trang + Referer (CDN TikTok chặn
+/// hotlink không cookie). VIDEO + NHẠC tải SONG SONG (trước đây tải
+/// video xong mới tải nhạc → tổng = video + nhạc; nay tổng ≈
+/// max(video, nhạc)). Giữ đúng ngữ nghĩa lỗi cũ: lỗi tải video →
+/// Err chung; nhạc rỗng thì bỏ qua lặng.
+async fn run_direct(
+    http: &reqwest::Client,
+    info: &TikTokInfo,
+    cookies: &str,
+    page_url: &str,
+    dir: &Path,
+    cache: &MediaCache,
+) -> Result<TiktokOutcome, String> {
     let video_fut = async {
         if info.video_url.is_empty() {
             return Ok::<Option<(Vec<u8>, bool)>, String>(None);
@@ -495,6 +724,8 @@ async fn run_inner(
                     VIDEO_TIMEOUT,
                     DOWNLOAD_RETRIES,
                     200 * 1024 * 1024,
+                    cookies,
+                    page_url,
                 )
                 .await?;
                 if b.is_empty() {
@@ -522,6 +753,8 @@ async fn run_inner(
                     MUSIC_TIMEOUT,
                     DOWNLOAD_RETRIES,
                     50 * 1024 * 1024,
+                    cookies,
+                    page_url,
                 )
                 .await?;
                 if !b.is_empty() {
@@ -567,7 +800,49 @@ async fn run_inner(
     }
 
     Ok(TiktokOutcome::Media {
-        text: format_result_text(&info, has_video, has_music, video_cached),
+        text: format_result_text(info, has_video, has_music, video_cached),
+        files,
+        temp_dir: dir.to_path_buf(),
+    })
+}
+
+/// Fallback yt-dlp: metadata qua `yt-dlp --dump-json`, tải video
+/// (gộp bv+ba) + nhạc (ba) bằng chính yt-dlp. Không dùng cache đĩa
+/// (URL CDN yt-dlp trích khác URL đường chính).
+async fn run_ytdlp_fallback(
+    yt_dlp_path: &str,
+    url: &str,
+    dir: &Path,
+) -> Result<TiktokOutcome, String> {
+    let info = fetch_video_info_ytdlp(yt_dlp_path, url).await?;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut has_video = false;
+    let mut has_music = false;
+    if !info.video_url.is_empty() {
+        let path = download_via_ytdlp(yt_dlp_path, url, dir, "video", "bv+ba/b", VIDEO_TIMEOUT)
+            .await?;
+        files.push(path);
+        has_video = true;
+    }
+    if !info.music_url.is_empty() {
+        let path = download_via_ytdlp(yt_dlp_path, url, dir, "audio", "ba/b", MUSIC_TIMEOUT).await?;
+        files.push(path);
+        has_music = true;
+    }
+
+    if !has_video && !has_music {
+        return Ok(TiktokOutcome::Text(
+            "❌ Không tìm thấy video hoặc nhạc trong link này.".to_string(),
+        ));
+    }
+    if files.is_empty() {
+        return Ok(TiktokOutcome::Text(
+            "❌ Không có file video hoặc âm thanh hợp lệ để gửi.".to_string(),
+        ));
+    }
+
+    Ok(TiktokOutcome::Media {
+        text: format_result_text(&info, has_video, has_music, false),
         files,
         temp_dir: dir.to_path_buf(),
     })
@@ -609,54 +884,89 @@ mod tests {
         assert!(!is_tiktok_url("https://eviltiktok.com/x"));
     }
 
-    // --- api chain ---
+    // --- cookie ---
 
     #[test]
-    fn api_chain_uu_tien_endpoint_cau_hinh() {
+    fn cookie_header_chi_lay_phan_name_value() {
         assert_eq!(
-            api_chain(""),
-            vec![
-                "https://www.tikwm.com/api".to_string(),
-                "https://api.tikwm.com/api".to_string(),
-            ]
+            cookie_header_from_set_cookie(&[
+                "tt_chain_token=abc123; Path=/; HttpOnly",
+                "ttwid=1%7Cxyz; Domain=.tiktok.com; Path=/",
+                "tt_csrf_token=tok; Path=/",
+            ]),
+            "tt_chain_token=abc123; ttwid=1%7Cxyz; tt_csrf_token=tok"
         );
-        assert_eq!(
-            api_chain("https://tikwm.example/api"),
-            vec![
-                "https://tikwm.example/api".to_string(),
-                "https://www.tikwm.com/api".to_string(),
-                "https://api.tikwm.com/api".to_string(),
-            ]
-        );
-        // Endpoint cấu hình trùng fallback → chỉ xuất hiện 1 lần.
-        assert_eq!(
-            api_chain("https://www.tikwm.com/api").len(),
-            2,
-            "khử trùng endpoint cấu hình với fallback"
-        );
+        assert_eq!(cookie_header_from_set_cookie(&[]), "");
+        assert_eq!(cookie_header_from_set_cookie(&["; Path=/"]), "");
     }
 
-    // --- normalize ---
+    // --- normalize rehydration ---
+
+    /// Fixture thu nhỏ theo đúng shape trang thật (video Zach King
+    /// 6768504823336815877, đã kiểm chứng 2026-12-05).
+    fn rehydration_fixture(video_url: &str, music_url: &str) -> String {
+        json!({
+            "__DEFAULT_SCOPE__": {
+                "webapp.video-detail": {
+                    "itemInfo": {
+                        "itemStruct": {
+                            "id": "6768504823336815877",
+                            "desc": "They rejected my application to Hogwarts but I still found a way to be a wizard. 🧹#illusion",
+                            "video": {
+                                "duration": 18,
+                                "cover": "https://cdn/c.jpg",
+                                "originCover": "https://cdn/o.jpg",
+                                "playAddr": video_url,
+                                "downloadAddr": "https://cdn/wm.mp4"
+                            },
+                            "author": {"nickname": "Zach King", "uniqueId": "zachking"},
+                            "music": {"title": "Zach Kings Magic Broomstick", "playUrl": music_url}
+                        }
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn rehydration_html(video_url: &str, music_url: &str) -> String {
+        format!(
+            "<html><head></head><body><script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" type=\"application/json\">{}</script></body></html>",
+            rehydration_fixture(video_url, music_url)
+        )
+    }
 
     #[test]
-    fn normalize_uu_tien_hdplay_play_wmplay() {
-        let d = json!({"hdplay": "https://cdn/hd.mp4", "play": "https://cdn/p.mp4", "music": "https://cdn/m.mp3", "title": "Clip hay", "author": {"nickname": "An"}, "duration": 42});
-        let info = normalize_video_data(&d).unwrap();
-        assert_eq!(info.video_url, "https://cdn/hd.mp4");
+    fn parse_rehydration_html_dung_shape_trang_that() {
+        let info =
+            parse_rehydration_html(&rehydration_html("https://cdn/play.mp4", "https://cdn/m.mp3"))
+                .unwrap();
+        assert_eq!(info.video_url, "https://cdn/play.mp4");
         assert_eq!(info.music_url, "https://cdn/m.mp3");
-        assert_eq!(info.title, "Clip hay");
-        assert_eq!(info.author, "An");
-        assert_eq!(info.duration, 42);
-
-        // hdplay rỗng → rơi xuống play → wmplay.
-        let d = json!({"hdplay": "  ", "play": "", "wmplay": "https://cdn/wm.mp4"});
         assert_eq!(
-            normalize_video_data(&d).unwrap().video_url,
+            info.title,
+            "They rejected my application to Hogwarts but I still found a way to be a wizard. 🧹#illusion"
+        );
+        assert_eq!(info.author, "Zach King");
+        assert_eq!(info.duration, 18);
+        assert_eq!(info.thumbnail, "https://cdn/c.jpg");
+    }
+
+    #[test]
+    fn parse_rehydration_html_thieu_script_thi_loi_de_fallback() {
+        let err = parse_rehydration_html("<html><body>challenge</body></html>").unwrap_err();
+        assert!(err.contains("không trả dữ liệu video"), "{err}");
+        // playAddr rỗng → rơi xuống downloadAddr; cả 2 rỗng + không nhạc → lỗi.
+        let mut item = json!({"video": {"playAddr": "", "downloadAddr": "https://cdn/wm.mp4"}});
+        assert_eq!(
+            normalize_rehydration_item(&item).unwrap().video_url,
             "https://cdn/wm.mp4"
         );
+        item = json!({"video": {"playAddr": "", "downloadAddr": ""}});
+        assert!(normalize_rehydration_item(&item).is_err());
         // Chỉ có nhạc, không có video → vẫn ok.
-        let d = json!({"music": "https://cdn/m.mp3"});
-        let info = normalize_video_data(&d).unwrap();
+        let item = json!({"music": {"playUrl": "https://cdn/m.mp3"}});
+        let info = normalize_rehydration_item(&item).unwrap();
         assert_eq!(info.video_url, "");
         assert_eq!(info.music_url, "https://cdn/m.mp3");
         assert_eq!(info.title, "TikTok video");
@@ -664,26 +974,51 @@ mod tests {
         assert_eq!(info.duration, 0);
     }
 
-    #[test]
-    fn normalize_thieu_ca_video_lan_nhac_thi_loi() {
-        let d = json!({"title": "x", "play": "", "music": ""});
-        assert_eq!(
-            normalize_video_data(&d).unwrap_err(),
-            "TikTok không trả về link video hoặc âm thanh khả dụng."
-        );
-        assert!(normalize_video_data(&json!({})).is_err());
-    }
+    // --- normalize yt-dlp ---
 
     #[test]
-    fn normalize_duration_chuoi_va_thumbnail() {
-        let d = json!({"play": "https://cdn/p.mp4", "duration": "12.7", "cover": "https://cdn/c.jpg"});
-        let info = normalize_video_data(&d).unwrap();
-        assert_eq!(info.duration, 12);
-        assert_eq!(info.thumbnail, "https://cdn/c.jpg");
-        let d = json!({"play": "https://cdn/p.mp4", "duration": "abc", "origin_cover": "https://cdn/o.jpg"});
-        let info = normalize_video_data(&d).unwrap();
-        assert_eq!(info.duration, 0);
-        assert_eq!(info.thumbnail, "https://cdn/o.jpg");
+    fn normalize_ytdlp_json_uu_tien_format_gop() {
+        let v = json!({
+            "title": "Clip hay",
+            "uploader": "An",
+            "duration": 42,
+            "thumbnail": "https://cdn/t.jpg",
+            "formats": [
+                {"url": "https://cdn/v360.mp4", "vcodec": "h264", "acodec": "none", "height": 360, "filesize": 100},
+                {"url": "https://cdn/v720.mp4", "vcodec": "h264", "acodec": "aac", "height": 720, "filesize": 500},
+                {"url": "https://cdn/a.mp3", "vcodec": "none", "acodec": "mp3", "height": 0, "filesize": 50}
+            ]
+        });
+        let info = normalize_ytdlp_json(&v).unwrap();
+        assert_eq!(info.video_url, "https://cdn/v720.mp4");
+        assert_eq!(info.music_url, "");
+        assert_eq!(info.title, "Clip hay");
+        assert_eq!(info.author, "An");
+        assert_eq!(info.duration, 42);
+
+        // Không có format gộp → video-only tốt nhất + audio-only tốt nhất.
+        let v = json!({
+            "title": "Clip",
+            "uploader_id": "user1",
+            "duration": 10,
+            "formats": [
+                {"url": "https://cdn/v360.mp4", "vcodec": "h264", "acodec": "none", "height": 360},
+                {"url": "https://cdn/v1080.mp4", "vcodec": "h264", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/a.mp3", "vcodec": "none", "acodec": "mp3", "height": 0}
+            ]
+        });
+        let info = normalize_ytdlp_json(&v).unwrap();
+        assert_eq!(info.video_url, "https://cdn/v1080.mp4");
+        assert_eq!(info.music_url, "https://cdn/a.mp3");
+        assert_eq!(info.author, "user1");
+
+        // Không có formats → dùng url trực tiếp; không có gì → lỗi.
+        let v = json!({"title": "Clip", "url": "https://cdn/direct.mp4"});
+        assert_eq!(
+            normalize_ytdlp_json(&v).unwrap().video_url,
+            "https://cdn/direct.mp4"
+        );
+        assert!(normalize_ytdlp_json(&json!({})).is_err());
     }
 
     // --- đuôi nhạc ---
@@ -772,64 +1107,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_video_info_thanh_cong_qua_server_noi_bo() {
-        let body = json!({"code": 0, "data": {
-            "hdplay": "https://cdn/hd.mp4",
-            "play": "https://cdn/p.mp4",
-            "music": "https://cdn/m.mp3",
-            "title": "Clip test",
-            "author": {"nickname": "Bình"},
-            "duration": 15,
-            "cover": "https://cdn/c.jpg"
-        }})
-        .to_string();
-        let addr = serve_once(body);
-        let base = format!("http://{addr}");
-        let info = fetch_video_info(&client(), "https://www.tiktok.com/@u/video/1", &[base])
-            .await
-            .expect("phải fetch được từ server nội bộ");
-        assert_eq!(info.video_url, "https://cdn/hd.mp4");
+    async fn fetch_direct_thanh_cong_qua_server_noi_bo() {
+        let addr = serve_once(rehydration_html("https://cdn/play.mp4", "https://cdn/m.mp3"));
+        // serve_once trả Content-Type json nhưng body là HTML — parser
+        // chỉ đọc text nên vẫn trích được (như trang thật).
+        let (info, cookies) =
+            fetch_video_info_direct(&client(), &format!("http://{addr}/@u/video/1"))
+                .await
+                .expect("phải fetch được từ server nội bộ");
+        assert_eq!(info.video_url, "https://cdn/play.mp4");
         assert_eq!(info.music_url, "https://cdn/m.mp3");
-        assert_eq!(info.title, "Clip test");
-        assert_eq!(info.author, "Bình");
-        assert_eq!(info.duration, 15);
+        assert!(info.title.starts_with("They rejected"));
+        assert_eq!(info.author, "Zach King");
+        assert_eq!(info.duration, 18);
+        assert_eq!(cookies, "");
     }
 
     #[tokio::test]
-    async fn fetch_video_info_code_loi_thi_gom_loi() {
-        // Endpoint trả code != 0 → lỗi gom theo format JS.
-        let body = json!({"code": -1, "msg": "video không tồn tại"}).to_string();
-        let addr = serve_once(body);
-        let base = format!("http://{addr}");
-        let err = fetch_video_info(&client(), "https://www.tiktok.com/@u/video/1", &[base])
+    async fn fetch_direct_trang_challenge_thi_loi() {
+        let addr = serve_once("<html><body>challenge</body></html>".to_string());
+        let err = fetch_video_info_direct(&client(), &format!("http://{addr}/@u/video/1"))
             .await
             .unwrap_err();
-        assert!(
-            err.starts_with("Không tải được TikTok ("),
-            "thông báo lỗi phải đúng format JS, nhận được: {err}"
-        );
-        assert!(err.contains("video không tồn tại"), "giữ msg của API: {err}");
+        assert!(err.contains("không trả dữ liệu video"), "{err}");
     }
 
     #[tokio::test]
-    async fn fetch_video_info_endpoint_chet_thi_loi_nhanh() {
+    async fn fetch_direct_endpoint_chet_thi_loi_nhanh() {
         // Cổng không ai nghe → connection refused, không treo test.
-        let err = fetch_video_info(
-            &client(),
-            "https://www.tiktok.com/@u/video/1",
-            &["http://127.0.0.1:1".to_string()],
-        )
-        .await
-        .unwrap_err();
-        assert!(err.starts_with("Không tải được TikTok ("), "{err}");
+        let err = fetch_video_info_direct(&client(), "http://127.0.0.1:1/@u/video/1")
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty(), "lỗi kết nối phải có thông báo");
     }
 
     // --- điểm vào: nhánh kiểm tra args (không chạm mạng) ---
 
-    /// Server nội bộ phục vụ nhiều request cho test cache: `/api...` →
-    /// metadata JSON (video_url trỏ về `/v.mp4` trên cùng server),
-    /// `/v.mp4` → bytes video; đếm số lần video được tải để chứng minh
-    /// lần 2 dùng cache.
+    /// Server nội bộ phục vụ nhiều request cho test cache: trang HTML
+    /// (rehydration JSON, video_url trỏ về `/v.mp4` trên cùng server,
+    /// kèm `Set-Cookie` để chứng minh cookie được gom) + `/v.mp4` →
+    /// bytes video; đếm số lần video được tải để chứng minh lần 2
+    /// dùng cache.
     fn serve_tiktok_routes(video_hits: Arc<AtomicUsize>) -> std::net::SocketAddr {
         use std::io::{Read, Write};
         use std::sync::atomic::Ordering;
@@ -842,21 +1160,23 @@ mod tests {
                 let Ok(n) = stream.read(&mut buf) else { continue };
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
-                let (ctype, body): (&str, Vec<u8>) = if path.starts_with("/v.mp4") {
+                let (headers, body): (String, Vec<u8>) = if path.starts_with("/v.mp4") {
                     video_hits.fetch_add(1, Ordering::Relaxed);
-                    ("video/mp4", b"FAKEVIDEOBYTES".to_vec())
+                    (
+                        "Content-Type: video/mp4".to_string(),
+                        b"FAKEVIDEOBYTES".to_vec(),
+                    )
                 } else {
-                    let meta = json!({"code": 0, "data": {
-                        "play": format!("http://{addr}/v.mp4"),
-                        "title": "Clip cache",
-                        "author": {"nickname": "Test"},
-                        "duration": 5
-                    }})
-                    .to_string();
-                    ("application/json", meta.into_bytes())
+                    // Không có nhạc trong fixture này (chỉ test video + cache).
+                    let page = rehydration_html(&format!("http://{addr}/v.mp4"), "");
+                    (
+                        "Content-Type: text/html\r\nSet-Cookie: tt_chain_token=abc123; Path=/; HttpOnly"
+                            .to_string(),
+                        page.into_bytes(),
+                    )
                 };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
@@ -879,12 +1199,30 @@ mod tests {
             Duration::from_secs(3600),
             10 * 1024 * 1024,
         );
-        let api = format!("http://{addr}/api");
-        let args = vec!["https://www.tiktok.com/@u/video/1".to_string()];
+        // Không đi qua run_tiktok_with_cache: nó fetch THẲNG trang
+        // TikTok thật (không còn base API để trỏ sang server nội bộ
+        // như bản TikWM cũ) nên test sẽ phụ thuộc mạng + video id
+        // thật. Gọi thẳng run_direct với TikTokInfo trỏ về mock
+        // server — đúng phần cần kiểm chứng (tải + cache đĩa).
+        let info = TikTokInfo {
+            title: "Clip hay".to_string(),
+            author: "An".to_string(),
+            duration: 42,
+            video_url: format!("http://{addr}/v.mp4"),
+            music_url: String::new(),
+            thumbnail: String::new(),
+        };
+        let page_url = format!("http://{addr}/@u/video/1");
+        let cookies = "tt_chain_token=abc123";
 
-        // Lần 1: tải mới, caption "(mới)".
-        let out1 = run_tiktok_with_cache(&client(), &args, &api, &cache).await;
-        let (text1, dir1) = match out1 {
+        // Lần 1: tải mới, caption "(mới)". yt-dlp không được gọi vì
+        // đường chính thành công (binary "yt-dlp" có hay không cũng
+        // không ảnh hưởng).
+        let dir1 = make_temp_dir();
+        let out1 = run_direct(&client(), &info, cookies, &page_url, &dir1, &cache)
+            .await
+            .expect("lần 1 phải tải được");
+        let text1 = match out1 {
             TiktokOutcome::Media {
                 text,
                 files,
@@ -892,7 +1230,8 @@ mod tests {
             } => {
                 assert_eq!(files.len(), 1);
                 assert_eq!(std::fs::read(&files[0]).unwrap(), b"FAKEVIDEOBYTES");
-                (text, temp_dir)
+                assert_eq!(temp_dir, dir1);
+                text
             }
             _ => panic!("lần 1 phải trả Media"),
         };
@@ -901,9 +1240,12 @@ mod tests {
 
         // Lần 2: video lấy từ cache, caption "(cache)", server chỉ bị
         // gọi tải video đúng 1 lần (lần 1).
-        let out2 = run_tiktok_with_cache(&client(), &args, &api, &cache).await;
-        let (text2, dir2) = match out2 {
-            TiktokOutcome::Media { text, temp_dir, .. } => (text, temp_dir),
+        let dir2 = make_temp_dir();
+        let out2 = run_direct(&client(), &info, cookies, &page_url, &dir2, &cache)
+            .await
+            .expect("lần 2 phải lấy được từ cache");
+        let text2 = match out2 {
+            TiktokOutcome::Media { text, .. } => text,
             _ => panic!("lần 2 phải trả Media"),
         };
         assert!(text2.contains("🎥 Video (cache)"), "{text2}");
@@ -915,7 +1257,7 @@ mod tests {
     #[tokio::test]
     async fn run_tiktok_thieu_link_va_link_sai() {
         let no_args: Vec<String> = vec![];
-        let out = run_tiktok(&client(), &no_args, "").await;
+        let out = run_tiktok(&client(), &no_args, "yt-dlp").await;
         match out {
             TiktokOutcome::Text(t) => assert_eq!(
                 t,
@@ -923,7 +1265,7 @@ mod tests {
             ),
             _ => panic!("thiếu link phải trả text hướng dẫn"),
         }
-        let out = run_tiktok(&client(), &["tiktok.com/@u/video/1".to_string()], "").await;
+        let out = run_tiktok(&client(), &["tiktok.com/@u/video/1".to_string()], "yt-dlp").await;
         match out {
             TiktokOutcome::Text(t) => assert_eq!(
                 t,
@@ -933,57 +1275,6 @@ mod tests {
         }
     }
 
-    /// Server nội bộ trả 1 response sau `delay_ms` (cho test race).
-    fn serve_once_delayed(body: String, delay_ms: u64) -> std::net::SocketAddr {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-        addr
-    }
-
-    /// Race endpoint: 1 base chậm 2s + 1 base trả ngay — fetch phải trả
-    /// về trong < 1s nhờ lấy kết quả của base nhanh (trước đây thử tuần
-    /// tự: base chậm 2s chặn base nhanh).
-    #[tokio::test]
-    async fn fetch_video_info_race_lay_endpoint_nhanh_nhat() {
-        let body = json!({"code": 0, "data": {
-            "play": "https://cdn/p.mp4",
-            "title": "Clip race",
-            "author": {"nickname": "Test"},
-            "duration": 5
-        }})
-        .to_string();
-        let slow = serve_once_delayed(body.clone(), 2000);
-        let fast = serve_once_delayed(body, 0);
-        let start = std::time::Instant::now();
-        let info = fetch_video_info(
-            &client(),
-            "https://www.tiktok.com/@u/video/1",
-            &[format!("http://{slow}"), format!("http://{fast}")],
-        )
-        .await
-        .expect("phải fetch được từ endpoint nhanh");
-        assert_eq!(info.title, "Clip race");
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "race endpoint mất {:?}, phải < 1s",
-            start.elapsed()
-        );
-    }
-
     /// Download cap: body 100KB với cap 1KB phải lỗi sớm "quá lớn"
     /// thay vì tải hết rồi mới biết.
     #[tokio::test]
@@ -991,7 +1282,7 @@ mod tests {
         let body = "x".repeat(100 * 1024);
         let addr = serve_once(body);
         let url = format!("http://{addr}/big.bin");
-        let err = download_bytes(&client(), &url, Duration::from_secs(10), 0, 1024)
+        let err = download_bytes(&client(), &url, Duration::from_secs(10), 0, 1024, "", "")
             .await
             .unwrap_err();
         assert!(err.contains("quá lớn"), "lỗi cap phải ghi 'quá lớn': {err}");

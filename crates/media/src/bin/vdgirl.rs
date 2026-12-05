@@ -22,24 +22,11 @@ struct ProbeStream { width: Option<u32>, height: Option<u32> }
 struct Probe { format: Option<ProbeFormat>, streams: Option<Vec<ProbeStream>> }
 
 async fn download(url: &str, dest: &PathBuf) -> Result<()> {
+    // API RIÊNG, nhóm F: gỡ fallback DNS riêng cho `files.catbox.moe`
+    // (resolve qua 1.1.1.1/8.8.8.8) — /vdgirl đã chuyển sang Mixkit từ
+    // 2026-11-28, không còn URL catbox nào nữa; client thường là đủ.
     let client = media::http_client::timed_client(15);
-    let resp = match client.get(url).send().await {
-        Ok(r) => r,
-        Err(e) if e.is_connect() => {
-            let ips = ["1.1.1.1", "8.8.8.8"];
-            let mut last = e;
-            let mut ok = None;
-            for ip in ips {
-                let c = reqwest::Client::builder().resolve("files.catbox.moe", format!("{}:443", ip).parse().unwrap()).timeout(std::time::Duration::from_secs(15)).build().unwrap();
-                match c.get(url).send().await {
-                    Ok(r) => { ok = Some(r); break; }
-                    Err(e2) => last = e2,
-                }
-            }
-            match ok { Some(r) => r, None => return Err(last.into()) }
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let resp = client.get(url).send().await.context("send")?;
     let bytes = resp.bytes().await.context("read bytes")?;
     std::fs::write(dest, &bytes).context("write file")?;
     Ok(())

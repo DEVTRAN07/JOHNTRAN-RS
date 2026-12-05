@@ -1952,8 +1952,7 @@ impl Router {
                 }
             }
             "tiktok" => tiktok_outcome_to_reply(
-                commands::tiktok::run_tiktok(&self.http, &args, &cfg.services.tiktok_api_url)
-                    .await,
+                commands::tiktok::run_tiktok(&self.http, &args, &cfg.autodown.yt_dlp_path).await,
             ),
             "infofb" => media_outcome_to_reply(thread_id, 
                 commands::media::infofb_run(&self.http, &cfg.prefix, &args).await,
@@ -2131,13 +2130,15 @@ impl Router {
             }
             "checkapi" => {
                 // /checkapi — kiểm tra sức khỏe API ngoài (xem
-                // commands::checkapi: 23 check + provider thêm, song
+                // commands::checkapi: 20 check + provider thêm, song
                 // song, timeout 5s/check). Role 0, cooldown 5s.
                 // Caption đầy đủ gửi kèm thẻ trong cùng 1 tin
                 // (listen.rs: ảnh + caption, không tách text-first).
                 match commands::checkapi::checkapi_run(
                     &self.http,
                     &cfg.ai,
+                    &commands::game_entry::game_base_url(&cfg),
+                    &cfg.services.jt_api_base_url,
                     &args,
                     bot.as_deref(),
                 )
@@ -2235,7 +2236,7 @@ impl Router {
                 let env = commands::media::MediaEnv {
                     http: &self.http,
                     assets: &assets,
-                    dpaste_url: &cfg.services.dpaste_url,
+                    paste_base_url: &commands::game_entry::game_base_url(&cfg),
                     plugin_dir: std::path::Path::new("plugins/commands"),
                 };
                 media_outcome_to_reply(thread_id, 
@@ -5254,6 +5255,8 @@ impl Router {
     /// GIF thêm bằng `/add gif` (`data/autosend_gifs_extra.json`) — nạp
     /// lười 1 lần rồi cache trong RAM. File thiếu/hỏng → danh sách rỗng
     /// (autosend_plan tự chọn gif ngẫu nhiên, rỗng thì không kèm GIF).
+    /// Bytes GIF tải 1 lần rồi lưu disk cache `data/media_cache/`
+    /// (xem `send_autosend_gif`) — URL chỉ là khóa cache/lần tải đầu.
     async fn autosend_gif_urls(&self) -> Vec<String> {
         {
             let guard = self.autosend_gifs.lock().await;
@@ -8418,16 +8421,25 @@ async fn send_autosend_gif(
     let Some(url) = gif_urls.choose(&mut rand::thread_rng()) else {
         return;
     };
-    let Ok(resp) = http
-        .get(url)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-    else {
-        return;
-    };
-    let Ok(bytes) = resp.bytes().await else {
-        return;
+    // Disk cache (API RIÊNG, nhóm F): GIF autosend tải 1 lần rồi lưu
+    // `data/media_cache/` — lần sau đọc từ ổ cứng, không gọi Imgur
+    // (hay host user thêm bằng `/add gif`) nữa. Chưa có trong cache
+    // thì tải rồi lưu lại cho lần sau (best-effort).
+    let bytes = match commands::media::media_disk_cache_get(url) {
+        Some(b) => b,
+        None => {
+            let Ok(resp) = http.get(url).timeout(Duration::from_secs(8)).send().await else {
+                return;
+            };
+            let Ok(bytes) = resp.bytes().await else {
+                return;
+            };
+            if bytes.is_empty() {
+                return;
+            }
+            commands::media::media_disk_cache_put(url, &bytes);
+            bytes.to_vec()
+        }
     };
     if bytes.is_empty() {
         return;

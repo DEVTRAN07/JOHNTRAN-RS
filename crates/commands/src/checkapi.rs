@@ -9,10 +9,15 @@
 //! | Thiếu key → CHƯA CẤU HÌNH, không tính FAIL | [`CheckStatus::NoKey`] |
 //! | SoundCloud dùng đúng `music::soundcloud::search` (discovery + cache client_id sẵn có) | probe `SoundCloud` |
 //! | Provider thêm chỉ hiện khi đủ NAME+KEY+MODEL | [`build_checks`] |
+//! | Từ điển local (nhóm B) — probe local, không HTTP | probe `LocalDict` |
+//! | TTS local (nhóm C) — chỉ kiểm tra lệnh `say` (macOS sẵn có) trong PATH, không phát tiếng, không cài thêm | probe `LocalTts` |
+//! | Paste riêng (nhóm D) — GET `{paste_base_url}/paste` (kho paste RAM-only trên server panel) | probe `Get` |
+//! | JT-API riêng — GET `{base}/health`, base từ config `services.jt_api_base_url` (trống = chưa cấu hình) | probe `Get` |
+//! | Google TTS / dict.minhqnd.com đã bỏ — thay bằng TTS local / Từ điển local; khôi phục nếu nhóm B/C không làm được | — |
 //!
-//! Nhóm Khác (LRCLIB, Từ điển) chỉ hiện khi check tất cả — lọc
-//! `ai|media|zalo` không bao gồm chúng (user chốt: 2 check này là
-//! phụ, không thuộc 3 nhóm chính).
+//! Nhóm Khác (LRCLIB, Từ điển local, TTS local, Paste local, JT-API
+//! riêng) chỉ hiện khi check tất cả — lọc `ai|media|zalo` không bao
+//! gồm chúng (user chốt: các check này là phụ, không thuộc 3 nhóm chính).
 //!
 //! Endpoint đã xác minh trong code (không bịa URL):
 //! - OpenAI: `{openai_base_url}/models` (Bearer) — như /ask.
@@ -21,31 +26,45 @@
 //! - KLIPY: `api.klipy.com/api/v1/{key}/gifs/search` — như /gif
 //!   (`media.klipy.com` chỉ là CDN file GIF, không check).
 //! - SoundCloud: `music::soundcloud::search` — như /scl.
-//! - TikWM: `www.tikwm.com/api/?url=…&hd=1` — như /tiktok.
-//! - Catbox: `catbox.moe` — /vdgirl cũ đã chuyển sang Mixkit, vẫn
-//!   check liveness theo spec (ghi chú "cũ").
+//! - TikTok: trang video `www.tiktok.com/@user/video/<id>` — gọi
+//!   thẳng nền tảng (như /tiktok, không qua API trung gian).
 //! - DuckDuckGo: `duckduckgo.com/?q=…&iax=images&ia=images` — như /gif.
 //! - Pinterest: `www.pinterest.com/search/pins/?q=…` — như /pin.
 //! - Mixkit: 1 URL `assets.mixkit.co/videos/…` trong `assets/vdgirl.json`
 //!   — như /vdgirl (chỉ đọc status, không tải video).
-//! - NoEmbed: `noembed.com/embed?url=…` — như /getlink (fallback oEmbed).
-//! - dpaste: `dpaste.com` — API v2 (`/api/v2/`) chỉ nhận POST nên
-//!   probe trang chủ để check liveness.
-//! - Pastebin: `pastebin.com` — như /adc (đọc raw).
+//! - Paste riêng: `GET {base}/paste` — kho paste RAM-only trên chính
+//!   server panel của bot (như /adc: POST `{base}/paste` rồi đọc lại
+//!   `GET {base}/paste/{id}`).
 //! - Facebook: `www.facebook.com/plugins/oembed?url=…` — như /infofb
 //!   (bot không dùng graph.facebook.com; 400 → WARN vì oEmbed cần
-//!   token, bot fallback sang NoEmbed).
-//! - Discord CDN: `cdn.discordapp.com/avatar-decoration-presets/…`
-//!   — như /stk (hash mẫu lấy từ `STK_PREMIUM_CATALOG`).
+//!   token; noembed fallback đã bỏ nên lỗi thì /infofb báo lỗi).
+//! - Discord-decor: `raw.githubusercontent.com/DEVTRAN07/Discord-decor/…`
+//!   — như /stk (khung 1–170 đã mirror về repo của user; probe file
+//!   khung tĩnh 65 — khung Premium 201–220 CHƯA mirror nên không probe).
+//!   KHÔNG check CDN Discord nữa.
 //! - elwey.fr: `elwey.fr/decorations/` — như /get.
 //! - Imgur: `i.imgur.com/…` — GIF autosend (`assets/autosend.json`).
 //! - YouTube: `www.youtube.com/oembed?url=…&format=json` — như /getlink.
-//! - TikTok: `www.tiktok.com` — trang chủ (TikWM là API riêng).
+//! - TikTok: `www.tiktok.com` — trang chủ (đường /tiktok gọi thẳng
+//!   trang video, không qua API trung gian).
 //! - Zalo Core: `ZaloBot::keep_alive` — phiên đăng nhập còn hiệu lực.
 //! - Zalo Sticker CDN: `stickers.zaloapp.com/sticker` — như /spamsticker.
-//! - Google TTS: `translate.google.com/translate_tts` — như /noi.
 //! - LRCLIB: `lrclib.net/api/search?track_name=…` — như /lyric.
-//! - Từ điển: `dict.minhqnd.com/api/v1/lookup` — như /ghepchu.
+//! - Từ điển local: tra từ mẫu "trí tuệ" bằng lookup thật
+//!   `games::local_dict::lookup` (TSV `assets/vi_dict.tsv`) — như
+//!   /ghepchu (không HTTP).
+//! - TTS local: lệnh `say` trong PATH (macOS sẵn có, không cài thêm)
+//!   — như /noi; không có `say` → CHƯA CẤU HÌNH (không báo SỐNG sai).
+//! - Paste riêng: `GET {paste_base_url}/paste` — trả JSON
+//!   `{"status":"ok","service":"paste","count":N}` (route thật của
+//!   nhóm D trên server panel).
+//! - JT-API (riêng): `GET {base}/health` — service mới `apps/jt-api`
+//!   (cổng mặc định 8001); base từ config `services.jt_api_base_url`
+//!   (xem [`jt_api_base`]); trống = CHƯA CẤU HÌNH, không tính FAIL.
+//! - KHÔNG check Ollama: nhóm A bỏ Ollama (user chốt 2026-12-05 11:32,
+//!   không cài thêm gì trên máy).
+//! - KHÔNG check Google TTS / dict.minhqnd.com nữa: đã thay bằng TTS
+//!   local / Từ điển local (khôi phục nếu nhóm B/C không làm được).
 //! - KHÔNG check ESPN/Wikipedia: registry không có /dich, /bongda,
 //!   /wiki. KHÔNG check VietQR mạng: /mybank giải mã QR local.
 
@@ -64,6 +83,9 @@ pub const CHECKAPI_ROLE: u8 = 0;
 pub const CHECKAPI_COOLDOWN_SECS: u64 = 5;
 /// Timeout mỗi check: 5s — wall ~5s khi chạy song song.
 pub const CHECKAPI_TIMEOUT: Duration = Duration::from_secs(5);
+/// Từ mẫu tra trong từ điển local — phải có trong từ điển local
+/// (xem [`local_dict_lookup`]).
+pub const LOCAL_DICT_SAMPLE_WORD: &str = "trí tuệ";
 
 /// Nhóm check — thứ tự hiển thị cố định trên thẻ + caption.
 pub const GROUP_AI: &str = "AI";
@@ -287,6 +309,7 @@ fn http_code_in_error(err: &str) -> Option<u16> {
 // ---------------------------------------------------------------------------
 
 /// Cách gọi 1 API (không chứa key trong detail/log).
+#[derive(Debug)]
 enum ProbeKind {
     /// GET thường (chỉ đọc status, không đọc body).
     Get { url: String, warn_400: bool },
@@ -300,6 +323,11 @@ enum ProbeKind {
     },
     /// Tìm SoundCloud qua `music::soundcloud::search` (như /scl).
     SoundCloud,
+    /// Tra 1 từ mẫu trong từ điển local (nhóm B) — không HTTP.
+    LocalDict,
+    /// Kiểm tra lệnh `say` (macOS sẵn có) trong PATH (nhóm C) —
+    /// không phát tiếng thật, không cài thêm.
+    LocalTts,
 }
 
 /// 1 check cần chạy: mô tả tĩnh + cách probe (None = thiếu key → NoKey).
@@ -342,10 +370,55 @@ fn trim_base(base: &str) -> String {
     base.trim().trim_end_matches('/').to_string()
 }
 
+/// Tra từ mẫu trong từ điển local (nhóm B) — lookup thật
+/// `games::local_dict::lookup` (TSV → curated → kho dự phòng),
+/// không HTTP.
+fn local_dict_lookup(word: &str) -> bool {
+    games::local_dict::lookup(word)
+        .map(|entry| !entry.definition.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Tìm lệnh `say` (macOS sẵn có, không cài thêm) trong 1 chuỗi PATH cho
+/// trước — tách riêng để test được mà không đụng PATH thật.
+/// Chỉ `say` được tính; Piper đã bỏ (user chốt 2026-12-05 11:32).
+fn find_say_in_path(path_var: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(path_var).any(|dir| dir.join("say").is_file())
+}
+
+/// Lệnh `say` có trong PATH không (nhóm C).
+fn local_tts_available() -> bool {
+    std::env::var_os("PATH")
+        .map(|p| find_say_in_path(&p))
+        .unwrap_or(false)
+}
+
+/// Base URL service JT-API riêng (`apps/jt-api`, cổng mặc định 8001) —
+/// lấy từ config `services.jt_api_base_url` (router truyền vào, xem
+/// [`checkapi_run`]); trống = chưa cấu hình. Không đọc env process
+/// trực tiếp: `config::read_dotenv` không load process env.
+fn jt_api_base(base_url: &str) -> Option<String> {
+    let base = trim_base(base_url);
+    if base.is_empty() {
+        None
+    } else {
+        Some(base)
+    }
+}
+
 /// Dựng danh sách check theo filter + key đã cấu hình.
 /// Thứ tự = thứ tự hiển thị trên thẻ (AI → Media → Zalo → Khác).
 /// Provider thêm chỉ vào danh sách khi đủ NAME+KEY+MODEL.
-fn build_checks(ai: &config::AiConfig, filter: CheckFilter) -> Vec<CheckDef> {
+/// `paste_base_url`: base URL server panel (`game.base_url`, trống =
+/// `http://localhost:8000`) để probe kho paste riêng của bot.
+/// `jt_api_base_url`: base URL service JT-API riêng
+/// (`services.jt_api_base_url`, trống = chưa cấu hình).
+fn build_checks(
+    ai: &config::AiConfig,
+    filter: CheckFilter,
+    paste_base_url: &str,
+    jt_api_base_url: &str,
+) -> Vec<CheckDef> {
     let mut out: Vec<CheckDef> = Vec::new();
     if filter.includes(GROUP_AI) {
         // OpenAI — GET {base}/models, Bearer (không đốt token).
@@ -436,18 +509,6 @@ fn build_checks(ai: &config::AiConfig, filter: CheckFilter) -> Vec<CheckDef> {
         });
         out.push(CheckDef::get(
             GROUP_MEDIA,
-            "TikWM",
-            "/tiktok",
-            "https://www.tikwm.com/api/?url=https%3A%2F%2Fwww.tiktok.com%2F%40tiktok%2Fvideo%2F1&hd=1",
-        ));
-        out.push(CheckDef::get(
-            GROUP_MEDIA,
-            "Catbox",
-            "/vdgirl (cũ)",
-            "https://catbox.moe/",
-        ));
-        out.push(CheckDef::get(
-            GROUP_MEDIA,
             "DuckDuckGo",
             "/gif",
             "https://duckduckgo.com/?q=xin%20chao&iax=images&ia=images",
@@ -464,23 +525,13 @@ fn build_checks(ai: &config::AiConfig, filter: CheckFilter) -> Vec<CheckDef> {
             "/vdgirl",
             "https://assets.mixkit.co/videos/1012/1012-360.mp4",
         ));
+        // Paste riêng trên server panel của bot (thay paste ngoài):
+        // probe GET {base}/paste — trả JSON {"status":"ok",...}.
         out.push(CheckDef::get(
             GROUP_MEDIA,
-            "NoEmbed",
-            "/getlink",
-            "https://noembed.com/embed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ",
-        ));
-        out.push(CheckDef::get(
-            GROUP_MEDIA,
-            "dpaste",
+            "Paste riêng",
             "/adc",
-            "https://dpaste.com/",
-        ));
-        out.push(CheckDef::get(
-            GROUP_MEDIA,
-            "Pastebin",
-            "/adc",
-            "https://pastebin.com/",
+            &format!("{}/paste", trim_base(paste_base_url)),
         ));
         // Facebook oEmbed (như /infofb): 400 → WARN (cần token).
         out.push(CheckDef {
@@ -493,11 +544,19 @@ fn build_checks(ai: &config::AiConfig, filter: CheckFilter) -> Vec<CheckDef> {
                 warn_400: true,
             }),
         });
+        // Discord-decor (API RIÊNG, nhóm F): khung /stk 1–170 đã mirror
+        // về repo Discord-decor của user — check đúng file mirror (khung
+        // tĩnh 65, TỒN TẠI). KHÔNG probe khung Premium 201: 20 file
+        // Premium chưa mirror nên probe 201 sẽ 404. (Khung 221+ của
+        // /get dis vẫn tải từ CDN rồi cache local.)
         out.push(CheckDef::get(
             GROUP_MEDIA,
-            "Discord CDN",
+            "Discord-decor",
             "/stk",
-            "https://cdn.discordapp.com/avatar-decoration-presets/a_e81e1e612b7f8e117aab78bd93a7b13f.png",
+            format!(
+                "{}/4_a_f3af281c65cf0cf590e9e1f59e9c6cf6.png",
+                crate::autocmds::STK_RAW_BASE_URL
+            ),
         ));
         out.push(CheckDef::get(
             GROUP_MEDIA,
@@ -525,20 +584,15 @@ fn build_checks(ai: &config::AiConfig, filter: CheckFilter) -> Vec<CheckDef> {
         ));
     }
     if filter.includes(GROUP_ZALO) {
-        // Zalo Core + Sticker CDN + Google TTS: probe HTTP/Zalo ở
-        // checkapi_run (keep_alive cần bot, không spawn được vào JoinSet
-        // vì borrow); ở đây chỉ ghi 2 check HTTP, Zalo Core thêm sau.
+        // Zalo Core + Sticker CDN: probe HTTP/Zalo ở checkapi_run
+        // (keep_alive cần bot, không spawn được vào JoinSet vì borrow);
+        // ở đây chỉ ghi 1 check HTTP, Zalo Core thêm sau. Google TTS
+        // đã bỏ — thay bằng TTS local ở nhóm Khác (nhóm C).
         out.push(CheckDef::get(
             GROUP_ZALO,
             "Zalo Sticker CDN",
             "/spamsticker",
             "https://stickers.zaloapp.com/sticker",
-        ));
-        out.push(CheckDef::get(
-            GROUP_ZALO,
-            "Google TTS",
-            "/noi",
-            "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=vi&q=xin%20chao",
         ));
     }
     if filter.includes(GROUP_OTHER) {
@@ -548,12 +602,34 @@ fn build_checks(ai: &config::AiConfig, filter: CheckFilter) -> Vec<CheckDef> {
             "/lyric",
             "https://lrclib.net/api/search?track_name=hello",
         ));
-        out.push(CheckDef::get(
-            GROUP_OTHER,
-            "Từ điển",
-            "/ghepchu",
-            "https://dict.minhqnd.com/api/v1/lookup?word=xin%20chao&lang=vi&def_lang=vi",
-        ));
+        // Từ điển local (nhóm B) — probe local, không HTTP (xem
+        // `local_dict_lookup`); check ngoài dict.minhqnd.com đã bỏ.
+        out.push(CheckDef {
+            group: GROUP_OTHER,
+            name: "Từ điển (local)".to_string(),
+            used_by: "/ghepchu",
+            probe: Some(ProbeKind::LocalDict),
+        });
+        // TTS local (nhóm C) — chỉ kiểm tra lệnh `say` trong PATH
+        // (macOS sẵn có, không cài thêm); check ngoài Google TTS đã bỏ.
+        out.push(CheckDef {
+            group: GROUP_OTHER,
+            name: "TTS (local)".to_string(),
+            used_by: "/noi",
+            probe: Some(ProbeKind::LocalTts),
+        });
+        // JT-API riêng (service mới apps/jt-api, cổng mặc định 8001) —
+        // base_url từ config `services.jt_api_base_url` (xem `jt_api_base`);
+        // trống = chưa cấu hình → CHƯA CẤU HÌNH, không tính FAIL.
+        match jt_api_base(jt_api_base_url) {
+            Some(base) => out.push(CheckDef::get(
+                GROUP_OTHER,
+                "JT-API (riêng)",
+                "/jt-api",
+                format!("{base}/health"),
+            )),
+            None => out.push(CheckDef::no_key(GROUP_OTHER, "JT-API (riêng)", "/jt-api")),
+        }
     }
     out
 }
@@ -573,6 +649,9 @@ async fn run_http_probe(
             http.get(url).header(*header, key.as_str())
         }
         ProbeKind::SoundCloud => unreachable!("SoundCloud chạy nhánh riêng"),
+        ProbeKind::LocalDict | ProbeKind::LocalTts => {
+            unreachable!("probe local chạy nhánh riêng")
+        }
     };
     let warn_400 = matches!(probe, ProbeKind::Get { warn_400, .. } if *warn_400);
     match req.send().await {
@@ -625,6 +704,22 @@ async fn run_one(
                         None => (CheckStatus::Fail, "LỖI API".to_string()),
                     }
                 }
+            }
+        }
+        ProbeKind::LocalDict => {
+            if local_dict_lookup(LOCAL_DICT_SAMPLE_WORD) {
+                (CheckStatus::Ok, "TÌM THẤY TỪ".to_string())
+            } else {
+                (CheckStatus::Fail, "KHÔNG CÓ TỪ".to_string())
+            }
+        }
+        ProbeKind::LocalTts => {
+            // `say` là lệnh macOS sẵn có — không có thì CHƯA CẤU HÌNH
+            // (không tính FAIL), không bao giờ báo SỐNG sai.
+            if local_tts_available() {
+                (CheckStatus::Ok, "CÓ say".to_string())
+            } else {
+                (CheckStatus::NoKey, "KHÔNG CÓ say".to_string())
             }
         }
         _ => {
@@ -693,16 +788,21 @@ async fn run_zalo_core(bot: Option<&zalo::ZaloBot>) -> ApiCheck {
 
 /// Chạy /checkapi: lọc nhóm → chạy song song → thẻ Canvas + caption.
 /// `bot` là None khi router chưa gắn ZaloBot đã login.
+/// `paste_base_url`: base URL server panel để probe kho paste riêng.
+/// `jt_api_base_url`: base URL service JT-API riêng
+/// (`services.jt_api_base_url`, trống = chưa cấu hình).
 pub async fn checkapi_run(
     http: &reqwest::Client,
     ai: &config::AiConfig,
+    paste_base_url: &str,
+    jt_api_base_url: &str,
     args: &[String],
     bot: Option<&zalo::ZaloBot>,
 ) -> CheckApiOutcome {
     let Some(filter) = parse_filter(args) else {
         return CheckApiOutcome::Text(CHECKAPI_USAGE.to_string());
     };
-    let defs = build_checks(ai, filter);
+    let defs = build_checks(ai, filter, paste_base_url, jt_api_base_url);
     // Zalo Core chạy riêng (borrow bot, không spawn vào JoinSet);
     // các check còn lại chạy song song, mỗi cái timeout 5s.
     let need_zalo_core = filter.includes(GROUP_ZALO);
@@ -730,7 +830,7 @@ pub async fn checkapi_run(
     let (mut indexed, zalo_core) = tokio::join!(drain, zalo_fut);
     indexed.sort_by_key(|(i, _)| *i);
     let mut checks: Vec<ApiCheck> = indexed.into_iter().map(|(_, c)| c).collect();
-    // Zalo Core đứng đầu nhóm Zalo (trước Sticker CDN + Google TTS).
+    // Zalo Core đứng đầu nhóm Zalo (trước Sticker CDN).
     if let Some(zalo) = zalo_core {
         let pos = checks
             .iter()
@@ -853,24 +953,26 @@ mod tests {
     #[test]
     fn build_checks_khong_key_thi_chua_cau_hinh_khong_fail() {
         let ai = ai_no_keys();
-        let defs = build_checks(&ai, CheckFilter::Ai);
+        let defs = build_checks(&ai, CheckFilter::Ai, "http://localhost:8000", "");
         assert_eq!(defs.len(), 3, "AI không provider thêm = 3 check");
         assert!(defs.iter().all(|d| d.probe.is_none()));
-        // 22 defs + Zalo Core (chạy riêng, không nằm trong defs) = 23 check lúc chạy.
-        let all = build_checks(&ai, CheckFilter::All);
-        assert_eq!(all.len(), 22, "defs = 22, + Zalo Core = 23 check lúc chạy");
+        // 19 defs + Zalo Core (chạy riêng, không nằm trong defs) = 20 check lúc chạy.
+        let all = build_checks(&ai, CheckFilter::All, "http://localhost:8000", "");
+        assert_eq!(all.len(), 19, "defs = 19, + Zalo Core = 20 check lúc chạy");
         assert_eq!(
             all.iter().filter(|d| d.group == GROUP_MEDIA).count(),
-            15
+            11,
+            "Media = SoundCloud + DuckDuckGo + Pinterest + Mixkit + Paste riêng + Facebook + Discord-decor + elwey.fr + Imgur + YouTube + TikTok"
         );
         assert_eq!(
             all.iter().filter(|d| d.group == GROUP_ZALO).count(),
-            2,
-            "Zalo Core chạy riêng, không nằm trong defs"
+            1,
+            "Zalo Core chạy riêng, không nằm trong defs (Google TTS đã bỏ)"
         );
         assert_eq!(
             all.iter().filter(|d| d.group == GROUP_OTHER).count(),
-            2
+            4,
+            "Khác = LRCLIB + Từ điển (local) + TTS (local) + JT-API (riêng)"
         );
     }
 
@@ -899,13 +1001,13 @@ mod tests {
                 base_url: "".to_string(),
             },
         ];
-        let defs = build_checks(&ai, CheckFilter::Ai);
+        let defs = build_checks(&ai, CheckFilter::Ai, "http://localhost:8000", "");
         assert_eq!(defs.len(), 4, "AI = 3 cố định + 1 provider thêm đủ điều kiện");
         assert!(defs.iter().any(|d| d.name == "DeepSeek"));
         assert!(!defs.iter().any(|d| d.name == "ThieuModel"));
         assert!(!defs.iter().any(|d| d.name == "ThieuKey"));
-        let all = build_checks(&ai, CheckFilter::All);
-        assert_eq!(all.len(), 23, "22 defs + 1 provider thêm; + Zalo Core = 24 lúc chạy");
+        let all = build_checks(&ai, CheckFilter::All, "http://localhost:8000", "");
+        assert_eq!(all.len(), 20, "19 defs + 1 provider thêm; + Zalo Core = 21 lúc chạy");
     }
 
     #[test]
@@ -1001,5 +1103,128 @@ mod tests {
         assert_eq!(http_code_in_error("HTTP 503 Service Unavailable"), Some(503));
         assert_eq!(http_code_in_error("khong co ma"), None);
         assert_eq!(http_code_in_error("HTTP abc"), None);
+    }
+
+    #[test]
+    fn check_local_nhom_khac_day_du() {
+        let all = build_checks(&ai_no_keys(), CheckFilter::All, "http://localhost:8000", "");
+        let other: Vec<&CheckDef> =
+            all.iter().filter(|d| d.group == GROUP_OTHER).collect();
+        assert_eq!(other.len(), 4);
+        assert!(other.iter().any(|d| d.name == "LRCLIB"));
+        assert!(other.iter().any(|d| d.name == "Từ điển (local)"));
+        assert!(other.iter().any(|d| d.name == "TTS (local)"));
+        assert!(other.iter().any(|d| d.name == "JT-API (riêng)"));
+        // Từ điển local + TTS local là probe local, không phải GET HTTP.
+        let dict = other
+            .iter()
+            .find(|d| d.name == "Từ điển (local)")
+            .unwrap();
+        assert!(matches!(dict.probe, Some(ProbeKind::LocalDict)));
+        let tts = other.iter().find(|d| d.name == "TTS (local)").unwrap();
+        assert!(matches!(tts.probe, Some(ProbeKind::LocalTts)));
+        // Paste riêng (nhóm D) nằm ở nhóm Media, probe GET {base}/paste
+        // (không phải check sức khỏe server ở nhóm Khác nữa).
+        let media: Vec<&CheckDef> =
+            all.iter().filter(|d| d.group == GROUP_MEDIA).collect();
+        assert_eq!(media.len(), 11);
+        let paste = media
+            .iter()
+            .find(|d| d.name == "Paste riêng")
+            .expect("có check Paste riêng");
+        match &paste.probe {
+            Some(ProbeKind::Get { url, .. }) => {
+                assert_eq!(url, "http://localhost:8000/paste");
+            }
+            _ => panic!("Paste riêng phải là GET {{base}}/paste"),
+        }
+        // Discord-decor probe khung tĩnh 65 TỒN TẠI (không phải Premium 201).
+        let decor = media
+            .iter()
+            .find(|d| d.name == "Discord-decor")
+            .expect("có check Discord-decor");
+        match &decor.probe {
+            Some(ProbeKind::Get { url, .. }) => {
+                assert!(
+                    url.ends_with("/4_a_f3af281c65cf0cf590e9e1f59e9c6cf6.png"),
+                    "Discord-decor phải probe khung tĩnh 65: {url}"
+                );
+            }
+            _ => panic!("Discord-decor phải là GET file khung tĩnh"),
+        }
+        // Không còn check ngoài Google TTS / dict.minhqnd.com / Ollama /
+        // TikWM / Catbox / NoEmbed / dpaste / Pastebin / Discord CDN.
+        assert!(!all.iter().any(|d| d.name == "Google TTS"));
+        assert!(!all.iter().any(|d| d.name == "Từ điển"));
+        assert!(!all.iter().any(|d| d.name.contains("Ollama")));
+        assert!(!all.iter().any(|d| d.name == "TikWM"));
+        assert!(!all.iter().any(|d| d.name == "Catbox"));
+        assert!(!all.iter().any(|d| d.name == "NoEmbed"));
+        assert!(!all.iter().any(|d| d.name == "dpaste"));
+        assert!(!all.iter().any(|d| d.name == "Pastebin"));
+        assert!(!all.iter().any(|d| d.name == "Discord CDN"));
+        assert!(!all.iter().any(|d| d.name == "Paste (local)"));
+    }
+
+    #[test]
+    fn tu_dien_local_tra_duoc_tu_mau_khong_http() {
+        assert!(
+            local_dict_lookup(LOCAL_DICT_SAMPLE_WORD),
+            "từ mẫu phải có trong kho local"
+        );
+        assert!(!local_dict_lookup(""), "từ rỗng không tra được");
+        assert!(
+            !local_dict_lookup("zxqv từ không tồn tại"),
+            "từ lạ không có trong kho local"
+        );
+    }
+
+    #[test]
+    fn jt_api_rieng_chua_cau_hinh_khi_thieu_base_url() {
+        // Base URL đi qua config `services.jt_api_base_url` (router
+        // truyền vào), không đọc env process nữa.
+        let all = build_checks(&ai_no_keys(), CheckFilter::All, "http://localhost:8000", "");
+        let jt = all
+            .iter()
+            .find(|d| d.name == "JT-API (riêng)")
+            .expect("có check JT-API");
+        assert_eq!(jt.group, GROUP_OTHER);
+        assert!(
+            jt.probe.is_none(),
+            "thiếu jt_api_base_url → CHƯA CẤU HÌNH, không FAIL"
+        );
+        // Có base_url → GET {base}/health (bỏ dấu / cuối nếu có).
+        let all2 = build_checks(
+            &ai_no_keys(),
+            CheckFilter::All,
+            "http://localhost:8000",
+            "http://localhost:8001/",
+        );
+        let jt2 = all2.iter().find(|d| d.name == "JT-API (riêng)").unwrap();
+        match &jt2.probe {
+            Some(ProbeKind::Get { url, .. }) => {
+                assert_eq!(url, "http://localhost:8001/health");
+            }
+            _ => panic!("JT-API có base_url phải là GET /health"),
+        }
+    }
+
+    #[test]
+    fn tts_local_chi_kiem_tra_say_trong_path() {
+        use std::ffi::OsStr;
+        assert!(!find_say_in_path(OsStr::new("/khong/co/gi")));
+        // Thư mục tạm có file `piper` giả → KHÔNG tính (chỉ `say`,
+        // không cài thêm); thêm file `say` giả → tìm thấy.
+        let dir = std::env::temp_dir()
+            .join(format!("jt-checkapi-say-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("piper"), b"");
+        assert!(
+            !find_say_in_path(dir.as_os_str()),
+            "chỉ say được tính, piper không tính"
+        );
+        let _ = std::fs::write(dir.join("say"), b"");
+        assert!(find_say_in_path(dir.as_os_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

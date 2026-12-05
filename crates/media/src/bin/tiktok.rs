@@ -1,8 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::env;
 use thiserror::Error;
-use url::form_urlencoded;
 
 #[derive(Error, Debug)]
 enum TikTokError {
@@ -14,13 +13,6 @@ enum TikTokError {
     Json(#[from] serde_json::Error),
     #[error("API error: {0}")]
     Api(String),
-}
-
-#[derive(Debug, Deserialize)]
-struct TikwmResponse {
-    code: Option<i64>,
-    msg: Option<String>,
-    data: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,63 +50,61 @@ fn as_i64(v: Option<&Value>) -> i64 {
     }
 }
 
+/// Lấy metadata TikTok bằng cách gọi THẲNG trang video (không qua API
+/// trung gian — TikWM đã xóa): GET trang với UA trình duyệt, trích
+/// `itemStruct` từ script `__UNIVERSAL_DATA_FOR_REHYDRATION__`.
 async fn fetch_tiktok(input_url: &str) -> Result<Output, TikTokError> {
-    let encoded: String = form_urlencoded::byte_serialize(input_url.as_bytes()).collect();
-    let api_url = format!("https://www.tikwm.com/api/?url={}&hd=1", encoded);
-
+    const OPEN: &str =
+        "<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" type=\"application/json\">";
     let client = media::http_client::timed_client(10);
-    let resp = client
-        .get(&api_url)
+    let html = client
+        .get(input_url)
         .header("User-Agent", "Mozilla/5.0")
         .send()
         .await?
-        .error_for_status()?;
-
-    let body = resp.text().await?;
-    let parsed: TikwmResponse = serde_json::from_str(&body)?;
-
-    if parsed.code.unwrap_or(-1) != 0 {
-        let msg = parsed.msg.unwrap_or_else(|| "unknown API error".to_string());
-        return Err(TikTokError::Api(msg));
-    }
-
+        .error_for_status()?
+        .text()
+        .await?;
+    let start = html
+        .find(OPEN)
+        .ok_or_else(|| TikTokError::Api("trang TikTok không trả dữ liệu video".to_string()))?;
+    let json_start = start + OPEN.len();
+    let end = html[json_start..]
+        .find("</script>")
+        .ok_or_else(|| TikTokError::Api("dữ liệu video TikTok không đầy đủ".to_string()))?;
+    let parsed: Value = serde_json::from_str(&html[json_start..json_start + end])?;
     let data = parsed
-        .data
+        .pointer("/__DEFAULT_SCOPE__/webapp.video-detail/itemInfo/itemStruct")
         .ok_or_else(|| TikTokError::Api("missing data".to_string()))?;
 
     let author = data.get("author");
     let nickname = as_str(author.and_then(|a| a.get("nickname")));
-    let avatar = as_str(author.and_then(|a| a.get("avatar")));
-
+    let avatar = as_str(author.and_then(|a| a.get("avatarThumb")));
+    let video = data.get("video");
     let video_url = {
-        let v = as_str(data.get("video_url"));
+        let v = as_str(video.and_then(|v| v.get("playAddr")));
         if !v.is_empty() {
             v
         } else {
-            let v = as_str(data.get("hdplay"));
-            if !v.is_empty() { v } else { as_str(data.get("play")) }
+            as_str(video.and_then(|v| v.get("downloadAddr")))
         }
     };
     let image_url = {
-        let v = as_str(data.get("cover"));
-        if !v.is_empty() { v } else { as_str(data.get("origin_cover")) }
-    };
-    let music_url = {
-        let v = as_str(data.get("music_url"));
+        let v = as_str(video.and_then(|v| v.get("cover")));
         if !v.is_empty() {
             v
         } else {
-            let v = as_str(data.get("music"));
-            if !v.is_empty() { v } else { as_str(data.get("music_info").and_then(|m| m.get("play"))) }
+            as_str(video.and_then(|v| v.get("originCover")))
         }
     };
+    let music_url = as_str(data.get("music").and_then(|m| m.get("playUrl")));
 
     Ok(Output {
-        title: as_str(data.get("title")),
+        title: as_str(data.get("desc")),
         author: Author { nickname, avatar },
-        duration: as_i64(data.get("duration")),
-        width: as_i64(data.get("width")),
-        height: as_i64(data.get("height")),
+        duration: as_i64(video.and_then(|v| v.get("duration"))),
+        width: as_i64(video.and_then(|v| v.get("width"))),
+        height: as_i64(video.and_then(|v| v.get("height"))),
         video_url,
         image_url,
         music_url,

@@ -89,16 +89,13 @@ async fn fetch_oembed(client: &reqwest::Client, url: &str) -> Result<OEmbed, FbE
         .collect::<Vec<String>>()
         .join("");
     let fb_endpoint = format!("https://www.facebook.com/plugins/oembed?url={encoded}");
-    let noembed_endpoint = format!("https://noembed.com?url={encoded}");
 
+    // Chỉ gọi oEmbed gốc của Facebook (noembed đã bỏ: trung gian thừa).
     let resp = client.get(&fb_endpoint).send().await;
     let resp = match resp {
         Ok(r) if r.status().is_success() => r,
-        _ => client
-            .get(&noembed_endpoint)
-            .send()
-            .await
-            .map_err(|e| FbError::OEmbed(e.to_string()))?,
+        Ok(r) => return Err(FbError::OEmbed(format!("HTTP {}", r.status()))),
+        Err(e) => return Err(FbError::OEmbed(e.to_string())),
     };
     if !resp.status().is_success() {
         return Err(FbError::OEmbed(format!("HTTP {}", resp.status())));

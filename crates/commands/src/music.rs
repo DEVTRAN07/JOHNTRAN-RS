@@ -5,8 +5,13 @@
 //! - `lyric` (loibaihat, lrc) và `noi` (tts, doc) port từ
 //!   plugins/commands/lyric.js và plugins/commands/noi.js, giữ nguyên tên
 //!   lệnh, alias, role, cooldown và câu trả lời y hệt bản JS.
-//! - Gọi in-process, không spawn binary (mục tiêu mọi lệnh < 1s; phần gọi
-//!   API ngoài LRCLIB / Google TTS vẫn phụ thuộc mạng).
+//! - `noi` ưu tiên TTS local: lệnh `say` có sẵn của macOS + giọng Việt
+//!   (Linh, vi_VN) đã tải trên máy — không cài thêm gì, không gọi API
+//!   ngoài. Chỉ khi máy chưa có giọng Việt mới fallback sang Google TTS
+//!   (miễn phí) như cũ, có log rõ đường nào đang chạy. `say` gọi giọng
+//!   lạ thì im lặng fallback giọng mặc định (exit 0) nên code BẮT BUỘC
+//!   kiểm tra `say -v '?'` trước, không gọi mù.
+//! - Phần gọi API ngoài (LRCLIB / Google TTS fallback) vẫn phụ thuộc mạng.
 //!
 //! Router nối dây: gọi `run_lyric` / `run_noi` rồi map kết quả sang Reply.
 //! File âm thanh TTS do `synthesize_tts` ghi ra thư mục tạm — router gửi
@@ -273,6 +278,149 @@ pub const TTS_OFF_MESSAGE: &str = "Tính năng đọc giọng nói đang tắt. 
 
 const TTS_URL: &str = "https://translate.google.com/translate_tts";
 const TTS_CHUNK: usize = 180;
+/// Giọng Việt ưu tiên của `say` (macOS): Linh (vi_VN).
+const SAY_PREFERRED_VOICE: &str = "Linh";
+
+/// Lệnh `say` của macOS — cho phép test/dev ghi đè qua env `SAY_BIN`
+/// (mặc định "say"). Không có binary ngoài nào khác được gọi cho TTS.
+fn say_bin() -> String {
+    std::env::var("SAY_BIN").unwrap_or_else(|_| "say".to_string())
+}
+
+/// ffmpeg đã là phụ thuộc sẵn của bot (/scl, /stk dùng) — đổi AIFF
+/// của `say` sang MP3 để router đổi tiếp sang AAC như cũ.
+fn ffmpeg_bin_local() -> String {
+    std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_string())
+}
+
+/// Parse 1 dòng của `say -v '?'`: `Tên<khoảng trắng>locale  # mẫu`.
+/// Trả (tên, locale); dòng nào không có token locale thì bỏ qua.
+/// Tên giọng có thể chứa khoảng trắng ("Eddy (German (Germany))").
+fn parse_say_voice_line(line: &str) -> Option<(String, String)> {
+    let head = line.split('#').next().unwrap_or("").trim();
+    if head.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = head.split_whitespace().collect();
+    // Token locale dạng xx_YY (vi_VN, en_US) hoặc xx_NNN (ar_001).
+    let is_locale = |t: &str| {
+        let mut parts = t.split('_');
+        let lang_ok = matches!(parts.next(), Some(l) if l.len() == 2 && l.bytes().all(|b| b.is_ascii_lowercase()));
+        let region_ok = matches!(parts.next(), Some(r) if (r.len() == 2 && r.bytes().all(|b| b.is_ascii_uppercase())) || (r.len() == 3 && r.bytes().all(|b| b.is_ascii_digit())));
+        lang_ok && region_ok && parts.next().is_none()
+    };
+    let idx = tokens.iter().rposition(|t| is_locale(t))?;
+    let name = tokens[..idx].join(" ");
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, tokens[idx].to_string()))
+}
+
+/// Parse toàn bộ stdout của `say -v '?'` thành danh sách (tên, locale).
+pub fn parse_say_voices(output: &str) -> Vec<(String, String)> {
+    output.lines().filter_map(parse_say_voice_line).collect()
+}
+
+/// Chọn giọng Việt trong danh sách `say -v '?'`: ưu tiên Linh,
+/// rồi giọng vi_VN bất kỳ, rồi locale vi_* bất kỳ.
+pub fn pick_vietnamese_voice(voices: &[(String, String)]) -> Option<String> {
+    if voices.iter().any(|(n, _)| n == SAY_PREFERRED_VOICE) {
+        return Some(SAY_PREFERRED_VOICE.to_string());
+    }
+    voices
+        .iter()
+        .find(|(_, loc)| loc == "vi_VN")
+        .or_else(|| {
+            voices
+                .iter()
+                .find(|(_, loc)| loc == "vi" || loc.starts_with("vi_"))
+        })
+        .map(|(n, _)| n.clone())
+}
+
+/// Tìm giọng Việt local: chạy `say -v '?'` rồi chọn giọng Việt.
+/// Trả None khi: không có binary `say` (không phải macOS), `say` lỗi,
+/// hoặc máy chưa tải giọng Việt nào. `say` gọi giọng lạ thì im lặng
+/// fallback giọng mặc định (exit 0) nên BẮT BUỘC kiểm tra danh sách
+/// trước — không bao giờ gọi `say -v Linh` khi Linh không có trong list.
+async fn local_vietnamese_voice() -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(say_bin())
+            .args(["-v", "?"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    pick_vietnamese_voice(&parse_say_voices(&text))
+}
+
+/// Đọc văn bản bằng `say` (macOS, có sẵn) rồi đổi AIFF → MP3 bằng
+/// ffmpeg. `say` không viết được MP3 (tên .mp3 ra file rỗng 16 byte
+/// mà vẫn exit 0) nên luôn đi qua AIFF + ffmpeg.
+async fn synthesize_with_say(text: &str, voice: &str) -> Result<PathBuf, String> {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let aiff_path = std::env::temp_dir().join(format!("tts_{millis}.aiff"));
+    let mp3_path = std::env::temp_dir().join(format!("tts_{millis}.mp3"));
+    // `--` trước text: text bắt đầu bằng `-` sẽ bị `say` đọc thành option.
+    let st = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new(say_bin())
+            .args(["-v", voice, "-o"])
+            .arg(&aiff_path)
+            .args(["--", text])
+            .status(),
+    )
+    .await
+    .map_err(|_| "say: quá thời gian".to_string())?
+    .map_err(|_| "không chạy được lệnh say (không phải macOS?)".to_string())?;
+    if !st.success() {
+        return Err("say: lỗi khi tổng hợp giọng".to_string());
+    }
+    let aiff_len = std::fs::metadata(&aiff_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if aiff_len < 1000 {
+        let _ = std::fs::remove_file(&aiff_path);
+        return Err("say: file âm thanh rỗng".to_string());
+    }
+    let st = tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::process::Command::new(ffmpeg_bin_local())
+            .args(["-y", "-i"])
+            .arg(&aiff_path)
+            .args(["-codec:a", "libmp3lame", "-q:a", "4"])
+            .arg(&mp3_path)
+            .status(),
+    )
+    .await
+    .map_err(|_| "ffmpeg: quá thời gian".to_string())?
+    .map_err(|_| {
+        "không tìm thấy FFmpeg. Hãy cài FFmpeg hệ thống hoặc cung cấp FFMPEG_PATH."
+            .to_string()
+    })?;
+    let _ = std::fs::remove_file(&aiff_path);
+    if !st.success() {
+        return Err("ffmpeg: không đổi được AIFF sang MP3".to_string());
+    }
+    if std::fs::metadata(&mp3_path)
+        .map(|m| m.len())
+        .unwrap_or(0)
+        == 0
+    {
+        return Err("ffmpeg: file MP3 rỗng".to_string());
+    }
+    Ok(mp3_path)
+}
 
 pub enum NoiOutcome {
     /// Trả lời bằng text (hướng dẫn / tắt tính năng / lỗi).
@@ -345,8 +493,14 @@ async fn synthesize_chunks(
     Ok(buf)
 }
 
-/// Đọc văn bản thành mp3 (Google TTS, giọng vi), ghi file tạm, trả về
-/// (đường dẫn file, văn bản đã làm sạch tối đa 900 ký tự).
+/// Đọc văn bản thành mp3, ghi file tạm, trả về (đường dẫn file, văn bản
+/// đã làm sạch tối đa 900 ký tự).
+///
+/// Ưu tiên TTS local: giọng Việt của lệnh `say` có sẵn trên macOS
+/// (Linh, vi_VN — không cài thêm gì). Chỉ khi máy không có giọng Việt
+/// (chưa tải trong System Settings → Accessibility → Spoken Content)
+/// hoặc `say`/ffmpeg lỗi mới fallback sang Google TTS như cũ — log rõ
+/// đường nào đang chạy, không im lặng.
 pub async fn synthesize_tts(
     client: &reqwest::Client,
     text: &str,
@@ -354,6 +508,20 @@ pub async fn synthesize_tts(
     let clean: String = text.trim().chars().take(NOI_MAX_CHARS).collect();
     if clean.is_empty() {
         return Err("empty text".to_string());
+    }
+    match local_vietnamese_voice().await {
+        Some(voice) => match synthesize_with_say(&clean, &voice).await {
+            Ok(path) => {
+                println!("[tts] local say giong {voice}");
+                return Ok((path, clean));
+            }
+            Err(e) => {
+                println!("[tts] say loi ({e}) — fallback Google TTS");
+            }
+        },
+        None => {
+            println!("[tts] khong co giong Viet local (say) — fallback Google TTS");
+        }
     }
     let chunks = split_chunks(&clean);
     let buf = synthesize_chunks(client, &chunks).await?;
@@ -444,5 +612,112 @@ mod tests {
         let text = tts_usage_text("/");
         assert!(text.contains("/noi <văn bản> — tối đa 900 ký tự"));
         assert!(text.contains("/noi (reply tin nhắn)"));
+    }
+
+    #[test]
+    fn parse_say_voices_lay_dung_ten_va_locale() {
+        let out = "Albert              en_US    # Hello! My name is Albert.\nLinh                vi_VN    # Xin chào! Tên tôi là Linh.\nEddy (German (Germany)) de_DE    # Hallo! Ich heiße Eddy.\n";
+        let voices = parse_say_voices(out);
+        assert_eq!(voices.len(), 3);
+        assert_eq!(voices[0], ("Albert".to_string(), "en_US".to_string()));
+        assert_eq!(voices[1], ("Linh".to_string(), "vi_VN".to_string()));
+        assert_eq!(voices[2].0, "Eddy (German (Germany))");
+        assert_eq!(voices[2].1, "de_DE");
+    }
+
+    #[test]
+    fn parse_say_voices_bo_dong_khong_locale() {
+        let out = "Just some header\nSamantha            en_US    # Hello!\n";
+        let voices = parse_say_voices(out);
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].0, "Samantha");
+    }
+
+    #[test]
+    fn pick_vietnamese_voice_uu_tien_linh() {
+        let voices = vec![
+            ("Mai".to_string(), "vi_VN".to_string()),
+            ("Linh".to_string(), "vi_VN".to_string()),
+        ];
+        assert_eq!(pick_vietnamese_voice(&voices).as_deref(), Some("Linh"));
+    }
+
+    #[test]
+    fn pick_vietnamese_voice_khong_co_linh_lay_vi_khac() {
+        let voices = vec![
+            ("Samantha".to_string(), "en_US".to_string()),
+            ("Linh (Enhanced)".to_string(), "vi_VN".to_string()),
+        ];
+        assert_eq!(
+            pick_vietnamese_voice(&voices).as_deref(),
+            Some("Linh (Enhanced)")
+        );
+    }
+
+    #[test]
+    fn pick_vietnamese_voice_khong_co_giong_viet() {
+        let voices = vec![("Samantha".to_string(), "en_US".to_string())];
+        assert_eq!(pick_vietnamese_voice(&voices), None);
+    }
+
+    /// Fake `say` end-to-end cho đường local: list giọng thì in danh
+    /// sách có Linh; tổng hợp thì dùng ffmpeg tạo AIFF sine thật để đi
+    /// hết pipeline say → ffmpeg → mp3, không chạm mạng.
+    #[tokio::test]
+    async fn synthesize_tts_dung_say_local_khi_co_giong_viet() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("SKIP fake-say: không có ffmpeg trong sandbox");
+            return;
+        }
+        let dir = std::env::temp_dir()
+            .join(format!("fake-say-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake = dir.join("say");
+        let script = r#"#!/bin/bash
+if [ "$1" = "-v" ] && [ "$2" = "?" ]; then
+  printf 'Samantha            en_US    # Hello!\nLinh                vi_VN    # Xin chào! Tên tôi là Linh.\n'
+  exit 0
+fi
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+ffmpeg -y -v error -f lavfi -i "sine=frequency=440:duration=0.5" "$out"
+"#;
+        std::fs::write(&fake, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &fake,
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+        let old = std::env::var("SAY_BIN").ok();
+        std::env::set_var("SAY_BIN", &fake);
+        let client = reqwest::Client::new();
+        let r = synthesize_tts(&client, "Xin chào các bạn").await;
+        match old {
+            Some(v) => std::env::set_var("SAY_BIN", v),
+            None => std::env::remove_var("SAY_BIN"),
+        }
+        let (path, text) = r.expect("say local phải tổng hợp được mp3");
+        assert_eq!(text, "Xin chào các bạn");
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("mp3"));
+        assert!(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn synthesize_tts_text_rong_loi_khong_cham_mang() {
+        let client = reqwest::Client::new();
+        let r = synthesize_tts(&client, "   ").await;
+        assert_eq!(r.unwrap_err(), "empty text");
     }
 }

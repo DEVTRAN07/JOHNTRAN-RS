@@ -20,18 +20,19 @@
 //! Giới hạn honest (ghi như caro — không giấu):
 //! - `gc` (Ghép Chữ) ĐÃ port: state machine trong `crate::ghepchu`
 //!   (port `native/game-core-rs/src/ghepchu_service.rs`); thẻ Canvas
-//!   `ghepchu` vẽ qua renderer đã có (`render_ghepchu`); từ điển API
-//!   (`dict.minhqnd.com`) do adapter (`commands::dict`) nạp vào pool,
-//!   hết pool thì rơi về kho dự phòng 30 từ (như JS).
-//! - `check`/`words` ĐÃ port: adapter tra API từ điển trước (timeout
-//!   1800ms), lỗi/không có mạng thì handler tra offline (kho nghĩa
-//!   curated + kho dự phòng); `words` báo số từ trong pool + kho.
+//!   `ghepchu` vẽ qua renderer đã có (`render_ghepchu`); từ điển local
+//!   (`assets/vi_dict.tsv`, xem `crate::local_dict`) do adapter
+//!   (`commands::dict`) nạp vào pool, hết pool thì rơi về kho dự
+//!   phòng 30 từ (như JS).
+//! - `check`/`words` ĐÃ port: adapter tra từ điển local trước, lỗi /
+//!   không có thì handler tra offline (kho nghĩa curated + kho dự
+//!   phòng); `words` báo số từ trong pool + kho.
 //! - Solo với Bot dùng kho cụm offline `SOLO_BOT_PHRASES` + nghĩa
 //!   curated port từ `native/game-core-rs/src/noitu_ai.rs`
 //!   (`choose_reply_with_meaning`): Bot ưu tiên cụm có nghĩa curated,
-//!   bí thì adapter tra API động (`findDynamicReply`, hiệu ứng
-//!   `SoloBotNeedsDynamicReply`) — chỉ khi API cũng không có cụm có
-//!   nghĩa thì người thắng +5⭐ như JS. Cụm của NGƯỜI chơi không kiểm tra
+//!   bí thì adapter tra từ điển local (`find_dynamic_reply`, hiệu ứng
+//!   `SoloBotNeedsDynamicReply`) — chỉ khi từ điển local cũng không có
+//!   cụm có nghĩa thì người thắng +5⭐ như JS. Cụm của NGƯỜI chơi không kiểm tra
 //!   nghĩa qua API (handler đồng bộ, không gọi HTTP) — khác JS ở điểm
 //!   này, nhưng không tính sai oan cụm hợp lệ khi offline.
 //! - BXH/điểm dùng trait `NoituUserStats` (port logic từ
@@ -890,7 +891,7 @@ impl NoituHandler {
             Err(_) => NoituOutput::text("⚠️ Không thể bắt đầu ván Ghép Chữ lúc này."),
             Ok(session) => NoituOutput::empty().with_effect(NoituEffect::GhepchuNeedsPuzzle {
                 token: session.session_token,
-                caption: "✅ 🎮 Trò chơi Ghép Chữ đã bắt đầu!\n👉 Gõ đáp án trực tiếp vào chat, gõ skip để bỏ qua (-5s), gõ stop để dừng ván chơi!\n📚 Từ điển: dict.minhqnd.com (@minhqnd) · CC BY-SA 4.0"
+                caption: "✅ 🎮 Trò chơi Ghép Chữ đã bắt đầu!\n👉 Gõ đáp án trực tiếp vào chat, gõ skip để bỏ qua (-5s), gõ stop để dừng ván chơi!\n📚 Từ điển local: vntk/dictionary (MIT)"
                     .to_string(),
             }),
         }
@@ -1152,14 +1153,16 @@ impl NoituHandler {
             let api_limit = stats["apiPoolLimit"].as_u64().unwrap_or(0);
             let fallback_words = stats["fallbackWords"].as_u64().unwrap_or(0);
             let total_cached = stats["totalCached"].as_u64().unwrap_or(0);
-            let source = stats["source"].as_str().unwrap_or("dict.minhqnd.com");
+            let source = stats["source"]
+                .as_str()
+                .unwrap_or("Từ điển local (vntk/dictionary, MIT)");
             let mut text = format!(
-                "📚 KHO TỪ VỰNG JOHNTRAN\n⚡ Từ API đã nạp: {api_cached}/{api_limit}\n🛟 Từ dự phòng: {fallback_words}\n📦 Tổng mục từ đang có trong cache: {total_cached}\n🌐 Nguồn tra cứu: {source}\n"
+                "📚 KHO TỪ VỰNG JOHNTRAN\n⚡ Từ local đã nạp: {api_cached}/{api_limit}\n🛟 Từ dự phòng: {fallback_words}\n📦 Tổng mục từ đang có trong cache: {total_cached}\n🌐 Nguồn tra cứu: {source}\n"
             );
             if api_cached < api_limit {
-                text.push_str("🔄 API đang được nạp thêm ở chế độ nền.\n");
+                text.push_str("🔄 Từ điển local nạp ngay khi cần, không cần mạng.\n");
             }
-            text.push_str("ℹ️ Đây là số từ đang nạp trong bộ nhớ, không phải tổng quy mô toàn bộ từ điển API.");
+            text.push_str("ℹ️ Đây là số từ đang nạp trong bộ nhớ, không phải tổng quy mô toàn bộ từ điển local.");
             return NoituOutput::text(text);
         }
 

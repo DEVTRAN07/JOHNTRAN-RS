@@ -4950,7 +4950,6 @@ struct AutodownHandle {
     http: reqwest::Client,
     media_cache: Arc<MediaCache>,
     allowed_hosts: Vec<String>,
-    tiktok_api_url: String,
     facebook_cookies: String,
     /// Đường dẫn binary yt-dlp (`config.autodown.yt_dlp_path`).
     yt_dlp_path: String,
@@ -4971,7 +4970,6 @@ async fn run_autodown(
         http: &handle.http,
         media_cache: &handle.media_cache,
         allowed_hosts: &handle.allowed_hosts,
-        tiktok_api_url: &handle.tiktok_api_url,
         facebook_cookies: &handle.facebook_cookies,
         yt_dlp_path: &handle.yt_dlp_path,
         prefix,
@@ -5480,7 +5478,6 @@ pub async fn serve(bot: Arc<ZaloBot>, router: Arc<Router>, panel: Arc<panel::Pan
         http: reqwest::Client::new(),
         media_cache: Arc::new(MediaCache::new(MediaCache::default_root())),
         allowed_hosts: cfg.privacy.allowed_hosts.clone(),
-        tiktok_api_url: cfg.services.tiktok_api_url.clone(),
         facebook_cookies: cfg.media.facebook_cookies.clone(),
         yt_dlp_path: cfg.autodown.yt_dlp_path.clone(),
     });

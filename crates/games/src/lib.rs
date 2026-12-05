@@ -29,6 +29,7 @@ pub mod caro_cmd;
 pub mod clock;
 pub mod game_stats;
 pub mod ghepchu;
+pub mod local_dict;
 pub mod noitu_cmd;
 pub mod sam_cmd;
 pub mod game_token;
@@ -986,8 +987,8 @@ pub mod caro {
 /// - Classic: nhiều người nối theo lượt trong nhóm.
 /// - Solo (`go`): đấu Bot, mỗi lượt 60 giây, sai 3 lần thì thua;
 ///   thắng Bot (Bot không nối được) +5⭐. Bot trả lời từ kho cụm có
-///   sẵn trong code (xem [`SOLO_BOT_PHRASES`]); tra nghĩa từ điển
-///   online (dict.minhqnd.com) KHÔNG port — fun.rs báo rõ khi cần.
+///   sẵn trong code (xem [`SOLO_BOT_PHRASES`]); khi bot bí thì tra
+///   từ điển local (`local_dict::find` qua adapter `commands::dict`).
 /// - Tốc độ (`q`): 1 người, 60 giây, đúng +1 điểm +1 giây, sai −5 giây.
 /// - Phòng PvP (`room`): mã 4 ký tự, tối đa 8 người, chủ phòng start.
 /// Ghép Chữ (`gc`) là game riêng, KHÔNG nằm trong task này.

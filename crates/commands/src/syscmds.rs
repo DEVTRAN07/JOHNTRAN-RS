@@ -2810,7 +2810,9 @@ mod tests {
         assert_eq!(snap2.caches.len(), 1);
         assert_eq!(snap2.caches[0].name, "message-cache");
         let text = build_jobs_text(&snap2);
-        assert!(text.contains("music: 2 chạy / 3 chờ (tối đa 5)"));
+        // format_lane ưu tiên max_pending (10) làm "tối đa", không phải
+        // concurrency (5) — xem jobs_lane_hien_dung_capacity_queue_thay_vi_concurrency.
+        assert!(text.contains("music: 2 chạy / 3 chờ (tối đa 10)"));
     }
 
     #[test]

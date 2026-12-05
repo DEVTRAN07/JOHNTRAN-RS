@@ -5,12 +5,13 @@
 //! Module này là **state machine thuần** (không HTTP, không Zalo):
 //! chuẩn hóa đáp án, kho từ dự phòng, xáo chữ, vòng chơi 90 giây
 //! (đúng +10 điểm, bỏ qua −5 giây), hết giờ, dừng ván. Việc lấy từ
-//! qua API từ điển (`dict.minhqnd.com`) thuộc về adapter (`commands`:
-//! `dict.rs`) — đúng tách lớp như JS (service Rust + helper JS làm HTTP).
+//! tra cứu local (`assets/vi_dict.tsv`, xem `games::local_dict`)
+//! thuộc về adapter (`commands`: `dict.rs`) — đúng tách lớp như JS
+//! (service Rust + helper JS làm HTTP, nay HTTP đã thay bằng local).
 //! Adapter chuẩn bị câu đố bằng [`prepare_puzzle`] rồi đưa vào
 //! [`GhepchuStore::activate`]/[`GhepchuStore::advance`].
 //!
-//! Pool từ API (tối đa 160 mục, như JS `API_POOL_MAX`) nằm ở đây để
+//! Pool từ local (tối đa 160 mục, như JS `API_POOL_MAX`) nằm ở đây để
 //! adapter và lệnh `nt words` cùng đọc; adapter nạp thêm ở chế độ nền.
 
 use rand::seq::SliceRandom;
@@ -127,11 +128,11 @@ pub struct DictEntry {
 }
 
 fn default_dict_source() -> String {
-    "dict.minhqnd.com".to_string()
+    "vntk/dictionary (MIT)".to_string()
 }
 
 fn default_entry_source() -> String {
-    "api".to_string()
+    "local".to_string()
 }
 
 impl DictEntry {
@@ -179,103 +180,6 @@ pub const FALLBACK_WORD_BANK: &[(&str, &str)] = &[
     ("môi trường", "Không gian sống của con người và sinh vật."),
 ];
 
-const SUGGESTION_PREFIXES: &[&str] = &[
-    "trí",
-    "học",
-    "mặt",
-    "bầu",
-    "máy",
-    "bông",
-    "cây",
-    "tình",
-    "sáng",
-    "kiên",
-    "thành",
-    "hạnh",
-    "đại",
-    "quả",
-    "cánh",
-    "đồng",
-    "ngôi",
-    "mùa",
-    "việt",
-    "trường",
-    "gia",
-    "bình",
-    "hoàng",
-    "âm",
-    "thư",
-    "bảo",
-    "lòng",
-    "ước",
-    "khám",
-    "môi",
-    "sinh",
-    "đất",
-    "nước",
-    "con",
-    "người",
-    "văn",
-    "lịch",
-    "thiên",
-    "nhiên",
-    "tâm",
-    "phong",
-    "đẹp",
-    "yêu",
-    "quê",
-    "hương",
-    "sức",
-    "khỏe",
-    "thể",
-    "thao",
-    "học",
-    "tập",
-    "lao",
-    "động",
-    "hữu",
-    "bạn",
-    "bè",
-    "chăm",
-    "chỉ",
-    "trung",
-    "thực",
-    "dũng",
-    "cảm",
-    "tự",
-    "tin",
-    "khoa",
-    "học",
-    "kỹ",
-    "thuật",
-    "công",
-    "nghệ",
-    "điện",
-    "thoại",
-    "phần",
-    "mềm",
-    "động",
-    "vật",
-    "thực",
-    "vật",
-    "núi",
-    "rừng",
-    "sông",
-    "suối",
-    "biển",
-    "đảo",
-    "mưa",
-    "nắng",
-    "gió",
-    "bão",
-    "mây",
-    "sấm",
-    "chớp",
-    "lửa",
-    "đá",
-    "cát",
-];
-
 /// Chọn 1 mục dự phòng chưa dùng (theo `used` đã chuẩn hóa); hết thì
 /// quay vòng lại từ đầu — port `select_fallback_entry` của native.
 pub fn select_fallback_entry<R: Rng>(used: &HashSet<String>, rng: &mut R) -> DictEntry {
@@ -295,7 +199,7 @@ pub fn select_fallback_entry<R: Rng>(used: &HashSet<String>, rng: &mut R) -> Dic
     (*pool[rng.gen_range(0..pool.len())]).clone()
 }
 
-/// Chọn 1 mục API chưa dùng; hết thì `None` (caller rơi về dự phòng)
+/// Chọn 1 mục local chưa dùng; hết thì `None` (caller rơi về dự phòng)
 /// — port `select_api_entry` của native.
 pub fn select_api_entry<R: Rng>(
     entries: &[DictEntry],
@@ -312,71 +216,7 @@ pub fn select_api_entry<R: Rng>(
     Some((*available[rng.gen_range(0..available.len())]).clone())
 }
 
-/// Tiền tố gợi ý đã xáo (tối đa `limit`, không trùng) — port
-/// `select_suggestion_prefixes` của native (dùng cho nạp pool API).
-pub fn select_suggestion_prefixes<R: Rng>(limit: usize, rng: &mut R) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut prefixes: Vec<String> = SUGGESTION_PREFIXES
-        .iter()
-        .filter_map(|prefix| {
-            let value = (*prefix).to_string();
-            if seen.insert(value.clone()) {
-                Some(value)
-            } else {
-                None
-            }
-        })
-        .collect();
-    prefixes.shuffle(rng);
-    prefixes.truncate(limit);
-    prefixes
-}
-
-/// Trích các từ chơi được từ payload trả về của API suggest/lookup —
-/// port `extract_suggestion_words` của native (nhận nhiều shape).
-pub fn extract_suggestion_words(payload: &Value) -> Vec<String> {
-    let mut containers: Vec<&Value> = vec![payload];
-    for key in ["suggestions", "results", "words", "items"] {
-        if let Some(value) = payload.get(key) {
-            containers.push(value);
-        }
-    }
-    if let Some(data) = payload.get("data") {
-        containers.push(data);
-        for key in ["suggestions", "results", "words", "items"] {
-            if let Some(value) = data.get(key) {
-                containers.push(value);
-            }
-        }
-    }
-    let mut seen = HashSet::new();
-    let mut words = Vec::new();
-    for container in containers {
-        let Some(items) = container.as_array() else {
-            continue;
-        };
-        for item in items {
-            let candidate = if let Some(value) = item.as_str() {
-                Some(value.to_string())
-            } else {
-                ["word", "term", "value", "text", "label", "suggestion"]
-                    .iter()
-                    .find_map(|key| item.get(key).and_then(Value::as_str))
-                    .map(str::to_string)
-            };
-            let Some(candidate) = candidate.map(|value| value.trim().to_string()).filter(|value| !value.is_empty()) else {
-                continue;
-            };
-            let phrase = normalize_phrase(&candidate);
-            if is_playable_phrase(&phrase) && seen.insert(phrase.clone()) {
-                words.push(phrase);
-            }
-        }
-    }
-    words
-}
-
-// ── Pool từ API (bộ nhớ, tối đa 160 mục) ───────────────────────────────
+// ── Pool local (bộ nhớ, tối đa 160 mục) ───────────────────────────────
 
 static API_POOL: std::sync::LazyLock<Mutex<HashMap<String, DictEntry>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -385,7 +225,7 @@ fn pool() -> &'static Mutex<HashMap<String, DictEntry>> {
     &API_POOL
 }
 
-/// Thêm 1 mục API vào pool (không vượt `API_POOL_MAX`).
+/// Thêm 1 mục local vào pool (không vượt `API_POOL_MAX`).
 pub fn api_pool_insert(entry: DictEntry) -> bool {
     let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= API_POOL_MAX && !guard.contains_key(&normalize_answer(&entry.answer)) {
@@ -395,7 +235,7 @@ pub fn api_pool_insert(entry: DictEntry) -> bool {
     true
 }
 
-/// Tất cả mục API đang có trong pool.
+/// Tất cả mục local đang có trong pool.
 pub fn api_pool_entries() -> Vec<DictEntry> {
     pool()
         .lock()
@@ -405,7 +245,7 @@ pub fn api_pool_entries() -> Vec<DictEntry> {
         .collect()
 }
 
-/// Số mục API trong pool (cho `nt words`).
+/// Số mục local trong pool (cho `nt words`).
 pub fn api_pool_len() -> usize {
     pool().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
@@ -431,7 +271,7 @@ pub fn dictionary_stats() -> Value {
         "fallbackWords": fallback_words,
         "totalCached": total.len(),
         "apiPoolLimit": API_POOL_MAX,
-        "source": "dict.minhqnd.com",
+        "source": "Từ điển local (vntk/dictionary, MIT)",
     })
 }
 
@@ -464,12 +304,12 @@ pub fn build_puzzle<R: Rng>(entry: &DictEntry, rng: &mut R) -> Option<GhepchuPuz
         answer,
         definition: entry.definition.clone(),
         dictionary_source: if entry.dictionary_source.is_empty() {
-            "dict.minhqnd.com".to_string()
+            "vntk/dictionary (MIT)".to_string()
         } else {
             entry.dictionary_source.clone()
         },
         source: if entry.source.is_empty() {
-            "api".to_string()
+            "local".to_string()
         } else {
             entry.source.clone()
         },
@@ -478,7 +318,7 @@ pub fn build_puzzle<R: Rng>(entry: &DictEntry, rng: &mut R) -> Option<GhepchuPuz
     })
 }
 
-/// Chuẩn bị câu đố mới: ưu tiên mục API chưa dùng, hết thì kho dự
+/// Chuẩn bị câu đố mới: ưu tiên mục local chưa dùng, hết thì kho dự
 /// phòng — port `preparePuzzle` của JS (phần chọn entry; HTTP do adapter).
 pub fn prepare_puzzle<R: Rng>(used: &HashSet<String>, rng: &mut R) -> GhepchuPuzzle {
     let entries = api_pool_entries();

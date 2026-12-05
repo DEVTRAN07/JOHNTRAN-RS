@@ -1,6 +1,10 @@
+// Binary adc — tải/lưu code qua paste RIÊNG của bot (server panel).
+//   adc get <paste_url>   — GET link paste riêng ({base}/paste/{id})
+//   adc upload <code>     — POST text thuần lên {base}/paste
+// Base URL: env JOHNTRAN_PASTE_BASE_URL (hoặc PASTE_BASE_URL),
+// mặc định http://localhost:8000 (cùng mặc định game.base_url).
 use serde::Serialize;
 use std::process;
-use url::form_urlencoded;
 
 #[derive(Serialize)]
 struct Output {
@@ -17,8 +21,15 @@ fn print<T: Serialize>(val: &T) {
 }
 
 fn usage() -> ! {
-    eprintln!("Usage: adc get <pastebin_or_dpaste_url> | adc upload <code>");
+    eprintln!("Usage: adc get <paste_url> | adc upload <code>");
     process::exit(1);
+}
+
+fn paste_base_url() -> String {
+    let base = std::env::var("JOHNTRAN_PASTE_BASE_URL")
+        .or_else(|_| std::env::var("PASTE_BASE_URL"))
+        .unwrap_or_else(|_| "http://localhost:8000".to_string());
+    base.trim_end_matches('/').to_string()
 }
 
 #[tokio::main]
@@ -34,37 +45,26 @@ async fn main() {
     }
 }
 
-fn extract_id(url: &str) -> (String, String) {
-    let url = url.trim();
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    let mut parts = rest.splitn(2, "/");
-    let host = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("");
-    let id = path.split("/").next().unwrap_or("").split(".").next().unwrap_or("").to_string();
-    (host, id)
-}
-
-async fn run_get(url: &str) {
-    let client = reqwest::Client::builder()
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
         .user_agent("Mozilla/5.0")
         .timeout(std::time::Duration::from_secs(15))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
-    let (host, id) = extract_id(url);
-
-    let code = if host.contains("pastebin") && !id.is_empty() {
-        fetch_text(&client, &format!("https://pastebin.com/raw/{id}")).await
-    } else if host.contains("dpaste") && !id.is_empty() {
-        fetch_text(&client, &format!("https://dpaste.com/{id}.txt")).await
-    } else {
-        Err("Could not extract id from URL".to_string())
-    };
-
-    match code {
+async fn run_get(url: &str) {
+    // Chỉ đọc link paste riêng của bot — link tự chứa base nên GET thẳng.
+    if !url.contains("/paste/") {
+        print(&Output {
+            code: None,
+            url: None,
+            error: Some("Chi ho tro link paste rieng (/paste/...)".to_string()),
+        });
+        return;
+    }
+    let client = client();
+    match fetch_text(&client, url).await {
         Ok(c) => print(&Output { code: Some(c), url: None, error: None }),
         Err(e) => print(&Output { code: None, url: None, error: Some(e) }),
     }
@@ -79,33 +79,47 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, Strin
 }
 
 async fn run_upload(code: &str) {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    let encoded: String = form_urlencoded::Serializer::new(String::new())
-        .append_pair("content", code)
-        .append_pair("syntax", "text")
-        .append_pair("expiry_days", "7")
-        .finish();
-
+    let client = client();
+    let base = paste_base_url();
     let resp = client
-        .post("https://dpaste.com/api/v2/")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(encoded)
+        .post(format!("{base}/paste"))
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(code.to_string())
         .send()
         .await;
 
     match resp {
         Ok(r) => {
-            let text = r.text().await.unwrap_or_default();
-            let trimmed = text.trim();
-            if trimmed.starts_with("https://dpaste.com/") {
-                print(&Output { code: None, url: Some(trimmed.to_string()), error: None });
-            } else {
-                print(&Output { code: None, url: None, error: Some("Invalid response from dpaste".to_string()) });
+            if !r.status().is_success() {
+                print(&Output {
+                    code: None,
+                    url: None,
+                    error: Some(format!("HTTP {}", r.status())),
+                });
+                return;
+            }
+            let v: serde_json::Value = match r.json().await {
+                Ok(v) => v,
+                Err(_) => {
+                    print(&Output {
+                        code: None,
+                        url: None,
+                        error: Some("Invalid response from paste server".to_string()),
+                    });
+                    return;
+                }
+            };
+            match v.get("url").and_then(|u| u.as_str()) {
+                Some(url) if !url.is_empty() => print(&Output {
+                    code: None,
+                    url: Some(url.to_string()),
+                    error: None,
+                }),
+                _ => print(&Output {
+                    code: None,
+                    url: None,
+                    error: Some("Invalid response from paste server".to_string()),
+                }),
             }
         }
         Err(e) => print(&Output { code: None, url: None, error: Some(e.to_string()) }),

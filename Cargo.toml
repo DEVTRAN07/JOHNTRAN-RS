@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "apps/john-tran",
   "apps/john-tran-supervisor",
+  "apps/jt-api",
   "crates/zalo",
   "crates/config",
   "crates/router",

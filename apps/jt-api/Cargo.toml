@@ -1,0 +1,23 @@
+[package]
+name = "jt-api"
+version = "1.0.0"
+edition = "2021"
+description = "Service API rieng cua JOHNTRAN-RS: AI (Ollama OpenAI-compat), tu dien, TTS, paste, lyrics, file tinh"
+license = "MIT"
+
+[lib]
+name = "jt_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jt-api"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "fs", "process", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "fs", "process", "sync"] }

@@ -22,7 +22,8 @@
 //!     gốc với đuôi phát hiện từ magic bytes (jpg/png/webp) — Zalo nhận
 //!     như nhau, nhanh hơn và không cần canvas.
 //!   - infofb: JS cào Facebook bằng curl_cffi; bản Rust dùng oEmbed
-//!     (facebook plugin oEmbed → noembed fallback) như binary infofb cũ —
+//!     gốc của Facebook (plugins oEmbed) như binary infofb cũ —
+//!     không qua noembed (đã bỏ).
 //!     giới tính/sinh nhật/địa điểm luôn là "Không công khai" vì oEmbed
 //!     không trả các trường đó.
 //!
@@ -37,7 +38,9 @@
 
 use crate::QuotedMedia;
 use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -211,8 +214,9 @@ impl MediaAssets {
 pub struct MediaEnv<'a> {
     pub http: &'a reqwest::Client,
     pub assets: &'a MediaAssets,
-    /// URL API dpaste (config services.dpaste_url, mặc định https://dpaste.com/api/v2/).
-    pub dpaste_url: &'a str,
+    /// Base URL server panel của bot để mint link paste riêng
+    /// (`game.base_url` trong config, trống = http://localhost:8000).
+    pub paste_base_url: &'a str,
     /// Thư mục plugins/commands — adc đọc/ghi file .js ở đây.
     pub plugin_dir: &'a Path,
 }
@@ -686,6 +690,99 @@ pub async fn getvoice_run(http: &reqwest::Client, quote: Option<&QuotedMedia>) -
 }
 
 // ---------------------------------------------------------------------------
+// Disk cache media (API RIÊNG, nhóm F) — vdgirl/autosend/hon
+// ---------------------------------------------------------------------------
+//
+// File tĩnh của các lệnh media (video Mixkit, GIF Imgur) trước đây tải
+// lại từ host ngoài MỖI lần gọi. Nay tải 1 lần rồi lưu local ở
+// `data/media_cache/` (override bằng env `MEDIA_CACHE_DIR`), lần sau
+// đọc từ ổ cứng — cùng mẫu với cache khung `data/discord_decor` của
+// router. Đây là GIẢM gọi, KHÔNG phải riêng hoàn toàn: file chưa có
+// trong cache thì vẫn phải tải 1 lần đầu từ host gốc (Mixkit/Imgur),
+// vì 45 video + 64 GIF không nhét được vào repo (file nhị phân lớn,
+// push-files chỉ nhận text). File gửi đi vẫn là file TẠM riêng
+// (router hẹn dọn sau khi gửi) — file cache KHÔNG BAO GIỜ bị xóa bởi
+// đường gửi, chỉ ghi đè khi tải lại.
+//
+// Tên file cache ổn định theo URL: `{hash16}.{ext}` (DefaultHasher của
+// URL đầy đủ) — không dùng tên gốc trong URL để tránh path traversal
+// (URL thêm bằng `/add gif` là do user nhập).
+//
+// Kích thước tối đa: 45 video Mixkit ~1.6MB ≈ 72MB + 64 GIF autosend
+// + 2 GIF hon (mỗi GIF Imgur thường <10MB) — cache chỉ tăng khi gặp
+// URL mới, không tự xóa. `data/*` đã chặn trong .gitignore nên cache
+// không bao giờ lọt vào commit.
+
+/// Thư mục cache disk cho file media (vdgirl/autosend/hon).
+pub fn media_cache_dir() -> PathBuf {
+    std::env::var("MEDIA_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data/media_cache"))
+}
+
+/// Đuôi file từ URL (chỉ nhận đuôi media đã biết, còn lại `bin`).
+fn media_cache_ext(url: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" => "mp4",
+        "gif" => "gif",
+        "jpg" | "jpeg" => "jpg",
+        "png" => "png",
+        "webp" => "webp",
+        _ => "bin",
+    }
+}
+
+fn media_cache_path_in(dir: &Path, url: &str) -> PathBuf {
+    let mut h = DefaultHasher::new();
+    url.hash(&mut h);
+    dir.join(format!("{:016x}.{}", h.finish(), media_cache_ext(url)))
+}
+
+fn media_disk_cache_get_in(dir: &Path, url: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(media_cache_path_in(dir, url)).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn media_disk_cache_put_in(dir: &Path, url: &str, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let dest = media_cache_path_in(dir, url);
+    // Ghi qua file tạm + rename để 2 task tải song song không ghi dở
+    // lên nhau; lỗi ổ đĩa thì bỏ qua im lặng (lần sau tải lại).
+    let tmp = dest.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &dest);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Đường dẫn file cache ổn định cho 1 URL (dùng chung cho cả media.rs
+/// lẫn router/autosend — cùng 1 URL thì cùng 1 file cache).
+pub fn media_cache_path(url: &str) -> PathBuf {
+    media_cache_path_in(&media_cache_dir(), url)
+}
+
+/// Đọc file media từ disk cache (rỗng/hỏng → None để caller tải lại).
+pub fn media_disk_cache_get(url: &str) -> Option<Vec<u8>> {
+    media_disk_cache_get_in(&media_cache_dir(), url)
+}
+
+/// Ghi file media vào disk cache — best-effort (xem `media_disk_cache_put_in`).
+pub fn media_disk_cache_put(url: &str, bytes: &[u8]) {
+    media_disk_cache_put_in(&media_cache_dir(), url, bytes)
+}
+
+// ---------------------------------------------------------------------------
 // girl — Ảnh ngẫu nhiên (JS: plugins/commands/girl.js)
 // ---------------------------------------------------------------------------
 
@@ -880,33 +977,45 @@ where
     } else {
         profile.display_name.clone()
     };
-    match http_get(
-        http,
-        link,
-        20,
-        &[
-            ("User-Agent", "Mozilla/5.0"),
-            ("Referer", "https://imgur.com/"),
-            ("Accept", "image/*,*/*;q=0.8"),
-        ],
-        10 * 1024 * 1024,
-    )
-    .await
-    {
-        Ok((bytes, _, status)) if (200..300).contains(&status) && !bytes.is_empty() => {
-            let path = temp_file("hon", "gif");
-            match std::fs::write(&path, &bytes) {
-                Ok(()) => MediaOutcome::File {
-                    text: format!("{name} 𝗕𝗮𝗲 𝗰𝗵𝗼 𝗮𝗻𝗵 𝘁𝗵𝗼̛𝗺 𝗺𝗼̣̂𝘁 𝗰𝗮́𝗶 𝗻𝗲̀ 💞"),
-                    path,
-                    mention_uid: Some(receiver),
-                },
-                Err(e) => MediaOutcome::text(format!("❌ Không thể gửi hành động hôn: {e}")),
+    // GIF đã có trong disk cache thì dùng luôn, không gọi Imgur nữa;
+    // chưa có thì tải 1 lần rồi lưu cache cho lần sau (như vdgirl).
+    let cached_bytes = media_disk_cache_get(link);
+    let bytes = match cached_bytes {
+        Some(b) => b,
+        None => match http_get(
+            http,
+            link,
+            20,
+            &[
+                ("User-Agent", "Mozilla/5.0"),
+                ("Referer", "https://imgur.com/"),
+                ("Accept", "image/*,*/*;q=0.8"),
+            ],
+            10 * 1024 * 1024,
+        )
+        .await
+        {
+            Ok((bytes, _, status)) if (200..300).contains(&status) && !bytes.is_empty() => {
+                media_disk_cache_put(link, &bytes);
+                bytes
             }
-        }
-        Ok((_, _, _)) => {
-            MediaOutcome::text("❌ Không thể gửi hành động hôn: Ảnh động tải về rỗng.")
-        }
+            Ok((_, _, _)) => {
+                return MediaOutcome::text(
+                    "❌ Không thể gửi hành động hôn: Ảnh động tải về rỗng.",
+                );
+            }
+            Err(e) => {
+                return MediaOutcome::text(format!("❌ Không thể gửi hành động hôn: {e}"));
+            }
+        },
+    };
+    let path = temp_file("hon", "gif");
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => MediaOutcome::File {
+            text: format!("{name} 𝗕𝗮𝗲 𝗰𝗵𝗼 𝗮𝗻𝗵 𝘁𝗵𝗼̛𝗺 𝗺𝗼̣̂𝘁 𝗰𝗮́𝗶 𝗻𝗲̀ 💞"),
+            path,
+            mention_uid: Some(receiver),
+        },
         Err(e) => MediaOutcome::text(format!("❌ Không thể gửi hành động hôn: {e}")),
     }
 }
@@ -916,14 +1025,23 @@ where
 // ---------------------------------------------------------------------------
 
 /// Thử 1 nguồn video vdgirl — dùng cho race song song.
+/// Cache disk trước (xem `media_disk_cache_get`): video đã tải rồi thì
+/// không gọi Mixkit nữa; chưa có thì tải rồi lưu cache cho lần sau.
 async fn try_vdgirl_source(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = media_disk_cache_get(url) {
+        // Không còn Content-Type gốc — validate bằng magic `ftyp`
+        // (`is_video` chấp nhận magic khi ct rỗng).
+        if is_video(&bytes, "") {
+            return Ok(bytes);
+        }
+    }
     let (bytes, ct, status) = http_get(
         http,
         url,
         15,
         &[
             ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
-            ("Referer", "https://files.catbox.moe/"),
+            ("Referer", "https://assets.mixkit.co/"),
             ("Accept", "video/mp4,video/*;q=0.9,application/octet-stream;q=0.8,*/*;q=0.5"),
         ],
         100 * 1024 * 1024,
@@ -938,6 +1056,8 @@ async fn try_vdgirl_source(http: &reqwest::Client, url: &str) -> Result<Vec<u8>,
             if ct.is_empty() { "không rõ định dạng" } else { &ct }
         ));
     }
+    // Video hợp lệ thì lưu disk cache cho lần sau (best-effort).
+    media_disk_cache_put(url, &bytes);
     Ok(bytes)
 }
 
@@ -957,6 +1077,9 @@ pub const VDGIRL_ATTEMPTS: usize = 5;
 /// kiểm chứng 53/53 link trả 206 + video/mp4 + magic ftyp, tải thử
 /// file đầy đủ 1.6MB/2s (h264 640x360, 26s) — tỉ lệ trượt ~0.
 /// Cap 100MB lỗi sớm ngay khi đang tải thay vì kiểm tra sau khi tải xong.
+/// Disk cache (API RIÊNG, nhóm F): mỗi URL tải 1 lần rồi lưu
+/// `data/media_cache/` (`try_vdgirl_source`) — lần sau đọc từ ổ cứng,
+/// không gọi Mixkit nữa; video chưa có trong cache vẫn tải 1 lần đầu.
 pub async fn vdgirl_run(http: &reqwest::Client, assets: &MediaAssets) -> MediaOutcome {
     if assets.vdgirl_urls.is_empty() {
         return MediaOutcome::text("❌ Chưa có nguồn video.");
@@ -1096,7 +1219,7 @@ pub fn parse_fb_target(raw: &str) -> String {
         .to_string()
 }
 
-/// Dữ liệu thẻ info Facebook (oEmbed + fallback).
+/// Dữ liệu thẻ info Facebook (oEmbed gốc Facebook).
 #[derive(Debug, Clone, Default)]
 pub struct FbInfo {
     pub name: String,
@@ -1144,13 +1267,12 @@ fn fb_url_for(target: &str) -> String {
     }
 }
 
-/// Lấy oEmbed của Facebook, fallback noembed — như binary infofb cũ.
-/// 2 endpoint chạy SONG SONG, lấy cái thành công đầu tiên (trước đây
-/// fb 20s rồi mới noembed 20s → worst 40s; nay worst ~20s).
+/// Lấy oEmbed gốc của Facebook (plugins oEmbed), không qua trung gian.
+/// Trước đây fallback noembed khi FB oEmbed lỗi — đã bỏ: FB oEmbed lỗi
+/// (thường 400 do cần token) thì /infofb báo lỗi như cũ.
 async fn fetch_oembed(http: &reqwest::Client, fb_url: &str) -> Result<OEmbed, String> {
     let encoded = percent_encode(fb_url);
     let fb_endpoint = format!("https://www.facebook.com/plugins/oembed?url={encoded}");
-    let noembed_endpoint = format!("https://noembed.com?url={encoded}");
     let try_fetch = |url: String| async move {
         let resp = http
             .get(&url)
@@ -1166,8 +1288,7 @@ async fn fetch_oembed(http: &reqwest::Client, fb_url: &str) -> Result<OEmbed, St
             Err(e) => Err(e.to_string()),
         }
     };
-    let (fb_res, noembed_res) = tokio::join!(try_fetch(fb_endpoint), try_fetch(noembed_endpoint));
-    fb_res.or(noembed_res)
+    try_fetch(fb_endpoint).await
 }
 
 /// Spec JSON cho thẻ infofb — cùng rows như JS (giới tính/sinh nhật/địa điểm
@@ -1252,78 +1373,51 @@ pub fn adc_safe_name(name: &str) -> Option<String> {
 
 pub const ADC_INVALID_NAME: &str = "Tên file không hợp lệ hoặc đường dẫn vượt ngoài thư mục plugin. Chỉ cho phép chữ cái, số, gạch dưới và gạch ngang.";
 
-/// Trích id từ URL pastebin/dpaste — port binary adc cũ.
-fn adc_extract_id(url: &str) -> (String, String) {
-    let url = url.trim();
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    let mut parts = rest.splitn(2, '/');
-    let host = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("");
-    let id = path
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_string();
-    (host, id)
-}
-
-/// Upload code lên dpaste — port JS uploadToDpaste (expiry 7 ngày).
-/// Trả URL .txt (JS cộng thêm ".txt" vào cuối URL trả về).
-pub async fn adc_upload_dpaste(
+/// Upload code lên paste riêng của bot (TTL 7 ngày của
+/// kho paste RAM-only trên server panel).
+/// POST text thuần lên `{base}/paste`, trả link `{base}/paste/{id}`.
+pub async fn adc_upload_paste(
     http: &reqwest::Client,
-    dpaste_url: &str,
+    paste_base_url: &str,
     code: &str,
 ) -> Result<String, String> {
-    let body = format!("content={}&syntax=text&expiry_days=7", url_encode(code));
+    let base = paste_base_url.trim_end_matches('/');
     let resp = http
-        .post(dpaste_url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
+        .post(format!("{base}/paste"))
+        .header("Content-Type", "text/plain; charset=utf-8")
         .header("User-Agent", "Mozilla/5.0")
-        .body(body)
+        .body(code.to_string())
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("Không thể upload lên dpaste: {e}"))?;
-    let text = resp.text().await.unwrap_or_default();
-    let trimmed = text.trim();
-    if trimmed.starts_with("https://dpaste.com/") {
-        Ok(format!("{trimmed}.txt"))
-    } else {
-        Err("Không thể upload lên dpaste: Phản hồi không hợp lệ từ Dpaste.".to_string())
+        .map_err(|e| format!("Không thể upload lên paste riêng: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Không thể upload lên paste riêng: HTTP {}",
+            resp.status()
+        ));
+    }
+    let text = resp.text().await.map_err(|_| {
+        "Không thể upload lên paste riêng: Phản hồi không hợp lệ từ server.".to_string()
+    })?;
+    // text + from_str thay vì resp.json(): commands không bật feature
+    // `json` của reqwest (xem tiktok.rs), tránh lệ thuộc feature unification.
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+        "Không thể upload lên paste riêng: Phản hồi không hợp lệ từ server.".to_string()
+    })?;
+    match v.get("url").and_then(|u| u.as_str()) {
+        Some(url) if !url.is_empty() => Ok(url.to_string()),
+        _ => Err(
+            "Không thể upload lên paste riêng: Phản hồi không hợp lệ từ server.".to_string(),
+        ),
     }
 }
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-/// Lấy code thô từ URL pastebin/dpaste — port binary adc cũ.
-async fn adc_fetch_raw(http: &reqwest::Client, url: &str) -> Result<String, String> {
-    let (host, id) = adc_extract_id(url);
-    let fetch_url = if host.contains("pastebin") && !id.is_empty() {
-        format!("https://pastebin.com/raw/{id}")
-    } else if host.contains("dpaste") && !id.is_empty() {
-        format!("https://dpaste.com/{id}.txt")
-    } else {
-        return Err("Could not extract id from URL".to_string());
-    };
+/// Lấy code thô từ link paste riêng của bot (`{base}/paste/{id}`).
+/// Link tự chứa base (localhost hoặc Funnel) nên GET thẳng URL đó.
+async fn adc_fetch_paste(http: &reqwest::Client, url: &str) -> Result<String, String> {
     let resp = http
-        .get(&fetch_url)
+        .get(url)
         .header("User-Agent", "Mozilla/5.0")
         .timeout(Duration::from_secs(30))
         .send()
@@ -1419,13 +1513,8 @@ pub async fn adc_run(
         let Some(url) = url else {
             return MediaOutcome::text("Vui lòng chỉ reply 1 link hợp lệ!");
         };
-        if url.contains("pastebin") || url.contains("dpaste.com") {
-            let raw_url = if url.contains("dpaste.com") && !url.ends_with(".txt") {
-                format!("{url}.txt")
-            } else {
-                url.clone()
-            };
-            return match adc_fetch_raw(env.http, &raw_url).await {
+        if url.contains("/paste/") {
+            return match adc_fetch_paste(env.http, &url).await {
                 Ok(code) => adc_write_plugin(&file_path, &name, &code),
                 Err(e) => MediaOutcome::text(format!("Lỗi khi xử lý: {e}")),
             };
@@ -1457,9 +1546,9 @@ pub async fn adc_run(
         return MediaOutcome::text("Không hỗ trợ link này.");
     }
 
-    // Không reply link → đọc file plugin rồi upload dpaste.
+    // Không reply link → đọc file plugin rồi upload paste riêng.
     match std::fs::read_to_string(&file_path) {
-        Ok(code) => match adc_upload_dpaste(env.http, env.dpaste_url, &code).await {
+        Ok(code) => match adc_upload_paste(env.http, env.paste_base_url, &code).await {
             Ok(url) => MediaOutcome::text(url),
             Err(e) => MediaOutcome::text(e),
         },
@@ -1657,6 +1746,50 @@ mod tests {
     }
 
     #[test]
+    fn media_disk_cache_duong_dan_on_dinh_theo_url() {
+        // Cùng URL → cùng file cache; khác URL → khác file; đuôi giữ
+        // theo URL (mp4/gif); URL lạ → `bin`, không bao giờ lộ tên
+        // gốc hay `..` trong URL ra đường dẫn (chống traversal).
+        let dir = std::env::temp_dir().join("jt-apirieng-static-test-cache");
+        let a = "https://assets.mixkit.co/videos/1012/1012-360.mp4";
+        let b = "https://assets.mixkit.co/videos/1038/1038-360.mp4";
+        let c = "https://i.imgur.com/WgrgquD.gif";
+        assert_eq!(media_cache_path_in(&dir, a), media_cache_path_in(&dir, a));
+        assert_ne!(media_cache_path_in(&dir, a), media_cache_path_in(&dir, b));
+        assert_ne!(media_cache_path_in(&dir, a), media_cache_path_in(&dir, c));
+        assert!(media_cache_path_in(&dir, a)
+            .to_string_lossy()
+            .ends_with(".mp4"));
+        assert!(media_cache_path_in(&dir, c)
+            .to_string_lossy()
+            .ends_with(".gif"));
+        assert!(!media_cache_path_in(&dir, "https://x/../../etc/passwd")
+            .to_string_lossy()
+            .contains(".."));
+    }
+
+    #[test]
+    fn media_disk_cache_ghi_doc_vong_tron() {
+        // Roundtrip put/get trong thư mục tạm riêng (không chạm
+        // `data/media_cache` thật); file rỗng không được cache.
+        let dir = std::env::temp_dir().join("jt-apirieng-static-test-cache2");
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "https://assets.mixkit.co/videos/1012/1012-360.mp4";
+        assert_eq!(media_disk_cache_get_in(&dir, url), None);
+        media_disk_cache_put_in(&dir, url, b"fake-video-bytes");
+        assert_eq!(
+            media_disk_cache_get_in(&dir, url),
+            Some(b"fake-video-bytes".to_vec())
+        );
+        media_disk_cache_put_in(&dir, url, b"");
+        assert_eq!(
+            media_disk_cache_get_in(&dir, url),
+            Some(b"fake-video-bytes".to_vec())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn image_ext_magic_bytes() {
         let mut jpg = vec![0u8; 16];
         jpg[0] = 0xFF;
@@ -1691,8 +1824,8 @@ mod tests {
         assert_eq!(adc_safe_name("a b"), None);
         assert_eq!(adc_safe_name(""), None);
         assert_eq!(
-            extract_first_url("xem này https://pastebin.com/abc123 nhé"),
-            Some("https://pastebin.com/abc123".to_string())
+            extract_first_url("xem này http://localhost:8000/paste/AbC123xYz nhé"),
+            Some("http://localhost:8000/paste/AbC123xYz".to_string())
         );
         assert_eq!(extract_first_url("không có link"), None);
         assert_eq!(
