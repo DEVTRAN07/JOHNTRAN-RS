@@ -490,8 +490,20 @@ fn asyncfile_upload_params(
 
 /// Dựng URL upload file — đúng cách upstream `upload_attachment.rs`
 /// dựng: `{file_base}/{group|message}/asyncfile/upload?type=11|2&
-/// params=<AES đã encode URL>`. Hàm thuần.
-fn asyncfile_upload_url(file_base: &str, is_group: bool, encrypted_params: &str) -> String {
+/// params=<AES đã encode URL>&zpw_ver=<api_version>&zpw_type=<api_type>`.
+/// `zpw_ver`/`zpw_type` BẮT BUỘC: thiếu là server trả 2xx kèm envelope
+/// lỗi "zpw_type bị thiếu hoặc không đúng" (live 2026-12-05: mọi card
+/// qua `send_file_original` rớt ở bước upload này, trong khi đường ảnh
+/// `photo_original`, GIF và `asyncfile/msg` dùng `client.make_url(...,
+/// true)` — tự gắn 2 param này — thì chạy). Thứ tự param y hệt
+/// `make_url(..., true)`: type, params, zpw_ver, zpw_type. Hàm thuần.
+fn asyncfile_upload_url(
+    file_base: &str,
+    is_group: bool,
+    encrypted_params: &str,
+    api_version: u32,
+    api_type: u32,
+) -> String {
     let path = if is_group {
         "group/asyncfile/upload"
     } else {
@@ -499,11 +511,13 @@ fn asyncfile_upload_url(file_base: &str, is_group: bool, encrypted_params: &str)
     };
     let type_param = if is_group { "11" } else { "2" };
     format!(
-        "{}/{}?type={}&params={}",
+        "{}/{}?type={}&params={}&zpw_ver={}&zpw_type={}",
         file_base.trim_end_matches('/'),
         path,
         type_param,
-        urlencoding::encode(encrypted_params)
+        urlencoding::encode(encrypted_params),
+        api_version,
+        api_type
     )
 }
 
@@ -2291,7 +2305,13 @@ impl ZaloBot {
             let encrypted = client
                 .encode_aes(&params.to_string())
                 .ok_or_else(|| "Không mã hóa được thông tin upload file.".to_string())?;
-            let url = asyncfile_upload_url(&file_base, is_group, &encrypted);
+            let url = asyncfile_upload_url(
+                &file_base,
+                is_group,
+                &encrypted,
+                client.ctx().api_version,
+                client.ctx().api_type,
+            );
             let form = reqwest::multipart::Form::new().part(
                 "chunkContent",
                 reqwest::multipart::Part::bytes(chunk.to_vec())
@@ -3720,13 +3740,15 @@ mod tests {
 
     #[test]
     fn asyncfile_upload_url_group_vs_private() {
+        // URL upload PHẢI có zpw_ver/zpw_type (y hệt `make_url(..., true)`):
+        // thiếu là server trả "zpw_type bị thiếu hoặc không đúng" (live 2026-12-05).
         assert_eq!(
-            asyncfile_upload_url("https://f/api", true, "E"),
-            "https://f/api/group/asyncfile/upload?type=11&params=E"
+            asyncfile_upload_url("https://f/api", true, "E", 685, 30),
+            "https://f/api/group/asyncfile/upload?type=11&params=E&zpw_ver=685&zpw_type=30"
         );
         assert_eq!(
-            asyncfile_upload_url("https://f/api/", false, "E"),
-            "https://f/api/message/asyncfile/upload?type=2&params=E"
+            asyncfile_upload_url("https://f/api/", false, "E", 685, 30),
+            "https://f/api/message/asyncfile/upload?type=2&params=E&zpw_ver=685&zpw_type=30"
         );
     }
 
