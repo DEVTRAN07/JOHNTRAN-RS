@@ -12,7 +12,7 @@
 //! (nguồn gốc), lỗi thì thử lại URL elwey.
 //!
 //! Quy tắc lọc (user chốt 13:33 + nhắc lại 13:48): LOẠI BỎ mọi khung
-//! trùng với 170 khung đã có (so hash trong tên file + tên chuẩn hoá),
+//! trùng với 168 khung đã có (so hash trong tên file + tên chuẩn hoá),
 //! CHỈ lấy khung hoàn toàn mới. Gán mục linh hoạt: trùng 1 trong 10
 //! mục cũ (tính điểm từ khóa từ tên mục + tên khung trong mục) thì
 //! thêm vào mục đó, không trùng mục nào thì TẠO MỤC MỚI theo tên

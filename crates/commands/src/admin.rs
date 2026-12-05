@@ -1395,7 +1395,7 @@ pub static COMMAND_REGISTRY: &[CommandMeta] = &[
         version: "2.0.0",
         role: 0,
         category: "Tiện ích",
-        description: "Xem menu Discord và tạo sticker bằng một trong 170 khung",
+        description: "Xem menu Discord và tạo sticker bằng một trong 168 khung",
         usage: "stk dis <số> | stk dis muc <số> (reply ảnh/sticker/GIF/video)",
     },
     CommandMeta {

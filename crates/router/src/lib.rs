@@ -724,7 +724,7 @@ async fn resolve_avatar_path(url: &str) -> String {
 /// "Lưu khung local, tải 1 lần rồi dùng lại"). Đúng DECOR_DIR trong
 /// code Python gốc (`../data/discord_decor`); override bằng env
 /// `STK_DECOR_DIR` nếu đặt (tên cũ `JT_STK_DECOR_DIR` vẫn được chấp nhận). `data/*` đã chặn trong .gitignore nên
-/// 170 khung không bao giờ lọt vào commit.
+/// 168 khung không bao giờ lọt vào commit.
 fn decor_cache_dir() -> std::path::PathBuf {
     std::env::var("STK_DECOR_DIR").or_else(|_| std::env::var("JT_STK_DECOR_DIR"))
         .map(std::path::PathBuf::from)
@@ -6213,13 +6213,13 @@ impl Router {
     /// /get dis [số_lượng] — lấy khung Discord MỚI từ web elwey.fr
     /// (user chốt 2026-11-28 ~13:43: repo GitHub không có khung dis
     /// mới; link nguồn user gửi 13:47: elwey.fr/decorations/).
-    /// Luồng: tải trang elwey → lọc trùng 170 khung cũ (+ overlay) →
+    /// Luồng: tải trang elwey → lọc trùng 168 khung cũ (+ overlay) →
     /// tải tối đa 20 khung mới (song song ≤10, CDN Discord trước,
     /// elwey sau, lưu local data/discord_decor) → gán mục (trùng 10
     /// mục cũ thì vào mục đó, không thì tạo mục mới) → lưu overlay
     /// `data/stk_catalog_extra.json` → thẻ Canvas kết quả. Khung tải
     /// lỗi thì bỏ qua, không ghi overlay. Số khung hiển thị ở mọi nơi
-    /// tự tăng theo overlay (không hardcode 170).
+    /// tự tăng theo overlay (không hardcode 168).
     async fn run_get_dis(
         &self,
         thread_id: &str,
@@ -6487,7 +6487,7 @@ impl Router {
     }
 
     /// Ghép khung Discord vào ảnh/sticker được reply (hoặc avatar người
-    /// gửi) rồi upload & gửi custom sticker WebP lên Zalo (/stk dis <1-170, 201-220>).
+    /// gửi) rồi upload & gửi custom sticker WebP lên Zalo (/stk dis <1-168, 201-220>).
     ///
     /// Viết lại GỌN theo code Python gốc của user (`handle_stk_dis` +
     /// `process_discord_decor`): reaction ⏳ ngay → lấy URL media từ
@@ -6501,7 +6501,7 @@ impl Router {
     /// ảnh/sticker/video được reply trước, không có thì avatar người
     /// gọi; ảnh reply 404 (hết hạn) thì fallback sang avatar.
     /// `usage` là gợi ý cú pháp khi không có nguồn nào (vd
-    /// "/stk dis <1-170, 201-220>"). Trả (bytes, content-type) khi thành công,
+    /// "/stk dis <1-168, 201-220>"). Trả (bytes, content-type) khi thành công,
     /// hoặc TEXT ĐẦY ĐỦ để trả thẳng cho user khi lỗi (đúng câu
     /// `process_stk` vẫn dùng, kể cả câu "ảnh hết hạn" khi 404 mà
     /// avatar cũng không lấy được).
@@ -7463,6 +7463,14 @@ impl Router {
             counts = commands::autocmds::stk_migrate_top_counts(&counts);
             data.stk_top_deduped = Some(true);
         }
+        // Dedup đợt 2 2026-12-05 (xoá thêm 2 khung trùng màu): đếm tuần
+        // hiện tại còn key theo id đợt 1 (1–170) thì đổi sang id mới
+        // 1–168, đếm của 2 khung xoá dồn về khung gốc (migrate lười,
+        // 1 lần — cờ riêng `stk_top_deduped_v2`, như bảng dedup đợt 1).
+        if data.stk_top_deduped_v2 != Some(true) {
+            counts = commands::autocmds::stk_migrate_top_counts_v2(&counts);
+            data.stk_top_deduped_v2 = Some(true);
+        }
         commands::autocmds::stk_top_record(&mut counts, &mut week, now, frame_id);
         data.stk_top_week = Some(week);
         data.stk_top_counts = Some(counts);
@@ -7531,9 +7539,9 @@ impl Router {
     /// /stk top — thẻ Canvas top khung dùng nhiều nhất tuần này
     /// (per-group, reset theo tuần — xem `stk_week_bucket`).
     async fn send_stk_top(&self, thread_id: &str, uid_from: &str) -> Reply {
-        let (week, counts, renumbered, deduped) = match self.thread_store.get_data(thread_id).await {
-            Ok(d) => (d.stk_top_week, d.stk_top_counts, d.stk_top_renumbered, d.stk_top_deduped),
-            Err(_) => (None, None, None, None),
+        let (week, counts, renumbered, deduped, deduped_v2) = match self.thread_store.get_data(thread_id).await {
+            Ok(d) => (d.stk_top_week, d.stk_top_counts, d.stk_top_renumbered, d.stk_top_deduped, d.stk_top_deduped_v2),
+            Err(_) => (None, None, None, None, None),
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7542,12 +7550,13 @@ impl Router {
         let current_week = commands::autocmds::stk_week_bucket(now);
         let entries: Vec<(u32, u64)> = match (week, counts) {
             (Some(w), Some(c)) if w == current_week => {
-                // Renumber khung 2026-12-03 + dedup trùng màu 2026-12-05:
-                // đếm tuần hiện tại còn key theo id cũ thì đổi sang id mới
-                // để hiển thị (chỉ đổi trong bộ nhớ — ghi đĩa + ghi cờ do
-                // `record_stk_use` lo ở lần ghép tiếp theo; cờ đã bật thì
-                // không đổi nữa). Hai bước: v1 (id gốc -> id renumber)
-                // rồi dedup (id renumber -> id mới 1–170).
+                // Renumber khung 2026-12-03 + dedup trùng màu 2026-12-05
+                // (đợt 1 + đợt 2): đếm tuần hiện tại còn key theo id cũ
+                // thì đổi sang id mới để hiển thị (chỉ đổi trong bộ nhớ —
+                // ghi đĩa + ghi cờ do `record_stk_use` lo ở lần ghép tiếp
+                // theo; cờ đã bật thì không đổi nữa). Ba bước: v1 (id gốc
+                // -> id renumber) rồi dedup đợt 1 (id renumber -> id đợt 1,
+                // 1–170) rồi dedup đợt 2 (id đợt 1 -> id mới 1–168).
                 let c = if renumbered != Some(true) {
                     commands::autocmds::stk_migrate_top_counts_v1(&c)
                 } else {
@@ -7555,6 +7564,11 @@ impl Router {
                 };
                 let c = if deduped != Some(true) {
                     commands::autocmds::stk_migrate_top_counts(&c)
+                } else {
+                    c
+                };
+                let c = if deduped_v2 != Some(true) {
+                    commands::autocmds::stk_migrate_top_counts_v2(&c)
                 } else {
                     c
                 };
@@ -8114,7 +8128,7 @@ impl Router {
 
     /// Spec thẻ Canvas bảng mục /stk (mục + tổng khung ĐỘNG từ catalog
     /// đã gộp — /get dis thêm khung thì bảng tự tăng, không hardcode
-    /// 10 mục/170 khung).
+    /// 10 mục/168 khung).
     fn stk_categories_spec() -> serde_json::Value {
         let cats = commands::autocmds::stk_categories_merged();
         let total = commands::autocmds::stk_total_frames();
@@ -8242,7 +8256,8 @@ impl Router {
         // id mới — đổi thư mục sang thế hệ mới, preview decode lại 1 lần
         // khi xem mục (chỉ khi mở mục, không tốn lúc ghép khung).
         // Dedup 2026-12-05: id đổi lại (tĩnh 200 → 170) nên lên v3.
-        let preview_dir = decor_dir.join(".previews-v3");
+        // Dedup đợt 2 2026-12-05: id đổi lại (tĩnh 170 → 168) nên lên v4.
+        let preview_dir = decor_dir.join(".previews-v4");
         let _ = std::fs::create_dir_all(&preview_dir);
         let mut preview_map: std::collections::HashMap<u32, String> =
             std::collections::HashMap::new();
@@ -14410,7 +14425,7 @@ mod tests {
                 mentions,
             } => {
                 assert!(text.starts_with(
-                    "@u1 ✨ BẢNG MỤC KHUNG AVATAR DISCORD (190 KHUNG) ✨"
+                    "@u1 ✨ BẢNG MỤC KHUNG AVATAR DISCORD (188 KHUNG) ✨"
                 ));
                 assert!(text.contains("stk dis muc <1-11>"));
                 assert!(text.contains("stk dis muc 1 (xem Mục 1 Anime & Biểu Cảm)"));
@@ -14479,7 +14494,7 @@ mod tests {
 
     #[tokio::test]
     async fn stk_chi_tiet_muc_dung_anh_xem_truoc_that() {
-        // Chuẩn bị 26 file khung (PNG thật — vẽ bằng chính renderer
+        // Chuẩn bị 24 file khung (PNG thật — vẽ bằng chính renderer
         // Canvas) vào thư mục cache tạm, trỏ STK_DECOR_DIR tới đó:
         // chi tiết mục 1 phải ra thẻ Attachment 750x878 mà không
         // chạm mạng; caption đúng tên mục + khoảng khung.
@@ -14488,14 +14503,14 @@ mod tests {
         let decor_dir = dir.join("discord_decor");
         let _ = std::fs::create_dir_all(&decor_dir);
         let png = canvas::render_png(&serde_json::json!({
-            "type": "stk-categories", "totalFrames": 190,
+            "type": "stk-categories", "totalFrames": 188,
             "categories": [{"id": 1, "name": "Anime & Biểu Cảm", "first": 1, "last": 41, "examples": "x"}],
             "footerLeft": "a", "footerRight": "b"
         }))
         .expect("render PNG mẫu");
         assert!(png.len() > 100);
-        // Dedup 2026-12-05: mục 1 nay có 26 khung (1–26).
-        for id in 1..=26u32 {
+        // Dedup 2026-12-05 đợt 2: mục 1 nay có 24 khung (1–24).
+        for id in 1..=24u32 {
             let d = commands::autocmds::stk_decoration(id).unwrap();
             std::fs::write(decor_dir.join(d.file), &png).expect("ghi khung mẫu");
         }
@@ -14508,9 +14523,9 @@ mod tests {
         match r {
             Reply::Attachment { text, file } => {
                 assert!(text.contains("Mục 1: Anime & Biểu Cảm"), "got: {text}");
-                // Dedup 2026-12-05: mục 1 giờ có 26 khung (1–26)
+                // Dedup 2026-12-05 đợt 2: mục 1 giờ có 24 khung (1–24)
                 // — trang 1 vẫn 20 khung, thẻ vẫn 750x878.
-                assert!(text.contains("khung #1–#26"));
+                assert!(text.contains("khung #1–#24"));
                 let bytes = std::fs::read(&file).expect("đọc file thẻ");
                 assert_eq!(jpeg_dims(&bytes), (750, 878));
             }
@@ -15060,8 +15075,8 @@ mod tests {
         // Tag + tiêu đề cùng dòng đầu (vd bảng /stk): JOHNTRAN xuống
         // dưới cả dòng đầu, không chẻ dòng tiêu đề.
         assert_eq!(
-            insert_johntran_under_tag("@u1 ✨ BẢNG MỤC (190 KHUNG) ✨\n━━━"),
-            "@u1 ✨ BẢNG MỤC (190 KHUNG) ✨\nJOHNTRAN\n━━━"
+            insert_johntran_under_tag("@u1 ✨ BẢNG MỤC (188 KHUNG) ✨\n━━━"),
+            "@u1 ✨ BẢNG MỤC (188 KHUNG) ✨\nJOHNTRAN\n━━━"
         );
     }
 

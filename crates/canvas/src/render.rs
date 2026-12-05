@@ -2709,7 +2709,7 @@ fn menu_cmds_for(slug: &str) -> &'static [MenuCmd] {
             MenuCmd { name: "autosend", desc: "Tự động gửi tin 1 tiếng/lần", role: 1 },
             MenuCmd { name: "checkapi", desc: "Kiểm tra sức khỏe các API ngoài mà bot dùng", role: 0 },
             MenuCmd { name: "get", desc: "Lấy khung Discord mới từ web Dis / tạo mã QR", role: 0 },
-            MenuCmd { name: "stk", desc: "Tạo sticker từ 190 khung Discord", role: 0 },
+            MenuCmd { name: "stk", desc: "Tạo sticker từ 188 khung Discord", role: 0 },
             MenuCmd { name: "topchat", desc: "Top thành viên nhắn nhiều nhất", role: 0 },
         ],
         "anti" => &[
@@ -5312,7 +5312,7 @@ fn render_search_grid(spec: &Value) -> Pixmap {
 /// Bảng mục khung Discord /stk — layout ảnh mẫu 1 user gửi 2026-11-27:
 /// tiêu đề + phụ đề giữa, lưới 3 cột các thẻ mục (ô số + "Mục N: Tên"
 /// + pill "#a-#b" + tên khung ví dụ), chân bảng 2 ô hướng dẫn.
-/// Spec: { "type": "stk-categories", "totalFrames": 190,
+/// Spec: { "type": "stk-categories", "totalFrames": 188,
 ///   "categories": [{ "id", "name", "first", "last", "examples" }],
 ///   "footerLeft", "footerRight" }.
 /// Ô icon vẽ SỐ mục đậm trên nền accent: emoji không vẽ được vì font
@@ -5342,7 +5342,7 @@ fn render_stk_categories(spec: &Value) -> Pixmap {
     // gradient cho chữ nên dùng màu xanh-tím đặc gần nhất.
     let title_color = tc.accent;
 
-    let total = get_i64(spec, "totalFrames", 190);
+    let total = get_i64(spec, "totalFrames", 188);
     let title = format!("BẢNG MỤC KHUNG AVATAR DISCORD ({total} KHUNG)");
     draw_text_centered_shadowed(
         &mut pm,
@@ -10127,10 +10127,10 @@ mod tests {
             .collect();
         let spec = json!({
             "type": "stk-categories",
-            "totalFrames": 190,
+            "totalFrames": 188,
             "categories": cats,
             "footerLeft": "Xem chi tiết mục: stk dis muc <1-10> (Ví dụ: stk dis muc 1)",
-            "footerRight": "Ghép khung: stk dis <1-170> (Ví dụ: stk dis 1)"
+            "footerRight": "Ghép khung: stk dis <1-168> (Ví dụ: stk dis 1)"
         });
         let png = dispatch(&spec).expect("stk-categories");
         // header 96 + 4 hàng × (74+12) + footer 66 = 506.
@@ -10151,10 +10151,10 @@ mod tests {
             .collect();
         let spec = json!({
             "type": "stk-categories",
-            "totalFrames": 190,
+            "totalFrames": 188,
             "categories": cats,
             "footerLeft": "Xem chi tiết mục: stk dis muc <1-10> (Ví dụ: stk dis muc 1)",
-            "footerRight": "Ghép khung: stk dis <1-170> (Ví dụ: stk dis 1)"
+            "footerRight": "Ghép khung: stk dis <1-168> (Ví dụ: stk dis 1)"
         });
         let mut first: Option<Vec<u8>> = None;
         for _ in 0..10 {

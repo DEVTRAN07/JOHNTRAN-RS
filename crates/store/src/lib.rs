@@ -214,6 +214,15 @@ pub struct ThreadData {
     // nên không được dùng chung cờ `stk_top_renumbered` hay migrate lại.
     // Option: dữ liệu cũ thiếu field → None.
     pub stk_top_deduped: Option<bool>,
+    // Cờ migrate dedup đợt 2 2026-12-05 (xoá thêm 2 khung trùng màu):
+    // đếm /stk top tuần hiện tại đã đổi key id đợt 1 (1–170) → id mới
+    // 1–168 (xem autocmds::stk_migrate_top_counts_v2) hay chưa. None =
+    // chưa migrate — router migrate lười lúc đọc/ghi rồi ghi lại cờ;
+    // Some(true) = đã migrate. BẮT BUỘC cờ riêng: bảng V2 KHÔNG song
+    // ánh và KHÔNG idempotent (migrate 2 lần lệch id, vd 18→16→8)
+    // nên không được dùng chung cờ `stk_top_deduped` hay migrate lại.
+    // Option: dữ liệu cũ thiếu field → None.
+    pub stk_top_deduped_v2: Option<bool>,
     // Công tắc random màu /stk của nhóm (`/stk random mau on|off`,
     // chỉ admin bot; mặc định TẮT để không đổi hành vi `/stk dis`
     // hiện tại — None = TẮT, KHÁC cờ game `!== false`). Chỉ chế độ
@@ -310,6 +319,7 @@ mod tests {
         assert_eq!(td.stk_top_week, None);
         assert_eq!(td.stk_top_counts, None);
         assert_eq!(td.stk_top_renumbered, None);
+        assert_eq!(td.stk_top_deduped_v2, None);
         assert_eq!(td.stk_random_mau_enabled, None);
         // Round-trip giữ nguyên giá trị (kể cả false).
         let mut td2 = ThreadData::default();
